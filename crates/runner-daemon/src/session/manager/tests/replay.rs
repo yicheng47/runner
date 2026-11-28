@@ -122,7 +122,7 @@ fn watcher(
         copilot::copilot_status::CopilotStatusWatcher, grok::status::Watcher as GrokStatusWatcher,
         opencode::status::Watcher as OpenCodeStatusWatcher, pi::pi_status::PiStatusWatcher,
     };
-    if runtime == "antigravity" {
+    if matches!(runtime, "antigravity" | "trae") {
         return None;
     }
     let receiver = routes.register(
@@ -365,6 +365,9 @@ fn history_path(runtime: &str, home: &Path, key: &str, alias: bool) -> PathBuf {
             .join(format!("{key}.db")),
         "codex" => home
             .join(".codex/sessions/2026/01/01")
+            .join(format!("rollout-2026-01-01T00-00-00-{key}.jsonl")),
+        "trae" => home
+            .join(".trae/cli/sessions/2026/01/01")
             .join(format!("rollout-2026-01-01T00-00-00-{key}.jsonl")),
         _ => unreachable!(),
     }
@@ -984,4 +987,76 @@ fn session_scenario_goldens() {
         assert_eq!(compared, 124);
         eprintln!("Checkpoint equivalence: all {compared} full JSON timelines and compact golden bytes match");
     }
+}
+
+#[test]
+fn trae_osc7501_replay_covers_done_error_trailing_idle_cancel_blocked_and_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let scenario = dir.path().join("trae-osc7501.ndjson");
+    let key = "019fa1b9-a133-7841-b4dd-730d376ab1d1";
+    let lines = [
+        json!({"runtime":"trae","name":"trae-osc7501","rules":[],"bugs":[],"known_wrong":[],"pending_turn":false}),
+        json!({"ms":100,"event":"history","key":key}),
+        json!({"ms":150,"event":"probe","key":key}),
+        json!({"ms":200,"event":"output","bytes":"\u{1b}]7501;state=working:app=traecli\u{07}"}),
+        json!({"ms":300,"event":"output","bytes":"\u{1b}]7501;state=blocked:kind=permission:app=traecli:msg=QWxsb3c/\u{07}"}),
+        json!({"ms":400,"event":"reserve"}),
+        json!({"ms":500,"event":"output","bytes":"\u{1b}]7501;state=working:app=traecli\u{07}"}),
+        json!({"ms":600,"event":"output","bytes":"\u{1b}]7501;state=done:app=traecli\u{07}"}),
+        json!({"ms":700,"event":"completion"}),
+        json!({"ms":800,"event":"viewed"}),
+        json!({"ms":900,"event":"output","bytes":"\u{1b}]7501;state=working:app=traecli\u{07}"}),
+        json!({"ms":1000,"event":"output","bytes":"\u{1b}]7501;state=error:app=traecli\u{07}"}),
+        json!({"ms":1100,"event":"output","bytes":"\u{1b}]7501;state=idle:app=traecli\u{07}"}),
+        json!({"ms":1200,"event":"completion"}),
+        json!({"ms":1300,"event":"output","bytes":"\u{1b}]7501;state=working:app=traecli\u{07}"}),
+        json!({"ms":1400,"event":"output","bytes":"\u{1b}]7501;state=idle:app=traecli\u{07}"}),
+        json!({"ms":1500,"event":"completion"}),
+        json!({"ms":1600,"event":"output","bytes":"\u{1b}]7501;state=clear\u{07}"}),
+        json!({"ms":4000,"event":"tick"}),
+    ];
+    let body = lines
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&scenario, body).unwrap();
+
+    let actual = replay(&scenario);
+    let timeline = actual["timeline"].as_array().unwrap();
+    let at = |ms: u64| {
+        timeline
+            .iter()
+            .find(|step| step["ms"].as_u64() == Some(ms))
+            .unwrap()
+    };
+    assert_eq!(at(150)["result"]["history_exists"], json!(true));
+    assert_eq!(
+        at(200)["status"]["observation"]["activity"],
+        json!("working")
+    );
+    assert_eq!(at(400)["result"]["gate"], json!("human_interaction"));
+    assert_eq!(
+        at(600)["status"]["observation"]["outcome"],
+        json!("completed")
+    );
+    assert_eq!(at(700)["result"]["completion_consumed"], json!(true));
+    assert_eq!(
+        at(1000)["status"]["observation"]["outcome"],
+        json!("failed")
+    );
+    assert_eq!(at(1100)["status"]["observation"]["activity"], json!("idle"));
+    assert_eq!(
+        at(1100)["status"]["observation"]["outcome"],
+        json!("failed"),
+        "trailing idle after error must keep Failed outcome"
+    );
+    assert_eq!(at(1200)["result"]["completion_consumed"], json!(false));
+    assert_eq!(at(1400)["status"]["observation"]["activity"], json!("idle"));
+    assert_eq!(at(1400)["status"]["observation"]["outcome"], Value::Null);
+    assert_eq!(at(1500)["result"]["completion_consumed"], json!(false));
+    assert_eq!(
+        at(1600)["status"]["observation"]["program_status"],
+        Value::Null
+    );
 }

@@ -50,7 +50,7 @@ pub fn osc_provider_title(raw: &str, runtime: Runtime, cwd: Option<&str>) -> Opt
     if runtime == Runtime::Pi && !has_pi_brand_prefix(&clean) {
         return None;
     }
-    if runtime == Runtime::Codex && is_codex_rename_progress(&clean) {
+    if matches!(runtime, Runtime::Codex | Runtime::Trae) && is_codex_rename_progress(&clean) {
         return None;
     }
     provider_title_clean(&clean, cwd)
@@ -172,6 +172,10 @@ fn decoration(text: &str, cwd: Option<&str>) -> bool {
             | "agy"
             | "grok"
             | "grok build"
+            | "trae"
+            | "trae cli"
+            | "trae cli 2.0"
+            | "traecli"
             | "pi"
             | "π"
             | "new chat"
@@ -419,20 +423,32 @@ mod tests {
     }
 
     #[test]
-    fn codex_rename_progress_is_dropped_only_from_codex_osc_titles() {
+    fn codex_rename_progress_is_dropped_only_from_codex_and_trae_osc_titles() {
         let cwd = Some("/Users/jason/repos/yicheng47");
-        for raw in [
-            "⠙ renaming... ⠙ | yicheng47",
-            "renaming... ⠹ | yicheng47",
-            "⠸ renaming... ⠸",
-        ] {
-            assert_eq!(osc_provider_title(raw, Runtime::Codex, cwd), None, "{raw}");
+        for runtime in [Runtime::Codex, Runtime::Trae] {
+            for raw in [
+                "⠙ renaming... ⠙ | yicheng47",
+                "renaming... ⠹ | yicheng47",
+                "⠸ renaming... ⠸",
+            ] {
+                assert_eq!(
+                    osc_provider_title(raw, runtime, cwd),
+                    None,
+                    "{runtime:?} {raw}"
+                );
+            }
         }
         for (raw, runtime, expected) in [
             ("Renaming | yicheng47", Runtime::Codex, "Renaming"),
+            ("Renaming | yicheng47", Runtime::Trae, "Renaming"),
             (
                 "renaming... the parser | yicheng47",
                 Runtime::Codex,
+                "renaming... the parser",
+            ),
+            (
+                "renaming... the parser | yicheng47",
+                Runtime::Trae,
                 "renaming... the parser",
             ),
             ("π - Renaming - yicheng47", Runtime::Pi, "Renaming"),
@@ -452,6 +468,38 @@ mod tests {
             provider_title("Renaming", None).as_deref(),
             Some("Renaming")
         );
+    }
+
+    #[test]
+    fn trae_brand_and_codex_lineage_titles_leave_only_the_topic() {
+        let cwd = Some("/repos/runner");
+        for raw in [
+            "TRAE",
+            "trae",
+            "TRAE CLI",
+            "TRAE CLI 2.0",
+            "traecli",
+            "TRAECLI",
+            "⠋ TRAE CLI 2.0",
+            "TRAE CLI 2.0 | runner",
+            "traecli - runner",
+            "019fa1b9-a133-7841-b4dd-730d376ab1d1 | runner",
+            "⠋ 019fa1b9-a133-7841-b4dd-730d376ab1d1 | runner",
+        ] {
+            assert_eq!(osc_provider_title(raw, Runtime::Trae, cwd), None, "{raw}");
+        }
+        for (raw, expected) in [
+            ("Discuss cars | runner", "Discuss cars"),
+            ("⠋ Discuss cars | runner", "Discuss cars"),
+            ("TRAE CLI 2.0 | Discuss cars | runner", "Discuss cars"),
+            ("traecli - Fix OSC 7501 - runner", "Fix OSC 7501"),
+        ] {
+            assert_eq!(
+                osc_provider_title(raw, Runtime::Trae, cwd).as_deref(),
+                Some(expected),
+                "{raw}"
+            );
+        }
     }
 
     #[test]

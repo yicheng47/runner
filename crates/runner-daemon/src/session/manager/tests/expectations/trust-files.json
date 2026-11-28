@@ -29,7 +29,9 @@
   },
   {
     "runtime": "trae",
-    "files": {}
+    "files": {
+      ".trae/traecli.toml": "[projects.\"<TMP>/project\"]\ntrust_level = \"trusted\"\n"
+    }
   },
   {
     "runtime": "cursor",

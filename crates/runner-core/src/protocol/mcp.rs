@@ -41,6 +41,8 @@ pub struct McpServerEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpCatalog {
     pub servers: Vec<McpServerEntry>,
+    #[serde(default)]
+    pub client_paths: BTreeMap<McpClientId, PathBuf>,
 }
 
 impl McpClientStatus {

@@ -285,7 +285,10 @@ impl<T: Sample> Sample for ListPage<T> {
     }
 }
 record!(LoginShellEnv { path, vars });
-record!(McpCatalog { servers });
+record!(McpCatalog {
+    servers,
+    client_paths
+});
 variant!(McpClientId => Self::ClaudeCode);
 record!(McpClientStatus {
     registered,

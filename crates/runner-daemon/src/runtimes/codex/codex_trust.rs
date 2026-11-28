@@ -10,6 +10,13 @@ use crate::error::{Error, Result};
 
 static CONFIG_LOCK: Mutex<()> = Mutex::new(());
 
+pub(crate) fn with_config_lock<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
+    let _guard = CONFIG_LOCK
+        .lock()
+        .map_err(|_| Error::msg("codex trust config lock poisoned"))?;
+    run()
+}
+
 #[cfg(not(test))]
 pub(crate) fn seed_project_trust(cwd: &Path) -> Result<()> {
     let home = runner_core::app_paths::home_dir()
@@ -87,7 +94,7 @@ fn seed_hook_server_at(config_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn seed_project_trust_at_with_home(
+pub(crate) fn seed_project_trust_at_with_home(
     cwd: &Path,
     config_path: &Path,
     home: Option<&Path>,

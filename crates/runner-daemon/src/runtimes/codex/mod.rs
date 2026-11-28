@@ -1,7 +1,7 @@
 pub(crate) mod capture;
 pub(crate) mod codex_status;
 pub(crate) mod codex_trust;
-mod conversation;
+pub(crate) mod conversation;
 pub(crate) mod fork;
 pub(crate) mod models;
 pub(crate) mod skills;
@@ -65,7 +65,7 @@ fn codex_home(
 
 /// Whether `args` move Codex to another folder (`-C`/`--cd`) or override its project
 /// trust (`-c projects…`), so the spawn's own folder and config no longer decide it.
-fn overrides_trust_lookup(args: &[String]) -> bool {
+pub(crate) fn overrides_trust_lookup(args: &[String]) -> bool {
     let projects = |value: &str| value.trim_start().starts_with("projects");
     args.iter().enumerate().any(|(index, arg)| {
         let next = || args.get(index + 1).is_some_and(|value| projects(value));
@@ -315,6 +315,7 @@ impl RuntimeAdapter for Codex {
         cwd: Option<&Path>,
         _copilot_home: Option<&str>,
         _claude_config_dir: Option<&str>,
+        _env: &std::collections::BTreeMap<String, String>,
     ) -> crate::error::Result<()> {
         let hook_server = codex_trust::seed_hook_server();
         if let Some(cwd) = trust_cwd(session_id, Runtime::Codex, cwd) {

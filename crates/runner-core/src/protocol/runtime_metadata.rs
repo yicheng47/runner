@@ -639,18 +639,18 @@ pub mod trae {
     pub fn catalog() -> Option<RuntimeCatalog> {
         Some(RuntimeCatalog {
             name: Runtime::Trae,
-            min_version: None,
+            min_version: Some("0.217.0"),
             display_name: Runtime::Trae.display_name(),
             command: Runtime::Trae.command().unwrap(),
             capabilities: capabilities(),
-            native_fork: false,
-            description: "",
-            install_url: "",
+            native_fork: true,
+            description: "ByteDance TRAE CLI 2.0 (Enterprise Flagship)",
+            install_url: "https://docs.trae.cn/cli/get-started-with-trae-cli-2",
             default_enabled: false,
             models: vec![default_model_option()],
             efforts: common_efforts(),
             skills_dirs: SKILL_DIRS,
-            update_args: &[],
+            update_args: &["update"],
             npm_package: None,
         })
     }

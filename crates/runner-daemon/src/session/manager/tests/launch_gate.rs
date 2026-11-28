@@ -236,13 +236,44 @@ fn spawn_argv_injects_runtime_settings_for_fresh_and_resume() {
         .any(|args| args == ["-c", "features.tui_workspace=false"]));
     assert!(!resumed.iter().any(|arg| arg == "first turn"));
 
-    for runtime in ["claude-code", "trae", "copilot", "pi", "antigravity"] {
+    for runtime in ["claude-code", "copilot", "pi", "antigravity"] {
         let args = compose(runtime, crate::runtimes::for_key(runtime).resume_plan(None));
         assert!(!args
             .iter()
             .any(|arg| arg.contains("check_for_update_on_startup")
                 || arg.contains("features.tui_workspace")));
     }
+
+    let trae_fresh = compose(
+        "trae",
+        crate::runtimes::adapter(Runtime::Trae).resume_plan(None),
+    );
+    assert!(trae_fresh
+        .windows(2)
+        .any(|args| args == ["-c", "check_for_update_on_startup=false"]));
+    assert!(trae_fresh
+        .windows(2)
+        .any(|args| args == ["-c", crate::runtimes::codex::CODEX_TERMINAL_TITLE]));
+    assert!(!trae_fresh
+        .iter()
+        .any(|arg| arg.contains("features.tui_workspace")));
+    assert_eq!(trae_fresh.last().map(String::as_str), Some("first turn"));
+
+    let trae_resumed = compose(
+        "trae",
+        crate::runtimes::adapter(Runtime::Trae).resume_plan(Some(&prior)),
+    );
+    assert_eq!(&trae_resumed[..2], &["resume", prior.as_str()]);
+    assert!(trae_resumed
+        .windows(2)
+        .any(|args| args == ["-c", "check_for_update_on_startup=false"]));
+    assert!(trae_resumed
+        .windows(2)
+        .any(|args| args == ["-c", crate::runtimes::codex::CODEX_TERMINAL_TITLE]));
+    assert!(!trae_resumed
+        .iter()
+        .any(|arg| arg.contains("features.tui_workspace")));
+    assert!(!trae_resumed.iter().any(|arg| arg == "first turn"));
 
     let agy_fresh = compose(
         "antigravity",

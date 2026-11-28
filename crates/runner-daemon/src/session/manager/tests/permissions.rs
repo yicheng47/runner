@@ -373,6 +373,11 @@ fn trae_mission_resume_strips_conflicting_permission_mode() {
         mission.crew_id.as_deref(),
         &mission.id,
     );
+    let mission_dir = events_log_path
+        .parent()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     let fake = fake_runtime();
     let mgr = mgr_with_fake(None, Arc::clone(&fake));
     let spawned = mgr
@@ -410,7 +415,17 @@ fn trae_mission_resume_strips_conflicting_permission_mode() {
     .unwrap();
     assert_eq!(
         fake.last_spawn_spec().unwrap().args,
-        ["resume", agent_session_key, "--debug"]
+        [
+            "resume",
+            agent_session_key,
+            "--debug",
+            "--add-dir",
+            mission_dir.as_str(),
+            "-c",
+            "check_for_update_on_startup=false",
+            "-c",
+            crate::runtimes::codex::CODEX_TERMINAL_TITLE,
+        ]
     );
     mgr.kill(&spawned.id).unwrap();
 }

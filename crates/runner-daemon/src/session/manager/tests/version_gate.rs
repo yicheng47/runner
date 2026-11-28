@@ -275,6 +275,7 @@ fn claude_code_antigravity_pi_grok_and_opencode_enforce_osc7501_minimum_versions
         (Runtime::Pi, "1.0.9", "1.1.0", "1.1.0"),
         (Runtime::Grok, "1.0.88", "1.0.89", "1.0.89"),
         (Runtime::OpenCode, "2.0.29", "2.1.0", "2.1.0"),
+        (Runtime::Trae, "0.200.19", "0.217.0", "0.217.0"),
     ] {
         let pool = pool_with_schema();
         let data = tempfile::tempdir().unwrap();
@@ -369,6 +370,13 @@ fn grok_and_opencode_v2_below_minimum_build_update_specs_while_opencode_v1_stays
             "2.0.29",
             "2.1.0",
             vec!["upgrade"],
+        ),
+        (
+            Runtime::Trae,
+            "traecli",
+            "0.200.19",
+            "0.217.0",
+            vec!["update"],
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();

@@ -261,10 +261,22 @@ fn update_button_shows_only_with_a_newer_version_and_allows_running_sessions() {
         update_action(&versioned(RuntimeRowState::Detected, None, None), 0),
         None
     );
-    let mut trae = versioned(RuntimeRowState::Detected, Some("0.1.0"), None);
+    let mut cursor = versioned(RuntimeRowState::Detected, Some("0.1.0"), None);
+    cursor.name = Runtime::Cursor;
+    cursor.display_name = "Cursor".into();
+    assert_eq!(update_action(&cursor, 0), None);
+
+    let mut trae = versioned(RuntimeRowState::Detected, Some("0.217.0"), None);
     trae.name = Runtime::Trae;
-    trae.display_name = "TRAE CLI".into();
+    trae.display_name = "TRAE CLI 2.0".into();
     assert_eq!(update_action(&trae, 0), None);
+    let mut trae_newer = versioned(RuntimeRowState::Detected, Some("0.217.0"), Some("0.218.0"));
+    trae_newer.name = Runtime::Trae;
+    trae_newer.display_name = "TRAE CLI 2.0".into();
+    assert_eq!(
+        update_action(&trae_newer, 0),
+        Some(UpdateAction { caption: None })
+    );
 
     let stale = versioned(RuntimeRowState::Detected, Some("0.153.4"), Some("0.155.0"));
     assert_eq!(
@@ -285,12 +297,13 @@ fn update_button_shows_only_with_a_newer_version_and_allows_running_sessions() {
     );
 
     // Non-npm self-updatable runtimes below minimum (Antigravity 1.4.7, Grok 1.0.88,
-    // OpenCode 2.0.29) still offer Update in Settings -> Agents, while withheld
-    // OpenCode v1 (1.19.5) does not.
+    // OpenCode 2.0.29, TRAE CLI 2.0 0.200.19) still offer Update in Settings -> Agents,
+    // while withheld OpenCode v1 (1.19.5) does not.
     for (runtime, display_name, installed) in [
         (Runtime::Antigravity, "Antigravity CLI", "1.4.7"),
         (Runtime::Grok, "Grok", "1.0.88"),
         (Runtime::OpenCode, "OpenCode v2", "2.0.29"),
+        (Runtime::Trae, "TRAE CLI 2.0", "0.200.19"),
     ] {
         let mut old = versioned(RuntimeRowState::Detected, Some(installed), None);
         old.name = runtime;
@@ -550,16 +563,8 @@ fn test_catalog() -> Vec<RuntimeCatalogEntry> {
             display_name: entry.display_name,
             command: entry.command,
             native_fork: entry.native_fork,
-            description: if entry.name == Runtime::Trae {
-                String::new()
-            } else {
-                "Test agent description".into()
-            },
-            install_url: if entry.name == Runtime::Trae {
-                String::new()
-            } else {
-                "https://example.com/install".into()
-            },
+            description: "Test agent description".into(),
+            install_url: "https://example.com/install".into(),
             default_enabled: true,
             available: false,
             default_model: None,
@@ -696,6 +701,22 @@ fn install_link_shares_the_description_line_and_both_are_omitted_when_empty() {
     assert!(install.top() < description.bottom() && install.bottom() > description.top());
     pane.update(&mut window, |pane, _, cx| {
         pane.open_runtime(Runtime::Trae, cx);
+    })
+    .unwrap();
+    window.run_until_parked();
+    assert!(window.debug_bounds("AGENT_PAGE_trae").is_some());
+    assert!(window.debug_bounds("AGENT_DESCRIPTION_trae").is_some());
+    assert!(window.debug_bounds("AGENT_INSTALL_trae").is_some());
+
+    pane.update(&mut window, |pane, _, cx| {
+        let entry = pane
+            .catalog
+            .iter_mut()
+            .find(|entry| entry.name == Runtime::Trae)
+            .unwrap();
+        entry.description.clear();
+        entry.install_url.clear();
+        cx.notify();
     })
     .unwrap();
     window.run_until_parked();
@@ -2193,8 +2214,9 @@ fn settings_agents_renders_open_setup_and_not_installed_install_states() {
     agy_missing.min_version = Some("1.5.8".into());
     let mut trae_missing = runtime(RuntimeRowState::NotFound);
     trae_missing.name = Runtime::Trae;
-    trae_missing.display_name = "Trae".into();
-    trae_missing.command = "trae".into();
+    trae_missing.display_name = "TRAE CLI 2.0".into();
+    trae_missing.command = "traecli".into();
+    trae_missing.min_version = Some("0.217.0".into());
 
     let mut cx = gpui::TestAppContext::single();
     let (_temp, pane) = test_pane(

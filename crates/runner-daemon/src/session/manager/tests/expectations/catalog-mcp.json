@@ -104,7 +104,7 @@
       "client": "Trae",
       "key": "trae",
       "runtime": "trae",
-      "label": "TRAE CLI",
+      "label": "TRAE CLI 2.0",
       "config_file": "~/.trae/traecli.toml",
       "path": "<HOME>/.trae/traecli.toml",
       "json": false,

@@ -560,12 +560,13 @@
     ]
   },
   {
+    "min_version": "0.217.0",
     "name": "trae",
-    "display_name": "TRAE CLI",
+    "display_name": "TRAE CLI 2.0",
     "command": "traecli",
-    "native_fork": false,
-    "description": "",
-    "install_url": "",
+    "native_fork": true,
+    "description": "ByteDance TRAE CLI 2.0 (Enterprise Flagship)",
+    "install_url": "https://docs.trae.cn/cli/get-started-with-trae-cli-2",
     "default_enabled": false,
     "available": false,
     "default_model": null,

@@ -2922,7 +2922,7 @@ fn drop_allowed_respects_both_split_axes_at_each_zoom() {
 
 #[test]
 fn header_fork_state_uses_capability_key_and_focused_pane_kind() {
-    for runtime in ["claude-code", "codex", "pi"] {
+    for runtime in ["claude-code", "codex", "pi", "trae", "grok"] {
         let entry = direct_session(runtime, true, true);
         assert_eq!(
             header_fork_state(Some(&entry), false),
@@ -2930,7 +2930,7 @@ fn header_fork_state_uses_capability_key_and_focused_pane_kind() {
         );
     }
 
-    for runtime in ["trae", "copilot", "antigravity"] {
+    for runtime in ["copilot", "antigravity", "cursor", "opencode"] {
         let entry = direct_session(runtime, false, false);
         assert_eq!(
             header_fork_state(Some(&entry), false),

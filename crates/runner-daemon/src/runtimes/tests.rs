@@ -87,7 +87,7 @@ fn native_fork_capability_comes_from_runtime_definition() {
     assert!(supports_native_fork(Runtime::ClaudeCode.key()));
     assert!(supports_native_fork(Runtime::Codex.key()));
     assert!(supports_native_fork(Runtime::Pi.key()));
-    assert!(!supports_native_fork(Runtime::Trae.key()));
+    assert!(supports_native_fork(Runtime::Trae.key()));
     assert!(!supports_native_fork(Runtime::Copilot.key()));
     assert!(!supports_native_fork(Runtime::Antigravity.key()));
     assert!(!supports_native_fork("aider-future"));
@@ -109,9 +109,10 @@ fn native_fork_capability_matches_available_fork_plans() {
 #[test]
 fn unsupported_or_invalid_fork_returns_none() {
     let source = "019fa1b9-a133-7841-b4dd-730d376ab1d1";
-    assert!(fork_plan(Runtime::Trae.key(), source, "note").is_none());
+    assert!(fork_plan(Runtime::Copilot.key(), source, "note").is_none());
     assert!(fork_plan("aider-future", source, "note").is_none());
     assert!(fork_plan(Runtime::Codex.key(), "not-a-uuid", "note").is_none());
+    assert!(fork_plan(Runtime::Trae.key(), "not-a-uuid", "note").is_none());
 }
 
 #[test]

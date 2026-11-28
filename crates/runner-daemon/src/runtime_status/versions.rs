@@ -3,8 +3,8 @@
 //! The installed version is the first semver token `<command> --version`
 //! prints. "Newer" comes from either the npm registry's dist-tag (`latest` or
 //! Claude Code's configured channel) or a runtime's HTTPS JSON release
-//! manifest (Antigravity CLI). Every failure degrades to showing the version
-//! alone.
+//! manifest (Antigravity CLI, TRAE CLI 2.0). Every failure degrades to showing
+//! the version alone.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -912,6 +912,8 @@ mod tests {
             ("0.85.1\n", "0.85.1"),
             // agy --version
             ("1.2.9\n", "1.2.9"),
+            // traecli --version
+            ("traecli 0.217.0\ninstallation: public\n", "0.217.0"),
             ("codex-cli 0.156.0-alpha.2\n", "0.156.0-alpha.2"),
             ("tool v1.2.3\n", "1.2.3"),
         ] {
@@ -1814,9 +1816,9 @@ mod tests {
         assert!(updatable(Runtime::Antigravity));
         assert!(updatable(Runtime::Copilot));
         assert!(updatable(Runtime::Pi));
+        assert!(updatable(Runtime::Trae));
         assert!(!updatable(Runtime::Grok));
         assert!(!updatable(Runtime::OpenCode));
-        assert!(!updatable(Runtime::Trae));
         assert!(!updatable(Runtime::Cursor));
         assert!(!updatable(Runtime::Shell));
     }
@@ -2094,6 +2096,84 @@ mod tests {
             assert_eq!(row.available_version, None, "{runtime:?}");
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn request_latest_fetches_trae_manifest_and_reports_update_state() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Mutex;
+
+        let bin = tempfile::tempdir().unwrap();
+        let path = bin.path().join("traecli");
+        std::fs::write(
+            &path,
+            "#!/bin/sh\nprintf 'traecli 0.217.0\\ninstallation: public\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let pool = Arc::new(crate::db::open_in_memory().unwrap());
+        let shell_env = Arc::new(RwLock::new(LoginShellEnv {
+            path: Some(bin.path().display().to_string()),
+            vars: std::collections::BTreeMap::from([(
+                super::super::TEST_ISOLATE_PATH_ENV.into(),
+                "1".into(),
+            )]),
+        }));
+        let discovery = discovery();
+        discovery.write().unwrap().checking = false;
+        let events = EventChannel::new();
+
+        let expected_manifest = crate::runtimes::trae::TRAE_LATEST_MANIFEST_URL;
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let fetch = {
+            let recorded = Arc::clone(&recorded);
+            move |_: &LoginShellEnv, source: LatestSource| {
+                recorded.lock().unwrap().push(source);
+                match source {
+                    LatestSource::ManifestUrl(url) if url == expected_manifest => {
+                        Some("0.218.0".into())
+                    }
+                    _ => None,
+                }
+            }
+        };
+
+        request_latest_with(&pool, &shell_env, &discovery, &events, false, fetch);
+
+        let trae_path = path.display().to_string();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let ready = {
+                let state = discovery.read().unwrap();
+                state.versions.installed(Runtime::Trae, &trae_path) == Some("0.217.0")
+                    && state.versions.available(Runtime::Trae, Some("0.217.0")) == Some("0.218.0")
+            };
+            if ready {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for TRAE CLI 2.0 latest check"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let fetched = recorded.lock().unwrap().clone();
+        assert_eq!(fetched, vec![LatestSource::ManifestUrl(expected_manifest)]);
+
+        let status = super::super::status_list(&pool, &shell_env, &discovery).unwrap();
+        let trae = status
+            .runtimes
+            .iter()
+            .find(|row| row.name == Runtime::Trae)
+            .unwrap();
+        assert_eq!(trae.display_name, "TRAE CLI 2.0");
+        assert_eq!(trae.installed_version.as_deref(), Some("0.217.0"));
+        assert_eq!(trae.available_version.as_deref(), Some("0.218.0"));
+        assert_eq!(trae.min_version.as_deref(), Some("0.217.0"));
+        assert!(!trae.below_minimum);
+    }
 }
 
 #[test]
@@ -2114,8 +2194,12 @@ fn versions_catalog_golden() {
             for runtime in Runtime::ALL {
                 let adapter = crate::runtimes::adapter(runtime);
                 let manifest = adapter.latest_manifest_url().map(|url| {
-                    let (prefix, _) = url.rsplit_once('/').unwrap();
-                    format!("{prefix}/<platform>.json")
+                    if url.ends_with("/latest.json") {
+                        url.to_owned()
+                    } else {
+                        let (prefix, _) = url.rsplit_once('/').unwrap();
+                        format!("{prefix}/<platform>.json")
+                    }
                 });
                 rows.push(serde_json::json!({
                     "runtime": runtime,

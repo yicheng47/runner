@@ -95,6 +95,7 @@ impl RuntimeAdapter for Copilot {
         cwd: Option<&Path>,
         copilot_home: Option<&str>,
         _claude_config_dir: Option<&str>,
+        _env: &std::collections::BTreeMap<String, String>,
     ) -> crate::error::Result<()> {
         if let Some(cwd) = trust_cwd(session_id, Runtime::Copilot, cwd) {
             copilot_trust::seed_project_trust(cwd, copilot_home)?;

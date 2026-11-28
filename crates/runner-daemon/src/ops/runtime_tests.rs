@@ -216,7 +216,7 @@ fn selectable_catalog_requires_availability_and_honors_agent_settings() {
 fn update_spec_runs_the_effective_executable_with_its_update_argument() {
     use std::os::unix::fs::PermissionsExt;
     let bin = tempfile::tempdir().unwrap();
-    for command in ["codex", "agy", "npm", "traecli"] {
+    for command in ["codex", "agy", "npm", "traecli", "cursor-agent"] {
         let path = bin.path().join(command);
         std::fs::write(&path, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -251,8 +251,18 @@ fn update_spec_runs_the_effective_executable_with_its_update_argument() {
         .any(|key| key.eq_ignore_ascii_case("AGY_CLI_DISABLE_AUTO_UPDATE")));
     assert_eq!(agy_spec.env_remove, ["AGY_CLI_DISABLE_AUTO_UPDATE"]);
 
+    let trae_spec = runtime_update_spawn_spec(&state, Runtime::Trae, (90, 28)).unwrap();
+    assert_eq!(
+        trae_spec.command,
+        bin.path().join("traecli").display().to_string()
+    );
+    assert_eq!(trae_spec.args, ["update"]);
+    assert_eq!(trae_spec.cwd, runner_core::app_paths::home_dir());
+    assert_eq!(trae_spec.initial_size, Some((90, 28)));
+
     assert!(runtime_install_spawn_spec(&state, Runtime::Antigravity, (90, 28)).is_err());
-    assert!(runtime_update_spawn_spec(&state, Runtime::Trae, (90, 28)).is_err());
+    assert!(runtime_install_spawn_spec(&state, Runtime::Trae, (90, 28)).is_err());
+    assert!(runtime_update_spawn_spec(&state, Runtime::Cursor, (90, 28)).is_err());
 }
 #[test]
 fn missing_agent_preview_uses_catalog_command_without_requiring_installation() {

@@ -233,6 +233,7 @@ impl RuntimeAdapter for Antigravity {
         cwd: Option<&Path>,
         _copilot_home: Option<&str>,
         _claude_config_dir: Option<&str>,
+        _env: &std::collections::BTreeMap<String, String>,
     ) -> crate::error::Result<()> {
         if let Some(cwd) = trust_cwd(session_id, Runtime::Antigravity, cwd) {
             agy_trust::seed_project_trust(cwd)?;

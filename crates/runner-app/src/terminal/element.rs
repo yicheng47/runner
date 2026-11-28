@@ -2230,7 +2230,22 @@ mod tests {
                 args: Vec::new(),
                 working_dir: None,
                 system_prompt: None,
-                env: Default::default(),
+                env: std::collections::HashMap::from([
+                    (
+                        "TRAE_HOME".into(),
+                        core.app_data_dir
+                            .join("trae-home")
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                    (
+                        "TRAECLI_HOME".into(),
+                        core.app_data_dir
+                            .join("trae-home/cli")
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                ]),
                 model: None,
                 effort: None,
                 codex_speed: None,
@@ -2411,7 +2426,22 @@ mod tests {
                 args: Vec::new(),
                 working_dir: None,
                 system_prompt: None,
-                env: Default::default(),
+                env: std::collections::HashMap::from([
+                    (
+                        "TRAE_HOME".into(),
+                        core.app_data_dir
+                            .join("trae-home")
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                    (
+                        "TRAECLI_HOME".into(),
+                        core.app_data_dir
+                            .join("trae-home/cli")
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                ]),
                 model: None,
                 effort: None,
                 codex_speed: None,
