@@ -645,7 +645,7 @@
 "ui.every_skill_in_gemini_antigravity_cli_skills_and_gemini_skills_loads_in_every_new_antigrav" = "~/.gemini/antigravity-cli/skills 和 ~/.gemini/skills 中的技能会在每个新建的 Antigravity CLI 会话中加载；Runner 不切换 agy 的技能。内置技能和插件技能不在此列出。点击行可阅读技能，悬停可编辑。"
 "ui.every_skill_in_pi_agent_skills_and_agents_skills_loads_in_every_new_pi_session_runner_does" = "~/.pi/agent/skills 和 ~/.agents/skills 中的技能会在每个新建的 pi 会话中加载；Runner 不切换 pi 的技能。点击行可阅读技能，悬停可编辑。"
 "ui.every_skill_in_these_roots_loads_in_every_new_session_runner_does_not_toggle_skills_for_th" = "这些目录中的技能会在每个新建的会话中加载；Runner 不切换此智能体的技能。点击行可阅读技能，悬停可编辑。"
-"ui.every_skill_in_trae_skills_loads_in_every_new_trae_cli_session_runner_does_not_toggle_skil" = "~/.trae/skills 中的技能会在每个新建的 TRAE CLI 会话中加载；Runner 不切换 TRAE 的技能。TRAE 通过技能 frontmatter 中的 disable-model-invocation 控制单个技能。点击行可阅读技能，悬停可编辑。"
+"ui.every_skill_in_trae_skills_loads_in_every_new_trae_cli_session_runner_does_not_toggle_skil" = "TRAE CLI 2.0 技能目录（~/.trae/skills 或 $TRAE_HOME/skills）中的技能会在每个新建的 TRAE CLI 2.0 会话中加载；Runner 不切换 TRAE CLI 2.0 的技能。TRAE CLI 2.0 通过技能 frontmatter 中的 disable-model-invocation 控制单个技能。点击行可阅读技能，悬停可编辑。"
 "ui.every_slot_s_pty_is_killed_and_whatever_turn_it_is_on_is_cut_off_the_mission_stays_open_ea" = "所有槽位的 PTY 都会终止，当前轮次会中断。任务保持打开；各槽位可继续原对话，或按简报重新启动。"
 "ui.everything_you_ve_archived_restore_anytime_or_delete_permanently" = "所有归档内容，可随时恢复或永久删除。"
 "ui.exit_unknown" = "退出状态未知"

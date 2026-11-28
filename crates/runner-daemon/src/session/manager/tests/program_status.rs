@@ -4959,3 +4959,136 @@ fn grok_permission_reject_without_transcript_path_discovers_updates_jsonl_and_se
         core.sessions.kill(&id).unwrap();
     }
 }
+
+#[test]
+fn trae_program_status_transitions_preserve_error_across_trailing_idle_and_filter_root_app() {
+    use crate::session::status::WaitReason;
+
+    let core = crate::test_support::test_core();
+    let id = "trae-program-status";
+    core.db
+        .get()
+        .unwrap()
+        .execute(
+            "INSERT INTO sessions(id, status, agent_runtime) VALUES (?1, 'running', 'trae')",
+            [id],
+        )
+        .unwrap();
+    install_test_session_handle(&core.sessions, id);
+    let events: Arc<dyn SessionEvents> = Arc::new(core.session_events());
+    let terminal = core
+        .sessions
+        .create_terminal(id, 80, 24, &core.db, &events)
+        .unwrap();
+    let state = core.sessions.session_state(id).unwrap();
+    state.lock().unwrap().terminal = Some(terminal);
+
+    let ingest = |payload: &str| {
+        core.sessions.ingest_output_chunk(
+            id,
+            None,
+            format!("\x1b]7501;{payload}\x07").as_bytes(),
+            events.as_ref(),
+        );
+    };
+    let clear_unread = || {
+        crate::repo::session_attention::mark_viewed(
+            &core.db.get().unwrap(),
+            id,
+            "2026-11-28T00:00:00Z",
+        )
+        .unwrap();
+        state
+            .lock()
+            .unwrap()
+            .model
+            .apply(SessionEvent::Viewed, crate::session::clock::state_now());
+    };
+
+    // 1. Working -> Blocked (permission/question/auth) -> Working -> Done records unread completion once.
+    ingest("state=working:app=traecli");
+    assert_eq!(
+        core.sessions.agent_status(id).observation.activity,
+        Activity::Working
+    );
+    assert_eq!(core.sessions.agent_status(id).unread_since, None);
+
+    for (kind, expected) in [
+        ("permission", WaitReason::Approval),
+        ("question", WaitReason::Answer),
+        ("auth", WaitReason::Unknown),
+    ] {
+        ingest(&format!(
+            "state=blocked:app=traecli:kind={kind}:msg=QWxsb3c/"
+        ));
+        let blocked = core.sessions.agent_status(id);
+        assert!(blocked.observation.needs_you(), "{kind}");
+        assert_eq!(
+            blocked.observation.interactions[0].reason, expected,
+            "{kind}"
+        );
+        assert_eq!(
+            core.sessions.delivery_readiness(id),
+            router::DeliveryReadiness::NeedsYou
+        );
+    }
+
+    // Foreign root/child records cannot clear waits or swallow TRAE CLI 2.0 completion.
+    ingest("state=idle:app=other");
+    assert!(core.sessions.agent_status(id).observation.needs_you());
+
+    ingest("state=working:app=traecli");
+    assert!(!core.sessions.agent_status(id).observation.needs_you());
+    ingest("state=blocked:id=subtask:app=other");
+    ingest("state=done:app=traecli");
+    let done = core.sessions.agent_status(id);
+    assert_eq!(done.observation.activity, Activity::Idle);
+    assert_eq!(done.observation.outcome, Some(TurnOutcome::Completed));
+    assert!(done.unread_since.is_some());
+    assert!(
+        crate::repo::session_attention::any_unread(&core.db.get().unwrap(), &[id.into()]).unwrap()
+    );
+    clear_unread();
+
+    // Keypress / TUI redraw emitting state=idle after Done does not re-trigger completion.
+    ingest("state=idle:app=traecli");
+    assert_eq!(core.sessions.agent_status(id).unread_since, None);
+
+    // 2. Working -> Error -> trailing Idle preserves Failed outcome & failed_since without unread.
+    ingest("state=working:app=traecli");
+    ingest("state=error:app=traecli");
+    let failed = core.sessions.agent_status(id);
+    assert_eq!(failed.observation.activity, Activity::Idle);
+    assert_eq!(failed.observation.outcome, Some(TurnOutcome::Failed));
+    assert!(failed.failed_since.is_some());
+    assert_eq!(failed.unread_since, None);
+
+    ingest("state=idle:app=traecli");
+    let after_trailing_idle = core.sessions.agent_status(id);
+    assert_eq!(after_trailing_idle.observation.activity, Activity::Idle);
+    assert_eq!(
+        after_trailing_idle.observation.outcome,
+        Some(TurnOutcome::Failed),
+        "TRAE CLI 2.0 trailing idle after error must preserve Failed"
+    );
+    assert!(after_trailing_idle.failed_since.is_some());
+    assert_eq!(after_trailing_idle.unread_since, None);
+
+    // 3. Working -> Idle (Esc cancel) lands in plain Idle without unread completion.
+    ingest("state=working:app=traecli");
+    assert_eq!(
+        core.sessions.agent_status(id).observation.activity,
+        Activity::Working
+    );
+    ingest("state=idle:app=traecli");
+    let cancelled = core.sessions.agent_status(id);
+    assert_eq!(cancelled.observation.activity, Activity::Idle);
+    assert_eq!(cancelled.observation.outcome, None);
+    assert_eq!(cancelled.failed_since, None);
+    assert_eq!(cancelled.unread_since, None);
+
+    // 4. Working -> Clear disarms without recording unread completion.
+    ingest("state=working:app=traecli");
+    ingest("state=clear");
+    assert_eq!(core.sessions.agent_status(id).unread_since, None);
+}

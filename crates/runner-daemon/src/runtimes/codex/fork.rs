@@ -16,20 +16,42 @@ pub(crate) fn materialize(
     plan: &router::runtime::ForkPlan,
     timeout: Duration,
 ) -> Result<String> {
+    let sessions_root = codex_fork_sessions_root(spec)?;
+    let extra_args: &[&str] = if spec
+        .env
+        .get(crate::runtimes::REMOTE_PLUGIN_ENV)
+        .is_some_and(|value| value == "false")
+    {
+        &["-c", "features.remote_plugin=false"]
+    } else {
+        &[]
+    };
+    materialize_with_extra_args(spec, plan, sessions_root, extra_args, timeout)
+}
+
+pub(crate) fn materialize_in(
+    spec: &SpawnSpec,
+    plan: &router::runtime::ForkPlan,
+    sessions_root: PathBuf,
+    timeout: Duration,
+) -> Result<String> {
+    materialize_with_extra_args(spec, plan, sessions_root, &[], timeout)
+}
+
+fn materialize_with_extra_args(
+    spec: &SpawnSpec,
+    plan: &router::runtime::ForkPlan,
+    sessions_root: PathBuf,
+    extra_args: &[&str],
+    timeout: Duration,
+) -> Result<String> {
     let router::runtime::ForkPlan::Headless { args, source_key } = plan else {
         return Err(Error::msg(
             "direct fork plan cannot run as a headless materializer",
         ));
     };
     let mut args = args.clone();
-    if spec
-        .env
-        .get(crate::runtimes::REMOTE_PLUGIN_ENV)
-        .is_some_and(|value| value == "false")
-    {
-        args.extend(["-c".into(), "features.remote_plugin=false".into()]);
-    }
-    let codex_sessions_root = codex_fork_sessions_root(spec)?;
+    args.extend(extra_args.iter().map(|arg| (*arg).to_owned()));
     let inherited_path = std::env::var("PATH").ok();
     let home = runner_core::app_paths::home_dir();
     let path = crate::session::launch::compose_path(
@@ -89,7 +111,7 @@ pub(crate) fn materialize(
         child,
         stdout,
         stderr,
-        codex_sessions_root,
+        sessions_root,
         source_key,
         timeout,
         #[cfg(windows)]

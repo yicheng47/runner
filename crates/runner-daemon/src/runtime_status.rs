@@ -724,7 +724,7 @@ mod tests {
                 (Runtime::Antigravity, "Antigravity CLI", "agy"),
                 (Runtime::Pi, "pi", "pi"),
                 (Runtime::Copilot, "GitHub Copilot CLI", "copilot"),
-                (Runtime::Trae, "TRAE CLI", "traecli"),
+                (Runtime::Trae, "TRAE CLI 2.0", "traecli"),
                 (Runtime::Cursor, "Cursor", "cursor-agent"),
                 (Runtime::Grok, "Grok", "grok"),
                 (Runtime::OpenCode, "OpenCode v2", "opencode"),

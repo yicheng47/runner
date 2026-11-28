@@ -44,8 +44,8 @@
     "channel": null,
     "package": null,
     "dist_tag": "latest",
-    "manifest": null,
-    "updatable": false
+    "manifest": "https://lf-cdn.trae.com.cn/obj/trae-com-cn/trae-cli/v2/public/stable/latest.json",
+    "updatable": true
   },
   {
     "runtime": "cursor",
@@ -124,8 +124,8 @@
     "channel": "latest",
     "package": null,
     "dist_tag": "latest",
-    "manifest": null,
-    "updatable": false
+    "manifest": "https://lf-cdn.trae.com.cn/obj/trae-com-cn/trae-cli/v2/public/stable/latest.json",
+    "updatable": true
   },
   {
     "runtime": "cursor",
@@ -204,8 +204,8 @@
     "channel": "stable",
     "package": null,
     "dist_tag": "latest",
-    "manifest": null,
-    "updatable": false
+    "manifest": "https://lf-cdn.trae.com.cn/obj/trae-com-cn/trae-cli/v2/public/stable/latest.json",
+    "updatable": true
   },
   {
     "runtime": "cursor",
@@ -284,8 +284,8 @@
     "channel": "unknown",
     "package": null,
     "dist_tag": "latest",
-    "manifest": null,
-    "updatable": false
+    "manifest": "https://lf-cdn.trae.com.cn/obj/trae-com-cn/trae-cli/v2/public/stable/latest.json",
+    "updatable": true
   },
   {
     "runtime": "cursor",

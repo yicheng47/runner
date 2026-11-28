@@ -2680,6 +2680,7 @@ fn codex_program_turn_confirmed_and_transcript_outcomes_cooperate_with_osc7501()
         (crate::model::Runtime::Pi, "pi", true),
         (crate::model::Runtime::Grok, "grok", true),
         (crate::model::Runtime::OpenCode, "opencode", true),
+        (crate::model::Runtime::Trae, "traecli", true),
     ] {
         let semantics = crate::runtimes::adapter(runtime).status_semantics();
         assert_eq!(

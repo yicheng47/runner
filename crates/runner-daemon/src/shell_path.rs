@@ -41,6 +41,8 @@ const CAPTURED_VARS: &[&str] = &[
     "GROK_HOME",
     "GROK_DEFAULT_MODEL",
     "CURSOR_CONFIG_DIR",
+    "TRAE_HOME",
+    "TRAECLI_HOME",
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
     "OPENCODE_CONFIG_CONTENT",
@@ -495,6 +497,8 @@ mod tests {
         let stdout = block("GROK_HOME", "/profile/grok")
             + &block("GROK_DEFAULT_MODEL", "shell-model")
             + &block("CURSOR_CONFIG_DIR", "/profile/cursor")
+            + &block("TRAE_HOME", "/profile/trae")
+            + &block("TRAECLI_HOME", "/profile/traecli")
             + &block("XDG_CONFIG_HOME", "/profile/xdg")
             + &block("XDG_DATA_HOME", "/profile/data")
             + &block("OPENCODE_CONFIG_CONTENT", "{\"permissions\":[]}")
@@ -504,6 +508,8 @@ mod tests {
             parsed.vars.get("CURSOR_CONFIG_DIR").unwrap(),
             "/profile/cursor"
         );
+        assert_eq!(parsed.vars.get("TRAE_HOME").unwrap(), "/profile/trae");
+        assert_eq!(parsed.vars.get("TRAECLI_HOME").unwrap(), "/profile/traecli");
         assert_eq!(parsed.vars.get("XDG_CONFIG_HOME").unwrap(), "/profile/xdg");
         assert_eq!(parsed.vars.get("XDG_DATA_HOME").unwrap(), "/profile/data");
         assert_eq!(

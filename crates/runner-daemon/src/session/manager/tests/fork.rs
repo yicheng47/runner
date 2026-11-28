@@ -529,7 +529,7 @@ fn fork_refuses_ineligible_source_rows() {
             ("fork-mission-source", "claude-code", Some(key.as_str())),
             ("fork-archived-source", "claude-code", Some(key.as_str())),
             ("fork-unkeyed-source", "claude-code", None),
-            ("fork-trae-source", "trae", Some(key.as_str())),
+            ("fork-copilot-source", "copilot", Some(key.as_str())),
             ("fork-shell-source", "shell", Some(key.as_str())),
         ] {
             let mut row = crate::repo::session::SessionRowDb::new_running(id.into());
@@ -537,7 +537,7 @@ fn fork_refuses_ineligible_source_rows() {
             row.started_at = Some(now);
             row.agent_runtime = Some(runtime.into());
             row.agent_command =
-                (!matches!(runtime, "trae" | "shell")).then(|| format!("{runtime}-custom"));
+                (!matches!(runtime, "copilot" | "shell")).then(|| format!("{runtime}-custom"));
             row.agent_session_key = agent_key.map(str::to_owned);
             if id == "fork-mission-source" {
                 row.mission_id = Some("fork-mission".into());
@@ -556,7 +556,7 @@ fn fork_refuses_ineligible_source_rows() {
         ("fork-mission-source", "only direct chats"),
         ("fork-archived-source", "is archived"),
         ("fork-unkeyed-source", "no captured agent session key"),
-        ("fork-trae-source", "does not support native fork"),
+        ("fork-copilot-source", "does not support native fork"),
         ("fork-shell-source", "does not support native fork"),
     ] {
         let error = mgr
@@ -681,4 +681,125 @@ fn codex_headless_fork_honors_catalog_switch() {
             "headless codex exec fork must not pass features.tui_workspace: {captured}"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn trae_direct_chat_fork_materializes_in_traecli_home_without_codex_flags() {
+    let pool = pool_with_schema();
+    let role_id = ulid::Ulid::new().to_string();
+    let source_id = ulid::Ulid::new().to_string();
+    let source_key = uuid::Uuid::new_v4().to_string();
+    let fork_key = uuid::Uuid::new_v4().to_string();
+    let now = Utc::now();
+    let (_materializer, command, capture_path, traecli_home) =
+        codex_fork_materializer(&source_key, &fork_key, true);
+    {
+        let conn = pool.get().unwrap();
+        let mut persisted_role = role(&command, &["--permission-mode", "bypass_permissions"]);
+        persisted_role.id = role_id.clone();
+        persisted_role.handle = "trae-forker".into();
+        persisted_role.runtime = "trae".into();
+        persisted_role.env.insert(
+            "TRAECLI_HOME".into(),
+            traecli_home.to_string_lossy().into_owned(),
+        );
+        persisted_role
+            .env
+            .insert("FORK_TEST_ENV".into(), "trae-env".into());
+        persisted_role
+            .env
+            .insert(crate::runtimes::REMOTE_PLUGIN_ENV.into(), "false".into());
+        persisted_role.working_dir = Some("/tmp".into());
+        persisted_role.system_prompt = Some("TRAE persona".into());
+        insert_role_row(&conn, &persisted_role);
+        let mut row = crate::repo::session::SessionRowDb::new_running(source_id.clone());
+        row.status = crate::model::SessionStatus::Stopped;
+        row.role_id = Some(role_id);
+        row.cwd = Some("/tmp".into());
+        row.started_at = Some(now);
+        row.agent_session_key = Some(source_key.clone());
+        row.agent_runtime = Some("trae".into());
+        row.agent_command = Some(command.clone());
+        row.launch_definition = Some(crate::session::launch_definition::from_effective(
+            &persisted_role,
+        ));
+        row.launch_definition.as_mut().unwrap().model = Some("trae-model".into());
+        row.launch_definition.as_mut().unwrap().effort = Some("high".into());
+        row.title = Some("TRAE CLI 2.0".into());
+        crate::test_support::insert_session_row(&conn, &row).unwrap();
+    }
+
+    let fake = fake_runtime();
+    let mgr = mgr_with_fake(None, Arc::clone(&fake));
+    let started = Instant::now();
+    let spawned = mgr
+        .spawn_fork(
+            &source_id,
+            Some("TRAE CLI 2.0 (fork)".into()),
+            None,
+            None,
+            Path::new("/tmp"),
+            Arc::clone(&pool),
+            capture(),
+        )
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "TRAE fork waited for materializer exit instead of the rollout file"
+    );
+
+    let materialize = std::fs::read_to_string(capture_path).unwrap();
+    assert!(materialize.contains(&format!("arg=exec\narg=fork\narg={source_key}\narg=--json")));
+    assert!(materialize.contains("arg=--json\narg=--skip-git-repo-check"));
+    assert!(materialize.contains("env=trae-env"));
+    assert!(materialize.contains("arg=This chat was forked from 'TRAE CLI 2.0'."));
+    assert!(
+        !materialize.contains("features.remote_plugin"),
+        "TRAE headless fork must not inherit Codex's REMOTE_PLUGIN_ENV flag: {materialize}"
+    );
+    assert!(!materialize.contains("arg=--permission-mode"));
+
+    let spec = fake.last_spawn_spec().expect("resume should spawn the TUI");
+    assert_eq!(&spec.args[..2], &["resume", fork_key.as_str()]);
+    assert!(!spec.args.contains(&"--permission-mode".to_string()));
+    assert!(mgr.rollout_capture_context(&spawned.id).is_none());
+    let fork = crate::repo::session::get_row(&pool.get().unwrap(), &spawned.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fork.agent_runtime.as_deref(), Some("trae"));
+    assert_eq!(fork.agent_session_key.as_deref(), Some(fork_key.as_str()));
+    mgr.kill(&spawned.id).unwrap();
+
+    // Also verify default $TRAE_HOME/cli/sessions resolution without explicit TRAECLI_HOME.
+    let source2 = uuid::Uuid::new_v4().to_string();
+    let fork2 = uuid::Uuid::new_v4().to_string();
+    let (_root2, command2, capture2, cli_dir) = codex_fork_materializer(&source2, &fork2, true);
+    let trae_home = cli_dir.parent().unwrap().join("trae-home-fallback");
+    std::fs::create_dir_all(&trae_home).unwrap();
+    std::fs::rename(&cli_dir, trae_home.join("cli")).unwrap();
+    // Rewrite script to write rollout into the moved $TRAE_HOME/cli/sessions path.
+    let moved_script = std::fs::read_to_string(&command2).unwrap().replace(
+        &cli_dir.display().to_string(),
+        &trae_home.join("cli").display().to_string(),
+    );
+    std::fs::write(&command2, moved_script).unwrap();
+    let spec2 = SpawnSpec {
+        command: command2,
+        agent_runtime: Some(Runtime::Trae),
+        env: BTreeMap::from([
+            ("TRAE_HOME".into(), trae_home.display().to_string()),
+            (crate::runtimes::REMOTE_PLUGIN_ENV.into(), "false".into()),
+        ]),
+        ..Default::default()
+    };
+    let plan2 = crate::runtimes::adapter(Runtime::Trae)
+        .fork_plan(&source2, "source")
+        .unwrap();
+    assert_eq!(
+        super::super::fork::run_headless_fork(&spec2, &plan2, Duration::from_secs(5)).unwrap(),
+        fork2
+    );
+    let captured2 = std::fs::read_to_string(capture2).unwrap();
+    assert!(!captured2.contains("features.remote_plugin"));
 }

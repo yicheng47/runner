@@ -611,6 +611,7 @@ pub trait RuntimeAdapter: Send + Sync {
         _cwd: Option<&Path>,
         _copilot_home: Option<&str>,
         _claude_config_dir: Option<&str>,
+        _env: &std::collections::BTreeMap<String, String>,
     ) -> crate::error::Result<()> {
         Ok(())
     }

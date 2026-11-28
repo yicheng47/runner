@@ -877,12 +877,12 @@ fn direct_entry_reports_native_fork_and_row_eligibility() {
         .unwrap()
     };
 
-    for runtime in ["claude-code", "codex", "pi"] {
+    for runtime in ["claude-code", "codex", "pi", "trae"] {
         let row = entry(runtime, true, false, false);
-        assert!(row.native_fork);
-        assert!(row.forkable);
+        assert!(row.native_fork, "{runtime}");
+        assert!(row.forkable, "{runtime}");
     }
-    for runtime in ["trae", "copilot", "antigravity"] {
+    for runtime in ["copilot", "antigravity"] {
         let row = entry(runtime, true, false, false);
         assert!(!row.native_fork, "{runtime}");
         assert!(!row.forkable, "{runtime}");

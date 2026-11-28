@@ -1339,26 +1339,35 @@ fn sidebar_fork_menu_target_exposes_enabled_and_disabled_single_chats() {
         Some("No session key captured yet".into())
     );
 
-    let trae_members = vec![direct_session("chat", "trae", SessionStatus::Running)];
+    let mut trae = direct_session("chat", "trae", SessionStatus::Running);
+    trae.native_fork = true;
+    trae.forkable = true;
+    trae.agent_session_key = Some("019fa1b9-a133-7841-b4dd-730d376ab1d1".into());
+    let trae_members = vec![trae];
     let trae_target = sidebar_fork_menu_target(&layout, &trae_members).unwrap();
-    assert!(trae_target.disabled);
+    assert!(!trae_target.disabled);
     assert_eq!(trae_target.reason, None);
-    let trae_entries = tab_menu_entries(
+
+    let copilot_members = vec![direct_session("chat", "copilot", SessionStatus::Running)];
+    let copilot_target = sidebar_fork_menu_target(&layout, &copilot_members).unwrap();
+    assert!(copilot_target.disabled);
+    assert_eq!(copilot_target.reason, None);
+    let copilot_entries = tab_menu_entries(
         "tab-1",
         false,
         false,
-        "Trae".into(),
+        "Copilot".into(),
         None,
         false,
-        Some(trae_target),
+        Some(copilot_target),
         false,
         vec!["chat".into()],
         vec!["chat".into()],
         None,
         &keymap::KeymapOverrides::new(),
     );
-    assert!(trae_entries[1].0.disabled);
-    assert_eq!(trae_entries[1].0.tooltip, None);
+    assert!(copilot_entries[1].0.disabled);
+    assert_eq!(copilot_entries[1].0.tooltip, None);
 
     for runtime in ["copilot", "antigravity"] {
         let members = vec![direct_session("chat", runtime, SessionStatus::Running)];

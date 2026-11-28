@@ -161,12 +161,14 @@ impl SessionManager {
         cwd: Option<&Path>,
         copilot_home: Option<&str>,
         claude_config_dir: Option<&str>,
+        env: &BTreeMap<String, String>,
     ) {
         let result = crate::runtimes::for_key(runtime_key).seed_trust(
             session_id,
             cwd,
             copilot_home,
             claude_config_dir,
+            env,
         );
         if let (Err(e), Some(cwd)) = (result, cwd) {
             log::warn!(
@@ -1062,6 +1064,58 @@ mod launch_preview_tests {
                 .join(" "),
             args.join(" ")
         );
+        for mission_flag in [false, true] {
+            let trae_preview = core.sessions.command_preview(
+                Runtime::Trae,
+                "traecli",
+                mission_flag,
+                &RuntimeLaunchOptions {
+                    bypass: true,
+                    remote_plugin_catalog: false,
+                    tui_workspace: false,
+                    status_hooks: false,
+                    custom_flags: String::new(),
+                },
+                root.path(),
+                BTreeMap::new(),
+            );
+            let trae_text = trae_preview
+                .lines
+                .iter()
+                .map(|line| line.command.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                trae_text.contains("-c check_for_update_on_startup=false"),
+                "{trae_text}"
+            );
+            assert!(
+                trae_text.contains(crate::runtimes::codex::CODEX_TERMINAL_TITLE),
+                "{trae_text}"
+            );
+            assert!(!trae_text.contains("hooks."), "{trae_text}");
+            assert!(!trae_text.contains("features.remote_plugin"), "{trae_text}");
+            assert!(!trae_text.contains("features.tui_workspace"), "{trae_text}");
+            let title_line = trae_preview
+                .lines
+                .iter()
+                .find(|line| line.command.contains("tui.terminal_title"))
+                .unwrap();
+            assert_eq!(
+                title_line.note,
+                runner_core::protocol::runtime::RuntimeCommandNote::NamesChat
+            );
+            assert_eq!(
+                trae_text.contains("--add-dir <mission folder>"),
+                mission_flag,
+                "{trae_text}"
+            );
+            assert_eq!(
+                trae_text.contains("--permission-mode bypass_permissions"),
+                mission_flag,
+                "{trae_text}"
+            );
+        }
 
         for mission in [false, true] {
             let agy_preview = core.sessions.command_preview(

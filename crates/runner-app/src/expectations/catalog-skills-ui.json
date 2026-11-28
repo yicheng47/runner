@@ -26,7 +26,7 @@
   },
   {
     "runtime": "trae",
-    "caption": "Every skill in ~/.trae/skills loads in every new TRAE CLI session; Runner does not toggle skills for TRAE. TRAE's per-skill switch is disable-model-invocation in the skill frontmatter. Click a row to read a skill, hover it to edit.",
+    "caption": "Every skill in TRAE CLI 2.0's skills folder (~/.trae/skills or $TRAE_HOME/skills) loads in every new TRAE CLI 2.0 session; Runner does not toggle skills for TRAE CLI 2.0. TRAE CLI 2.0's per-skill switch is disable-model-invocation in the skill frontmatter. Click a row to read a skill, hover it to edit.",
     "global_toggle": false
   },
   {

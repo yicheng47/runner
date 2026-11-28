@@ -257,6 +257,12 @@ fn catalog_at(paths: &BTreeMap<McpClientId, PathBuf>) -> McpCatalog {
     }
     McpCatalog {
         servers: entries.into_values().collect(),
+        client_paths: paths
+            .get(&McpClientId::Trae)
+            .cloned()
+            .into_iter()
+            .map(|path| (McpClientId::Trae, path))
+            .collect(),
     }
 }
 
@@ -630,6 +636,21 @@ fn splice_toml_entry(
 }
 
 fn write_entry_at(
+    path: &Path,
+    client: McpClientId,
+    name: &str,
+    entry: Option<NativeEntry>,
+    merge: bool,
+) -> Result<()> {
+    if client == McpClientId::Trae {
+        return crate::runtimes::codex::codex_trust::with_config_lock(|| {
+            write_entry_at_unlocked(path, client, name, entry, merge)
+        });
+    }
+    write_entry_at_unlocked(path, client, name, entry, merge)
+}
+
+fn write_entry_at_unlocked(
     path: &Path,
     client: McpClientId,
     name: &str,

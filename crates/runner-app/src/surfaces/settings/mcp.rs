@@ -33,6 +33,29 @@ fn registered_clients(entry: &McpServerEntry) -> Vec<McpClientId> {
         .collect()
 }
 
+fn resolved_config_path(
+    catalog: Option<&McpCatalog>,
+    home: Option<&std::path::Path>,
+    client: McpClientId,
+) -> Option<std::path::PathBuf> {
+    catalog
+        .and_then(|catalog| catalog.client_paths.get(&client).cloned())
+        .or_else(|| home.map(|home| client.config_path(home)))
+}
+
+fn display_config_file(
+    catalog: Option<&McpCatalog>,
+    home: Option<&std::path::Path>,
+    client: McpClientId,
+) -> String {
+    if let Some(path) = catalog.and_then(|catalog| catalog.client_paths.get(&client)) {
+        if home.is_none_or(|home| path != &client.config_path(home)) {
+            return path.display().to_string();
+        }
+    }
+    client.config_file().to_owned()
+}
+
 fn source_client(entry: &McpServerEntry) -> Option<McpClientId> {
     // Copy fallback priority is independent of the runtime menu order.
     let mut clients = McpClientId::all();
@@ -444,7 +467,11 @@ impl Render for McpPane {
                     })
                     .unwrap_or_else(|| client.config_file().to_owned())
             } else {
-                client.config_file().to_owned()
+                display_config_file(
+                    Some(catalog),
+                    self.app_store.read(cx).home_dir.as_deref(),
+                    client,
+                )
             };
             meta = Some(crate::i18n::tf(
                 "format.servers_off",
@@ -596,6 +623,8 @@ impl Render for McpPane {
 
 impl EventEmitter<SaveNotice> for McpDetail {}
 
+type RevealPath = Rc<dyn Fn(&std::path::Path, &mut gpui::App)>;
+
 pub(crate) struct McpDetail {
     account_id: Option<String>,
     app_store: Entity<AppStore>,
@@ -619,6 +648,7 @@ pub(crate) struct McpDetail {
     refresh_pending: bool,
     generation: u64,
     error: Option<String>,
+    reveal_path: RevealPath,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -661,6 +691,7 @@ impl McpDetail {
             refresh_pending: false,
             generation: 0,
             error: None,
+            reveal_path: Rc::new(|path, cx| cx.reveal_path(path)),
             _subscriptions: subscriptions,
         }
     }
@@ -947,9 +978,10 @@ impl McpDetail {
         let client = self.viewing;
         let text = self.editor.read(cx).text().to_owned();
         let also: Vec<_> = self.also.iter().copied().collect();
+        let home = self.app_store.read(cx).home_dir.as_deref();
         let files = std::iter::once(client)
             .chain(also.iter().copied())
-            .map(|c| c.config_file())
+            .map(|c| display_config_file(self.catalog.as_ref(), home, c))
             .collect::<Vec<_>>()
             .join(crate::i18n::text("ui.and"));
         let saved = crate::i18n::messagef(
@@ -1039,7 +1071,11 @@ impl McpDetail {
                         close_owner.update(cx, |this, cx| this.request_dismiss(window, cx))
                     }),
             );
-        let path = client.config_path(self.app_store.read(cx).home_dir.as_deref()?);
+        let home = self.app_store.read(cx).home_dir.as_deref();
+        let path = resolved_config_path(self.catalog.as_ref(), home, client)?;
+        let viewing_config_file = display_config_file(self.catalog.as_ref(), home, client);
+        let runtime_config_file = display_config_file(self.catalog.as_ref(), home, runtime);
+        let reveal_path = Rc::clone(&self.reveal_path);
         let description = match definition_for(entry, client) {
             Some(McpServerDefinition::Stdio { .. }) => crate::i18n::text("ui.the_agent_launches_this_command_and_communicates_with_the_server_over_standard_input_and_o"),
             Some(McpServerDefinition::Http { .. }) => crate::i18n::text("ui.the_agent_connects_to_this_server_over_http_using_the_configured_url_and_headers"),
@@ -1084,15 +1120,17 @@ impl McpDetail {
                             .text_color(theme::faint())
                             .child(format!(
                                 "{} → {}",
-                                client.config_file(),
+                                viewing_config_file,
                                 client.entry_key(&name)
                             )),
                     )
                     .child(
-                        Button::new("mcp-reveal", crate::i18n::text("ui.reveal_config"))
-                            .size(ButtonSize::Sm)
-                            .variant(ButtonVariant::Ghost)
-                            .on_press(move |_, cx| cx.reveal_path(&path)),
+                        div().debug_selector(|| "MCP_REVEAL".into()).child(
+                            Button::new("mcp-reveal", crate::i18n::text("ui.reveal_config"))
+                                .size(ButtonSize::Sm)
+                                .variant(ButtonVariant::Ghost)
+                                .on_press(move |_, cx| (reveal_path)(&path, cx)),
+                        ),
                     ),
             )
             .child(
@@ -1147,10 +1185,7 @@ impl McpDetail {
                                             "format.writes_only_in_applies_to_new_sessions",
                                             &[
                                                 ("entry", (runtime.entry_key(&name)).to_string()),
-                                                (
-                                                    "config_file",
-                                                    (runtime.config_file()).to_string(),
-                                                ),
+                                                ("config_file", runtime_config_file),
                                             ],
                                         )),
                                 )
@@ -1448,9 +1483,17 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     fn test_store(path: &std::path::Path, cx: &mut gpui::TestAppContext) -> Entity<AppStore> {
+        test_store_with_shell_env(path, BTreeMap::new(), cx)
+    }
+    fn test_store_with_shell_env(
+        path: &std::path::Path,
+        vars: BTreeMap<String, String>,
+        cx: &mut gpui::TestAppContext,
+    ) -> Entity<AppStore> {
         use runner_daemon::{db, session, shell_path};
         use std::sync::{Arc, RwLock};
-        let runtime_shell_env = Arc::new(RwLock::new(shell_path::LoginShellEnv::default()));
+        let runtime_shell_env =
+            Arc::new(RwLock::new(shell_path::LoginShellEnv { path: None, vars }));
         let runtime_discovery =
             Arc::new(RwLock::new(shell_path::DiscoveryState::startup(None, None)));
         let core = crate::test_support::core(
@@ -1524,6 +1567,7 @@ mod tests {
                 entry("github", true),
                 entry("runner", false),
             ],
+            client_paths: BTreeMap::new(),
         }
     }
 
@@ -1765,7 +1809,7 @@ mod tests {
             .definition = None;
         assert!(copy_hint(&unsupported, McpClientId::Trae)
             .unwrap()
-            .contains("TRAE CLI's CLI"));
+            .contains("TRAE CLI 2.0's CLI"));
         assert!(copy_hint(&unsupported, McpClientId::ClaudeCode).is_none());
 
         let mut http = entry("web", false);
@@ -2115,5 +2159,128 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn overridden_trae_home_uses_daemon_resolved_path_for_display_reveal_and_save() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let custom_trae = temp.path().join("custom-trae");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&custom_trae).unwrap();
+        let custom_config = custom_trae.join("traecli.toml");
+        std::fs::write(
+            &custom_config,
+            "[mcp_servers.docs]\ncommand = \"docs-mcp\"\nargs = []\n",
+        )
+        .unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let store = test_store_with_shell_env(
+            temp.path(),
+            BTreeMap::from([(
+                "TRAE_HOME".into(),
+                custom_trae.to_string_lossy().into_owned(),
+            )]),
+            &mut cx,
+        );
+        let host = cx.add_window(|_, cx| Host(cx.new(|cx| McpPane::new(store.clone(), cx))));
+        let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(gpui::size(px(900.), px(700.)));
+
+        let revealed = Rc::new(std::cell::RefCell::new(Vec::<std::path::PathBuf>::new()));
+        let notices = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let revealed_capture = Rc::clone(&revealed);
+        let notices_capture = Rc::clone(&notices);
+        let _sub = host
+            .update(&mut visual, |host, _, cx| {
+                let detail = host.0.read(cx).detail.clone();
+                detail.update(cx, |detail, _| {
+                    detail.reveal_path = Rc::new(move |path, _| {
+                        revealed_capture.borrow_mut().push(path.to_path_buf());
+                    });
+                });
+                let sub = cx.subscribe(&detail, move |_, _, notice: &SaveNotice, _| {
+                    notices_capture
+                        .borrow_mut()
+                        .push(notice.message.resolve().to_string());
+                });
+                host.0.update(cx, |pane, cx| {
+                    pane.scope(runner_core::Runtime::Trae, cx);
+                    pane.refresh(cx);
+                });
+                sub
+            })
+            .unwrap();
+        visual.run_until_parked();
+
+        let custom_display = custom_config.display().to_string();
+        host.update(&mut visual, |host, window, cx| {
+            let detail = host.0.read(cx).detail.clone();
+            detail.update(cx, |detail, cx| {
+                let catalog = detail.catalog.as_ref().expect("catalog loaded");
+                assert_eq!(
+                    catalog.client_paths,
+                    BTreeMap::from([(McpClientId::Trae, custom_config.clone())])
+                );
+                assert_eq!(
+                    resolved_config_path(Some(catalog), Some(&home), McpClientId::Trae),
+                    Some(custom_config.clone())
+                );
+                assert_eq!(
+                    display_config_file(Some(catalog), Some(&home), McpClientId::Trae),
+                    custom_display
+                );
+                assert_eq!(
+                    display_config_file(Some(catalog), Some(&home), McpClientId::Codex),
+                    "~/.codex/config.toml"
+                );
+                detail.open(McpClientId::Trae, "docs", window, cx);
+            });
+        })
+        .unwrap();
+        visual.run_until_parked();
+
+        let reveal_bounds = visual
+            .debug_bounds("MCP_REVEAL")
+            .expect("Reveal Config button rendered");
+        visual.simulate_click(reveal_bounds.center(), gpui::Modifiers::none());
+        visual.run_until_parked();
+        assert_eq!(
+            revealed.borrow().as_slice(),
+            std::slice::from_ref(&custom_config)
+        );
+
+        host.update(&mut visual, |host, window, cx| {
+            let detail = host.0.read(cx).detail.clone();
+            detail.update(cx, |detail, cx| {
+                detail.edit(window, cx);
+                detail.editor.update(cx, |editor, cx| {
+                    editor.reset(
+                        "[mcp_servers.docs]\ncommand = \"docs-mcp-v2\"\nargs = []\n",
+                        cx,
+                    );
+                });
+                detail.save(cx);
+            });
+        })
+        .unwrap();
+        visual.run_until_parked();
+
+        let saved_notices = notices.borrow();
+        assert_eq!(saved_notices.len(), 1, "{saved_notices:?}");
+        assert!(
+            saved_notices[0].contains(&custom_display),
+            "save toast should name the overridden TRAE_HOME config: {:?}",
+            saved_notices[0]
+        );
+        assert!(
+            !saved_notices[0].contains("~/.trae/traecli.toml"),
+            "save toast should not fall back to ~/.trae/traecli.toml: {:?}",
+            saved_notices[0]
+        );
+        let written = std::fs::read_to_string(&custom_config).unwrap();
+        assert!(written.contains("docs-mcp-v2"), "{written}");
+        assert!(!home.join(".trae/traecli.toml").exists());
     }
 }

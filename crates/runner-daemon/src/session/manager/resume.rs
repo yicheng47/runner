@@ -606,6 +606,7 @@ impl SessionManager {
             spec.cwd.as_deref(),
             role.env.get("COPILOT_HOME").map(String::as_str),
             crate::runtimes::claude_code::spawned_config_dir(&spec.env),
+            &spec.env,
         );
         let starts_trusted = crate::runtimes::for_key(&role.runtime).starts_trusted(
             spec.cwd.as_deref(),

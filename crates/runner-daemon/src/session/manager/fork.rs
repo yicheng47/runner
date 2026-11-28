@@ -304,6 +304,7 @@ impl SessionManager {
                     spec.cwd.as_deref(),
                     role.env.get("COPILOT_HOME").map(String::as_str),
                     crate::runtimes::claude_code::spawned_config_dir(&spec.env),
+                    &spec.env,
                 );
                 let direct_spawn_started_at = Instant::now();
                 let spawning = self.shutdown.read().unwrap();
@@ -459,6 +460,7 @@ impl SessionManager {
                     spec.cwd.as_deref(),
                     role.env.get("COPILOT_HOME").map(String::as_str),
                     crate::runtimes::claude_code::spawned_config_dir(&spec.env),
+                    &spec.env,
                 );
                 let materialize_started_at = Instant::now();
                 let fork_key = match run_headless_fork(&spec, &headless, FORK_MATERIALIZE_TIMEOUT) {

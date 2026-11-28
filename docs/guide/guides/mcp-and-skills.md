@@ -21,7 +21,7 @@ Runner writes only the named server entry. Enabling a server for an agent can co
 | Claude Code | `~/.claude.json` |
 | Antigravity CLI | `~/.gemini/config/mcp_config.json` |
 | GitHub Copilot CLI | `~/.copilot/mcp-config.json` |
-| TRAE CLI | `~/.trae/traecli.toml` |
+| TRAE CLI 2.0 | `~/.trae/traecli.toml` |
 | Grok | `~/.grok/config.toml` |
 | OpenCode v2 | `~/.config/opencode/opencode.jsonc` |
 

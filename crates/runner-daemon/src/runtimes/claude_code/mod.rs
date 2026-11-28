@@ -345,6 +345,7 @@ impl RuntimeAdapter for ClaudeCode {
         cwd: Option<&Path>,
         _copilot_home: Option<&str>,
         claude_config_dir: Option<&str>,
+        _env: &std::collections::BTreeMap<String, String>,
     ) -> crate::error::Result<()> {
         if let Some(cwd) = trust_cwd(session_id, Runtime::ClaudeCode, cwd) {
             trust::seed_project_trust(cwd, claude_config_dir)?;

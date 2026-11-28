@@ -1766,9 +1766,9 @@
         "RUNNER_CREW_ID": "c",
         "RUNNER_EVENT_LOG": "<TMP>/events.ndjson",
         "RUNNER_HANDLE": "tester",
-        "RUNNER_MISSION_ID": "<ID2>",
-        "RUNNER_SESSION_CLI": "<TMP>/missions/<ID2>/shims/tester/bin/runner",
-        "RUNNER_SESSION_ID": "<ID1>",
+        "RUNNER_MISSION_ID": "<ID1>",
+        "RUNNER_SESSION_CLI": "<TMP>/missions/<ID1>/shims/tester/bin/runner",
+        "RUNNER_SESSION_ID": "<ID2>",
         "TERM": "xterm-256color"
       },
       "codex_pending_turn": null,
@@ -1780,7 +1780,7 @@
       },
       "rollout": {
         "sessions_root": "<HOME>/.trae/cli/sessions",
-        "prompt_marker": "<!-- runner-codex-session-key-capture:<ID1> -->"
+        "prompt_marker": "<!-- runner-codex-session-key-capture:<ID2> -->"
       }
     }
   },
@@ -1798,9 +1798,9 @@
         "RUNNER_CREW_ID": "c",
         "RUNNER_EVENT_LOG": "<TMP>/events.ndjson",
         "RUNNER_HANDLE": "tester",
-        "RUNNER_MISSION_ID": "<ID2>",
-        "RUNNER_SESSION_CLI": "<TMP>/missions/<ID2>/shims/tester/bin/runner",
-        "RUNNER_SESSION_ID": "<ID1>",
+        "RUNNER_MISSION_ID": "<ID1>",
+        "RUNNER_SESSION_CLI": "<TMP>/missions/<ID1>/shims/tester/bin/runner",
+        "RUNNER_SESSION_ID": "<ID2>",
         "TERM": "xterm-256color"
       },
       "codex_pending_turn": null,
@@ -1812,7 +1812,7 @@
       },
       "rollout": {
         "sessions_root": "<HOME>/.trae/cli/sessions",
-        "prompt_marker": "<!-- runner-codex-session-key-capture:<ID1> -->"
+        "prompt_marker": "<!-- runner-codex-session-key-capture:<ID2> -->"
       }
     }
   },

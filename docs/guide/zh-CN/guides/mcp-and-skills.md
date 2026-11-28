@@ -21,7 +21,7 @@ Runner 只写入指定名称的服务器条目。为智能体启用服务器时�
 | Claude Code | `~/.claude.json` |
 | Antigravity CLI | `~/.gemini/config/mcp_config.json` |
 | GitHub Copilot CLI | `~/.copilot/mcp-config.json` |
-| TRAE CLI | `~/.trae/traecli.toml` |
+| TRAE CLI 2.0 | `~/.trae/traecli.toml` |
 | Grok | `~/.grok/config.toml` |
 | OpenCode v2 | `~/.config/opencode/opencode.jsonc` |
 

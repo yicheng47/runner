@@ -10,7 +10,7 @@ const OPENING_LINES: usize = 200;
 
 /// Codex compresses older rollouts to `.jsonl.zst` and still resumes them,
 /// so both count; an unreadable or absent sessions root proves nothing.
-pub(super) fn conversation_exists(home: &Path, key: &str) -> Option<bool> {
+pub(crate) fn conversation_exists(home: &Path, key: &str) -> Option<bool> {
     let key = uuid::Uuid::parse_str(key).ok()?.hyphenated().to_string();
     let suffixes = [format!("-{key}.jsonl"), format!("-{key}.jsonl.zst")];
     if find_rollout(&home.join("sessions"), &suffixes, ROLLOUT_DEPTH).ok()? {

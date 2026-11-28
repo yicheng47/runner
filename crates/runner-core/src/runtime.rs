@@ -74,7 +74,7 @@ impl Runtime {
             Self::Antigravity => "Antigravity CLI",
             Self::Pi => "pi",
             Self::Copilot => "GitHub Copilot CLI",
-            Self::Trae => "TRAE CLI",
+            Self::Trae => "TRAE CLI 2.0",
             Self::Cursor => "Cursor",
             Self::Grok => "Grok",
             Self::OpenCode => "OpenCode v2",
@@ -231,5 +231,52 @@ mod tests {
         assert_eq!(client.key(), "opencode");
         assert_eq!(client.label(), "OpenCode v2");
         assert_eq!(serde_json::to_string(&client).unwrap(), "\"OpenCode\"");
+    }
+
+    #[test]
+    fn trae_cli_2_display_and_catalog_metadata_keep_wire_ids_intact() {
+        assert_eq!(Runtime::Trae.display_name(), "TRAE CLI 2.0");
+        assert_eq!(Runtime::Trae.key(), "trae");
+        assert_eq!(Runtime::Trae.command(), Some("traecli"));
+        assert_eq!(Runtime::Trae.managed_skill_root(), Some(".trae/skills"));
+        let catalog = crate::protocol::runtime_metadata::trae::catalog().unwrap();
+        assert_eq!(catalog.display_name, "TRAE CLI 2.0");
+        assert_eq!(
+            catalog.description,
+            "ByteDance TRAE CLI 2.0 (Enterprise Flagship)"
+        );
+        assert_eq!(
+            catalog.install_url,
+            "https://docs.trae.cn/cli/get-started-with-trae-cli-2"
+        );
+        assert!(!catalog.default_enabled);
+        assert_eq!(catalog.min_version, Some("0.217.0"));
+        assert_eq!(catalog.update_args, &["update"]);
+        assert_eq!(catalog.npm_package, None);
+        assert!(catalog.native_fork);
+        assert_eq!(
+            crate::protocol::runtime_metadata::withhold_below_version(Runtime::Trae),
+            None
+        );
+        assert!(
+            crate::protocol::runtime_metadata::runtime_updatable_for_version(
+                Runtime::Trae,
+                Some("0.200.19")
+            )
+        );
+        assert!(
+            crate::protocol::runtime_metadata::runtime_updatable_for_version(
+                Runtime::Trae,
+                Some("0.217.0")
+            )
+        );
+        assert_eq!(
+            crate::protocol::runtime::npm_install_command(Runtime::Trae),
+            None
+        );
+        let client = crate::protocol::McpClientId::Trae;
+        assert_eq!(client.key(), "trae");
+        assert_eq!(client.label(), "TRAE CLI 2.0");
+        assert_eq!(serde_json::to_string(&client).unwrap(), "\"Trae\"");
     }
 }
