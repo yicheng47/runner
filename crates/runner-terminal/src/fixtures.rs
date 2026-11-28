@@ -72,10 +72,14 @@ impl Fixture {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let raw =
             fs::read_to_string(path).with_context(|| format!("read fixture {}", path.display()))?;
+        Self::parse(&raw, &path.display().to_string())
+    }
+
+    pub fn parse(raw: &str, label: &str) -> anyhow::Result<Self> {
         let mut lines = raw.lines().filter(|l| !l.trim().is_empty());
         let header_line = match lines.next() {
             Some(l) => l,
-            None => bail!("fixture {} is empty", path.display()),
+            None => bail!("fixture {label} is empty"),
         };
         let header: FixtureHeader =
             serde_json::from_str(header_line).context("parse fixture header")?;
