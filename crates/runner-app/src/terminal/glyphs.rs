@@ -99,6 +99,7 @@ impl Rect {
 pub(crate) struct ProceduralCell {
     glyph: Glyph,
     bounds: Bounds<Pixels>,
+    cell_width: Pixels,
     foreground: Hsla,
     background: Hsla,
     font_size: Pixels,
@@ -108,6 +109,7 @@ impl ProceduralCell {
     pub(crate) fn new(
         character: char,
         bounds: Bounds<Pixels>,
+        cell_width: Pixels,
         foreground: Hsla,
         background: Hsla,
         font_size: Pixels,
@@ -115,6 +117,7 @@ impl ProceduralCell {
         Some(Self {
             glyph: glyph(character)?,
             bounds,
+            cell_width,
             foreground,
             background,
             font_size,
@@ -192,6 +195,7 @@ fn snap(value: f32, scale_factor: f32) -> f32 {
 
 fn paint_part(part: Part, cell: &ProceduralCell, scale_factor: f32, window: &mut Window) {
     let cell_area = Rect::from(cell.bounds);
+    let cell_width = f32::from(cell.cell_width);
     match part {
         Part::Octants(rects) => {
             for rect in rects {
@@ -215,6 +219,7 @@ fn paint_part(part: Part, cell: &ProceduralCell, scale_factor: f32, window: &mut
                     Draw::Fill,
                     0.,
                     cell_area,
+                    cell_width,
                     0.,
                     0.,
                     false,
@@ -242,6 +247,7 @@ fn paint_part(part: Part, cell: &ProceduralCell, scale_factor: f32, window: &mut
                 draw,
                 width,
                 area,
+                cell_width,
                 left_padding * padding_unit,
                 right_padding * padding_unit,
                 snap,
@@ -266,6 +272,7 @@ fn paint_part(part: Part, cell: &ProceduralCell, scale_factor: f32, window: &mut
                 draw,
                 width,
                 area,
+                cell_width,
                 0.,
                 0.,
                 true,
@@ -286,6 +293,7 @@ fn paint_part(part: Part, cell: &ProceduralCell, scale_factor: f32, window: &mut
                 draw,
                 width,
                 area,
+                cell_width,
                 0.,
                 0.,
                 false,
@@ -378,6 +386,96 @@ fn paint_braille(pattern: u8, area: Rect, color: Hsla, window: &mut Window) {
     }
 }
 
+fn snapped_stroke_device_pixels(stroke_width: f32, scale_factor: f32) -> f32 {
+    if stroke_width <= 0. {
+        0.
+    } else {
+        (stroke_width * scale_factor).round().max(1.)
+    }
+}
+
+fn bounds_from_device_pixels(
+    left_dp: f32,
+    top_dp: f32,
+    right_dp: f32,
+    bottom_dp: f32,
+    scale_factor: f32,
+) -> Bounds<Pixels> {
+    Bounds::from_corners(
+        point(px(left_dp / scale_factor), px(top_dp / scale_factor)),
+        point(px(right_dp / scale_factor), px(bottom_dp / scale_factor)),
+    )
+}
+
+#[derive(Clone, Copy)]
+struct AxisBounds {
+    start_dp: f32,
+    end_dp: f32,
+}
+
+impl AxisBounds {
+    fn from_logical(start: f32, end: f32, scale_factor: f32) -> Self {
+        Self {
+            start_dp: (start * scale_factor).round(),
+            end_dp: (end * scale_factor).round(),
+        }
+    }
+
+    fn extent_dp(self) -> f32 {
+        self.end_dp - self.start_dp
+    }
+
+    fn stroke_span_dp(self, value: f32, stroke_dp: f32) -> (f32, f32) {
+        let anchor = (value * self.extent_dp()).floor();
+        let min_dp = self.start_dp + anchor - (stroke_dp / 2.).floor();
+        (min_dp, min_dp + stroke_dp)
+    }
+
+    fn endpoint_dp(self, value: f32) -> f32 {
+        if value == 0. {
+            self.start_dp
+        } else if value == 1. {
+            self.end_dp
+        } else {
+            let extent = self.extent_dp();
+            let raw = (value * extent).clamp(0., extent);
+            self.start_dp + raw.floor()
+        }
+    }
+
+    fn snapped_center_dp(self, value: f32, stroke_dp: f32, clamp_to_cell: bool) -> f32 {
+        if value == 0. {
+            return self.start_dp;
+        }
+        if value == 1. {
+            return self.end_dp;
+        }
+        let extent = self.extent_dp();
+        let raw = if clamp_to_cell {
+            (value * extent).clamp(0., extent)
+        } else {
+            value * extent
+        };
+        let center = if stroke_dp > 0. {
+            let min_rel = raw.floor() - (stroke_dp / 2.).floor();
+            self.start_dp + min_rel + stroke_dp / 2.
+        } else {
+            self.start_dp + raw.floor()
+        };
+        if clamp_to_cell {
+            center.clamp(self.start_dp, self.end_dp)
+        } else {
+            center
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AxisDirection {
+    Horizontal,
+    Vertical,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_path(
     data: &'static str,
@@ -385,6 +483,7 @@ fn paint_path(
     draw: Draw,
     stroke_width: f32,
     area: Rect,
+    cell_width: f32,
     left_padding: f32,
     right_padding: f32,
     snap_coordinates: bool,
@@ -392,32 +491,44 @@ fn paint_path(
     scale_factor: f32,
     window: &mut Window,
 ) {
+    let stroke_dp = if draw == Draw::Stroke {
+        snapped_stroke_device_pixels(stroke_width, scale_factor)
+    } else {
+        0.
+    };
     let transform = PathTransform {
         area,
         left_padding,
         right_padding,
         snap_coordinates,
+        clamp_snapped: dynamic.is_some(),
+        stroke_dp,
         scale_factor,
     };
     if draw == Draw::Stroke
-        && try_paint_axis_aligned_stroke(
+        && for_each_axis_aligned_stroke_quad(
             data,
             dynamic,
             area,
+            cell_width,
             transform,
-            stroke_width,
-            color,
-            window,
+            stroke_dp,
+            |bounds| window.paint_quad(fill(bounds, color)),
         )
     {
         return;
     }
+    let builder_stroke_width = if snap_coordinates && stroke_dp > 0. {
+        stroke_dp / scale_factor
+    } else {
+        stroke_width
+    };
     let mut builder = match draw {
         Draw::Fill => PathBuilder::fill(),
-        Draw::Stroke => PathBuilder::stroke(px(stroke_width)),
+        Draw::Stroke => PathBuilder::stroke(px(builder_stroke_width)),
     };
     let mut state = PathState::default();
-    for_each_resolved_token(data, dynamic, area, |command, values| {
+    for_each_resolved_token(data, dynamic, area, cell_width, |command, values| {
         emit_command(&mut builder, &mut state, command, values, transform);
     });
     if let Ok(path) = builder.build() {
@@ -429,6 +540,7 @@ fn for_each_resolved_token(
     data: &'static str,
     dynamic: Option<(&'static str, &'static str)>,
     area: Rect,
+    cell_width: f32,
     mut callback: impl FnMut(u8, &[f32]),
 ) {
     let mut base_tokens = data.split_ascii_whitespace();
@@ -438,7 +550,7 @@ fn for_each_resolved_token(
     let yp = if area.height() == 0. {
         0.
     } else {
-        0.15 * area.width() / area.height()
+        0.15 * cell_width / area.height()
     };
 
     for token in &mut base_tokens {
@@ -469,121 +581,183 @@ fn for_each_resolved_token(
         .is_none_or(|tokens| tokens.next().is_none()));
 }
 
-fn try_paint_axis_aligned_stroke(
+fn for_each_axis_aligned_stroke_quad(
     data: &'static str,
     dynamic: Option<(&'static str, &'static str)>,
     area: Rect,
+    cell_width: f32,
     transform: PathTransform,
-    stroke_width: f32,
-    color: Hsla,
-    window: &mut Window,
+    stroke_dp: f32,
+    mut emit: impl FnMut(Bounds<Pixels>),
 ) -> bool {
-    let mut current = point(px(0.), px(0.));
+    let mut current = (0.0_f32, 0.0_f32);
     let mut valid = true;
-    for_each_resolved_token(data, dynamic, area, |command, values| match command {
-        b'M' => current = point(transform.x(values[0]), transform.y(values[1])),
-        b'L' => {
-            let to = point(transform.x(values[0]), transform.y(values[1]));
-            valid &= current.x == to.x || current.y == to.y;
-            current = to;
-        }
-        b'H' => current.x = transform.x(values[0]),
-        b'V' => current.y = transform.y(values[0]),
-        _ => valid = false,
-    });
+    for_each_resolved_token(
+        data,
+        dynamic,
+        area,
+        cell_width,
+        |command, values| match command {
+            b'M' => current = (values[0], values[1]),
+            b'L' => {
+                let to = (values[0], values[1]);
+                valid &= current.0 == to.0 || current.1 == to.1;
+                current = to;
+            }
+            b'H' => current.0 = values[0],
+            b'V' => current.1 = values[0],
+            _ => valid = false,
+        },
+    );
     if !valid {
         return false;
     }
+    if stroke_dp <= 0. {
+        return true;
+    }
 
-    current = point(px(0.), px(0.));
-    let mut has_drawn_segment = false;
-    for_each_resolved_token(data, dynamic, area, |command, values| match command {
-        b'M' => {
-            current = point(transform.x(values[0]), transform.y(values[1]));
-            has_drawn_segment = false;
-        }
-        b'L' => {
-            let to = point(transform.x(values[0]), transform.y(values[1]));
-            paint_axis_step(
-                &mut current,
-                to,
-                &mut has_drawn_segment,
-                stroke_width,
-                color,
-                window,
-            );
-        }
-        b'H' => {
-            let to = point(transform.x(values[0]), current.y);
-            paint_axis_step(
-                &mut current,
-                to,
-                &mut has_drawn_segment,
-                stroke_width,
-                color,
-                window,
-            );
-        }
-        b'V' => {
-            let to = point(current.x, transform.y(values[0]));
-            paint_axis_step(
-                &mut current,
-                to,
-                &mut has_drawn_segment,
-                stroke_width,
-                color,
-                window,
-            );
-        }
-        _ => unreachable!(),
-    });
+    let x_axis = transform.x_axis();
+    let y_axis = transform.y_axis();
+    current = (0.0_f32, 0.0_f32);
+    let mut last_direction: Option<AxisDirection> = None;
+    for_each_resolved_token(
+        data,
+        dynamic,
+        area,
+        cell_width,
+        |command, values| match command {
+            b'M' => {
+                current = (values[0], values[1]);
+                last_direction = None;
+            }
+            b'L' => {
+                let to = (values[0], values[1]);
+                emit_axis_step(
+                    &mut current,
+                    to,
+                    &mut last_direction,
+                    x_axis,
+                    y_axis,
+                    stroke_dp,
+                    transform.scale_factor,
+                    &mut emit,
+                );
+            }
+            b'H' => {
+                let to = (values[0], current.1);
+                emit_axis_step(
+                    &mut current,
+                    to,
+                    &mut last_direction,
+                    x_axis,
+                    y_axis,
+                    stroke_dp,
+                    transform.scale_factor,
+                    &mut emit,
+                );
+            }
+            b'V' => {
+                let to = (current.0, values[0]);
+                emit_axis_step(
+                    &mut current,
+                    to,
+                    &mut last_direction,
+                    x_axis,
+                    y_axis,
+                    stroke_dp,
+                    transform.scale_factor,
+                    &mut emit,
+                );
+            }
+            _ => unreachable!(),
+        },
+    );
     true
 }
 
-fn paint_axis_step(
-    current: &mut Point<Pixels>,
-    to: Point<Pixels>,
-    has_drawn_segment: &mut bool,
-    stroke_width: f32,
-    color: Hsla,
-    window: &mut Window,
+#[allow(clippy::too_many_arguments)]
+fn emit_axis_step(
+    current: &mut (f32, f32),
+    to: (f32, f32),
+    last_direction: &mut Option<AxisDirection>,
+    x_axis: AxisBounds,
+    y_axis: AxisBounds,
+    stroke_dp: f32,
+    scale_factor: f32,
+    emit: &mut impl FnMut(Bounds<Pixels>),
 ) {
-    if *has_drawn_segment {
-        window.paint_quad(fill(miter_join_bounds(*current, stroke_width), color));
+    if *current == to {
+        return;
     }
-    paint_axis_segment(*current, to, stroke_width, color, window);
-    *has_drawn_segment = *current != to;
+    let direction = if current.1 == to.1 {
+        AxisDirection::Horizontal
+    } else {
+        AxisDirection::Vertical
+    };
+    if last_direction.is_some_and(|previous| previous != direction) {
+        emit(miter_join_bounds(
+            x_axis,
+            y_axis,
+            *current,
+            stroke_dp,
+            scale_factor,
+        ));
+    }
+    emit(axis_segment_bounds(
+        *current,
+        to,
+        x_axis,
+        y_axis,
+        stroke_dp,
+        scale_factor,
+    ));
+    *last_direction = Some(direction);
     *current = to;
 }
 
-fn miter_join_bounds(center: Point<Pixels>, stroke_width: f32) -> Bounds<Pixels> {
-    let half = px(stroke_width / 2.);
-    Bounds::from_corners(
-        point(center.x - half, center.y - half),
-        point(center.x + half, center.y + half),
-    )
+fn miter_join_bounds(
+    x_axis: AxisBounds,
+    y_axis: AxisBounds,
+    corner: (f32, f32),
+    stroke_dp: f32,
+    scale_factor: f32,
+) -> Bounds<Pixels> {
+    let (left_dp, right_dp) = x_axis.stroke_span_dp(corner.0, stroke_dp);
+    let (top_dp, bottom_dp) = y_axis.stroke_span_dp(corner.1, stroke_dp);
+    bounds_from_device_pixels(left_dp, top_dp, right_dp, bottom_dp, scale_factor)
 }
 
-fn paint_axis_segment(
-    from: Point<Pixels>,
-    to: Point<Pixels>,
-    stroke_width: f32,
-    color: Hsla,
-    window: &mut Window,
-) {
-    let half = px(stroke_width / 2.);
-    let bounds = if from.y == to.y {
-        Bounds::from_corners(
-            point(from.x.min(to.x), from.y - half),
-            point(from.x.max(to.x), from.y + half),
+fn axis_segment_bounds(
+    from: (f32, f32),
+    to: (f32, f32),
+    x_axis: AxisBounds,
+    y_axis: AxisBounds,
+    stroke_dp: f32,
+    scale_factor: f32,
+) -> Bounds<Pixels> {
+    if from.1 == to.1 {
+        let start_x = x_axis.endpoint_dp(from.0);
+        let end_x = x_axis.endpoint_dp(to.0);
+        let (top_dp, bottom_dp) = y_axis.stroke_span_dp(from.1, stroke_dp);
+        bounds_from_device_pixels(
+            start_x.min(end_x),
+            top_dp,
+            start_x.max(end_x),
+            bottom_dp,
+            scale_factor,
         )
     } else {
-        Bounds::from_corners(
-            point(from.x - half, from.y.min(to.y)),
-            point(from.x + half, from.y.max(to.y)),
+        let (left_dp, right_dp) = x_axis.stroke_span_dp(from.0, stroke_dp);
+        let start_y = y_axis.endpoint_dp(from.1);
+        let end_y = y_axis.endpoint_dp(to.1);
+        bounds_from_device_pixels(
+            left_dp,
+            start_y.min(end_y),
+            right_dp,
+            start_y.max(end_y),
+            scale_factor,
         )
-    };
-    window.paint_quad(fill(bounds, color));
+    }
 }
 
 fn parse_token(token: &str, values: &mut [f32; 7]) -> (u8, usize) {
@@ -607,28 +781,43 @@ struct PathTransform {
     left_padding: f32,
     right_padding: f32,
     snap_coordinates: bool,
+    clamp_snapped: bool,
+    stroke_dp: f32,
     scale_factor: f32,
 }
 
 impl PathTransform {
+    fn x_axis(self) -> AxisBounds {
+        AxisBounds::from_logical(
+            self.area.left + self.left_padding,
+            self.area.right - self.right_padding,
+            self.scale_factor,
+        )
+    }
+
+    fn y_axis(self) -> AxisBounds {
+        AxisBounds::from_logical(self.area.top, self.area.bottom, self.scale_factor)
+    }
+
     fn x(self, value: f32) -> Pixels {
+        if self.snap_coordinates {
+            return px(self
+                .x_axis()
+                .snapped_center_dp(value, self.stroke_dp, self.clamp_snapped)
+                / self.scale_factor);
+        }
         let width = self.area.width() - self.left_padding - self.right_padding;
-        let relative = self.axis(value, width);
-        px(self.area.left + self.left_padding + relative)
+        px(self.area.left + self.left_padding + value * width)
     }
 
     fn y(self, value: f32) -> Pixels {
-        px(self.area.top + self.axis(value, self.area.height()))
-    }
-
-    fn axis(self, value: f32, extent: f32) -> f32 {
-        let value = value * extent;
-        if !self.snap_coordinates || value == 0. {
-            return value;
+        if self.snap_coordinates {
+            return px(self
+                .y_axis()
+                .snapped_center_dp(value, self.stroke_dp, self.clamp_snapped)
+                / self.scale_factor);
         }
-        let device_value = value * self.scale_factor;
-        ((device_value + 0.5).round() - 0.5).clamp(0., extent * self.scale_factor)
-            / self.scale_factor
+        px(self.area.top + value * self.area.height())
     }
 }
 
@@ -800,18 +989,764 @@ mod tests {
         assert_eq!(resolved_stroke_width(Draw::Stroke, 3., px(14.)), 3.);
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct DeviceRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    impl DeviceRect {
+        fn width(self) -> i32 {
+            self.right - self.left
+        }
+
+        fn height(self) -> i32 {
+            self.bottom - self.top
+        }
+    }
+
+    /// Mirrors GPUI's `round_half_toward_zero` / `Window::snap_bounds` so tests
+    /// assert the exact physical device pixels painted for every quad.
+    fn gpui_round_half_toward_zero(value: f32) -> f32 {
+        (value.abs() - 0.5).ceil().copysign(value)
+    }
+
+    fn gpui_snap_bounds(bounds: Bounds<Pixels>, scale_factor: f32) -> DeviceRect {
+        let left = gpui_round_half_toward_zero(f32::from(bounds.left()) * scale_factor);
+        let top = gpui_round_half_toward_zero(f32::from(bounds.top()) * scale_factor);
+        let right = gpui_round_half_toward_zero(f32::from(bounds.right()) * scale_factor).max(left);
+        let bottom =
+            gpui_round_half_toward_zero(f32::from(bounds.bottom()) * scale_factor).max(top);
+        DeviceRect {
+            left: left as i32,
+            top: top as i32,
+            right: right as i32,
+            bottom: bottom as i32,
+        }
+    }
+
+    fn collect_axis_quads(
+        character: char,
+        cell: Bounds<Pixels>,
+        cell_width: f32,
+        font_size: f32,
+        scale_factor: f32,
+    ) -> Vec<DeviceRect> {
+        let Some(Glyph::Parts(parts)) = glyph(character) else {
+            panic!("missing procedural glyph U+{:04X}", character as u32);
+        };
+        let cell_area = Rect::from(cell);
+        let mut quads = Vec::new();
+        for part in parts {
+            match *part {
+                Part::Path {
+                    data,
+                    draw,
+                    stroke_width,
+                    scale,
+                    left_padding,
+                    right_padding,
+                    snap,
+                } => {
+                    assert_eq!(draw, Draw::Stroke);
+                    let area = scale_area(cell_area, scale, font_size, scale_factor);
+                    let width = resolved_stroke_width(draw, stroke_width, px(font_size));
+                    let stroke_dp = snapped_stroke_device_pixels(width, scale_factor);
+                    let padding_unit = font_size / 24.;
+                    let transform = PathTransform {
+                        area,
+                        left_padding: left_padding * padding_unit,
+                        right_padding: right_padding * padding_unit,
+                        snap_coordinates: snap,
+                        clamp_snapped: false,
+                        stroke_dp,
+                        scale_factor,
+                    };
+                    assert!(
+                        for_each_axis_aligned_stroke_quad(
+                            data,
+                            None,
+                            area,
+                            cell_width,
+                            transform,
+                            stroke_dp,
+                            |bounds| quads.push(gpui_snap_bounds(bounds, scale_factor)),
+                        ),
+                        "expected axis-aligned stroke for U+{:04X}",
+                        character as u32
+                    );
+                }
+                Part::DynamicPath {
+                    base,
+                    x,
+                    y,
+                    draw,
+                    stroke_width,
+                    scale,
+                } => {
+                    assert_eq!(draw, Draw::Stroke);
+                    let area = scale_area(cell_area, scale, font_size, scale_factor);
+                    let width = resolved_stroke_width(draw, stroke_width, px(font_size));
+                    let stroke_dp = snapped_stroke_device_pixels(width, scale_factor);
+                    let transform = PathTransform {
+                        area,
+                        left_padding: 0.,
+                        right_padding: 0.,
+                        snap_coordinates: true,
+                        clamp_snapped: true,
+                        stroke_dp,
+                        scale_factor,
+                    };
+                    assert!(
+                        for_each_axis_aligned_stroke_quad(
+                            base,
+                            Some((x, y)),
+                            area,
+                            cell_width,
+                            transform,
+                            stroke_dp,
+                            |bounds| quads.push(gpui_snap_bounds(bounds, scale_factor)),
+                        ),
+                        "expected axis-aligned dynamic stroke for U+{:04X}",
+                        character as u32
+                    );
+                }
+                other => panic!("unexpected part {other:?} in U+{:04X}", character as u32),
+            }
+        }
+        quads
+    }
+
     #[test]
     fn axis_stroke_miter_fills_the_shared_corner() {
-        let bounds = miter_join_bounds(point(px(12.), px(18.)), 3.);
-        assert_eq!(bounds.left(), px(10.5));
-        assert_eq!(bounds.top(), px(16.5));
-        assert_eq!(bounds.right(), px(13.5));
-        assert_eq!(bounds.bottom(), px(19.5));
+        for (scale_factor, expected_light, expected_heavy) in [
+            (1.0_f32, 1, 3),
+            (1.25, 1, 4),
+            (1.5, 2, 5),
+            (1.75, 2, 5),
+            (2.0, 2, 6),
+        ] {
+            let terminal = test_bounds(0.3, 0.2, 400., 300.);
+            let cell = snapped_cell_bounds(terminal, px(9.73), px(21.4), 2, 3, scale_factor);
+            let cell_dp = gpui_snap_bounds(cell, scale_factor);
+            for (character, expected_thickness) in [
+                ('┌', expected_light),
+                ('┐', expected_light),
+                ('└', expected_light),
+                ('┘', expected_light),
+                ('┏', expected_heavy),
+                ('┓', expected_heavy),
+                ('┗', expected_heavy),
+                ('┛', expected_heavy),
+            ] {
+                let quads = collect_axis_quads(character, cell, 9.73, 14., scale_factor);
+                // Vertical segment + miter square + horizontal segment.
+                assert_eq!(
+                    quads.len(),
+                    3,
+                    "U+{:04X} at {scale_factor}x",
+                    character as u32
+                );
+                let miter = quads[1];
+                assert_eq!(miter.width(), expected_thickness);
+                assert_eq!(miter.height(), expected_thickness);
+                let vertical = quads
+                    .iter()
+                    .find(|q| **q != miter && q.width() == expected_thickness)
+                    .expect("vertical arm");
+                let horizontal = quads
+                    .iter()
+                    .find(|q| **q != miter && q.height() == expected_thickness)
+                    .expect("horizontal arm");
+                assert_eq!((vertical.left, vertical.right), (miter.left, miter.right));
+                assert_eq!(
+                    (horizontal.top, horizontal.bottom),
+                    (miter.top, miter.bottom)
+                );
+                assert!(vertical.top <= miter.bottom && vertical.bottom >= miter.top);
+                assert!(horizontal.left <= miter.right && horizontal.right >= miter.left);
+                assert!(vertical.top >= cell_dp.top && vertical.bottom <= cell_dp.bottom);
+                assert!(horizontal.left >= cell_dp.left && horizontal.right <= cell_dp.right);
+            }
+        }
+    }
+
+    #[test]
+    fn box_drawing_tiles_without_gaps_and_keeps_expected_thickness_across_scales() {
+        let scales = [
+            (1.0_f32, 1, 3),
+            (1.25, 1, 4),
+            (1.5, 2, 5),
+            (1.75, 2, 5),
+            (2.0, 2, 6),
+        ];
+        let geometries = [
+            (0.0_f32, 0.0_f32, 9.0_f32, 18.0_f32),
+            (0.3, 0.2, 8.4, 18.0),
+            (0.3, 0.2, 9.36, 20.0),
+            (13.7, 29.4, 9.73, 21.4),
+            (0.7, 0.4, 10.08, 22.0),
+            (0.1, 0.6, 11.125, 24.75),
+        ];
+
+        for (scale_factor, expected_light, expected_heavy) in scales {
+            if scale_factor >= 1.5 {
+                assert!(expected_light >= 2);
+            }
+            for (origin_x, origin_y, cell_width, line_height) in geometries {
+                let terminal = test_bounds(origin_x, origin_y, 800., 600.);
+
+                // Check 40 consecutive horizontal joins for light, heavy, and double rules.
+                for (left_ch, mid_ch, right_ch, expected_thickness) in [
+                    ('┌', '─', '┐', expected_light),
+                    ('└', '─', '┘', expected_light),
+                    ('┏', '━', '┓', expected_heavy),
+                    ('┗', '━', '┛', expected_heavy),
+                    ('╔', '═', '╗', expected_light),
+                    ('╚', '═', '╝', expected_light),
+                ] {
+                    let mut prev_right_edges: Option<Vec<(i32, i32, i32)>> = None;
+                    for col in 0..40 {
+                        let ch = match col {
+                            0 => left_ch,
+                            39 => right_ch,
+                            _ => mid_ch,
+                        };
+                        let cell = snapped_cell_bounds(
+                            terminal,
+                            px(cell_width),
+                            px(line_height),
+                            3,
+                            col,
+                            scale_factor,
+                        );
+                        let cell_dp = gpui_snap_bounds(cell, scale_factor);
+                        let quads = collect_axis_quads(ch, cell, cell_width, 14., scale_factor);
+
+                        let mut left_edges: Vec<(i32, i32, i32)> = quads
+                            .iter()
+                            .filter(|q| q.left == cell_dp.left && q.width() > 0)
+                            .map(|q| (q.left, q.top, q.bottom))
+                            .collect();
+                        left_edges.sort();
+
+                        let mut right_edges: Vec<(i32, i32, i32)> = quads
+                            .iter()
+                            .filter(|q| q.right == cell_dp.right && q.width() > 0)
+                            .map(|q| (q.right, q.top, q.bottom))
+                            .collect();
+                        right_edges.sort();
+
+                        if col > 0 {
+                            assert!(
+                                !left_edges.is_empty(),
+                                "{ch} col={col} scale={scale_factor} missed left edge {cell_dp:?}: {quads:?}"
+                            );
+                            for &(_, top, bottom) in &left_edges {
+                                assert_eq!(bottom - top, expected_thickness);
+                            }
+                            assert_eq!(
+                                prev_right_edges.as_ref(),
+                                Some(&left_edges),
+                                "horizontal seam mismatch before {ch} col={col} scale={scale_factor} geom=({cell_width},{line_height})"
+                            );
+                        }
+                        if col < 39 {
+                            assert!(
+                                !right_edges.is_empty(),
+                                "{ch} col={col} scale={scale_factor} missed right edge {cell_dp:?}: {quads:?}"
+                            );
+                            for &(_, top, bottom) in &right_edges {
+                                assert_eq!(bottom - top, expected_thickness);
+                            }
+                            if matches!(ch, '═' | '╔' | '╚') {
+                                assert_eq!(right_edges.len(), 2);
+                                assert!(
+                                    right_edges[1].1 > right_edges[0].2,
+                                    "double horizontal lines merged at scale={scale_factor}: {right_edges:?}"
+                                );
+                            }
+                        }
+                        prev_right_edges = Some(right_edges);
+                    }
+                }
+
+                // Check 40 consecutive vertical joins for light, heavy, and double rules.
+                for (top_ch, mid_ch, bot_ch, expected_thickness) in [
+                    ('┌', '│', '└', expected_light),
+                    ('┐', '│', '┘', expected_light),
+                    ('┏', '┃', '┗', expected_heavy),
+                    ('┓', '┃', '┛', expected_heavy),
+                    ('╔', '║', '╚', expected_light),
+                    ('╗', '║', '╝', expected_light),
+                ] {
+                    let mut prev_bottom_edges: Option<Vec<(i32, i32, i32)>> = None;
+                    for row in 0..40 {
+                        let ch = match row {
+                            0 => top_ch,
+                            39 => bot_ch,
+                            _ => mid_ch,
+                        };
+                        let cell = snapped_cell_bounds(
+                            terminal,
+                            px(cell_width),
+                            px(line_height),
+                            row,
+                            5,
+                            scale_factor,
+                        );
+                        let cell_dp = gpui_snap_bounds(cell, scale_factor);
+                        let quads = collect_axis_quads(ch, cell, cell_width, 14., scale_factor);
+
+                        let mut top_edges: Vec<(i32, i32, i32)> = quads
+                            .iter()
+                            .filter(|q| q.top == cell_dp.top && q.height() > 0)
+                            .map(|q| (q.top, q.left, q.right))
+                            .collect();
+                        top_edges.sort();
+
+                        let mut bottom_edges: Vec<(i32, i32, i32)> = quads
+                            .iter()
+                            .filter(|q| q.bottom == cell_dp.bottom && q.height() > 0)
+                            .map(|q| (q.bottom, q.left, q.right))
+                            .collect();
+                        bottom_edges.sort();
+
+                        if row > 0 {
+                            assert!(
+                                !top_edges.is_empty(),
+                                "{ch} row={row} scale={scale_factor} missed top edge {cell_dp:?}: {quads:?}"
+                            );
+                            for &(_, left, right) in &top_edges {
+                                assert_eq!(right - left, expected_thickness);
+                            }
+                            assert_eq!(
+                                prev_bottom_edges.as_ref(),
+                                Some(&top_edges),
+                                "vertical seam mismatch before {ch} row={row} scale={scale_factor} geom=({cell_width},{line_height})"
+                            );
+                        }
+                        if row < 39 {
+                            assert!(
+                                !bottom_edges.is_empty(),
+                                "{ch} row={row} scale={scale_factor} missed bottom edge {cell_dp:?}: {quads:?}"
+                            );
+                            for &(_, left, right) in &bottom_edges {
+                                assert_eq!(right - left, expected_thickness);
+                            }
+                            if matches!(ch, '║' | '╔' | '╗') {
+                                assert_eq!(bottom_edges.len(), 2);
+                                assert!(
+                                    bottom_edges[1].1 > bottom_edges[0].2,
+                                    "double vertical lines merged at scale={scale_factor}: {bottom_edges:?}"
+                                );
+                            }
+                        }
+                        prev_bottom_edges = Some(bottom_edges);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_weight_half_lines_meet_without_center_gaps() {
+        for scale_factor in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            let terminal = test_bounds(0.3, 0.2, 400., 300.);
+            for col in 0..10 {
+                let cell = snapped_cell_bounds(terminal, px(9.73), px(21.4), 2, col, scale_factor);
+                let cell_dp = gpui_snap_bounds(cell, scale_factor);
+                for ch in ['╼', '╾'] {
+                    let mut quads = collect_axis_quads(ch, cell, 9.73, 14., scale_factor);
+                    assert_eq!(quads.len(), 2);
+                    quads.sort_by_key(|q| q.left);
+                    assert_eq!(quads[0].left, cell_dp.left);
+                    assert_eq!(quads[1].right, cell_dp.right);
+                    assert_eq!(
+                        quads[0].right, quads[1].left,
+                        "{ch} split at scale={scale_factor} col={col}: {quads:?}"
+                    );
+                }
+                for ch in ['╽', '╿'] {
+                    let mut quads = collect_axis_quads(ch, cell, 9.73, 14., scale_factor);
+                    assert_eq!(quads.len(), 2);
+                    quads.sort_by_key(|q| q.top);
+                    assert_eq!(quads[0].top, cell_dp.top);
+                    assert_eq!(quads[1].bottom, cell_dp.bottom);
+                    assert_eq!(
+                        quads[0].bottom, quads[1].top,
+                        "{ch} split at scale={scale_factor} col={col}: {quads:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rounded_corners_match_adjacent_straight_strokes_at_every_scale() {
+        for scale_factor in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            let terminal = test_bounds(0.3, 0.2, 400., 300.);
+            let cell = snapped_cell_bounds(terminal, px(9.73), px(21.4), 2, 3, scale_factor);
+            let right_cell = snapped_cell_bounds(terminal, px(9.73), px(21.4), 2, 4, scale_factor);
+            let below_cell = snapped_cell_bounds(terminal, px(9.73), px(21.4), 3, 3, scale_factor);
+
+            let right_rule = collect_axis_quads('─', right_cell, 9.73, 14., scale_factor)[0];
+            let below_rule = collect_axis_quads('│', below_cell, 9.73, 14., scale_factor)[0];
+
+            let Some(Glyph::Parts(
+                &[Part::DynamicPath {
+                    base,
+                    x,
+                    y,
+                    draw,
+                    stroke_width,
+                    scale,
+                }],
+            )) = glyph('╭')
+            else {
+                panic!("missing rounded corner glyph");
+            };
+            let area = scale_area(Rect::from(cell), scale, 14., scale_factor);
+            let width = resolved_stroke_width(draw, stroke_width, px(14.));
+            let stroke_dp = snapped_stroke_device_pixels(width, scale_factor);
+            let transform = PathTransform {
+                area,
+                left_padding: 0.,
+                right_padding: 0.,
+                snap_coordinates: true,
+                clamp_snapped: true,
+                stroke_dp,
+                scale_factor,
+            };
+
+            let mut points = Vec::new();
+            for_each_resolved_token(
+                base,
+                Some((x, y)),
+                area,
+                9.73,
+                |command, values| match command {
+                    b'M' | b'L' => points.push((
+                        f32::from(transform.x(values[0])) * scale_factor,
+                        f32::from(transform.y(values[1])) * scale_factor,
+                    )),
+                    b'C' => points.push((
+                        f32::from(transform.x(values[4])) * scale_factor,
+                        f32::from(transform.y(values[5])) * scale_factor,
+                    )),
+                    _ => {}
+                },
+            );
+
+            let start = *points.first().unwrap();
+            let end = *points.last().unwrap();
+            let half = stroke_dp / 2.;
+            // Vertical tail at bottom edge matches `│` below pixel-for-pixel.
+            assert!((start.1 - below_rule.top as f32).abs() < 1e-3);
+            assert!(((start.0 - half) - below_rule.left as f32).abs() < 1e-3);
+            assert!(((start.0 + half) - below_rule.right as f32).abs() < 1e-3);
+            // Horizontal tail at right edge matches `─` to the right pixel-for-pixel.
+            assert!((end.0 - right_rule.left as f32).abs() < 1e-3);
+            assert!(((end.1 - half) - right_rule.top as f32).abs() < 1e-3);
+            assert!(((end.1 + half) - right_rule.bottom as f32).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn canonical_1x_and_2x_retina_parity() {
+        let terminal = test_bounds(10., 20., 400., 300.);
+        for (scale_factor, h_light, h_heavy, v_light, v_heavy) in [
+            (
+                1.0_f32,
+                DeviceRect {
+                    left: 10,
+                    top: 29,
+                    right: 19,
+                    bottom: 30,
+                },
+                DeviceRect {
+                    left: 10,
+                    top: 28,
+                    right: 19,
+                    bottom: 31,
+                },
+                DeviceRect {
+                    left: 14,
+                    top: 20,
+                    right: 15,
+                    bottom: 38,
+                },
+                DeviceRect {
+                    left: 13,
+                    top: 20,
+                    right: 16,
+                    bottom: 38,
+                },
+            ),
+            (
+                2.0_f32,
+                DeviceRect {
+                    left: 20,
+                    top: 57,
+                    right: 38,
+                    bottom: 59,
+                },
+                DeviceRect {
+                    left: 20,
+                    top: 55,
+                    right: 38,
+                    bottom: 61,
+                },
+                DeviceRect {
+                    left: 28,
+                    top: 40,
+                    right: 30,
+                    bottom: 76,
+                },
+                DeviceRect {
+                    left: 26,
+                    top: 40,
+                    right: 32,
+                    bottom: 76,
+                },
+            ),
+        ] {
+            let cell = snapped_cell_bounds(terminal, px(9.), px(18.), 0, 0, scale_factor);
+            assert_eq!(
+                collect_axis_quads('─', cell, 9., 14., scale_factor),
+                [h_light]
+            );
+            assert_eq!(
+                collect_axis_quads('━', cell, 9., 14., scale_factor),
+                [h_heavy]
+            );
+            assert_eq!(
+                collect_axis_quads('│', cell, 9., 14., scale_factor),
+                [v_light]
+            );
+            assert_eq!(
+                collect_axis_quads('┃', cell, 9., 14., scale_factor),
+                [v_heavy]
+            );
+        }
+
+        // Preserve 1.0x dashed-stroke placement and lengths (U+2504/U+2505 triple dash on a 9px cell).
+        let cell_1x =
+            snapped_cell_bounds(test_bounds(0., 0., 400., 300.), px(9.), px(18.), 0, 0, 1.);
+        assert_eq!(
+            collect_axis_quads('\u{2504}', cell_1x, 9., 14., 1.),
+            [
+                DeviceRect {
+                    left: 0,
+                    top: 9,
+                    right: 2,
+                    bottom: 10,
+                },
+                DeviceRect {
+                    left: 3,
+                    top: 9,
+                    right: 5,
+                    bottom: 10,
+                },
+                DeviceRect {
+                    left: 6,
+                    top: 9,
+                    right: 8,
+                    bottom: 10,
+                },
+            ]
+        );
+        assert_eq!(
+            collect_axis_quads('\u{2505}', cell_1x, 9., 14., 1.),
+            [
+                DeviceRect {
+                    left: 0,
+                    top: 8,
+                    right: 2,
+                    bottom: 11,
+                },
+                DeviceRect {
+                    left: 3,
+                    top: 8,
+                    right: 5,
+                    bottom: 11,
+                },
+                DeviceRect {
+                    left: 6,
+                    top: 8,
+                    right: 8,
+                    bottom: 11,
+                },
+            ]
+        );
+
+        // Preserve 2.0x placement on odd physical device extents (e.g. 19x43 dp from 9.5x21.5).
+        let odd_2x =
+            snapped_cell_bounds(test_bounds(0., 0., 400., 300.), px(9.5), px(21.5), 0, 0, 2.);
+        assert_eq!(
+            gpui_snap_bounds(odd_2x, 2.),
+            DeviceRect {
+                left: 0,
+                top: 0,
+                right: 19,
+                bottom: 43,
+            }
+        );
+        assert_eq!(
+            collect_axis_quads('─', odd_2x, 9.5, 14., 2.),
+            [DeviceRect {
+                left: 0,
+                top: 20,
+                right: 19,
+                bottom: 22,
+            }]
+        );
+        assert_eq!(
+            collect_axis_quads('━', odd_2x, 9.5, 14., 2.),
+            [DeviceRect {
+                left: 0,
+                top: 18,
+                right: 19,
+                bottom: 24,
+            }]
+        );
+        assert_eq!(
+            collect_axis_quads('│', odd_2x, 9.5, 14., 2.),
+            [DeviceRect {
+                left: 8,
+                top: 0,
+                right: 10,
+                bottom: 43,
+            }]
+        );
+        assert_eq!(
+            collect_axis_quads('┃', odd_2x, 9.5, 14., 2.),
+            [DeviceRect {
+                left: 6,
+                top: 0,
+                right: 12,
+                bottom: 43,
+            }]
+        );
+
+        // Sweep dashed, solid, corner, and mixed-weight glyphs across 1.0x and 2.0x
+        // fractional geometries against the pre-fix half-pixel raster placement.
+        let legacy_axis = |origin_dp: f32, extent_dp: f32, value: f32| -> f32 {
+            if value == 0. {
+                origin_dp
+            } else if value == 1. {
+                origin_dp + extent_dp
+            } else {
+                let d = value * extent_dp;
+                origin_dp + ((d + 0.5).round() - 0.5).clamp(0., extent_dp)
+            }
+        };
+        for scale_factor in [1.0_f32, 2.0] {
+            for (cell_width, line_height) in [(9.0_f32, 18.0_f32), (9.5, 21.5), (9.73, 21.4)] {
+                let term = test_bounds(10.3, 20.2, 400., 300.);
+                for (row, col) in [(0, 0), (2, 3), (5, 7)] {
+                    let cell = snapped_cell_bounds(
+                        term,
+                        px(cell_width),
+                        px(line_height),
+                        row,
+                        col,
+                        scale_factor,
+                    );
+                    let cell_dp = gpui_snap_bounds(cell, scale_factor);
+                    let w_dp = cell_dp.width() as f32;
+                    let h_dp = cell_dp.height() as f32;
+                    for ch in [
+                        '─', '━', '│', '┃', '┄', '┅', '┆', '┇', '┈', '┉', '╌', '╍', '╎', '╏', '┌',
+                        '┏', '┐', '└', '┘', '╼', '╾', '╽', '╿',
+                    ] {
+                        let actual = collect_axis_quads(ch, cell, cell_width, 14., scale_factor);
+                        let Some(Glyph::Parts(parts)) = glyph(ch) else {
+                            unreachable!();
+                        };
+                        let mut expected = Vec::new();
+                        for part in parts {
+                            let Part::Path {
+                                data, stroke_width, ..
+                            } = *part
+                            else {
+                                unreachable!();
+                            };
+                            let half_dp = stroke_width * scale_factor / 2.;
+                            let mut cur = (0.0_f32, 0.0_f32);
+                            let mut has_prev = false;
+                            for_each_resolved_token(
+                                data,
+                                None,
+                                Rect::from(cell),
+                                cell_width,
+                                |cmd, vals| {
+                                    let next = match cmd {
+                                        b'M' => {
+                                            cur = (
+                                                legacy_axis(cell_dp.left as f32, w_dp, vals[0]),
+                                                legacy_axis(cell_dp.top as f32, h_dp, vals[1]),
+                                            );
+                                            has_prev = false;
+                                            return;
+                                        }
+                                        b'L' => (
+                                            legacy_axis(cell_dp.left as f32, w_dp, vals[0]),
+                                            legacy_axis(cell_dp.top as f32, h_dp, vals[1]),
+                                        ),
+                                        _ => unreachable!(),
+                                    };
+                                    let snap_dp = |l: f32, t: f32, r: f32, b: f32| DeviceRect {
+                                        left: gpui_round_half_toward_zero(l) as i32,
+                                        top: gpui_round_half_toward_zero(t) as i32,
+                                        right: gpui_round_half_toward_zero(r) as i32,
+                                        bottom: gpui_round_half_toward_zero(b) as i32,
+                                    };
+                                    if has_prev {
+                                        expected.push(snap_dp(
+                                            cur.0 - half_dp,
+                                            cur.1 - half_dp,
+                                            cur.0 + half_dp,
+                                            cur.1 + half_dp,
+                                        ));
+                                    }
+                                    if cur.1 == next.1 {
+                                        expected.push(snap_dp(
+                                            cur.0.min(next.0),
+                                            cur.1 - half_dp,
+                                            cur.0.max(next.0),
+                                            cur.1 + half_dp,
+                                        ));
+                                    } else {
+                                        expected.push(snap_dp(
+                                            cur.0 - half_dp,
+                                            cur.1.min(next.1),
+                                            cur.0 + half_dp,
+                                            cur.1.max(next.1),
+                                        ));
+                                    }
+                                    has_prev = cur != next;
+                                    cur = next;
+                                },
+                            );
+                        }
+                        assert_eq!(
+                            actual,
+                            expected,
+                            "1x/2x parity drift for U+{:04X} at {scale_factor}x geom=({cell_width},{line_height}) cell={cell_dp:?}",
+                            ch as u32
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
     fn full_blocks_tile_at_every_scale_and_zoom() {
-        for scale_factor in [1., 2., 1.25] {
+        for scale_factor in [1., 1.25, 1.5, 1.75, 2.] {
             for (cell_width, line_height) in [(8.4, 18.), (9.73, 21.4), (11.125, 24.75)] {
                 let terminal = test_bounds(0.3, 0.2, 400., 300.);
                 let first = Rect::from(snapped_cell_bounds(
@@ -850,7 +1785,7 @@ mod tests {
 
     #[test]
     fn powerline_fills_join_their_cell_edges_at_every_scale() {
-        for scale_factor in [1., 2., 1.25] {
+        for scale_factor in [1., 1.25, 1.5, 1.75, 2.] {
             let cell = Rect::from(snapped_cell_bounds(
                 test_bounds(0.3, 0.2, 400., 300.),
                 px(9.73),
@@ -878,10 +1813,12 @@ mod tests {
                     left_padding: left_padding * padding_unit,
                     right_padding: right_padding * padding_unit,
                     snap_coordinates: false,
+                    clamp_snapped: false,
+                    stroke_dp: 0.,
                     scale_factor,
                 };
                 let mut edge_points = Vec::new();
-                for_each_resolved_token(data, None, cell, |command, values| {
+                for_each_resolved_token(data, None, cell, 9.73, |command, values| {
                     if matches!(command, b'M' | b'L') {
                         let point = (transform.x(values[0]), transform.y(values[1]));
                         if point.0 == px(expected_x) {
@@ -921,6 +1858,7 @@ mod tests {
                         right: 9.,
                         bottom: 18.,
                     },
+                    9.,
                     |command, values| {
                         let expected = match command {
                             b'M' | b'L' | b'T' => 2,
