@@ -64,10 +64,32 @@ impl Fixture {
             .tempdir_in("/tmp")
             .unwrap();
         #[cfg(windows)]
-        let root = tempfile::Builder::new()
-            .prefix("821-")
-            .tempdir_in(PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("Temp"))
-            .unwrap();
+        let root = {
+            // `render_project_list` truncates `cwd` at 48 chars, so `<ROOT>` and
+            // `<ROOT>/not-a-directory` must stay short enough not to collide. Use
+            // CI's short `RUNNER_TEMP` on `D:` when its canonical path is no
+            // longer than `C:\Windows\Temp` (15 chars), keeping the original
+            // `SystemRoot\Temp` fallback for ordinary local Windows runs.
+            let base = std::env::var_os("RUNNER_TEMP")
+                .map(PathBuf::from)
+                .filter(|dir| {
+                    dir.canonicalize()
+                        .ok()
+                        .and_then(|canon| {
+                            canon
+                                .to_str()
+                                .map(|s| s.strip_prefix(r"\\?\").unwrap_or(s).chars().count())
+                        })
+                        .is_some_and(|len| len <= 15)
+                })
+                .unwrap_or_else(|| {
+                    PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("Temp")
+                });
+            tempfile::Builder::new()
+                .prefix("821-")
+                .tempdir_in(base)
+                .unwrap()
+        };
         let directory = root.path().canonicalize().unwrap();
         let home = directory.join("home");
         #[cfg(target_os = "macos")]

@@ -13,3 +13,29 @@ test-group = 'real-daemon'
 # retry is not a fix.
 [profile.ci]
 retries = 1
+
+# Run platform-independent sweeps on Linux CI only so Windows and macOS skip
+# repetitive stress passes that exercise no OS-specific code, files, git, paths,
+# line endings, PTYs, or file watchers. Local runs (`profile.default` and
+# `cargo test`) and both Linux CI jobs still run the full suite; pass
+# `--ignore-default-filter` with `--profile ci` to run every test on Windows or
+# macOS.
+#
+# Excluded on non-Linux CI:
+# - runner-terminal::snapshot recording_split_points (24 fixture split-point
+#   stress tests): pure in-memory VT byte-stream split-point sweep (200+ offsets
+#   per embedded fixture string; zero filesystem I/O or OS cfg). Both
+#   recording_split_points::all_recordings_are_covered (directory inventory) and
+#   recording_round_trips (disk Fixture::load over every fixture), along with
+#   every other runner-terminal test, stay on every platform to cover
+#   per-platform native parser builds.
+[[profile.ci.overrides]]
+platform = 'cfg(not(target_os = "linux"))'
+default-filter = '''
+not (
+  package(runner-terminal)
+  & binary(snapshot)
+  & test(/^recording_split_points::/)
+  - test(=recording_split_points::all_recordings_are_covered)
+)
+'''

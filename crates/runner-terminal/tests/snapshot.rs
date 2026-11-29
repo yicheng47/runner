@@ -153,7 +153,7 @@ macro_rules! split_recordings {
             use super::*;
             $(#[test]
             fn $name() {
-                super::recording_split_points($file);
+                super::recording_split_points($file, include_str!(concat!("../fixtures/", $file)));
             })+
 
             #[test]
@@ -196,11 +196,8 @@ split_recordings! {
     width_torture => "width-torture.ndjson",
 }
 
-fn recording_split_points(name: &str) {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("fixtures")
-        .join(name);
-    let fixture = Fixture::load(&path).unwrap();
+fn recording_split_points(name: &str, raw: &str) {
+    let fixture = Fixture::parse(raw, name).unwrap();
     let bytes = fixture.output_bytes().unwrap();
     let mut offsets = vec![0, bytes.len()];
     let mut offset = 0;
@@ -243,7 +240,7 @@ fn recording_split_points(name: &str) {
         equal(
             &original,
             &restored,
-            &format!("{} offset {offset} immediate", path.display()),
+            &format!("{name} offset {offset} immediate"),
         );
         for (index, event) in fixture.events.iter().enumerate().skip(resume.0) {
             if index == resume.0 && resume.1 != 0 {
@@ -260,11 +257,7 @@ fn recording_split_points(name: &str) {
         }
         original.stop_sync();
         restored.stop_sync();
-        equal(
-            &original,
-            &restored,
-            &format!("{} offset {offset}", path.display()),
-        );
+        equal(&original, &restored, &format!("{name} offset {offset}"));
     }
 }
 
