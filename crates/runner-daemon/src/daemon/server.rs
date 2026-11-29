@@ -75,8 +75,13 @@ pub unsafe fn run(config: Config) -> Result<()> {
     #[cfg(unix)]
     raise_descriptor_limit();
     #[cfg(windows)]
-    if let Err(error) = super::windows_shutdown::set_shutdown_priority() {
-        log::warn!("runnerd shutdown priority unavailable; continuing: {error}");
+    {
+        if let Err(error) = super::windows_shutdown::configure_console_ctrl_handling() {
+            log::warn!("runnerd console Ctrl+C setup unavailable; continuing: {error}");
+        }
+        if let Err(error) = super::windows_shutdown::set_shutdown_priority() {
+            log::warn!("runnerd shutdown priority unavailable; continuing: {error}");
+        }
     }
     let hash = daemon_process::executable_hash(&std::env::current_exe()?)?;
     let settings: Settings = std::fs::read(config.paths.app_data_dir.join("ui-settings.json"))

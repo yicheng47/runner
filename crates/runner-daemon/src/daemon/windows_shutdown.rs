@@ -1,11 +1,13 @@
 use std::io;
 use std::ptr::{null, null_mut};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use tokio::sync::oneshot;
+use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::Console::{SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::SetProcessShutdownParameters;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -20,6 +22,35 @@ pub(super) fn set_shutdown_priority() -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Clears the inheritable `IGNORE_CTRL_C` attribute that `CREATE_NEW_PROCESS_GROUP`
+/// sets when launching `runnerd`, so ConPTY children receive `Ctrl+C` normally,
+/// while installing a per-process (non-inherited) handler so `runnerd` itself
+/// ignores stray `CTRL_C_EVENT` / `CTRL_BREAK_EVENT` console signals.
+pub(super) fn configure_console_ctrl_handling() -> io::Result<()> {
+    if unsafe { SetConsoleCtrlHandler(None, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    static HANDLER_INSTALLED: OnceLock<Result<(), Option<i32>>> = OnceLock::new();
+    HANDLER_INSTALLED
+        .get_or_init(|| {
+            if unsafe { SetConsoleCtrlHandler(Some(ignore_ctrl_c_and_break), 1) } == 0 {
+                Err(io::Error::last_os_error().raw_os_error())
+            } else {
+                Ok(())
+            }
+        })
+        .map_err(|raw| {
+            raw.map_or_else(
+                || io::Error::other("registering console ctrl handler failed"),
+                io::Error::from_raw_os_error,
+            )
+        })
+}
+
+unsafe extern "system" fn ignore_ctrl_c_and_break(ctrl_type: u32) -> BOOL {
+    matches!(ctrl_type, CTRL_C_EVENT | CTRL_BREAK_EVENT).into()
 }
 
 pub(super) struct ShutdownWindow {
@@ -460,5 +491,160 @@ mod tests {
                 ending.then_some("conversation")
             );
         }
+    }
+
+    #[test]
+    fn new_process_group_clears_ignore_ctrl_c_for_conpty_children_while_shielding_daemon() {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
+
+        if std::env::var_os("RUNNER_TEST_CTRL_C_PROBE").is_some() {
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "daemon::windows_shutdown::tests::conpty_ctrl_c_probe",
+                "--nocapture",
+            ])
+            .env("RUNNER_TEST_CTRL_C_PROBE", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "probe failed ({:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+        assert!(
+            stdout.contains("runner-ctrl-c-probe-ok"),
+            "probe did not complete\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+
+    #[test]
+    fn conpty_ctrl_c_probe() {
+        use std::time::Instant;
+        use windows_sys::Win32::System::Console::GenerateConsoleCtrlEvent;
+
+        use crate::session::pty_runtime::PtyRuntime;
+        use crate::session::runtime::{SessionRuntime, SpawnSpec, TestOutput};
+
+        if std::env::var_os("RUNNER_TEST_CTRL_C_PROBE").is_none() {
+            return;
+        }
+
+        static SEEN_CTRL: OnceLock<mpsc::Sender<u32>> = OnceLock::new();
+        unsafe extern "system" fn observe_ctrl_event(ctrl_type: u32) -> BOOL {
+            if let Some(tx) = SEEN_CTRL.get() {
+                let _ = tx.send(ctrl_type);
+            }
+            // Fall through so `ignore_ctrl_c_and_break` must handle the event.
+            0
+        }
+
+        configure_console_ctrl_handling().unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        SEEN_CTRL.set(tx).unwrap();
+        assert_ne!(
+            unsafe { SetConsoleCtrlHandler(Some(observe_ctrl_event), 1) },
+            0,
+            "register observer handler: {}",
+            io::Error::last_os_error()
+        );
+
+        for expected in [CTRL_C_EVENT, CTRL_BREAK_EVENT] {
+            assert_ne!(
+                unsafe { GenerateConsoleCtrlEvent(expected, 0) },
+                0,
+                "GenerateConsoleCtrlEvent({expected}): {}",
+                io::Error::last_os_error()
+            );
+            let received = rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|error| {
+                    panic!("did not observe console event {expected}: {error}")
+                });
+            assert_eq!(received, expected);
+        }
+
+        let rt = PtyRuntime::new();
+        let spec = SpawnSpec {
+            session_id: "ctrl-c-probe".into(),
+            command: r"C:\Windows\System32\ping.exe".into(),
+            args: vec!["-n".into(), "30".into(), "127.0.0.1".into()],
+            initial_size: Some((80, 24)),
+            ..Default::default()
+        };
+        let (session, stream) = rt.spawn(spec).unwrap();
+        let mut output = Vec::new();
+        let mut answered = false;
+        let ready_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < ready_deadline {
+            match stream.recv_status_timeout(Duration::from_millis(50)) {
+                Ok(TestOutput::Stream(bytes)) => {
+                    output.extend_from_slice(&bytes);
+                    if !answered && output.windows(4).any(|w| w == b"\x1b[6n") {
+                        rt.send_bytes(&session, b"\x1b[1;1R\x1b[?6c").unwrap();
+                        answered = true;
+                    }
+                    if output.windows(9).any(|w| w == b"127.0.0.1") {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!(
+                        "ping exited before Ctrl+C: {}",
+                        String::from_utf8_lossy(&output)
+                    );
+                }
+            }
+        }
+        assert!(
+            output.windows(9).any(|w| w == b"127.0.0.1"),
+            "ping never printed target address: {}",
+            String::from_utf8_lossy(&output)
+        );
+
+        let interrupted_at = Instant::now();
+        rt.send_bytes(&session, b"\x03").unwrap();
+
+        let exit_deadline = interrupted_at + Duration::from_secs(10);
+        let mut exited = false;
+        while Instant::now() < exit_deadline {
+            match stream.recv_status_timeout(Duration::from_millis(50)) {
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    exited = true;
+                    break;
+                }
+            }
+        }
+        if !exited {
+            let _ = rt.stop(&session);
+        }
+        rt.drain_workers();
+        assert!(
+            exited,
+            "ConPTY child ignored Ctrl+C for {:?}",
+            interrupted_at.elapsed()
+        );
+        assert!(
+            rt.status(&session)
+                .unwrap()
+                .is_none_or(|status| !status.alive),
+            "ConPTY child still reported alive after Ctrl+C exit"
+        );
+        println!("runner-ctrl-c-probe-ok");
     }
 }
