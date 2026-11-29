@@ -1850,3 +1850,84 @@ fn undecodable_request_reports_protocol_skew_and_keeps_control_connection_alive(
     .unwrap();
     daemon.stopped();
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_spawned_daemon_delivers_ctrl_c_to_conpty_child() {
+    use serde_json::json;
+
+    let mut daemon = Daemon::new();
+    // Spawn through `Launch::spawn` so `spawn_windows` applies
+    // `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` just like production.
+    daemon.child = Some(daemon.launch.spawn().unwrap());
+    let transport = daemon.connect();
+    let client = DaemonClient::new(transport.clone());
+
+    let script = daemon.root.path().join("ctrl-c-ping.ps1");
+    std::fs::write(
+        &script,
+        "& C:\\Windows\\System32\\ping.exe -n 30 127.0.0.1\r\n",
+    )
+    .unwrap();
+    let role = client
+        .role_create(
+            serde_json::from_value(json!({
+                "handle": "ctrl-c-ping",
+                "display_name": "Ctrl+C Ping",
+                "runtime": "codex",
+                "command": r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let spawned = client
+        .session_start_direct(
+            role.id,
+            None,
+            None,
+            None,
+            ProjectScope::Root,
+            Some(daemon.root.path().to_string_lossy().into()),
+            Some(80),
+            Some(24),
+        )
+        .unwrap();
+
+    let mut attachment = client.attach(&spawned.id).unwrap();
+    if !attachment
+        .snapshot
+        .bytes
+        .windows(9)
+        .any(|chunk| chunk == b"127.0.0.1")
+    {
+        output_until(&mut attachment.frames, b"127.0.0.1");
+    }
+
+    let interrupted_at = Instant::now();
+    transport.client().input(&spawned.id, b"\x03").unwrap();
+
+    let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+    let mut frames = attachment.frames;
+    let reader = std::thread::spawn(move || {
+        while frames.recv().is_ok() {}
+        let _ = closed_tx.send(());
+    });
+    let exited = closed_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+    if !exited {
+        let _ = client.session_close(&spawned.id);
+    }
+    reader.join().unwrap();
+    assert!(
+        exited,
+        "ConPTY child in spawned runnerd ignored Ctrl+C for {:?}",
+        interrupted_at.elapsed()
+    );
+    assert!(
+        client.role_list().is_ok(),
+        "runnerd stopped serving after interrupting ConPTY child"
+    );
+
+    transport.shutdown(true).unwrap();
+    daemon.stopped();
+}

@@ -1492,6 +1492,7 @@ impl Element for TerminalElement {
                             col,
                             window.scale_factor(),
                         ),
+                        cell_width,
                         if in_current {
                             find_text
                         } else {
@@ -1513,6 +1514,7 @@ impl Element for TerminalElement {
                                     col,
                                     window.scale_factor(),
                                 ),
+                                cell_width,
                                 to_hsla(terminal_palette.cursor_accent, 1.),
                                 to_hsla(terminal_palette.cursor, 1.),
                                 font_size,
