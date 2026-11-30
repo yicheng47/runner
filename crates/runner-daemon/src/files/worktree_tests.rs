@@ -980,3 +980,129 @@ fn worktree_checkout_and_restore_cover_removed_external_worktrees_without_prunab
         .unwrap();
     assert_eq!(plain_sub, WorktreeCheckout::Plain { missing: true });
 }
+
+#[cfg(unix)]
+#[test]
+fn worktree_checkout_state_returns_normalized_paths_for_symlinked_live_and_missing_worktrees() {
+    let parent = tempfile::tempdir().unwrap();
+    let real_parent = parent.path().join("real");
+    let repo = real_parent.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+
+    let files = FilesService::default();
+    let wt = files
+        .worktree_create(&repo, "feat/symlink-norm", None)
+        .unwrap();
+
+    let alias_parent = parent.path().join("alias");
+    std::os::unix::fs::symlink(&real_parent, &alias_parent).unwrap();
+    let alias_repo = alias_parent.join("repo");
+    let alias_wt = alias_repo.join(".worktrees").join("feat-symlink-norm");
+
+    let expected_top = runner_core::app_paths::normalize_checkout_path(&wt.path);
+    let expected_main = runner_core::app_paths::normalize_checkout_path(&repo);
+
+    let live = files
+        .worktree_checkout_state(&alias_wt, Some(&alias_repo))
+        .unwrap();
+    match live {
+        WorktreeCheckout::Git {
+            top,
+            main_checkout,
+            missing,
+            ..
+        } => {
+            assert!(!missing);
+            assert_eq!(top, expected_top);
+            assert_eq!(main_checkout, expected_main);
+        }
+        other => panic!("expected live git worktree, got {other:?}"),
+    }
+
+    std::fs::remove_dir_all(&wt.path).unwrap();
+    let missing_state = files
+        .worktree_checkout_state(&alias_wt, Some(&alias_repo))
+        .unwrap();
+    match missing_state {
+        WorktreeCheckout::Git {
+            top,
+            main_checkout,
+            missing,
+            ..
+        } => {
+            assert!(missing);
+            assert_eq!(top, expected_top);
+            assert_eq!(main_checkout, expected_main);
+        }
+        other => panic!("expected missing git worktree, got {other:?}"),
+    }
+}
+
+#[test]
+fn unbound_worktree_checkout_never_probes_unrelated_registered_projects_1510() {
+    use runner_core::app_paths::test_hooks::assert_no_fs_syscalls_under;
+
+    let temp = tempfile::tempdir().unwrap();
+    let stalled_project = temp.path().join("stalled-mount").join("proj");
+    let local_repo = temp.path().join("local").join("repo");
+    let local_plain = temp.path().join("local").join("plain");
+    let missing_plain = temp.path().join("local").join("removed-plain");
+    std::fs::create_dir_all(&stalled_project).unwrap();
+    std::fs::create_dir_all(&local_repo).unwrap();
+    std::fs::create_dir_all(&local_plain).unwrap();
+    git(&local_repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(local_repo.join("README.md"), "hi\n").unwrap();
+    git(&local_repo, &["add", "-A"]);
+    git(&local_repo, &["commit", "-q", "-m", "init"]);
+
+    let core = crate::test_support::test_core();
+    let wt = core
+        .files
+        .worktree_create(&local_repo, "feat/local", None)
+        .unwrap();
+    {
+        let conn = core.db.get().unwrap();
+        crate::repo::project::create(&conn, "Stalled", &stalled_project.to_string_lossy()).unwrap();
+    }
+
+    assert_no_fs_syscalls_under(&stalled_project, || {
+        let live_git = crate::files::worktree::worktree_checkout(&core, &wt.path, None).unwrap();
+        assert!(matches!(
+            live_git,
+            WorktreeCheckout::Git {
+                missing: false,
+                branch: Some(ref branch),
+                ..
+            } if branch == "feat/local"
+        ));
+
+        let live_plain =
+            crate::files::worktree::worktree_checkout(&core, &local_plain, None).unwrap();
+        assert_eq!(live_plain, WorktreeCheckout::Plain { missing: false });
+
+        let missing_plain_state =
+            crate::files::worktree::worktree_checkout(&core, &missing_plain, None).unwrap();
+        assert_eq!(
+            missing_plain_state,
+            WorktreeCheckout::Plain { missing: true }
+        );
+    });
+
+    std::fs::remove_dir_all(&wt.path).unwrap();
+    assert_no_fs_syscalls_under(&stalled_project, || {
+        let missing_wt = crate::files::worktree::worktree_checkout(&core, &wt.path, None).unwrap();
+        assert!(matches!(
+            missing_wt,
+            WorktreeCheckout::Git {
+                missing: true,
+                managed: true,
+                branch: Some(ref branch),
+                ..
+            } if branch == "feat/local"
+        ));
+    });
+}

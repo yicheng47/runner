@@ -2217,3 +2217,334 @@ fn shell_exit_cleans_up_standalone_fallback_and_split_without_not_found_banner_1
         core.sessions.forget_session_state(id);
     }
 }
+
+#[test]
+fn startup_bootstrap_prepares_off_thread_without_losing_routes_or_onboarding_1510() {
+    use gpui::TestAppContext;
+    use runner_core::app_paths::test_hooks::assert_no_fs_syscalls;
+    use runner_core::protocol::agent_skill;
+    use runner_daemon::{db, session, shell_path};
+    use std::sync::RwLock;
+
+    let _hooks = HookGuard;
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let app_data = temp.path().join("app-data");
+    let local_bin = home.join(".local/bin");
+    let system_bin = temp.path().join("system-bin");
+    std::fs::create_dir_all(&local_bin).unwrap();
+    std::fs::create_dir_all(&system_bin).unwrap();
+
+    let fake_codex = local_bin.join(format!("codex{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(&fake_codex, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let sidecar = agent_skill::sidecar_path(&app_data);
+    std::fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
+    std::fs::write(&sidecar, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let login_env = shell_path::LoginShellEnv {
+        path: Some(local_bin.display().to_string()),
+        ..Default::default()
+    };
+    let env = Arc::new(RwLock::new(login_env.clone()));
+    let mut disc = shell_path::DiscoveryState::startup(None, None);
+    disc.checking = false;
+    disc.result = Some(shell_path::DiscoveryResult {
+        shell: None,
+        outcome: runner_core::protocol::DiscoveryOutcome::Ok,
+        duration_ms: 0,
+        env: login_env,
+    });
+    let discovery = Arc::new(RwLock::new(disc));
+    let core = crate::test_support::core(
+        Arc::new(db::open_fixture_pool(&app_data.join("runner.db")).unwrap()),
+        app_data.clone(),
+        session::SessionManager::new(
+            env.clone(),
+            discovery.clone(),
+            Arc::new(session::pty_runtime::PtyRuntime::new()),
+        ),
+        env,
+        discovery,
+    );
+
+    // Seed completed onboarding + a saved chat tab so route restoration and onboarding
+    // state can be verified immediately on the very first main-thread frame.
+    db::mark_onboarding_completed(&core.db).unwrap();
+    let tab_id = {
+        let conn = core.db.get().unwrap();
+        conn.execute(
+            "INSERT INTO sessions(id, status, agent_runtime, agent_command, title)
+             VALUES ('chat-restore-1510', 'stopped', 'codex', 'codex', 'Restored Chat')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let mut layout = crate::PaneLayout::single(Some("chat-restore-1510"), &[]);
+        layout.id = "01ARZ3NDEKTSV4RRFFQ69G5FC0".into();
+        runner_daemon::ops::node::node_tab_upsert(&core, layout.upsert_input().unwrap())
+            .unwrap()
+            .id
+    };
+
+    let forbid_foreground = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let client = DaemonClient::new(Arc::new(HookedTransport {
+        inner: runner_daemon::daemon::InProcessTransport(core.clone()),
+        forbid_foreground: Arc::clone(&forbid_foreground),
+        calls: Arc::clone(&calls),
+    }));
+
+    // 1. Pre-load initial snapshot on a real background OS thread (mirroring startup.rs).
+    let bg_client = client.clone();
+    let bg_app_data = app_data.clone();
+    let prepared = std::thread::spawn(move || AppStore::prepare_initial(bg_client, &bg_app_data))
+        .join()
+        .expect("prepare_initial background worker");
+
+    #[cfg(unix)]
+    let command_support = Some(CommandInstallSupport::isolated(system_bin));
+    #[cfg(not(unix))]
+    let command_support = {
+        let _ = system_bin;
+        None
+    };
+
+    let mut cx = TestAppContext::single();
+    let settings_path = temp.path().join("settings.json");
+    let native_paths = runner_core::daemon_process::NativePaths {
+        home_dir: Some(home.clone()),
+        app_data_dir: app_data.clone(),
+        log_dir: temp.path().join("logs"),
+    };
+
+    // 1b. Pre-bootstrap globals MUST install cleanly BEFORE GlobalAppStore exists
+    //     (regression test for startup panic when notifications/clipboard ran too early).
+    cx.update(|cx| {
+        crate::startup::install_pre_bootstrap_globals(native_paths.clone(), cx);
+        assert!(cx.try_global::<GlobalAppStore>().is_none());
+    });
+
+    // 2. Constructing AppStore::from_prepared on GPUI's main thread must execute ZERO
+    //    foreground daemon RPCs and ZERO UI-thread filesystem syscalls.
+    forbid_foreground.store(true, Ordering::Release);
+    let store = assert_no_fs_syscalls(|| {
+        cx.new(|cx| {
+            AppStore::from_prepared(
+                core.clone(),
+                client.clone(),
+                prepared,
+                Some(home.clone()),
+                command_support,
+                settings_path.clone(),
+                AppSettings::default(),
+                None,
+                cx,
+            )
+        })
+    });
+    forbid_foreground.store(false, Ordering::Release);
+
+    // Immediately after from_prepared (before background startup runtime init drains):
+    // - onboarding and saved tab/session state are already populated (no empty/onboarding flash)
+    // - MCP removal, skill defaults, and command default have NOT run synchronously on main thread.
+    store.read_with(&cx, |store, _| {
+        assert!(store.onboarding_completed());
+        assert!(store.nodes.iter().any(|node| node.id == tab_id));
+        assert!(store
+            .sessions
+            .iter()
+            .any(|session| session.session_id == "chat-restore-1510"));
+        assert!(!store.settings.mcp_registrations_removed);
+        assert!(!store.runner_skill_status().detected);
+        assert!(!store.settings.initialized_command_install);
+    });
+
+    // 3. Post-store globals (GlobalAppStore, notifications, OSC 52 clipboard, updater,
+    //    keybindings, menus) install via the shared production helper, and restoring
+    //    `chats/chat-restore-1510` lands directly on Chat with onboarding completed.
+    cx.update(|cx| {
+        crate::startup::install_post_store_globals(store.clone(), &app_data, false, cx);
+    });
+    let win = cx.add_window(|window, cx| {
+        crate::surfaces::root::NativeRoot::new(
+            "win-startup-1510".into(),
+            temp.path().join("logs"),
+            Some("chats/chat-restore-1510".into()),
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    win.read_with(&cx, |root, _| {
+        assert_eq!(root.route, crate::AppRoute::Chat);
+        assert_eq!(
+            root.tabs
+                .active()
+                .and_then(crate::PaneLayout::focused_session_id),
+            Some("chat-restore-1510")
+        );
+    })
+    .unwrap();
+
+    // 4. Draining startup runtime reconciliation completes MCP removal, skill defaults,
+    //    and command default WITHOUT synchronous `save_settings` writes on GPUI's foreground
+    //    executor, then persists `settings.json` on the background writer thread.
+    assert_no_fs_syscalls(|| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            let done = store.read_with(&cx, |store, _| {
+                store.settings.mcp_registrations_removed
+                    && store.runner_skill_status().detected
+                    && (!cfg!(unix) || store.settings.initialized_command_install)
+                    && store.settings_save_idle()
+            });
+            if done {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for startup runtime init and async settings save"
+            );
+            std::thread::yield_now();
+        }
+    });
+    let persisted = AppSettings::load(&settings_path).unwrap();
+    assert!(persisted.mcp_registrations_removed);
+    #[cfg(unix)]
+    assert!(persisted.initialized_command_install);
+    let skill_file = home
+        .join(".agents/skills")
+        .join(agent_skill::skill_name(cfg!(debug_assertions)))
+        .join("SKILL.md");
+    assert!(skill_file.exists());
+    #[cfg(unix)]
+    {
+        let cmd_link = local_bin.join(if cfg!(debug_assertions) {
+            "runner-dev"
+        } else {
+            "runner"
+        });
+        assert!(cmd_link.exists());
+    }
+}
+
+#[test]
+fn async_settings_save_preserves_ordering_with_user_edits_and_quit_flush_1510() {
+    use gpui::TestAppContext;
+    use runner_core::app_paths::test_hooks::assert_no_fs_syscalls;
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = test_lifecycle_store(&mut cx, temp.path());
+    let settings_path = store.read_with(&cx, |store, _| store.settings_path.clone());
+    let after_write_gate = store.read_with(&cx, |store, _| {
+        Arc::clone(&store.settings_save_after_write_gate)
+    });
+    let pre_lock_gate = store.read_with(&cx, |store, _| {
+        Arc::clone(&store.settings_save_pre_lock_gate)
+    });
+
+    // 1. Gated interleaving: worker A writes A (`app_zoom = 1.0`) and pauses before
+    //    releasing the writer lock; UI schedules B (`app_zoom = 1.3`) whose worker is
+    //    held before acquiring the lock so B cannot win the lock race. Release A, then
+    //    call `flush_pending_settings_save()` (simulating a windowless macOS quit).
+    //    Flush MUST detect `written_seq (A) < requested (B)` and persist B durably.
+    let (a_wrote_tx, a_wrote_rx) = std::sync::mpsc::channel();
+    let (a_release_tx, a_release_rx) = std::sync::mpsc::channel();
+    *after_write_gate.lock().unwrap() = Some((a_wrote_tx, a_release_rx));
+    store.update(&mut cx, |store, cx| {
+        assert_no_fs_syscalls(|| {
+            store.settings.mcp_registrations_removed = true;
+            store.settings.app_zoom = 1.0;
+            store.schedule_settings_save(cx);
+        });
+    });
+    a_wrote_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("worker A should finish writing A and pause before releasing lock");
+
+    let (b_entered_tx, b_entered_rx) = std::sync::mpsc::channel();
+    let (b_release_tx, b_release_rx) = std::sync::mpsc::channel();
+    *pre_lock_gate.lock().unwrap() = Some((b_entered_tx, b_release_rx));
+    store.update(&mut cx, |store, cx| {
+        assert_no_fs_syscalls(|| {
+            store.settings.initialized_command_install = true;
+            store.settings.app_zoom = 1.3;
+            store.schedule_settings_save(cx);
+        });
+    });
+    b_entered_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("worker B should pause before acquiring writer lock");
+
+    // Let A finish and release the writer lock while B remains blocked pre-lock.
+    let _ = a_release_tx.send(());
+    let state = store.read_with(&cx, |store, _| Arc::clone(&store.settings_save_state));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Ok(guard) = state.try_lock()
+            && *guard == 1
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "worker A did not release lock"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(AppSettings::load(&settings_path).unwrap().app_zoom, 1.0);
+
+    // Windowless quit flush MUST persist B even though A completed after B was scheduled
+    // and B has not obtained the writer lock.
+    store.read_with(&cx, |store, _| {
+        assert!(!store.settings_save_idle());
+        store.flush_pending_settings_save();
+        assert!(store.settings_save_idle());
+    });
+    let flushed = AppSettings::load(&settings_path).unwrap();
+    assert!(flushed.mcp_registrations_removed);
+    assert!(flushed.initialized_command_install);
+    assert_eq!(flushed.app_zoom, 1.3);
+
+    // Releasing B afterward must NOT overwrite or regress state.
+    let _ = b_release_tx.send(());
+    cx.run_until_parked();
+    let after_b = AppSettings::load(&settings_path).unwrap();
+    assert_eq!(after_b.app_zoom, 1.3);
+
+    // 2. A newer synchronous user edit (`save_settings`) supersedes a queued async save.
+    let (old_entered_tx, old_entered_rx) = std::sync::mpsc::channel();
+    let (old_release_tx, old_release_rx) = std::sync::mpsc::channel();
+    *pre_lock_gate.lock().unwrap() = Some((old_entered_tx, old_release_rx));
+    store.update(&mut cx, |store, cx| {
+        assert_no_fs_syscalls(|| {
+            store.settings.app_zoom = 1.1;
+            store.schedule_settings_save(cx);
+        });
+    });
+    old_entered_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("old async save paused before lock");
+    store.update(&mut cx, |store, _| {
+        store.settings.app_zoom = 1.5;
+        store.save_settings();
+    });
+    let _ = old_release_tx.send(());
+    cx.run_until_parked();
+    let final_loaded = AppSettings::load(&settings_path).unwrap();
+    assert_eq!(final_loaded.app_zoom, 1.5);
+}

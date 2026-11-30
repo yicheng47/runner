@@ -5,7 +5,9 @@ use crate::surfaces::remote_client::model::{
     host_path_leaf, looks_like_windows_path, normalize_remote_host_path, Connection,
 };
 use gpui::{div, prelude::*, px, rems, AnyElement, App};
-use runner_core::app_paths::normalize_checkout_path;
+use runner_core::app_paths::checkout_alias_lookup_key;
+#[cfg(test)]
+use runner_core::app_paths::normalize_checkout_path_lexical;
 use runner_core::protocol::files::WorktreeKind;
 use runner_core::protocol::project::ProjectRow;
 use runner_core::protocol::worktree::WorktreeCheckout;
@@ -48,10 +50,10 @@ pub(crate) struct RowLocation {
     pub(crate) tooltip: Option<String>,
 }
 
-pub(super) struct PaneLocationInput<'a> {
-    pub(super) label: &'a str,
-    pub(super) cwd: Option<&'a str>,
-    pub(super) checkout: Option<&'a WorktreeCheckout>,
+pub(crate) struct PaneLocationInput<'a> {
+    pub(crate) label: &'a str,
+    pub(crate) cwd: Option<&'a str>,
+    pub(crate) checkout: Option<&'a WorktreeCheckout>,
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -61,29 +63,44 @@ enum CheckoutBucket {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LocationMode {
+pub(crate) enum LocationMode {
     Local,
     RemoteOnline,
     RemoteOffline,
 }
 
-fn location_checkout_key(path: &Path, is_remote: bool) -> PathBuf {
+fn location_checkout_key(
+    path: &Path,
+    is_remote: bool,
+    resolve_local: &impl Fn(&Path) -> PathBuf,
+) -> PathBuf {
     let raw = path.to_string_lossy();
     if is_remote || (cfg!(not(windows)) && looks_like_windows_path(&raw)) {
         PathBuf::from(normalize_remote_host_path(&raw))
     } else {
-        normalize_checkout_path(path)
+        checkout_alias_lookup_key(&resolve_local(path))
     }
 }
 
 /// Formats location display for a sidebar row across Projects and Active views.
 ///
 /// The line always identifies project and checkout, never a repository subfolder.
+#[cfg(test)]
 pub(super) fn resolve_row_location(
     project: Option<&ProjectRow>,
     panes: &[PaneLocationInput<'_>],
     home: Option<&str>,
     mode: LocationMode,
+) -> RowLocation {
+    resolve_row_location_with_resolver(project, panes, home, mode, normalize_checkout_path_lexical)
+}
+
+pub(crate) fn resolve_row_location_with_resolver(
+    project: Option<&ProjectRow>,
+    panes: &[PaneLocationInput<'_>],
+    home: Option<&str>,
+    mode: LocationMode,
+    resolve_local: impl Fn(&Path) -> PathBuf,
 ) -> RowLocation {
     let first_cwd = panes.iter().find_map(|pane| pane.cwd);
     let effective_home = if matches!(mode, LocationMode::Local) {
@@ -109,7 +126,7 @@ pub(super) fn resolve_row_location(
     for pane in panes {
         match pane.checkout {
             Some(state @ WorktreeCheckout::Git { top, .. }) => {
-                let norm = location_checkout_key(top, is_remote);
+                let norm = location_checkout_key(top, is_remote, &resolve_local);
                 if distinct.insert(CheckoutBucket::Git(norm.clone())) {
                     git_tops.push((norm, state, pane.cwd));
                 }
@@ -119,6 +136,7 @@ pub(super) fn resolve_row_location(
                     distinct.insert(CheckoutBucket::Plain(location_checkout_key(
                         Path::new(cwd),
                         is_remote,
+                        &resolve_local,
                     )));
                 }
             }
@@ -130,7 +148,7 @@ pub(super) fn resolve_row_location(
         let count = distinct.len();
         let summary = crate::i18n::tn("sidebar.checkouts_count", count);
         let active_prefix = project.map(|p| p.name.clone()).or_else(|| {
-            shared_main_checkout(&git_tops, is_remote)
+            shared_main_checkout(&git_tops, is_remote, &resolve_local)
                 .map(|main| compact_path(main, effective_home))
         });
         let active_line = match active_prefix {
@@ -348,13 +366,14 @@ fn fallback_active_label(
 fn shared_main_checkout<'a>(
     git_tops: &'a [(PathBuf, &WorktreeCheckout, Option<&str>)],
     is_remote: bool,
+    resolve_local: &impl Fn(&Path) -> PathBuf,
 ) -> Option<&'a Path> {
     let mut main: Option<&Path> = None;
     for (_, state, _) in git_tops {
         if let WorktreeCheckout::Git { main_checkout, .. } = state {
             if let Some(prev) = main {
-                if location_checkout_key(prev, is_remote)
-                    != location_checkout_key(main_checkout, is_remote)
+                if location_checkout_key(prev, is_remote, resolve_local)
+                    != location_checkout_key(main_checkout, is_remote, resolve_local)
                 {
                     return None;
                 }
@@ -462,7 +481,9 @@ impl Sidebar {
                 }
             })
             .collect::<Vec<_>>();
-        resolve_row_location(project.as_ref(), &panes, home, mode)
+        resolve_row_location_with_resolver(project.as_ref(), &panes, home, mode, |path| {
+            store.resolve_cached_checkout_path(path)
+        })
     }
 
     pub(super) fn mission_location(
@@ -501,7 +522,9 @@ impl Sidebar {
             cwd: summary.mission.cwd.as_deref(),
             checkout,
         };
-        resolve_row_location(project.as_ref(), &[pane], home, mode)
+        resolve_row_location_with_resolver(project.as_ref(), &[pane], home, mode, |path| {
+            store.resolve_cached_checkout_path(path)
+        })
     }
 }
 

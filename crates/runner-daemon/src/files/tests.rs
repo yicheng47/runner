@@ -432,6 +432,7 @@ fn an_edit_gives_one_change_and_one_status() {
     );
     assert_eq!(events[0].payload["paths"], serde_json::json!(["a.txt"]));
     assert_eq!(events[0].payload["folders"], serde_json::json!([""]));
+    assert_eq!(events[0].payload["root_missing"], serde_json::json!(false));
     assert_eq!(
         status_of(&events[1]).entries,
         [entry("a.txt", FileStatus::Modified)]
@@ -1478,7 +1479,9 @@ fn removing_watched_root_emits_changed_and_marks_root_missing() {
     let root_folder = serde_json::json!([""]);
     let no_paths = serde_json::json!([]);
     next_event_matching(&mut rx, &wt, FILES_CHANGED_EVENT, |event| {
-        event.payload["folders"] == root_folder && event.payload["paths"] == no_paths
+        event.payload["folders"] == root_folder
+            && event.payload["paths"] == no_paths
+            && event.payload["root_missing"] == serde_json::json!(true)
     });
     files.unwatch(1, &wt);
 }

@@ -2,6 +2,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use gpui::Context;
+
 use super::AppStore;
 use crate::app_settings::AppSettings;
 use runner_core::protocol::agent_skill;
@@ -214,15 +216,19 @@ pub(crate) fn run_user_command_action_serialized(
 }
 
 impl AppStore {
-    pub(crate) fn apply_command_default(&mut self, snapshot: CommandDefaultSnapshot) -> bool {
+    pub(super) fn apply_command_default_state(
+        &mut self,
+        snapshot: CommandDefaultSnapshot,
+    ) -> (bool, bool) {
+        let mut settings_dirty = false;
         if snapshot.newly_initialized && !self.settings.initialized_command_install {
             self.settings.initialized_command_install = true;
             self.command_install_initialized
                 .store(true, Ordering::Release);
-            self.save_settings();
+            settings_dirty = true;
         }
         if snapshot.seq < self.applied_command_status_seq {
-            return false;
+            return (false, settings_dirty);
         }
         self.applied_command_status_seq = snapshot.seq;
         match snapshot.status {
@@ -237,22 +243,19 @@ impl AppStore {
                 self.command_action_target = None;
             }
         }
-        true
+        (true, settings_dirty)
     }
 
-    pub(crate) fn initialize_command_default(&mut self) {
-        self.command_install_initialized
-            .store(self.settings.initialized_command_install, Ordering::Release);
-        let snapshot = reconcile_command_default_serialized(
-            &self.client,
-            self.home_dir.as_deref(),
-            &self.app_data_dir,
-            self.command_install_support.as_ref(),
-            &self.command_install_initialized,
-            &self.command_status_seq,
-            &self.command_reconcile_lock,
-        );
-        self.apply_command_default(snapshot);
+    pub(crate) fn apply_command_default(
+        &mut self,
+        snapshot: CommandDefaultSnapshot,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (changed, settings_dirty) = self.apply_command_default_state(snapshot);
+        if settings_dirty {
+            self.schedule_settings_save(cx);
+        }
+        changed
     }
 
     pub(crate) fn command_action_context(&self) -> CommandActionContext {
@@ -517,6 +520,7 @@ mod tests {
                 cx,
             )
         });
+        cx.run_until_parked();
 
         assert!(!store.read_with(&cx, |store, _| store.settings.initialized_command_install));
         assert!(!local_bin.join("runner-dev").exists());
@@ -534,7 +538,10 @@ mod tests {
                 },
             });
         }
-        store.update(&mut cx, |store, _| store.initialize_command_default());
+        store.update(&mut cx, |store, cx| {
+            store.schedule_startup_runtime_init(cx);
+        });
+        cx.run_until_parked();
         assert!(!store.read_with(&cx, |store, _| store.settings.initialized_command_install));
         assert!(!local_bin.join("runner-dev").exists());
 
@@ -547,7 +554,10 @@ mod tests {
                 env: shell_path::LoginShellEnv::default(),
             });
         }
-        store.update(&mut cx, |store, _| store.initialize_command_default());
+        store.update(&mut cx, |store, cx| {
+            store.schedule_startup_runtime_init(cx);
+        });
+        cx.run_until_parked();
         assert!(!store.read_with(&cx, |store, _| store.settings.initialized_command_install));
         assert!(!local_bin.join("runner-dev").exists());
 
@@ -563,7 +573,10 @@ mod tests {
                 },
             });
         }
-        store.update(&mut cx, |store, _| store.initialize_command_default());
+        store.update(&mut cx, |store, cx| {
+            store.schedule_startup_runtime_init(cx);
+        });
+        cx.run_until_parked();
 
         assert!(store.read_with(&cx, |store, _| store.settings.initialized_command_install));
         assert_eq!(

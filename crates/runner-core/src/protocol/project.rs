@@ -55,13 +55,21 @@ pub fn deepest_folder_of<'a>(
     resolve: bool,
 ) -> Option<usize> {
     let target = Path::new(path);
-    let resolved_target = resolve.then(|| target.canonicalize().ok()).flatten();
+    let resolved_target = resolve
+        .then(|| {
+            #[cfg(any(test, feature = "test-support"))]
+            crate::app_paths::test_hooks::record_fs_syscall("deepest_folder_of", target);
+            target.canonicalize().ok()
+        })
+        .flatten();
     folders
         .into_iter()
         .enumerate()
         .filter_map(|(index, folder)| {
             let depth = if resolve {
                 let folder = Path::new(folder);
+                #[cfg(any(test, feature = "test-support"))]
+                crate::app_paths::test_hooks::record_fs_syscall("deepest_folder_of", folder);
                 let resolved_folder = folder.canonicalize().ok();
                 match (resolved_target.as_deref(), resolved_folder.as_deref()) {
                     (Some(target), Some(folder)) => target

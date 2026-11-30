@@ -75,6 +75,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
+runner-core = { path = "../runner-core", features = ["test-support"] }
 runner-terminal = { path = "../runner-terminal", features = ["test-support"] }
 
 [target.'cfg(windows)'.dev-dependencies]

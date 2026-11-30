@@ -33,13 +33,17 @@ pub(crate) use elements::{
     default_session_label, direct_chat_display_status, project_children, session_label,
     session_label_live, sidebar_section_header, SidebarItemView,
 };
-pub(crate) use logic::AttentionState;
 #[cfg(test)]
-pub(crate) use worktree_archive::WorktreeRemoveState;
+pub(crate) use location::{
+    resolve_row_location_with_resolver, LocationKind, LocationMode, PaneLocationInput,
+};
+pub(crate) use logic::AttentionState;
 pub(crate) use worktree_archive::{
     checked_worktrees_to_remove, render_worktree_remove_options, WorktreeCleanScope,
     WorktreeRemoveOption, WorktreeToRemove,
 };
+#[cfg(test)]
+pub(crate) use worktree_archive::{emptied_managed_worktrees_for_archive, WorktreeRemoveState};
 
 use super::*;
 use crate::surfaces::front_page::model::{

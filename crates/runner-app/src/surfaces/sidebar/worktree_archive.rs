@@ -1,8 +1,8 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use gpui::{div, prelude::*, px, rems, svg, AnyElement, FontWeight, MouseButton, Window};
-use runner_core::app_paths::{normalize_checkout_path, same_normalized_checkout_path};
+use runner_core::app_paths::{checkout_path_lookup_key, same_normalized_checkout_path};
 use runner_core::protocol::files::WorktreeKind;
 use runner_core::protocol::worktree::WorktreeCheckout;
 
@@ -59,6 +59,7 @@ fn format_worktree_display_path(main_checkout: &Path, top: &Path) -> String {
 }
 
 fn extract_managed_candidate(
+    store: &AppStore,
     checkout: &WorktreeCheckout,
 ) -> Option<(PathBuf, PathBuf, String, String)> {
     let WorktreeCheckout::Git {
@@ -74,8 +75,8 @@ fn extract_managed_candidate(
     else {
         return None;
     };
-    let norm_top = normalize_checkout_path(top);
-    let norm_main = normalize_checkout_path(main_checkout);
+    let norm_top = store.resolve_cached_checkout_path(top);
+    let norm_main = store.resolve_cached_checkout_path(main_checkout);
     let label = branch
         .as_deref()
         .filter(|b| !b.is_empty())
@@ -132,11 +133,18 @@ pub(crate) fn emptied_managed_worktrees_for_archive(
         {
             continue;
         }
-        if let Some(cwd) = session.cwd.as_deref()
-            && let Some(WorktreeCheckout::Git { top, .. }) =
-                store.worktree_checkout_for(cwd, session.project_id.as_deref())
-        {
-            surviving_tops.insert(normalize_checkout_path(top));
+        if let Some(cwd) = session.cwd.as_deref().filter(|c| !c.trim().is_empty()) {
+            let Some(checkout) = store.worktree_checkout_for(cwd, session.project_id.as_deref())
+            else {
+                // Suppress cleanup options while any surviving checkout is still pending,
+                // because it may be a subdirectory or symlink alias of a candidate worktree.
+                return Vec::new();
+            };
+            if let WorktreeCheckout::Git { top, .. } = checkout {
+                surviving_tops.insert(checkout_path_lookup_key(
+                    &store.resolve_cached_checkout_path(top),
+                ));
+            }
         }
     }
     for summary in &store.missions {
@@ -145,19 +153,36 @@ pub(crate) fn emptied_managed_worktrees_for_archive(
         {
             continue;
         }
-        if let Some(cwd) = summary.mission.cwd.as_deref()
-            && let Some(WorktreeCheckout::Git { top, .. }) =
-                store.worktree_checkout_for(cwd, summary.mission.project_id.as_deref())
+        if let Some(cwd) = summary
+            .mission
+            .cwd
+            .as_deref()
+            .filter(|c| !c.trim().is_empty())
         {
-            surviving_tops.insert(normalize_checkout_path(top));
+            let Some(checkout) =
+                store.worktree_checkout_for(cwd, summary.mission.project_id.as_deref())
+            else {
+                return Vec::new();
+            };
+            if let WorktreeCheckout::Git { top, .. } = checkout {
+                surviving_tops.insert(checkout_path_lookup_key(
+                    &store.resolve_cached_checkout_path(top),
+                ));
+            }
         }
         if let Some(slots) = store.mission_sessions.get(&summary.mission.id) {
             for slot in slots {
-                if let Some(cwd) = slot.session.cwd.as_deref()
-                    && let Some(WorktreeCheckout::Git { top, .. }) =
+                if let Some(cwd) = slot.session.cwd.as_deref().filter(|c| !c.trim().is_empty()) {
+                    let Some(checkout) =
                         store.worktree_checkout_for(cwd, summary.mission.project_id.as_deref())
-                {
-                    surviving_tops.insert(normalize_checkout_path(top));
+                    else {
+                        return Vec::new();
+                    };
+                    if let WorktreeCheckout::Git { top, .. } = checkout {
+                        surviving_tops.insert(checkout_path_lookup_key(
+                            &store.resolve_cached_checkout_path(top),
+                        ));
+                    }
                 }
             }
         }
@@ -166,11 +191,13 @@ pub(crate) fn emptied_managed_worktrees_for_archive(
     let mut seen_tops = BTreeSet::new();
     let mut candidates = Vec::new();
     let mut push_checkout = |checkout: &WorktreeCheckout| {
-        let Some((main_checkout, top, branch, display_path)) = extract_managed_candidate(checkout)
+        let Some((main_checkout, top, branch, display_path)) =
+            extract_managed_candidate(store, checkout)
         else {
             return;
         };
-        if surviving_tops.contains(&top) || !seen_tops.insert(top.clone()) {
+        let top_key = checkout_path_lookup_key(&top);
+        if surviving_tops.contains(&top_key) || !seen_tops.insert(top_key) {
             return;
         }
         candidates.push(WorktreeRemoveOption {
@@ -492,12 +519,13 @@ impl NativeRoot {
         confirm.worktree_check_generation = confirm.worktree_check_generation.wrapping_add(1);
         let confirm_id = confirm.id;
         let generation = confirm.worktree_check_generation;
-        let repos = worktree_options
-            .iter()
-            .map(|opt| opt.main_checkout.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
+        let mut repos_by_key = BTreeMap::new();
+        for opt in &worktree_options {
+            repos_by_key
+                .entry(checkout_path_lookup_key(&opt.main_checkout))
+                .or_insert_with(|| opt.main_checkout.clone());
+        }
+        let repos = repos_by_key.into_values().collect::<Vec<_>>();
         let client = self.app_store.read(cx).client.clone();
         let task = cx.background_spawn(async move {
             repos

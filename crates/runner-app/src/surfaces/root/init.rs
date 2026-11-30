@@ -233,7 +233,14 @@ impl NativeRoot {
         let active_chat_detail = tabs
             .active()
             .and_then(PaneLayout::focused_session_id)
-            .and_then(|session_id| core.session_get(session_id).ok().flatten());
+            .and_then(|session_id| {
+                app_store
+                    .read(cx)
+                    .session_details
+                    .get(session_id)
+                    .cloned()
+                    .or_else(|| core.session_get(session_id).ok().flatten())
+            });
         let initial_session_key = active_chat_detail
             .as_ref()
             .and_then(|entry| entry.agent_session_key.clone());

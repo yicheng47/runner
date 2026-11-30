@@ -1,8 +1,6 @@
 use std::ffi::OsString;
 use std::fmt;
-#[cfg(not(windows))]
-use std::path::Component;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 const APP_IDENTIFIER: &str = "com.wycstudios.runner";
 
@@ -104,12 +102,155 @@ pub fn daemon_endpoint(app_data_dir: &Path, debug: bool) -> IpcEndpoint {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_hooks {
+    use std::cell::{Cell, RefCell};
+    use std::path::{Path, PathBuf};
+
+    use super::{normalize_checkout_path_lexical, normalized_checkout_starts_with};
+
+    thread_local! {
+        static FORBID_FS_SYSCALLS: Cell<bool> = const { Cell::new(false) };
+        static FS_SYSCALL_COUNT: Cell<usize> = const { Cell::new(0) };
+        static FORBIDDEN_PREFIXES: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn record_fs_syscall(op: &str, path: &Path) {
+        FS_SYSCALL_COUNT.with(|count| count.set(count.get() + 1));
+        FORBID_FS_SYSCALLS.with(|forbid| {
+            assert!(
+                !forbid.get(),
+                "forbidden synchronous filesystem call `{op}` on current thread for {}",
+                path.display()
+            );
+        });
+        FORBIDDEN_PREFIXES.with(|prefixes| {
+            let prefixes = prefixes.borrow();
+            if prefixes.is_empty() {
+                return;
+            }
+            let lexical = normalize_checkout_path_lexical(path);
+            for prefix in prefixes.iter() {
+                assert!(
+                    !normalized_checkout_starts_with(&lexical, prefix),
+                    "forbidden synchronous filesystem call `{op}` under {} for {}",
+                    prefix.display(),
+                    path.display()
+                );
+            }
+        });
+    }
+
+    /// Runs `f` while asserting that the current thread performs zero blocking
+    /// filesystem calls through `runner_core::app_paths` helpers.
+    pub fn assert_no_fs_syscalls<R>(f: impl FnOnce() -> R) -> R {
+        struct Guard(bool);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                FORBID_FS_SYSCALLS.with(|flag| flag.set(self.0));
+            }
+        }
+        let prev = FORBID_FS_SYSCALLS.with(|flag| flag.replace(true));
+        let before = FS_SYSCALL_COUNT.with(Cell::get);
+        let _guard = Guard(prev);
+        let result = f();
+        let after = FS_SYSCALL_COUNT.with(Cell::get);
+        assert_eq!(
+            after, before,
+            "unexpected synchronous filesystem call(s) on current thread"
+        );
+        result
+    }
+
+    /// Runs `f` while asserting that the current thread performs zero blocking
+    /// filesystem calls under `forbidden_prefix`.
+    pub fn assert_no_fs_syscalls_under<R>(forbidden_prefix: &Path, f: impl FnOnce() -> R) -> R {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                FORBIDDEN_PREFIXES.with(|prefixes| {
+                    prefixes.borrow_mut().pop();
+                });
+            }
+        }
+        let normalized_prefix = normalize_checkout_path_lexical(forbidden_prefix);
+        FORBIDDEN_PREFIXES.with(|prefixes| prefixes.borrow_mut().push(normalized_prefix));
+        let _guard = Guard;
+        f()
+    }
+}
+
+/// Normalizes `path` lexically without touching the filesystem: resolves `.`
+/// and `..`, removes redundant separators, and on Windows strips `\\?\`
+/// verbatim prefixes, unifies separators to `\`, and uppercases drive letters.
+pub fn normalize_checkout_path_lexical(path: &Path) -> PathBuf {
+    clean_lexical_path(path)
+}
+
+/// Normalizes `path` lexically without collapsing `..` components, so paths
+/// that traverse a symlink (`a/link/../wt`) never conflate with `a/wt` prior
+/// to off-thread filesystem canonicalization.
+pub fn normalize_checkout_path_preserve_parents(path: &Path) -> PathBuf {
+    clean_lexical_path_inner(path, false)
+}
+
+/// Returns `true` if `path` contains any `..` (`Component::ParentDir`) segment.
+pub fn path_contains_parent_dir(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, Component::ParentDir))
+}
+
+/// Returns a pure lexical lookup key matching [`same_normalized_checkout_path`]
+/// comparison semantics (ASCII case-folded on Windows), without filesystem syscalls.
+pub fn checkout_path_lookup_key(path: &Path) -> PathBuf {
+    let lexical = normalize_checkout_path_lexical(path);
+    #[cfg(windows)]
+    {
+        match lexical.to_str() {
+            Some(raw) => PathBuf::from(raw.to_ascii_lowercase()),
+            None => lexical,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        lexical
+    }
+}
+
+/// Returns a lookup key for uncanonicalized alias paths that preserves `..`
+/// components (ASCII case-folded on Windows), preventing distinct symlink-parent
+/// paths such as `a/link/../wt` and `a/wt` from colliding in canonical caches.
+pub fn checkout_alias_lookup_key(path: &Path) -> PathBuf {
+    let lexical = normalize_checkout_path_preserve_parents(path);
+    #[cfg(windows)]
+    {
+        match lexical.to_str() {
+            Some(raw) => PathBuf::from(raw.to_ascii_lowercase()),
+            None => lexical,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        lexical
+    }
+}
+
+/// Compares two checkout paths using only pure lexical normalization (zero FS syscalls).
+pub fn same_lexical_checkout_path(a: &Path, b: &Path) -> bool {
+    same_normalized_checkout_path(
+        &normalize_checkout_path_lexical(a),
+        &normalize_checkout_path_lexical(b),
+    )
+}
+
 /// Canonicalizes an existing checkout (or its nearest existing ancestor when a
 /// checkout folder has been removed) and strips Windows's `\\?\` verbatim
 /// prefix, resolving 8.3 short names and unifying separators so paths from
 /// `git`, `std::fs::canonicalize`, and session/settings strings share one
 /// identity on every platform.
 pub fn normalize_checkout_path(path: &Path) -> PathBuf {
+    #[cfg(any(test, feature = "test-support"))]
+    test_hooks::record_fs_syscall("normalize_checkout_path", path);
     if let Ok(canon) = path.canonicalize() {
         return clean_canonical_path(canon);
     }
@@ -136,6 +277,8 @@ pub fn normalize_checkout_path(path: &Path) -> PathBuf {
 }
 
 pub fn same_checkout_path(a: &Path, b: &Path) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    test_hooks::record_fs_syscall("same_checkout_path", a);
     if a == b {
         return true;
     }
@@ -193,22 +336,34 @@ fn clean_canonical_path(path: PathBuf) -> PathBuf {
 
 #[cfg(windows)]
 fn clean_lexical_path(path: &Path) -> PathBuf {
+    clean_lexical_path_inner(path, true)
+}
+
+#[cfg(windows)]
+fn clean_lexical_path_inner(path: &Path, collapse_parent: bool) -> PathBuf {
     match path.to_str() {
-        Some(raw) => PathBuf::from(normalize_windows_lexical(raw)),
+        Some(raw) => PathBuf::from(normalize_windows_lexical_inner(raw, collapse_parent)),
         None => path.components().collect(),
     }
 }
 
 #[cfg(not(windows))]
 fn clean_lexical_path(path: &Path) -> PathBuf {
+    clean_lexical_path_inner(path, true)
+}
+
+#[cfg(not(windows))]
+fn clean_lexical_path_inner(path: &Path, collapse_parent: bool) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                if collapse_parent
+                    && matches!(out.components().next_back(), Some(Component::Normal(_)))
+                {
                     out.pop();
-                } else if !out.has_root() {
+                } else if !collapse_parent || !out.has_root() {
                     out.push(Component::ParentDir);
                 }
             }
@@ -230,6 +385,8 @@ fn clean_lexical_path(path: &Path) -> PathBuf {
 /// an open handle and distinguishing `STATUS_DELETE_PENDING` keeps deleted dirs
 /// as `Ok(false)` while preserving real permission/access failures as `Err`.
 pub fn check_existing_dir(path: &Path) -> std::io::Result<bool> {
+    #[cfg(any(test, feature = "test-support"))]
+    test_hooks::record_fs_syscall("check_existing_dir", path);
     #[cfg(not(windows))]
     {
         match std::fs::metadata(path) {
@@ -382,6 +539,8 @@ fn is_windows_delete_pending(path: &Path) -> bool {
 
 /// Returns `true` if `path` exists as a live, openable directory.
 pub fn is_existing_dir(path: &Path) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    test_hooks::record_fs_syscall("is_existing_dir", path);
     match check_existing_dir(path) {
         Ok(exists) => exists,
         // Keep ACL-protected folders out of the missing-directory branch while
@@ -392,6 +551,11 @@ pub fn is_existing_dir(path: &Path) -> bool {
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) fn normalize_windows_lexical(raw: &str) -> String {
+    normalize_windows_lexical_inner(raw, true)
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn normalize_windows_lexical_inner(raw: &str, collapse_parent: bool) -> String {
     let stripped;
     let s = if let Some(after) = raw.strip_prefix(r"\\?\") {
         if after
@@ -434,7 +598,11 @@ pub(crate) fn normalize_windows_lexical(raw: &str) -> String {
             match part {
                 "." => {}
                 ".." => {
-                    segs.pop();
+                    if collapse_parent {
+                        segs.pop();
+                    } else {
+                        segs.push("..");
+                    }
                 }
                 other => segs.push(other),
             }
@@ -457,9 +625,9 @@ pub(crate) fn normalize_windows_lexical(raw: &str) -> String {
             match part {
                 "" | "." => {}
                 ".." => {
-                    if segs.last().is_some_and(|last| *last != "..") {
+                    if collapse_parent && segs.last().is_some_and(|last| *last != "..") {
                         segs.pop();
-                    } else if !rooted {
+                    } else if !collapse_parent || !rooted {
                         segs.push("..");
                     }
                 }
@@ -485,9 +653,9 @@ pub(crate) fn normalize_windows_lexical(raw: &str) -> String {
         match part {
             "" | "." => {}
             ".." => {
-                if segs.last().is_some_and(|last| *last != "..") {
+                if collapse_parent && segs.last().is_some_and(|last| *last != "..") {
                     segs.pop();
-                } else if !rooted {
+                } else if !collapse_parent || !rooted {
                     segs.push("..");
                 }
             }
@@ -603,6 +771,67 @@ mod tests {
             &normalize_checkout_path(&gone_wt),
             &normalize_checkout_path(&wt_parent),
         ));
+    }
+
+    #[test]
+    fn lexical_checkout_helpers_normalize_without_fs_syscalls() {
+        test_hooks::assert_no_fs_syscalls(|| {
+            #[cfg(not(windows))]
+            {
+                assert_eq!(
+                    normalize_checkout_path_lexical(Path::new("/repo/./sub/../.worktrees/wt/")),
+                    PathBuf::from("/repo/.worktrees/wt")
+                );
+                assert_eq!(
+                    checkout_path_lookup_key(Path::new("/repo/.worktrees/wt/")),
+                    PathBuf::from("/repo/.worktrees/wt")
+                );
+                assert!(same_lexical_checkout_path(
+                    Path::new("/repo/.worktrees/wt"),
+                    Path::new("/repo/./.worktrees/wt/")
+                ));
+                assert_eq!(
+                    checkout_alias_lookup_key(Path::new("/a/link/../wt/")),
+                    PathBuf::from("/a/link/../wt")
+                );
+                assert_ne!(
+                    checkout_alias_lookup_key(Path::new("/a/link/../wt")),
+                    checkout_alias_lookup_key(Path::new("/a/wt"))
+                );
+                assert!(path_contains_parent_dir(Path::new("/a/link/../wt")));
+                assert!(!path_contains_parent_dir(Path::new("/a/./wt")));
+            }
+            #[cfg(windows)]
+            {
+                assert_eq!(
+                    normalize_checkout_path_lexical(Path::new(
+                        r"\\?\c:\Users\Dev\repo/./sub/../.worktrees/wt/"
+                    )),
+                    PathBuf::from(r"C:\Users\Dev\repo\.worktrees\wt")
+                );
+                assert_eq!(
+                    checkout_path_lookup_key(Path::new(r"C:\Users\Dev\Repo\")),
+                    checkout_path_lookup_key(Path::new(r"c:/users/dev/repo"))
+                );
+                assert!(same_lexical_checkout_path(
+                    Path::new(r"\\?\C:\Users\Dev\Repo"),
+                    Path::new(r"c:/users/dev/repo/")
+                ));
+                assert_ne!(
+                    checkout_alias_lookup_key(Path::new(r"C:\a\link\..\wt")),
+                    checkout_alias_lookup_key(Path::new(r"C:\a\wt"))
+                );
+                assert!(path_contains_parent_dir(Path::new(r"C:\a\link\..\wt")));
+            }
+            assert_eq!(
+                normalize_windows_lexical_inner(r"\\?\c:\a\link\..\wt/", false),
+                r"C:\a\link\..\wt"
+            );
+            assert_eq!(
+                normalize_windows_lexical_inner(r"\\server\share\link\..\wt\", false),
+                r"\\server\share\link\..\wt"
+            );
+        });
     }
 
     #[test]

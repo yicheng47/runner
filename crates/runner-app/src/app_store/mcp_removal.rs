@@ -1,4 +1,6 @@
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 use runner_core::protocol::ClientError as Error;
 type Result<T> = std::result::Result<T, Error>;
@@ -8,17 +10,36 @@ use super::AppStore;
 use crate::app_settings::AppSettings;
 
 impl AppStore {
-    pub(crate) fn initialize_mcp_removal(&mut self) {
-        if compute_mcp_removal(
-            &self.client,
-            self.settings.clone(),
-            self.home_dir.as_deref(),
-            &self.app_data_dir,
-        ) {
+    pub(super) fn apply_mcp_removal_completed(&mut self, completed: bool) -> bool {
+        if completed && !self.settings.mcp_registrations_removed {
             self.settings.mcp_registrations_removed = true;
-            self.save_settings();
+            self.mcp_removal_completed.store(true, Ordering::Release);
+            return true;
         }
+        false
     }
+}
+
+pub(super) fn reconcile_mcp_removal_serialized(
+    client: &runner_core::protocol::DaemonClient,
+    settings: AppSettings,
+    home: Option<&Path>,
+    app_data_dir: &Path,
+    completed_flag: &AtomicBool,
+    lock: &Mutex<()>,
+) -> bool {
+    if completed_flag.load(Ordering::Acquire) {
+        return false;
+    }
+    let _guard = lock.lock().unwrap();
+    if completed_flag.load(Ordering::Acquire) {
+        return false;
+    }
+    let completed = compute_mcp_removal(client, settings, home, app_data_dir);
+    if completed {
+        completed_flag.store(true, Ordering::Release);
+    }
+    completed
 }
 
 pub(super) fn compute_mcp_removal(

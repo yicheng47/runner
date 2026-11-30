@@ -565,6 +565,14 @@ fn detect_missing_worktree(
     cwd: &Path,
     project_cwd_hint: Option<&Path>,
 ) -> Result<Option<MissingWorktreeInfo>> {
+    detect_missing_worktree_with_hint(git, cwd, || Ok(project_cwd_hint.map(Path::to_path_buf)))
+}
+
+fn detect_missing_worktree_with_hint(
+    git: &Git,
+    cwd: &Path,
+    resolve_hint: impl FnOnce() -> Result<Option<PathBuf>>,
+) -> Result<Option<MissingWorktreeInfo>> {
     if is_existing_dir(cwd) {
         return Ok(None);
     }
@@ -588,9 +596,9 @@ fn detect_missing_worktree(
         }
     }
 
-    if let Some(hint) = project_cwd_hint {
+    if let Some(hint) = resolve_hint()? {
         let norm_cwd = normalize_checkout_path(cwd);
-        if let Ok(ctx) = repo_context(git, hint) {
+        if let Ok(ctx) = repo_context(git, &hint) {
             if let Some(entry) = ctx.entries.iter().find(|entry| {
                 !is_existing_dir(&entry.path)
                     && normalized_checkout_starts_with(&norm_cwd, &entry.path)
@@ -1051,10 +1059,19 @@ impl FilesService {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn worktree_checkout_state(
         &self,
         cwd: &Path,
         project_cwd_hint: Option<&Path>,
+    ) -> Result<WorktreeCheckout> {
+        self.worktree_checkout_state_with_hint(cwd, || Ok(project_cwd_hint.map(Path::to_path_buf)))
+    }
+
+    pub(crate) fn worktree_checkout_state_with_hint(
+        &self,
+        cwd: &Path,
+        resolve_hint: impl FnOnce() -> Result<Option<PathBuf>>,
     ) -> Result<WorktreeCheckout> {
         let Some(git) = self.git() else {
             return Ok(WorktreeCheckout::Plain {
@@ -1111,7 +1128,7 @@ impl FilesService {
             }
         }
 
-        if let Some(info) = detect_missing_worktree(&git, cwd, project_cwd_hint)? {
+        if let Some(info) = detect_missing_worktree_with_hint(&git, cwd, resolve_hint)? {
             let (branch, missing_branch, candidate_branches) = match info.resolution {
                 MissingBranchResolution::Surviving(branch) => (
                     Some(branch),
@@ -1128,8 +1145,8 @@ impl FilesService {
                 }
             };
             return Ok(WorktreeCheckout::Git {
-                top: info.worktree_root,
-                main_checkout: info.main_checkout,
+                top: normalize_checkout_path(&info.worktree_root),
+                main_checkout: normalize_checkout_path(&info.main_checkout),
                 kind: WorktreeKind::Linked,
                 managed: info.managed,
                 branch,
@@ -1316,14 +1333,35 @@ pub(crate) fn worktree_checkout(
     cwd: &Path,
     project_id: Option<&str>,
 ) -> Result<WorktreeCheckout> {
-    let hint = if let Some(id) = project_id {
-        let conn = core.db.get()?;
-        repo::project::get(&conn, id)?.map(|p| PathBuf::from(p.cwd))
-    } else {
-        let conn = core.db.get()?;
-        repo::project::find_for_path(&conn, &cwd.to_string_lossy())?.map(|p| PathBuf::from(p.cwd))
-    };
-    core.files.worktree_checkout_state(cwd, hint.as_deref())
+    core.files.worktree_checkout_state_with_hint(cwd, || {
+        if let Some(id) = project_id {
+            let conn = core.db.get()?;
+            return Ok(repo::project::get(&conn, id)?.map(|p| PathBuf::from(p.cwd)));
+        }
+        let projects = {
+            let conn = core.db.get()?;
+            repo::project::list(&conn)?
+        };
+        if projects.is_empty() {
+            return Ok(None);
+        }
+        let raw_cwd = cwd.to_string_lossy();
+        if let Some(index) = runner_core::protocol::project::deepest_folder_of(
+            projects.iter().map(|project| project.cwd.as_str()),
+            &raw_cwd,
+            false,
+        ) {
+            return Ok(Some(PathBuf::from(&projects[index].cwd)));
+        }
+        let norm_cwd = normalize_checkout_path(cwd);
+        let norm_cwd_str = norm_cwd.to_string_lossy();
+        Ok(runner_core::protocol::project::deepest_folder_of(
+            projects.iter().map(|project| project.cwd.as_str()),
+            &norm_cwd_str,
+            false,
+        )
+        .map(|index| PathBuf::from(&projects[index].cwd)))
+    })
 }
 
 pub(crate) fn resolve_worktree_base_dir<'a>(
