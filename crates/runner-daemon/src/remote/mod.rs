@@ -30,9 +30,9 @@ struct Envelope {
 }
 struct Inbox {
     commands: Mutex<mpsc::Receiver<Envelope>>,
+    watcher: Mutex<liveness::Watcher>,
     trust_writes: std::sync::OnceLock<Arc<channels::TrustWrites>>,
     companion: Arc<std::sync::OnceLock<Arc<dyn crate::companion::core::Core>>>,
-    signal: Arc<liveness::Trigger>,
 }
 pub enum Reply {
     Status(Box<RemoteStatus>),
@@ -52,6 +52,8 @@ pub struct RemoteHandle {
     restarts: watch::Receiver<u32>,
     #[cfg(test)]
     signal: Arc<liveness::Trigger>,
+    #[cfg(test)]
+    http: transport::HttpClient,
 }
 impl Default for RemoteHandle {
     fn default() -> Self {
@@ -70,6 +72,8 @@ impl Default for RemoteHandle {
             restarts: watch::channel(0).1,
             #[cfg(test)]
             signal: Default::default(),
+            #[cfg(test)]
+            http: transport::HttpClient::new(),
         }
     }
 }
@@ -299,6 +303,15 @@ fn spawn_with_clock(
     events: crate::events::EventChannel,
     clock: Clock,
 ) -> RemoteHandle {
+    spawn_with_http(root, store, events, clock, transport::HttpClient::new())
+}
+fn spawn_with_http(
+    root: PathBuf,
+    store: Arc<dyn SecretStore>,
+    events: crate::events::EventChannel,
+    clock: Clock,
+    http: transport::HttpClient,
+) -> RemoteHandle {
     let (tx, rx) = mpsc::channel(16);
     let initial_status = Saved::load(&root)
         .ok()
@@ -327,11 +340,14 @@ fn spawn_with_clock(
     };
     let companion = Arc::new(std::sync::OnceLock::new());
     let signal = Arc::new(liveness::Trigger::default());
+    // Register the OS/liveness watcher before exposing or using the shared HTTP client so proxy
+    // changes arriving during restore or the initial upgrade are never lost.
+    let watcher = liveness::Watcher::new_with_trigger(signal.clone(), clock.native_watch());
     let rx = Arc::new(Inbox {
         companion: companion.clone(),
         commands: Mutex::new(rx),
+        watcher: Mutex::new(watcher),
         trust_writes: std::sync::OnceLock::new(),
-        signal: signal.clone(),
     });
     let cancel = CancellationToken::new();
     let stop = cancel.clone();
@@ -341,6 +357,8 @@ fn spawn_with_clock(
     let client_root = root.clone();
     let client_store = store.clone();
     let client_events = events.clone();
+    let worker_http = http.clone();
+    let client_http = http.clone();
     tokio::spawn(async move {
         let mut attempt = 0;
         loop {
@@ -352,6 +370,7 @@ fn spawn_with_clock(
                 rx.clone(),
                 stop.clone(),
                 clock.clone(),
+                worker_http.clone(),
             ));
             let result = tokio::select! {
                 result = &mut task => Some(result),
@@ -368,6 +387,7 @@ fn spawn_with_clock(
             log::error!(
                 "remote task ended unexpectedly: {error}; restarting independently of sessions"
             );
+            worker_http.refresh();
             let mut status = status_tx.status.borrow().clone();
             status.last_error = Some(error.clone());
             status_tx.status.send_replace(status.clone());
@@ -394,6 +414,7 @@ fn spawn_with_clock(
                 break;
             }
         }
+        drop(rx);
         stopped_tx.send_replace(true);
     });
     let client = client::Client::new(
@@ -402,6 +423,7 @@ fn spawn_with_clock(
         status.clone(),
         client_events,
         cancel.clone(),
+        client_http,
     );
     RemoteHandle {
         client: Some(client),
@@ -415,6 +437,8 @@ fn spawn_with_clock(
         restarts,
         #[cfg(test)]
         signal,
+        #[cfg(test)]
+        http,
     }
 }
 
@@ -458,6 +482,7 @@ async fn apply_input(
     Ok(effects)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     root: PathBuf,
     store: Arc<dyn SecretStore>,
@@ -466,22 +491,23 @@ async fn run(
     inbox: Arc<Inbox>,
     cancel: CancellationToken,
     clock: Clock,
+    client: transport::HttpClient,
 ) -> Result<(), String> {
     let startup_error = status_tx.status.borrow().last_error.clone();
     let mut rx = inbox.commands.lock().await;
+    let mut watcher = inbox.watcher.lock().await;
     let prepare_root = root.clone();
     let prepare_store = store.clone();
     let mut preparation = tokio::task::spawn_blocking(move || -> Result<_, &'static str> {
-        let client = transport::client()?;
         let saved = Saved::load(&prepare_root)?;
         let (identity, secrets) = store::restore(
             prepare_store.as_ref(),
             saved.as_ref().map(|s| s.origin.as_str()),
         )?;
         let trust = trust::Trust::load(&prepare_root)?;
-        Ok((client, saved, identity, secrets, trust))
+        Ok((saved, identity, secrets, trust))
     });
-    let (client, saved, identity, secrets, trust) = loop {
+    let (saved, identity, secrets, trust) = loop {
         tokio::select! {
             prepared = &mut preparation => break prepared.map_err(|error| format!("Remote startup worker failed: {error}"))??,
             _ = cancel.cancelled() => return Ok(()),
@@ -538,8 +564,6 @@ async fn run(
     }
     let mut pending_start: Option<oneshot::Sender<Result<Reply, String>>> = None;
     let mut channels: Option<channels::Channels> = None;
-    let mut watcher =
-        liveness::Watcher::new_with_trigger(inbox.signal.clone(), clock.native_watch());
     let mut last_clock: Option<(chrono::DateTime<Utc>, tokio::time::Instant)> = None;
     publish(&machine, &events, &status_tx);
     loop {
@@ -592,6 +616,8 @@ async fn run(
         };
         enum Wake {
             Step(Input, Option<oneshot::Sender<Result<Reply, String>>>),
+            SocketLost(transport::Failure),
+            Probe,
             Trust(channels::Completion),
             Channel(channels::Event),
             Continue,
@@ -604,9 +630,11 @@ async fn run(
                 None => Wake::Closed,
             },
             _ = delay => Wake::Step(Input::Deadline, None),
-            _ = watcher.next() => Wake::Step(Input::Probe, None),
+            _ = watcher.next() => Wake::Probe,
             _ = clock_tick => Wake::Continue,
-            _ = async { match task { Some(task) => { let _ = task.await; }, None => std::future::pending().await } } => Wake::Step(Input::Failure(transport::Failure::network()), None),
+            _ = async { match task { Some(task) => { let _ = task.await; }, None => std::future::pending().await } } => {
+                Wake::SocketLost(transport::Failure::network())
+            },
             _ = async { match &writer { Some(tx) => { let _ = tx.reserve_many(CONTROL_HEADROOM + 1).await; }, None => std::future::pending().await } }, if !writer_ready => Wake::Continue,
             completion = async {
                 match trust_writes.get() { Some(writes) => writes.next().await, None => std::future::pending().await }
@@ -615,7 +643,7 @@ async fn run(
                 match &mut channels { Some(routes) => routes.next().await, None => std::future::pending().await }
             }, if writer_ready => Wake::Channel(event),
             frame = read => {
-                let input = match frame {
+                match frame {
                     Some(Ok(Message::Text(text))) => {
                         let mut failure = None;
                         if text.len() <= remote::MAX_CONTROL_SIZE && matches!(machine.status.state, remote::RemoteState::Connected { .. }) {
@@ -634,33 +662,43 @@ async fn run(
                                 _ => {}
                             }
                         }
-                        match failure { Some(failure) => Input::Failure(failure), None => Input::Text(text.to_string()) }
+                        match failure {
+                            Some(failure) => Wake::SocketLost(failure),
+                            None => Wake::Step(Input::Text(text.to_string()), None),
+                        }
                     },
                     Some(Ok(Message::Close(frame))) => {
                         let code = frame.map(|f| u16::from(f.code)).unwrap_or(1006);
                         log::info!("remote close: {code}");
-                        Input::Failure(transport::Failure { retry: remote::close_action(code), message: format!("Remote connection closed ({code})."), code: "unknown".into() })
+                        let failure = transport::Failure { retry: remote::close_action(code), message: format!("Remote connection closed ({code})."), code: "unknown".into() };
+                        if code == 1006 {
+                            Wake::SocketLost(failure)
+                        } else {
+                            Wake::Step(Input::Failure(failure), None)
+                        }
                     }
                     Some(Ok(Message::Ping(_))) => {
                         if let Some(writer) = &writer { let _ = writer.try_send(Write::Flush); }
-                        Input::Frame
+                        Wake::Step(Input::Frame, None)
                     },
-                    Some(Ok(Message::Pong(_))) => Input::Frame,
+                    Some(Ok(Message::Pong(_))) => Wake::Step(Input::Frame, None),
                     Some(Ok(Message::Binary(bytes))) => {
-                        let mut input = Input::Frame;
+                        let mut lost = None;
                         if let (Some(routes), Some((id, frame))) = (&mut channels, runner_core::companion::channel::unwrap(&bytes)) {
                             if !routes.feed(id, frame) {
                                 routes.sync(&mut machine);
                                 publish(&machine, &events, &status_tx);
-                                if let Err(failure) = send_frames(&socket, [channels::close_message(id)]) { input = Input::Failure(failure); }
+                                if let Err(failure) = send_frames(&socket, [channels::close_message(id)]) { lost = Some(failure); }
                             }
                         }
-                        input
+                        match lost {
+                            Some(failure) => Wake::SocketLost(failure),
+                            None => Wake::Step(Input::Frame, None),
+                        }
                     }
-                    Some(Ok(_)) => Input::Frame,
-                    _ => Input::Failure(transport::Failure::network()),
-                };
-                Wake::Step(input, None)
+                    Some(Ok(_)) => Wake::Step(Input::Frame, None),
+                    _ => Wake::SocketLost(transport::Failure::network()),
+                }
             }
         };
         let after_wall = clock.now();
@@ -677,6 +715,15 @@ async fn run(
                 return Ok(());
             }
             Wake::Continue => continue,
+            Wake::SocketLost(failure) => {
+                invalidate_socket(&client, &socket);
+                (Input::Failure(failure), None)
+            }
+            Wake::Probe => {
+                log::info!("remote: network or proxy change detected; refreshing HTTP clients");
+                client.refresh();
+                (Input::Probe, None)
+            }
             Wake::Trust(completion) => {
                 trust_writes.get().unwrap().complete(
                     completion,
@@ -703,7 +750,10 @@ async fn run(
                     publish(&machine, &events, &status_tx);
                 }
                 match output.map(|frame| send_frames(&socket, [frame])) {
-                    Some(Err(f)) => (Input::Failure(f), None),
+                    Some(Err(f)) => {
+                        invalidate_socket(&client, &socket);
+                        (Input::Failure(f), None)
+                    }
                     _ => continue,
                 }
             }
@@ -712,7 +762,7 @@ async fn run(
         let quiet_frame = matches!(&input, Input::Frame);
         #[cfg(test)]
         if let Input::Command(Command::TestSocket(test)) = input {
-            socket = Some(Relay::new(*test.0));
+            socket = Some(Relay::new(*test.0, None));
             machine.mark_connected_for_test(clock.now());
             last_clock = None;
             if let Some(reply) = reply {
@@ -723,6 +773,14 @@ async fn run(
         }
         let logout = matches!(&input, Input::Command(Command::Logout));
         let starting = matches!(&input, Input::Command(Command::Start { .. }));
+        let retrying = matches!(&input, Input::Command(Command::Retry));
+        #[cfg(test)]
+        let socket_timeout_input = matches!(
+            &input,
+            Input::Deadline | Input::Probe | Input::Command(Command::TestDeadline)
+        );
+        #[cfg(not(test))]
+        let socket_timeout_input = matches!(&input, Input::Deadline | Input::Probe);
         let trust_command = matches!(
             &input,
             Input::Command(
@@ -774,11 +832,23 @@ async fn run(
                 return Err(error.into());
             }
         };
+        if retrying {
+            client.refresh();
+        }
+        if socket_timeout_input
+            && matches!(
+                machine.status.state,
+                remote::RemoteState::Reconnecting { .. }
+            )
+        {
+            invalidate_socket(&client, &socket);
+        }
         let only_ping = matches!(effects.as_slice(), [Effect::Ping]);
         let changed = (!quiet_frame && !only_ping) || (!effects.is_empty() && !only_ping);
         let frames = channels::transition(&mut channels, &mut machine, &effects, revoke.as_deref());
         if !frames.is_empty() {
             if let Err(failure) = send_frames(&socket, frames) {
+                invalidate_socket(&client, &socket);
                 effects.extend(
                     apply_input(
                         &mut machine,
@@ -899,7 +969,7 @@ async fn perform(
     machine: &mut Machine,
     effects: Vec<Effect>,
     socket: &mut Option<Relay>,
-    client: &reqwest::Client,
+    client: &transport::HttpClient,
     store: &Arc<dyn SecretStore>,
     root: &std::path::Path,
     events: &crate::events::EventChannel,
@@ -920,6 +990,7 @@ async fn perform(
                     .start_deadline()
                     .and_then(|at| at.signed_duration_since(clock.now()).to_std().ok())
                     .unwrap_or_default();
+                let generation = client.generation();
                 Some(Input::Started(
                     tokio::time::timeout(
                         remaining,
@@ -932,7 +1003,11 @@ async fn perform(
                         ),
                     )
                     .await
-                    .unwrap_or_else(|_| Err(transport::Failure::network())),
+                    .unwrap_or_else(|_| {
+                        log::warn!("remote RPC StartEnrollment: transport failure (timeout)");
+                        client.invalidate_generation(generation);
+                        Err(transport::Failure::network())
+                    }),
                 ))
             }
             Effect::Poll(request) => Some(Input::Polled(
@@ -957,8 +1032,8 @@ async fn perform(
                     )
                     .await
                     {
-                        Ok(connection) => {
-                            *socket = Some(Relay::new(connection));
+                        Ok((connection, generation)) => {
+                            *socket = Some(Relay::new(connection, Some(generation)));
                             machine.deadline = Some(
                                 (clock.now() + chrono::Duration::seconds(10)).min(if s.activated {
                                     chrono::DateTime::<Utc>::MAX_UTC
@@ -974,9 +1049,13 @@ async fn perform(
                     Some(Input::Failure(transport::Failure::protocol()))
                 }
             }
-            Effect::Ping => send_frames(socket, [Message::Ping(Vec::new().into())])
-                .err()
-                .map(Input::Failure),
+            Effect::Ping => match send_frames(socket, [Message::Ping(Vec::new().into())]) {
+                Ok(()) => None,
+                Err(failure) => {
+                    invalidate_socket(client, socket);
+                    Some(Input::Failure(failure))
+                }
+            },
             Effect::Close => {
                 close(socket).await;
                 None
@@ -1094,9 +1173,10 @@ struct Relay {
     stream: futures_util::stream::SplitStream<transport::Socket>,
     tx: mpsc::Sender<Write>,
     task: tokio::task::JoinHandle<()>,
+    generation: Option<u64>,
 }
 impl Relay {
-    fn new(socket: transport::Socket) -> Self {
+    fn new(socket: transport::Socket, generation: Option<u64>) -> Self {
         let (mut sink, stream) = socket.split();
         let (tx, mut rx) = mpsc::channel::<Write>(WRITER_CAPACITY);
         let task = tokio::spawn(async move {
@@ -1130,7 +1210,17 @@ impl Relay {
                 }
             }
         });
-        Self { stream, tx, task }
+        Self {
+            stream,
+            tx,
+            task,
+            generation,
+        }
+    }
+}
+fn invalidate_socket(client: &transport::HttpClient, socket: &Option<Relay>) {
+    if let Some(generation) = socket.as_ref().and_then(|s| s.generation) {
+        client.invalidate_generation(generation);
     }
 }
 impl Drop for Relay {

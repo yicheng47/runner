@@ -28,6 +28,7 @@ struct Relay {
     hosts: StdMutex<Vec<Computer>>,
     listings: AtomicU32,
     directory_error: AtomicBool,
+    directory_unavailable: AtomicBool,
     opens: AtomicU32,
     writer: Arc<WriteGate>,
 }
@@ -86,6 +87,9 @@ impl Service for Relay {
             if self.directory_error.load(Ordering::Acquire) {
                 return Err("Could not list computers: resource_exhausted.".into());
             }
+            if self.directory_unavailable.load(Ordering::Acquire) {
+                return Err("Could not list computers: unavailable.".into());
+            }
             Ok(self.hosts.lock().unwrap().clone())
         })
     }
@@ -93,7 +97,8 @@ impl Service for Relay {
         &'a self,
         _: &'a Context,
         _: &'a str,
-    ) -> BoxFuture<'a, std::result::Result<transport::Socket, transport::Failure>> {
+    ) -> BoxFuture<'a, std::result::Result<(transport::Socket, Option<u64>), transport::Failure>>
+    {
         Box::pin(async move {
             self.opens.fetch_add(1, Ordering::Relaxed);
             let (client, host) = tokio::io::duplex(2 * 1024 * 1024);
@@ -111,7 +116,7 @@ impl Service for Relay {
             )
             .await;
             self.tx.send(RelayCommand::Open(Box::new(host))).unwrap();
-            Ok(client)
+            Ok((client, None))
         })
     }
 }
@@ -188,6 +193,7 @@ impl Fixture {
             status_rx,
             events.clone(),
             cancel.clone(),
+            transport::HttpClient::new(),
         );
         let (tx, mut rx) = mpsc::unbounded_channel();
         let relay = Arc::new(Relay {
@@ -201,6 +207,7 @@ impl Fixture {
             }]),
             listings: AtomicU32::new(0),
             directory_error: AtomicBool::new(false),
+            directory_unavailable: AtomicBool::new(false),
             opens: AtomicU32::new(0),
             writer: Default::default(),
         });
@@ -913,6 +920,7 @@ async fn interrupted_key_generation_writes_and_cleanup_recover_before_retry_or_r
                     watch::channel(RemoteStatus::default()).1,
                     Default::default(),
                     CancellationToken::new(),
+                    transport::HttpClient::new(),
                 );
                 *store.remaining.lock().unwrap() = Some(completed_mutations);
                 let saved = new.save(store.as_ref());
@@ -1016,6 +1024,7 @@ async fn reset_deletes_every_private_key_shard_and_keeps_identity_and_enrollment
         watch::channel(RemoteStatus::default()).1,
         Default::default(),
         CancellationToken::new(),
+        transport::HttpClient::new(),
     );
     store.fail_delete.store(true, Ordering::Relaxed);
     assert!(client.reset().await.is_err());
@@ -1220,7 +1229,7 @@ async fn no_pin_locked_pin_and_bad_handshake_are_clear_and_never_retried() {
 async fn a_client_without_credit_does_not_stall_a_second_client() {
     let fixture = Fixture::new().await;
     let context = fixture.client.context().await.unwrap();
-    let socket = fixture.relay.open(&context, "2").await.unwrap();
+    let (socket, _) = fixture.relay.open(&context, "2").await.unwrap();
     let key = remote::HostKey::generate().unwrap();
     let (mut socket, mut records, _, _) =
         route::pair(socket, &key, &Secret("012345".into()), "stalled")
@@ -1347,7 +1356,8 @@ impl Service for DirectoryError {
         &'a self,
         _: &'a Context,
         _: &'a str,
-    ) -> BoxFuture<'a, std::result::Result<transport::Socket, transport::Failure>> {
+    ) -> BoxFuture<'a, std::result::Result<(transport::Socket, Option<u64>), transport::Failure>>
+    {
         panic!("a failed directory must not open a route")
     }
 }
@@ -1361,6 +1371,7 @@ async fn directory_errors_are_clear_and_rate_limits_are_cached() {
             fixture.status.subscribe(),
             Default::default(),
             fixture.cancel.child_token(),
+            transport::HttpClient::new(),
         );
         let service = Arc::new(DirectoryError(AtomicU32::new(0), code));
         assert!(client.0.service.set(service.clone()).is_ok());
@@ -1404,7 +1415,8 @@ impl Service for ForgedReject {
         &'a self,
         _: &'a Context,
         _: &'a str,
-    ) -> BoxFuture<'a, std::result::Result<transport::Socket, transport::Failure>> {
+    ) -> BoxFuture<'a, std::result::Result<(transport::Socket, Option<u64>), transport::Failure>>
+    {
         let reject = self.1.frame();
         Box::pin(async move {
             let (client, host) = tokio::io::duplex(4096);
@@ -1424,7 +1436,7 @@ impl Service for ForgedReject {
                 let _ = host.next().await;
                 let _ = host.send(Message::Binary(reject.into())).await;
             });
-            Ok(client)
+            Ok((client, None))
         })
     }
 }
@@ -1448,6 +1460,7 @@ async fn unauthenticated_rejects_preserve_saved_pairing_keys_until_explicit_forg
             fixture.status.subscribe(),
             Default::default(),
             fixture.cancel.child_token(),
+            transport::HttpClient::new(),
         );
         let hosts = fixture.relay.hosts.lock().unwrap().clone();
         assert!(client
@@ -1473,7 +1486,8 @@ impl Service for RefuseRoute {
         &'a self,
         _: &'a Context,
         _: &'a str,
-    ) -> BoxFuture<'a, std::result::Result<transport::Socket, transport::Failure>> {
+    ) -> BoxFuture<'a, std::result::Result<(transport::Socket, Option<u64>), transport::Failure>>
+    {
         Box::pin(async move {
             Err(transport::Failure {
                 code: "unavailable".into(),
@@ -1502,6 +1516,7 @@ async fn initial_route_refusal_reaches_the_request_and_old_generation_input_is_d
             fixture.status.subscribe(),
             Default::default(),
             fixture.cancel.child_token(),
+            transport::HttpClient::new(),
         );
         let hosts = fixture.relay.hosts.lock().unwrap().clone();
         assert!(client
@@ -2298,6 +2313,352 @@ async fn pings_do_not_keep_an_idle_route_open() {
         }
     }
     assert!(pongs > 1, "the idle route should have been pinged");
+}
+
+#[tokio::test(start_paused = true)]
+async fn client_route_refresh_wakes_reconnect_backoff_without_waiting_and_clears_directory_errors()
+{
+    let fixture = Fixture::new().await;
+    let mut events = fixture.client.0.events.subscribe();
+    fixture.pair().await;
+    fixture.client.follow("2".into(), 1, true).await.unwrap();
+
+    // Populate a cached unavailable directory error and verify refresh() invalidates it immediately.
+    fixture
+        .relay
+        .directory_unavailable
+        .store(true, Ordering::Release);
+    fixture.client.clear_directory().await;
+    assert!(fixture
+        .client
+        .computers()
+        .await
+        .unwrap_err()
+        .contains("unavailable"));
+    let listings_after_error = fixture.relay.listings.load(Ordering::Relaxed);
+    assert!(fixture
+        .client
+        .computers()
+        .await
+        .unwrap_err()
+        .contains("unavailable"));
+    assert_eq!(
+        fixture.relay.listings.load(Ordering::Relaxed),
+        listings_after_error,
+        "cached directory error must be reused before a refresh"
+    );
+    fixture
+        .relay
+        .directory_unavailable
+        .store(false, Ordering::Release);
+    fixture.client.0.http.refresh();
+    assert_eq!(fixture.client.computers().await.unwrap().len(), 1);
+    assert_eq!(
+        fixture.relay.listings.load(Ordering::Relaxed),
+        listings_after_error + 1
+    );
+
+    // Drop the open route so route::run enters reconnect backoff, then refresh() must wake it
+    // without advancing the paused clock past the backoff window.
+    let opens_before = fixture.relay.opens.load(Ordering::Relaxed);
+    fixture.drop_route().await;
+    loop {
+        let event = events.recv().await.unwrap();
+        if event.name == "remote/connection" && event.payload["state"] == "reconnecting" {
+            break;
+        }
+    }
+    let started = Instant::now();
+    fixture.client.0.http.refresh();
+    loop {
+        let event = events.recv().await.unwrap();
+        if event.name == "remote/connection" && event.payload["state"] == "connected" {
+            break;
+        }
+    }
+    assert_eq!(
+        Instant::now(),
+        started,
+        "refresh() must wake client route reconnect backoff immediately without waiting"
+    );
+    assert!(fixture.relay.opens.load(Ordering::Relaxed) > opens_before);
+}
+
+struct GatedRateLimitService {
+    listings: AtomicU32,
+    rate_limited: AtomicBool,
+    gate: StdMutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    hosts: Vec<Computer>,
+}
+
+impl Service for GatedRateLimitService {
+    fn list<'a>(&'a self, _: &'a Context) -> BoxFuture<'a, Result<Vec<Computer>>> {
+        Box::pin(async move {
+            self.listings.fetch_add(1, Ordering::Relaxed);
+            let gate = self.gate.lock().unwrap().take();
+            if let Some((entered, release)) = gate {
+                entered.notify_one();
+                release.notified().await;
+            }
+            if self.rate_limited.load(Ordering::Acquire) {
+                return Err("Could not list computers: resource_exhausted.".into());
+            }
+            Ok(self.hosts.clone())
+        })
+    }
+
+    fn open<'a>(
+        &'a self,
+        _: &'a Context,
+        _: &'a str,
+    ) -> BoxFuture<'a, std::result::Result<(transport::Socket, Option<u64>), transport::Failure>>
+    {
+        panic!("directory rate-limit test must not open a route")
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn directory_rate_limit_cooldown_survives_proxy_refresh_including_concurrent_refresh() {
+    let fixture = Fixture::new().await;
+    let client = Client::new(
+        fixture.root.path().into(),
+        fixture.store.clone(),
+        fixture.status.subscribe(),
+        Default::default(),
+        fixture.cancel.child_token(),
+        transport::HttpClient::new(),
+    );
+    let service = Arc::new(GatedRateLimitService {
+        listings: AtomicU32::new(0),
+        rate_limited: AtomicBool::new(true),
+        gate: StdMutex::new(None),
+        hosts: fixture.relay.hosts.lock().unwrap().clone(),
+    });
+    assert!(client.0.service.set(service.clone()).is_ok());
+
+    // 1. A cached resource_exhausted cooldown must survive both refresh() and invalidate_generation().
+    assert!(client
+        .computers()
+        .await
+        .unwrap_err()
+        .contains("resource_exhausted"));
+    assert_eq!(service.listings.load(Ordering::Relaxed), 1);
+
+    client.0.http.refresh();
+    client
+        .0
+        .http
+        .invalidate_generation(client.0.http.generation());
+    assert!(client
+        .computers()
+        .await
+        .unwrap_err()
+        .contains("resource_exhausted"));
+    assert_eq!(
+        service.listings.load(Ordering::Relaxed),
+        1,
+        "proxy refresh or transport invalidation must not bypass the 60s server rate limit"
+    );
+
+    tokio::time::advance(Duration::from_secs(59)).await;
+    client.0.http.refresh();
+    assert!(client
+        .computers()
+        .await
+        .unwrap_err()
+        .contains("resource_exhausted"));
+    assert_eq!(service.listings.load(Ordering::Relaxed), 1);
+
+    // Once the 60s window elapses, the next call hits the server again.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(client
+        .computers()
+        .await
+        .unwrap_err()
+        .contains("resource_exhausted"));
+    assert_eq!(service.listings.load(Ordering::Relaxed), 2);
+
+    // 2. A refresh concurrent with an in-flight resource_exhausted response must still cache the 60s cooldown.
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *service.gate.lock().unwrap() = Some((entered.clone(), release.clone()));
+    let inflight_client = client.clone();
+    let inflight = tokio::spawn(async move { inflight_client.computers().await });
+    entered.notified().await;
+    client.0.http.refresh();
+    release.notify_one();
+    assert!(inflight
+        .await
+        .unwrap()
+        .unwrap_err()
+        .contains("resource_exhausted"));
+    assert_eq!(service.listings.load(Ordering::Relaxed), 3);
+
+    service.rate_limited.store(false, Ordering::Release);
+    assert!(client
+        .computers()
+        .await
+        .unwrap_err()
+        .contains("resource_exhausted"));
+    assert_eq!(
+        service.listings.load(Ordering::Relaxed),
+        3,
+        "concurrent refresh during in-flight resource_exhausted must not drop the 60s cooldown"
+    );
+
+    tokio::time::advance(Duration::from_secs(61)).await;
+    assert_eq!(client.computers().await.unwrap().len(), 1);
+    assert_eq!(service.listings.load(Ordering::Relaxed), 4);
+}
+
+struct HttpTrackedRelay {
+    inner: Arc<Relay>,
+    http: transport::HttpClient,
+    generations: StdMutex<Vec<u64>>,
+}
+
+impl Service for HttpTrackedRelay {
+    fn list<'a>(&'a self, context: &'a Context) -> BoxFuture<'a, Result<Vec<Computer>>> {
+        self.inner.list(context)
+    }
+
+    fn open<'a>(
+        &'a self,
+        context: &'a Context,
+        computer: &'a str,
+    ) -> BoxFuture<'a, std::result::Result<(transport::Socket, Option<u64>), transport::Failure>>
+    {
+        Box::pin(async move {
+            let leased = self
+                .http
+                .get()
+                .await
+                .map_err(|_| transport::Failure::network())?;
+            self.generations.lock().unwrap().push(leased.generation);
+            let (socket, _) = self.inner.open(context, computer).await?;
+            Ok((socket, Some(leased.generation)))
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn client_post_upgrade_socket_loss_recovers_without_os_signal_and_old_route_preserves_newer_generation(
+) {
+    let fixture = Fixture::new().await;
+    let builds = Arc::new(AtomicU32::new(0));
+    let builds_ref = builds.clone();
+    let http = transport::HttpClient::with_builder(Arc::new(move || {
+        builds_ref.fetch_add(1, Ordering::SeqCst);
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .map_err(|_| "Could not build test HTTP client")
+    }));
+    let events_channel = crate::events::EventChannel::new();
+    let mut events = events_channel.subscribe();
+    let client = Client::new(
+        fixture.root.path().into(),
+        fixture.store.clone(),
+        fixture.status.subscribe(),
+        events_channel,
+        fixture.cancel.child_token(),
+        http.clone(),
+    );
+    let tracked = Arc::new(HttpTrackedRelay {
+        inner: fixture.relay.clone(),
+        http: http.clone(),
+        generations: StdMutex::new(Vec::new()),
+    });
+    assert!(client.0.service.set(tracked.clone()).is_ok());
+
+    async fn wait_state(
+        events: &mut tokio::sync::broadcast::Receiver<crate::events::AppEvent>,
+        wanted: &str,
+    ) {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.name == "remote/connection" && event.payload["state"] == wanted {
+                break;
+            }
+        }
+    }
+
+    client
+        .pair("2".into(), Secret("012345".into()))
+        .await
+        .unwrap();
+    client.follow("2".into(), 1, true).await.unwrap();
+    wait_state(&mut events, "connected").await;
+    let g1 = http.generation();
+    assert!(http.has_cached());
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+    assert_eq!(tracked.generations.lock().unwrap().as_slice(), &[g1]);
+
+    // 1. Post-upgrade socket drop on G1 must invalidate G1 and rebuild G2 with no OS signal.
+    fixture.drop_route().await;
+    wait_state(&mut events, "reconnecting").await;
+    assert!(
+        !http.has_cached(),
+        "post-upgrade client socket drop must invalidate the opening generation"
+    );
+    assert!(http.generation() > g1);
+    wait_state(&mut events, "connected").await;
+    let g2 = http.generation();
+    assert!(g2 > g1);
+    assert!(http.has_cached());
+    assert_eq!(builds.load(Ordering::SeqCst), 2);
+    assert_eq!(tracked.generations.lock().unwrap().as_slice(), &[g1, g2]);
+
+    // 2. Refresh to G3 and warm G3 while the older G2 route is still open; when G2 dies,
+    //    it must NOT evict G3 and the reconnect must reuse cached G3 without rebuilding.
+    http.refresh();
+    let g3 = http.get().await.unwrap().generation;
+    assert!(g3 > g2);
+    assert!(http.has_cached());
+    assert_eq!(builds.load(Ordering::SeqCst), 3);
+
+    fixture.drop_route().await;
+    wait_state(&mut events, "reconnecting").await;
+    wait_state(&mut events, "connected").await;
+    assert!(
+        http.has_cached(),
+        "an older G2 client socket dying must not evict a newer cached G3 client"
+    );
+    assert_eq!(http.generation(), g3);
+    assert_eq!(builds.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        tracked.generations.lock().unwrap().as_slice(),
+        &[g1, g2, g3]
+    );
+
+    // 3. Post-upgrade silent route timeout on G3 must also invalidate G3 and recover to G4 without OS signal.
+    fixture
+        .relay
+        .writer
+        .block_reads
+        .store(true, Ordering::Release);
+    wait_state(&mut events, "reconnecting").await;
+    assert!(
+        !http.has_cached(),
+        "post-upgrade client route timeout must invalidate the opening generation"
+    );
+    assert!(http.generation() > g3);
+    fixture
+        .relay
+        .writer
+        .block_reads
+        .store(false, Ordering::Release);
+    fixture.relay.writer.reader.wake();
+    wait_state(&mut events, "connected").await;
+    let g4 = http.generation();
+    assert!(g4 > g3);
+    assert!(http.has_cached());
+    assert_eq!(builds.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        tracked.generations.lock().unwrap().as_slice(),
+        &[g1, g2, g3, g4]
+    );
 }
 
 #[path = "robustness_tests.rs"]

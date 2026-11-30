@@ -45,7 +45,7 @@ impl Relay {
             &mut self.machine,
             effects,
             &mut None,
-            &super::super::transport::client().map_err(str::to_owned)?,
+            &super::super::transport::HttpClient::new(),
             &store,
             self.root.path(),
             &self.events,

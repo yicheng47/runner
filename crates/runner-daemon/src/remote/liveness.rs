@@ -93,6 +93,13 @@ impl Watcher {
         self.trigger.fire();
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn has_macos_store(&self) -> bool {
+        self._platform
+            .as_ref()
+            .is_some_and(platform::PlatformWatcher::has_store)
+    }
+
     pub(super) async fn next(&mut self) {
         loop {
             let notified = self.trigger.notify.notified();
@@ -145,6 +152,12 @@ mod platform {
             Arc,
         },
     };
+
+    pub(super) const STORE_KEYS: &[&str] = &[
+        "State:/Network/Global/IPv4",
+        "State:/Network/Global/IPv6",
+        "State:/Network/Global/Proxies",
+    ];
 
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     const K_IO_MESSAGE_CAN_SYSTEM_SLEEP: u32 = 0xe000_0270;
@@ -283,6 +296,11 @@ mod platform {
                 power,
             }
         }
+
+        #[cfg(test)]
+        pub(super) fn has_store(&self) -> bool {
+            self.store != 0
+        }
     }
 
     impl Drop for PlatformWatcher {
@@ -379,8 +397,7 @@ mod platform {
             log::warn!("remote: SCDynamicStore name allocation failed; using timer liveness");
             return null_mut();
         };
-        let Some(keys) = cf_array(&["State:/Network/Global/IPv4", "State:/Network/Global/IPv6"])
-        else {
+        let Some(keys) = cf_array(STORE_KEYS) else {
             log::warn!("remote: SCDynamicStore key allocation failed; using timer liveness");
             return null_mut();
         };
@@ -512,23 +529,30 @@ mod platform {
     use super::Trigger;
     use std::{
         ffi::c_void,
-        ptr::null_mut,
+        ptr::{null, null_mut},
         sync::{
             atomic::{AtomicBool, Ordering},
             Arc,
         },
     };
     use windows_sys::Win32::{
-        Foundation::{ERROR_SUCCESS, HANDLE, NO_ERROR},
+        Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, NO_ERROR, WAIT_OBJECT_0},
         NetworkManagement::IpHelper::{
             CancelMibChangeNotify2, MibInitialNotification, NotifyIpInterfaceChange,
             NotifyRouteChange2, NotifyUnicastIpAddressChange, MIB_IPFORWARD_ROW2,
             MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
         },
         Networking::WinSock::AF_UNSPEC,
-        System::Power::{
-            PowerRegisterSuspendResumeNotification, PowerUnregisterSuspendResumeNotification,
-            DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, HPOWERNOTIFY,
+        System::{
+            Power::{
+                PowerRegisterSuspendResumeNotification, PowerUnregisterSuspendResumeNotification,
+                DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, HPOWERNOTIFY,
+            },
+            Registry::{
+                RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
+                KEY_NOTIFY, REG_NOTIFY_CHANGE_LAST_SET,
+            },
+            Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE},
         },
         UI::WindowsAndMessaging::{
             DEVICE_NOTIFY_CALLBACK, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
@@ -540,6 +564,128 @@ mod platform {
         active: AtomicBool,
     }
 
+    struct ProxyWatch {
+        stop_event: usize,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ProxyWatch {
+        fn new(ctx: Arc<CallbackContext>) -> Option<Self> {
+            let subkey: Vec<u16> =
+                "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\0"
+                    .encode_utf16()
+                    .collect();
+            let mut key: HKEY = null_mut();
+            let err = unsafe {
+                RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_NOTIFY, &mut key)
+            };
+            if err != ERROR_SUCCESS || key.is_null() {
+                log::warn!(
+                    "remote: Internet Settings registry watch unavailable ({err}); relying on transport refresh"
+                );
+                return None;
+            }
+            let stop_event = unsafe { CreateEventW(null(), 1, 0, null()) };
+            if stop_event.is_null() {
+                unsafe {
+                    let _ = RegCloseKey(key);
+                }
+                return None;
+            }
+            let change_event = unsafe { CreateEventW(null(), 0, 0, null()) };
+            if change_event.is_null() {
+                unsafe {
+                    let _ = CloseHandle(stop_event);
+                    let _ = RegCloseKey(key);
+                }
+                return None;
+            }
+            let key_raw = key as usize;
+            let stop_raw = stop_event as usize;
+            let change_raw = change_event as usize;
+            let spawned = std::thread::Builder::new()
+                .name("remote-proxy-watch".into())
+                .spawn(move || {
+                    let key = key_raw as HKEY;
+                    let stop_event = stop_raw as HANDLE;
+                    let change_event = change_raw as HANDLE;
+                    loop {
+                        if !ctx.active.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let err = unsafe {
+                            RegNotifyChangeKeyValue(
+                                key,
+                                0,
+                                REG_NOTIFY_CHANGE_LAST_SET,
+                                change_event,
+                                1,
+                            )
+                        };
+                        if err != ERROR_SUCCESS {
+                            log::warn!(
+                                "remote: Internet Settings registry notify failed ({err}); stopping proxy watch"
+                            );
+                            break;
+                        }
+                        let handles = [stop_event, change_event];
+                        let wait =
+                            unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+                        if wait == WAIT_OBJECT_0 {
+                            break;
+                        }
+                        if wait == WAIT_OBJECT_0 + 1 {
+                            if ctx.active.load(Ordering::Acquire) {
+                                ctx.trigger.fire();
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                    unsafe {
+                        let _ = RegCloseKey(key);
+                        let _ = CloseHandle(change_event);
+                    }
+                });
+            match spawned {
+                Ok(thread) => Some(Self {
+                    stop_event: stop_raw,
+                    thread: Some(thread),
+                }),
+                Err(err) => {
+                    log::warn!(
+                        "remote: proxy watch thread spawn failed ({err}); relying on transport refresh"
+                    );
+                    unsafe {
+                        let _ = RegCloseKey(key);
+                        let _ = CloseHandle(change_event);
+                        let _ = CloseHandle(stop_event);
+                    }
+                    None
+                }
+            }
+        }
+    }
+
+    impl Drop for ProxyWatch {
+        fn drop(&mut self) {
+            let stop = self.stop_event as HANDLE;
+            if !stop.is_null() {
+                unsafe {
+                    let _ = SetEvent(stop);
+                }
+            }
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+            if !stop.is_null() {
+                unsafe {
+                    let _ = CloseHandle(stop);
+                }
+            }
+        }
+    }
+
     pub(super) struct PlatformWatcher {
         ctx: usize,
         iface_handle: usize,
@@ -547,14 +693,17 @@ mod platform {
         route_handle: usize,
         power_handle: usize,
         power_params: usize,
+        proxy_watch: Option<ProxyWatch>,
     }
 
     impl PlatformWatcher {
         pub(super) fn new(trigger: Arc<Trigger>) -> Self {
-            let ctx = Arc::into_raw(Arc::new(CallbackContext {
+            let shared_ctx = Arc::new(CallbackContext {
                 trigger,
                 active: AtomicBool::new(true),
-            }));
+            });
+            let proxy_watch = ProxyWatch::new(shared_ctx.clone());
+            let ctx = Arc::into_raw(shared_ctx);
             let caller_ctx = ctx.cast::<c_void>();
 
             let mut iface_handle: HANDLE = null_mut();
@@ -638,6 +787,7 @@ mod platform {
                 route_handle: route_handle as usize,
                 power_handle: power_handle as usize,
                 power_params: kept_params,
+                proxy_watch,
             }
         }
     }
@@ -648,6 +798,7 @@ mod platform {
             if !ctx_ptr.is_null() {
                 unsafe { (*ctx_ptr).active.store(false, Ordering::Release) };
             }
+            drop(self.proxy_watch.take());
             for handle in [self.iface_handle, self.addr_handle, self.route_handle] {
                 if handle != 0 {
                     unsafe {
@@ -948,6 +1099,23 @@ mod tests {
         for _ in 0..32 {
             let trigger = Arc::new(Trigger::default());
             let watcher = Watcher::new_with_trigger(trigger, true);
+            drop(watcher);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_dynamic_store_watches_global_proxies_and_drops_cleanly() {
+        assert!(platform::STORE_KEYS.contains(&"State:/Network/Global/IPv4"));
+        assert!(platform::STORE_KEYS.contains(&"State:/Network/Global/IPv6"));
+        assert!(platform::STORE_KEYS.contains(&"State:/Network/Global/Proxies"));
+        for _ in 0..16 {
+            let trigger = Arc::new(Trigger::default());
+            let watcher = Watcher::new_with_trigger(trigger, true);
+            assert!(
+                watcher.has_macos_store(),
+                "macOS SCDynamicStore registration with State:/Network/Global/Proxies must succeed"
+            );
             drop(watcher);
         }
     }
