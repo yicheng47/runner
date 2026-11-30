@@ -1297,6 +1297,7 @@ fn launch_card_switches_follow_the_runtime_table() {
         Runtime::ClaudeCode,
         Runtime::Pi,
         Runtime::Antigravity,
+        Runtime::Copilot,
         Runtime::Cursor,
     ] {
         let mut cx = gpui::TestAppContext::single();
@@ -1330,13 +1331,17 @@ fn launch_card_switches_follow_the_runtime_table() {
             runner_core::protocol::runtime::RuntimeLaunchOption::TuiWorkspace,
             runner_core::protocol::runtime::RuntimeLaunchOption::StatusHooks,
         ] {
+            let expected_in_launch = option
+                != runner_core::protocol::runtime::RuntimeLaunchOption::StatusHooks
+                && option.supported(name);
             assert_eq!(
                 window
                     .debug_bounds(Box::leak(
                         format!("AGENT_LAUNCH_SWITCH_{name}_{option:?}").into_boxed_str()
                     ))
                     .is_some(),
-                option.supported(name)
+                expected_in_launch,
+                "{name:?} {option:?}"
             );
         }
         assert!(window
@@ -2311,19 +2316,12 @@ fn settings_agents_renders_open_setup_and_not_installed_install_states() {
 }
 
 #[test]
-fn osc7501_runtimes_hide_status_hooks_switch_while_copilot_keeps_it() {
-    for (runtime_name, expect_switch) in [
-        (Runtime::Codex, false),
-        (Runtime::ClaudeCode, false),
-        (Runtime::Pi, false),
-        (Runtime::Grok, false),
-        (Runtime::OpenCode, false),
-        (Runtime::Copilot, true),
-    ] {
+fn osc7501_runtimes_hide_status_hooks_switch_while_copilot_moves_it_to_hooks() {
+    for runtime_name in Runtime::SETUP_ORDER {
         let mut cx = gpui::TestAppContext::single();
         let mut row = runtime(RuntimeRowState::Detected);
         row.name = runtime_name;
-        row.display_name = runtime_name.key().into();
+        row.display_name = runtime_name.display_name().into();
         let (_temp, pane) = test_pane(vec![row], false, &mut cx);
         pane.update(&mut cx, |pane, _, cx| {
             pane.selected_runtime = Some(runtime_name);
@@ -2332,14 +2330,22 @@ fn osc7501_runtimes_hide_status_hooks_switch_while_copilot_keeps_it() {
         .unwrap();
         cx.run_until_parked();
         let mut window = gpui::VisualTestContext::from_window(pane.into(), &cx);
-        assert_eq!(
+        assert!(
             window
                 .debug_bounds(Box::leak(
                     format!("AGENT_LAUNCH_SWITCH_{runtime_name}_StatusHooks").into_boxed_str()
                 ))
+                .is_none(),
+            "{runtime_name:?} must never render StatusHooks in Launch"
+        );
+        assert_eq!(
+            window
+                .debug_bounds(Box::leak(
+                    format!("AGENT_HOOKS_SWITCH_{runtime_name}_StatusHooks").into_boxed_str()
+                ))
                 .is_some(),
-            expect_switch,
-            "{runtime_name:?} StatusHooks switch visibility mismatch"
+            runtime_name == Runtime::Copilot,
+            "{runtime_name:?} StatusHooks switch visibility in Hooks mismatch"
         );
     }
 }
@@ -2456,4 +2462,693 @@ fn codex_tui_workspace_switch_toggles_preview_and_copy_in_both_locales() {
         }
     })
     .unwrap();
+}
+
+#[test]
+fn hooks_section_renders_for_every_agent_in_order_installed_and_not_installed() {
+    use super::hooks::{
+        hooks_spec, hooks_spec_for_platform, HooksCaption, HooksContent, StatusSource,
+    };
+
+    assert!(hooks_spec(Runtime::Shell).is_none());
+
+    // Grok installs Unix-only hooks; verify both platform branches explicitly on every OS.
+    let grok_unix = hooks_spec_for_platform(Runtime::Grok, false).unwrap();
+    assert_eq!(grok_unix.count, 2);
+    assert_eq!(grok_unix.status_source, StatusSource::Osc7501);
+    match grok_unix.content {
+        HooksContent::Injected {
+            mechanism_code,
+            rows,
+            caption,
+            ..
+        } => {
+            assert_eq!(mechanism_code, "hooks/runner-status.json · runnerd IPC");
+            assert_eq!(rows.len(), 2);
+            assert_eq!(caption, HooksCaption::GrokConfig);
+        }
+        other => panic!("Grok on Unix should have injected hooks: {other:?}"),
+    }
+    let grok_win = hooks_spec_for_platform(Runtime::Grok, true).unwrap();
+    assert_eq!(grok_win.count, 0);
+    assert_eq!(grok_win.status_source, StatusSource::Osc7501);
+    assert!(matches!(grok_win.content, HooksContent::Zero(_)));
+
+    let grok_expected = if cfg!(windows) {
+        (0, None)
+    } else {
+        (2, Some(2))
+    };
+    let expected = [
+        (Runtime::Codex, 2, StatusSource::Osc7501, Some(2)),
+        (Runtime::ClaudeCode, 2, StatusSource::Osc7501, Some(2)),
+        (
+            Runtime::Grok,
+            grok_expected.0,
+            StatusSource::Osc7501,
+            grok_expected.1,
+        ),
+        (Runtime::Pi, 5, StatusSource::Osc7501, Some(5)),
+        (Runtime::OpenCode, 1, StatusSource::Osc7501, Some(1)),
+        (Runtime::Copilot, 13, StatusSource::HooksPlugin, Some(2)),
+        (Runtime::Antigravity, 0, StatusSource::Osc7501, None),
+        (Runtime::Trae, 0, StatusSource::Osc7501, None),
+        (Runtime::Cursor, 0, StatusSource::TerminalActivity, None),
+    ];
+    assert_eq!(expected.len(), Runtime::SETUP_ORDER.len());
+
+    for (runtime_name, count, source, expected_rows) in expected {
+        let spec = hooks_spec(runtime_name).expect("every agent runtime must declare Hooks");
+        assert_eq!(spec.count, count, "{runtime_name:?}");
+        assert_eq!(spec.status_source, source, "{runtime_name:?}");
+        match (spec.content, expected_rows) {
+            (HooksContent::Injected { rows, .. }, Some(row_count)) => {
+                assert_eq!(rows.len(), row_count, "{runtime_name:?}");
+            }
+            (HooksContent::Zero(_), None) => {}
+            other => panic!("unexpected HooksContent for {runtime_name:?}: {other:?}"),
+        }
+
+        for state in [RuntimeRowState::Detected, RuntimeRowState::NotFound] {
+            let mut cx = gpui::TestAppContext::single();
+            let mut row = runtime(state);
+            row.name = runtime_name;
+            row.display_name = runtime_name.display_name().into();
+            row.command = runtime_name.command().unwrap().into();
+            let (_temp, pane) = test_pane(vec![row], false, &mut cx);
+            pane.update(&mut cx, |pane, _, cx| {
+                pane.selected_runtime = Some(runtime_name);
+                cx.notify();
+            })
+            .unwrap();
+            cx.run_until_parked();
+            let mut window = gpui::VisualTestContext::from_window(pane.into(), &cx);
+
+            let launch = window
+                .debug_bounds(Box::leak(
+                    format!("AGENT_LAUNCH_{runtime_name}").into_boxed_str(),
+                ))
+                .expect("Launch section should render");
+            let hooks = window
+                .debug_bounds(Box::leak(
+                    format!("AGENT_HOOKS_{runtime_name}").into_boxed_str(),
+                ))
+                .expect("Hooks section should render");
+            assert!(
+                hooks.top() >= launch.bottom(),
+                "{runtime_name:?} ({state:?}): Hooks {hooks:?} should sit below Launch {launch:?}"
+            );
+            assert!(window
+                .debug_bounds(Box::leak(
+                    format!("AGENT_HOOKS_STATUS_{runtime_name}").into_boxed_str()
+                ))
+                .is_some());
+
+            if runtime_name == Runtime::ClaudeCode && state == RuntimeRowState::Detected {
+                let accounts = window
+                    .debug_bounds("CLAUDE_ACCOUNTS")
+                    .expect("installed Claude Code should render Accounts");
+                assert!(
+                    hooks.bottom() <= accounts.top(),
+                    "Claude Code Hooks {hooks:?} should sit above Accounts {accounts:?}"
+                );
+            }
+
+            if let Some(row_count) = expected_rows {
+                assert!(window
+                    .debug_bounds(Box::leak(
+                        format!("AGENT_HOOKS_MECHANISM_{runtime_name}").into_boxed_str()
+                    ))
+                    .is_some());
+                assert!(window
+                    .debug_bounds(Box::leak(
+                        format!("AGENT_HOOKS_CAPTION_{runtime_name}").into_boxed_str()
+                    ))
+                    .is_some());
+                assert!(window
+                    .debug_bounds(Box::leak(
+                        format!("AGENT_HOOKS_EMPTY_{runtime_name}").into_boxed_str()
+                    ))
+                    .is_none());
+                for index in 0..row_count {
+                    let item = window
+                        .debug_bounds(Box::leak(
+                            format!("AGENT_HOOKS_ROW_{runtime_name}_{index}").into_boxed_str(),
+                        ))
+                        .unwrap_or_else(|| panic!("missing hook row {index} for {runtime_name:?}"));
+                    assert!(
+                        item.top() >= hooks.top() && item.bottom() <= hooks.bottom(),
+                        "{runtime_name:?} row {index}: {item:?} outside {hooks:?}"
+                    );
+                }
+            } else {
+                assert!(window
+                    .debug_bounds(Box::leak(
+                        format!("AGENT_HOOKS_EMPTY_{runtime_name}").into_boxed_str()
+                    ))
+                    .is_some());
+                assert!(window
+                    .debug_bounds(Box::leak(
+                        format!("AGENT_HOOKS_MECHANISM_{runtime_name}").into_boxed_str()
+                    ))
+                    .is_none());
+                assert!(window
+                    .debug_bounds(Box::leak(
+                        format!("AGENT_HOOKS_CAPTION_{runtime_name}").into_boxed_str()
+                    ))
+                    .is_none());
+            }
+
+            // Switching off General hides Hooks.
+            if supports_tab(runtime_name, AgentTab::Skills) {
+                let mut cx = gpui::TestAppContext::single();
+                let mut row = runtime(state);
+                row.name = runtime_name;
+                row.display_name = runtime_name.display_name().into();
+                row.command = runtime_name.command().unwrap().into();
+                let (_temp, pane) = test_pane(vec![row], false, &mut cx);
+                pane.update(&mut cx, |pane, _, cx| {
+                    pane.selected_runtime = Some(runtime_name);
+                    pane.tab = AgentTab::Skills;
+                    cx.notify();
+                })
+                .unwrap();
+                cx.run_until_parked();
+                let mut window = gpui::VisualTestContext::from_window(pane.into(), &cx);
+                assert!(window
+                    .debug_bounds(Box::leak(
+                        format!("AGENT_HOOKS_{runtime_name}").into_boxed_str()
+                    ))
+                    .is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn copilot_hooks_status_switch_persists_and_refreshes_launch_command_preview() {
+    use runner_core::protocol::runtime::{RuntimeCommandNote, RuntimeLaunchOption};
+
+    let mut cx = gpui::TestAppContext::single();
+    let mut copilot = runtime(RuntimeRowState::Detected);
+    copilot.name = Runtime::Copilot;
+    copilot.display_name = Runtime::Copilot.display_name().into();
+    copilot.command = Runtime::Copilot.command().unwrap().into();
+    let (temp, pane) = test_pane(vec![copilot], false, &mut cx);
+
+    // Seed both Copilot plugin directories in the temp app data dir so
+    // `runtime_command_preview` emits the real `--plugin-dir` lines.
+    std::fs::create_dir_all(temp.path().join("copilot-hooks/hooks")).unwrap();
+    std::fs::write(temp.path().join("copilot-hooks/plugin.json"), "{}").unwrap();
+    std::fs::write(temp.path().join("copilot-hooks/hooks/hooks.json"), "{}").unwrap();
+    std::fs::create_dir_all(temp.path().join("copilot-identity-hooks/hooks")).unwrap();
+    std::fs::write(
+        temp.path().join("copilot-identity-hooks/hooks/hooks.json"),
+        "{}",
+    )
+    .unwrap();
+
+    let mut window = gpui::VisualTestContext::from_window(pane.into(), &cx);
+    open_test_page(pane, Runtime::Copilot, &mut window);
+    window.run_until_parked();
+
+    assert!(window
+        .debug_bounds("AGENT_LAUNCH_SWITCH_copilot_StatusHooks")
+        .is_none());
+    let hooks = window.debug_bounds("AGENT_HOOKS_copilot").unwrap();
+    let mech = window
+        .debug_bounds("AGENT_HOOKS_MECHANISM_copilot")
+        .unwrap();
+    let switch_row = window
+        .debug_bounds("AGENT_HOOKS_SWITCH_copilot_StatusHooks")
+        .expect("Copilot Hooks card should render Status hooks in chats switch");
+    let first_row = window.debug_bounds("AGENT_HOOKS_ROW_copilot_0").unwrap();
+    assert!(switch_row.top() >= mech.bottom() && switch_row.bottom() <= first_row.top() + px(1.));
+    assert!(switch_row.top() >= hooks.top() && switch_row.bottom() <= hooks.bottom());
+
+    // Default On: Chat preview uses status plugin (`StatusHooks`); Mission uses `AlwaysInMissions`.
+    pane.read_with(&window, |pane, _| {
+        let chat = pane
+            .launch_previews
+            .get(&(Runtime::Copilot, false))
+            .expect("Copilot chat preview should load");
+        assert!(
+            chat.lines.iter().any(|line| {
+                line.command.contains("--plugin-dir")
+                    && line.command.contains("copilot-hooks")
+                    && line.note == RuntimeCommandNote::StatusHooks
+                    && line.option == Some(RuntimeLaunchOption::StatusHooks)
+            }),
+            "default Copilot chat preview should use status hooks plugin: {:?}",
+            chat.lines
+        );
+        let mission = pane
+            .launch_previews
+            .get(&(Runtime::Copilot, true))
+            .expect("Copilot mission preview should load");
+        assert!(
+            mission.lines.iter().any(|line| {
+                line.command.contains("--plugin-dir")
+                    && line.command.contains("copilot-hooks")
+                    && line.note == RuntimeCommandNote::AlwaysInMissions
+            }),
+            "Copilot mission preview should always use full plugin: {:?}",
+            mission.lines
+        );
+    })
+    .unwrap();
+
+    // Toggle Off -> persists and switches Chat preview to identity plugin while Mission stays full.
+    let toggle_center = gpui::point(switch_row.right() - px(36.), switch_row.center().y);
+    window.simulate_click(toggle_center, gpui::Modifiers::default());
+    window.run_until_parked();
+
+    pane.read_with(&window, |pane, _| {
+        let row = pane
+            .status
+            .as_ref()
+            .unwrap()
+            .runtimes
+            .iter()
+            .find(|r| r.name == Runtime::Copilot)
+            .unwrap();
+        assert!(!row.launch_options.status_hooks);
+        let chat = &pane.launch_previews[&(Runtime::Copilot, false)];
+        assert!(
+            chat.lines.iter().any(|line| {
+                line.command.contains("--plugin-dir")
+                    && line.command.contains("copilot-identity-hooks")
+                    && line.note == RuntimeCommandNote::Identity
+            }),
+            "Copilot chat preview should switch to identity plugin when off: {:?}",
+            chat.lines
+        );
+        let mission = &pane.launch_previews[&(Runtime::Copilot, true)];
+        assert!(mission.lines.iter().any(|line| {
+            line.command.contains("--plugin-dir")
+                && line.command.contains("copilot-hooks")
+                && line.note == RuntimeCommandNote::AlwaysInMissions
+        }));
+    })
+    .unwrap();
+
+    // Leaving and reopening via refresh keeps the persisted Off state.
+    pane.update(&mut window, |pane, _, cx| {
+        pane.show_list(cx);
+        pane.refresh(cx);
+    })
+    .unwrap();
+    window.run_until_parked();
+    open_test_page(pane, Runtime::Copilot, &mut window);
+    window.run_until_parked();
+    pane.read_with(&window, |pane, _| {
+        let row = pane
+            .status
+            .as_ref()
+            .unwrap()
+            .runtimes
+            .iter()
+            .find(|r| r.name == Runtime::Copilot)
+            .unwrap();
+        assert!(!row.launch_options.status_hooks);
+    })
+    .unwrap();
+
+    // Toggle back On -> Chat preview returns to status hooks plugin.
+    let switch_row = window
+        .debug_bounds("AGENT_HOOKS_SWITCH_copilot_StatusHooks")
+        .unwrap();
+    let toggle_center = gpui::point(switch_row.right() - px(36.), switch_row.center().y);
+    window.simulate_click(toggle_center, gpui::Modifiers::default());
+    window.run_until_parked();
+
+    pane.read_with(&window, |pane, _| {
+        let row = pane
+            .status
+            .as_ref()
+            .unwrap()
+            .runtimes
+            .iter()
+            .find(|r| r.name == Runtime::Copilot)
+            .unwrap();
+        assert!(row.launch_options.status_hooks);
+        let chat = &pane.launch_previews[&(Runtime::Copilot, false)];
+        assert!(chat.lines.iter().any(|line| {
+            line.command.contains("--plugin-dir")
+                && line.command.contains("copilot-hooks")
+                && line.note == RuntimeCommandNote::StatusHooks
+                && line.option == Some(RuntimeLaunchOption::StatusHooks)
+        }));
+    })
+    .unwrap();
+}
+
+#[test]
+fn hooks_i18n_keys_and_captions_resolve_cleanly_in_english_and_chinese() {
+    use super::hooks::{
+        format_hooks_caption, hooks_spec, hooks_spec_for_platform, HookEventName, HooksCaption,
+        HooksContent,
+    };
+    use crate::i18n::{self, Locale};
+
+    let assert_resolved = |value: &str, context: &str| {
+        assert!(!value.is_empty(), "{context}");
+        assert!(
+            !value.starts_with("ui."),
+            "missing key: {context} -> {value}"
+        );
+        assert!(
+            !value.starts_with("format."),
+            "missing key: {context} -> {value}"
+        );
+        assert!(
+            !value.contains("{agent}") && !value.contains("{shortcut}"),
+            "unreplaced placeholder: {context} -> {value}"
+        );
+    };
+
+    let copilot_optional_events = [
+        "SessionEnd",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PostToolUse",
+        "PostToolUseFailure",
+        "PermissionRequest",
+        "Notification",
+        "Stop",
+        "ErrorOccurred",
+        "PreCompact",
+        "SubagentStart",
+        "SubagentStop",
+    ];
+
+    for locale in [Locale::English, Locale::SimplifiedChinese] {
+        i18n::testing::with_locale(locale, || {
+            assert_resolved(i18n::text("ui.hooks"), "ui.hooks");
+            assert_resolved(
+                i18n::text("ui.hooks_copilot_status_toggle"),
+                "ui.hooks_copilot_status_toggle",
+            );
+            assert_resolved(
+                i18n::text("ui.hooks_copilot_status_toggle_description"),
+                "ui.hooks_copilot_status_toggle_description",
+            );
+
+            // Copilot lists all 12 optional subscribed events in both locales.
+            let copilot_group = i18n::text("ui.hooks_copilot_status_group");
+            for event in copilot_optional_events {
+                assert!(
+                    copilot_group.contains(event),
+                    "{locale:?} Copilot group missing {event}: {copilot_group}"
+                );
+            }
+
+            // Antigravity explicitly distinguishes its separate `--settings` chat-title callback.
+            let agy_body = i18n::text("ui.hooks_antigravity_none_body");
+            assert!(
+                agy_body.contains("--settings") && agy_body.contains("runner hook title"),
+                "{locale:?} Antigravity body should explain title callback: {agy_body}"
+            );
+
+            // Grok Unix caption documents the persistent file and RUNNER_HOOK_EXECUTABLE caveat.
+            for shortcut in [Some("⌘T"), None] {
+                let grok_caption = format_hooks_caption(HooksCaption::GrokConfig, "Grok", shortcut);
+                assert!(
+                    grok_caption.contains("hooks/runner-status.json")
+                        && grok_caption.contains("RUNNER_HOOK_EXECUTABLE"),
+                    "{locale:?} Grok caption should explain config persistence/reporting: {grok_caption}"
+                );
+            }
+
+            for windows in [false, true] {
+                for runtime_name in Runtime::SETUP_ORDER {
+                    let spec = hooks_spec_for_platform(runtime_name, windows).unwrap();
+                    assert_resolved(
+                        i18n::text(spec.status_source.label_key()),
+                        &format!("{locale:?} {runtime_name} windows={windows} status_source"),
+                    );
+                    match spec.content {
+                        HooksContent::Injected {
+                            mechanism_label_key,
+                            mechanism_code,
+                            rows,
+                            caption,
+                            ..
+                        } => {
+                            assert_resolved(
+                                i18n::text(mechanism_label_key),
+                                &format!("{locale:?} {runtime_name} windows={windows} mechanism"),
+                            );
+                            assert!(!mechanism_code.is_empty());
+                            for row in rows {
+                                let event = row.event.resolve();
+                                assert_resolved(event, &format!("{locale:?} {runtime_name} event"));
+                                if let HookEventName::Literal(raw) = row.event {
+                                    assert_eq!(event, raw, "raw event must stay untranslated");
+                                }
+                                assert_resolved(
+                                    i18n::text(row.scope.label_key()),
+                                    &format!("{locale:?} {runtime_name} scope"),
+                                );
+                                assert_resolved(
+                                    i18n::text(row.description_key),
+                                    &format!("{locale:?} {runtime_name} description"),
+                                );
+                            }
+                            for shortcut in [Some("⌘T"), Some("Ctrl+Shift+T"), None] {
+                                let text = format_hooks_caption(
+                                    caption,
+                                    runtime_name.display_name(),
+                                    shortcut,
+                                );
+                                assert_resolved(
+                                    &text,
+                                    &format!("{locale:?} {runtime_name} caption {shortcut:?}"),
+                                );
+                                assert!(text.contains(runtime_name.display_name()), "{text}");
+                                if let Some(binding) = shortcut {
+                                    assert!(text.contains(binding), "{text}");
+                                } else {
+                                    assert!(
+                                        !text.contains("()") && !text.contains("（）"),
+                                        "unbound caption should not leave empty parens: {text}"
+                                    );
+                                }
+                            }
+                        }
+                        HooksContent::Zero(zero) => {
+                            assert_resolved(
+                                i18n::text(zero.title_key),
+                                &format!("{locale:?} {runtime_name} windows={windows} zero title"),
+                            );
+                            assert_resolved(
+                                i18n::text(zero.body_key),
+                                &format!("{locale:?} {runtime_name} windows={windows} zero body"),
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // Confirm raw event names stay verbatim in Chinese while descriptive titles localize.
+    i18n::testing::with_locale(Locale::SimplifiedChinese, || {
+        assert_eq!(i18n::text("ui.hooks"), "钩子");
+        assert_eq!(
+            i18n::text("ui.hooks_opencode_root_poll_title"),
+            "根会话 ID 轮询"
+        );
+        assert_eq!(
+            i18n::text("ui.hooks_copilot_status_group_title"),
+            "状态钩子（12 个事件）"
+        );
+        if let HooksContent::Injected { rows, .. } = hooks_spec(Runtime::Pi).unwrap().content {
+            let names: Vec<_> = rows.iter().map(|row| row.event.resolve()).collect();
+            assert_eq!(
+                names,
+                [
+                    "session_start",
+                    "input",
+                    "editor_draft",
+                    "ui_prompt_start / end",
+                    "session_shutdown",
+                ]
+            );
+        } else {
+            panic!("pi should have injected hooks");
+        }
+    });
+}
+
+#[test]
+fn hooks_section_paints_theme_safe_tokens_in_dark_and_light_modes() {
+    use super::hooks::{accent_pill_colors, accent_text_on, composite_over, contrast_ratio};
+    use crate::theme_snapshot::{assert_border, assert_fill_color, assert_text, ThemeGuard};
+
+    let _guard = ThemeGuard::new();
+
+    // Every shipped light and dark theme must achieve WCAG AA (>= 4.5:1) normal-text
+    // contrast for both the accent scope pill and the OSC 7501 status heading while
+    // keeping each theme's accent hue.
+    for variant in theme::ThemeVariant::ALL {
+        theme::set_active_variant(variant);
+        let accent = theme::accent();
+        let (pill_fill, _pill_border, pill_text) = accent_pill_colors();
+        let pill_surface = composite_over(pill_fill.to_rgb(), theme::panel().to_rgb());
+        let pill_contrast = contrast_ratio(pill_text.to_rgb(), pill_surface);
+        assert!(
+            pill_contrast >= 4.5,
+            "{variant:?}: accent pill contrast {pill_contrast:.2} < 4.5"
+        );
+        assert!(
+            (pill_text.h - accent.h).abs() < 1e-4,
+            "{variant:?}: accent pill shifted hue"
+        );
+
+        let status_text = accent_text_on(theme::bg().to_rgb());
+        let status_contrast = contrast_ratio(status_text.to_rgb(), theme::bg().to_rgb());
+        assert!(
+            status_contrast >= 4.5,
+            "{variant:?}: OSC 7501 status contrast {status_contrast:.2} < 4.5"
+        );
+        assert!(
+            (status_text.h - accent.h).abs() < 1e-4,
+            "{variant:?}: OSC 7501 status shifted hue"
+        );
+
+        if variant == theme::ThemeVariant::Carbon {
+            assert_eq!(pill_text, accent);
+            assert_eq!(status_text, accent);
+        } else if variant == theme::ThemeVariant::RunnerLight {
+            assert!(
+                pill_text.l < accent.l && status_text.l < accent.l,
+                "Runner Light must darken accent labels for contrast"
+            );
+        }
+    }
+
+    let mut rendered_pill_texts = Vec::new();
+    for variant in [
+        theme::ThemeVariant::Carbon,
+        theme::ThemeVariant::RunnerLight,
+    ] {
+        theme::set_active_variant(variant);
+        let (pill_fill, pill_border, pill_text) = accent_pill_colors();
+        let status_text = accent_text_on(theme::bg().to_rgb());
+        rendered_pill_texts.push(pill_text);
+
+        let mut cx = gpui::TestAppContext::single();
+        let codex = runtime(RuntimeRowState::Detected);
+        let (_temp, pane) = test_pane(vec![codex], false, &mut cx);
+        pane.update(&mut cx, |pane, _, cx| {
+            pane.selected_runtime = Some(Runtime::Codex);
+            cx.notify();
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let mut window = gpui::VisualTestContext::from_window(pane.into(), &cx);
+
+        assert_fill_color(
+            &mut window,
+            "AGENT_HOOKS_MECH_SNAPSHOT",
+            Some(theme::raised()),
+        );
+        assert_text(&mut window, "AGENT_HOOKS_STATUS_SNAPSHOT", status_text);
+        assert_fill_color(
+            &mut window,
+            "AGENT_HOOKS_MUTED_PILL_SNAPSHOT",
+            Some(theme::raised()),
+        );
+        assert_border(
+            &mut window,
+            "AGENT_HOOKS_MUTED_PILL_SNAPSHOT",
+            theme::border(),
+        );
+        assert_text(
+            &mut window,
+            "AGENT_HOOKS_MUTED_PILL_SNAPSHOT",
+            theme::muted(),
+        );
+        assert_fill_color(
+            &mut window,
+            "AGENT_HOOKS_ACCENT_PILL_SNAPSHOT",
+            Some(pill_fill),
+        );
+        assert_border(&mut window, "AGENT_HOOKS_ACCENT_PILL_SNAPSHOT", pill_border);
+        assert_text(&mut window, "AGENT_HOOKS_ACCENT_PILL_SNAPSHOT", pill_text);
+
+        // Copilot's status source stays muted while its accent pill uses the contrast-safe text.
+        let mut cx = gpui::TestAppContext::single();
+        let mut copilot = runtime(RuntimeRowState::Detected);
+        copilot.name = Runtime::Copilot;
+        copilot.display_name = Runtime::Copilot.display_name().into();
+        let (_temp, pane) = test_pane(vec![copilot], false, &mut cx);
+        pane.update(&mut cx, |pane, _, cx| {
+            pane.selected_runtime = Some(Runtime::Copilot);
+            cx.notify();
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let mut window = gpui::VisualTestContext::from_window(pane.into(), &cx);
+        assert_text(&mut window, "AGENT_HOOKS_STATUS_SNAPSHOT", theme::muted());
+        assert_text(&mut window, "AGENT_HOOKS_ACCENT_PILL_SNAPSHOT", pill_text);
+    }
+    assert_ne!(
+        rendered_pill_texts[0], rendered_pill_texts[1],
+        "Dark and Runner Light must resolve distinct accent label colors"
+    );
+}
+
+#[test]
+fn hooks_caption_follows_rebound_and_unassigned_new_terminal_shortcut() {
+    use super::hooks::{format_hooks_caption, HooksCaption};
+    use crate::keymap::{effective_binding, format_combo, KeyCombo, KeymapOverrides};
+
+    let default_combo = effective_binding("new-terminal", &KeymapOverrides::default())
+        .expect("new-terminal has a default shortcut");
+    let expected_default = if cfg!(target_os = "macos") {
+        "⌘T"
+    } else {
+        "Ctrl+Shift+T"
+    };
+    assert_eq!(format_combo(&default_combo), expected_default);
+    let default_caption = format_hooks_caption(
+        HooksCaption::Hooks,
+        "Codex",
+        Some(&format_combo(&default_combo)),
+    );
+    assert!(
+        default_caption.contains(expected_default),
+        "{default_caption}"
+    );
+
+    let mut rebound = KeymapOverrides::default();
+    rebound.insert(
+        "new-terminal".to_owned(),
+        Some(KeyCombo {
+            meta: cfg!(target_os = "macos"),
+            ctrl: !cfg!(target_os = "macos"),
+            alt: true,
+            shift: false,
+            code: "KeyT".into(),
+            label: None,
+            shift_optional: false,
+        }),
+    );
+    let rebound_label = format_combo(&effective_binding("new-terminal", &rebound).unwrap());
+    let rebound_caption = format_hooks_caption(HooksCaption::Hooks, "Codex", Some(&rebound_label));
+    assert!(
+        rebound_caption.contains(&rebound_label),
+        "{rebound_caption}"
+    );
+
+    let mut unassigned = KeymapOverrides::default();
+    unassigned.insert("new-terminal".to_owned(), None);
+    assert_eq!(effective_binding("new-terminal", &unassigned), None);
+    let unbound_caption = format_hooks_caption(HooksCaption::Hooks, "Codex", None);
+    assert!(
+        !unbound_caption.contains("()") && !unbound_caption.contains(expected_default),
+        "{unbound_caption}"
+    );
 }

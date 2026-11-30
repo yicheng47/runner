@@ -75,6 +75,11 @@ impl AgentsPane {
             })
             .children((self.tab == AgentTab::General).then(|| self.render_launch(runtime, cx)))
             .children(
+                (self.tab == AgentTab::General)
+                    .then(|| self.render_hooks(runtime, cx))
+                    .flatten(),
+            )
+            .children(
                 (self.tab == AgentTab::General && installed && runtime.name == Runtime::ClaudeCode)
                     .then(|| self.accounts.clone()),
             )

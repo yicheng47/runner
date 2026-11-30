@@ -1,3 +1,4 @@
+mod hooks;
 mod launch;
 mod presentation;
 mod render;
