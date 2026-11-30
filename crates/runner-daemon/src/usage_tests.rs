@@ -52,6 +52,367 @@ fn http_client_accepts_captured_socks_proxy() {
     http_client(&env).expect("a captured SOCKS proxy should build without a network request");
 }
 
+struct SingleHttpListener {
+    addr: std::net::SocketAddr,
+    rx: std::sync::mpsc::Receiver<String>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl SingleHttpListener {
+    fn start(status_line: &'static str) -> Self {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            if stop_flag.load(Ordering::Acquire) {
+                return;
+            }
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let request_line = String::from_utf8_lossy(&buf[..n])
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            let _ = tx.send(request_line);
+            let response =
+                format!("HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        });
+        Self {
+            addr,
+            rx,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn recv_request_line(&self) -> String {
+        self.rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected request at test HTTP listener within 2s")
+    }
+}
+
+impl Drop for SingleHttpListener {
+    fn drop(&mut self) {
+        use std::net::TcpStream;
+        use std::sync::atomic::Ordering;
+
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            if !handle.is_finished() {
+                let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+            }
+            let _ = handle.join();
+        }
+    }
+}
+
+#[test]
+fn http_client_prefers_login_shell_proxy_over_process_env_and_trims_empty_values() {
+    use std::io::ErrorKind;
+    use std::net::TcpListener;
+
+    let unused_origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    unused_origin.set_nonblocking(true).unwrap();
+    let origin_addr = unused_origin.local_addr().unwrap();
+
+    let unused_proc_proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    unused_proc_proxy.set_nonblocking(true).unwrap();
+    let proc_proxy_url = format!("http://{}", unused_proc_proxy.local_addr().unwrap());
+
+    let shell_proxy = SingleHttpListener::start("204 No Content");
+    let mut env = LoginShellEnv::default();
+    // Uppercase blank entry must be ignored in favor of lowercase login-shell value.
+    env.vars.insert("HTTP_PROXY".into(), "   ".into());
+    env.vars.insert(
+        "http_proxy".into(),
+        format!("  http://{}  ", shell_proxy.addr),
+    );
+
+    let client = http_client_builder_with(
+        &env,
+        Duration::from_secs(2),
+        &|key| (key == "HTTP_PROXY").then(|| proc_proxy_url.clone()),
+        false,
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    let resp = client
+        .get(format!("http://{origin_addr}/ping"))
+        .send()
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(
+        shell_proxy.recv_request_line(),
+        format!("GET http://{origin_addr}/ping HTTP/1.1")
+    );
+    assert_eq!(
+        unused_proc_proxy.accept().unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        unused_origin.accept().unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn http_client_falls_back_to_process_proxy_env_when_login_shell_vars_are_empty() {
+    use std::io::ErrorKind;
+    use std::net::TcpListener;
+
+    let empty_env = LoginShellEnv::default();
+
+    // HTTP traffic falls back to process HTTP_PROXY (trimming whitespace and ignoring empty vars),
+    // including for no-redirect clients used by telemetry.
+    let unused_origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    unused_origin.set_nonblocking(true).unwrap();
+    let origin_addr = unused_origin.local_addr().unwrap();
+    let http_proxy = SingleHttpListener::start("204 No Content");
+    let http_proxy_addr = http_proxy.addr;
+
+    let client = http_client_builder_with(
+        &empty_env,
+        Duration::from_secs(2),
+        &|key| match key {
+            "HTTP_PROXY" => Some("   ".into()),
+            "http_proxy" => Some(format!("  http://{http_proxy_addr}  ")),
+            _ => None,
+        },
+        false,
+    )
+    .unwrap()
+    .redirect(reqwest::redirect::Policy::none())
+    .build()
+    .unwrap();
+    let resp = client
+        .post(format!("http://{origin_addr}/api/heartbeat"))
+        .send()
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(
+        http_proxy.recv_request_line(),
+        format!("POST http://{origin_addr}/api/heartbeat HTTP/1.1")
+    );
+    assert_eq!(
+        unused_origin.accept().unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+
+    // HTTPS traffic falls back to process HTTPS_PROXY via CONNECT tunnel.
+    let https_proxy = SingleHttpListener::start("502 Bad Gateway");
+    let https_proxy_addr = https_proxy.addr;
+    let https_client = http_client_builder_with(
+        &empty_env,
+        Duration::from_secs(2),
+        &|key| (key == "HTTPS_PROXY").then(|| format!("http://{https_proxy_addr}")),
+        false,
+    )
+    .unwrap()
+    .redirect(reqwest::redirect::Policy::none())
+    .build()
+    .unwrap();
+    assert!(https_client
+        .post("https://runnersh.example.invalid/api/heartbeat")
+        .send()
+        .is_err());
+    let connect_line = https_proxy.recv_request_line();
+    assert!(
+        connect_line.starts_with("CONNECT runnersh.example.invalid:443 "),
+        "expected CONNECT via process HTTPS_PROXY, got: {connect_line}"
+    );
+}
+
+#[test]
+fn http_client_applies_all_proxy_and_no_proxy_bypass() {
+    use std::io::ErrorKind;
+    use std::net::TcpListener;
+
+    let empty_env = LoginShellEnv::default();
+
+    // Case 1: ALL_PROXY handles HTTP when HTTP_PROXY is absent/blank.
+    let unused_origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    unused_origin.set_nonblocking(true).unwrap();
+    let origin_addr = unused_origin.local_addr().unwrap();
+    let all_proxy = SingleHttpListener::start("204 No Content");
+    let all_proxy_addr = all_proxy.addr;
+    let client = http_client_builder_with(
+        &empty_env,
+        Duration::from_secs(2),
+        &|key| match key {
+            "HTTP_PROXY" => Some(" ".into()),
+            "ALL_PROXY" => Some(format!("http://{all_proxy_addr}")),
+            _ => None,
+        },
+        false,
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    let resp = client
+        .get(format!("http://{origin_addr}/via-all"))
+        .send()
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(
+        all_proxy.recv_request_line(),
+        format!("GET http://{origin_addr}/via-all HTTP/1.1")
+    );
+    assert_eq!(
+        unused_origin.accept().unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+
+    // Case 2: ALL_PROXY tunnels HTTPS via CONNECT.
+    let connect_proxy = SingleHttpListener::start("502 Bad Gateway");
+    let connect_proxy_addr = connect_proxy.addr;
+    let https_client = http_client_builder_with(
+        &empty_env,
+        Duration::from_secs(2),
+        &|key| (key == "all_proxy").then(|| format!("http://{connect_proxy_addr}")),
+        false,
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    assert!(https_client
+        .get("https://api.example.invalid/v1/usage")
+        .send()
+        .is_err());
+    let connect_line = connect_proxy.recv_request_line();
+    assert!(
+        connect_line.starts_with("CONNECT api.example.invalid:443 "),
+        "expected CONNECT via all_proxy, got: {connect_line}"
+    );
+
+    // Case 3: NO_PROXY bypasses ALL_PROXY and reaches the origin directly.
+    let unused_proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    unused_proxy.set_nonblocking(true).unwrap();
+    let unused_proxy_url = format!("http://{}", unused_proxy.local_addr().unwrap());
+    let direct_origin = SingleHttpListener::start("204 No Content");
+    let bypass_client = http_client_builder_with(
+        &empty_env,
+        Duration::from_secs(2),
+        &|key| match key {
+            "ALL_PROXY" => Some(unused_proxy_url.clone()),
+            "NO_PROXY" => Some(" 127.0.0.1,localhost ".into()),
+            _ => None,
+        },
+        false,
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    let resp = bypass_client
+        .get(format!("http://{}/direct", direct_origin.addr))
+        .send()
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(direct_origin.recv_request_line(), "GET /direct HTTP/1.1");
+    assert_eq!(
+        unused_proxy.accept().unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn http_client_preserves_default_system_proxy_when_no_overrides_exist() {
+    use std::process::Command;
+
+    const CHILD_FLAG: &str = "RUNNER_USAGE_SYSTEM_PROXY_TEST_CHILD";
+    const DIRECT_ORIGIN_VAR: &str = "RUNNER_USAGE_SYSTEM_PROXY_DIRECT_ORIGIN";
+    const PROXIED_TARGET_URL: &str = "http://system-proxy-check.example.invalid/via-default-proxy";
+
+    if std::env::var_os(CHILD_FLAG).is_some() {
+        let direct_origin = std::env::var(DIRECT_ORIGIN_VAR).unwrap();
+        let empty_env = LoginShellEnv::default();
+
+        // With empty LoginShellEnv and no explicit overrides from process_var,
+        // allow_system_proxy=true leaves reqwest's default proxy resolution intact
+        // (which reads the child process's HTTP_PROXY as part of its system proxy lookup).
+        let system_client =
+            http_client_builder_with(&empty_env, Duration::from_secs(2), &|_| None, true)
+                .unwrap()
+                .build()
+                .unwrap();
+        let proxied = system_client.get(PROXIED_TARGET_URL).send().unwrap();
+        assert_eq!(proxied.status(), reqwest::StatusCode::NO_CONTENT);
+
+        // Contrast: allow_system_proxy=false explicitly calls .no_proxy() and goes direct.
+        let direct_client =
+            http_client_builder_with(&empty_env, Duration::from_secs(2), &|_| None, false)
+                .unwrap()
+                .build()
+                .unwrap();
+        let direct = direct_client
+            .get(format!("http://{direct_origin}/direct"))
+            .send()
+            .unwrap();
+        assert_eq!(direct.status(), reqwest::StatusCode::NO_CONTENT);
+        return;
+    }
+
+    let proxy = SingleHttpListener::start("204 No Content");
+    let direct_origin = SingleHttpListener::start("204 No Content");
+
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "usage::tests::http_client_preserves_default_system_proxy_when_no_overrides_exist",
+            "--nocapture",
+        ])
+        .env(CHILD_FLAG, "1")
+        .env(DIRECT_ORIGIN_VAR, direct_origin.addr.to_string());
+    for var in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        // reqwest ignores HTTP_PROXY when REQUEST_METHOD is set (CGI guard).
+        "REQUEST_METHOD",
+    ] {
+        command.env_remove(var);
+    }
+    // Setting an explicit empty NO_PROXY overrides Windows Internet Settings
+    // ProxyOverride (which reqwest consults when NO_PROXY is unset).
+    command
+        .env("NO_PROXY", "")
+        .env("HTTP_PROXY", format!("http://{}", proxy.addr));
+
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "child process failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        proxy.recv_request_line(),
+        format!("GET {PROXIED_TARGET_URL} HTTP/1.1")
+    );
+    assert_eq!(direct_origin.recv_request_line(), "GET /direct HTTP/1.1");
+}
+
 #[test]
 fn parses_recorded_answers_by_duration_and_scope() {
     let codex = serde_json::json!({"rateLimits":{"primary":{"usedPercent":27,"windowDurationMins":10080,"resetsAt":1770000000},"secondary":{"usedPercent":4,"windowDurationMins":300,"resetsAt":1770000000},"credits":{"balance":"1250.75","hasCredits":true,"unlimited":false}}});

@@ -871,7 +871,15 @@ fn fetch_latest(env: &LoginShellEnv, source: LatestSource) -> Option<String> {
 }
 
 fn fetch_latest_from_url(env: &LoginShellEnv, url: &str) -> Option<String> {
-    let response = crate::usage::http_client(env).ok()?.get(url).send().ok()?;
+    let client = crate::usage::http_client(env).ok()?;
+    fetch_latest_from_url_with_client(&client, url)
+}
+
+fn fetch_latest_from_url_with_client(
+    client: &reqwest::blocking::Client,
+    url: &str,
+) -> Option<String> {
+    let response = client.get(url).send().ok()?;
     if !response.status().is_success() {
         return None;
     }
@@ -1879,16 +1887,19 @@ mod tests {
             }
         });
 
-        let env = LoginShellEnv::default();
+        let client = crate::usage::http_client_direct(crate::usage::FETCH_TIMEOUT).unwrap();
         let url = format!("http://{addr}/manifests/darwin_arm64.json");
-        assert_eq!(fetch_latest_from_url(&env, &url).as_deref(), Some("1.5.17"));
+        assert_eq!(
+            fetch_latest_from_url_with_client(&client, &url).as_deref(),
+            Some("1.5.17")
+        );
         for _ in 1..responses.len() {
-            assert_eq!(fetch_latest_from_url(&env, &url), None);
+            assert_eq!(fetch_latest_from_url_with_client(&client, &url), None);
         }
         server.join().unwrap();
 
         // Listener has dropped, so a subsequent fetch fails cleanly with None.
-        assert_eq!(fetch_latest_from_url(&env, &url), None);
+        assert_eq!(fetch_latest_from_url_with_client(&client, &url), None);
     }
 
     #[test]

@@ -19,7 +19,10 @@ use crate::error::Result;
 use crate::AppCore;
 
 pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
-pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+pub const HEARTBEAT_FAILURE_COOLDOWN: Duration = Duration::from_secs(60 * 60);
+
+const MAX_SCHEDULER_SLEEP: Duration = Duration::from_secs(60 * 60);
+const MIN_DAY_ROLLOVER_WAIT: Duration = Duration::from_secs(1);
 
 const TELEMETRY_ENABLED_KEY: &str = "telemetry_enabled";
 const TELEMETRY_INSTALL_ID_KEY: &str = "telemetry_install_id";
@@ -74,22 +77,7 @@ impl TelemetryEnvSource {
             return None;
         }
         let value = self.get("RUNNER_HEARTBEAT_TEST_URL")?;
-        let trimmed = value.trim();
-        let parsed = reqwest::Url::parse(trimmed).ok()?;
-        if !matches!(parsed.scheme(), "http" | "https") {
-            return None;
-        }
-        let host = parsed.host_str()?;
-        let is_loopback = host.eq_ignore_ascii_case("localhost")
-            || host
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback());
-        if !is_loopback {
-            return None;
-        }
-        Some(parsed.to_string())
+        parse_loopback_http_url(&value)
     }
 }
 
@@ -103,7 +91,7 @@ pub struct TelemetryConfig {
     pub os: String,
     pub arch: String,
     pub timeout: Duration,
-    pub interval: Duration,
+    pub failure_cooldown: Duration,
     pub env: TelemetryEnvSource,
     pub network_enabled: bool,
 }
@@ -122,18 +110,25 @@ impl Default for TelemetryConfig {
             os: version::heartbeat_os().to_owned(),
             arch: version::heartbeat_arch().to_owned(),
             timeout: HEARTBEAT_TIMEOUT,
-            interval: HEARTBEAT_INTERVAL,
+            failure_cooldown: HEARTBEAT_FAILURE_COOLDOWN,
             env: TelemetryEnvSource::Process,
             network_enabled: true,
         }
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct FailureCooldown {
+    generation: u64,
+    failed_at: Instant,
+}
+
 #[derive(Default)]
 struct SchedulerState {
-    last_attempt_at: Option<DateTime<Utc>>,
+    last_sent_at: Option<DateTime<Utc>>,
     launch_generation: u64,
-    failed_generation: Option<u64>,
+    in_flight_generation: Option<u64>,
+    failure_cooldown: Option<FailureCooldown>,
     connected_app_clients: u32,
     stopped: bool,
     wake_seq: u64,
@@ -146,8 +141,30 @@ struct SchedulerState {
 }
 
 impl SchedulerState {
-    fn is_failed_for_current_launch(&self) -> bool {
-        self.failed_generation == Some(self.launch_generation)
+    fn active_failure_cooldown_remaining(
+        &self,
+        mono_now: Instant,
+        cooldown: Duration,
+    ) -> Option<Duration> {
+        let active = self
+            .failure_cooldown
+            .as_ref()
+            .filter(|entry| entry.generation == self.launch_generation)?;
+        failure_cooldown_remaining(active, mono_now, cooldown)
+    }
+}
+
+struct InFlightGuard<'a> {
+    state: &'a Mutex<SchedulerState>,
+    generation: u64,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap();
+        if state.in_flight_generation == Some(self.generation) {
+            state.in_flight_generation = None;
+        }
     }
 }
 
@@ -159,7 +176,7 @@ pub enum SendOutcome {
     SkippedDevBuild,
     SkippedOnboardingIncomplete,
     SkippedThrottled,
-    SkippedFailedThisLaunch,
+    SkippedFailureCooldown,
     SkippedNetworkDisabled,
     FailedSilently,
 }
@@ -354,11 +371,12 @@ impl TelemetryService {
         if was_zero {
             // Every 0 -> 1 desktop-client transition starts a new desktop launch
             // generation (covering both headless daemon startup and Keep-running
-            // relaunches). Late failures from an earlier generation cannot latch
-            // this launch, while SQLite `telemetry_last_sent_at` preserves the 24h
-            // post-2xx throttle.
+            // relaunches). Clearing the failure cooldown lets an explicit relaunch
+            // retry immediately, late failures from an earlier generation cannot
+            // cool down this launch, and SQLite `telemetry_last_sent_at` preserves
+            // the UTC calendar-day cap.
             state.launch_generation = state.launch_generation.wrapping_add(1);
-            state.last_attempt_at = None;
+            state.failure_cooldown = None;
             state.wake_seq = state.wake_seq.wrapping_add(1);
             self.wake.notify_all();
         }
@@ -497,8 +515,7 @@ impl TelemetryService {
                 state.wake_seq
             };
 
-            let now = Utc::now();
-            let outcome = self.try_send_once(&core, now);
+            let outcome = self.try_send_once_with(&core, Utc::now, Instant::now);
 
             let mut state = self.state.lock().unwrap();
             self.mark_scheduler_in_cycle(&mut state, false);
@@ -506,24 +523,24 @@ impl TelemetryService {
                 self.mark_scheduler_exited(&mut state);
                 return;
             }
-            if state.is_failed_for_current_launch() {
-                // Silent failure contract: no retry inside the same desktop launch;
-                // a new 0 -> 1 desktop connection advances launch_generation.
-                while !state.stopped && state.is_failed_for_current_launch() {
-                    state = self.wake.wait(state).unwrap();
-                }
-                if state.stopped {
-                    self.mark_scheduler_exited(&mut state);
-                    return;
-                }
-                continue;
-            }
             if state.wake_seq != cycle_seq {
                 continue;
             }
-            let wait = self.next_wait(&core, &state, outcome, Utc::now());
-            let (guard, _) = self.wake.wait_timeout(state, wait).unwrap();
-            state = guard;
+            let wait = self.next_wait(&core, &state, outcome, Utc::now(), Instant::now());
+            let deadline = Instant::now() + wait;
+            while !state.stopped && state.wake_seq == cycle_seq {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if remaining.is_zero() {
+                    break;
+                }
+                let (guard, timeout_result) = self.wake.wait_timeout(state, remaining).unwrap();
+                state = guard;
+                if timeout_result.timed_out() {
+                    break;
+                }
+            }
             if state.stopped {
                 self.mark_scheduler_exited(&mut state);
                 return;
@@ -537,45 +554,50 @@ impl TelemetryService {
         state: &SchedulerState,
         outcome: SendOutcome,
         now: DateTime<Utc>,
+        mono_now: Instant,
     ) -> Duration {
-        let min_wait = Duration::from_secs(60);
         match outcome {
             SendOutcome::SkippedNetworkDisabled
             | SendOutcome::SkippedEnvOverride
             | SendOutcome::SkippedDevBuild
             | SendOutcome::SkippedDisabled
-            | SendOutcome::SkippedOnboardingIncomplete
-            | SendOutcome::SkippedFailedThisLaunch
-            | SendOutcome::FailedSilently => self.config.interval,
+            | SendOutcome::SkippedOnboardingIncomplete => MAX_SCHEDULER_SLEEP,
+            SendOutcome::FailedSilently | SendOutcome::SkippedFailureCooldown => state
+                .active_failure_cooldown_remaining(mono_now, self.config.failure_cooldown)
+                .unwrap_or(self.config.failure_cooldown)
+                .min(MAX_SCHEDULER_SLEEP)
+                .max(Duration::from_millis(1)),
             SendOutcome::Sent | SendOutcome::SkippedThrottled => {
                 let last_db = core
                     .db
                     .get()
                     .ok()
                     .and_then(|conn| read_last_sent_at(&conn).ok().flatten());
-                let anchor = match (last_db, state.last_attempt_at) {
+                let anchor = match (last_db, state.last_sent_at) {
                     (Some(a), Some(b)) => Some(a.max(b)),
                     (Some(a), None) => Some(a),
                     (None, Some(b)) => Some(b),
                     (None, None) => None,
                 };
-                match anchor {
-                    Some(last) => {
-                        let next_at =
-                            last + TimeDelta::seconds(self.config.interval.as_secs() as i64);
-                        next_at
-                            .signed_duration_since(now)
-                            .to_std()
-                            .unwrap_or(Duration::ZERO)
-                            .max(min_wait)
-                    }
-                    None => self.config.interval,
-                }
+                wait_until_next_utc_day(anchor, now)
             }
         }
     }
 
     pub fn try_send_once(&self, core: &AppCore, now: DateTime<Utc>) -> SendOutcome {
+        self.try_send_once_with(core, || now, Instant::now)
+    }
+
+    fn try_send_once_with<W, M>(
+        &self,
+        core: &AppCore,
+        mut utc_now: W,
+        mut mono_now: M,
+    ) -> SendOutcome
+    where
+        W: FnMut() -> DateTime<Utc>,
+        M: FnMut() -> Instant,
+    {
         if !self.config.network_enabled {
             return SendOutcome::SkippedNetworkDisabled;
         }
@@ -586,8 +608,9 @@ impl TelemetryService {
             return SendOutcome::SkippedDevBuild;
         };
 
-        let (payload, attempt_generation) = {
+        let (payload, attempt_generation, prep_now, _in_flight) = {
             let _op = self.local_op.lock().unwrap();
+            let prep_now = utc_now();
             let attempt_generation = {
                 let state = self.state.lock().unwrap();
                 if state.stopped {
@@ -596,7 +619,7 @@ impl TelemetryService {
                 state.launch_generation
             };
             let Ok(mut conn) = core.db.get() else {
-                self.latch_failure(attempt_generation);
+                self.record_failure(attempt_generation, mono_now());
                 return SendOutcome::FailedSilently;
             };
             if crate::db::onboarding_completed_at_conn(&conn)
@@ -610,7 +633,7 @@ impl TelemetryService {
                 return SendOutcome::SkippedDisabled;
             }
             let last_sent_at = read_last_sent_at(&conn).ok().flatten();
-            if !is_due(last_sent_at, now, self.config.interval) {
+            if !is_due_utc_day(last_sent_at, prep_now) {
                 return SendOutcome::SkippedThrottled;
             }
             {
@@ -618,11 +641,16 @@ impl TelemetryService {
                 if state.stopped {
                     return SendOutcome::SkippedNetworkDisabled;
                 }
-                if state.is_failed_for_current_launch() {
-                    return SendOutcome::SkippedFailedThisLaunch;
-                }
-                if !is_due(state.last_attempt_at, now, self.config.interval) {
+                if !is_due_utc_day(state.last_sent_at, prep_now)
+                    || state.in_flight_generation == Some(state.launch_generation)
+                {
                     return SendOutcome::SkippedThrottled;
+                }
+                if state
+                    .active_failure_cooldown_remaining(mono_now(), self.config.failure_cooldown)
+                    .is_some()
+                {
+                    return SendOutcome::SkippedFailureCooldown;
                 }
             }
 
@@ -632,63 +660,95 @@ impl TelemetryService {
                         return SendOutcome::SkippedDisabled;
                     }
                     let Ok(id) = get_or_create_install_id_tx(&tx) else {
-                        self.latch_failure(attempt_generation);
+                        self.record_failure(attempt_generation, mono_now());
                         return SendOutcome::FailedSilently;
                     };
                     if tx.commit().is_err() {
-                        self.latch_failure(attempt_generation);
+                        self.record_failure(attempt_generation, mono_now());
                         return SendOutcome::FailedSilently;
                     }
                     id
                 }
                 Err(_) => {
-                    self.latch_failure(attempt_generation);
+                    self.record_failure(attempt_generation, mono_now());
                     return SendOutcome::FailedSilently;
                 }
             };
-            {
+            let in_flight = {
                 let mut state = self.state.lock().unwrap();
                 if state.stopped {
                     return SendOutcome::SkippedNetworkDisabled;
                 }
                 if state.launch_generation == attempt_generation {
-                    state.last_attempt_at = Some(now);
+                    state.in_flight_generation = Some(attempt_generation);
                 }
-            }
-            let meta = compute_meta(&conn, now);
+                InFlightGuard {
+                    state: &self.state,
+                    generation: attempt_generation,
+                }
+            };
+            let meta = compute_meta(&conn, prep_now);
             (
                 self.build_payload(&install_id, is_remote_enabled(core), meta),
                 attempt_generation,
+                prep_now,
+                in_flight,
             )
         };
 
-        let shell_env = core
-            .runtime_shell_env
-            .read()
-            .map(|env| env.clone())
-            .unwrap_or_default();
-        let client = match crate::usage::http_client_no_redirect(&shell_env, self.config.timeout) {
+        // Keep validated loopback fixtures strictly local so dev/test heartbeats
+        // never route through process or system proxies.
+        let client_result = if parse_loopback_http_url(&endpoint).is_some() {
+            crate::usage::http_client_direct_no_redirect(self.config.timeout)
+        } else {
+            let shell_env = core
+                .runtime_shell_env
+                .read()
+                .map(|env| env.clone())
+                .unwrap_or_default();
+            crate::usage::http_client_no_redirect(&shell_env, self.config.timeout)
+        };
+        let client = match client_result {
             Ok(client) => client,
             Err(error) => {
                 log::debug!("telemetry http client init failed: {error}");
-                self.latch_failure(attempt_generation);
+                self.record_failure(attempt_generation, mono_now());
                 return SendOutcome::FailedSilently;
             }
         };
 
+        let dispatch_at = utc_now().max(prep_now);
         match client.post(&endpoint).json(&payload).send() {
             Ok(response) if response.status().is_success() => {
                 let _op = self.local_op.lock().unwrap();
                 if let Ok(mut conn) = core.db.get() {
                     if let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) {
                         if read_stored_enabled(&tx).unwrap_or(false) {
-                            if let Err(error) =
-                                app_state_set(&tx, TELEMETRY_LAST_SENT_AT_KEY, &now.to_rfc3339())
-                            {
+                            if let Err(error) = app_state_set(
+                                &tx,
+                                TELEMETRY_LAST_SENT_AT_KEY,
+                                &dispatch_at.to_rfc3339(),
+                            ) {
                                 log::debug!("telemetry last_sent_at persist failed: {error}");
                             }
                         }
                         let _ = tx.commit();
+                    }
+                }
+                {
+                    let mut state = self.state.lock().unwrap();
+                    if state.last_sent_at.is_none_or(|prev| dispatch_at > prev) {
+                        state.last_sent_at = Some(dispatch_at);
+                    }
+                    if state
+                        .failure_cooldown
+                        .as_ref()
+                        .is_some_and(|entry| entry.generation == attempt_generation)
+                    {
+                        state.failure_cooldown = None;
+                    }
+                    if state.in_flight_generation == Some(attempt_generation) {
+                        state.in_flight_generation = None;
                     }
                 }
                 log::debug!("telemetry heartbeat sent: status={}", response.status());
@@ -699,21 +759,27 @@ impl TelemetryService {
                     "telemetry heartbeat rejected silently: status={}",
                     response.status()
                 );
-                self.latch_failure(attempt_generation);
+                self.record_failure(attempt_generation, mono_now());
                 SendOutcome::FailedSilently
             }
             Err(error) => {
                 log::debug!("telemetry heartbeat failed silently: {error}");
-                self.latch_failure(attempt_generation);
+                self.record_failure(attempt_generation, mono_now());
                 SendOutcome::FailedSilently
             }
         }
     }
 
-    fn latch_failure(&self, attempt_generation: u64) {
+    fn record_failure(&self, attempt_generation: u64, mono_now: Instant) {
         let mut state = self.state.lock().unwrap();
         if state.launch_generation == attempt_generation {
-            state.failed_generation = Some(attempt_generation);
+            state.failure_cooldown = Some(FailureCooldown {
+                generation: attempt_generation,
+                failed_at: mono_now,
+            });
+        }
+        if state.in_flight_generation == Some(attempt_generation) {
+            state.in_flight_generation = None;
         }
     }
 
@@ -782,12 +848,54 @@ fn get_or_create_install_id_tx(tx: &Transaction<'_>) -> Result<String> {
     Ok(id)
 }
 
-fn is_due(last: Option<DateTime<Utc>>, now: DateTime<Utc>, interval: Duration) -> bool {
-    last.is_none_or(|last| {
-        now.signed_duration_since(last)
-            .to_std()
-            .is_ok_and(|age| age >= interval)
-    })
+fn parse_loopback_http_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if !is_loopback {
+        return None;
+    }
+    Some(parsed.to_string())
+}
+
+fn is_due_utc_day(last_sent_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    last_sent_at.is_none_or(|last| last.date_naive() < now.date_naive())
+}
+
+fn wait_until_next_utc_day(last_sent_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Duration {
+    let Some(last) = last_sent_at else {
+        return MAX_SCHEDULER_SLEEP;
+    };
+    let Some(next_day) = last.date_naive().succ_opt() else {
+        return MAX_SCHEDULER_SLEEP;
+    };
+    let next_midnight = next_day.and_hms_opt(0, 0, 0).unwrap().and_utc();
+    next_midnight
+        .signed_duration_since(now)
+        .to_std()
+        .unwrap_or(Duration::ZERO)
+        .clamp(MIN_DAY_ROLLOVER_WAIT, MAX_SCHEDULER_SLEEP)
+}
+
+fn failure_cooldown_remaining(
+    entry: &FailureCooldown,
+    mono_now: Instant,
+    cooldown: Duration,
+) -> Option<Duration> {
+    if cooldown.is_zero() {
+        return None;
+    }
+    let elapsed = mono_now.saturating_duration_since(entry.failed_at);
+    cooldown.checked_sub(elapsed).filter(|rem| !rem.is_zero())
 }
 
 pub(crate) fn compute_meta(conn: &Connection, now: DateTime<Utc>) -> HeartbeatMeta {

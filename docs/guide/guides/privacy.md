@@ -1,10 +1,10 @@
 # Privacy and telemetry
 
-Runner never sends your prompts, code, or session transcripts in telemetry, and sends at most one anonymous daily heartbeat so maintainers can count active installs by version, operating system, architecture, and coarse feature use.
+Runner never sends your prompts, code, or session transcripts in telemetry, and reports at most one successful anonymous heartbeat per UTC calendar day so maintainers can count active installs by version, operating system, architecture, and coarse feature use.
 
 ## What Runner sends
 
-Signed release and nightly builds send one HTTPS `POST` request to `https://runnersh.dev/api/heartbeat` at most once every 24 hours. Unstamped local development builds never send heartbeats.
+Signed release and nightly builds send an HTTPS `POST` request to `https://runnersh.dev/api/heartbeat` until one succeeds for the current UTC calendar day, stopping further attempts until the next UTC day (if a request fails, Runner retries silently after at least a 1-hour cooldown or on a fresh app relaunch). Unstamped local development builds never send heartbeats.
 
 ```json
 {
@@ -49,7 +49,7 @@ Heartbeats are stored in two Cloudflare D1 tables using UTC calendar dates (`YYY
 
 ## Zero impact on the app
 
-Heartbeats run on a detached background worker with a hard 5-second total timeout and redirects disabled, completely separate from update checks. DNS, TLS, proxy, timeout, redirect, and HTTP errors are dropped silently with no retries during that launch, no warnings or toasts, and no startup or shutdown delays.
+Heartbeats run on a detached background worker with a hard 5-second total timeout and redirects disabled, completely separate from update checks. DNS, TLS, proxy, timeout, redirect, and HTTP errors are dropped silently with a 1-hour retry cooldown (at most one retry per hour, cleared on a fresh app relaunch), no warnings or toasts, and no startup or shutdown delays.
 
 ## Opting out and resetting your Install ID
 

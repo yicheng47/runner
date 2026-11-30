@@ -1951,7 +1951,7 @@
 "privacy.paused_caption" = "Paused · Install ID cleared"
 "privacy.env_disabled_notice" = "Disabled by {var} in your environment."
 "privacy.dev_build_notice" = "Unstamped development builds never send heartbeats."
-"privacy.payload_caption" = "Payload sent to POST {endpoint} · at most once per 24h"
+"privacy.payload_caption" = "Payload sent to POST {endpoint} · once per UTC day after success (retries silently on failure)"
 "privacy.payload_caption_dev" = "Preview for POST {endpoint} · not sent from development builds"
 "privacy.payload_caption_disabled" = "No heartbeat is sent while disabled · example payload"
 "privacy.payload_caption_env_disabled" = "No heartbeat is sent while disabled by {var} · example payload"
