@@ -3143,6 +3143,445 @@ fn editor_scheme_links_and_osc8_bare_paths_resolve_and_reject_malformed_uris() {
 }
 
 #[test]
+fn terminal_url_stops_at_cjk_fullwidth_typographic_and_box_punctuation() {
+    // Exact #1544 repro: Chinese prose and fullwidth punctuation before and after a URL.
+    let repro = "需要你手动贴：https://github.com/o3ku/SongBird/issues/new，标题建议：";
+    let repro_url = "https://github.com/o3ku/SongBird/issues/new";
+    let repro_term = link_term(120, repro.as_bytes());
+    let repro_start = 14; // 7 wide chars before the URL
+    let repro_end = repro_start + repro_url.len() - 1; // 56
+    let expected = terminal_link_at(&repro_term, Point::new(Line(0), Column(repro_start)), &[])
+        .expect("repro URL should match");
+    assert_eq!(expected.target, LinkTarget::Url(repro_url.into()));
+    assert_eq!(expected.start, Point::new(Line(0), Column(repro_start)));
+    assert_eq!(expected.end, Point::new(Line(0), Column(repro_end)));
+    for col in [repro_start, repro_start + 20, repro_end] {
+        assert_eq!(
+            terminal_link_at(&repro_term, Point::new(Line(0), Column(col)), &[]),
+            Some(expected.clone()),
+            "repro col {col}"
+        );
+    }
+    assert!(!expected.contains(Point::new(Line(0), Column(12))));
+    assert!(!expected.contains(Point::new(Line(0), Column(repro_end + 1))));
+    for col in [12, 13, 57, 58, 59, 60, 65, 67, 68] {
+        assert!(
+            terminal_link_at(&repro_term, Point::new(Line(0), Column(col)), &[]).is_none(),
+            "repro non-link col {col}"
+        );
+    }
+
+    // Trailing CJK, fullwidth, halfwidth, and typographic delimiters stop both body and final
+    // regex classes whether followed by prose or at end of line.
+    let base_url = "https://example.com/a";
+    for delim in [
+        "，", "。", "、", "：", "；", "！", "？", "—", "…", "～", "｡", "､", "･",
+    ] {
+        for suffix in ["说明", ""] {
+            let line = format!("{base_url}{delim}{suffix}");
+            let term = link_term(80, line.as_bytes());
+            let link = terminal_link_at(&term, Point::new(Line(0), Column(5)), &[])
+                .unwrap_or_else(|| panic!("expected URL in {line:?}"));
+            assert_eq!(link.target, LinkTarget::Url(base_url.into()), "{line:?}");
+            assert_eq!(link.start, Point::new(Line(0), Column(0)), "{line:?}");
+            assert_eq!(
+                link.end,
+                Point::new(Line(0), Column(base_url.len() - 1)),
+                "{line:?}"
+            );
+            let total_cols = unicode_width::UnicodeWidthStr::width(line.as_str());
+            for col in base_url.len()..total_cols {
+                assert!(
+                    terminal_link_at(&term, Point::new(Line(0), Column(col)), &[]).is_none(),
+                    "delimiter/prose col {col} in {line:?}"
+                );
+            }
+        }
+    }
+
+    // Paired CJK, fullwidth, halfwidth, typographic, and box-drawing wrappers.
+    for (open, close) in [
+        ("（", "）"),
+        ("【", "】"),
+        ("「", "」"),
+        ("『", "』"),
+        ("《", "》"),
+        ("〈", "〉"),
+        ("〔", "〕"),
+        ("“", "”"),
+        ("‘", "’"),
+        ("｢", "｣"),
+        ("│", "│"),
+    ] {
+        let line = format!("{open}{base_url}{close}说明");
+        let term = link_term(80, line.as_bytes());
+        let open_cols = unicode_width::UnicodeWidthStr::width(open);
+        let url_end_col = open_cols + base_url.len() - 1;
+        let link = terminal_link_at(&term, Point::new(Line(0), Column(open_cols)), &[])
+            .unwrap_or_else(|| panic!("expected wrapped URL in {line:?}"));
+        assert_eq!(link.target, LinkTarget::Url(base_url.into()), "{line:?}");
+        assert_eq!(
+            link.start,
+            Point::new(Line(0), Column(open_cols)),
+            "{line:?}"
+        );
+        assert_eq!(
+            link.end,
+            Point::new(Line(0), Column(url_end_col)),
+            "{line:?}"
+        );
+        for col in 0..open_cols {
+            assert!(
+                terminal_link_at(&term, Point::new(Line(0), Column(col)), &[]).is_none(),
+                "opening wrapper col {col} in {line:?}"
+            );
+        }
+        let total_cols = unicode_width::UnicodeWidthStr::width(line.as_str());
+        for col in (url_end_col + 1)..total_cols {
+            assert!(
+                terminal_link_at(&term, Point::new(Line(0), Column(col)), &[]).is_none(),
+                "closing wrapper/prose col {col} in {line:?}"
+            );
+        }
+    }
+
+    // Trailing ASCII punctuation before CJK punctuation still backtracks cleanly.
+    for (line, ascii_tail_len) in [
+        ("https://example.com/a.，说明", 1usize),
+        ("https://example.com/a:,?~，说明", 4usize),
+        ("https://example.com/a!，说明", 1usize),
+    ] {
+        let term = link_term(80, line.as_bytes());
+        let link = terminal_link_at(&term, Point::new(Line(0), Column(5)), &[]).unwrap();
+        assert_eq!(link.target, LinkTarget::Url(base_url.into()), "{line:?}");
+        assert_eq!(link.start, Point::new(Line(0), Column(0)), "{line:?}");
+        assert_eq!(
+            link.end,
+            Point::new(Line(0), Column(base_url.len() - 1)),
+            "{line:?}"
+        );
+        let total_cols = unicode_width::UnicodeWidthStr::width(line);
+        for col in base_url.len()..(base_url.len() + ascii_tail_len + 2).min(total_cols) {
+            assert!(
+                terminal_link_at(&term, Point::new(Line(0), Column(col)), &[]).is_none(),
+                "trailing punctuation col {col} in {line:?}"
+            );
+        }
+    }
+
+    // Adjacent URLs separated only by CJK punctuation stay distinct.
+    let pair = "https://example.com/a，https://example.com/b";
+    let pair_term = link_term(80, pair.as_bytes());
+    let first = terminal_link_at(&pair_term, Point::new(Line(0), Column(5)), &[]).unwrap();
+    assert_eq!(
+        first.target,
+        LinkTarget::Url("https://example.com/a".into())
+    );
+    assert_eq!(first.start, Point::new(Line(0), Column(0)));
+    assert_eq!(first.end, Point::new(Line(0), Column(20)));
+    assert!(terminal_link_at(&pair_term, Point::new(Line(0), Column(21)), &[]).is_none());
+    assert!(terminal_link_at(&pair_term, Point::new(Line(0), Column(22)), &[]).is_none());
+    let second = terminal_link_at(&pair_term, Point::new(Line(0), Column(25)), &[]).unwrap();
+    assert_eq!(
+        second.target,
+        LinkTarget::Url("https://example.com/b".into())
+    );
+    assert_eq!(second.start, Point::new(Line(0), Column(23)));
+    assert_eq!(second.end, Point::new(Line(0), Column(43)));
+
+    // Bare scheme immediately before CJK punctuation produces no link.
+    let bare_scheme = link_term(40, "https://，说明".as_bytes());
+    for col in 0..14 {
+        assert!(terminal_link_at(&bare_scheme, Point::new(Line(0), Column(col)), &[]).is_none());
+    }
+
+    // Wrapped underlined URL followed by CJK punctuation stops before the punctuation.
+    let wrapped = link_term(
+        31,
+        "  （\x1b[4;34mhttps://example.com/repo/\x1b[0m\r\n  \x1b[4;34mcommit/abc123\x1b[0m），说明"
+            .as_bytes(),
+    );
+    let top = terminal_link_at(&wrapped, Point::new(Line(0), Column(6)), &[]).unwrap();
+    let bottom = terminal_link_at(&wrapped, Point::new(Line(1), Column(4)), &[]).unwrap();
+    assert_eq!(top, bottom);
+    assert_eq!(
+        top.target,
+        LinkTarget::Url("https://example.com/repo/commit/abc123".into())
+    );
+    assert_eq!(top.start, Point::new(Line(0), Column(4)));
+    assert_eq!(top.end, Point::new(Line(1), Column(14)));
+    assert!(terminal_link_at(&wrapped, Point::new(Line(0), Column(2)), &[]).is_none());
+    assert!(terminal_link_at(&wrapped, Point::new(Line(0), Column(3)), &[]).is_none());
+    for col in 15..=22 {
+        assert!(
+            terminal_link_at(&wrapped, Point::new(Line(1), Column(col)), &[]).is_none(),
+            "wrapped trailing col {col}"
+        );
+    }
+
+    // Soft-wrapped URL followed by CJK punctuation stops before the punctuation.
+    let soft = link_term(20, "https://example.com/repo/path，说明".as_bytes());
+    let soft_top = terminal_link_at(&soft, Point::new(Line(0), Column(5)), &[]).unwrap();
+    let soft_bottom = terminal_link_at(&soft, Point::new(Line(1), Column(3)), &[]).unwrap();
+    assert_eq!(soft_top, soft_bottom);
+    assert_eq!(
+        soft_top.target,
+        LinkTarget::Url("https://example.com/repo/path".into())
+    );
+    assert_eq!(soft_top.start, Point::new(Line(0), Column(0)));
+    assert_eq!(soft_top.end, Point::new(Line(1), Column(8)));
+    for col in 9..=14 {
+        assert!(
+            terminal_link_at(&soft, Point::new(Line(1), Column(col)), &[]).is_none(),
+            "soft-wrapped trailing col {col}"
+        );
+    }
+
+    // Unchanged ASCII URL cases (mid-URL comma, parens, nested file:// query param).
+    let comma = link_term(
+        80,
+        "https://example.com/a,b https://example.com/a,b，说明".as_bytes(),
+    );
+    let comma_ascii = terminal_link_at(&comma, Point::new(Line(0), Column(5)), &[]).unwrap();
+    assert_eq!(
+        comma_ascii.target,
+        LinkTarget::Url("https://example.com/a,b".into())
+    );
+    assert_eq!(comma_ascii.end, Point::new(Line(0), Column(22)));
+    let comma_cjk = terminal_link_at(&comma, Point::new(Line(0), Column(30)), &[]).unwrap();
+    assert_eq!(
+        comma_cjk.target,
+        LinkTarget::Url("https://example.com/a,b".into())
+    );
+    assert_eq!(comma_cjk.start, Point::new(Line(0), Column(24)));
+    assert_eq!(comma_cjk.end, Point::new(Line(0), Column(46)));
+    assert!(terminal_link_at(&comma, Point::new(Line(0), Column(47)), &[]).is_none());
+
+    let paren = link_term(80, b"https://example.com/path(42)");
+    let paren_link = terminal_link_at(&paren, Point::new(Line(0), Column(5)), &[]).unwrap();
+    assert_eq!(
+        paren_link.target,
+        LinkTarget::Url("https://example.com/path".into())
+    );
+    assert_eq!(paren_link.end, Point::new(Line(0), Column(23)));
+
+    let nested_url = "https://example.org/open?target=file:///tmp/report.md";
+    let nested_line = format!("{nested_url}，说明");
+    let nested = link_term(120, nested_line.as_bytes());
+    let nested_outer = terminal_link_at(&nested, Point::new(Line(0), Column(8)), &[]).unwrap();
+    let nested_inner = terminal_link_at(
+        &nested,
+        Point::new(Line(0), Column(nested_url.len() - 4)),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(nested_outer, nested_inner);
+    assert_eq!(nested_outer.target, LinkTarget::Url(nested_url.into()));
+    assert_eq!(nested_outer.start, Point::new(Line(0), Column(0)));
+    assert_eq!(
+        nested_outer.end,
+        Point::new(Line(0), Column(nested_url.len() - 1))
+    );
+    assert!(
+        terminal_link_at(&nested, Point::new(Line(0), Column(nested_url.len())), &[]).is_none()
+    );
+}
+
+#[test]
+fn terminal_cjk_iri_and_local_uri_punctuation_boundaries() {
+    // CJK-path IRI preserves wide Unicode letters and stops at CJK punctuation, with wide-char
+    // hover working on both leading and spacer cells.
+    let iri = "https://zh.wikipedia.org/wiki/中文";
+    let iri_line = format!("{iri}，详见这里");
+    let iri_term = link_term(80, iri_line.as_bytes());
+    let expected = terminal_link_at(&iri_term, Point::new(Line(0), Column(5)), &[]).unwrap();
+    assert_eq!(expected.target, LinkTarget::Url(iri.into()));
+    assert_eq!(expected.start, Point::new(Line(0), Column(0)));
+    // `https://zh.wikipedia.org/wiki/` occupies cols 0..=29; `中` is 30..=31; `文` is 32..=33.
+    assert_eq!(expected.end, Point::new(Line(0), Column(32)));
+    assert!(expected.contains(Point::new(Line(0), Column(30))));
+    assert!(expected.contains(Point::new(Line(0), Column(32))));
+    assert!(!expected.contains(Point::new(Line(0), Column(34))));
+    for col in [0, 29, 30, 31, 32, 33] {
+        assert_eq!(
+            terminal_link_at(&iri_term, Point::new(Line(0), Column(col)), &[]),
+            Some(expected.clone()),
+            "IRI wide-char hover col {col}"
+        );
+    }
+    for col in [34, 35, 36, 37, 40] {
+        assert!(
+            terminal_link_at(&iri_term, Point::new(Line(0), Column(col)), &[]).is_none(),
+            "IRI trailing col {col}"
+        );
+    }
+
+    // Unicode scripts (Hiragana, Katakana, Hangul, Latin-accented) and fullwidth digits/letters
+    // outside the punctuation sub-ranges remain part of the IRI.
+    let scripts_iri = "https://example.com/日本語/ひらがな/カタカナ/한글/café/１２３ＡＢＣ";
+    let scripts_line = format!("{scripts_iri}，说明");
+    let scripts_term = link_term(120, scripts_line.as_bytes());
+    let scripts_link =
+        terminal_link_at(&scripts_term, Point::new(Line(0), Column(5)), &[]).unwrap();
+    assert_eq!(scripts_link.target, LinkTarget::Url(scripts_iri.into()));
+    let comma_col = unicode_width::UnicodeWidthStr::width(scripts_iri);
+    assert!(terminal_link_at(&scripts_term, Point::new(Line(0), Column(comma_col)), &[]).is_none());
+
+    // Non-file editor URI and local file/editor URIs with CJK/fullwidth delimiters.
+    let editor_non_file = link_term(80, "cursor://settings/editor，说明".as_bytes());
+    let editor_link =
+        terminal_link_at(&editor_non_file, Point::new(Line(0), Column(5)), &[]).unwrap();
+    assert_eq!(
+        editor_link.target,
+        LinkTarget::Url("cursor://settings/editor".into())
+    );
+    assert_eq!(editor_link.start, Point::new(Line(0), Column(0)));
+    assert_eq!(editor_link.end, Point::new(Line(0), Column(23)));
+    assert!(terminal_link_at(&editor_non_file, Point::new(Line(0), Column(24)), &[]).is_none());
+    assert!(terminal_link_at(&editor_non_file, Point::new(Line(0), Column(26)), &[]).is_none());
+
+    let file_bang = link_term(80, "file:///tmp/a.rs！".as_bytes());
+    let file_bang_link = terminal_link_at(&file_bang, Point::new(Line(0), Column(5)), &[]).unwrap();
+    assert_eq!(
+        file_bang_link.target,
+        LinkTarget::File {
+            path: PathBuf::from("/tmp/a.rs"),
+            line: None,
+            column: None,
+        }
+    );
+    assert_eq!(file_bang_link.start, Point::new(Line(0), Column(0)));
+    assert_eq!(file_bang_link.end, Point::new(Line(0), Column(15)));
+    assert!(terminal_link_at(&file_bang, Point::new(Line(0), Column(16)), &[]).is_none());
+    assert!(terminal_link_at(&file_bang, Point::new(Line(0), Column(17)), &[]).is_none());
+
+    let vscode_q = link_term(80, "vscode://file/tmp/a.rs？".as_bytes());
+    let vscode_q_link = terminal_link_at(&vscode_q, Point::new(Line(0), Column(5)), &[]).unwrap();
+    assert_eq!(
+        vscode_q_link.target,
+        LinkTarget::File {
+            path: PathBuf::from("/tmp/a.rs"),
+            line: None,
+            column: None,
+        }
+    );
+    assert_eq!(vscode_q_link.start, Point::new(Line(0), Column(0)));
+    assert_eq!(vscode_q_link.end, Point::new(Line(0), Column(21)));
+    assert!(terminal_link_at(&vscode_q, Point::new(Line(0), Column(22)), &[]).is_none());
+    assert!(terminal_link_at(&vscode_q, Point::new(Line(0), Column(23)), &[]).is_none());
+
+    let file_cjk = link_term(80, "file:///tmp/计划.md。".as_bytes());
+    let file_cjk_link = terminal_link_at(&file_cjk, Point::new(Line(0), Column(5)), &[]).unwrap();
+    assert_eq!(
+        file_cjk_link.target,
+        LinkTarget::File {
+            path: PathBuf::from("/tmp/计划.md"),
+            line: None,
+            column: None,
+        }
+    );
+    assert_eq!(file_cjk_link.start, Point::new(Line(0), Column(0)));
+    // `file:///tmp/` is cols 0..=11; `计` 12..=13; `划` 14..=15; `.md` 16..=18; `。` 19..=20.
+    assert_eq!(file_cjk_link.end, Point::new(Line(0), Column(18)));
+    for col in [12, 13, 14, 15, 18] {
+        assert_eq!(
+            terminal_link_at(&file_cjk, Point::new(Line(0), Column(col)), &[]),
+            Some(file_cjk_link.clone()),
+            "file CJK col {col}"
+        );
+    }
+    assert!(terminal_link_at(&file_cjk, Point::new(Line(0), Column(19)), &[]).is_none());
+    assert!(terminal_link_at(&file_cjk, Point::new(Line(0), Column(20)), &[]).is_none());
+
+    let file_book = link_term(80, "《file:///tmp/a.rs.》".as_bytes());
+    let file_book_link = terminal_link_at(&file_book, Point::new(Line(0), Column(5)), &[]).unwrap();
+    assert_eq!(
+        file_book_link.target,
+        LinkTarget::File {
+            path: PathBuf::from("/tmp/a.rs"),
+            line: None,
+            column: None,
+        }
+    );
+    assert_eq!(file_book_link.start, Point::new(Line(0), Column(2)));
+    assert_eq!(file_book_link.end, Point::new(Line(0), Column(17)));
+    for col in [0, 1, 18, 19, 20] {
+        assert!(terminal_link_at(&file_book, Point::new(Line(0), Column(col)), &[]).is_none());
+    }
+
+    // Spaced plain paths share the same expanded CJK/fullwidth boundary set.
+    let temp = tempfile::tempdir().unwrap();
+    let root = test_root(&temp);
+    let plan_file = native_path(&root, "docs/my plan.md");
+    std::fs::create_dir_all(plan_file.parent().unwrap()).unwrap();
+    std::fs::write(&plan_file, "# plan\n").unwrap();
+    let cwds = [root.as_path()];
+
+    for (line, start_col, excl_cols) in [
+        ("查看 docs/my plan.md！", 5usize, vec![20usize, 21]),
+        ("《docs/my plan.md》", 2usize, vec![0usize, 1, 17, 18]),
+    ] {
+        let term = link_term(80, line.as_bytes());
+        let link = terminal_link_at(&term, Point::new(Line(0), Column(start_col + 8)), &cwds)
+            .unwrap_or_else(|| panic!("expected spaced path in {line:?}"));
+        assert_eq!(
+            link.target,
+            LinkTarget::File {
+                path: plan_file.clone(),
+                line: None,
+                column: None,
+            },
+            "{line:?}"
+        );
+        assert_eq!(link.start, Point::new(Line(0), Column(start_col)));
+        assert_eq!(
+            link.end,
+            Point::new(Line(0), Column(start_col + "docs/my plan.md".len() - 1))
+        );
+        for col in excl_cols {
+            assert!(
+                terminal_link_at(&term, Point::new(Line(0), Column(col)), &cwds).is_none(),
+                "spaced path excluded col {col} in {line:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn non_ascii_link_boundary_set_stays_aligned_across_regex_and_predicates() {
+    let boundary_re =
+        regex::Regex::new(&format!("[{}]", links::NON_ASCII_LINK_BOUNDARY_REGEX_CLASS))
+            .expect("valid non-ASCII link boundary regex");
+    let mut buf = [0u8; 4];
+    for c in ('\u{0000}'..='\u{FFFF}').chain(['😀', '𠀀']) {
+        let expected = links::is_non_ascii_link_boundary(c);
+        if c.is_ascii() {
+            assert!(!expected, "ASCII {c:?} must not be a non-ASCII boundary");
+        }
+        assert_eq!(
+            boundary_re.is_match(c.encode_utf8(&mut buf)),
+            expected,
+            "regex/predicate mismatch for U+{:04X} ({c:?})",
+            c as u32
+        );
+        if !c.is_ascii() && !c.is_whitespace() {
+            assert_eq!(
+                links::is_local_uri_terminator(c),
+                expected,
+                "local URI terminator mismatch for U+{:04X} ({c:?})",
+                c as u32
+            );
+            assert_eq!(
+                links::is_spaced_word_delimiter(c),
+                expected,
+                "spaced word delimiter mismatch for U+{:04X} ({c:?})",
+                c as u32
+            );
+        }
+    }
+}
+
+#[test]
 fn link_probe_budget_caps_lookups_and_extra_root_resolves_via_link_at_with() {
     let temp = tempfile::tempdir().unwrap();
     let spawn_dir = temp.path().join("spawn");
