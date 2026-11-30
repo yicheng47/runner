@@ -10,13 +10,17 @@ struct Service {
     polls: Arc<AtomicUsize>,
     signouts: Arc<AtomicUsize>,
     connections: Arc<AtomicUsize>,
+    listings: Arc<AtomicUsize>,
+    client_upgrades: Arc<AtomicUsize>,
     close_code: Arc<AtomicUsize>,
     refusal: Arc<AtomicUsize>,
     welcome: Arc<std::sync::atomic::AtomicBool>,
     start_gate: Arc<std::sync::Mutex<Option<Arc<CallGate>>>>,
     start_status: Arc<AtomicUsize>,
+    upgrade_gate: Arc<std::sync::Mutex<Option<Arc<CallGate>>>>,
     signout_gate: Arc<std::sync::Mutex<Option<Arc<CallGate>>>>,
     signout_status: Arc<AtomicUsize>,
+    list_status: Arc<AtomicUsize>,
 }
 
 struct HeartbeatWriter {
@@ -161,27 +165,35 @@ impl Service {
         let polls = Arc::new(AtomicUsize::new(0));
         let signouts = Arc::new(AtomicUsize::new(0));
         let connections = Arc::new(AtomicUsize::new(0));
+        let listings = Arc::new(AtomicUsize::new(0));
+        let client_upgrades = Arc::new(AtomicUsize::new(0));
         let close_code = Arc::new(AtomicUsize::new(0));
         let refusal = Arc::new(AtomicUsize::new(0));
         let welcome = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let (o, p, s, c, close, refuse, send_welcome) = (
+        let (o, p, s, c, l, cu, close, refuse, send_welcome) = (
             origin.clone(),
             polls.clone(),
             signouts.clone(),
             connections.clone(),
+            listings.clone(),
+            client_upgrades.clone(),
             close_code.clone(),
             refusal.clone(),
             welcome.clone(),
         );
         let start_gate = Arc::new(std::sync::Mutex::new(None::<Arc<CallGate>>));
         let start_status = Arc::new(AtomicUsize::new(200));
+        let upgrade_gate = Arc::new(std::sync::Mutex::new(None::<Arc<CallGate>>));
         let signout_gate = Arc::new(std::sync::Mutex::new(None::<Arc<CallGate>>));
         let signout_status = Arc::new(AtomicUsize::new(200));
-        let (start_hold, start_code, signout_hold, signout_code) = (
+        let list_status = Arc::new(AtomicUsize::new(200));
+        let (start_hold, start_code, upgrade_hold, signout_hold, signout_code, list_code) = (
             start_gate.clone(),
             start_status.clone(),
+            upgrade_gate.clone(),
             signout_gate.clone(),
             signout_status.clone(),
+            list_status.clone(),
         );
         let claim_deadline = (Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
         let task = tokio::spawn(async move {
@@ -189,22 +201,36 @@ impl Service {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
-                let (origin, polls, signouts, connections, close, refuse, outcomes) = (
+                let (
+                    origin,
+                    polls,
+                    signouts,
+                    connections,
+                    listings,
+                    client_upgrades,
+                    close,
+                    refuse,
+                    outcomes,
+                ) = (
                     o.clone(),
                     p.clone(),
                     s.clone(),
                     c.clone(),
+                    l.clone(),
+                    cu.clone(),
                     close.clone(),
                     refuse.clone(),
                     outcomes.clone(),
                 );
                 let claim_deadline = claim_deadline.clone();
                 let send_welcome = send_welcome.clone();
-                let (start_hold, start_code, signout_hold, signout_code) = (
+                let (start_hold, start_code, upgrade_hold, signout_hold, signout_code, list_code) = (
                     start_hold.clone(),
                     start_code.clone(),
+                    upgrade_hold.clone(),
                     signout_hold.clone(),
                     signout_code.clone(),
+                    list_code.clone(),
                 );
                 tokio::spawn(async move {
                     let mut bytes = Vec::new();
@@ -230,6 +256,10 @@ impl Service {
                     stream.read_exact(&mut body).await.unwrap();
                     let mut status = 200;
                     let response = if headers.starts_with("GET /relay/host ") {
+                        let gate = upgrade_hold.lock().unwrap().take();
+                        if let Some(gate) = gate {
+                            gate.wait().await;
+                        }
                         if lower.lines().any(|l| l.starts_with("origin:")) {
                             stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
                             return;
@@ -241,6 +271,7 @@ impl Service {
                             status = refusal;
                             serde_json::json!({"code":"unauthenticated"})
                         } else {
+                            let will_welcome = send_welcome.load(Ordering::SeqCst);
                             connections.fetch_add(1, Ordering::SeqCst);
                             let key = headers
                                 .lines()
@@ -267,7 +298,7 @@ impl Service {
                             let value: serde_json::Value =
                                 serde_json::from_str(hello.to_text().unwrap()).unwrap();
                             assert_eq!(value["type"], "hello");
-                            if send_welcome.load(Ordering::SeqCst) {
+                            if will_welcome {
                                 socket.send(Message::Text(r#"{"type":"welcome","hostId":"7383920468475904","name":"Mac Studio","account":{"username":"jason","displayName":"Jason"}}"#.into())).await.unwrap();
                             }
                             let code = close.swap(0, Ordering::SeqCst);
@@ -339,11 +370,57 @@ impl Service {
                         } else {
                             serde_json::json!({"code":"unavailable"})
                         }
+                    } else if headers.starts_with(
+                        "POST /api/runner_server.v1.HostClientService/ListAccountHosts ",
+                    ) {
+                        assert!(lower.contains("authorization: bearer rhc_"));
+                        listings.fetch_add(1, Ordering::SeqCst);
+                        status = list_code.load(Ordering::SeqCst);
+                        if status == 200 {
+                            serde_json::json!({"hosts":[{"id":"2","name":"Remote Peer","fingerprint":"peer-fp","online":true}]})
+                        } else {
+                            serde_json::json!({"code":"unavailable"})
+                        }
+                    } else if headers.starts_with("GET /relay/client") {
+                        assert!(lower.contains("sec-websocket-protocol: runner-client.v1"));
+                        assert!(lower.contains("authorization: bearer rhc_"));
+                        client_upgrades.fetch_add(1, Ordering::SeqCst);
+                        let key = headers
+                            .lines()
+                            .find_map(|l| {
+                                l.split_once(':')
+                                    .filter(|(k, _)| k.eq_ignore_ascii_case("sec-websocket-key"))
+                                    .map(|(_, v)| v.trim())
+                            })
+                            .unwrap();
+                        let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(
+                            key.as_bytes(),
+                        );
+                        let _ = stream
+                            .write_all(
+                                format!(
+                                    "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: runner-client.v1\r\n\r\n"
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                        let mut socket = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                            stream,
+                            Role::Server,
+                            None,
+                        )
+                        .await;
+                        while let Some(Ok(message)) = socket.next().await {
+                            if message.is_close() {
+                                break;
+                            }
+                        }
+                        return;
                     } else {
                         panic!("unexpected fake-service route");
                     };
                     let body = response.to_string();
-                    stream.write_all(format!("HTTP/1.1 {status} Result\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+                    let _ = stream.write_all(format!("HTTP/1.1 {status} Result\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await;
                 });
             }
         });
@@ -353,13 +430,17 @@ impl Service {
             polls,
             signouts,
             connections,
+            listings,
+            client_upgrades,
             close_code,
             refusal,
             welcome,
             start_gate,
             start_status,
+            upgrade_gate,
             signout_gate,
             signout_status,
+            list_status,
         }
     }
 }
@@ -637,6 +718,7 @@ async fn offline_refusal_and_dead_connection_leave_daemon_requests_serving() {
 #[tokio::test]
 async fn fake_service_refusals_origin_rejection_and_upgrade_validation() {
     let service = Service::new(vec![]).await;
+    let http = transport::HttpClient::new();
     let client = transport::client().unwrap();
     let relay = format!("{}/relay/host", service.origin.replacen("http:", "ws:", 1));
     let credential = remote::Secret(format!("rhc_{}", "x".repeat(43)));
@@ -649,10 +731,9 @@ async fn fake_service_refusals_origin_rejection_and_upgrade_validation() {
         (101, remote::Retry::Backoff),
     ] {
         service.refusal.store(status, Ordering::SeqCst);
-        let failure =
-            transport::connect(&client, &relay, &credential, &remote::HostInfo::default())
-                .await
-                .expect_err("fake refusal must fail");
+        let failure = transport::connect(&http, &relay, &credential, &remote::HostInfo::default())
+            .await
+            .expect_err("fake refusal must fail");
         assert_eq!(failure.retry, action);
     }
     service.refusal.store(0, Ordering::SeqCst);
@@ -1847,7 +1928,7 @@ async fn a_slow_host_batch_can_exceed_ten_seconds_when_each_write_makes_progress
         None,
     )
     .await;
-    let mut relay = Relay::new(socket);
+    let mut relay = Relay::new(socket, None);
     for _ in 0..8 {
         relay
             .tx
@@ -2455,4 +2536,652 @@ async fn suspend_gap_across_channel_and_writer_wakeups_probes_within_three_secon
         tokio::time::resume();
         handle.shutdown().await;
     }
+}
+
+struct LocalProxy {
+    url: String,
+    connections: Arc<AtomicUsize>,
+    cancel: CancellationToken,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl LocalProxy {
+    async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let connections = Arc::new(AtomicUsize::new(0));
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        let counter = connections.clone();
+        let task = tokio::spawn(async move {
+            let mut active = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((client, _)) = accepted else { break; };
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        let conn_stop = stop.clone();
+                        active.spawn(async move {
+                            tokio::select! {
+                                _ = conn_stop.cancelled() => {}
+                                _ = Self::forward(client) => {}
+                            }
+                        });
+                    }
+                    Some(_) = active.join_next(), if !active.is_empty() => {}
+                }
+            }
+            drop(listener);
+            active.shutdown().await;
+        });
+        Self {
+            url,
+            connections,
+            cancel,
+            task: Some(task),
+        }
+    }
+
+    async fn forward(mut client: tokio::net::TcpStream) {
+        let mut buf = Vec::with_capacity(1024);
+        let mut chunk = [0u8; 1024];
+        let header_end = loop {
+            let Ok(n) = client.read(&mut chunk).await else {
+                return;
+            };
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            if buf.len() > 32 * 1024 {
+                return;
+            }
+        };
+        let Ok(head) = std::str::from_utf8(&buf[..header_end]) else {
+            return;
+        };
+        let Some((request_line, rest)) = head.split_once("\r\n") else {
+            return;
+        };
+        let mut parts = request_line.split_whitespace();
+        let (Some(method), Some(target), Some(version)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return;
+        };
+        let Ok(url) = reqwest::Url::parse(target) else {
+            return;
+        };
+        let Some(host) = url.host_str() else {
+            return;
+        };
+        let Some(port) = url.port_or_known_default() else {
+            return;
+        };
+        let path_and_query = match url.query() {
+            Some(query) => format!("{}?{query}", url.path()),
+            None => url.path().to_owned(),
+        };
+        let Ok(mut upstream) = tokio::net::TcpStream::connect((host, port)).await else {
+            return;
+        };
+        let rewritten = format!("{method} {path_and_query} {version}\r\n{rest}");
+        if upstream.write_all(rewritten.as_bytes()).await.is_err() {
+            return;
+        }
+        if buf.len() > header_end && upstream.write_all(&buf[header_end..]).await.is_err() {
+            return;
+        }
+        let _ = upstream.flush().await;
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    }
+
+    async fn shutdown(mut self) {
+        self.cancel.cancel();
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for LocalProxy {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+fn proxy_http_client(
+    target: Arc<std::sync::Mutex<Option<String>>>,
+    builds: Arc<AtomicUsize>,
+) -> transport::HttpClient {
+    transport::HttpClient::with_builder(Arc::new(move || {
+        builds.fetch_add(1, Ordering::SeqCst);
+        let proxy = target
+            .lock()
+            .unwrap()
+            .as_deref()
+            .map(|url| reqwest::Proxy::all(url).expect("valid test proxy url"));
+        transport::client_with_proxy(proxy)
+    }))
+}
+
+async fn wait_for_status(
+    handle: &RemoteHandle,
+    timeout: Duration,
+    predicate: impl Fn(&RemoteStatus) -> bool,
+) -> RemoteStatus {
+    let mut status = handle.status.clone();
+    tokio::time::timeout(timeout, async {
+        loop {
+            let value = status.borrow_and_update().clone();
+            if predicate(&value) {
+                return value;
+            }
+            status.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for status, got {:?}", handle.status()))
+}
+
+#[tokio::test]
+async fn host_and_client_recover_when_proxy_shuts_down_or_switches_port_without_restarting_worker()
+{
+    let service = Service::new(vec!["approved"]).await;
+    let proxy_a = LocalProxy::start().await;
+    let proxy_target = Arc::new(std::sync::Mutex::new(Some(proxy_a.url.clone())));
+    let builds = Arc::new(AtomicUsize::new(0));
+    let http = proxy_http_client(proxy_target.clone(), builds.clone());
+
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::MemoryStore::default());
+    let handle = spawn_with_http(
+        root.path().into(),
+        store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            disable_native_watch: true,
+            ..Clock::default()
+        },
+        http,
+    );
+
+    // 1. Initial enrollment, host /relay/host, ListAccountHosts, and /relay/client go through Proxy A
+    //    and reuse a single cached reqwest::Client while healthy.
+    handle
+        .start(Some(service.origin.clone()), false)
+        .await
+        .unwrap();
+    until(&handle, |s| {
+        matches!(s.state, RemoteState::Connected { .. })
+    })
+    .await;
+    let computers = handle.computers().await.unwrap();
+    assert_eq!(computers.len(), 1);
+    assert_eq!(computers[0].id, "2");
+    let credential =
+        serde_json::from_slice::<store::Secrets>(&store.get(&service.origin).unwrap().unwrap())
+            .unwrap()
+            .credential;
+    let (mut client_socket, _) =
+        transport::connect_client(&handle.http, &service.origin, "2", &credential)
+            .await
+            .unwrap();
+    let _ = client_socket.close(None).await;
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+    assert!(proxy_a.connections.load(Ordering::SeqCst) >= 4);
+    assert_eq!(service.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(service.listings.load(Ordering::SeqCst), 1);
+    assert_eq!(service.client_upgrades.load(Ordering::SeqCst), 1);
+
+    // 2. Proxy A shuts down and system proxy moves to Proxy B on a new port (no OS liveness signal).
+    let proxy_b = LocalProxy::start().await;
+    *proxy_target.lock().unwrap() = Some(proxy_b.url.clone());
+    proxy_a.shutdown().await;
+    until(&handle, |s| {
+        matches!(s.state, RemoteState::Connected { .. })
+            && service.connections.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    assert!(service.connections.load(Ordering::SeqCst) >= 2);
+    assert!(proxy_b.connections.load(Ordering::SeqCst) >= 1);
+    assert!(builds.load(Ordering::SeqCst) >= 2);
+
+    // 3. Pause host so host socket loss cannot pre-invalidate the cached client, then shut down
+    //    Proxy B while builder STILL points to dead Proxy B: ListAccountHosts fails and must NOT
+    //    poison the 5s directory error cache. Once switched to direct (with no OS signal), the very
+    //    next ListAccountHosts call must succeed immediately.
+    handle.pause(true).await.unwrap();
+    handle.client.as_ref().unwrap().clear_directory().await;
+    let listings_before_fail = service.listings.load(Ordering::SeqCst);
+    proxy_b.shutdown().await;
+    assert!(handle.computers().await.is_err());
+    *proxy_target.lock().unwrap() = None;
+    let computers = handle.computers().await.unwrap();
+    assert_eq!(computers.len(), 1);
+    assert_eq!(
+        service.listings.load(Ordering::SeqCst),
+        listings_before_fail + 1
+    );
+
+    // 4. Warm a cached client through Proxy C, shut down Proxy C and switch to direct:
+    //    ListAccountHosts must recover automatically on a stale cached client (inline refresh).
+    let proxy_c = LocalProxy::start().await;
+    *proxy_target.lock().unwrap() = Some(proxy_c.url.clone());
+    handle.http.refresh();
+    handle.client.as_ref().unwrap().clear_directory().await;
+    let computers = handle.computers().await.unwrap();
+    assert_eq!(computers.len(), 1);
+    assert!(proxy_c.connections.load(Ordering::SeqCst) >= 1);
+    let listings_before_recovery = service.listings.load(Ordering::SeqCst);
+    let builds_before_list_recovery = builds.load(Ordering::SeqCst);
+    *proxy_target.lock().unwrap() = None;
+    proxy_c.shutdown().await;
+    handle.client.as_ref().unwrap().clear_directory().await;
+    let computers = handle.computers().await.unwrap();
+    assert_eq!(computers.len(), 1);
+    assert_eq!(
+        service.listings.load(Ordering::SeqCst),
+        listings_before_recovery + 1
+    );
+    assert_eq!(
+        builds.load(Ordering::SeqCst),
+        builds_before_list_recovery + 1
+    );
+
+    // 5. Warm a cached client through Proxy D, shut down Proxy D and switch to direct:
+    //    /relay/client must recover automatically on a stale cached client too.
+    let proxy_d = LocalProxy::start().await;
+    *proxy_target.lock().unwrap() = Some(proxy_d.url.clone());
+    handle.http.refresh();
+    handle.client.as_ref().unwrap().clear_directory().await;
+    assert_eq!(handle.computers().await.unwrap().len(), 1);
+    assert!(proxy_d.connections.load(Ordering::SeqCst) >= 1);
+    let upgrades_before = service.client_upgrades.load(Ordering::SeqCst);
+    let builds_before_client_upgrade = builds.load(Ordering::SeqCst);
+    *proxy_target.lock().unwrap() = None;
+    proxy_d.shutdown().await;
+    let (mut direct_client_socket, _) =
+        transport::connect_client(&handle.http, &service.origin, "2", &credential)
+            .await
+            .unwrap();
+    let _ = direct_client_socket.close(None).await;
+    assert_eq!(
+        service.client_upgrades.load(Ordering::SeqCst),
+        upgrades_before + 1
+    );
+    assert_eq!(
+        builds.load(Ordering::SeqCst),
+        builds_before_client_upgrade + 1
+    );
+
+    // 6. Warm a cached client through Proxy E, shut down Proxy E and switch to direct:
+    //    SignOutHost and subsequent StartEnrollment / PollEnrollment must recover automatically.
+    let proxy_e = LocalProxy::start().await;
+    *proxy_target.lock().unwrap() = Some(proxy_e.url.clone());
+    handle.http.refresh();
+    handle.client.as_ref().unwrap().clear_directory().await;
+    assert_eq!(handle.computers().await.unwrap().len(), 1);
+    assert!(proxy_e.connections.load(Ordering::SeqCst) >= 1);
+    *proxy_target.lock().unwrap() = None;
+    proxy_e.shutdown().await;
+    assert!(matches!(
+        handle.logout().await.unwrap(),
+        RemoteLogout::Removed
+    ));
+    assert_eq!(service.signouts.load(Ordering::SeqCst), 1);
+
+    let proxy_f = LocalProxy::start().await;
+    *proxy_target.lock().unwrap() = Some(proxy_f.url.clone());
+    handle.http.refresh();
+    let _ = handle.http.get().await.unwrap();
+    let conns_before_reenroll = service.connections.load(Ordering::SeqCst);
+    *proxy_target.lock().unwrap() = None;
+    proxy_f.shutdown().await;
+    handle
+        .start(Some(service.origin.clone()), false)
+        .await
+        .unwrap();
+    until(&handle, |s| {
+        matches!(s.state, RemoteState::Connected { .. })
+    })
+    .await;
+    assert_eq!(
+        service.connections.load(Ordering::SeqCst),
+        conns_before_reenroll + 1
+    );
+    assert_eq!(*handle.restarts.borrow(), 0);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn liveness_proxy_signal_and_retry_invalidate_clients_wake_reconnects_and_clear_directory_errors(
+) {
+    let service = Service::new(vec!["approved"]).await;
+    let proxy_a = LocalProxy::start().await;
+    let proxy_target = Arc::new(std::sync::Mutex::new(Some(proxy_a.url.clone())));
+    let builds = Arc::new(AtomicUsize::new(0));
+    let http = proxy_http_client(proxy_target.clone(), builds.clone());
+
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::MemoryStore::default());
+    let handle = spawn_with_http(
+        root.path().into(),
+        store,
+        crate::events::EventChannel::new(),
+        Clock {
+            disable_native_watch: true,
+            ..Clock::default()
+        },
+        http,
+    );
+
+    handle
+        .start(Some(service.origin.clone()), false)
+        .await
+        .unwrap();
+    until(&handle, |s| {
+        matches!(s.state, RemoteState::Connected { .. })
+    })
+    .await;
+    assert!(handle.http.has_cached());
+
+    // Push host into long Reconnecting backoff (attempt >= 4) and populate a cached directory error.
+    service.refusal.store(503, Ordering::SeqCst);
+    service.list_status.store(503, Ordering::SeqCst);
+    let (dead_io, _silent_peer) = tokio::io::duplex(1024);
+    let dead_socket = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        Box::new(dead_io) as Box<dyn transport::Connection>,
+        Role::Client,
+        None,
+    )
+    .await;
+    handle
+        .request(Command::TestSocket(transport::TestSocket(Box::new(
+            dead_socket,
+        ))))
+        .await
+        .unwrap();
+    handle.status_command(Command::TestDeadline).await.unwrap();
+    handle.status_command(Command::TestDeadline).await.unwrap();
+    // Advance backoff until full jitter lands at least 5 seconds away so the reconnect below
+    // is deterministically driven by the liveness signal rather than a lucky sub-300ms timer.
+    let mut long_backoff = false;
+    for _ in 0..32 {
+        let status = handle.status_command(Command::TestDeadline).await.unwrap();
+        if let RemoteState::Reconnecting { next_retry_at, .. } = status.state {
+            if next_retry_at >= Utc::now() + chrono::Duration::seconds(5) {
+                long_backoff = true;
+                break;
+            }
+        }
+    }
+    assert!(long_backoff, "failed to reach a >=5s reconnect backoff");
+    assert!(handle.computers().await.is_err());
+    assert!(handle.computers().await.is_err());
+    assert_eq!(
+        service.listings.load(Ordering::SeqCst),
+        1,
+        "initial 503 error must be served from the 5s directory error cache before proxy change"
+    );
+
+    // Switch proxy off -> direct and trigger a liveness/proxy notification.
+    service.refusal.store(0, Ordering::SeqCst);
+    service.list_status.store(200, Ordering::SeqCst);
+    *proxy_target.lock().unwrap() = None;
+    proxy_a.shutdown().await;
+    let gen_before = handle.http.generation();
+    let conns_before = service.connections.load(Ordering::SeqCst);
+    let mut refresh_rx = handle.http.subscribe_refresh();
+    handle.signal.fire();
+
+    tokio::time::timeout(Duration::from_secs(5), refresh_rx.changed())
+        .await
+        .expect("liveness signal must trigger HTTP client refresh")
+        .unwrap();
+    wait_for_status(&handle, Duration::from_secs(5), |s| {
+        matches!(s.state, RemoteState::Connected { .. })
+    })
+    .await;
+    assert!(handle.http.generation() > gen_before);
+    assert!(service.connections.load(Ordering::SeqCst) > conns_before);
+
+    // Immediately calling computers() within the 5s window must bypass the cleared directory error cache.
+    let computers = handle.computers().await.unwrap();
+    assert_eq!(computers.len(), 1);
+    assert_eq!(service.listings.load(Ordering::SeqCst), 2);
+
+    // Explicit Command::Retry must also invalidate a stale proxy client and reconnect cleanly.
+    let proxy_b = LocalProxy::start().await;
+    *proxy_target.lock().unwrap() = Some(proxy_b.url.clone());
+    handle.http.refresh();
+    service.close_code.store(4001, Ordering::SeqCst);
+    handle.pause(true).await.unwrap();
+    handle.pause(false).await.unwrap();
+    until(&handle, |s| {
+        matches!(
+            s.state,
+            RemoteState::Stopped {
+                reason: StopReason::InUseElsewhere
+            }
+        )
+    })
+    .await;
+    assert!(proxy_b.connections.load(Ordering::SeqCst) >= 1);
+    assert!(handle.http.has_cached());
+
+    *proxy_target.lock().unwrap() = None;
+    proxy_b.shutdown().await;
+    let gen_before_retry = handle.http.generation();
+    let conns_before_retry = service.connections.load(Ordering::SeqCst);
+    handle.retry().await.unwrap();
+    wait_for_status(&handle, Duration::from_secs(5), |s| {
+        matches!(s.state, RemoteState::Connected { .. })
+    })
+    .await;
+    assert!(handle.http.generation() > gen_before_retry);
+    assert!(service.connections.load(Ordering::SeqCst) > conns_before_retry);
+    assert_eq!(*handle.restarts.borrow(), 0);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn host_socket_failures_bind_to_opening_generation_and_recover_post_upgrade_timeouts() {
+    let service = Service::new(vec!["approved"]).await;
+    let proxy_a = LocalProxy::start().await;
+    let proxy_target = Arc::new(std::sync::Mutex::new(Some(proxy_a.url.clone())));
+    let builds = Arc::new(AtomicUsize::new(0));
+    let http = proxy_http_client(proxy_target.clone(), builds.clone());
+
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::MemoryStore::default());
+    let handle = spawn_with_http(
+        root.path().into(),
+        store,
+        crate::events::EventChannel::new(),
+        Clock {
+            disable_native_watch: true,
+            ..Clock::default()
+        },
+        http,
+    );
+
+    // 1. Host connects on G1 through Proxy A.
+    handle
+        .start(Some(service.origin.clone()), false)
+        .await
+        .unwrap();
+    until(&handle, |s| {
+        matches!(s.state, RemoteState::Connected { .. })
+    })
+    .await;
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+    // 2. Refresh to Proxy B and warm G2 via ListAccountHosts while G1 host socket is still alive.
+    let proxy_b = LocalProxy::start().await;
+    *proxy_target.lock().unwrap() = Some(proxy_b.url.clone());
+    handle.http.refresh();
+    assert_eq!(handle.computers().await.unwrap().len(), 1);
+    let gen_g2 = handle.http.generation();
+    let builds_g2 = builds.load(Ordering::SeqCst);
+    assert!(handle.http.has_cached());
+    assert_eq!(builds_g2, 2);
+
+    // 3. Kill Proxy A so the older G1 host socket dies: G2 must stay cached and be reused on reconnect.
+    let conns_before_drop = service.connections.load(Ordering::SeqCst);
+    let proxy_b_before = proxy_b.connections.load(Ordering::SeqCst);
+    proxy_a.shutdown().await;
+    until(&handle, |s| {
+        matches!(s.state, RemoteState::Connected { .. })
+            && service.connections.load(Ordering::SeqCst) > conns_before_drop
+    })
+    .await;
+    assert_eq!(
+        handle.http.generation(),
+        gen_g2,
+        "an older G1 socket dying must not evict a newer cached G2 client"
+    );
+    assert!(handle.http.has_cached());
+    assert_eq!(builds.load(Ordering::SeqCst), builds_g2);
+    assert!(proxy_b.connections.load(Ordering::SeqCst) > proxy_b_before);
+
+    // 4. Post-upgrade Welcome timeout (HTTP 101 succeeded on Proxy B, then stalled) must invalidate
+    //    G2 and recover directly with NO OS signal even while Proxy B stays up.
+    service.welcome.store(false, Ordering::SeqCst);
+    handle.pause(true).await.unwrap();
+    handle.pause(false).await.unwrap();
+    wait_for_status(&handle, Duration::from_secs(5), |s| {
+        matches!(s.state, RemoteState::Connecting { .. })
+    })
+    .await;
+    assert!(handle.http.has_cached());
+    let gen_before_timeout = handle.http.generation();
+    let proxy_b_before_timeout = proxy_b.connections.load(Ordering::SeqCst);
+    let conns_before_timeout = service.connections.load(Ordering::SeqCst);
+    *proxy_target.lock().unwrap() = None;
+    service.welcome.store(true, Ordering::SeqCst);
+
+    handle.status_command(Command::TestDeadline).await.unwrap();
+    assert!(
+        handle.http.generation() > gen_before_timeout,
+        "post-upgrade welcome timeout must invalidate the opening client generation"
+    );
+    until(&handle, |s| {
+        matches!(s.state, RemoteState::Connected { .. })
+            && service.connections.load(Ordering::SeqCst) > conns_before_timeout
+    })
+    .await;
+    assert_eq!(
+        proxy_b.connections.load(Ordering::SeqCst),
+        proxy_b_before_timeout,
+        "reconnect after post-upgrade timeout must use the refreshed direct client, not old Proxy B"
+    );
+    assert_eq!(*handle.restarts.borrow(), 0);
+    handle.shutdown().await;
+    proxy_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn restored_host_preserves_proxy_signal_during_gated_initial_upgrade_while_old_proxy_stays_up(
+) {
+    let service = Service::new(vec![]).await;
+    let proxy_a = LocalProxy::start().await;
+    let proxy_b = LocalProxy::start().await;
+    let proxy_target = Arc::new(std::sync::Mutex::new(Some(proxy_a.url.clone())));
+    let builds = Arc::new(AtomicUsize::new(0));
+    let http = proxy_http_client(proxy_target.clone(), builds.clone());
+
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::MemoryStore::default());
+    let identity = store::Identity::generate().unwrap();
+    identity.save(store.as_ref()).unwrap();
+    let saved = Saved {
+        version: 1,
+        origin: service.origin.clone(),
+        host_id: "7383920468475904".into(),
+        relay_url: format!("{}/relay/host", service.origin.replacen("http:", "ws:", 1)),
+        account: remote::RemoteAccount {
+            username: "jason".into(),
+            display_name: "Jason".into(),
+        },
+        host_name: "Mac Studio".into(),
+        fingerprint: remote::fingerprint(&identity.host_key().unwrap().public),
+        activated: true,
+        claim_expires_at: Utc::now() + chrono::Duration::minutes(5),
+        paused: false,
+        stopped: None,
+    };
+    saved.save(root.path()).unwrap();
+    store
+        .put(
+            &saved.origin,
+            &serde_json::to_vec(&store::Secrets {
+                v: 2,
+                key: None,
+                credential: remote::Secret(format!("rhc_{}", "x".repeat(43))),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+    let gate = CallGate::new();
+    *service.upgrade_gate.lock().unwrap() = Some(gate.clone());
+    let handle = spawn_with_http(
+        root.path().into(),
+        store,
+        crate::events::EventChannel::new(),
+        Clock {
+            disable_native_watch: true,
+            ..Clock::default()
+        },
+        http,
+    );
+
+    // Wait until the restored host's initial /relay/host upgrade is in flight through Proxy A.
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("restored host must start initial /relay/host upgrade");
+    assert!(proxy_a.connections.load(Ordering::SeqCst) >= 1);
+    assert!(handle.http.has_cached());
+
+    // Signal a proxy switch from Proxy A to Proxy B while Proxy A stays up and reachable.
+    let gen_before = handle.http.generation();
+    let mut refresh_rx = handle.http.subscribe_refresh();
+    *proxy_target.lock().unwrap() = Some(proxy_b.url.clone());
+    handle.signal.fire();
+
+    // Release the initial upgrade through Proxy A; the pending watcher signal must not be lost.
+    gate.release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), refresh_rx.changed())
+        .await
+        .expect(
+            "watcher registered before restore must preserve signals fired during initial upgrade",
+        )
+        .unwrap();
+    assert!(handle.http.generation() > gen_before);
+    wait_for_status(&handle, Duration::from_secs(5), |s| {
+        matches!(s.state, RemoteState::Connected { .. })
+    })
+    .await;
+
+    // Even with Proxy A still running, subsequent HTTP traffic must switch to Proxy B.
+    let proxy_a_after_init = proxy_a.connections.load(Ordering::SeqCst);
+    assert_eq!(handle.computers().await.unwrap().len(), 1);
+    assert_eq!(
+        proxy_a.connections.load(Ordering::SeqCst),
+        proxy_a_after_init,
+        "client RPC must not keep using Proxy A after signal during initial upgrade"
+    );
+    assert!(proxy_b.connections.load(Ordering::SeqCst) >= 1);
+    assert_eq!(*handle.restarts.borrow(), 0);
+    handle.shutdown().await;
+    proxy_a.shutdown().await;
+    proxy_b.shutdown().await;
 }

@@ -34,9 +34,9 @@ trait Service: Send + Sync {
         &'a self,
         context: &'a Context,
         computer: &'a str,
-    ) -> BoxFuture<'a, std::result::Result<transport::Socket, transport::Failure>>;
+    ) -> BoxFuture<'a, std::result::Result<(transport::Socket, Option<u64>), transport::Failure>>;
 }
-struct HttpService(reqwest::Client);
+struct HttpService(transport::HttpClient);
 impl Service for HttpService {
     fn list<'a>(&'a self, context: &'a Context) -> BoxFuture<'a, Result<Vec<Computer>>> {
         Box::pin(async move {
@@ -57,18 +57,20 @@ impl Service for HttpService {
         &'a self,
         context: &'a Context,
         computer: &'a str,
-    ) -> BoxFuture<'a, std::result::Result<transport::Socket, transport::Failure>> {
-        Box::pin(transport::connect_client(
-            &self.0,
-            &context.origin,
-            computer,
-            &context.credential,
-        ))
+    ) -> BoxFuture<'a, std::result::Result<(transport::Socket, Option<u64>), transport::Failure>>
+    {
+        Box::pin(async move {
+            let (socket, generation) =
+                transport::connect_client(&self.0, &context.origin, computer, &context.credential)
+                    .await?;
+            Ok((socket, Some(generation)))
+        })
     }
 }
 struct Directory {
     origin: String,
     host: String,
+    http_generation: u64,
     expires: Instant,
     computers: Result<Vec<Computer>>,
 }
@@ -100,6 +102,7 @@ struct Inner {
     store: Arc<dyn SecretStore>,
     writes: Arc<std::sync::Mutex<()>>,
     status: watch::Receiver<RemoteStatus>,
+    http: transport::HttpClient,
     service: tokio::sync::OnceCell<Arc<dyn Service>>,
     directory: Mutex<Option<Directory>>,
     cached: Mutex<Cached>,
@@ -117,11 +120,13 @@ impl Client {
         status: watch::Receiver<RemoteStatus>,
         events: crate::events::EventChannel,
         cancel: CancellationToken,
+        http: transport::HttpClient,
     ) -> Self {
         let client = Self(Arc::new(Inner {
             root,
             store,
             status,
+            http,
             events,
             cancel,
             writes: Default::default(),
@@ -169,10 +174,7 @@ impl Client {
         self.0
             .service
             .get_or_try_init(|| async {
-                let http = tokio::task::spawn_blocking(transport::client)
-                    .await
-                    .map_err(|_| "Remote HTTP worker failed")??;
-                Ok::<Arc<dyn Service>, String>(Arc::new(HttpService(http)))
+                Ok::<Arc<dyn Service>, String>(Arc::new(HttpService(self.0.http.clone())))
             })
             .await
             .cloned()
@@ -254,32 +256,41 @@ impl Client {
         cached.keys = Some(keys);
         Ok(())
     }
+    #[cfg(test)]
+    pub(super) async fn clear_directory(&self) {
+        *self.0.directory.lock().await = None;
+    }
+
     pub async fn computers(&self) -> Result<Vec<Computer>> {
         let context = self.context().await?;
         let mut cache = self.0.directory.lock().await;
+        let generation = self.0.http.generation();
         let cached = cache.as_ref().filter(|entry| {
             entry.origin == context.origin
                 && entry.host == context.host_id
                 && entry.expires > Instant::now()
+                && (entry.computers.is_ok()
+                    || is_rate_limited(&entry.computers)
+                    || entry.http_generation == generation)
         });
         let mut computers = match cached {
             Some(entry) => entry.computers.clone()?,
             None => {
                 let computers = self.service().await?.list(&context).await;
-                let delay = if computers
-                    .as_ref()
-                    .is_err_and(|e| e.contains("resource_exhausted"))
-                {
-                    60
+                let after_generation = self.0.http.generation();
+                let rate_limited = is_rate_limited(&computers);
+                let delay = if rate_limited { 60 } else { 5 };
+                if computers.is_ok() || rate_limited || after_generation == generation {
+                    *cache = Some(Directory {
+                        origin: context.origin.clone(),
+                        host: context.host_id.clone(),
+                        http_generation: after_generation,
+                        expires: Instant::now() + Duration::from_secs(delay),
+                        computers: computers.clone(),
+                    });
                 } else {
-                    5
-                };
-                *cache = Some(Directory {
-                    origin: context.origin.clone(),
-                    host: context.host_id.clone(),
-                    expires: Instant::now() + Duration::from_secs(delay),
-                    computers: computers.clone(),
-                });
+                    *cache = None;
+                }
                 computers?
             }
         };
@@ -348,14 +359,24 @@ impl Client {
         }
         let context = self.context().await?;
         let key = remote::HostKey::generate().map_err(|_| "Could not generate a client key")?;
-        let socket = self
+        let (socket, http_generation) = self
             .service()
             .await?
             .open(&context, &id)
             .await
             .map_err(|f| f.message)?;
         let (socket, records, public, welcome) =
-            route::pair(socket, &key, &pin, pairing_label(&context.name)).await?;
+            match route::pair(socket, &key, &pin, pairing_label(&context.name)).await {
+                Ok(paired) => paired,
+                Err(error) => {
+                    if error.transport {
+                        if let Some(generation) = http_generation {
+                            self.0.http.invalidate_generation(generation);
+                        }
+                    }
+                    return Err(error.message);
+                }
+            };
         if remote::fingerprint(&public) != computer.fingerprint {
             return Err("The computer's identity does not match the account listing.".into());
         }
@@ -373,7 +394,7 @@ impl Client {
             self.clone(),
             computer,
             context,
-            Some((socket, records, welcome)),
+            Some((socket, records, welcome, http_generation)),
         );
         self.0
             .routes
@@ -573,6 +594,11 @@ impl Client {
             .map(|_| ())
             .map_err(|error| error.message)
     }
+}
+fn is_rate_limited(result: &Result<Vec<Computer>>) -> bool {
+    result
+        .as_ref()
+        .is_err_and(|error| error.contains("resource_exhausted"))
 }
 fn pairing_label(name: &str) -> &str {
     let mut end = name.len().min(64);

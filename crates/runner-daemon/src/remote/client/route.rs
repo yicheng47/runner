@@ -46,9 +46,39 @@ struct Frame {
     message: Message,
     input: Option<Input>,
 }
+#[derive(Debug)]
+pub(super) struct RouteError {
+    pub message: String,
+    pub transport: bool,
+}
+impl RouteError {
+    fn transport(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            transport: true,
+        }
+    }
+    fn protocol(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            transport: false,
+        }
+    }
+}
+impl From<String> for RouteError {
+    fn from(message: String) -> Self {
+        Self::protocol(message)
+    }
+}
+impl From<&str> for RouteError {
+    fn from(message: &str) -> Self {
+        Self::protocol(message)
+    }
+}
+
 struct Writer {
     tx: mpsc::Sender<Frame>,
-    task: tokio::task::JoinHandle<Result<()>>,
+    task: tokio::task::JoinHandle<std::result::Result<(), RouteError>>,
     sent: mpsc::UnboundedReceiver<(String, Instant)>,
 }
 impl Drop for Writer {
@@ -67,8 +97,8 @@ impl Writer {
             while let Some(mut frame) = rx.recv().await {
                 tokio::time::timeout(Duration::from_secs(10), sink.send(frame.message))
                     .await
-                    .map_err(|_| "Remote route write timed out")?
-                    .map_err(|_| "Remote route closed")?;
+                    .map_err(|_| RouteError::transport("Remote route write timed out"))?
+                    .map_err(|_| RouteError::transport("Remote route closed"))?;
                 if let Some(input) = &mut frame.input {
                     input.delivered = true;
                     let _ = sent.send((input.target.clone(), input.queued));
@@ -357,7 +387,7 @@ pub(super) fn spawn(
     client: Client,
     computer: Computer,
     context: Context,
-    initial: Option<(transport::Socket, Records, c::Welcome)>,
+    initial: Option<(transport::Socket, Records, c::Welcome, Option<u64>)>,
 ) -> Handle {
     let (tx, rx) = mpsc::channel(32);
     let (input, inputs) = mpsc::unbounded_channel();
@@ -408,14 +438,17 @@ fn rejection(bytes: &[u8]) -> Option<&'static str> {
 fn bad_handshake(_: Reject) -> String {
     "Remote channel: badHandshake.".into()
 }
-async fn send(socket: &mut transport::Socket, bytes: Vec<u8>) -> Result<()> {
+async fn send(
+    socket: &mut transport::Socket,
+    bytes: Vec<u8>,
+) -> std::result::Result<(), RouteError> {
     tokio::time::timeout(
         Duration::from_secs(10),
         socket.send(Message::Binary(bytes.into())),
     )
     .await
-    .map_err(|_| "Remote route write timed out")?
-    .map_err(|_| "Remote route closed".into())
+    .map_err(|_| RouteError::transport("Remote route write timed out"))?
+    .map_err(|_| RouteError::transport("Remote route closed"))
 }
 pub(super) fn request_error(error: &c::ErrorMessage) -> &'static str {
     let message = error.message.as_str();
@@ -435,7 +468,7 @@ pub(super) fn request_error(error: &c::ErrorMessage) -> &'static str {
         _ => "The remote computer refused the request.",
     }
 }
-fn close_error(code: u16) -> String {
+fn close_error(code: u16) -> RouteError {
     let reason = match code {
         4401 => "unauthenticated",
         4404 => "notFound",
@@ -444,17 +477,22 @@ fn close_error(code: u16) -> String {
         4429 => "tooManyChannels",
         _ => "routeClosed",
     };
-    format!("Remote route closed: {reason} ({code}).")
+    let message = format!("Remote route closed: {reason} ({code}).");
+    if code == 1006 {
+        RouteError::transport(message)
+    } else {
+        RouteError::protocol(message)
+    }
 }
-async fn read(socket: &mut transport::Socket) -> Result<Vec<u8>> {
+async fn read(socket: &mut transport::Socket) -> std::result::Result<Vec<u8>, RouteError> {
     loop {
         match socket.next().await {
             Some(Ok(Message::Binary(bytes))) => {
                 if let Some(reason) = rejection(&bytes) {
                     if reason == "unknownDevice" {
-                        return Err("Remote channel: unknownDevice. This computer is not recognized. Verify the host fingerprint before choosing Pair again; the saved pairing is kept until you explicitly forget it.".into());
+                        return Err(RouteError::protocol("Remote channel: unknownDevice. This computer is not recognized. Verify the host fingerprint before choosing Pair again; the saved pairing is kept until you explicitly forget it."));
                     }
-                    return Err(format!("Remote channel: {reason}."));
+                    return Err(RouteError::protocol(format!("Remote channel: {reason}.")));
                 }
                 return Ok(bytes.to_vec());
             }
@@ -463,17 +501,23 @@ async fn read(socket: &mut transport::Socket) -> Result<Vec<u8>> {
             Some(Ok(Message::Close(frame))) => {
                 return Err(close_error(frame.map(|f| f.code.into()).unwrap_or(1006)))
             }
-            _ => return Err("Remote route closed".into()),
+            _ => return Err(RouteError::transport("Remote route closed")),
         }
     }
 }
-async fn flush(socket: &mut transport::Socket, records: &mut Records) -> Result<()> {
+async fn flush(
+    socket: &mut transport::Socket,
+    records: &mut Records,
+) -> std::result::Result<(), RouteError> {
     while let Some(frame) = records.next_frame().map_err(bad_handshake)? {
         send(socket, frame).await?;
     }
     Ok(())
 }
-async fn welcome(socket: &mut transport::Socket, records: &mut Records) -> Result<c::Welcome> {
+async fn welcome(
+    socket: &mut transport::Socket,
+    records: &mut Records,
+) -> std::result::Result<c::Welcome, RouteError> {
     records
         .queue(
             serde_json::to_vec(&c::ClientMessage::Hello(c::Hello {
@@ -499,12 +543,11 @@ async fn welcome(socket: &mut transport::Socket, records: &mut Records) -> Resul
                     return Ok(w);
                 }
                 c::HostMessage::Error(_) => {
-                    return Err(
-                        "The remote computer does not support this companion protocol version."
-                            .into(),
-                    )
+                    return Err(RouteError::protocol(
+                        "The remote computer does not support this companion protocol version.",
+                    ))
                 }
-                _ => return Err("Invalid companion welcome".into()),
+                _ => return Err(RouteError::protocol("Invalid companion welcome")),
             }
         }
     }
@@ -514,7 +557,7 @@ pub(super) async fn pair(
     key: &remote::HostKey,
     pin: &Secret,
     name: &str,
-) -> Result<(transport::Socket, Records, Vec<u8>, c::Welcome)> {
+) -> std::result::Result<(transport::Socket, Records, Vec<u8>, c::Welcome), RouteError> {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (pair, first) = BrowserPair::start(keys(key), &pin.0, rand::random(), rand::random())
             .map_err(bad_handshake)?;
@@ -528,7 +571,7 @@ pub(super) async fn pair(
         Ok((socket, records, public, welcome))
     })
     .await
-    .map_err(|_| "Pairing timed out; enter the PIN again to retry.".to_owned())?
+    .map_err(|_| RouteError::transport("Pairing timed out; enter the PIN again to retry."))?
 }
 struct ConnectFailure {
     message: String,
@@ -556,7 +599,7 @@ async fn connect(
     client: &Client,
     computer: &Computer,
     context: &Context,
-) -> std::result::Result<(transport::Socket, Records, c::Welcome), ConnectFailure> {
+) -> std::result::Result<(transport::Socket, Records, c::Welcome, Option<u64>), ConnectFailure> {
     let keys = client.keys().await?;
     let key = keys
         .0
@@ -566,20 +609,20 @@ async fn connect(
         return Err("The pinned computer key does not match.".into());
     }
     let private = remote::HostKey::from_private(&key.private.0)?;
-    let mut socket = client
+    let (mut socket, http_generation) = client
         .service()
         .await?
         .open(context, &computer.id)
         .await
         .map_err(|f| ConnectFailure {
-            after: if let remote::Retry::After(seconds) = f.retry {
-                Some(Duration::from_secs(seconds))
-            } else {
-                None
-            },
-            fatal: matches!(f.retry, remote::Retry::Stop(_)) || f.code == "not_found",
-            message: f.message,
-        })?;
+        after: if let remote::Retry::After(seconds) = f.retry {
+            Some(Duration::from_secs(seconds))
+        } else {
+            None
+        },
+        fatal: matches!(f.retry, remote::Retry::Stop(_)) || f.code == "not_found",
+        message: f.message,
+    })?;
     let result = tokio::time::timeout(Duration::from_secs(20), async {
         let (connect, first) =
             BrowserConnect::start(self::keys(&private), &key.public).map_err(bad_handshake)?;
@@ -590,11 +633,25 @@ async fn connect(
                 .map_err(bad_handshake)?,
         );
         let welcome = welcome(&mut socket, &mut records).await?;
-        Ok::<_, String>((socket, records, welcome))
+        Ok::<_, RouteError>((socket, records, welcome, http_generation))
     })
     .await
-    .map_err(|_| "Remote connect timed out".to_owned())?;
-    result.map_err(ConnectFailure::from)
+    .map_err(|_| RouteError::transport("Remote connect timed out"));
+    let result = match result {
+        Ok(inner) => inner,
+        Err(timeout) => Err(timeout),
+    };
+    match result {
+        Ok(connected) => Ok(connected),
+        Err(error) => {
+            if error.transport {
+                if let Some(generation) = http_generation {
+                    client.0.http.invalidate_generation(generation);
+                }
+            }
+            Err(ConnectFailure::from(error.message))
+        }
+    }
 }
 struct Pending {
     subscription: Option<(String, bool)>,
@@ -792,6 +849,12 @@ impl Drop for Session {
         }
     }
 }
+async fn wait_for_refresh(network: &mut watch::Receiver<u64>) {
+    if network.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
 async fn run(
     client: Client,
     computer: Computer,
@@ -799,15 +862,17 @@ async fn run(
     handle: Handle,
     mut commands: mpsc::Receiver<Command>,
     mut inputs: mpsc::UnboundedReceiver<Input>,
-    mut initial: Option<(transport::Socket, Records, c::Welcome)>,
+    mut initial: Option<(transport::Socket, Records, c::Welcome, Option<u64>)>,
 ) {
     let mut followers = HashSet::new();
     let mut feeds = HashSet::new();
     let mut terminals = terminal::Terminals::default();
     let mut status = client.0.status.clone();
+    let mut network = client.0.http.subscribe_refresh();
     let mut attempt = 0u32;
     let mut last_use = Instant::now();
     loop {
+        let _ = network.borrow_and_update();
         let current = status.borrow().clone();
         if !signed_in(&current)
             || current.origin != context.origin
@@ -826,7 +891,7 @@ async fn run(
             _ = handle.cancel.cancelled() => break,
             result = connecting => result,
         };
-        let (socket, records, welcome) = match result {
+        let (socket, records, welcome, http_generation) = match result {
             Ok(connection) => connection,
             Err(error) => {
                 *handle.failure.lock().unwrap() = Some(error.message.clone());
@@ -865,7 +930,13 @@ async fn run(
                 handle.remember_viewports(&mut terminals);
                 let delay = error.after.unwrap_or_else(|| reconnect_delay(attempt));
                 attempt = attempt.saturating_add(1);
-                tokio::select! { _ = handle.cancel.cancelled() => break, _ = tokio::time::sleep(delay) => {} }
+                tokio::select! {
+                    _ = handle.cancel.cancelled() => break,
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = wait_for_refresh(&mut network), if error.after.is_none() => {
+                        attempt = 0;
+                    }
+                }
                 continue;
             }
         };
@@ -904,7 +975,7 @@ async fn run(
         let mut last_received = Instant::now();
         let mut relay_ping = Instant::now();
         let mut next_log = Instant::now() + Duration::from_secs(60);
-        let outcome: Result<()> = async {
+        let outcome: std::result::Result<(), RouteError> = async {
             loop {
                 while let Ok((target, sent)) = session.writer.sent.try_recv() { session.echo.input(&target, sent); }
                 let writer_full = loop {
@@ -914,28 +985,28 @@ async fn run(
                             None => break false,
                         } },
                         Err(mpsc::error::TrySendError::Full(_)) => break true,
-                        Err(_) => return Err("Remote route closed".into()),
+                        Err(_) => return Err(RouteError::transport("Remote route closed")),
                     }
                 };
                 let deadline = session.deadline();
                 tokio::select! {
-                    _ = handle.cancel.cancelled() => return Err("Remote channel closed".into()),
+                    _ = handle.cancel.cancelled() => return Err(RouteError::protocol("Remote channel closed")),
                     changed = status.changed() => {
                         let current = status.borrow_and_update();
-                        if changed.is_err() || !signed_in(&current) || current.origin != context.origin || current.host_id.as_ref() != Some(&context.host_id) { return Err("Remote account changed".into()); }
+                        if changed.is_err() || !signed_in(&current) || current.origin != context.origin || current.host_id.as_ref() != Some(&context.host_id) { return Err(RouteError::protocol("Remote account changed")); }
                     }
                     _ = tokio::time::sleep_until(last_use + Duration::from_secs(60)), if followers.is_empty() && feeds.is_empty() && terminals.is_empty() && session.pending.is_empty() => { handle.cancel.cancel(); return Ok(()); }
-                    _ = tokio::time::sleep_until(last_received + ROUTE_TIMEOUT) => return Err("Remote route timed out".into()),
+                    _ = tokio::time::sleep_until(last_received + ROUTE_TIMEOUT) => return Err(RouteError::transport("Remote route timed out")),
                     Some((target, sent)) = session.writer.sent.recv() => session.echo.input(&target, sent),
-                    result = &mut session.writer.task => return result.map_err(|_| "Remote route writer stopped".to_owned())?,
+                    result = &mut session.writer.task => return result.map_err(|_| RouteError::transport("Remote route writer stopped"))?,
                     permit = tx.reserve(), if writer_full => {
-                        let permit = permit.map_err(|_| "Remote route closed")?;
+                        let permit = permit.map_err(|_| RouteError::transport("Remote route closed"))?;
                         session.viewport(&handle, &mut terminals, &commands)?;
                         if let Some(frame) = session.frame()? { permit.send(frame); }
                     }
                     _ = tokio::time::sleep_until(deadline) => session.expire(&mut terminals, Instant::now()),
                     _ = tokio::time::sleep_until(relay_ping), if !answers_ping && !writer_full => {
-                        tx.try_send(Frame { message: Message::Ping(Vec::new().into()), input: None }).map_err(|_| "Remote route closed")?;
+                        tx.try_send(Frame { message: Message::Ping(Vec::new().into()), input: None }).map_err(|_| RouteError::transport("Remote route closed"))?;
                         relay_ping = Instant::now() + PING_INTERVAL;
                     }
                     _ = tokio::time::sleep_until(next_log) => {
@@ -980,12 +1051,12 @@ async fn run(
                         last_received = Instant::now();
                         let bytes = match message {
                             Some(Ok(Message::Binary(bytes))) => {
-                                if let Some(reason) = rejection(&bytes) { return Err(format!("Remote channel: {reason}.")); }
+                                if let Some(reason) = rejection(&bytes) { return Err(RouteError::protocol(format!("Remote channel: {reason}."))); }
                                 bytes
                             },
                             Some(Ok(Message::Close(frame))) => return Err(close_error(frame.map(|f| f.code.into()).unwrap_or(1006))),
                             Some(Ok(_)) => continue,
-                            _ => return Err("Remote route closed".into()),
+                            _ => return Err(RouteError::transport("Remote route closed")),
                         };
                         while let Ok((target, sent)) = session.writer.sent.try_recv() { session.echo.input(&target, sent); }
                         if let Some(bytes) = session.records.receive(&bytes).map_err(bad_handshake)? {
@@ -1003,7 +1074,7 @@ async fn run(
                                         session.attachments.remove(&id);
                                         session.overviews.remove(&id);
                                         terminals.refused(id, "The remote computer refused terminal attachment.");
-                                    } else { return Err("The remote computer refused the channel.".into()); }
+                                    } else { return Err(RouteError::protocol("The remote computer refused the channel.")); }
                                 }
                                 c::HostMessage::FeedAppended(feed) => { client.0.events.emit("remote/feed", &serde_json::json!({"computer":computer.id,"feed":feed})); }
                                 c::HostMessage::Overview(overview) => { if !followers.is_empty() { client.0.events.emit("remote/overview", &serde_json::json!({"computer":computer.id,"overview":overview})); } }
@@ -1033,13 +1104,18 @@ async fn run(
             outcome
                 .as_ref()
                 .err()
-                .map(String::as_str)
+                .map(|error| error.message.as_str())
                 .unwrap_or("Remote route closed"),
         );
         if let Err(error) = &outcome {
-            *handle.failure.lock().unwrap() = Some(error.clone());
+            if error.transport {
+                if let Some(generation) = http_generation {
+                    client.0.http.invalidate_generation(generation);
+                }
+            }
+            *handle.failure.lock().unwrap() = Some(error.message.clone());
             for (_, pending) in session.pending.drain() {
-                let _ = pending.reply.send(Err(error.clone().into()));
+                let _ = pending.reply.send(Err(error.message.clone().into()));
             }
         }
         drop(session);
@@ -1080,7 +1156,7 @@ async fn run(
         if let Err(error) = outcome {
             client.0.events.emit(
                 "remote/connection",
-                &serde_json::json!({"computer":computer.id,"state":"reconnecting","error":error}),
+                &serde_json::json!({"computer":computer.id,"state":"reconnecting","error":error.message}),
             );
         }
         if followers.is_empty() && terminals.is_empty() {
@@ -1088,7 +1164,13 @@ async fn run(
         }
         let delay = reconnect_delay(attempt);
         attempt = attempt.saturating_add(1);
-        tokio::select! { _ = handle.cancel.cancelled() => break, _ = tokio::time::sleep(delay) => {} }
+        tokio::select! {
+            _ = handle.cancel.cancelled() => break,
+            _ = tokio::time::sleep(delay) => {}
+            _ = wait_for_refresh(&mut network) => {
+                attempt = 0;
+            }
+        }
     }
     commands.close();
     inputs.close();
@@ -1622,9 +1704,10 @@ mod tests {
                 .await
                 .unwrap();
             let error = read(&mut client).await.unwrap_err();
-            assert!(error.contains(reason));
-            assert!(error.contains(&code.to_string()));
-            assert!(!error.contains("private-body-canary"));
+            assert!(!error.transport);
+            assert!(error.message.contains(reason));
+            assert!(error.message.contains(&code.to_string()));
+            assert!(!error.message.contains("private-body-canary"));
         }
     }
 }
