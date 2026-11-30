@@ -1359,6 +1359,27 @@ impl AppStore {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn refresh_idle(&self) -> bool {
+        !self.refresh_in_flight
+            && self.pending_refresh.is_none()
+            && !self.window_coordinator.in_flight
+            && !self.window_coordinator.has_pending_work()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_session_status(
+        &mut self,
+        session_id: impl Into<String>,
+        status: runner_core::protocol::status::AgentStatus,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_activity_epoch = self.session_activity_epoch.wrapping_add(1);
+        self.session_statuses.insert(session_id.into(), status);
+        self.revisions.activity = self.revisions.activity.wrapping_add(1);
+        cx.notify();
+    }
+
     pub(crate) fn sync_locale(&mut self, cx: &mut Context<Self>) {
         #[cfg(not(test))]
         let system = sys_locale::get_locale();

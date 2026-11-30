@@ -1046,4 +1046,141 @@ mod in_a_window {
         );
         assert!(visual.update(|_, cx| !global_updater(cx).read(cx).is_skipped()));
     }
+
+    struct UpdateArcHost {
+        animate: bool,
+        renders: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl gpui::Render for UpdateArcHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            div()
+                .size_full()
+                .child(render_update_icon(UpdateIcon::Arc, self.animate))
+        }
+    }
+
+    #[test]
+    fn update_arc_throttles_repeating_animation_and_respects_animate_and_reduce_motion() {
+        let _theme = ThemeGuard::new();
+        let mut cx = TestAppContext::single();
+        let renders = std::rc::Rc::new(std::cell::Cell::new(0));
+        let host = cx.add_window({
+            let renders = renders.clone();
+            move |_, _| UpdateArcHost {
+                animate: true,
+                renders,
+            }
+        });
+        cx.run_until_parked();
+        let initial = renders.get();
+        assert_eq!(initial, 1);
+        assert_eq!(
+            host.update(&mut cx, |_, window, cx| window.simulate_next_frame(cx))
+                .unwrap(),
+            0
+        );
+        assert_eq!(renders.get(), initial);
+
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+        assert_eq!(renders.get(), initial);
+        assert_eq!(
+            host.update(&mut cx, |_, window, cx| window.simulate_next_frame(cx))
+                .unwrap(),
+            0
+        );
+
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+        assert_eq!(renders.get(), initial + 1);
+        assert_eq!(
+            host.update(&mut cx, |_, window, cx| window.simulate_next_frame(cx))
+                .unwrap(),
+            0
+        );
+
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+        assert_eq!(renders.get(), initial + 1);
+
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+        assert_eq!(renders.get(), initial + 2);
+        assert_eq!(
+            host.update(&mut cx, |_, window, cx| window.simulate_next_frame(cx))
+                .unwrap(),
+            0
+        );
+
+        let mut inactive_cx = TestAppContext::single();
+        let inactive_renders = std::rc::Rc::new(std::cell::Cell::new(0));
+        let inactive_host = inactive_cx.add_window({
+            let renders = inactive_renders.clone();
+            move |_, _| UpdateArcHost {
+                animate: false,
+                renders,
+            }
+        });
+        inactive_cx.run_until_parked();
+        let inactive_initial = inactive_renders.get();
+        assert_eq!(inactive_initial, 1);
+        assert_eq!(
+            inactive_host
+                .update(&mut inactive_cx, |_, window, cx| {
+                    window.simulate_next_frame(cx)
+                })
+                .unwrap(),
+            0
+        );
+        inactive_cx
+            .executor()
+            .advance_clock(Duration::from_millis(200));
+        inactive_cx.run_until_parked();
+        assert_eq!(inactive_renders.get(), inactive_initial);
+        assert_eq!(
+            inactive_host
+                .update(&mut inactive_cx, |_, window, cx| {
+                    window.simulate_next_frame(cx)
+                })
+                .unwrap(),
+            0
+        );
+
+        let mut reduced_cx = TestAppContext::single();
+        reduced_cx.update(|cx| cx.set_reduce_motion(true));
+        let reduced_renders = std::rc::Rc::new(std::cell::Cell::new(0));
+        let reduced_host = reduced_cx.add_window({
+            let renders = reduced_renders.clone();
+            move |_, _| UpdateArcHost {
+                animate: true,
+                renders,
+            }
+        });
+        reduced_cx.run_until_parked();
+        let reduced_initial = reduced_renders.get();
+        assert_eq!(reduced_initial, 1);
+        assert_eq!(
+            reduced_host
+                .update(&mut reduced_cx, |_, window, cx| {
+                    window.simulate_next_frame(cx)
+                })
+                .unwrap(),
+            0
+        );
+        reduced_cx
+            .executor()
+            .advance_clock(Duration::from_millis(200));
+        reduced_cx.run_until_parked();
+        assert_eq!(reduced_renders.get(), reduced_initial);
+        assert_eq!(
+            reduced_host
+                .update(&mut reduced_cx, |_, window, cx| {
+                    window.simulate_next_frame(cx)
+                })
+                .unwrap(),
+            0
+        );
+    }
 }
