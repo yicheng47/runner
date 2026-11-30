@@ -718,37 +718,93 @@ pub(crate) fn http_client_no_redirect(
         .build()
 }
 
+pub(crate) fn http_client_direct_no_redirect(
+    timeout: Duration,
+) -> Result<reqwest::blocking::Client, reqwest::Error> {
+    reqwest::blocking::Client::builder()
+        .user_agent(concat!("Runner/", env!("CARGO_PKG_VERSION")))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+}
+
+#[cfg(test)]
+pub(crate) fn http_client_direct(
+    timeout: Duration,
+) -> Result<reqwest::blocking::Client, reqwest::Error> {
+    reqwest::blocking::Client::builder()
+        .user_agent(concat!("Runner/", env!("CARGO_PKG_VERSION")))
+        .no_proxy()
+        .timeout(timeout)
+        .build()
+}
+
+fn effective_env_value(
+    env: &LoginShellEnv,
+    process_var: &dyn Fn(&str) -> Option<String>,
+    names: &[&str],
+) -> Option<String> {
+    for name in names {
+        if let Some(trimmed) = env
+            .vars
+            .get(*name)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return Some(trimmed.to_owned());
+        }
+    }
+    for name in names {
+        if let Some(trimmed) = process_var(name)
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
 fn http_client_builder(
     env: &LoginShellEnv,
     timeout: Duration,
 ) -> Result<reqwest::blocking::ClientBuilder, reqwest::Error> {
+    http_client_builder_with(env, timeout, &|name| std::env::var(name).ok(), true)
+}
+
+fn http_client_builder_with(
+    env: &LoginShellEnv,
+    timeout: Duration,
+    process_var: &dyn Fn(&str) -> Option<String>,
+    allow_system_proxy: bool,
+) -> Result<reqwest::blocking::ClientBuilder, reqwest::Error> {
     let mut builder = reqwest::blocking::Client::builder()
         .user_agent(concat!("Runner/", env!("CARGO_PKG_VERSION")))
-        .no_proxy()
         .timeout(timeout);
-    let no_proxy = env
-        .vars
-        .get("NO_PROXY")
-        .or_else(|| env.vars.get("no_proxy"))
-        .and_then(|value| reqwest::NoProxy::from_string(value));
-    for (scheme, names) in [
-        ("http", ["HTTP_PROXY", "http_proxy"]),
-        ("https", ["HTTPS_PROXY", "https_proxy"]),
-    ] {
-        if let Some(url) = names
-            .iter()
-            .find_map(|name| env.vars.get(*name))
-            .or_else(|| env.vars.get("ALL_PROXY"))
-            .or_else(|| env.vars.get("all_proxy"))
-        {
-            let proxy = if scheme == "http" {
-                reqwest::Proxy::http(url)?
-            } else {
-                reqwest::Proxy::https(url)?
-            };
-            builder = builder.proxy(proxy.no_proxy(no_proxy.clone()));
+
+    let all_proxy = effective_env_value(env, process_var, &["ALL_PROXY", "all_proxy"]);
+    let http_url = effective_env_value(env, process_var, &["HTTP_PROXY", "http_proxy"])
+        .or_else(|| all_proxy.clone());
+    let https_url =
+        effective_env_value(env, process_var, &["HTTPS_PROXY", "https_proxy"]).or(all_proxy);
+
+    if http_url.is_some() || https_url.is_some() {
+        builder = builder.no_proxy();
+        let no_proxy = effective_env_value(env, process_var, &["NO_PROXY", "no_proxy"])
+            .and_then(|value| reqwest::NoProxy::from_string(&value));
+        if let Some(url) = http_url {
+            builder = builder.proxy(reqwest::Proxy::http(url)?.no_proxy(no_proxy.clone()));
         }
+        if let Some(url) = https_url {
+            builder = builder.proxy(reqwest::Proxy::https(url)?.no_proxy(no_proxy));
+        }
+    } else if !allow_system_proxy {
+        builder = builder.no_proxy();
     }
+
     Ok(builder)
 }
 

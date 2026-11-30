@@ -19,7 +19,7 @@ fn stamped_config(endpoint: String) -> TelemetryConfig {
         os: "macos".into(),
         arch: "aarch64".into(),
         timeout: Duration::from_secs(2),
-        interval: HEARTBEAT_INTERVAL,
+        failure_cooldown: HEARTBEAT_FAILURE_COOLDOWN,
         env: TelemetryEnvSource::Fixed(BTreeMap::new()),
         network_enabled: true,
     }
@@ -431,26 +431,29 @@ fn payload_includes_allowlisted_7d_runtimes_and_requires_recent_multi_agent_miss
 }
 
 #[test]
-fn sends_exact_payload_throttles_24h_after_2xx_and_retains_same_launch_daily_schedule() {
-    let server = MockServer::start_many("204 No Content", Duration::ZERO, 2);
+fn sends_exact_payload_dedups_same_utc_day_and_sends_after_utc_midnight_under_24h() {
+    let server = MockServer::start_many("204 No Content", Duration::ZERO, 3);
     let mut core = test_core();
     core.telemetry = Arc::new(TelemetryService::with_config(stamped_config(
         server.endpoint.clone(),
     )));
 
-    let t0: DateTime<Utc> = "2026-11-26T12:00:00Z".parse().unwrap();
+    let day1_evening: DateTime<Utc> = "2026-11-26T18:00:00Z".parse().unwrap();
     // Fresh install before onboarding completes must not send.
     assert_eq!(
-        core.telemetry.try_send_once(&core, t0),
+        core.telemetry.try_send_once(&core, day1_evening),
         SendOutcome::SkippedOnboardingIncomplete
     );
 
     crate::db::mark_onboarding_completed(&core.db).unwrap();
-    assert_eq!(core.telemetry.try_send_once(&core, t0), SendOutcome::Sent);
+    assert_eq!(
+        core.telemetry.try_send_once(&core, day1_evening),
+        SendOutcome::Sent
+    );
 
     let body = server.rx.recv_timeout(Duration::from_secs(2)).unwrap();
     let parsed: HeartbeatPayload = serde_json::from_str(&body).unwrap();
-    let status = core.telemetry.status_at(&core, t0).unwrap();
+    let status = core.telemetry.status_at(&core, day1_evening).unwrap();
     assert_eq!(
         Some(parsed.install_id.as_str()),
         status.install_id.as_deref()
@@ -460,65 +463,367 @@ fn sends_exact_payload_throttles_24h_after_2xx_and_retains_same_launch_daily_sch
     assert_eq!(parsed.channel, "production");
     assert_eq!(
         status.last_sent_at.as_deref(),
-        Some("2026-11-26T12:00:00+00:00")
+        Some("2026-11-26T18:00:00+00:00")
     );
 
-    // Within 24h, both same-launch and fresh-instance (relaunch) attempts are throttled.
+    // Later on the same UTC calendar day, both same-launch and fresh-instance attempts skip.
+    let day1_last_sec: DateTime<Utc> = "2026-11-26T23:59:59Z".parse().unwrap();
     assert_eq!(
-        core.telemetry
-            .try_send_once(&core, t0 + TimeDelta::hours(23)),
+        core.telemetry.try_send_once(&core, day1_last_sec),
         SendOutcome::SkippedThrottled
     );
     let relaunched = TelemetryService::with_config(stamped_config("http://127.0.0.1:1/hb".into()));
     assert_eq!(
-        relaunched.try_send_once(&core, t0 + TimeDelta::hours(23)),
+        relaunched.try_send_once(&core, day1_last_sec),
         SendOutcome::SkippedThrottled
     );
 
-    // After 24h in the SAME launch, daily scheduling continues normally.
+    // Crossing UTC midnight sends even though fewer than 24 hours elapsed (6h later).
+    let day2_midnight: DateTime<Utc> = "2026-11-27T00:00:00Z".parse().unwrap();
     assert_eq!(
-        core.telemetry
-            .try_send_once(&core, t0 + TimeDelta::hours(24)),
+        core.telemetry.try_send_once(&core, day2_midnight),
         SendOutcome::Sent
     );
     let body2 = server.rx.recv_timeout(Duration::from_secs(2)).unwrap();
     let parsed2: HeartbeatPayload = serde_json::from_str(&body2).unwrap();
     assert_eq!(parsed2.install_id, parsed.install_id);
+    assert_eq!(
+        core.telemetry
+            .status_at(&core, day2_midnight)
+            .unwrap()
+            .last_sent_at
+            .as_deref(),
+        Some("2026-11-27T00:00:00+00:00")
+    );
+
+    // Later on Day 2 is deduped; Day 3 morning (<24h after Day 2 late check) sends again.
+    let day2_afternoon: DateTime<Utc> = "2026-11-27T17:00:00Z".parse().unwrap();
+    assert_eq!(
+        core.telemetry.try_send_once(&core, day2_afternoon),
+        SendOutcome::SkippedThrottled
+    );
+    let day3_morning: DateTime<Utc> = "2026-11-28T09:00:00Z".parse().unwrap();
+    assert_eq!(
+        core.telemetry.try_send_once(&core, day3_morning),
+        SendOutcome::Sent
+    );
+    let body3 = server.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let parsed3: HeartbeatPayload = serde_json::from_str(&body3).unwrap();
+    assert_eq!(parsed3.install_id, parsed.install_id);
 }
 
 #[test]
-fn non_2xx_redirect_timeout_and_unreachable_latch_failure_for_launch() {
-    assert_eq!(HEARTBEAT_TIMEOUT, Duration::from_secs(5));
-    let t0: DateTime<Utc> = "2026-11-26T12:00:00Z".parse().unwrap();
+fn future_last_sent_at_clock_skew_skips_without_spinning_or_resending() {
+    let core = test_core();
+    crate::db::mark_onboarding_completed(&core.db).unwrap();
+    let service = TelemetryService::with_config(stamped_config("http://127.0.0.1:1/hb".into()));
 
-    // 1. HTTP 503 error drops silently and latches failure for the ENTIRE launch (even +48h).
-    let server_503 = MockServer::start("503 Service Unavailable", Duration::ZERO);
+    let now: DateTime<Utc> = "2026-11-26T12:00:00Z".parse().unwrap();
+    let mono = Instant::now();
+
+    // Same-UTC-day future timestamp (clock stepped back earlier today).
+    let same_day_future: DateTime<Utc> = "2026-11-26T22:00:00Z".parse().unwrap();
+    app_state_set(
+        &core.db.get().unwrap(),
+        TELEMETRY_LAST_SENT_AT_KEY,
+        &same_day_future.to_rfc3339(),
+    )
+    .unwrap();
+    assert_eq!(
+        service.try_send_once(&core, now),
+        SendOutcome::SkippedThrottled
+    );
+    assert_eq!(
+        service.next_wait(
+            &core,
+            &SchedulerState::default(),
+            SendOutcome::SkippedThrottled,
+            now,
+            mono,
+        ),
+        MAX_SCHEDULER_SLEEP
+    );
+
+    // Future UTC day (clock stepped back across days) does not re-send or spin.
+    let future_day: DateTime<Utc> = "2026-11-28T12:00:00Z".parse().unwrap();
+    app_state_set(
+        &core.db.get().unwrap(),
+        TELEMETRY_LAST_SENT_AT_KEY,
+        &future_day.to_rfc3339(),
+    )
+    .unwrap();
+    let near_midnight: DateTime<Utc> = "2026-11-26T23:59:59Z".parse().unwrap();
+    assert_eq!(
+        service.try_send_once(&core, near_midnight),
+        SendOutcome::SkippedThrottled
+    );
+    assert_eq!(
+        service.next_wait(
+            &core,
+            &SchedulerState::default(),
+            SendOutcome::SkippedThrottled,
+            near_midnight,
+            mono,
+        ),
+        MAX_SCHEDULER_SLEEP
+    );
+
+    // Extreme future timestamp at max representable calendar date never panics or spins.
+    let max_day: DateTime<Utc> = "9999-12-31T23:59:59Z".parse().unwrap();
+    app_state_set(
+        &core.db.get().unwrap(),
+        TELEMETRY_LAST_SENT_AT_KEY,
+        &max_day.to_rfc3339(),
+    )
+    .unwrap();
+    assert_eq!(
+        service.try_send_once(&core, now),
+        SendOutcome::SkippedThrottled
+    );
+    assert_eq!(
+        wait_until_next_utc_day(Some(max_day), now),
+        MAX_SCHEDULER_SLEEP
+    );
+
+    // Normal UTC midnight scheduling: capped at 1h mid-day, exact near midnight, floored sub-second.
+    let day1_noon: DateTime<Utc> = "2026-11-26T12:00:00Z".parse().unwrap();
+    assert_eq!(
+        wait_until_next_utc_day(Some(day1_noon), day1_noon),
+        MAX_SCHEDULER_SLEEP
+    );
+    assert_eq!(
+        wait_until_next_utc_day(Some(day1_noon), "2026-11-26T23:45:00Z".parse().unwrap()),
+        Duration::from_secs(15 * 60)
+    );
+    assert_eq!(
+        wait_until_next_utc_day(Some(day1_noon), "2026-11-26T23:59:59.500Z".parse().unwrap()),
+        MIN_DAY_ROLLOVER_WAIT
+    );
+    assert_eq!(
+        wait_until_next_utc_day(Some(day1_noon), "2026-11-27T00:00:00.100Z".parse().unwrap()),
+        MIN_DAY_ROLLOVER_WAIT
+    );
+}
+
+#[test]
+fn preparation_crossing_utc_midnight_stamps_dispatch_day_without_duplicate_retry() {
+    let server = MockServer::start("204 No Content", Duration::ZERO);
     let mut core = test_core();
     crate::db::mark_onboarding_completed(&core.db).unwrap();
     core.telemetry = Arc::new(TelemetryService::with_config(stamped_config(
-        server_503.endpoint.clone(),
+        server.endpoint.clone(),
+    )));
+
+    let before_midnight: DateTime<Utc> = "2026-11-26T23:59:59.950Z".parse().unwrap();
+    let after_midnight: DateTime<Utc> = "2026-11-27T00:00:00.050Z".parse().unwrap();
+    let mut clock_calls = 0usize;
+    let outcome = core.telemetry.try_send_once_with(
+        &core,
+        || {
+            clock_calls += 1;
+            if clock_calls == 1 {
+                before_midnight
+            } else {
+                after_midnight
+            }
+        },
+        Instant::now,
+    );
+    assert_eq!(outcome, SendOutcome::Sent);
+    assert!(clock_calls >= 2);
+    let _ = server.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // Persisted timestamp reflects the Tuesday dispatch instant, not the Monday prep instant.
+    assert_eq!(
+        app_state_get(&core.db.get().unwrap(), TELEMETRY_LAST_SENT_AT_KEY)
+            .unwrap()
+            .as_deref(),
+        Some("2026-11-27T00:00:00.050+00:00")
+    );
+    let just_after: DateTime<Utc> = "2026-11-27T00:00:00.200Z".parse().unwrap();
+    assert_eq!(
+        core.telemetry.try_send_once(&core, just_after),
+        SendOutcome::SkippedThrottled
+    );
+    let state = core.telemetry.state.lock().unwrap();
+    assert_eq!(
+        core.telemetry
+            .next_wait(&core, &state, SendOutcome::Sent, just_after, Instant::now(),),
+        MAX_SCHEDULER_SLEEP
+    );
+}
+
+#[test]
+fn loopback_test_url_bypasses_configured_proxy_while_non_loopback_uses_proxy() {
+    use std::io::ErrorKind;
+
+    // 1. Validated loopback RUNNER_HEARTBEAT_TEST_URL ignores HTTP_PROXY/HTTPS_PROXY in LoginShellEnv.
+    let unused_proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    unused_proxy.set_nonblocking(true).unwrap();
+    let unused_proxy_url = format!("http://{}", unused_proxy.local_addr().unwrap());
+
+    let loopback_server = MockServer::start("204 No Content", Duration::ZERO);
+    let mut core = test_core();
+    crate::db::mark_onboarding_completed(&core.db).unwrap();
+    {
+        let mut shell_env = core.runtime_shell_env.write().unwrap();
+        shell_env
+            .vars
+            .insert("HTTP_PROXY".into(), unused_proxy_url.clone());
+        shell_env
+            .vars
+            .insert("HTTPS_PROXY".into(), unused_proxy_url);
+        shell_env
+            .vars
+            .insert("NO_PROXY".into(), "never-bypass.example.invalid".into());
+    }
+    core.telemetry = Arc::new(TelemetryService::with_config(TelemetryConfig {
+        dev_build: true,
+        env: TelemetryEnvSource::Fixed(BTreeMap::from([(
+            "RUNNER_HEARTBEAT_TEST_URL".into(),
+            loopback_server.endpoint.clone(),
+        )])),
+        ..TelemetryConfig::default()
+    }));
+
+    assert_eq!(
+        core.telemetry.try_send_once(&core, Utc::now()),
+        SendOutcome::Sent
+    );
+    let _ = loopback_server
+        .rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(
+        unused_proxy.accept().unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+
+    // 2. Non-loopback telemetry endpoint honors HTTP_PROXY from LoginShellEnv.
+    let proxy_server = MockServer::start("204 No Content", Duration::ZERO);
+    let proxy_url = format!("http://{}", proxy_server.addr);
+    let mut prod_core = test_core();
+    crate::db::mark_onboarding_completed(&prod_core.db).unwrap();
+    {
+        let mut shell_env = prod_core.runtime_shell_env.write().unwrap();
+        shell_env
+            .vars
+            .insert("HTTP_PROXY".into(), proxy_url.clone());
+        shell_env.vars.insert("HTTPS_PROXY".into(), proxy_url);
+        shell_env
+            .vars
+            .insert("NO_PROXY".into(), "never-bypass.example.invalid".into());
+    }
+    prod_core.telemetry = Arc::new(TelemetryService::with_config(stamped_config(
+        "http://telemetry.example.invalid/api/heartbeat".into(),
     )));
 
     assert_eq!(
-        core.telemetry.try_send_once(&core, t0),
+        prod_core.telemetry.try_send_once(&prod_core, Utc::now()),
+        SendOutcome::Sent
+    );
+    let body = proxy_server
+        .rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    let parsed: HeartbeatPayload = serde_json::from_str(&body).unwrap();
+    assert!(is_valid_install_id(&parsed.install_id));
+}
+
+#[test]
+fn non_2xx_redirect_timeout_and_unreachable_enter_one_hour_cooldown_and_retry_afterwards() {
+    assert_eq!(HEARTBEAT_TIMEOUT, Duration::from_secs(5));
+    assert_eq!(HEARTBEAT_FAILURE_COOLDOWN, Duration::from_secs(60 * 60));
+    let t0: DateTime<Utc> = "2026-11-26T12:00:00Z".parse().unwrap();
+    let mono0 = Instant::now();
+
+    // 1. HTTP 503 drops silently, enters 1-hour monotonic cooldown, ignores forward wall-clock jumps,
+    // and retries in the SAME launch once 1 monotonic hour elapses.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let endpoint = format!("http://{addr}/api/heartbeat");
+    let (tx, rx) = mpsc::channel::<usize>();
+    let server = thread::spawn(move || {
+        for attempt in 1..=2 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let status_line = if attempt == 1 {
+                "503 Service Unavailable"
+            } else {
+                "204 No Content"
+            };
+            let response =
+                format!("HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(response.as_bytes());
+            let _ = tx.send(attempt);
+        }
+    });
+
+    let mut core = test_core();
+    crate::db::mark_onboarding_completed(&core.db).unwrap();
+    core.telemetry = Arc::new(TelemetryService::with_config(stamped_config(endpoint)));
+
+    assert_eq!(
+        core.telemetry.try_send_once_with(&core, || t0, || mono0),
         SendOutcome::FailedSilently
     );
-    let _ = server_503.rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    drop(server_503);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
     assert_eq!(
         app_state_get(&core.db.get().unwrap(), TELEMETRY_LAST_SENT_AT_KEY).unwrap(),
         None
     );
+    // Forward wall-clock correction (+2h) must NOT expire a fresh monotonic failure cooldown early.
     assert_eq!(
-        core.telemetry
-            .try_send_once(&core, t0 + TimeDelta::minutes(5)),
-        SendOutcome::SkippedFailedThisLaunch
+        core.telemetry.try_send_once_with(
+            &core,
+            || t0 + TimeDelta::hours(2),
+            || mono0 + Duration::from_secs(5),
+        ),
+        SendOutcome::SkippedFailureCooldown
     );
     assert_eq!(
-        core.telemetry
-            .try_send_once(&core, t0 + TimeDelta::hours(48)),
-        SendOutcome::SkippedFailedThisLaunch
+        core.telemetry.try_send_once_with(
+            &core,
+            || t0 + TimeDelta::seconds(60 * 60 - 1),
+            || mono0 + Duration::from_secs(60 * 60 - 1),
+        ),
+        SendOutcome::SkippedFailureCooldown
     );
+    // Backward wall-clock skew during cooldown also stays in cooldown.
+    assert_eq!(
+        core.telemetry.try_send_once_with(
+            &core,
+            || t0 - TimeDelta::minutes(10),
+            || mono0 + Duration::from_secs(60),
+        ),
+        SendOutcome::SkippedFailureCooldown
+    );
+    assert!(rx.try_recv().is_err());
+
+    // After 1 monotonic hour elapses in the SAME launch, the retry runs and succeeds.
+    assert_eq!(
+        core.telemetry.try_send_once_with(
+            &core,
+            || t0 + TimeDelta::hours(1),
+            || mono0 + Duration::from_secs(60 * 60),
+        ),
+        SendOutcome::Sent
+    );
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
+    server.join().unwrap();
+    assert_eq!(
+        app_state_get(&core.db.get().unwrap(), TELEMETRY_LAST_SENT_AT_KEY)
+            .unwrap()
+            .as_deref(),
+        Some("2026-11-26T13:00:00+00:00")
+    );
+
+    // Clear last_sent_at for the remaining failure-mode checks.
+    app_state_delete(&core.db.get().unwrap(), TELEMETRY_LAST_SENT_AT_KEY).unwrap();
 
     // 2. Local 302 redirect is NOT followed and counts as a failed attempt.
     let target_204 = MockServer::start("204 No Content", Duration::ZERO);
@@ -578,14 +883,83 @@ fn non_2xx_redirect_timeout_and_unreachable_latch_failure_for_launch() {
     );
     assert_eq!(
         refused_service.try_send_once(&core, t0 + TimeDelta::minutes(5)),
-        SendOutcome::SkippedFailedThisLaunch
+        SendOutcome::SkippedFailureCooldown
     );
 
-    // 5. Next launch (new TelemetryService) retries and succeeds once endpoint recovers.
+    // 5. Next launch (new TelemetryService) retries immediately and succeeds once endpoint recovers.
     let recovery = MockServer::start("204 No Content", Duration::ZERO);
     let next_launch = TelemetryService::with_config(stamped_config(recovery.endpoint.clone()));
     assert_eq!(next_launch.try_send_once(&core, t0), SendOutcome::Sent);
     let _ = recovery.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+}
+
+#[test]
+fn scheduler_retries_after_failure_cooldown_without_relaunch() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let endpoint = format!("http://{addr}/api/heartbeat");
+    let (tx, rx) = mpsc::channel::<(usize, Instant)>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let server = thread::spawn(move || {
+        for attempt in 1..=2 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            if stop_flag.load(Ordering::Acquire) {
+                return;
+            }
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let status_line = if attempt == 1 {
+                "503 Service Unavailable"
+            } else {
+                "204 No Content"
+            };
+            let response =
+                format!("HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(response.as_bytes());
+            let _ = tx.send((attempt, Instant::now()));
+        }
+    });
+
+    let mut core = test_core();
+    core.runtime_discovery.write().unwrap().checking = false;
+    crate::db::mark_onboarding_completed(&core.db).unwrap();
+    let mut config = stamped_config(endpoint);
+    config.failure_cooldown = Duration::from_millis(200);
+    core.telemetry = Arc::new(TelemetryService::with_config(config));
+
+    let started = Instant::now();
+    core.telemetry.app_client_connected();
+    core.telemetry.start_scheduler(core.clone());
+
+    let (first_attempt, _first_at) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(first_attempt, 1);
+    assert!(core.telemetry.wait_for_cycles(1, Duration::from_secs(5)));
+
+    // Without disconnecting or relaunching, the scheduler retries after the cooldown and succeeds.
+    let (second_attempt, second_at) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(second_attempt, 2);
+    assert!(
+        second_at.saturating_duration_since(started) >= Duration::from_millis(100),
+        "retry happened without honoring failure cooldown"
+    );
+    assert!(core.telemetry.wait_for_cycles(2, Duration::from_secs(5)));
+    assert!(
+        app_state_get(&core.db.get().unwrap(), TELEMETRY_LAST_SENT_AT_KEY)
+            .unwrap()
+            .is_some()
+    );
+
+    core.telemetry.stop();
+    assert!(core.telemetry.wait_for_exit(Duration::from_secs(5)));
+    stop.store(true, Ordering::Release);
+    if !server.is_finished() {
+        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(100));
+    }
+    let _ = server.join();
 }
 
 #[test]
@@ -872,7 +1246,7 @@ fn slow_network_request_does_not_block_settings_status_or_opt_out() {
 }
 
 #[test]
-fn same_daemon_new_desktop_launch_resets_failure_latch_while_preserving_24h_throttle() {
+fn same_daemon_new_desktop_launch_clears_failure_cooldown_while_preserving_utc_day_cap() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let endpoint = format!("http://{addr}/api/heartbeat");
@@ -914,12 +1288,12 @@ fn same_daemon_new_desktop_launch_resets_failure_latch_while_preserving_24h_thro
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
     assert!(core.telemetry.wait_for_cycles(1, Duration::from_secs(5)));
 
-    // A second desktop connection while the first is still alive does NOT reset the latch.
+    // A second desktop connection while the first is still alive does NOT clear the cooldown.
     core.telemetry.app_client_connected();
     core.telemetry.app_client_disconnected();
     assert_eq!(
         core.telemetry.try_send_once(&core, Utc::now()),
-        SendOutcome::SkippedFailedThisLaunch
+        SendOutcome::SkippedFailureCooldown
     );
     assert!(rx.try_recv().is_err());
 
@@ -927,7 +1301,7 @@ fn same_daemon_new_desktop_launch_resets_failure_latch_while_preserving_24h_thro
     core.telemetry.app_client_disconnected();
     core.telemetry.app_client_connected();
 
-    // Same running daemon's scheduler wakes, retries, and succeeds with 204.
+    // Same running daemon's scheduler wakes, clears cooldown, retries, and succeeds with 204.
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
     assert!(core.telemetry.wait_for_cycles(2, Duration::from_secs(5)));
     assert!(
@@ -936,7 +1310,7 @@ fn same_daemon_new_desktop_launch_resets_failure_latch_while_preserving_24h_thro
             .is_some()
     );
 
-    // Another desktop disconnect + relaunch within 24h still honors the 24h successful-send throttle.
+    // Another desktop disconnect + relaunch on the same UTC day still honors the UTC calendar-day cap.
     core.telemetry.app_client_disconnected();
     core.telemetry.app_client_connected();
     assert_eq!(
@@ -1020,7 +1394,7 @@ fn in_flight_failure_from_previous_launch_or_headless_boot_cannot_silence_new_de
             .is_some()
     );
 
-    // Persisted 24h throttle still holds on a subsequent relaunch.
+    // Persisted UTC calendar-day cap still holds on a subsequent relaunch.
     core.telemetry.app_client_disconnected();
     core.telemetry.app_client_connected();
     assert_eq!(
@@ -1105,10 +1479,10 @@ fn in_flight_failure_from_previous_launch_or_headless_boot_cannot_silence_new_de
 }
 
 #[test]
-fn stored_opt_out_takes_precedence_over_throttle_and_failure_latch() {
+fn stored_opt_out_takes_precedence_over_throttle_and_failure_cooldown() {
     let t0: DateTime<Utc> = "2026-11-26T12:00:00Z".parse().unwrap();
 
-    // 1. After a successful 2xx send (within 24h throttle), disabling returns SkippedDisabled.
+    // 1. After a successful 2xx send (same UTC day), disabling returns SkippedDisabled.
     let server_ok = MockServer::start("204 No Content", Duration::ZERO);
     let mut core = test_core();
     crate::db::mark_onboarding_completed(&core.db).unwrap();
@@ -1129,7 +1503,7 @@ fn stored_opt_out_takes_precedence_over_throttle_and_failure_latch() {
         SendOutcome::SkippedDisabled
     );
 
-    // 2. After a latched 503 failure, disabling also returns SkippedDisabled.
+    // 2. While in failure cooldown after a 503, disabling also returns SkippedDisabled.
     let server_fail = MockServer::start("503 Service Unavailable", Duration::ZERO);
     let mut core_fail = test_core();
     crate::db::mark_onboarding_completed(&core_fail.db).unwrap();
@@ -1145,7 +1519,7 @@ fn stored_opt_out_takes_precedence_over_throttle_and_failure_latch() {
         core_fail
             .telemetry
             .try_send_once(&core_fail, t0 + TimeDelta::minutes(1)),
-        SendOutcome::SkippedFailedThisLaunch
+        SendOutcome::SkippedFailureCooldown
     );
     core_fail.telemetry.set_enabled(&core_fail, false).unwrap();
     assert_eq!(
