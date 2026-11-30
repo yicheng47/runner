@@ -271,3 +271,235 @@ fn terminal_output_reuses_split_siblings_and_title_changes_update_sidebar() {
         "spinner-only titles must not refresh shared metadata"
     );
 }
+
+#[test]
+fn working_sidebar_spinner_does_not_invalidate_sidebar_or_terminals() {
+    use runner_core::protocol::status::{Activity, AgentObservation, AgentStatus, Lifecycle};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let (node_id, idle_pane, terminal) = store.update(&mut cx, |store, cx| {
+        crate::app_store::seed_mixed_working_sessions(store);
+        let core = store.test_core.clone();
+        let events: Arc<dyn runner_daemon::session::manager::SessionEvents> =
+            Arc::new(core.session_events());
+        for id in ["busy-shell", "direct-agent"] {
+            core.sessions
+                .prepare_unlisted_terminal(id, (80, 24), &core.db, &events)
+                .unwrap();
+            // Output is injected with test_feed; resize acknowledgments must not race it.
+            store.bridge.attach(id).unwrap().test_stop_frames();
+        }
+        let mut layout = PaneLayout::single(Some("busy-shell"), &[]);
+        let idle_pane = layout.split("p1", SplitOrientation::Row).unwrap();
+        layout.assign_session(&idle_pane, "direct-agent").unwrap();
+        let conn = core.db.get().unwrap();
+        let node =
+            runner_daemon::repo::node::create_tab(&conn, None, "", 0, &layout.serialize().unwrap())
+                .unwrap();
+        store.replace_nodes(runner_daemon::repo::node::list(&conn).unwrap(), cx);
+        let terminal = store.bridge.session("busy-shell").unwrap();
+        (node.id, idle_pane, terminal)
+    });
+    let host = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "redraw-working-spinner-test".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.apply_tab_rows(cx);
+        assert!(root.tabs.activate_session("direct-agent"));
+        root.route = AppRoute::Chat;
+        root.sync_active_chat_detail(cx);
+        root.set_chat_panel_open(true, cx);
+        root.side_panel.visibility = crate::surfaces::root::SidebarVisibilityTransition::new(true);
+        root.ensure_active_tab_attached(window, cx).unwrap();
+        root
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1440.), px(900.)));
+    // Resizing from the default test viewport into a split auto-sheet starts sheet_anim;
+    // settle it at open so only steady-state sidebar spinner behavior is measured.
+    host.update(&mut cx, |root, window, cx| {
+        root.side_panel.sheet_anim = crate::surfaces::root::SidebarVisibilityTransition::new(true);
+        window.simulate_next_frame(cx);
+        cx.notify();
+    })
+    .unwrap();
+    terminal.test_feed(1, b"ready");
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(50));
+    cx.run_until_parked();
+
+    let counts = RenderCounts::default();
+    cx.update(|cx| cx.set_global(counts.clone()));
+    // Wait for NativeRoot's startup window registration and an authoritative daemon
+    // Activity snapshot to apply and settle before injecting the test Working status,
+    // so no startup refresh can race and replace session_statuses afterward.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(10));
+        cx.run_until_parked();
+        let startup_registered = store.read_with(&cx, |store, _| {
+            store.refresh_idle()
+                && store
+                    .window_entries
+                    .iter()
+                    .any(|entry| entry.label == "redraw-working-spinner-test")
+        });
+        if startup_registered {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(
+        store.read_with(&cx, |store, _| {
+            store.refresh_idle()
+                && store
+                    .window_entries
+                    .iter()
+                    .any(|entry| entry.label == "redraw-working-spinner-test")
+        }),
+        "startup window registration did not settle"
+    );
+    store.update(&mut cx, |store, cx| {
+        store.refresh(crate::app_store::StoreRefreshKind::Activity, cx);
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(10));
+        cx.run_until_parked();
+        let snapshot_applied = store.read_with(&cx, |store, _| {
+            store.refresh_idle()
+                && store
+                    .session_statuses
+                    .get("direct-agent")
+                    .map(|status| status.observation.activity)
+                    != Some(Activity::Working)
+        });
+        if snapshot_applied {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(
+        store.read_with(&cx, |store, _| {
+            store.refresh_idle()
+                && store
+                    .session_statuses
+                    .get("direct-agent")
+                    .map(|status| status.observation.activity)
+                    != Some(Activity::Working)
+        }),
+        "authoritative daemon status snapshot did not replace seeded direct-agent status"
+    );
+    counts.0.borrow_mut().clear();
+
+    store.update(&mut cx, |store, cx| {
+        store.set_test_session_status(
+            "direct-agent",
+            AgentStatus {
+                lifecycle: Lifecycle::Running,
+                observation: AgentObservation {
+                    activity: Activity::Working,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            cx,
+        );
+    });
+    // Seed the counters with one real frame so a missing surface cannot pass as zero renders.
+    host.update(&mut cx, |_, _, cx| cx.notify()).unwrap();
+    settle(&mut cx, &store, &counts);
+    assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_some());
+    assert!(visual.debug_bounds("APP_SIDEBAR").is_some());
+    assert!(
+        visual.debug_bounds("STATUS_ROLLUP:Working").is_some(),
+        "sidebar must render a working spinner for Activity::Working sessions"
+    );
+
+    let row_key = format!("sidebar-row:{node_id}");
+    let idle_pane_key = format!("pane:{idle_pane}");
+    let initial = counts.0.borrow().clone();
+    for key in [
+        "sidebar",
+        row_key.as_str(),
+        "side-panel",
+        "pane:p1",
+        idle_pane_key.as_str(),
+        "terminal:busy-shell",
+        "terminal:direct-agent",
+    ] {
+        assert!(
+            initial.get(key).copied().unwrap_or_default() > 0,
+            "missing render counter: {key}: {initial:?}"
+        );
+    }
+
+    counts.0.borrow_mut().clear();
+    assert_eq!(
+        host.update(&mut cx, |_, window, cx| window.simulate_next_frame(cx))
+            .unwrap(),
+        0,
+        "working spinner must not schedule per-frame view callbacks"
+    );
+    for step in [
+        Duration::from_millis(50),
+        Duration::from_millis(450),
+        Duration::from_millis(900),
+        Duration::from_millis(1800),
+    ] {
+        cx.executor().advance_clock(step);
+        cx.run_until_parked();
+        assert_eq!(
+            host.update(&mut cx, |_, window, cx| window.simulate_next_frame(cx))
+                .unwrap(),
+            0,
+            "working spinner scheduled a frame callback after {step:?}"
+        );
+    }
+
+    let rendered = counts.0.borrow().clone();
+    for key in [
+        "sidebar",
+        row_key.as_str(),
+        "side-panel",
+        "pane:p1",
+        idle_pane_key.as_str(),
+        "terminal:busy-shell",
+        "terminal:direct-agent",
+    ] {
+        assert_eq!(
+            rendered.get(key).copied().unwrap_or_default(),
+            0,
+            "working spinner invalidated view {key}: {rendered:?}"
+        );
+    }
+    assert!(
+        rendered.keys().all(|key| !key.starts_with("sidebar-row:")),
+        "working spinner invalidated a sidebar row: {rendered:?}"
+    );
+    assert!(
+        visual.debug_bounds("STATUS_ROLLUP:Working").is_some(),
+        "working spinner should still be mounted on the latest frame"
+    );
+    assert_eq!(
+        store.read_with(&cx, |store, _| {
+            store
+                .session_statuses
+                .get("direct-agent")
+                .map(|status| status.observation.activity)
+        }),
+        Some(Activity::Working),
+        "direct-agent must remain Working throughout the idle measurement window"
+    );
+}

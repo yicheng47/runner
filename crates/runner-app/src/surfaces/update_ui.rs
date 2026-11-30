@@ -321,11 +321,13 @@ fn icon_glyph(path: &'static str, color: Hsla) -> impl IntoElement {
 pub(crate) fn render_update_icon(icon: UpdateIcon, animate: bool) -> AnyElement {
     match icon {
         UpdateIcon::Ring(fraction) => icon_box().child(ring(0., fraction)).into_any_element(),
-        // A rotating arc redraws every frame, so it stops while its window can't be seen.
+        // A rotating arc keeps redrawing while visible, so it stops while its window can't be seen.
         UpdateIcon::Arc if animate => icon_box()
             .with_animation(
                 "update-arc",
-                Animation::new(Duration::from_millis(1100)).repeat(),
+                Animation::new(Duration::from_millis(1100))
+                    .repeat()
+                    .with_max_fps(30.),
                 |icon, delta| icon.child(ring(delta, ARC_SWEEP)),
             )
             .into_any_element(),

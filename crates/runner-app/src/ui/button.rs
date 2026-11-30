@@ -3,9 +3,9 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    div, percentage, px, rems, svg, Animation, AnimationExt as _, AnyElement, App, BoxShadow,
-    CursorStyle, ElementId, FocusHandle, FontWeight, IntoElement, KeyDownEvent, MouseButton,
-    RenderOnce, SharedString, Transformation, Window,
+    div, px, rems, svg, AnyElement, App, BoxShadow, CursorStyle, ElementId, FocusHandle,
+    FontWeight, IntoElement, KeyDownEvent, MouseButton, RenderOnce, SharedString,
+    TimedTransformation, Transformation, Window,
 };
 
 use crate::theme;
@@ -422,18 +422,142 @@ mod tests {
         visual.run_until_parked();
         assert_eq!(presses.get(), 4);
     }
+
+    struct RecordingAssets {
+        loaded: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl gpui::AssetSource for RecordingAssets {
+        fn load(&self, path: &str) -> gpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+            let asset = crate::assets::Assets.load(path)?;
+            if asset.is_some() {
+                self.loaded.lock().unwrap().push(path.to_owned());
+            }
+            Ok(asset)
+        }
+
+        fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
+            crate::assets::Assets.list(path)
+        }
+    }
+
+    struct SpinnerHost {
+        renders: Rc<std::cell::Cell<usize>>,
+    }
+
+    impl gpui::Render for SpinnerHost {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            div()
+                .size_full()
+                .child(spinner("test-spinner", 14., theme::muted()))
+        }
+    }
+
+    #[test]
+    fn spinner_uses_scene_animation_without_rerendering_enclosing_view() {
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        let loaded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut app = gpui::TestApp::with_text_system_and_assets(
+            std::sync::Arc::new(gpui::NoopTextSystem),
+            std::sync::Arc::new(RecordingAssets {
+                loaded: loaded.clone(),
+            }),
+        );
+        let renders = Rc::new(std::cell::Cell::new(0));
+        let mut window = app.open_window({
+            let renders = renders.clone();
+            move |_, _| SpinnerHost { renders }
+        });
+        app.run_until_parked();
+        assert!(
+            loaded
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|path| path == "loader.svg"),
+            "spinner must resolve loader.svg during paint: {:?}",
+            loaded.lock().unwrap()
+        );
+        let initial_renders = renders.get();
+        assert!(initial_renders > 0);
+        assert_eq!(
+            window.update(|_, window, cx| window.simulate_next_frame(cx)),
+            0
+        );
+        assert_eq!(renders.get(), initial_renders);
+
+        for step in [
+            Duration::from_millis(50),
+            Duration::from_millis(450),
+            Duration::from_millis(900),
+            Duration::from_millis(1800),
+        ] {
+            app.advance_clock(step);
+            app.run_until_parked();
+            assert_eq!(
+                window.update(|_, window, cx| window.simulate_next_frame(cx)),
+                0
+            );
+            assert_eq!(renders.get(), initial_renders);
+        }
+    }
+
+    #[test]
+    fn spinner_stays_static_without_callbacks_under_reduce_motion() {
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        let loaded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut app = gpui::TestApp::with_text_system_and_assets(
+            std::sync::Arc::new(gpui::NoopTextSystem),
+            std::sync::Arc::new(RecordingAssets {
+                loaded: loaded.clone(),
+            }),
+        );
+        app.update(|cx| cx.set_reduce_motion(true));
+        let renders = Rc::new(std::cell::Cell::new(0));
+        let mut window = app.open_window({
+            let renders = renders.clone();
+            move |_, _| SpinnerHost { renders }
+        });
+        app.run_until_parked();
+        assert!(
+            loaded
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|path| path == "loader.svg"),
+            "spinner must resolve loader.svg during reduce-motion paint: {:?}",
+            loaded.lock().unwrap()
+        );
+        let initial_renders = renders.get();
+        assert!(initial_renders > 0);
+        assert_eq!(
+            window.update(|_, window, cx| window.simulate_next_frame(cx)),
+            0
+        );
+
+        app.advance_clock(Duration::from_millis(1800));
+        app.run_until_parked();
+        assert_eq!(
+            window.update(|_, window, cx| window.simulate_next_frame(cx)),
+            0
+        );
+        assert_eq!(renders.get(), initial_renders);
+    }
 }
 
-pub fn spinner(id: impl Into<ElementId>, size: f32, color: gpui::Hsla) -> AnyElement {
+const SPINNER_PERIOD: Duration = Duration::from_millis(900);
+const SPINNER_MAX_FPS: f32 = 30.;
+
+pub fn spinner(_id: impl Into<ElementId>, size: f32, color: gpui::Hsla) -> AnyElement {
     svg()
         .flex_none()
         .path("loader.svg")
         .size(rems(size / 16.))
         .text_color(color)
-        .with_animation(
-            id,
-            Animation::new(Duration::from_millis(900)).repeat(),
-            |icon, delta| icon.with_transformation(Transformation::rotate(percentage(delta))),
+        .with_timed_transformation(
+            TimedTransformation::rotation(SPINNER_PERIOD, Transformation::default())
+                .with_max_fps(SPINNER_MAX_FPS),
         )
         .into_any_element()
 }

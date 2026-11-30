@@ -32,6 +32,12 @@ Every paint-phase API asserts the phase in debug builds (`debug_assert_paint`, `
 
 A terminal frame therefore compiles to roughly: one background quad, a batch of merged background quads, selection quads, one large batch of glyph sprites, a path batch for box drawing, and underlines. Runner's quad merging in prepaint is about keeping those batches short.
 
+## Animations
+
+`elements/svg.rs`, `scene.rs`, and `window.rs`. For repeating SVG transforms such as `ui::button::spinner`, prefer `Svg::with_timed_transformation` with `TimedTransformation::rotation(...).with_max_fps(...)`. `Svg::paint` paints the icon once as an animated `MonochromeSprite` (`Scene::insert_animated_sprite`), and on display-link ticks where no view is dirty `Window` skips `Window::draw` entirely and calls `Window::advance_scene_animations` (`Scene::advance_animations`) to mutate sprite transforms in place before presenting — avoiding view re-renders, `CachedRegion` `Scene::replay`, and `BoundsTree::insert`. `with_max_fps` sets `scene_animation_interval` while nothing else demands a frame, while GPUI ignores that interval whenever `has_demand_besides_animation` is true so typing, scrolling, and terminal output keep full refresh rate; `Scene::replay` preserves animated sprites across cached views, and `Svg::paint` holds a static starting pose under `App::reduce_motion()`.
+
+`elements/animation.rs`. By contrast, `AnimationExt::with_animation` drives element-level animation by invalidating the owning view: with `max_fps: None` it calls `window.request_animation_frame()` every display-link tick, marking the owning view dirty and forcing a full `Window::draw` (including `Scene::replay` of every cached terminal pane) at the display's full refresh rate (120 Hz on ProMotion). Repeating `.with_animation(...)` indicators that cannot be expressed as an `Svg` transform must set `.with_max_fps(...)` (such as `30.`), which switches `AnimationElement` to a timer-driven `1 / max_fps` schedule instead of per-frame callbacks; like timed SVG transformations, `AnimationElement` holds a static pose under `App::reduce_motion()`.
+
 ## Text
 
 `text_system.rs` and `text_system/line.rs`. The steps:
