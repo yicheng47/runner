@@ -22,7 +22,7 @@
 <p align="center">
   <strong>Terminal ajanlarının birlikte çalıştığı yer.</strong>
   <br />
-  Claude Code, Codex, Antigravity CLI ve pi aynı görev üzerinde, tek bir görev akışında (mission). Her ajan gerçek bir terminalde kendi TUI'sini korur; Runner ise aralarında köprü kurar.
+  Claude Code, Codex, Antigravity CLI ve pi aynı iş üzerinde, tek bir görevde (mission). Her ajan gerçek bir terminalde kendi TUI'sini korur; Runner ise aralarında köprü kurar.
 </p>
 
 <p align="center">
@@ -83,9 +83,9 @@ Canlı terminalleri takip etmek, sohbet ve görevler başlatmak ve eşleştirilm
 
 - **Yeniden kullanılabilir ekipler** — Kaydedilmiş rolleri bir ekip içinde birleştirin, paylaşılan ekip kurallarını tanımlayın, yuva başına ajan ve model geçersiz kılmalarını ayarlayın ve ihtiyaç duyduğunuz her an aynı takımla bir görev başlatın. Ekipleri (`.crew.toml`) veya bağımsız rolleri (`.role.toml`) **Import…**, sürükle-bırak ya da CLI aracılığıyla çevrimdışı olarak dışa ve içe aktarın.
 - **Görevler ve koordinasyon** — Her görev, her ekip yuvasına canlı bir terminal ve ajanların koordine olup size sorular getirdiği paylaşılan bir akış sunar. Diğerlerine dokunmadan tek bir yuvayı durdurun, devam ettirin veya yeniden başlatın. [Mimari →](./docs/arch/arch.md)
-- **Görevler sohbetlerine geri bildirim verir** — Bir sohbetten başlatılan görev ona bağlanır ve kenar çubuğunda onun altında gruplanır; böylece ajan izlemek yerine kendi sırasını sonlandırabilir. Görev size ihtiyaç duyduğunda, başarısız olduğunda veya tamamlandığında Runner sohbete tek bir satır yazar ve ajan ne olduğunu okur. [Bağlı sohbet ve raporlar →](./docs/guide/concepts/missions.md#linked-chat-and-reports)
+- **Görevler sohbetlerine rapor verir** — Bir sohbetten başlatılan görev ona bağlanır ve kenar çubuğunda onun altında gruplanır; böylece ajan izlemek yerine kendi sırasını sonlandırabilir. Görev size ihtiyaç duyduğunda, başarısız olduğunda veya tamamlandığında Runner sohbete tek bir satır yazar ve ajan ne olduğunu okur. [Bağlı sohbet ve raporlar →](./docs/guide/concepts/missions.md#linked-chat-and-reports)
 - **Uzaktan kontrol** — Kenar çubuğundan başka bir bilgisayara geçin veya canlı terminallerini kullanmak, sohbet ve görev başlatmak ve ekibinize uçtan uca şifreleme ile yanıt vermek için iPhone'unuzdan bağlanın. Aktarım sunucusu yalnızca Çin anakarası için özel beta aşamasında olduğundan uzaktan kontrol şu anda özel betadadır; Çin anakarası dışı için Tailscale desteği geliştirilmektedir. [Beta bekleme listesine katılın →](https://runnersh.dev/beta/) · [Uzaktan erişim rehberi →](./docs/guide/guides/remote-access.md)
-- **Gerçek terminaller** — Her ajan, GPU ile çizilen bir `alacritty_terminal` ızgarası üzerinde gerçek bir PTY içinde kendi TUI'sini korur; fare raporlama, IME girişi (Pinyin dâhil), dosya yolu yapıştırma ve tıklayıp açma ile her görevin altında bir kabuk çekmecesi sunar.
+- **Gerçek terminaller** — Her ajan, GPU ile çizilen bir `libghostty-vt` ızgarası üzerinde gerçek bir PTY içinde kendi TUI'sini korur; fare raporlama, IME girişi (Pinyin dâhil), dosya yolu yapıştırma ve tıklayıp açma desteklenir, her görevin altında da bir kabuk çekmecesi bulunur.
 - **Bölünmüş sekmeler ve pencereler** — Bir sekmeyi pencerenin izin verdiği ölçüde bölün, bölmeleri sürükleyerek yeniden sıralayın, sekmeleri klasörler hâlinde gruplayın ve `⇧⌘N` veya `Ctrl+Shift+N` ile yeni pencereler açın.
 - **Ajanlarınızın yanında dosyalar** — Runner'dan ayrılmadan bir ajanın çalıştığı dizini ve git durumunu yan panelde okuyun: vurgulanmış kod, işlenmiş Markdown, `⇧⌘O` ile dosya bulucu ve terminal yollarına `⌘`-tıklama. [Dosyalar rehberi →](./docs/guide/guides/chats-and-windows.md#browse-files-in-the-side-panel)
 - <a id="runner-cli"></a>**`runner` CLI** — Ajanlarınız, betikleriniz ve terminaliniz, uygulama kapalıyken bile `runner` komutuyla sohbet başlatabilir, ekip çalıştırabilir ve görevleri takip edebilir (`--json` desteklenir). Runner, algılanan ajanların da kendisini sürebilmesi için onlar için bir beceri (skill) yükler. [CLI rehberi →](./docs/guide/guides/drive-runner-from-agents.md)
@@ -107,7 +107,7 @@ Runner işinize yarıyorsa, devam eden geliştirme ve bakımını desteklemeyi d
 - Sorular, iş akışları, hata bildirimleri ve katkı tartışmaları için [Runner Discord](https://discord.gg/6BrfZdHKNf) sunucusuna katılın.
 - Hatalar ve özellik istekleri: [GitHub Issues](https://github.com/yicheng47/runner/issues).
 - Açık kaynaklı projeleri tartışmak ve paylaşmak için bir topluluk sağladığı için [LINUX DO](https://linux.do) topluluğuna teşekkürler.
-- Kurulum yardımı, iş akışları ve geri bildirim için Runner WeChat grubuna katılmak üzere aşağıdaki QR kodunu tarayın. 2026-11-23 tarihinde güncellendi; grup QR kodlarının süresi 7 gün sonra dolar. Süresi dolmuşsa yenileyebilmem için [bir issue açın](https://github.com/yicheng47/runner/issues/new).
+- Kurulum yardımı, iş akışları ve geri bildirim için Runner WeChat grubuna katılmak üzere aşağıdaki QR kodunu tarayın. 2026-11-28 tarihinde güncellendi; grup QR kodlarının süresi 7 gün sonra dolar. Süresi dolmuşsa yenileyebilmem için [bir issue açın](https://github.com/yicheng47/runner/issues/new).
 
 <img src="assets/wechat_group_qr.png" alt="Runner 微信用户群二维码" width="200" />
 
@@ -132,7 +132,7 @@ Yeni kurulumlar **Pair coding crew** ile birlikte gelir: bir kodlayıcı gelişt
 ## Teşekkürler
 
 - **[GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui)** ve **[gpui-pre](https://github.com/longbridge/gpui-kit)** — kullanıcı arayüzü Zed'in GPU hızlandırmalı UI çerçevesinin crates.io anlık görüntüsünü kullanır. GPUI'yi geliştirip açık kaynak yaptığı için Zed ekibine ve gpui-pre'yi yayınladıkları için gpui-kit ile Jason Lee'ye (huacnlee) teşekkürler; Runner'ın terminal bölünmesi için Zed'in terminal crate'leri mimari referans oldu.
-- **[alacritty_terminal](https://github.com/alacritty/alacritty)** — her bölmenin altındaki terminal ızgarası, ayrıştırıcısı ve geri kaydırma geçmişi.
+- **[Ghostty / libghostty-vt](https://github.com/ghostty-org/ghostty)** (MIT) — her bölmenin altındaki terminal emülasyon motoru, VT ayrıştırıcısı, geri kaydırma geçmişi, seçim, arama ve girdi kodlayıcıları.
 - **[xterm.js](https://github.com/xtermjs/xterm.js)** — prosedürel kutu çizim glif tablosu MIT bildirimi altında WebGL eklentisinden uyarlanmıştır (`crates/runner-app/LICENSE.xterm`).
 - **[Windows Terminal ConPTY](https://github.com/microsoft/terminal)** — Windows derlemeleri Microsoft'un `conpty.dll` ve `OpenConsole.exe` dosyalarını MIT bildirimi altında içerir (`crates/runner-app/LICENSE.conpty`).
 - **[Catppuccin](https://github.com/catppuccin/catppuccin)** (MIT), **[Rosé Pine](https://github.com/rose-pine/rose-pine-theme)** (MIT), **[Tokyo Night](https://github.com/folke/tokyonight.nvim)** (Apache-2.0), **[Gruvbox](https://github.com/morhetz/gruvbox)** (MIT) ve **[Solarized](https://ethanschoonover.com/solarized/)** (MIT) — yerleşik uygulama ve terminal temaları (`crates/runner-app/LICENSE.themes`).
