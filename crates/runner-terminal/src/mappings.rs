@@ -88,6 +88,65 @@ pub struct MouseModifiers {
     pub control: bool,
 }
 
+/// Pointer location in both cell coordinates and zero-based, clamped session
+/// pixel coordinates (used when DEC private mode 1016 / SGR-Pixels is active).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MousePosition {
+    pub column: usize,
+    pub row: usize,
+    pub pixel_x: u32,
+    pub pixel_y: u32,
+}
+
+/// Maps a pointer offset relative to the pane content origin into zero-based
+/// session pixel coordinates clamped to `0 ..= cols * cell_w - 1` and
+/// `0 ..= rows * cell_h - 1`. When the session cell size is zero, the viewer's
+/// own device-pixel cell size stands in.
+#[allow(clippy::too_many_arguments)]
+pub fn session_pixel_position(
+    offset_x: f32,
+    offset_y: f32,
+    viewer_cell_width: f32,
+    viewer_cell_height: f32,
+    cols: usize,
+    rows: usize,
+    session_cell: crate::kitty::CellSize,
+    viewer_cell_device: crate::kitty::CellSize,
+) -> (u32, u32) {
+    let cell_w = if session_cell.width > 0 {
+        session_cell.width
+    } else {
+        viewer_cell_device.width
+    };
+    let cell_h = if session_cell.height > 0 {
+        session_cell.height
+    } else {
+        viewer_cell_device.height
+    };
+    (
+        map_axis_pixel(offset_x, viewer_cell_width, cols, cell_w),
+        map_axis_pixel(offset_y, viewer_cell_height, rows, cell_h),
+    )
+}
+
+fn map_axis_pixel(offset: f32, viewer_cell: f32, count: usize, cell_px: u16) -> u32 {
+    let max_px = (count as u64)
+        .saturating_mul(u64::from(cell_px))
+        .saturating_sub(1)
+        .min(u64::from(u32::MAX)) as u32;
+    if max_px == 0 || !offset.is_finite() || !viewer_cell.is_finite() || viewer_cell <= 0.0 {
+        return 0;
+    }
+    let scaled = (f64::from(offset) / f64::from(viewer_cell) * f64::from(cell_px)).floor();
+    if scaled <= 0.0 {
+        0
+    } else if scaled >= f64::from(max_px) {
+        max_px
+    } else {
+        scaled as u32
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MouseAction {
     Press,
@@ -484,25 +543,42 @@ fn mouse_tracking_mode(mode: TermMode) -> sys::GhosttyMouseTrackingMode {
     }
 }
 
-fn mouse_format(mode: TermMode) -> sys::GhosttyMouseFormat {
-    if mode.contains(TermMode::SGR_MOUSE) {
+fn mouse_format(mode: TermMode, sgr_pixels: bool) -> sys::GhosttyMouseFormat {
+    if sgr_pixels || mode.contains(TermMode::SGR_PIXELS_MOUSE) {
+        sys::GHOSTTY_MOUSE_FORMAT_SGR_PIXELS
+    } else if mode.contains(TermMode::SGR_MOUSE) {
         sys::GHOSTTY_MOUSE_FORMAT_SGR
     } else {
         sys::GHOSTTY_MOUSE_FORMAT_X10
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_mouse_via_vt(
     mode: TermMode,
+    sgr_pixels: bool,
     action: sys::GhosttyMouseAction,
     button: Option<sys::GhosttyMouseButton>,
-    column: usize,
-    row: usize,
+    position: MousePosition,
     modifiers: MouseModifiers,
     any_button_pressed: bool,
 ) -> Option<Vec<u8>> {
-    let screen_w = u32::try_from(column.checked_add(1)?).ok()?;
-    let screen_h = u32::try_from(row.checked_add(1)?).ok()?;
+    let format = mouse_format(mode, sgr_pixels);
+    let (screen_w, screen_h, pos_x, pos_y) = if format == sys::GHOSTTY_MOUSE_FORMAT_SGR_PIXELS {
+        (
+            position.pixel_x.checked_add(1)?,
+            position.pixel_y.checked_add(1)?,
+            position.pixel_x as f32,
+            position.pixel_y as f32,
+        )
+    } else {
+        (
+            u32::try_from(position.column.checked_add(1)?).ok()?,
+            u32::try_from(position.row.checked_add(1)?).ok()?,
+            position.column as f32,
+            position.row as f32,
+        )
+    };
     let mut mods: sys::GhosttyMods = 0;
     if modifiers.shift {
         mods |= sys::GHOSTTY_MODS_SHIFT as sys::GhosttyMods;
@@ -515,10 +591,10 @@ fn encode_mouse_via_vt(
     }
     with_mouse_encoder(|enc| {
         let _ = enc.set_tracking(mouse_tracking_mode(mode));
-        let _ = enc.set_format(mouse_format(mode));
+        let _ = enc.set_format(format);
         let _ = enc.set_size(screen_w, screen_h, 1, 1);
         let _ = enc.set_any_button_pressed(any_button_pressed);
-        enc.encode(action, button, mods, column as f32, row as f32)
+        enc.encode(action, button, mods, pos_x, pos_y)
     })?
     .ok()
 }
@@ -537,6 +613,27 @@ pub fn encode_scroll(
     column: usize,
     row: usize,
 ) -> Option<Vec<u8>> {
+    encode_scroll_at(
+        mode,
+        mode.contains(TermMode::SGR_PIXELS_MOUSE),
+        delta_lines,
+        bypass_reporting,
+        MousePosition {
+            column,
+            row,
+            pixel_x: 0,
+            pixel_y: 0,
+        },
+    )
+}
+
+pub fn encode_scroll_at(
+    mode: crate::TerminalModeFlags,
+    sgr_pixels: bool,
+    delta_lines: i32,
+    bypass_reporting: bool,
+    position: MousePosition,
+) -> Option<Vec<u8>> {
     if delta_lines == 0 || bypass_reporting {
         return None;
     }
@@ -550,10 +647,10 @@ pub fn encode_scroll(
         };
         let single = encode_mouse_via_vt(
             mode,
+            sgr_pixels,
             sys::GHOSTTY_MOUSE_ACTION_PRESS,
             Some(button),
-            column,
-            row,
+            position,
             MouseModifiers::default(),
             false,
         )
@@ -576,12 +673,35 @@ pub fn encode_mouse_press(
     modifiers: MouseModifiers,
     bypass_reporting: bool,
 ) -> Option<Vec<u8>> {
+    encode_mouse_press_at(
+        mode,
+        mode.contains(TermMode::SGR_PIXELS_MOUSE),
+        button,
+        MousePosition {
+            column,
+            row,
+            pixel_x: 0,
+            pixel_y: 0,
+        },
+        modifiers,
+        bypass_reporting,
+    )
+}
+
+pub fn encode_mouse_press_at(
+    mode: crate::TerminalModeFlags,
+    sgr_pixels: bool,
+    button: MouseButton,
+    position: MousePosition,
+    modifiers: MouseModifiers,
+    bypass_reporting: bool,
+) -> Option<Vec<u8>> {
     encode_mouse(
         mode,
+        sgr_pixels,
         MouseAction::Press,
-        button,
-        column,
-        row,
+        Some(button),
+        position,
         modifiers,
         bypass_reporting,
     )
@@ -595,12 +715,35 @@ pub fn encode_mouse_release(
     modifiers: MouseModifiers,
     bypass_reporting: bool,
 ) -> Option<Vec<u8>> {
+    encode_mouse_release_at(
+        mode,
+        mode.contains(TermMode::SGR_PIXELS_MOUSE),
+        button,
+        MousePosition {
+            column,
+            row,
+            pixel_x: 0,
+            pixel_y: 0,
+        },
+        modifiers,
+        bypass_reporting,
+    )
+}
+
+pub fn encode_mouse_release_at(
+    mode: crate::TerminalModeFlags,
+    sgr_pixels: bool,
+    button: MouseButton,
+    position: MousePosition,
+    modifiers: MouseModifiers,
+    bypass_reporting: bool,
+) -> Option<Vec<u8>> {
     encode_mouse(
         mode,
+        sgr_pixels,
         MouseAction::Release,
-        button,
-        column,
-        row,
+        Some(button),
+        position,
         modifiers,
         bypass_reporting,
     )
@@ -614,12 +757,35 @@ pub fn encode_mouse_motion(
     modifiers: MouseModifiers,
     bypass_reporting: bool,
 ) -> Option<Vec<u8>> {
+    encode_mouse_motion_at(
+        mode,
+        mode.contains(TermMode::SGR_PIXELS_MOUSE),
+        Some(button),
+        MousePosition {
+            column,
+            row,
+            pixel_x: 0,
+            pixel_y: 0,
+        },
+        modifiers,
+        bypass_reporting,
+    )
+}
+
+pub fn encode_mouse_motion_at(
+    mode: crate::TerminalModeFlags,
+    sgr_pixels: bool,
+    button: Option<MouseButton>,
+    position: MousePosition,
+    modifiers: MouseModifiers,
+    bypass_reporting: bool,
+) -> Option<Vec<u8>> {
     encode_mouse(
         mode,
+        sgr_pixels,
         MouseAction::Motion,
         button,
-        column,
-        row,
+        position,
         modifiers,
         bypass_reporting,
     )
@@ -627,39 +793,43 @@ pub fn encode_mouse_motion(
 
 fn encode_mouse(
     mode: crate::TerminalModeFlags,
+    sgr_pixels: bool,
     action: MouseAction,
-    button: MouseButton,
-    column: usize,
-    row: usize,
+    button: Option<MouseButton>,
+    position: MousePosition,
     modifiers: MouseModifiers,
     bypass_reporting: bool,
 ) -> Option<Vec<u8>> {
     if bypass_reporting || !mode.intersects(TermMode::MOUSE_MODE) {
         return None;
     }
-    if action == MouseAction::Motion
-        && !mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION)
-    {
-        return None;
+    if action == MouseAction::Motion {
+        if button.is_some() {
+            if !mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) {
+                return None;
+            }
+        } else if !mode.contains(TermMode::MOUSE_MOTION) {
+            return None;
+        }
     }
     let raw_action = match action {
         MouseAction::Press => sys::GHOSTTY_MOUSE_ACTION_PRESS,
         MouseAction::Release => sys::GHOSTTY_MOUSE_ACTION_RELEASE,
         MouseAction::Motion => sys::GHOSTTY_MOUSE_ACTION_MOTION,
     };
-    let raw_button = match button {
+    let raw_button = button.map(|b| match b {
         MouseButton::Left => sys::GHOSTTY_MOUSE_BUTTON_LEFT,
         MouseButton::Middle => sys::GHOSTTY_MOUSE_BUTTON_MIDDLE,
         MouseButton::Right => sys::GHOSTTY_MOUSE_BUTTON_RIGHT,
-    };
+    });
     let bytes = encode_mouse_via_vt(
         mode,
+        sgr_pixels,
         raw_action,
-        Some(raw_button),
-        column,
-        row,
+        raw_button,
+        position,
         modifiers,
-        action == MouseAction::Motion,
+        action == MouseAction::Motion && button.is_some(),
     )?;
     if bytes.is_empty() {
         None
@@ -1506,6 +1676,174 @@ mod tests {
         assert_eq!(
             encode_key("f20", true, false, false, None, kitty),
             Some(b"\x1b[34;5~".to_vec())
+        );
+    }
+
+    #[test]
+    fn sgr_pixels_reports_zero_based_clamped_coordinates_and_unpressed_hover_only_in_1003() {
+        use super::{
+            encode_mouse_motion_at, encode_mouse_press_at, encode_mouse_release_at,
+            encode_scroll_at, session_pixel_position, MousePosition,
+        };
+        let session_cell = crate::kitty::CellSize::new(16, 32);
+        let viewer_cell = crate::kitty::CellSize::new(8, 16);
+
+        // Origin maps to 0, 0; negative clamps to 0; past pane clamps to cols*cw-1, rows*ch-1.
+        assert_eq!(
+            session_pixel_position(0.0, 0.0, 8.0, 16.0, 10, 5, session_cell, viewer_cell),
+            (0, 0)
+        );
+        assert_eq!(
+            session_pixel_position(-10.0, -5.0, 8.0, 16.0, 10, 5, session_cell, viewer_cell),
+            (0, 0)
+        );
+        assert_eq!(
+            session_pixel_position(12.0, 24.0, 8.0, 16.0, 10, 5, session_cell, viewer_cell),
+            (24, 48)
+        );
+        assert_eq!(
+            session_pixel_position(999.0, 999.0, 8.0, 16.0, 10, 5, session_cell, viewer_cell),
+            (159, 159)
+        );
+        // Zero session cell falls back to viewer device cell size.
+        assert_eq!(
+            session_pixel_position(
+                12.0,
+                24.0,
+                8.0,
+                16.0,
+                10,
+                5,
+                crate::kitty::CellSize::ZERO,
+                viewer_cell
+            ),
+            (12, 24)
+        );
+
+        let pos = MousePosition {
+            column: 2,
+            row: 3,
+            pixel_x: 0,
+            pixel_y: 0,
+        };
+        let pos_mid = MousePosition {
+            column: 2,
+            row: 3,
+            pixel_x: 24,
+            pixel_y: 48,
+        };
+        let sgr_any = TermMode::MOUSE_MOTION | TermMode::SGR_MOUSE | TermMode::SGR_PIXELS_MOUSE;
+        assert_eq!(
+            encode_mouse_press_at(
+                sgr_any,
+                true,
+                MouseButton::Left,
+                pos,
+                MouseModifiers::default(),
+                false
+            ),
+            Some(b"\x1b[<0;0;0M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_release_at(
+                sgr_any,
+                true,
+                MouseButton::Left,
+                pos_mid,
+                MouseModifiers::default(),
+                false
+            ),
+            Some(b"\x1b[<0;24;48m".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_motion_at(
+                sgr_any,
+                true,
+                Some(MouseButton::Left),
+                pos_mid,
+                MouseModifiers::default(),
+                false
+            ),
+            Some(b"\x1b[<32;24;48M".to_vec())
+        );
+        assert_eq!(
+            encode_scroll_at(sgr_any, true, 1, false, pos_mid),
+            Some(b"\x1b[<64;24;48M".to_vec())
+        );
+
+        // Unpressed hover emitted ONLY under mode 1003 (MOUSE_MOTION), not 1000 or 1002.
+        assert_eq!(
+            encode_mouse_motion_at(
+                sgr_any,
+                true,
+                None,
+                pos_mid,
+                MouseModifiers::default(),
+                false
+            ),
+            Some(b"\x1b[<35;24;48M".to_vec())
+        );
+        let sgr_drag_only = TermMode::MOUSE_DRAG | TermMode::SGR_MOUSE | TermMode::SGR_PIXELS_MOUSE;
+        assert_eq!(
+            encode_mouse_motion_at(
+                sgr_drag_only,
+                true,
+                None,
+                pos_mid,
+                MouseModifiers::default(),
+                false
+            ),
+            None
+        );
+        let sgr_report_only =
+            TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE | TermMode::SGR_PIXELS_MOUSE;
+        assert_eq!(
+            encode_mouse_motion_at(
+                sgr_report_only,
+                true,
+                None,
+                pos_mid,
+                MouseModifiers::default(),
+                false
+            ),
+            None
+        );
+
+        // Without 1016, SGR (1006) stays 1-based cell coordinates and X10 stays unchanged.
+        let sgr_cell = TermMode::MOUSE_MOTION | TermMode::SGR_MOUSE;
+        assert_eq!(
+            encode_mouse_press_at(
+                sgr_cell,
+                false,
+                MouseButton::Left,
+                pos_mid,
+                MouseModifiers::default(),
+                false
+            ),
+            Some(b"\x1b[<0;3;4M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_motion_at(
+                sgr_cell,
+                false,
+                None,
+                pos_mid,
+                MouseModifiers::default(),
+                false
+            ),
+            Some(b"\x1b[<35;3;4M".to_vec())
+        );
+        let x10 = TermMode::MOUSE_REPORT_CLICK;
+        assert_eq!(
+            encode_mouse_press_at(
+                x10,
+                false,
+                MouseButton::Left,
+                pos_mid,
+                MouseModifiers::default(),
+                false
+            ),
+            Some(vec![0x1b, b'[', b'M', 32, 35, 36])
         );
     }
 }

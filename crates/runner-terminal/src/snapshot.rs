@@ -144,8 +144,86 @@ pub(crate) fn serialize_vt_with_history(
     try_serialize_vt_with_history(term, unfinished, history).unwrap_or_default()
 }
 
-pub(crate) fn encode_binary(term: &vt::Terminal) -> vt::Result<Vec<u8>> {
-    term.encode_snapshot()
+/// Snapshots above this size spill to a private `0600` temp file so `runnerd`
+/// does not hold a duplicate 300+ MB heap buffer while slow clients drain.
+const SNAPSHOT_SPILL_THRESHOLD: usize = 4 * 1024 * 1024;
+enum SpillSink {
+    Memory(Vec<u8>),
+    File(std::fs::File),
+}
+
+struct SpillSnapshotWriter {
+    sink: SpillSink,
+    threshold: usize,
+}
+
+impl SpillSnapshotWriter {
+    fn new(threshold: usize) -> Self {
+        Self {
+            sink: SpillSink::Memory(Vec::new()),
+            threshold,
+        }
+    }
+
+    fn finish(
+        self,
+    ) -> std::io::Result<(
+        Vec<u8>,
+        Option<runner_core::protocol::terminal::SnapshotStream>,
+    )> {
+        use std::io::Seek as _;
+        match self.sink {
+            SpillSink::Memory(bytes) => Ok((bytes, None)),
+            SpillSink::File(mut file) => {
+                file.seek(std::io::SeekFrom::Start(0))?;
+                let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+                Ok((
+                    Vec::new(),
+                    Some(runner_core::protocol::terminal::SnapshotStream::from_reader(reader)),
+                ))
+            }
+        }
+    }
+}
+
+impl std::io::Write for SpillSnapshotWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        match &mut self.sink {
+            SpillSink::Memory(buf) => {
+                if buf.len().saturating_add(data.len()) > self.threshold {
+                    // Anonymous OS-backed tempfile: unlinked (`0600`) on Unix and
+                    // `FILE_FLAG_DELETE_ON_CLOSE` on Windows from creation so I/O
+                    // errors or abrupt exit cannot leak snapshots on disk.
+                    let mut file = tempfile::tempfile()?;
+                    file.write_all(buf)?;
+                    file.write_all(data)?;
+                    self.sink = SpillSink::File(file);
+                } else {
+                    buf.extend_from_slice(data);
+                }
+                Ok(data.len())
+            }
+            SpillSink::File(file) => {
+                file.write_all(data)?;
+                Ok(data.len())
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn encode_binary_streaming(
+    term: &vt::Terminal,
+) -> vt::Result<(
+    Vec<u8>,
+    Option<runner_core::protocol::terminal::SnapshotStream>,
+)> {
+    let mut writer = SpillSnapshotWriter::new(SNAPSHOT_SPILL_THRESHOLD);
+    term.encode_snapshot_to_writer(&mut writer)?;
+    writer.finish().map_err(|_| vt::VtError::InvalidValue)
 }
 
 /// Inspect complete terminal state from a live `vt::Terminal` by reading its

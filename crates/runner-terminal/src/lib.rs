@@ -5,6 +5,7 @@
 pub mod delivery_probe;
 pub mod fixtures;
 pub mod input_state;
+pub mod kitty;
 pub mod mappings;
 pub mod palette;
 pub mod program_status;
@@ -24,3 +25,4 @@ pub use types::{
     GridPoint, Hyperlink, Line, RenderCursor, SelectionKind, SelectionRange, Side,
     TerminalModeFlags, ViewportPoint,
 };
+pub use vt::{KittyImageFormat, KittyImagePixels, RenderImagePlacement, RenderKittyPlacementKind};

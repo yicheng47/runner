@@ -570,6 +570,7 @@ pub const type_decls = [_]TypeDecl{
     .initOpaque("GhosttyKeyEvent"),
     .initHandle("GhosttyKittyGraphics", kitty_graphics.KittyGraphics),
     .initOpaque("GhosttyKittyGraphicsImage"),
+    .initHandle("GhosttyKittyGraphicsImageIterator", kitty_graphics.ImageIterator),
     .initHandle("GhosttyKittyGraphicsPlacementIterator", kitty_graphics.PlacementIterator),
     .initOpaque("GhosttyMouseEncoder"),
     .initOpaque("GhosttyMouseEvent"),

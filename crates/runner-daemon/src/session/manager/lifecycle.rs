@@ -286,8 +286,8 @@ impl SessionManager {
                 workers = if retain_terminal {
                     state.finish_companion_terminals();
                     state.terminal_input = None;
-                    for (_, queue) in state.subscribers.drain(..) {
-                        queue.close();
+                    for sub in state.subscribers.drain(..) {
+                        sub.queue.close();
                     }
                     state.terminal_input_worker.take().into_iter().collect()
                 } else {

@@ -1885,6 +1885,8 @@ pub(crate) mod tests {
             seq: 2,
             cols: 8,
             rows: 3,
+            cell_width: 0,
+            cell_height: 0,
             controller: TerminalController::Desktop,
         })
         .unwrap();

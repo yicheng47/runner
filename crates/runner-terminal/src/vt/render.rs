@@ -55,12 +55,41 @@ pub(crate) struct RenderRow {
     pub(crate) cells: Vec<RenderCell>,
 }
 
-/// Reusable render-state handle with pre-allocated row and cell iterators so
-/// viewport updates do not allocate iterator handles per frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RenderKittyPlacementKind {
+    Virtual,
+    Relative,
+    Fixed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RenderImagePlacement {
+    pub image_id: u32,
+    pub image_generation: u64,
+    pub placement_id: u32,
+    pub kind: RenderKittyPlacementKind,
+    pub z: i32,
+    pub viewport_col: i32,
+    pub viewport_row: i32,
+    pub grid_cols: u32,
+    pub grid_rows: u32,
+    pub cell_offset_x: u32,
+    pub cell_offset_y: u32,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+    pub source_x: u32,
+    pub source_y: u32,
+    pub source_width: u32,
+    pub source_height: u32,
+}
+
+/// Reusable render-state handle with pre-allocated row, cell, and image
+/// iterators so viewport updates do not allocate iterator handles per frame.
 pub(crate) struct RenderState {
     raw: sys::GhosttyRenderState,
     row_iter: sys::GhosttyRenderStateRowIterator,
     row_cells: sys::GhosttyRenderStateRowCells,
+    image_iter: sys::GhosttyRenderStateImageIterator,
     #[cfg(test)]
     update_count: usize,
     _not_send_sync: PhantomData<*mut ()>,
@@ -87,10 +116,22 @@ impl RenderState {
             }
             return Err(err);
         }
+        let mut image_iter: sys::GhosttyRenderStateImageIterator = ptr::null_mut();
+        if let Err(err) = check(unsafe {
+            sys::ghostty_render_state_image_iterator_new(ptr::null(), &mut image_iter)
+        }) {
+            unsafe {
+                sys::ghostty_render_state_row_cells_free(row_cells);
+                sys::ghostty_render_state_row_iterator_free(row_iter);
+                sys::ghostty_render_state_free(raw);
+            }
+            return Err(err);
+        }
         Ok(Self {
             raw,
             row_iter,
             row_cells,
+            image_iter,
             #[cfg(test)]
             update_count: 0,
             _not_send_sync: PhantomData,
@@ -389,11 +430,183 @@ impl RenderState {
         }
         Ok(out)
     }
+
+    pub(crate) fn image_placements_generation(&self) -> u64 {
+        let mut generation: u64 = 0;
+        unsafe {
+            sys::ghostty_render_state_get(
+                self.raw,
+                sys::GHOSTTY_RENDER_STATE_DATA_IMAGE_PLACEMENTS_GENERATION,
+                (&raw mut generation).cast(),
+            );
+        }
+        generation
+    }
+
+    pub(crate) fn collect_image_placements(&mut self) -> Result<Vec<RenderImagePlacement>> {
+        check(unsafe {
+            sys::ghostty_render_state_get(
+                self.raw,
+                sys::GHOSTTY_RENDER_STATE_DATA_IMAGE_ITERATOR,
+                (&raw mut self.image_iter).cast(),
+            )
+        })?;
+        let mut out = Vec::new();
+        while unsafe { sys::ghostty_render_state_image_iterator_next(self.image_iter) } {
+            let mut protocol: sys::GhosttyImageProtocol = sys::GHOSTTY_IMAGE_PROTOCOL_KITTY;
+            if unsafe {
+                sys::ghostty_render_state_image_get(
+                    self.image_iter,
+                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_PROTOCOL,
+                    (&raw mut protocol).cast(),
+                )
+            } != sys::GHOSTTY_SUCCESS
+                || protocol != sys::GHOSTTY_IMAGE_PROTOCOL_KITTY
+            {
+                continue;
+            }
+            let mut image_id: u32 = 0;
+            let mut image_generation: u64 = 0;
+            let mut placement_id: u32 = 0;
+            let mut kitty_kind: sys::GhosttyRenderStateKittyPlacementKind =
+                sys::GHOSTTY_RENDER_STATE_KITTY_PLACEMENT_KIND_FIXED;
+            let mut z: i32 = 0;
+            let mut viewport_col: i32 = 0;
+            let mut viewport_row: i32 = 0;
+            let mut grid_cols: u32 = 0;
+            let mut grid_rows: u32 = 0;
+            let mut cell_offset_x: u32 = 0;
+            let mut cell_offset_y: u32 = 0;
+            let mut pixel_width: u32 = 0;
+            let mut pixel_height: u32 = 0;
+            let mut source_x: u32 = 0;
+            let mut source_y: u32 = 0;
+            let mut source_width: u32 = 0;
+            let mut source_height: u32 = 0;
+            unsafe {
+                sys::ghostty_render_state_image_get(
+                    self.image_iter,
+                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_ID,
+                    (&raw mut image_id).cast(),
+                );
+                sys::ghostty_render_state_image_get(
+                    self.image_iter,
+                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_GENERATION,
+                    (&raw mut image_generation).cast(),
+                );
+                sys::ghostty_render_state_image_get(
+                    self.image_iter,
+                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_KITTY_PLACEMENT_ID,
+                    (&raw mut placement_id).cast(),
+                );
+                sys::ghostty_render_state_image_get(
+                    self.image_iter,
+                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_KITTY_KIND,
+                    (&raw mut kitty_kind).cast(),
+                );
+                sys::ghostty_render_state_image_get(
+                    self.image_iter,
+                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_Z,
+                    (&raw mut z).cast(),
+                );
+                sys::ghostty_render_state_image_get(
+                    self.image_iter,
+                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_VIEWPORT_COL,
+                    (&raw mut viewport_col).cast(),
+                );
+                sys::ghostty_render_state_image_get(
+                    self.image_iter,
+                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_VIEWPORT_ROW,
+                    (&raw mut viewport_row).cast(),
+                );
+                sys::ghostty_render_state_image_get(
+                    self.image_iter,
+                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_GRID_COLS,
+                    (&raw mut grid_cols).cast(),
+                );
+                sys::ghostty_render_state_image_get(
+                    self.image_iter,
+                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_GRID_ROWS,
+                    (&raw mut grid_rows).cast(),
+                );
+                sys::ghostty_render_state_image_get(
+                    self.image_iter,
+                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_CELL_OFFSET_X,
+                    (&raw mut cell_offset_x).cast(),
+                );
+                sys::ghostty_render_state_image_get(
+                    self.image_iter,
+                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_CELL_OFFSET_Y,
+                    (&raw mut cell_offset_y).cast(),
+                );
+                sys::ghostty_render_state_image_get(
+                    self.image_iter,
+                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_PIXEL_WIDTH,
+                    (&raw mut pixel_width).cast(),
+                );
+                sys::ghostty_render_state_image_get(
+                    self.image_iter,
+                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_PIXEL_HEIGHT,
+                    (&raw mut pixel_height).cast(),
+                );
+                sys::ghostty_render_state_image_get(
+                    self.image_iter,
+                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_X,
+                    (&raw mut source_x).cast(),
+                );
+                sys::ghostty_render_state_image_get(
+                    self.image_iter,
+                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_Y,
+                    (&raw mut source_y).cast(),
+                );
+                sys::ghostty_render_state_image_get(
+                    self.image_iter,
+                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_WIDTH,
+                    (&raw mut source_width).cast(),
+                );
+                sys::ghostty_render_state_image_get(
+                    self.image_iter,
+                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_HEIGHT,
+                    (&raw mut source_height).cast(),
+                );
+            }
+            let kind = match kitty_kind {
+                sys::GHOSTTY_RENDER_STATE_KITTY_PLACEMENT_KIND_VIRTUAL => {
+                    RenderKittyPlacementKind::Virtual
+                }
+                sys::GHOSTTY_RENDER_STATE_KITTY_PLACEMENT_KIND_RELATIVE => {
+                    RenderKittyPlacementKind::Relative
+                }
+                _ => RenderKittyPlacementKind::Fixed,
+            };
+            out.push(RenderImagePlacement {
+                image_id,
+                image_generation,
+                placement_id,
+                kind,
+                z,
+                viewport_col,
+                viewport_row,
+                grid_cols,
+                grid_rows,
+                cell_offset_x,
+                cell_offset_y,
+                pixel_width,
+                pixel_height,
+                source_x,
+                source_y,
+                source_width,
+                source_height,
+            });
+        }
+        Ok(out)
+    }
 }
 
 impl Drop for RenderState {
     fn drop(&mut self) {
         unsafe {
+            sys::ghostty_render_state_image_iterator_free(self.image_iter);
             sys::ghostty_render_state_row_cells_free(self.row_cells);
             sys::ghostty_render_state_row_iterator_free(self.row_iter);
             sys::ghostty_render_state_free(self.raw);

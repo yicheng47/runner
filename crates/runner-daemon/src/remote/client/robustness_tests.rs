@@ -44,7 +44,7 @@ async fn live_route_needs_no_secrets_or_directory_even_when_both_fail() {
     let terminal = fixture.client.attach(terminal_config()).await.unwrap();
     fixture
         .client
-        .viewport("2".into(), "session".into(), 90, 30, true)
+        .viewport("2".into(), "session".into(), 90, 30, 0, 0, true)
         .await
         .unwrap();
     let request = c::ClientMessage::decode(
@@ -192,7 +192,7 @@ async fn stalled_writes_keep_more_than_thirty_two_inputs_in_order_and_report_ech
     fixture.core.streams.lock().unwrap()[0]
         .send(TerminalFrame::Output {
             seq: 1,
-            bytes: b"before".to_vec(),
+            bytes: b"before".to_vec().into(),
         })
         .unwrap();
     let attachment = receive_terminal(attachment).await.0;
@@ -228,7 +228,7 @@ async fn stalled_writes_keep_more_than_thirty_two_inputs_in_order_and_report_ech
     fixture.core.streams.lock().unwrap()[0]
         .send(TerminalFrame::Output {
             seq: 2,
-            bytes: b"echo".to_vec(),
+            bytes: b"echo".to_vec().into(),
         })
         .unwrap();
     let attachment = receive_terminal(attachment).await.0;

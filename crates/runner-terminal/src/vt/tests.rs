@@ -1016,3 +1016,128 @@ fn tab_selection_expands_to_spaces_and_preserves_soft_wraps() {
     assert!(!selected.contains('\n'));
     assert!(!selected.contains('\t'));
 }
+
+#[test]
+fn patch5_kitty_getters_are_read_only_and_streaming_snapshot_round_trips_both_screens_and_animations(
+) {
+    let mut term = Terminal::new(&TerminalConfig {
+        cols: 40,
+        rows: 12,
+        cell_size_px: (10, 20),
+        kitty_image_storage_limit: crate::kitty::KITTY_PER_SCREEN_LIMIT,
+        kitty_image_medium_file: true,
+        kitty_image_medium_temp_dir: Some(std::env::temp_dir()),
+        kitty_image_medium_shared_mem: cfg!(unix),
+        ..TerminalConfig::default()
+    })
+    .unwrap();
+
+    // Push a title stack entry + transmit image on primary screen with image number I=77 + frame 2.
+    term.vt_write(b"\x1b]0;PrimaryTitle\x07\x1b[22;0t\x1b]0;TopTitle\x07");
+    let red = STANDARD.encode([255u8, 0, 0, 255]);
+    let blue = STANDARD.encode([0u8, 0, 255, 255]);
+    term.vt_write(format!("\x1b_Ga=T,f=32,s=1,v=1,I=77,c=2,r=2,q=2;{red}\x1b\\").as_bytes());
+    let primary_img = term
+        .kitty_image_by_id_or_number(0, 77)
+        .expect("I=77 resolves via Patch #5");
+    assert_eq!(primary_img.number, 77);
+    assert!(primary_img.id > 0);
+    term.vt_write(
+        format!(
+            "\x1b_Ga=f,f=32,s=1,v=1,i={},z=35,q=2;{blue}\x1b\\\x1b_Ga=a,i={},r=1,z=25,q=2\x1b\\\x1b_Ga=a,i={},s=3,q=2\x1b\\",
+            primary_img.id, primary_img.id, primary_img.id
+        )
+        .as_bytes(),
+    );
+
+    // Patch #5 read-only invariant: reading iterator, I=, total_bytes, and non-current frame
+    // pixels/gaps must not mutate storage generation.
+    let gen_before = term.kitty_graphics_generation();
+    let images = term.kitty_graphics_images();
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].id, primary_img.id);
+    assert_eq!(images[0].number, 77);
+    assert_eq!(images[0].frame_count, 2);
+    assert_eq!(images[0].current_frame, 1);
+    assert!(term.kitty_graphics_total_bytes() >= 8);
+    assert!(!term.kitty_graphics_has_loading());
+    assert_eq!(
+        term.kitty_image_frame_pixels(primary_img.id, 2),
+        Some(vec![0, 0, 255, 255])
+    );
+    assert_eq!(term.kitty_image_frame_gap_ms(primary_img.id, 1), Some(25));
+    assert_eq!(term.kitty_image_frame_gap_ms(primary_img.id, 2), Some(35));
+    assert_eq!(
+        term.kitty_graphics_generation(),
+        gen_before,
+        "Patch #5 getters must remain strictly read-only"
+    );
+
+    // Switch to alternate screen and transmit a second image there.
+    let green = STANDARD.encode([0u8, 255, 0, 255]);
+    term.vt_write(
+        format!("\x1b[?1049h\x1b_Ga=T,f=32,s=1,v=1,i=5,c=1,r=1,q=2;{green}\x1b\\").as_bytes(),
+    );
+    assert_eq!(term.kitty_graphics_images().len(), 1);
+    assert_eq!(term.kitty_graphics_images()[0].id, 5);
+
+    // Stream-encode via GhosttyWriter (verify NO trailing "RNTS" footer bytes).
+    let mut encoded = Vec::new();
+    term.encode_snapshot_to_writer(&mut encoded).unwrap();
+    assert!(
+        !encoded.ends_with(b"RNTS"),
+        "streamed binary snapshot must not carry a trailing RNTS footer"
+    );
+    let saved_title_stack = term.title_stack().to_vec();
+    assert_eq!(saved_title_stack, vec![Some("PrimaryTitle".to_owned())]);
+
+    // Stream-decode via GhosttyReader with cell_size_px applied after decode.
+    let restore_cfg = TerminalConfig {
+        cols: 40,
+        rows: 12,
+        cell_size_px: (10, 20),
+        kitty_image_storage_limit: crate::kitty::MIRROR_KITTY_PER_SCREEN_LIMIT,
+        kitty_image_medium_file: true,
+        ..TerminalConfig::default()
+    };
+    let mut restored = Terminal::decode_snapshot_reader(
+        std::io::Cursor::new(encoded),
+        SnapshotDecodeOptions {
+            max_continuation_bytes: DEFAULT_CONTINUATION_MAX_BYTES,
+            retain_continuation: true,
+            compress_history: true,
+            kitty_image_storage_limit: crate::kitty::MIRROR_KITTY_PER_SCREEN_LIMIT,
+        },
+        &restore_cfg,
+        saved_title_stack.clone(),
+    )
+    .unwrap();
+
+    assert_eq!(restored.cell_size_px(), (10, 20));
+    assert_eq!(restored.title_stack(), saved_title_stack.as_slice());
+    assert_eq!(restored.active_screen(), ActiveScreen::Alternate);
+    assert_eq!(
+        restored.kitty_image_pixels(5).map(|p| p.data),
+        Some(vec![0, 255, 0, 255])
+    );
+
+    // Leave alternate screen: primary screen's image, frame 2, gaps, and placements survive!
+    restored.vt_write(b"\x1b[?1049l");
+    let restored_primary = restored
+        .kitty_image_by_id_or_number(primary_img.id, 0)
+        .expect("primary image survives alternate-screen snapshot round-trip");
+    assert_eq!(restored_primary.frame_count, 2);
+    assert_eq!(
+        restored.kitty_image_frame_pixels(primary_img.id, 2),
+        Some(vec![0, 0, 255, 255])
+    );
+    assert_eq!(
+        restored.kitty_image_frame_gap_ms(primary_img.id, 2),
+        Some(35)
+    );
+    let mut rs = RenderState::new().unwrap();
+    rs.update(&restored).unwrap();
+    let placements = rs.collect_image_placements().unwrap();
+    assert_eq!(placements.len(), 1);
+    assert_eq!(placements[0].image_id, primary_img.id);
+}

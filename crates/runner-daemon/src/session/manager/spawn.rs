@@ -21,12 +21,16 @@ impl SessionManager {
     /// any live session until the process exits.
     pub fn spawn_unlisted(
         self: &Arc<Self>,
-        spec: SpawnSpec,
+        mut spec: SpawnSpec,
         pool: &DbPool,
         events: Arc<dyn SessionEvents>,
     ) -> Result<std::sync::mpsc::Receiver<Option<i32>>> {
         let session_id = spec.session_id.clone();
         let initial_size = spec.initial_size;
+        if spec.initial_cell_size.is_none() {
+            spec.initial_cell_size = self.last_desktop_cell_size();
+        }
+        let initial_cell_size = spec.initial_cell_size;
         let spawning = self.shutdown.read().unwrap();
         if *spawning {
             return Err(Error::msg("runnerd is stopping"));
@@ -50,6 +54,7 @@ impl SessionManager {
             },
             None,
             initial_size,
+            initial_cell_size,
             pool,
             &events,
         );
