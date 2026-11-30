@@ -18,7 +18,19 @@ concurrency:
 
 jobs:
   rust:
-    name: Rust / macOS
+    name: Rust / macOS (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: checks
+            kind: checks
+          - label: "1/2"
+            kind: test
+            shard: 1
+          - label: "2/2"
+            kind: test
+            shard: 2
     runs-on: macos-15
     timeout-minutes: 60
     env:
@@ -32,6 +44,7 @@ jobs:
         run: rustup show active-toolchain
 
       - name: Install nextest
+        if: matrix.kind == 'test'
         run: |
           mkdir -p "${CARGO_HOME:-$HOME/.cargo}/bin"
           curl -LsSf https://get.nexte.st/0.9.148/mac | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
@@ -55,9 +68,10 @@ jobs:
         with:
           key: ${{ steps.cache-key.outputs.hash }}
           cache-on-failure: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
 
       - name: Check formatting
+        if: matrix.kind == 'checks'
         run: cargo fmt --all --check
 
       - name: Install Metal toolchain
@@ -81,35 +95,55 @@ jobs:
           python3 script/fetch-libghostty-vt-deps.py --output "$deps_dir"
           echo "LIBGHOSTTY_VT_ZIG_SYSTEM_DIR=$deps_dir" >> "$GITHUB_ENV"
 
+      - name: Clippy
+        if: matrix.kind == 'checks'
+        run: cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings
+
+      - name: Clippy with updater
+        if: matrix.kind == 'checks'
+        run: cargo clippy --locked -p runner-app --features updater --all-targets --profile ci -- -D warnings
+
+      - name: Test
+        if: matrix.kind == 'test'
+        run: cargo nextest run --locked --workspace --no-fail-fast --profile ci --cargo-profile ci --partition hash:${{ matrix.shard }}/2 --timings
+
       - name: Build and test ghostty-vt-sys
+        if: matrix.shard == 1
         run: |
           cargo nextest run --locked -p ghostty-vt-sys --profile ci --cargo-profile ci
           find target/ci/build/ghostty-vt-sys-*/out/lib -type f -exec ls -lh {} \;
 
-      - name: Clippy
-        run: cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings
-
-      - name: Clippy with updater
-        run: cargo clippy --locked -p runner-app --features updater --all-targets --profile ci -- -D warnings
-
-      - name: Test
-        run: cargo nextest run --locked --workspace --no-fail-fast --profile ci --cargo-profile ci --timings
-
       - name: Check generated CLI reference
+        if: matrix.shard == 1
         run: |
           python3 script/generate-cli-reference.py --runner target/ci/runner-agent-cli --check
 
       - name: Verify lockfile is committed
+        if: matrix.kind == 'checks' || matrix.shard == 1
         run: git diff --exit-code -- Cargo.lock
 
       - name: Upload build timings
-        if: always()
+        if: always() && matrix.kind == 'test'
         uses: actions/upload-artifact@v4
         with:
-          name: cargo-timings-macos
+          name: cargo-timings-macos-${{ matrix.shard }}
           path: target/cargo-timings/*.html
           if-no-files-found: ignore
           retention-days: 7
+
+  rust-macos-summary:
+    name: Rust / macOS
+    needs: rust
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all macOS jobs to pass
+        run: |
+          if [ "${{ needs.rust.result }}" != "success" ]; then
+            echo "macOS job result: ${{ needs.rust.result }}"
+            exit 1
+          fi
 
   rust-windows:
     name: Rust / Windows (${{ matrix.label }})
