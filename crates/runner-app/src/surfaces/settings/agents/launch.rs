@@ -7,41 +7,34 @@ use runner_core::protocol::runtime::{
 fn switch_copy(
     runtime: Runtime,
     option: RuntimeLaunchOption,
-) -> (&'static str, &'static str, &'static str) {
+) -> Option<(&'static str, &'static str, &'static str)> {
     match option {
-        RuntimeLaunchOption::Bypass if runtime == Runtime::Codex => (
+        RuntimeLaunchOption::Bypass if runtime == Runtime::Codex => Some((
             "ui.launch_codex_bypass",
             "ui.launch_codex_bypass_description",
             "On: --ask-for-approval never --sandbox danger-full-access",
-        ),
-        RuntimeLaunchOption::Bypass if runtime == Runtime::Antigravity => (
+        )),
+        RuntimeLaunchOption::Bypass if runtime == Runtime::Antigravity => Some((
             "ui.launch_antigravity_bypass",
             "ui.launch_antigravity_bypass_description",
             "On: --dangerously-skip-permissions",
-        ),
-        RuntimeLaunchOption::Bypass => (
+        )),
+        RuntimeLaunchOption::Bypass => Some((
             "ui.launch_claude_bypass",
             "ui.launch_claude_bypass_description",
             "On: --permission-mode bypassPermissions",
-        ),
-        RuntimeLaunchOption::RemotePluginCatalog => (
+        )),
+        RuntimeLaunchOption::RemotePluginCatalog => Some((
             "ui.launch_catalog",
             "ui.launch_catalog_description",
             "Off: -c features.remote_plugin=false",
-        ),
-        RuntimeLaunchOption::TuiWorkspace => (
+        )),
+        RuntimeLaunchOption::TuiWorkspace => Some((
             "ui.launch_tui_workspace",
             "ui.launch_tui_workspace_description",
             "Off: -c features.tui_workspace=false",
-        ),
-        RuntimeLaunchOption::StatusHooks => (
-            "ui.launch_status_hooks",
-            "ui.launch_activity_hooks_description",
-            match runtime {
-                Runtime::Copilot => "On: --plugin-dir <Runner status plugin>",
-                _ => "On: <Runner status hooks>",
-            },
-        ),
+        )),
+        RuntimeLaunchOption::StatusHooks => None,
     }
 }
 
@@ -108,7 +101,7 @@ impl AgentsPane {
         .detach();
     }
 
-    fn set_launch_option(
+    pub(super) fn set_launch_option(
         &mut self,
         runtime: Runtime,
         option: RuntimeLaunchOption,
@@ -153,12 +146,13 @@ impl AgentsPane {
             RuntimeLaunchOption::Bypass,
             RuntimeLaunchOption::RemotePluginCatalog,
             RuntimeLaunchOption::TuiWorkspace,
-            RuntimeLaunchOption::StatusHooks,
         ] {
             if !option.supported(name) {
                 continue;
             }
-            let (title, description, flags) = switch_copy(name, option);
+            let Some((title, description, flags)) = switch_copy(name, option) else {
+                continue;
+            };
             let pane = cx.entity();
             rows.push(
                 div()

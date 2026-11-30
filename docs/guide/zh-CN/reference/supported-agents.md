@@ -21,7 +21,6 @@ Runner 将智能体分为两级支持。**一级支持**的智能体是 Claude C
 | 跳过权限确认 | Antigravity CLI | 关闭 | 聊天 |
 | 远程插件目录 | Codex | 开启 | 聊天、恢复、任务和分叉 |
 | TUI 工作区 | Codex | 关闭 | 聊天、恢复和任务 |
-| 状态钩子 | Copilot CLI | 开启 | 聊天 |
 | 自定义参数 | 所有智能体 | 空 | 聊天、角色、任务、恢复和分叉 |
 
 Bypass 让聊天无需权限确认即可运行；Codex 还会跳过沙盒。仅对信任的文件夹开启。Bypass 开关适用于所有 Codex、Claude Code 和 Antigravity CLI 聊天，包括使用角色的聊天。聊天启动、恢复和分叉都会去除角色已保存的权限参数；关闭 Bypass 时，由智能体自身配置决定审批行为。任务始终使用宽松权限与（受支持运行时的）状态钩子，不受聊天开关影响。
@@ -30,11 +29,29 @@ Bypass 让聊天无需权限确认即可运行；Codex 还会跳过沙盒。仅�
 
 保持 **TUI 工作区** 关闭时，Codex 会显示本地 Markdown 文件路径而非打开内置 TUI 侧栏预览，便于在 Runner 的文件侧面板中打开点击的文件链接。Runner 仅为交互式 Codex 启动（聊天、恢复和任务）添加 `-c features.tui_workspace=false`，不修改 Codex 配置文件，也不影响无界面 `codex exec fork`。开启后可使用 Codex 内置的文件预览和侧边窗格。
 
-关闭 **状态钩子** 后，Copilot CLI 会改用终端活动判断状态，不再提供详细等待和结果报告，但仍保留 `SessionStart` 会话标识钩子，确保恢复时打开同一段对话。Codex（0.164.0+）、Claude Code（2.1.295+）、pi（1.1.0+）、Grok（1.0.89+）、OpenCode v2（2.1.0+）、Antigravity CLI（1.5.8+）与 TRAE CLI 2.0（0.217.0+）在聊天和任务中均原生使用 OSC 7501 终端状态而不挂载状态钩子（Codex、Claude Code 和 Grok 仅保留 `SessionStart` 和 `UserPromptSubmit` 会话标识钩子以及对话记录中的中断/错误信号；OpenCode v2 仅保留对话路由标识 TUI 插件以及 `opencode.db` 中的轮次结果读取；pi 保留 `session_start`、`input`、编辑器草稿与窄 UI 提示等待叠加扩展处理以及对话记录中的中断/错误信号；Antigravity 的会话标题回调独立运行；TRAE CLI 2.0 没有钩子），Cursor 只有会话标识钩子，因此这八个运行时均无此开关。
+Copilot CLI 的 **聊天中的状态钩子（Status hooks in chats）** 开关位于 **启动** 正下方的 **钩子（Hooks）** 分区中，而不再放在 **启动** 卡片内；切换该开关仍会立即刷新 **启动 → 命令** 预览。Codex、Claude Code、pi、Grok、OpenCode v2、Antigravity CLI、TRAE CLI 2.0 与 Cursor 均没有状态钩子开关。
 
 **自定义参数** 会添加到该智能体从下次启动开始的每一次会话中，包括普通聊天、角色聊天、任务、恢复和分叉。Runner 自身的辅助命令（如版本和帮助探测、模型发现、用量读取和无头分叉步骤）不会带上这些参数。按 Enter 或离开输入框保存，按 Escape 恢复已保存的值，清空输入框则移除所有自定义参数。
 
 Runner 在全平台都按 shell 词法拆分 **自定义参数**，且不展开 `~` 或环境变量：空格用于分隔参数，粘贴的换行视为空格，单引号、双引号或反斜杠可将含空格的参数值保持为一项。保存时按以下顺序检查并仅显示第一个问题：引号未闭合或末尾带有单独反斜杠时拒绝保存；与 Runner 自身为该智能体管理的参数冲突时拒绝保存（包括权限参数以及 Codex 的保留 `-c`/`--config` 配置键，但允许其他 `-c` 键和重复的 `--add-dir`）；参数名未出现在 `<command> --help` 中时仍会保存并显示琥珀色警告（打开 Launch 卡片时会重新检查，若无法读取帮助输出则不显示警告）。自定义参数位于前置的恢复子命令之后、角色自身参数之前，因此当 CLI 采用最后出现的值时，角色参数仍会覆盖它。更改在会话下次启动时生效。
+
+### 钩子
+
+每个智能体的 **常规（General）** 页面在 **启动** 正下方（Claude Code 位于 **账户** 上方）都包含 **钩子（Hooks）** 分区，展示该智能体的状态来源、Runner 启动时注入钩子或插件的方式（如有），以及 Runner 订阅的具体事件。
+
+| 智能体 | 数量 | 状态来源 | 注入方式 | 注入的钩子与用途 |
+| --- | ---: | --- | --- | --- |
+| Codex | 2 | 终端（OSC 7501） | `-c hooks.<event> · runnerd IPC` | `SessionStart`（聊天和任务）：捕获对话 ID 和记录文件路径，用于恢复聊天、跟踪 `/clear` 以及检测已中断或 API 错误的轮次。`UserPromptSubmit`（任务必需）：确认已投递的任务提示已开始新一轮回复，之后 Runner 才会清除或重试收件箱投递。 |
+| Claude Code | 2 | 终端（OSC 7501） | `--settings {"hooks":{…2 events}}` | `SessionStart`（聊天和任务）：捕获对话 ID 和记录文件路径，用于恢复聊天、跟踪 `/clear` 及切换 Claude 账户时的会话连续性。`UserPromptSubmit`（任务必需）：确认已投递的任务提示已开始新一轮回复，之后 Runner 才会清除或重试收件箱投递。 |
+| Grok Build | 2（macOS/Linux）/ 0（Windows） | 终端（OSC 7501） | `hooks/runner-status.json · runnerd IPC`（macOS/Linux）/ 无（Windows） | 在 macOS 和 Linux 上：`SessionStart`（聊天和任务）：捕获对话 ID，用于恢复聊天和跟踪 `/clear`。`UserPromptSubmit`（任务必需）：确认已投递的任务提示已开始新一轮回复，之后 Runner 才会清除或重试收件箱投递。配置保留在 `GROK_HOME/hooks/runner-status.json` 中，未设置 `RUNNER_HOOK_EXECUTABLE` 时不生效。在 Windows 上：不安装钩子；状态原生来自终端 OSC 7501。 |
+| pi | 5 | 终端（OSC 7501） | `-e runner-status.ts · runnerd IPC` | `session_start`（聊天和任务）：捕获 pi 会话 ID 和会话文件路径，用于恢复聊天和 `/clear` 换键。`input`（任务必需）：确认已投递的任务提示已被接收，然后再清除投递记录。`editor_draft`（任务必需）：检测输入框中未发送的草稿内容，使 Runner 暂缓投递团队消息，直到草稿清空。`ui_prompt_start / end`（聊天和任务）：跟踪交互式扩展对话框，使 Runner 将会话标记为等待输入。`session_shutdown`（聊天和任务）：在 pi 退出时干净地停止草稿轮询。 |
+| OpenCode v2 | 1 | 终端（OSC 7501） | `OPENCODE_CLI_CONFIG_CONTENT · tui.mjs` | 根会话 ID 轮询（聊天和任务）：从 OpenCode 的 TUI 路由轮询当前根会话 ID，用于恢复聊天和跟踪 `/clear` 换键。 |
+| Copilot CLI | 13 | 钩子插件 | `--plugin-dir <Runner plugin>` | 交互式 **聊天中的状态钩子** 开关（默认开启）。`SessionStart`（始终 · 聊天和任务）：捕获对话 ID，使 Runner 可以恢复 Copilot 聊天。状态钩子（12 个事件：`SessionEnd`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`PostToolUseFailure`、`PermissionRequest`、`Notification`、`Stop`、`ErrorOccurred`、`PreCompact`、`SubagentStart`、`SubagentStop`；聊天可开关 · 任务必需）：在 Copilot 迁移到 OSC 7501 前，用于跟踪工具调用、审批、通知、上下文压缩与轮次完成。 |
+| Antigravity CLI | 0 | 终端（OSC 7501） | 无 | 未注入状态或协调钩子——Runner 不会向 Antigravity 注入状态或任务协调钩子；状态原生来自终端 OSC 7501。Runner 仅通过独立的 `--settings` 标题回调（`runner hook title`）更新聊天标题。 |
+| TRAE CLI 2.0 | 0 | 终端（OSC 7501） | 无 | 未注入钩子——Runner 启动 TRAE CLI 2.0 时不注入任何钩子脚本或扩展；状态原生来自终端 OSC 7501。 |
+| Cursor | 0 | 终端活动 | 无 | 未注入 CLI 钩子——Runner 不会向 Cursor 添加任何钩子参数；在 macOS 和 Linux 上，Runner 仅在本地监听 `~/.cursor` 会话文件以支持恢复聊天。 |
+
+Codex、Claude Code、Grok Build（macOS 和 Linux）、pi 与 OpenCode v2 的必需会话标识与任务协调钩子为只读展示、不提供关闭开关：终端 OSC 7501 已原生负责会话状态，其余钩子用于聊天恢复、`/clear` 换键、对话记录错误/中断检查，以及任务投递确认或草稿暂缓。在 Copilot CLI 中，关闭 **聊天中的状态钩子** 后聊天将回退为根据终端活动判断状态，同时仍保留 `SessionStart` 以支持恢复；任务始终加载完整的 13 事件插件。如需在不加载任何 Runner 钩子或插件的情况下运行智能体 CLI，请打开普通终端标签页（macOS 为 `⌘T`，Windows 与 Linux 为 `Ctrl+Shift+T`）并直接运行 CLI；在 macOS 和 Linux 上运行 Grok Build 时，`GROK_HOME/hooks/runner-status.json` 会留在磁盘上，但由于未设置 `RUNNER_HOOK_EXECUTABLE`，钩子命令不生效并绕过 Runner 上报。
 
 ## 安装与登录
 
