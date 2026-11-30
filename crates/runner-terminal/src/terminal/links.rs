@@ -2159,8 +2159,12 @@ pub(super) fn percent_decode_bytes(text: &str) -> Vec<u8> {
 fn url_regex() -> &'static Regex {
     static URL_REGEX: OnceLock<Regex> = OnceLock::new();
     URL_REGEX.get_or_init(|| {
+        // CJK/fullwidth punctuation terminates a URL like ASCII punctuation
+        // does. It must be excluded from the body class too, not just the
+        // final class, or the match backtracks to the last CJK ideograph
+        // and trailing text such as `，标题建议：` is swallowed into the link.
         Regex::new(
-            r#"(?i:https?|file|vscode(?:-insiders)?|cursor|windsurf|zed)://[^\s\"'!*(){}|\\\^<>`]*[^\s\"':,.!?{}|\\\^~\[\]`()<>]"#,
+            r#"(?i:https?|file|vscode(?:-insiders)?|cursor|windsurf|zed)://[^\s\"'!*(){}|\\\^<>`，。、；：！？「」『』《》〈〉【】〔〕〖〗（）［］｛｝～．·…—–“”‘’]*[^\s\"':,.!?{}|\\\^~\[\]`()<>，。、；：！？「」『』《》〈〉【】〔〕〖〗（）［］｛｝～．·…—–“”‘’]"#,
         )
         .expect("valid terminal URL regex")
     })

@@ -1381,6 +1381,31 @@ fn plain_text_and_osc8_file_uris_resolve_to_file_links() {
 }
 
 #[test]
+fn terminal_links_stop_before_cjk_punctuation() {
+    // #1544: a URL followed by `，标题建议：` must link only to the URL.
+    // The 7 wide chars before it take columns 0..14, the 43-char URL
+    // takes columns 14..57, and the trailing Chinese text starts at 57.
+    let term = link_term(
+        120,
+        "需要你手动贴：https://github.com/o3ku/SongBird/issues/new，标题建议：\r\n".as_bytes(),
+    );
+    let link = terminal_link_at(&term, Point::new(Line(0), Column(20)), &[]).unwrap();
+    assert_eq!(
+        link.target,
+        LinkTarget::Url("https://github.com/o3ku/SongBird/issues/new".into())
+    );
+    assert_eq!(link.end, Point::new(Line(0), Column(56)));
+    assert!(
+        terminal_link_at(&term, Point::new(Line(0), Column(57)), &[]).is_none(),
+        "trailing fullwidth comma is excluded"
+    );
+    assert!(
+        terminal_link_at(&term, Point::new(Line(0), Column(59)), &[]).is_none(),
+        "trailing Chinese text is excluded"
+    );
+}
+
+#[test]
 fn file_link_regex_matches_windows_drive_and_unc_paths_with_suffixes() {
     let parse_match = |text: &str, needle: &str| {
         let offset = text.find(needle)?;
