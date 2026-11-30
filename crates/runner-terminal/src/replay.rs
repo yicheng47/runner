@@ -82,17 +82,42 @@ impl Terminal {
         }
         match snapshot.format {
             SnapshotFormat::GhosttyBinary => {
-                if snapshot.bytes.is_empty() {
-                    anyhow::bail!("empty ghostty binary snapshot");
+                let cell_size =
+                    crate::kitty::CellSize::normalized(snapshot.cell_width, snapshot.cell_height);
+                if let Some(reader) = snapshot.stream.as_ref().and_then(|stream| stream.take()) {
+                    Self::from_binary_snapshot_reader_with_meta(
+                        reader,
+                        DEFAULT_SCROLLBACK_LINES,
+                        snapshot.title_stack.clone(),
+                        cell_size,
+                    )
+                } else {
+                    if snapshot.bytes.is_empty() {
+                        anyhow::bail!("empty ghostty binary snapshot");
+                    }
+                    Self::from_binary_snapshot_with_meta(
+                        &snapshot.bytes,
+                        DEFAULT_SCROLLBACK_LINES,
+                        snapshot.title_stack.clone(),
+                        cell_size,
+                    )
                 }
-                Self::from_binary_snapshot(&snapshot.bytes, DEFAULT_SCROLLBACK_LINES)
             }
             SnapshotFormat::Vt => {
+                let mut stream_bytes = Vec::new();
+                let vt_bytes = if let Some(mut reader) =
+                    snapshot.stream.as_ref().and_then(|stream| stream.take())
+                {
+                    reader.read_to_end(&mut stream_bytes)?;
+                    stream_bytes.as_slice()
+                } else {
+                    snapshot.bytes.as_slice()
+                };
                 let mut term = Self::new(snapshot.cols, snapshot.rows);
-                let split = snapshot.bytes.len().saturating_sub(snapshot.unfinished_len);
-                term.advance(&snapshot.bytes[..split]);
+                let split = vt_bytes.len().saturating_sub(snapshot.unfinished_len);
+                term.advance(&vt_bytes[..split]);
                 term.restore_preceding_char(snapshot.preceding_char);
-                term.advance(&snapshot.bytes[split..]);
+                term.advance(&vt_bytes[split..]);
                 Ok(term)
             }
         }
@@ -100,16 +125,60 @@ impl Terminal {
 
     /// Decode a `libghostty-vt` binary snapshot blob into a headless terminal.
     pub fn from_binary_snapshot(bytes: &[u8], scrollback: usize) -> anyhow::Result<Self> {
+        Self::from_binary_snapshot_with_meta(
+            bytes,
+            scrollback,
+            Vec::new(),
+            crate::kitty::CellSize::ZERO,
+        )
+    }
+
+    /// Decode a `libghostty-vt` binary snapshot blob along with its header
+    /// `title_stack` metadata.
+    pub fn from_binary_snapshot_with_title_stack(
+        bytes: &[u8],
+        scrollback: usize,
+        title_stack: Vec<Option<String>>,
+    ) -> anyhow::Result<Self> {
+        Self::from_binary_snapshot_with_meta(
+            bytes,
+            scrollback,
+            title_stack,
+            crate::kitty::CellSize::ZERO,
+        )
+    }
+
+    fn from_binary_snapshot_with_meta(
+        bytes: &[u8],
+        scrollback: usize,
+        title_stack: Vec<Option<String>>,
+        cell_size: crate::kitty::CellSize,
+    ) -> anyhow::Result<Self> {
+        Self::from_binary_snapshot_reader_with_meta(
+            std::io::Cursor::new(bytes),
+            scrollback,
+            title_stack,
+            cell_size,
+        )
+    }
+
+    fn from_binary_snapshot_reader_with_meta(
+        reader: impl std::io::Read,
+        scrollback: usize,
+        title_stack: Vec<Option<String>>,
+        cell_size: crate::kitty::CellSize,
+    ) -> anyhow::Result<Self> {
         let config = TerminalConfig {
             scrollback_lines: scrollback,
+            cell_size_px: (u32::from(cell_size.width), u32::from(cell_size.height)),
             continuation_max_bytes: DEFAULT_CONTINUATION_MAX_BYTES,
             kitty_image_storage_limit: 0,
             enable_host_callbacks: true,
             enable_render_hold: true,
             ..TerminalConfig::default()
         };
-        let mut term = vt::Terminal::decode_snapshot(
-            bytes,
+        let mut term = vt::Terminal::decode_snapshot_reader(
+            reader,
             SnapshotDecodeOptions {
                 max_continuation_bytes: DEFAULT_CONTINUATION_MAX_BYTES,
                 retain_continuation: true,
@@ -117,6 +186,7 @@ impl Terminal {
                 kitty_image_storage_limit: 0,
             },
             &config,
+            title_stack,
         )
         .map_err(|err| anyhow::anyhow!("decode ghostty snapshot: {err}"))?;
         let _ = term.set_theme_defaults(palette::RUNNER);
@@ -139,6 +209,11 @@ impl Terminal {
             render_hold_active,
             held_sync_bytes: 0,
         })
+    }
+
+    /// Current OSC 22/23 title stack carried in `SNAPSHOT` header metadata.
+    pub fn title_stack(&self) -> Vec<Option<String>> {
+        self.term.title_stack().to_vec()
     }
 
     /// Encode this terminal's complete state (both screens, scrollback, modes,
@@ -245,15 +320,16 @@ impl Terminal {
     }
 
     /// Seed the terminal's `previous_codepoint` (used by `CSI b` REP) after
-    /// restoring a VT-formatted companion snapshot without disturbing cells or
-    /// cursor state.
+    /// restoring a VT-formatted companion snapshot without disturbing cells,
+    /// title stack, or cursor state.
     pub fn restore_preceding_char(&mut self, preceding: Option<char>) {
         if self.term.previous_char() == preceding {
             return;
         }
+        let title_stack = self.term.title_stack();
         if let Ok(mut blob) = self.term.encode_snapshot() {
             if crate::snapshot::patch_snapshot_previous_char(&mut blob, preceding) {
-                if let Ok(mut decoded) = vt::Terminal::decode_snapshot(
+                if let Ok(mut decoded) = vt::Terminal::decode_snapshot_with_title_stack(
                     &blob,
                     SnapshotDecodeOptions {
                         max_continuation_bytes: self.config.continuation_max_bytes,
@@ -262,6 +338,7 @@ impl Terminal {
                         kitty_image_storage_limit: 0,
                     },
                     &self.config,
+                    title_stack,
                 ) {
                     let _ = decoded.set_theme_defaults(palette::RUNNER);
                     self.term = decoded;

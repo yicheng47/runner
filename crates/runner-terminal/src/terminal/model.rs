@@ -1,5 +1,9 @@
 use super::*;
 
+use crate::kitty::{
+    split_relayed_frames_default, CellSize, KittyRelay, RelayStore, ScanItem, ScanOutput, Scanner,
+    KITTY_PER_SCREEN_LIMIT,
+};
 use crate::screen::ScreenData;
 use crate::vt::{
     self, ClipboardLocation, ColorScheme, RenderState, TerminalConfig, TerminalEffect,
@@ -53,6 +57,8 @@ pub struct ModelOptions {
     pub runtime: Option<runner_core::Runtime>,
     pub initial_title: String,
     pub cwd: Option<String>,
+    pub cell_size: CellSize,
+    pub relay_store: Option<Arc<RelayStore>>,
 }
 
 enum HostEffect {
@@ -88,9 +94,16 @@ enum ModelCommand {
         bytes: Vec<u8>,
         reply: Sender<Option<InputObservation>>,
     },
+    FeedGraphics {
+        first_seq: u64,
+        items: Vec<ScanItem>,
+        reply: Sender<(Option<InputObservation>, Vec<Vec<u8>>)>,
+    },
     Resize {
         cols: u16,
         rows: u16,
+        cell_width: u16,
+        cell_height: u16,
         reply: Sender<()>,
     },
     Configure {
@@ -174,7 +187,9 @@ enum ModelCommand {
 struct ModelShared {
     stopped: AtomicBool,
     resync_needed: AtomicBool,
+    graphics_resync_needed: AtomicBool,
     size: Mutex<(u16, u16)>,
+    cell_size: Mutex<CellSize>,
     title: Mutex<String>,
     live_cwd: Mutex<Option<PathBuf>>,
     pending_program_status: Mutex<Vec<(u64, crate::program_status::Update)>>,
@@ -194,6 +209,8 @@ pub struct TerminalModel {
     host: Arc<dyn TerminalHost>,
     session_id: String,
     initial_observation: InputObservation,
+    scanner: Mutex<Scanner>,
+    relay_store: Arc<RelayStore>,
     #[cfg(any(test, feature = "test-support"))]
     is_shell: bool,
 }
@@ -348,11 +365,20 @@ impl TerminalModel {
             }
         };
         let is_shell = options.runtime.is_some_and(runner_core::Runtime::is_shell);
+        let initial_cell = CellSize::normalized(options.cell_size.width, options.cell_size.height);
+        let relay_store = match options.relay_store {
+            Some(store) => store,
+            None => Arc::new(
+                RelayStore::ephemeral().context("create ephemeral kitty graphics relay store")?,
+            ),
+        };
 
         let shared = Arc::new(ModelShared {
             stopped: AtomicBool::new(false),
             resync_needed: AtomicBool::new(false),
+            graphics_resync_needed: AtomicBool::new(false),
             size: Mutex::new((cols, rows)),
+            cell_size: Mutex::new(initial_cell),
             title: Mutex::new(options.initial_title),
             live_cwd: Mutex::new(None),
             pending_program_status: Mutex::default(),
@@ -453,10 +479,16 @@ impl TerminalModel {
 
         // Single-owner VT actor thread: owns GhosttyTerminal, RenderState,
         // InputTracker, RecordStore, FixtureRecorder, and 150 ms render_hold timer.
+        static NEXT_HANDOFF_OWNER: AtomicU64 = AtomicU64::new(1);
+        let handoff_owner = format!(
+            "{session_id}-m{}",
+            NEXT_HANDOFF_OWNER.fetch_add(1, Ordering::Relaxed)
+        );
         let actor_shared = Arc::clone(&shared);
         let actor_host = Arc::clone(&host);
         let actor_effects = effects_tx.clone();
         let actor_session = session_id.clone();
+        let actor_relay_store = Arc::clone(&relay_store);
         let (init_tx, init_rx) = mpsc::channel();
         let actor_worker = thread::Builder::new()
             .name(format!("native-term-actor-{session_id}"))
@@ -466,14 +498,20 @@ impl TerminalModel {
                     rows: rows.max(1),
                     scrollback_lines: DEFAULT_SCROLLBACK_LINES,
                     continuation_max_bytes: DEFAULT_CONTINUATION_MAX_BYTES,
-                    kitty_image_storage_limit: 0,
+                    kitty_image_storage_limit: KITTY_PER_SCREEN_LIMIT,
+                    kitty_image_medium_file: true,
+                    kitty_image_medium_temp_dir: Some(std::env::temp_dir()),
+                    kitty_image_medium_shared_mem: cfg!(unix),
                     clipboard_write_max_bytes: MAX_CLIPBOARD_BYTES,
                     color_scheme: if palette::RUNNER.is_light() {
                         ColorScheme::Light
                     } else {
                         ColorScheme::Dark
                     },
-                    cell_size_px: (0, 0),
+                    cell_size_px: (
+                        u32::from(initial_cell.width),
+                        u32::from(initial_cell.height),
+                    ),
                     enable_host_callbacks: true,
                     enable_title_events: false,
                     enable_render_hold: true,
@@ -489,6 +527,7 @@ impl TerminalModel {
                         term,
                         render_state,
                         session_id: actor_session,
+                        handoff_owner,
                         shared: actor_shared,
                         host: actor_host,
                         effects_tx: actor_effects,
@@ -505,6 +544,10 @@ impl TerminalModel {
                         last_visible_lines: vec![String::new(); usize::from(rows.max(1))],
                         default_cursor_hidden: false,
                         resync_pending_available: false,
+                        kitty_relay: KittyRelay::new(),
+                        relay_store: actor_relay_store,
+                        last_kitty_gen: [0, 0],
+                        has_active_handoffs: [false, false],
                     })
                 })();
                 let mut actor = match init_result {
@@ -518,6 +561,7 @@ impl TerminalModel {
                     }
                 };
                 actor.run(cmd_rx);
+                actor.relay_store.cleanup_session(&actor.handoff_owner);
             })
             .context("spawn terminal actor thread")?;
 
@@ -533,10 +577,24 @@ impl TerminalModel {
             host,
             session_id,
             initial_observation,
+            scanner: Mutex::new(Scanner::new()),
+            relay_store,
             #[cfg(any(test, feature = "test-support"))]
             is_shell,
         });
         Ok(model)
+    }
+
+    /// Scans an incoming PTY burst for Kitty graphics commands (`ESC _ G`).
+    /// Returns `None` when the burst is plain text (fast path: publish before
+    /// feeding the model) and `Some(items)` when graphics commands or partial
+    /// escapes require parse-before-publish handling.
+    pub fn scan_output_for_graphics(&self, bytes: &[u8]) -> Option<Vec<ScanItem>> {
+        let mut scanner = self.scanner.lock().unwrap();
+        match scanner.scan(bytes) {
+            ScanOutput::Plain(_) => None,
+            ScanOutput::Items(items) => Some(items),
+        }
     }
 
     pub fn feed_output(&self, seq: u64, bytes: &[u8]) -> Option<InputObservation> {
@@ -552,6 +610,31 @@ impl TerminalModel {
             })
             .ok()?;
         rx.recv().ok().flatten()
+    }
+
+    /// Parses a burst containing Kitty graphics commands in order and returns
+    /// the resulting input observation plus relayed `<= 1 MiB` output frames.
+    pub fn feed_graphics_items(
+        &self,
+        first_seq: u64,
+        items: Vec<ScanItem>,
+    ) -> (Option<InputObservation>, Vec<Vec<u8>>) {
+        if self.shared.stopped.load(Ordering::Acquire) {
+            return (None, Vec::new());
+        }
+        let (tx, rx) = mpsc::channel();
+        if self
+            .cmd_tx
+            .send(ModelCommand::FeedGraphics {
+                first_seq,
+                items,
+                reply: tx,
+            })
+            .is_err()
+        {
+            return (None, Vec::new());
+        }
+        rx.recv().unwrap_or_else(|_| (None, Vec::new()))
     }
 
     pub fn publish_initial(&self) {
@@ -571,6 +654,12 @@ impl TerminalModel {
     /// `TerminalFrame::Resync` so waiting mirrors recover automatically.
     pub fn take_resync_needed(&self) -> bool {
         self.shared.resync_needed.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn take_graphics_resync_needed(&self) -> bool {
+        self.shared
+            .graphics_resync_needed
+            .swap(false, Ordering::AcqRel)
     }
 
     pub fn clear_program_status(&self) {
@@ -611,36 +700,30 @@ impl TerminalModel {
         self.host.report_input_state(&self.session_id, latest);
     }
 
-    /// Lossless `libghostty-vt` binary snapshot for local desktop attaches.
-    pub fn snapshot(&self, seq: u64) -> TerminalSnapshot {
+    /// Enqueues a lossless `libghostty-vt` binary snapshot request on the FIFO
+    /// actor channel without blocking, allowing callers to release external
+    /// locks (such as `SessionState`'s mutex) before waiting for encoding.
+    pub fn request_snapshot(&self, seq: u64) -> mpsc::Receiver<TerminalSnapshot> {
         let (tx, rx) = mpsc::channel();
         if self
             .cmd_tx
             .send(ModelCommand::SnapshotBinary { seq, reply: tx })
-            .is_ok()
+            .is_err()
         {
-            if let Ok(snapshot) = rx.recv() {
-                return snapshot;
-            }
+            let (fallback_tx, fallback_rx) = mpsc::channel();
+            let _ = fallback_tx.send(self.unavailable_snapshot(seq, SnapshotFormat::GhosttyBinary));
+            return fallback_rx;
         }
-        let (cols, rows) = self.size();
-        TerminalSnapshot {
-            seq,
-            format: SnapshotFormat::GhosttyBinary,
-            unavailable: true,
-            cols,
-            rows,
-            bytes: Vec::new(),
-            unfinished_len: 0,
-            preceding_char: None,
-            activity: None,
-            controller: Default::default(),
-        }
+        rx
     }
 
-    /// VT-formatted snapshot via Ghostty's `Formatter` for companion / browser
-    /// consumers (`companion::VERSION = 1`), capped at `history` scrollback lines.
-    pub fn snapshot_with_history(&self, seq: u64, history: usize) -> TerminalSnapshot {
+    /// Enqueues a VT-formatted snapshot request on the FIFO actor channel
+    /// without blocking.
+    pub fn request_snapshot_with_history(
+        &self,
+        seq: u64,
+        history: usize,
+    ) -> mpsc::Receiver<TerminalSnapshot> {
         let (tx, rx) = mpsc::channel();
         if self
             .cmd_tx
@@ -649,25 +732,49 @@ impl TerminalModel {
                 history,
                 reply: tx,
             })
-            .is_ok()
+            .is_err()
         {
-            if let Ok(snapshot) = rx.recv() {
-                return snapshot;
-            }
+            let (fallback_tx, fallback_rx) = mpsc::channel();
+            let _ = fallback_tx.send(self.unavailable_snapshot(seq, SnapshotFormat::Vt));
+            return fallback_rx;
         }
+        rx
+    }
+
+    fn unavailable_snapshot(&self, seq: u64, format: SnapshotFormat) -> TerminalSnapshot {
         let (cols, rows) = self.size();
+        let cell = self.cell_size();
         TerminalSnapshot {
             seq,
-            format: SnapshotFormat::Vt,
+            format,
             unavailable: true,
             cols,
             rows,
+            cell_width: cell.width,
+            cell_height: cell.height,
+            title_stack: Vec::new(),
             bytes: Vec::new(),
+            stream: None,
             unfinished_len: 0,
             preceding_char: None,
             activity: None,
             controller: Default::default(),
         }
+    }
+
+    /// Lossless `libghostty-vt` binary snapshot for local desktop attaches.
+    pub fn snapshot(&self, seq: u64) -> TerminalSnapshot {
+        self.request_snapshot(seq)
+            .recv()
+            .unwrap_or_else(|_| self.unavailable_snapshot(seq, SnapshotFormat::GhosttyBinary))
+    }
+
+    /// VT-formatted snapshot via Ghostty's `Formatter` for companion / browser
+    /// consumers (`companion::VERSION = 1`), capped at `history` scrollback lines.
+    pub fn snapshot_with_history(&self, seq: u64, history: usize) -> TerminalSnapshot {
+        self.request_snapshot_with_history(seq, history)
+            .recv()
+            .unwrap_or_else(|_| self.unavailable_snapshot(seq, SnapshotFormat::Vt))
     }
 
     pub fn write_input(&self, bytes: &[u8]) -> Result<()> {
@@ -679,6 +786,14 @@ impl TerminalModel {
 
     pub fn size(&self) -> (u16, u16) {
         *self.shared.size.lock().unwrap()
+    }
+
+    pub fn cell_size(&self) -> CellSize {
+        *self.shared.cell_size.lock().unwrap()
+    }
+
+    pub fn relay_store(&self) -> &Arc<RelayStore> {
+        &self.relay_store
     }
 
     pub fn configure_named(&self, scrollback: usize, shape: &str) {
@@ -700,6 +815,7 @@ impl TerminalModel {
         if self.shared.stopped.load(Ordering::Acquire) {
             return;
         }
+        self.scanner.lock().unwrap().reset();
         let (tx, rx) = mpsc::channel();
         if self
             .cmd_tx
@@ -850,12 +966,18 @@ impl TerminalModel {
     }
 
     pub fn resize(&self, cols: u16, rows: u16) {
+        self.resize_with_cell_size(cols, rows, 0, 0);
+    }
+
+    pub fn resize_with_cell_size(&self, cols: u16, rows: u16, cell_width: u16, cell_height: u16) {
         let (tx, rx) = mpsc::channel();
         if self
             .cmd_tx
             .send(ModelCommand::Resize {
                 cols,
                 rows,
+                cell_width,
+                cell_height,
                 reply: tx,
             })
             .is_ok()
@@ -869,6 +991,7 @@ struct ModelActor {
     term: vt::Terminal,
     render_state: RenderState,
     session_id: String,
+    handoff_owner: String,
     shared: Arc<ModelShared>,
     host: Arc<dyn TerminalHost>,
     effects_tx: Sender<HostEffect>,
@@ -885,6 +1008,10 @@ struct ModelActor {
     last_visible_lines: Vec<String>,
     default_cursor_hidden: bool,
     resync_pending_available: bool,
+    kitty_relay: KittyRelay,
+    relay_store: Arc<RelayStore>,
+    last_kitty_gen: [u64; 2],
+    has_active_handoffs: [bool; 2],
 }
 
 impl ModelActor {
@@ -953,6 +1080,45 @@ impl ModelActor {
             .collect()
     }
 
+    fn reconcile_screen_handoffs(&mut self) {
+        if !self.has_active_handoffs[0] && !self.has_active_handoffs[1] {
+            return;
+        }
+        for (screen_idx, screen) in [
+            (0usize, vt::ActiveScreen::Primary),
+            (1usize, vt::ActiveScreen::Alternate),
+        ] {
+            if !self.has_active_handoffs[screen_idx] {
+                continue;
+            }
+            let Some(storage_gen) = self.term.kitty_graphics_generation_for_screen(screen) else {
+                self.last_kitty_gen[screen_idx] = 0;
+                self.has_active_handoffs[screen_idx] = false;
+                self.relay_store.reconcile_screen(
+                    &self.handoff_owner,
+                    screen_idx as u8,
+                    &std::collections::HashMap::new(),
+                );
+                continue;
+            };
+            if storage_gen == self.last_kitty_gen[screen_idx] {
+                continue;
+            }
+            self.last_kitty_gen[screen_idx] = storage_gen;
+            let live: std::collections::HashMap<u32, (u64, u32)> = self
+                .term
+                .kitty_graphics_images_for_screen(screen)
+                .into_iter()
+                .map(|img| (img.id, (img.transmission, img.frame_count)))
+                .collect();
+            self.relay_store
+                .reconcile_screen(&self.handoff_owner, screen_idx as u8, &live);
+            if live.is_empty() {
+                self.has_active_handoffs[screen_idx] = false;
+            }
+        }
+    }
+
     fn drain_vt_effects(
         &mut self,
         seq: u64,
@@ -1009,6 +1175,13 @@ impl ModelActor {
                     }
                 }
                 TerminalEffect::Reset => {
+                    self.kitty_relay.reset();
+                    self.last_kitty_gen = [0, 0];
+                    self.has_active_handoffs = [false, false];
+                    self.relay_store.retire_session_except(
+                        &self.handoff_owner,
+                        &std::collections::HashSet::new(),
+                    );
                     if let Some(update) = self.program_status.apply_reset() {
                         self.shared
                             .pending_program_status
@@ -1148,6 +1321,7 @@ impl ModelActor {
                     term_indicates_tui_ready_vt(&self.term, self.render_hold_deadline.is_some());
                 let wrote_printable = self.visible_scanner.feed(&bytes);
                 self.feed_vt_and_dispatch(seq, now, &bytes);
+                self.reconcile_screen_handoffs();
                 let data = self.active_screen_data();
                 let view = data.view();
                 let after_lines = view.visible_lines();
@@ -1177,7 +1351,138 @@ impl ModelActor {
                 self.sync_tracker_cache();
                 let _ = reply.send(observation);
             }
-            ModelCommand::Resize { cols, rows, reply } => {
+            ModelCommand::FeedGraphics {
+                first_seq,
+                items,
+                reply,
+            } => {
+                let now = Instant::now();
+                if first_seq <= self.sequence.last {
+                    let _ = reply.send((None, Vec::new()));
+                    return true;
+                }
+                let was_tui_ready =
+                    term_indicates_tui_ready_vt(&self.term, self.render_hold_deadline.is_some());
+                let mut wrote_printable = false;
+                let mut tui_ready = false;
+                let mut pieces = Vec::new();
+                for item in items {
+                    match item {
+                        ScanItem::Text(text) => {
+                            if let Some(recorder) = &self.fixture_recorder {
+                                recorder.record_output(&text);
+                            }
+                            if chunk_indicates_tui_ready(&text) {
+                                tui_ready = true;
+                            }
+                            wrote_printable |= self.visible_scanner.feed(&text);
+                            self.feed_vt_and_dispatch(first_seq, now, &text);
+                            self.reconcile_screen_handoffs();
+                            pieces.push(crate::kitty::relay::RelayedPiece::Text(text));
+                        }
+                        ScanItem::Command(cmd) => {
+                            let prior_deadline = self.render_hold_deadline;
+                            let mut held_now = prior_deadline.is_some();
+                            let mut saw_hold_end = false;
+                            let handoff_failed = self.kitty_relay.process_command(
+                                &mut self.term,
+                                &self.handoff_owner,
+                                &cmd,
+                                &self.relay_store,
+                                &mut pieces,
+                            );
+                            let screen_idx = usize::from(
+                                self.term.active_screen() == vt::ActiveScreen::Alternate,
+                            );
+                            self.last_kitty_gen[screen_idx] = self.term.kitty_graphics_generation();
+                            self.has_active_handoffs[screen_idx] =
+                                self.term.kitty_graphics_total_bytes() > 0;
+                            if handoff_failed {
+                                self.shared
+                                    .graphics_resync_needed
+                                    .store(true, Ordering::Release);
+                            }
+                            self.drain_vt_effects(
+                                first_seq,
+                                now,
+                                prior_deadline,
+                                &mut held_now,
+                                &mut saw_hold_end,
+                            );
+                            if self.term.vt_ground() {
+                                self.program_status.note_vt_ground();
+                            }
+                            if self.resync_pending_available
+                                && (self.term.vt_ground() || self.term.continuation().is_ok())
+                            {
+                                self.resync_pending_available = false;
+                                self.shared.resync_needed.store(true, Ordering::Release);
+                            }
+                        }
+                        ScanItem::Discarded => {
+                            if !self.term.vt_ground() {
+                                let prior_deadline = self.render_hold_deadline;
+                                let mut held_now = prior_deadline.is_some();
+                                let mut saw_hold_end = false;
+                                self.term.vt_write(b"\x1b\\");
+                                self.drain_vt_effects(
+                                    first_seq,
+                                    now,
+                                    prior_deadline,
+                                    &mut held_now,
+                                    &mut saw_hold_end,
+                                );
+                                pieces.push(crate::kitty::relay::RelayedPiece::Text(
+                                    b"\x1b\\".to_vec(),
+                                ));
+                            }
+                        }
+                    }
+                }
+                let frames = split_relayed_frames_default(pieces);
+                let last_seq = first_seq.saturating_add(frames.len().saturating_sub(1) as u64);
+                self.sequence.last = last_seq;
+                self.sequence.last_output_seq = last_seq;
+                self.sequence.last_output_at = Some(now);
+                if tui_ready {
+                    self.sequence.tui_ready_seq = self.sequence.tui_ready_seq.max(last_seq);
+                }
+                let data = self.active_screen_data();
+                let view = data.view();
+                let after_lines = view.visible_lines();
+                let lines_changed = self.last_visible_lines != after_lines;
+                self.last_visible_lines = after_lines;
+                let wrote_visible = wrote_printable || lines_changed;
+                let render_held = self.render_hold_deadline.is_some();
+                if render_held {
+                    self.sync_wrote_visible |= wrote_visible;
+                }
+                let effective_wrote_visible = if render_held {
+                    false
+                } else {
+                    let synced = std::mem::take(&mut self.sync_wrote_visible);
+                    wrote_visible || synced
+                };
+                finish_parsed_chunk_vt(
+                    &mut self.sequence,
+                    &self.term,
+                    &view,
+                    render_held,
+                    was_tui_ready,
+                    effective_wrote_visible,
+                    last_seq,
+                );
+                let observation = self.input_tracker.observe_output(now, &view);
+                self.sync_tracker_cache();
+                let _ = reply.send((observation, frames));
+            }
+            ModelCommand::Resize {
+                cols,
+                rows,
+                cell_width,
+                cell_height,
+                reply,
+            } => {
                 let mut size = self.shared.size.lock().unwrap();
                 if *size != (cols, rows) {
                     if let Some(recorder) = &self.fixture_recorder {
@@ -1186,8 +1491,20 @@ impl ModelActor {
                     *size = (cols, rows);
                 }
                 drop(size);
+                let cell = {
+                    let mut held = self.shared.cell_size.lock().unwrap();
+                    if let Some((cw, ch)) = runner_core::protocol::terminal::normalize_cell_size(
+                        cell_width,
+                        cell_height,
+                    ) {
+                        *held = CellSize::new(cw, ch);
+                    }
+                    *held
+                };
                 let was_held = self.render_hold_deadline.is_some();
-                let _ = self.term.resize(cols, rows, 0, 0);
+                let _ = self
+                    .term
+                    .resize(cols, rows, u32::from(cell.width), u32::from(cell.height));
                 // Ignore synthetic RenderHold(false) emitted by ghostty_terminal_resize.
                 let _ = self.term.take_effects();
                 if was_held {
@@ -1226,16 +1543,23 @@ impl ModelActor {
                 let _ = reply.send(());
             }
             ModelCommand::SnapshotBinary { seq, reply } => {
-                let (bytes, unavailable) = match crate::snapshot::encode_binary(&self.term) {
-                    Ok(bytes) => (bytes, false),
-                    Err(err) => {
-                        log::warn!(
-                            "terminal {}: binary snapshot unavailable at seq {seq}: {err}",
-                            self.session_id
-                        );
-                        self.resync_pending_available = true;
-                        (Vec::new(), true)
-                    }
+                let (bytes, stream, unavailable) =
+                    match crate::snapshot::encode_binary_streaming(&self.term) {
+                        Ok((bytes, stream)) => (bytes, stream, false),
+                        Err(err) => {
+                            log::warn!(
+                                "terminal {}: binary snapshot unavailable at seq {seq}: {err}",
+                                self.session_id
+                            );
+                            self.resync_pending_available = true;
+                            (Vec::new(), None, true)
+                        }
+                    };
+                let cell = *self.shared.cell_size.lock().unwrap();
+                let title_stack = if unavailable {
+                    Vec::new()
+                } else {
+                    self.term.title_stack()
                 };
                 // Ghostty's binary snapshot already encodes `previous_codepoint`
                 // directly in its TERMINAL record; skip a redundant encode.
@@ -1245,7 +1569,11 @@ impl ModelActor {
                     unavailable,
                     cols: self.term.cols(),
                     rows: self.term.rows(),
+                    cell_width: cell.width,
+                    cell_height: cell.height,
+                    title_stack,
                     bytes,
+                    stream,
                     unfinished_len: 0,
                     preceding_char: None,
                     activity: Some(TerminalSnapshotActivity {
@@ -1296,13 +1624,18 @@ impl ModelActor {
                         (Vec::new(), 0, None, true)
                     }
                 };
+                let cell = *self.shared.cell_size.lock().unwrap();
                 let snapshot = TerminalSnapshot {
                     seq,
                     format: SnapshotFormat::Vt,
                     unavailable,
                     cols: self.term.cols(),
                     rows: self.term.rows(),
+                    cell_width: cell.width,
+                    cell_height: cell.height,
+                    title_stack: Vec::new(),
                     bytes,
+                    stream: None,
                     unfinished_len,
                     preceding_char,
                     activity: Some(TerminalSnapshotActivity {
@@ -1345,13 +1678,41 @@ impl ModelActor {
                     None
                 };
                 // Abort any dangling partial OSC/CSI/DCS sequence and drop any
-                // previous generation's stacked titles without disturbing cells
-                // or `previous_codepoint`.
+                // previous generation's stacked titles or unfinished graphics
+                // load (on either screen) without disturbing cells or `previous_codepoint`.
                 self.term.clear_title_stack();
                 if !self.term.vt_ground() {
                     self.term.vt_write(b"\x18");
                     let _ = self.term.take_effects();
                 }
+                let active_idx =
+                    usize::from(self.term.active_screen() == vt::ActiveScreen::Alternate);
+                if self.term.kitty_graphics_has_loading() {
+                    let before_gen = self.term.kitty_graphics_generation();
+                    self.term.vt_write(b"\x1b_Ga=d,d=i,i=0,q=2\x1b\\");
+                    let _ = self.term.take_effects();
+                    let after_gen = self.term.kitty_graphics_generation();
+                    if after_gen != before_gen {
+                        let after_live: std::collections::HashMap<u32, (u64, u32)> = self
+                            .term
+                            .kitty_graphics_images()
+                            .into_iter()
+                            .map(|img| (img.id, (img.transmission, img.frame_count)))
+                            .collect();
+                        self.relay_store.reconcile_screen(
+                            &self.handoff_owner,
+                            active_idx as u8,
+                            &after_live,
+                        );
+                        self.shared
+                            .graphics_resync_needed
+                            .store(true, Ordering::Release);
+                    }
+                    self.last_kitty_gen[active_idx] = after_gen;
+                    self.has_active_handoffs[active_idx] =
+                        self.term.kitty_graphics_total_bytes() > 0;
+                }
+                self.kitty_relay.reset_for_rebind(active_idx);
                 let _ = self.effects_tx.send(HostEffect::SyncSessionTitle {
                     initial_title,
                     apply,

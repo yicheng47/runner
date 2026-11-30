@@ -32,12 +32,33 @@ pub const PlacementIterator = if (build_options.kitty_graphics)
 else
     ?*DisabledPlacementIterator;
 
+/// C: GhosttyKittyGraphicsImageIterator
+pub const ImageIterator = if (build_options.kitty_graphics)
+    ?*ImageIteratorWrapper
+else
+    ?*DisabledImageIterator;
+
 /// Stand-ins for the handle types when Kitty graphics is disabled. Each is
 /// its own opaque type, not `anyopaque`, so the type manifest in types.zig
 /// can tell the handles apart from each other and from userdata pointers
 /// and describe them the same way in every build.
 const DisabledGraphics = opaque {};
 const DisabledPlacementIterator = opaque {};
+const DisabledImageIterator = opaque {};
+
+const ImageMap = if (build_options.kitty_graphics)
+    std.AutoHashMapUnmanaged(u32, Image)
+else
+    void;
+
+const ImageIteratorWrapper = if (build_options.kitty_graphics)
+    struct {
+        alloc: std.mem.Allocator,
+        inner: ?ImageMap.Iterator = null,
+        entry: ?ImageMap.Entry = null,
+    }
+else
+    void;
 
 const PlacementMap = if (build_options.kitty_graphics)
     std.AutoHashMapUnmanaged(
@@ -62,6 +83,9 @@ pub const Data = enum(c_int) {
     invalid = 0,
     placement_iterator = 1,
     generation = 2,
+    image_iterator = 3,
+    total_bytes = 4,
+    has_loading = 5,
 
     _,
 
@@ -70,6 +94,9 @@ pub const Data = enum(c_int) {
             .invalid => void,
             .placement_iterator => PlacementIterator,
             .generation => u64,
+            .image_iterator => ImageIterator,
+            .total_bytes => usize,
+            .has_loading => bool,
             _ => void,
         };
     }
@@ -148,6 +175,15 @@ fn getTyped(
             };
         },
         .generation => out.* = storage.generation,
+        .image_iterator => {
+            const it = out.* orelse return .invalid_value;
+            it.* = .{
+                .alloc = it.alloc,
+                .inner = storage.images.iterator(),
+            };
+        },
+        .total_bytes => out.* = storage.total_bytes,
+        .has_loading => out.* = storage.loading != null,
         _ => comptime unreachable,
     }
     return .success;
@@ -200,22 +236,41 @@ pub const ImageData = enum(c_int) {
     pixels = 7,
     expected_len = 8,
     generation = 9,
+    transmission = 10,
+    frame_count = 11,
+    current_frame = 12,
+    placement_count = 13,
 
     _,
 
     pub fn OutType(comptime self: ImageData) type {
         return switch (self) {
             .invalid => void,
-            .id, .number, .width, .height => u32,
+            .id, .number, .width, .height, .frame_count, .current_frame, .placement_count => u32,
             .format => ImageFormat,
             .compression => ImageCompression,
             .pixels => lib.String,
             .expected_len => usize,
-            .generation => u64,
+            .generation, .transmission => u64,
             _ => void,
         };
     }
 };
+
+pub fn for_screen(
+    terminal_: terminal_c.Terminal,
+    alternate: bool,
+    out_: ?*KittyGraphics,
+) callconv(lib.calling_conv) Result {
+    if (comptime !lib.feature(.kitty_graphics)) return .unsupported;
+
+    const wrapper = terminal_ orelse return .invalid_value;
+    const out = out_ orelse return .invalid_value;
+    const screen = wrapper.terminal.screens.get(if (alternate) .alternate else .primary) orelse
+        return .no_value;
+    out.* = &screen.kitty_images;
+    return .success;
+}
 
 pub fn animation_tick(
     graphics_: ?KittyGraphics,
@@ -249,6 +304,101 @@ pub fn image_get_handle(
 
     const storage = graphics_ orelse return null;
     return storage.images.getPtr(image_id);
+}
+
+pub fn image_by_id_or_number(
+    graphics_: ?KittyGraphics,
+    image_id: u32,
+    image_number: u32,
+) callconv(lib.calling_conv) ImageHandle {
+    if (comptime !lib.feature(.kitty_graphics)) return null;
+
+    const storage = graphics_ orelse return null;
+    if ((image_id == 0) == (image_number == 0)) return null;
+    return storage.imagePtrByIdOrNumber(image_id, image_number);
+}
+
+pub fn image_frame_pixels(
+    image_: ImageHandle,
+    frame_number: u32,
+    out_pixels_: ?*lib.String,
+) callconv(lib.calling_conv) Result {
+    if (comptime !lib.feature(.kitty_graphics)) return .unsupported;
+
+    const image = image_ orelse return .invalid_value;
+    const out = out_pixels_ orelse return .invalid_value;
+    const bytes = image.frameData(frame_number) orelse return .no_value;
+    out.* = .init(bytes);
+    return .success;
+}
+
+pub fn image_frame_gap_ms(
+    image_: ImageHandle,
+    frame_number: u32,
+    out_gap_ms_: ?*u32,
+) callconv(lib.calling_conv) Result {
+    if (comptime !lib.feature(.kitty_graphics)) return .unsupported;
+
+    const image = image_ orelse return .invalid_value;
+    const out = out_gap_ms_ orelse return .invalid_value;
+    if (frame_number == 0) return .no_value;
+    if (image.animation) |anim| {
+        if (frame_number > anim.frameCount()) return .no_value;
+        out.* = anim.gapAt(frame_number - 1);
+        return .success;
+    }
+    if (frame_number == 1) {
+        out.* = 0;
+        return .success;
+    }
+    return .no_value;
+}
+
+pub fn image_iterator_new(
+    alloc_: ?*const CAllocator,
+    out_: ?*ImageIterator,
+) callconv(lib.calling_conv) Result {
+    if (comptime !lib.feature(.kitty_graphics)) {
+        if (out_) |o| o.* = null;
+        return .unsupported;
+    }
+    const out = out_ orelse return .invalid_value;
+    const alloc = lib.alloc.default(alloc_);
+    const ptr = alloc.create(ImageIteratorWrapper) catch {
+        out.* = null;
+        return .out_of_memory;
+    };
+    ptr.* = .{ .alloc = alloc };
+    out.* = ptr;
+    return .success;
+}
+
+pub fn image_iterator_free(iter_: ImageIterator) callconv(lib.calling_conv) void {
+    if (comptime !lib.feature(.kitty_graphics)) return;
+    const iter = iter_ orelse return;
+    iter.alloc.destroy(iter);
+}
+
+pub fn image_iterator_next(iter_: ImageIterator) callconv(lib.calling_conv) bool {
+    if (comptime !lib.feature(.kitty_graphics)) return false;
+
+    const iter = iter_ orelse return false;
+    if (iter.inner) |*inner| {
+        if (inner.next()) |entry| {
+            iter.entry = entry;
+            return true;
+        }
+    }
+    iter.entry = null;
+    return false;
+}
+
+pub fn image_iterator_current(iter_: ImageIterator) callconv(lib.calling_conv) ImageHandle {
+    if (comptime !lib.feature(.kitty_graphics)) return null;
+
+    const iter = iter_ orelse return null;
+    const entry = iter.entry orelse return null;
+    return entry.value_ptr;
 }
 
 pub fn image_get(
@@ -313,6 +463,10 @@ fn imageGetTyped(
         .pixels => out.* = .init(image.renderData().bytes() orelse return .no_value),
         .expected_len => out.* = image.renderData().len(),
         .generation => out.* = image.generation,
+        .transmission => out.* = image.transmission,
+        .frame_count => out.* = if (image.animation) |anim| anim.frameCount() else 1,
+        .current_frame => out.* = if (image.animation) |anim| anim.current_index + 1 else 1,
+        .placement_count => out.* = image.metadata.placement_count,
         _ => comptime unreachable,
     }
 
@@ -2324,4 +2478,245 @@ test "animation_tick null out returns invalid_value" {
     var graphics: KittyGraphics = undefined;
     try testing.expectEqual(Result.success, terminal_c.get(t, .kitty_graphics, @ptrCast(&graphics)));
     try testing.expectEqual(Result.invalid_value, animation_tick(graphics, 0, null));
+}
+
+test "image_iterator, total_bytes, has_loading, and image_by_id_or_number" {
+    if (comptime !build_options.kitty_graphics) return error.SkipZigTest;
+
+    var t: terminal_c.Terminal = null;
+    try testing.expectEqual(Result.success, terminal_c.new(
+        &lib.alloc.test_allocator,
+        &t,
+        80,
+        24,
+    ));
+    defer terminal_c.free(t);
+
+    var iter: ImageIterator = null;
+    try testing.expectEqual(Result.success, image_iterator_new(&lib.alloc.test_allocator, &iter));
+    defer image_iterator_free(iter);
+    try testing.expect(!image_iterator_next(iter));
+    try testing.expectEqual(@as(ImageHandle, null), image_iterator_current(iter));
+
+    var graphics: KittyGraphics = undefined;
+    try testing.expectEqual(Result.success, terminal_c.get(t, .kitty_graphics, @ptrCast(&graphics)));
+
+    var total_bytes: usize = 99;
+    var has_loading: bool = true;
+    try testing.expectEqual(Result.success, get(graphics, .total_bytes, @ptrCast(&total_bytes)));
+    try testing.expectEqual(@as(usize, 0), total_bytes);
+    try testing.expectEqual(Result.success, get(graphics, .has_loading, @ptrCast(&has_loading)));
+    try testing.expect(!has_loading);
+
+    // Transmit two images sharing number I=7 (second is newer) plus one explicit i=42.
+    const seq1 = "\x1b_Ga=t,f=24,I=7,s=1,v=1;AQID\x1b\\";
+    const seq2 = "\x1b_Ga=t,f=32,I=7,s=1,v=1;BAUGBw==\x1b\\";
+    const seq3 = "\x1b_Ga=T,f=24,i=42,s=1,v=1,c=1,r=1;CAkK\x1b\\";
+    terminal_c.vt_write(t, seq1.ptr, seq1.len);
+    terminal_c.vt_write(t, seq2.ptr, seq2.len);
+    terminal_c.vt_write(t, seq3.ptr, seq3.len);
+    try testing.expectEqual(Result.success, terminal_c.get(t, .kitty_graphics, @ptrCast(&graphics)));
+
+    try testing.expectEqual(Result.success, get(graphics, .total_bytes, @ptrCast(&total_bytes)));
+    try testing.expectEqual(@as(usize, 3 + 4 + 3), total_bytes);
+
+    // Snapshot storage generation before read-only inspection.
+    var gen_before: u64 = 0;
+    try testing.expectEqual(Result.success, get(graphics, .generation, @ptrCast(&gen_before)));
+
+    // I=7 resolves to the newer 4-byte RGBA image, not the older 3-byte RGB image.
+    const by_num = image_by_id_or_number(graphics, 0, 7);
+    try testing.expect(by_num != null);
+    var newest_id: u32 = 0;
+    var newest_num: u32 = 0;
+    var newest_fmt: ImageFormat = .rgb;
+    var newest_tx: u64 = 0;
+    try testing.expectEqual(Result.success, image_get(by_num, .id, @ptrCast(&newest_id)));
+    try testing.expectEqual(Result.success, image_get(by_num, .number, @ptrCast(&newest_num)));
+    try testing.expectEqual(Result.success, image_get(by_num, .format, @ptrCast(&newest_fmt)));
+    try testing.expectEqual(Result.success, image_get(by_num, .transmission, @ptrCast(&newest_tx)));
+    try testing.expectEqual(@as(u32, 7), newest_num);
+    try testing.expectEqual(ImageFormat.rgba, newest_fmt);
+    try testing.expect(newest_tx > 0);
+
+    // Mutual exclusion and zero-id checks return null.
+    try testing.expectEqual(@as(ImageHandle, null), image_by_id_or_number(graphics, 0, 0));
+    try testing.expectEqual(@as(ImageHandle, null), image_by_id_or_number(graphics, 42, 7));
+    try testing.expectEqual(@as(ImageHandle, null), image_by_id_or_number(graphics, 0, 999));
+    try testing.expect(image_by_id_or_number(graphics, 42, 0) != null);
+
+    // Iterate all three images and verify read-only metadata.
+    try testing.expectEqual(Result.success, get(graphics, .image_iterator, @ptrCast(&iter)));
+    var seen_count: usize = 0;
+    var saw_42 = false;
+    var saw_newest_7 = false;
+    var older_7_tx: u64 = 0;
+    while (image_iterator_next(iter)) {
+        const img = image_iterator_current(iter);
+        try testing.expect(img != null);
+        var id: u32 = 0;
+        var num: u32 = 0;
+        var gen: u64 = 0;
+        var tx: u64 = 0;
+        var placements: u32 = 0;
+        try testing.expectEqual(Result.success, image_get(img, .id, @ptrCast(&id)));
+        try testing.expectEqual(Result.success, image_get(img, .number, @ptrCast(&num)));
+        try testing.expectEqual(Result.success, image_get(img, .generation, @ptrCast(&gen)));
+        try testing.expectEqual(Result.success, image_get(img, .transmission, @ptrCast(&tx)));
+        try testing.expectEqual(Result.success, image_get(img, .placement_count, @ptrCast(&placements)));
+        try testing.expect(gen > 0);
+        try testing.expectEqual(gen, tx);
+        if (id == 42) {
+            saw_42 = true;
+            try testing.expectEqual(@as(u32, 1), placements);
+        } else if (id == newest_id) {
+            saw_newest_7 = true;
+            try testing.expectEqual(@as(u32, 7), num);
+        } else {
+            try testing.expectEqual(@as(u32, 7), num);
+            older_7_tx = tx;
+        }
+        seen_count += 1;
+    }
+    try testing.expectEqual(@as(usize, 3), seen_count);
+    try testing.expect(saw_42 and saw_newest_7);
+    try testing.expect(newest_tx > older_7_tx);
+    try testing.expectEqual(@as(ImageHandle, null), image_iterator_current(iter));
+
+    // Read-only inspection leaves generation unchanged.
+    var gen_after: u64 = 0;
+    try testing.expectEqual(Result.success, get(graphics, .generation, @ptrCast(&gen_after)));
+    try testing.expectEqual(gen_before, gen_after);
+
+    // Chunked load toggles has_loading true until final chunk.
+    const chunk1 = "\x1b_Ga=t,f=24,i=50,s=1,v=1,m=1;AQ==\x1b\\";
+    terminal_c.vt_write(t, chunk1.ptr, chunk1.len);
+    try testing.expectEqual(Result.success, terminal_c.get(t, .kitty_graphics, @ptrCast(&graphics)));
+    try testing.expectEqual(Result.success, get(graphics, .has_loading, @ptrCast(&has_loading)));
+    try testing.expect(has_loading);
+
+    const chunk2 = "\x1b_Gm=0;AgM=\x1b\\";
+    terminal_c.vt_write(t, chunk2.ptr, chunk2.len);
+    try testing.expectEqual(Result.success, terminal_c.get(t, .kitty_graphics, @ptrCast(&graphics)));
+    try testing.expectEqual(Result.success, get(graphics, .has_loading, @ptrCast(&has_loading)));
+    try testing.expect(!has_loading);
+}
+
+test "image_frame_pixels and image_frame_gap_ms read non-current a=f frames without mutating state" {
+    if (comptime !build_options.kitty_graphics) return error.SkipZigTest;
+
+    var t: terminal_c.Terminal = null;
+    try testing.expectEqual(Result.success, terminal_c.new(
+        &lib.alloc.test_allocator,
+        &t,
+        80,
+        24,
+    ));
+    defer terminal_c.free(t);
+
+    // Frame 1 (root): red RGBA pixel; Frame 2: blue with 75ms gap; Frame 3: green gapless (z=-1).
+    const root = "\x1b_Ga=t,f=32,i=9,s=1,v=1;/wAA/w==\x1b\\";
+    const f2 = "\x1b_Ga=f,f=32,i=9,s=1,v=1,z=75,X=1;AAD//w==\x1b\\";
+    const f3 = "\x1b_Ga=f,f=32,i=9,s=1,v=1,z=-1,X=1;AP8A/w==\x1b\\";
+    terminal_c.vt_write(t, root.ptr, root.len);
+    terminal_c.vt_write(t, f2.ptr, f2.len);
+    terminal_c.vt_write(t, f3.ptr, f3.len);
+
+    var graphics: KittyGraphics = undefined;
+    try testing.expectEqual(Result.success, terminal_c.get(t, .kitty_graphics, @ptrCast(&graphics)));
+    const img = image_get_handle(graphics, 9);
+    try testing.expect(img != null);
+
+    var gen_before: u64 = 0;
+    var img_gen_before: u64 = 0;
+    var frame_count: u32 = 0;
+    var current_frame: u32 = 0;
+    try testing.expectEqual(Result.success, get(graphics, .generation, @ptrCast(&gen_before)));
+    try testing.expectEqual(Result.success, image_get(img, .generation, @ptrCast(&img_gen_before)));
+    try testing.expectEqual(Result.success, image_get(img, .frame_count, @ptrCast(&frame_count)));
+    try testing.expectEqual(Result.success, image_get(img, .current_frame, @ptrCast(&current_frame)));
+    try testing.expectEqual(@as(u32, 3), frame_count);
+    try testing.expectEqual(@as(u32, 1), current_frame);
+
+    var px: lib.String = undefined;
+    var gap: u32 = 999;
+
+    try testing.expectEqual(Result.success, image_frame_pixels(img, 1, &px));
+    try testing.expectEqualSlices(u8, &.{ 0xFF, 0x00, 0x00, 0xFF }, px.ptr[0..px.len]);
+    try testing.expectEqual(Result.success, image_frame_gap_ms(img, 1, &gap));
+    try testing.expectEqual(@as(u32, 0), gap);
+
+    try testing.expectEqual(Result.success, image_frame_pixels(img, 2, &px));
+    try testing.expectEqualSlices(u8, &.{ 0x00, 0x00, 0xFF, 0xFF }, px.ptr[0..px.len]);
+    try testing.expectEqual(Result.success, image_frame_gap_ms(img, 2, &gap));
+    try testing.expectEqual(@as(u32, 75), gap);
+
+    try testing.expectEqual(Result.success, image_frame_pixels(img, 3, &px));
+    try testing.expectEqualSlices(u8, &.{ 0x00, 0xFF, 0x00, 0xFF }, px.ptr[0..px.len]);
+    try testing.expectEqual(Result.success, image_frame_gap_ms(img, 3, &gap));
+    try testing.expectEqual(@as(u32, 0), gap);
+
+    try testing.expectEqual(Result.no_value, image_frame_pixels(img, 0, &px));
+    try testing.expectEqual(Result.no_value, image_frame_pixels(img, 4, &px));
+    try testing.expectEqual(Result.no_value, image_frame_gap_ms(img, 0, &gap));
+    try testing.expectEqual(Result.no_value, image_frame_gap_ms(img, 4, &gap));
+    try testing.expectEqual(Result.invalid_value, image_frame_pixels(null, 1, &px));
+    try testing.expectEqual(Result.invalid_value, image_frame_pixels(img, 1, null));
+    try testing.expectEqual(Result.invalid_value, image_frame_gap_ms(null, 1, &gap));
+    try testing.expectEqual(Result.invalid_value, image_frame_gap_ms(img, 1, null));
+
+    // Reading frames does not alter storage generation, image generation, or current frame.
+    var gen_after: u64 = 0;
+    var img_gen_after: u64 = 0;
+    var cur_after: u32 = 0;
+    try testing.expectEqual(Result.success, get(graphics, .generation, @ptrCast(&gen_after)));
+    try testing.expectEqual(Result.success, image_get(img, .generation, @ptrCast(&img_gen_after)));
+    try testing.expectEqual(Result.success, image_get(img, .current_frame, @ptrCast(&cur_after)));
+    try testing.expectEqual(gen_before, gen_after);
+    try testing.expectEqual(img_gen_before, img_gen_after);
+    try testing.expectEqual(@as(u32, 1), cur_after);
+}
+
+test "for_screen reads primary and alternate storage without switching" {
+    if (comptime !build_options.kitty_graphics) return error.SkipZigTest;
+
+    var t: terminal_c.Terminal = null;
+    try testing.expectEqual(Result.success, terminal_c.new(
+        &lib.alloc.test_allocator,
+        &t,
+        40,
+        12,
+    ));
+    defer terminal_c.free(t);
+
+    var limit: u64 = 1024 * 1024;
+    try testing.expectEqual(Result.success, terminal_c.set(t, .kitty_image_storage_limit, &limit));
+
+    var gfx: KittyGraphics = undefined;
+    try testing.expectEqual(Result.invalid_value, for_screen(null, false, &gfx));
+    try testing.expectEqual(Result.invalid_value, for_screen(t, false, null));
+    try testing.expectEqual(Result.success, for_screen(t, false, &gfx));
+    try testing.expectEqual(Result.no_value, for_screen(t, true, &gfx));
+
+    const enter_alt_and_draw = "\x1b[?1049h\x1b_Ga=t,f=32,i=7,s=1,v=1;/wAA/w==\x1b\\";
+    terminal_c.vt_write(t, enter_alt_and_draw.ptr, enter_alt_and_draw.len);
+
+    var alt_gfx: KittyGraphics = undefined;
+    try testing.expectEqual(Result.success, for_screen(t, true, &alt_gfx));
+    try testing.expect(image_get_handle(alt_gfx, 7) != null);
+
+    var pri_gfx: KittyGraphics = undefined;
+    try testing.expectEqual(Result.success, for_screen(t, false, &pri_gfx));
+    try testing.expectEqual(null, image_get_handle(pri_gfx, 7));
+
+    // Clear alternate and leave it in one burst: alternate storage either disappears or has no image 7.
+    const clear_and_leave = "\x1b[2J\x1b[?1049l";
+    terminal_c.vt_write(t, clear_and_leave.ptr, clear_and_leave.len);
+
+    const res = for_screen(t, true, &alt_gfx);
+    if (res == .success) {
+        try testing.expectEqual(null, image_get_handle(alt_gfx, 7));
+    } else {
+        try testing.expectEqual(Result.no_value, res);
+    }
 }

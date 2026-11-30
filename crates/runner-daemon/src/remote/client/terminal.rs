@@ -133,6 +133,8 @@ struct Stream {
     requested: bool,
     resync_pending: usize,
     closed: bool,
+    scanner: runner_terminal::kitty::Scanner,
+    boundary: VtBoundaryState,
     listeners: BTreeMap<u64, Arc<Queue>>,
     waiting: Vec<oneshot::Sender<Result<TerminalAttachment>>>,
 }
@@ -169,6 +171,9 @@ impl Terminals {
                 requested: false,
                 resync_pending: 0,
                 closed: false,
+                // Remote panes never execute Kitty commands, so buffer 0 payload bytes.
+                scanner: runner_terminal::kitty::Scanner::with_max_bytes(0),
+                boundary: VtBoundaryState::default(),
                 listeners: BTreeMap::new(),
                 waiting: Vec::new(),
             });
@@ -197,11 +202,15 @@ impl Terminals {
             || (stream.replay_valid
                 && (stream.config.take_control || stream.controller != TerminalController::None))
         {
+            let (cell_width, cell_height) =
+                super::wire_cell_size(stream.config.cell_width, stream.config.cell_height);
             let viewport = c::ViewportRequest {
                 id: handle.next_id(),
                 session: target,
                 cols: stream.config.cols,
                 rows: stream.config.rows,
+                cell_width,
+                cell_height,
             };
             session.queue(if stream.config.take_control {
                 c::ClientMessage::TakeControl(viewport)
@@ -219,11 +228,15 @@ impl Terminals {
         stream.assembling = None;
         stream.complete = false;
         stream.resync_pending = 0;
+        let (cell_width, cell_height) =
+            super::wire_cell_size(stream.config.cell_width, stream.config.cell_height);
         session.queue(c::ClientMessage::Attach(c::AttachRequest {
             id: stream.request,
             session: target,
             cols: stream.config.cols,
             rows: stream.config.rows,
+            cell_width,
+            cell_height,
             control: if stream.config.take_control {
                 c::ControlMode::Take
             } else {
@@ -232,11 +245,14 @@ impl Terminals {
             history: None,
         }))
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn claim(
         &mut self,
         target: String,
         cols: u16,
         rows: u16,
+        cell_width: u16,
+        cell_height: u16,
         reply: oneshot::Sender<runner_core::protocol::ClientResult<serde_json::Value>>,
         session: &mut route::Session,
         handle: &route::Handle,
@@ -254,10 +270,15 @@ impl Terminals {
             session: String::new(),
             cols,
             rows,
+            cell_width: None,
+            cell_height: None,
         }
         .clamped_size();
         stream.config.cols = cols;
         stream.config.rows = rows;
+        let (wire_cw, wire_ch) = super::wire_cell_size(cell_width, cell_height);
+        stream.config.cell_width = wire_cw.unwrap_or(0);
+        stream.config.cell_height = wire_ch.unwrap_or(0);
         if stream.requested || stream.assembling.is_some() {
             let _ = reply.send(Ok(serde_json::Value::Null));
             return;
@@ -271,6 +292,8 @@ impl Terminals {
                         session: target,
                         cols,
                         rows,
+                        cell_width: wire_cw,
+                        cell_height: wire_ch,
                     }),
                     reply,
                 );
@@ -291,6 +314,8 @@ impl Terminals {
                 session: target,
                 cols,
                 rows,
+                cell_width: wire_cw,
+                cell_height: wire_ch,
                 control: c::ControlMode::IfFree,
                 history: None,
             }),
@@ -310,11 +335,15 @@ impl Terminals {
             stream.assembling = None;
             stream.complete = false;
             stream.resync_pending = 0;
+            let (cell_width, cell_height) =
+                super::wire_cell_size(stream.config.cell_width, stream.config.cell_height);
             session.queue(c::ClientMessage::Attach(c::AttachRequest {
                 id: stream.request,
                 session: target.clone(),
                 cols: stream.config.cols,
                 rows: stream.config.rows,
+                cell_width,
+                cell_height,
                 control: c::ControlMode::IfFree,
                 history: None,
             }))?;
@@ -327,6 +356,11 @@ impl Terminals {
         {
             if let Some(stream) = self.streams.get_mut(&viewport.session) {
                 (stream.config.cols, stream.config.rows) = viewport.clamped_size();
+                let (cw, ch) = viewport.clamped_cell_size();
+                if cw > 0 && ch > 0 {
+                    stream.config.cell_width = cw;
+                    stream.config.cell_height = ch;
+                }
             }
         }
     }
@@ -380,6 +414,8 @@ impl Terminals {
             stream.assembling = None;
             stream.complete = false;
             stream.resync_pending = 0;
+            stream.scanner.reset();
+            stream.boundary.reset();
             if !stream.closed {
                 stream.replay_valid = false;
             }
@@ -413,8 +449,12 @@ impl Terminals {
                         unavailable: false,
                         cols: chunk.cols,
                         rows: chunk.rows,
+                        cell_width: chunk.cell_width,
+                        cell_height: chunk.cell_height,
                         controller: TerminalController::None,
+                        title_stack: Vec::new(),
                         bytes: Vec::new(),
+                        stream: None,
                         unfinished_len: chunk.unfinished_len,
                         preceding_char: chunk.preceding_char,
                     });
@@ -423,6 +463,8 @@ impl Terminals {
                 if snapshot.seq != chunk.seq
                     || snapshot.cols != chunk.cols
                     || snapshot.rows != chunk.rows
+                    || snapshot.cell_width != chunk.cell_width
+                    || snapshot.cell_height != chunk.cell_height
                     || snapshot.preceding_char != chunk.preceding_char
                     || snapshot.unfinished_len != chunk.unfinished_len
                     || snapshot.bytes.len() + chunk.data.0.len() > 32 * 1024 * 1024
@@ -447,10 +489,55 @@ impl Terminals {
                     if snapshot.seq != resized.seq
                         || snapshot.cols != resized.cols
                         || snapshot.rows != resized.rows
+                        || snapshot.cell_width != resized.cell_width
+                        || snapshot.cell_height != resized.cell_height
                     {
                         return Err("Remote snapshot size does not match".into());
                     }
+                    let (cell_width, cell_height) =
+                        runner_core::protocol::terminal::normalize_cell_size(
+                            snapshot.cell_width,
+                            snapshot.cell_height,
+                        )
+                        .unwrap_or((0, 0));
+                    snapshot.cell_width = cell_width;
+                    snapshot.cell_height = cell_height;
                     snapshot.controller = controller.clone();
+                    // Strip any Kitty graphics commands from pre-Phase-1 hosts across both
+                    // the snapshot and subsequent Output chunks so remote panes stay text-only,
+                    // preserving VT sequence cancellation boundaries.
+                    stream.scanner.reset();
+                    stream.boundary.reset();
+                    let split = snapshot.bytes.len() - snapshot.unfinished_len;
+                    if split == snapshot.bytes.len() {
+                        snapshot.bytes = strip_remote_bytes(
+                            &mut stream.scanner,
+                            &mut stream.boundary,
+                            snapshot.bytes,
+                        );
+                        snapshot.unfinished_len = 0;
+                    } else {
+                        let raw_suffix = snapshot.bytes.split_off(split);
+                        let prefix = strip_remote_bytes(
+                            &mut stream.scanner,
+                            &mut stream.boundary,
+                            snapshot.bytes,
+                        );
+                        let suffix = strip_remote_bytes(
+                            &mut stream.scanner,
+                            &mut stream.boundary,
+                            raw_suffix,
+                        );
+                        snapshot.unfinished_len = suffix.len();
+                        snapshot.bytes = if suffix.is_empty() {
+                            prefix
+                        } else {
+                            let mut joined = Vec::with_capacity(prefix.len() + suffix.len());
+                            joined.extend_from_slice(&prefix);
+                            joined.extend_from_slice(&suffix);
+                            joined
+                        };
+                    }
                     let resync_listeners = stream.listeners.len();
                     for queue in stream.listeners.values() {
                         queue.push(TerminalFrame::Resync);
@@ -471,12 +558,20 @@ impl Terminals {
                     if resized.seq != stream.seq + 1 {
                         return Err("Remote terminal resize sequence changed".into());
                     }
+                    let (cell_width, cell_height) =
+                        runner_core::protocol::terminal::normalize_cell_size(
+                            resized.cell_width,
+                            resized.cell_height,
+                        )
+                        .unwrap_or((0, 0));
                     stream.seq = resized.seq;
                     stream.controller = controller.clone();
                     stream.push(TerminalFrame::Resized {
                         seq: resized.seq,
                         cols: resized.cols,
                         rows: resized.rows,
+                        cell_width,
+                        cell_height,
                         controller,
                     });
                 }
@@ -492,10 +587,14 @@ impl Terminals {
                     return Err("Remote terminal output sequence changed".into());
                 }
                 stream.seq = output.seq;
-                stream.push(TerminalFrame::Output {
-                    seq: output.seq,
-                    bytes: output.data.0,
-                });
+                let bytes =
+                    strip_remote_bytes(&mut stream.scanner, &mut stream.boundary, output.data.0);
+                if !bytes.is_empty() {
+                    stream.push(TerminalFrame::Output {
+                        seq: output.seq,
+                        bytes: bytes.into(),
+                    });
+                }
             }
             c::HostMessage::Closed(closed) => {
                 if let Some(stream) = self.streams.get_mut(&closed.session) {
@@ -590,4 +689,140 @@ fn controller(controller: c::Controller) -> TerminalController {
         c::Controller::Browser { name } => TerminalController::Browser { channel: 0, name },
         _ => TerminalController::None,
     }
+}
+
+/// O(1)-memory VT parser boundary tracker mirroring `BoundaryScanner::byte`
+/// without retaining sequence bodies. Used to decide whether stripping a legacy
+/// host's Kitty APC needs `CAN` (`0x18`) to cancel an interrupted VT sequence.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum VtBoundaryState {
+    #[default]
+    Ground,
+    Escape,
+    Csi,
+    Osc,
+    DcsHeader,
+    String,
+    StringEscape,
+    Utf8(u8),
+}
+
+impl VtBoundaryState {
+    fn reset(&mut self) {
+        *self = Self::Ground;
+    }
+
+    fn is_unfinished(self) -> bool {
+        self != Self::Ground
+    }
+
+    fn advance(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.byte(byte);
+        }
+    }
+
+    fn byte(&mut self, byte: u8) {
+        if matches!(self, Self::Utf8(_)) && !(0x80..=0xbf).contains(&byte) {
+            *self = Self::Ground;
+        }
+        if matches!(byte, 0x18 | 0x1a) {
+            *self = Self::Ground;
+            return;
+        }
+        if matches!(self, Self::Escape | Self::Csi | Self::DcsHeader)
+            && matches!(byte, 0..=0x1f | 0x7f)
+            && byte != 0x1b
+        {
+            return;
+        }
+        match *self {
+            Self::Ground => {
+                *self = match byte {
+                    0x1b => Self::Escape,
+                    0xc2..=0xdf => Self::Utf8(1),
+                    0xe0..=0xef => Self::Utf8(2),
+                    0xf0..=0xf4 => Self::Utf8(3),
+                    _ => Self::Ground,
+                };
+            }
+            Self::Escape => {
+                *self = match byte {
+                    0x1b => Self::Escape,
+                    b'[' => Self::Csi,
+                    b']' => Self::Osc,
+                    b'P' => Self::DcsHeader,
+                    b'X' | b'^' | b'_' => Self::String,
+                    0..=0x2f => Self::Escape,
+                    _ => Self::Ground,
+                };
+            }
+            Self::Csi | Self::DcsHeader => {
+                if byte == 0x1b {
+                    *self = Self::Escape;
+                } else if (0x40..=0x7e).contains(&byte) {
+                    *self = if matches!(self, Self::DcsHeader) {
+                        Self::String
+                    } else {
+                        Self::Ground
+                    };
+                }
+            }
+            Self::Osc | Self::String => {
+                if byte == 0x1b {
+                    *self = Self::StringEscape;
+                } else if byte == 7 && matches!(self, Self::Osc) {
+                    *self = Self::Ground;
+                }
+            }
+            Self::StringEscape => {
+                if byte == b'\\' {
+                    *self = Self::Ground;
+                } else {
+                    *self = Self::Escape;
+                    self.byte(byte);
+                }
+            }
+            Self::Utf8(left) => {
+                *self = if left == 1 {
+                    Self::Ground
+                } else {
+                    Self::Utf8(left - 1)
+                };
+            }
+        }
+    }
+}
+
+fn strip_remote_bytes(
+    scanner: &mut runner_terminal::kitty::Scanner,
+    boundary: &mut VtBoundaryState,
+    bytes: Vec<u8>,
+) -> Vec<u8> {
+    use runner_terminal::kitty::{ScanItem, ScanOutput};
+    let items = match scanner.scan(&bytes) {
+        ScanOutput::Plain(_) => {
+            boundary.advance(&bytes);
+            return bytes;
+        }
+        ScanOutput::Items(items) => items,
+    };
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            ScanItem::Text(text) => {
+                boundary.advance(&text);
+                out.extend_from_slice(&text);
+            }
+            ScanItem::Command(_) | ScanItem::Discarded => {
+                // Removing an APC that interrupted an unfinished VT sequence would otherwise
+                // glue the surrounding fragments into a different sequence (e.g. `CSI 2` + `CY`).
+                if boundary.is_unfinished() {
+                    boundary.byte(0x18);
+                    out.push(0x18);
+                }
+            }
+        }
+    }
+    out
 }

@@ -5650,6 +5650,7 @@ dependencies = [
  "anyhow",
  "base64",
  "ghostty-vt-sys",
+ "libc",
  "log",
  "png 0.18.1",
  "regex",

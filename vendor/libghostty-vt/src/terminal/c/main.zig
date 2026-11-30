@@ -15,8 +15,16 @@ pub const grid_ref_tracked = @import("grid_ref_tracked.zig");
 pub const io = @import("io.zig");
 pub const kitty_graphics = @import("kitty_graphics.zig");
 pub const kitty_graphics_get = kitty_graphics.get;
+pub const kitty_graphics_for_screen = kitty_graphics.for_screen;
 pub const kitty_graphics_animation_tick = kitty_graphics.animation_tick;
 pub const kitty_graphics_image = kitty_graphics.image_get_handle;
+pub const kitty_graphics_image_by_id_or_number = kitty_graphics.image_by_id_or_number;
+pub const kitty_graphics_image_frame_pixels = kitty_graphics.image_frame_pixels;
+pub const kitty_graphics_image_frame_gap_ms = kitty_graphics.image_frame_gap_ms;
+pub const kitty_graphics_image_iterator_new = kitty_graphics.image_iterator_new;
+pub const kitty_graphics_image_iterator_free = kitty_graphics.image_iterator_free;
+pub const kitty_graphics_image_next = kitty_graphics.image_iterator_next;
+pub const kitty_graphics_image_iterator_current = kitty_graphics.image_iterator_current;
 pub const kitty_graphics_image_get = kitty_graphics.image_get;
 pub const kitty_graphics_image_get_multi = kitty_graphics.image_get_multi;
 pub const kitty_graphics_placement_iterator_new = kitty_graphics.placement_iterator_new;
@@ -685,14 +693,19 @@ test "null output pointers return invalid_value" {
     }
     if (comptime lib.feature(.kitty_graphics)) {
         try testing.expectEqual(Result.invalid_value, kitty_graphics.placement_iterator_new(alloc, null));
+        try testing.expectEqual(Result.invalid_value, kitty_graphics.image_iterator_new(alloc, null));
         var graphics: kitty_graphics.KittyGraphics = undefined;
         try testing.expectEqual(Result.success, terminal.get(term, .kitty_graphics, @ptrCast(&graphics)));
         try testing.expectEqual(Result.invalid_value, kitty_graphics.get(graphics, .generation, null));
         var generation: u64 = 0;
         var next_ms: u64 = 0;
         try testing.expectEqual(Result.invalid_value, kitty_graphics.get(null, .generation, @ptrCast(&generation)));
+        try testing.expectEqual(Result.invalid_value, kitty_graphics.for_screen(null, false, &graphics));
+        try testing.expectEqual(Result.invalid_value, kitty_graphics.for_screen(term, false, null));
         try testing.expectEqual(Result.invalid_value, kitty_graphics.animation_tick(null, 0, &next_ms));
         try testing.expectEqual(null, kitty_graphics.image_get_handle(null, 1));
+        try testing.expectEqual(null, kitty_graphics.image_by_id_or_number(null, 1, 0));
+        try testing.expectEqual(null, kitty_graphics.image_iterator_current(null));
     }
     if (comptime lib.feature(.snapshot)) {
         var scratch: u64 = 0;

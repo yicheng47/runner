@@ -1137,10 +1137,18 @@ async fn connection_with_limits(
                     } else {
                         input_core.sessions.desktop_input(&session, binary.0)?;
                     }
+                } else if frame.kind == wire::SET_VISIBILITY {
+                    let subscriber = binary.u64()?;
+                    let visible = binary.take(1)?[0] != 0;
+                    input_core
+                        .sessions
+                        .set_terminal_visibility(&session, subscriber, visible);
                 } else {
                     let origin = binary.u64()?;
                     let cols = binary.u16()?;
                     let rows = binary.u16()?;
+                    let cell_width = binary.u16()?;
+                    let cell_height = binary.u16()?;
                     if let Some((computer, target)) = runner_core::remote::terminal_target(&session)
                     {
                         super::block_on(input_core.remote.remote_resize(
@@ -1148,6 +1156,8 @@ async fn connection_with_limits(
                             target.into(),
                             cols,
                             rows,
+                            cell_width,
+                            cell_height,
                         ))
                         .map_err(anyhow::Error::msg)?;
                     } else {
@@ -1156,6 +1166,8 @@ async fn connection_with_limits(
                             origin,
                             cols,
                             rows,
+                            cell_width,
+                            cell_height,
                             &input_core.db,
                         )?;
                     }
@@ -1261,7 +1273,16 @@ async fn connection_with_limits(
                         }
                         wire::ATTACH => {
                             let mut binary = Binary(&frame.payload); let id = binary.u64()?; let session = binary.string()?;
-                            let config: Option<runner_core::remote::RemoteTerminal> = if binary.0.is_empty() { None } else { Some(serde_json::from_slice(binary.0).map_err(|_| anyhow::anyhow!("Invalid remote terminal configuration"))?) };
+                            let (config, visible): (Option<runner_core::remote::RemoteTerminal>, bool) = if binary.0.is_empty() {
+                                (None, true)
+                            } else if binary.0.len() == 1 && (binary.0[0] == 0 || binary.0[0] == 1) {
+                                (None, binary.0[0] != 0)
+                            } else {
+                                (
+                                    Some(serde_json::from_slice(binary.0).map_err(|_| anyhow::anyhow!("Invalid remote terminal configuration"))?),
+                                    true,
+                                )
+                            };
                             if config.as_ref().is_some_and(|c| c.address() != session) { anyhow::bail!("Remote terminal address does not match"); }
                             let displaced = attachments.replace_pending(id, session.clone());
                             if !displaced.is_empty() {
@@ -1273,7 +1294,7 @@ async fn connection_with_limits(
                                 let remote = config.is_some();
                                 let attached = match config {
                                     Some(config) => super::block_on(core.remote.attach_remote(config)).map_err(crate::error::Error::msg),
-                                    None => core.sessions.attach_terminal(&session),
+                                    None => core.sessions.attach_terminal_with_visibility(&session, visible),
                                 };
                                 match attached {
                                     Ok(attachment) => {
@@ -1296,11 +1317,15 @@ async fn connection_with_limits(
                                             core.sessions.detach_terminal(&session, attachment.subscriber_id);
                                             return;
                                         }
-                                        if let Ok(Some(frames)) = forward_terminal(id, attachment, &tx, &cancel) {
-                                            if remote {
+                                        match forward_terminal(id, attachment, &tx, &cancel) {
+                                            Ok(Some(frames)) if remote => {
                                                 // Resync ownership lasts until the client replaces or detaches it.
                                                 attachments.retain_resync(id, frames);
                                                 return;
+                                            }
+                                            Ok(_) => {}
+                                            Err(err) => {
+                                                log::warn!("terminal {session} attach {id} forwarding failed: {err}");
                                             }
                                         }
                                         attachments.remove(id);
@@ -1310,7 +1335,7 @@ async fn connection_with_limits(
                             });
                         }
                         wire::DETACH => { attachments.remove_nonblocking(Binary(&frame.payload).u64()?); }
-                        wire::INPUT | wire::RESIZE => { input_tx.send(frame)?; }
+                        wire::INPUT | wire::RESIZE | wire::SET_VISIBILITY => { input_tx.send(frame)?; }
                         _ => anyhow::bail!("unexpected client frame"),
                     }
                 }
@@ -1341,13 +1366,17 @@ fn forward_terminal(
         attachment.subscriber_id,
         &attachment.snapshot,
     ))?;
-    send_chunks(
-        tx,
-        wire::SNAPSHOT_DATA,
-        id,
-        None,
-        &attachment.snapshot.bytes,
-    )?;
+    let mut reader = attachment.snapshot.take_reader();
+    if let Err(err) = send_reader_chunks(tx, wire::SNAPSHOT_DATA, id, &mut reader, cancel) {
+        drop(reader);
+        if !cancel.is_cancelled() {
+            let mut frame = wire::numbered(wire::SNAPSHOT_ERROR, id);
+            frame.payload.extend_from_slice(err.to_string().as_bytes());
+            let _ = tx.blocking_send(frame);
+        }
+        return Err(err);
+    }
+    drop(reader);
     while !cancel.is_cancelled() {
         let frame = match attachment.frames.recv() {
             Ok(TerminalFrame::Output { seq, bytes }) => {
@@ -1358,12 +1387,16 @@ fn forward_terminal(
                 seq,
                 cols,
                 rows,
+                cell_width,
+                cell_height,
                 controller,
             }) => {
                 let mut frame = wire::numbered(wire::RESIZED, id);
                 frame.payload.extend_from_slice(&seq.to_le_bytes());
                 frame.payload.extend_from_slice(&cols.to_le_bytes());
                 frame.payload.extend_from_slice(&rows.to_le_bytes());
+                frame.payload.extend_from_slice(&cell_width.to_le_bytes());
+                frame.payload.extend_from_slice(&cell_height.to_le_bytes());
                 frame.payload.extend(serde_json::to_vec(&controller)?);
                 frame
             }
@@ -1381,6 +1414,41 @@ fn forward_terminal(
         }
     }
     Ok(None)
+}
+fn send_reader_chunks(
+    tx: &mpsc::Sender<Frame>,
+    kind: u8,
+    id: u64,
+    reader: &mut dyn std::io::Read,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let size = wire::TERMINAL_CHUNK - 17;
+    let mut buf = vec![0u8; size];
+    loop {
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        let mut filled = 0usize;
+        let mut eof = false;
+        while filled < size {
+            match reader.read(&mut buf[filled..]) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(n) => filled += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        let mut frame = wire::numbered(kind, id);
+        frame.payload.push(u8::from(eof));
+        frame.payload.extend_from_slice(&buf[..filled]);
+        tx.blocking_send(frame)?;
+        if eof {
+            return Ok(());
+        }
+    }
 }
 fn send_chunks(
     tx: &mpsc::Sender<Frame>,

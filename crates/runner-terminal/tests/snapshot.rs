@@ -98,7 +98,11 @@ fn equal(a: &Terminal, b: &Terminal, context: &str) {
 
 fn restore(original: &Terminal) -> Terminal {
     let bytes = original.encode_binary_snapshot();
-    Terminal::from_binary_snapshot(&bytes, 10_000).unwrap()
+    assert!(
+        !bytes.ends_with(b"RNTS"),
+        "binary snapshot must not carry a trailing RNTS footer"
+    );
+    Terminal::from_binary_snapshot_with_title_stack(&bytes, 10_000, original.title_stack()).unwrap()
 }
 
 #[test]

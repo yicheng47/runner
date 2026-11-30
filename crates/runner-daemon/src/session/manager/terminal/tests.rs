@@ -850,7 +850,7 @@ impl SessionRuntime for RecordingRuntime {
         Ok(())
     }
 
-    fn resize(&self, _: &RuntimeSession, _: u16, _: u16) -> RuntimeResult<()> {
+    fn resize(&self, _: &RuntimeSession, _: u16, _: u16, _: u16, _: u16) -> RuntimeResult<()> {
         Ok(())
     }
 
@@ -1565,7 +1565,7 @@ fn user_input_vertical_resize_and_mouse_mode_clear_selection() {
     assert!(terminal.selection_text().is_none());
 
     select();
-    terminal.resize(8, 4);
+    terminal.resize(8, 4, 0, 0);
     assert!(wait_until(Duration::from_secs(2), || terminal.size() == (8, 4)));
     assert!(terminal.selection_text().is_none());
 
@@ -1712,7 +1712,7 @@ fn resizes_neither_release_a_held_update_early_nor_lose_it() {
     let deadline = sync_deadline(&terminal).expect("the redraw is held");
 
     for (cols, rows) in [(30, 6), (12, 3), (24, 5)] {
-        terminal.resize(cols, rows);
+        terminal.resize(cols, rows, 0, 0);
     }
     let resized = screen(&terminal);
     let held_bytes = terminal.sync_state().1;
@@ -2001,11 +2001,22 @@ fn desktop_resize_keeps_the_mirror_at_the_browser_size() {
     let mirror = TerminalMirror::attach(client, "mirror-size".into(), Arc::new(|| {})).unwrap();
     let model = core.sessions.terminal_model("mirror-size").unwrap();
     core.sessions
-        .browser_resize("mirror-size", 1, "Chrome", 37, 29, true, false, &core.db)
+        .browser_resize(
+            "mirror-size",
+            1,
+            "Chrome",
+            37,
+            29,
+            0,
+            0,
+            true,
+            false,
+            &core.db,
+        )
         .unwrap();
     assert!(wait_until(Duration::from_secs(2), || mirror.size() == (37, 29)));
 
-    mirror.resize(96, 32);
+    mirror.resize(96, 32, 0, 0);
     assert_eq!(mirror.size(), (37, 29));
     assert_eq!(model.size(), (37, 29));
     core.sessions
@@ -2021,7 +2032,7 @@ fn desktop_resize_keeps_the_mirror_at_the_browser_size() {
         .output_activity()
         .last_seq
         == 3));
-    mirror.resize(120, 35);
+    mirror.resize(120, 35, 0, 0);
     assert_eq!(mirror.size(), (37, 29));
     mirror.reattach().unwrap();
     assert_eq!(mirror.size(), model.size());
@@ -2041,7 +2052,7 @@ fn desktop_resize_updates_the_origin_mirror_in_frame_order() {
     let model = core.sessions.terminal_model("desktop-size").unwrap();
 
     for (index, (cols, rows)) in [(96, 32), (40, 12), (120, 35)].into_iter().enumerate() {
-        mirror.resize(cols, rows);
+        mirror.resize(cols, rows, 0, 0);
         core.sessions.ingest_output_chunk(
             "desktop-size",
             None,
@@ -2069,7 +2080,7 @@ fn resize_is_broadcast_to_every_subscriber_including_its_origin() {
     let client = crate::daemon::InProcessTransport::client(core.clone());
     let mut origin = client.attach("resize").unwrap();
     let mut other = client.attach("resize").unwrap();
-    client.resize("resize", origin.subscriber_id, 96, 32);
+    client.resize("resize", origin.subscriber_id, 96, 32, 0, 0);
     for attachment in [&mut origin, &mut other] {
         assert!(matches!(
             attachment.frames.recv().unwrap(),
@@ -2153,7 +2164,7 @@ fn browser_controller_follows_the_terminal_size_table() {
         (90, 30)
     );
     core.sessions
-        .browser_resize("control", 1, "First", 10, 2, true, false, &core.db)
+        .browser_resize("control", 1, "First", 10, 2, 0, 0, true, false, &core.db)
         .unwrap();
     assert_eq!(
         core.sessions.terminal_model("control").unwrap().size(),
@@ -2178,17 +2189,17 @@ fn browser_controller_follows_the_terminal_size_table() {
         (20, 8)
     );
     core.sessions
-        .browser_resize("control", 1, "First", 70, 20, false, true, &core.db)
+        .browser_resize("control", 1, "First", 70, 20, 0, 0, false, true, &core.db)
         .unwrap();
     core.sessions
-        .browser_resize("control", 2, "Second", 80, 25, false, true, &core.db)
+        .browser_resize("control", 2, "Second", 80, 25, 0, 0, false, true, &core.db)
         .unwrap();
     assert_eq!(
         core.sessions.terminal_model("control").unwrap().size(),
         (70, 20)
     );
     core.sessions
-        .browser_resize("control", 2, "Second", 80, 25, true, false, &core.db)
+        .browser_resize("control", 2, "Second", 80, 25, 0, 0, true, false, &core.db)
         .unwrap();
     core.sessions.release_browser("control", 1);
     assert_eq!(
@@ -2196,7 +2207,7 @@ fn browser_controller_follows_the_terminal_size_table() {
         runner_core::companion::Controller::You
     );
     core.sessions
-        .browser_resize("control", 1, "First", 50, 10, false, false, &core.db)
+        .browser_resize("control", 1, "First", 50, 10, 0, 0, false, false, &core.db)
         .unwrap();
     assert_eq!(
         core.sessions.terminal_model("control").unwrap().size(),
@@ -2217,17 +2228,17 @@ fn browser_controller_follows_the_terminal_size_table() {
         (80, 25)
     );
     core.sessions
-        .browser_resize("control", 1, "First", 50, 10, false, false, &core.db)
+        .browser_resize("control", 1, "First", 50, 10, 0, 0, false, false, &core.db)
         .unwrap();
     assert_eq!(
         core.sessions.terminal_model("control").unwrap().size(),
         (50, 10)
     );
     core.sessions
-        .take_back_terminal("control", 120, 35, &core.db)
+        .take_back_terminal("control", 120, 35, 0, 0, &core.db)
         .unwrap();
     core.sessions
-        .browser_resize("control", 2, "Second", 80, 25, false, false, &core.db)
+        .browser_resize("control", 2, "Second", 80, 25, 0, 0, false, false, &core.db)
         .unwrap();
     assert_eq!(
         core.sessions.terminal_model("control").unwrap().size(),
@@ -2333,6 +2344,8 @@ fn browser_viewports_clamp_to_the_approved_bounds_without_changing_desktop_sizes
                 "Browser",
                 u16::MAX,
                 u16::MAX,
+                0,
+                0,
                 take,
                 viewport,
                 &core.db,
@@ -2343,7 +2356,7 @@ fn browser_viewports_clamp_to_the_approved_bounds_without_changing_desktop_sizes
             (512, 256)
         );
         core.sessions
-            .browser_resize("bounds", 1, "Browser", 1, 1, false, true, &core.db)
+            .browser_resize("bounds", 1, "Browser", 1, 1, 0, 0, false, true, &core.db)
             .unwrap();
         assert_eq!(
             core.sessions.terminal_model("bounds").unwrap().size(),
@@ -2351,7 +2364,7 @@ fn browser_viewports_clamp_to_the_approved_bounds_without_changing_desktop_sizes
         );
     }
     core.sessions
-        .take_back_terminal("bounds", 10, 4, &core.db)
+        .take_back_terminal("bounds", 10, 4, 0, 0, &core.db)
         .unwrap();
     assert_eq!(
         core.sessions.terminal_model("bounds").unwrap().size(),
@@ -2417,7 +2430,18 @@ fn browser_input_uses_the_terminal_queue_and_the_desktop_input_observation() {
     let model = core.sessions.terminal_model(&spawned.id).unwrap();
     let backend = DaemonCore(Arc::downgrade(&core));
     core.sessions
-        .browser_resize(&spawned.id, 1, "Client", 80, 24, true, false, &core.db)
+        .browser_resize(
+            &spawned.id,
+            1,
+            "Client",
+            80,
+            24,
+            0,
+            0,
+            true,
+            false,
+            &core.db,
+        )
         .unwrap();
     model.publish_input(model.feed_output(1, "\x1b[2;1H❯ Try a task".as_bytes()));
     let before = model.input_reset_guard();
@@ -2511,6 +2535,8 @@ fn companion_snapshot_rep_continuation_fixtures_match_host() {
             seq: snapshot.seq,
             cols: snapshot.cols,
             rows: snapshot.rows,
+            cell_width: snapshot.cell_width,
+            cell_height: snapshot.cell_height,
             data: TerminalBytes(snapshot.bytes.clone()),
             more: false,
             preceding_char: snapshot.preceding_char,
@@ -2541,7 +2567,11 @@ fn companion_snapshot_rep_continuation_fixtures_match_host() {
                     unavailable: false,
                     cols: snap.cols,
                     rows: snap.rows,
+                    cell_width: 0,
+                    cell_height: 0,
+                    title_stack: Vec::new(),
                     bytes: snap.data.0,
+                    stream: None,
                     unfinished_len: snap.unfinished_len,
                     preceding_char: snap.preceding_char,
                     activity: None,
@@ -2620,6 +2650,8 @@ async fn companion_backlog_sends_final_snapshot_after_exit_for_both_queue_limits
                 session: spawned.id.clone(),
                 cols: 80,
                 rows: 24,
+                cell_width: None,
+                cell_height: None,
                 control: ControlMode::Take,
                 history: Some(0),
             }))
@@ -2663,7 +2695,7 @@ async fn companion_backlog_sends_final_snapshot_after_exit_for_both_queue_limits
             }
         }
         core.sessions
-            .take_back_terminal(&spawned.id, 512, 100, &core.db)
+            .take_back_terminal(&spawned.id, 512, 100, 0, 0, &core.db)
             .unwrap();
         core.sessions.ingest_output_chunk(
             &spawned.id,
@@ -2795,7 +2827,7 @@ fn split_tab_transfers_all_panes_and_drawer_without_sharing_viewport_sizes() {
     prepare_control_tab(&core, &["other"], &[]);
     let all = ["left", "right", "drawer"];
     core.sessions
-        .browser_resize("left", 1, "First", 100, 30, true, false, &core.db)
+        .browser_resize("left", 1, "First", 100, 30, 0, 0, true, false, &core.db)
         .unwrap();
     for id in all {
         assert_eq!(core.sessions.browser_controller(id, 1), Controller::You);
@@ -2809,20 +2841,20 @@ fn split_tab_transfers_all_panes_and_drawer_without_sharing_viewport_sizes() {
         (80, 24)
     );
     core.sessions
-        .browser_resize("right", 1, "First", 65, 40, false, true, &core.db)
+        .browser_resize("right", 1, "First", 65, 40, 0, 0, false, true, &core.db)
         .unwrap();
     assert_eq!(
         core.sessions.terminal_model("left").unwrap().size(),
         (100, 30)
     );
     core.sessions
-        .browser_resize("right", 2, "Second", 70, 35, true, false, &core.db)
+        .browser_resize("right", 2, "Second", 70, 35, 0, 0, true, false, &core.db)
         .unwrap();
     for id in all {
         assert_eq!(core.sessions.browser_controller(id, 2), Controller::You);
         assert!(core.sessions.browser_input(id, 1, b"stale").is_err());
         core.sessions
-            .browser_resize(id, 1, "First", 200, 60, false, true, &core.db)
+            .browser_resize(id, 1, "First", 200, 60, 0, 0, false, true, &core.db)
             .unwrap();
     }
     assert_eq!(
@@ -2834,7 +2866,7 @@ fn split_tab_transfers_all_panes_and_drawer_without_sharing_viewport_sizes() {
         (70, 35)
     );
     core.sessions
-        .take_back_terminal("left", 110, 42, &core.db)
+        .take_back_terminal("left", 110, 42, 0, 0, &core.db)
         .unwrap();
     for id in all {
         assert_eq!(core.sessions.browser_controller(id, 2), Controller::Desktop);
@@ -2869,10 +2901,10 @@ fn split_tab_detach_tracks_group_streams_and_ignores_stale_owner_cleanup() {
             .unwrap();
     }
     core.sessions
-        .browser_resize("left", 1, "First", 100, 30, true, false, &core.db)
+        .browser_resize("left", 1, "First", 100, 30, 0, 0, true, false, &core.db)
         .unwrap();
     core.sessions
-        .browser_resize("other", 1, "First", 90, 25, true, false, &core.db)
+        .browser_resize("other", 1, "First", 90, 25, 0, 0, true, false, &core.db)
         .unwrap();
     core.sessions
         .browser_attached("drawer", 5, 1, &core.db)
@@ -2921,7 +2953,7 @@ fn split_tab_detach_tracks_group_streams_and_ignores_stale_owner_cleanup() {
         Controller::You
     );
     core.sessions
-        .browser_resize("drawer", 2, "Second", 70, 35, true, false, &core.db)
+        .browser_resize("drawer", 2, "Second", 70, 35, 0, 0, true, false, &core.db)
         .unwrap();
     core.sessions
         .browser_attached("drawer", 6, 2, &core.db)
@@ -2956,7 +2988,7 @@ fn restarted_and_new_split_panes_inherit_the_destination_tab_controller() {
     let tab = prepare_control_tab(&core, &["left", "right"], &[]);
     let events: Arc<dyn SessionEvents> = Arc::new(core.session_events());
     core.sessions
-        .browser_resize("left", 1, "First", 100, 30, true, false, &core.db)
+        .browser_resize("left", 1, "First", 100, 30, 0, 0, true, false, &core.db)
         .unwrap();
     let old = core.sessions.attach_terminal("right").unwrap();
     core.sessions
@@ -3002,7 +3034,7 @@ fn restarted_and_new_split_panes_inherit_the_destination_tab_controller() {
         (50, 15)
     );
     core.sessions
-        .browser_resize("left", 2, "Second", 80, 24, true, false, &core.db)
+        .browser_resize("left", 2, "Second", 80, 24, 0, 0, true, false, &core.db)
         .unwrap();
     core.sessions
         .browser_attached("right", replacement.subscriber_id, 2, &core.db)
@@ -3026,7 +3058,7 @@ fn restarted_and_new_split_panes_inherit_the_destination_tab_controller() {
         Controller::None
     );
     core.sessions
-        .take_back_terminal("left", 110, 42, &core.db)
+        .take_back_terminal("left", 110, 42, 0, 0, &core.db)
         .unwrap();
     core.sessions
         .prepare_unlisted_terminal("right", (65, 25), &core.db, &events)
@@ -3047,7 +3079,7 @@ fn moving_a_pane_adopts_its_destination_without_old_tab_teardown_releasing_it() 
         let source = prepare_control_tab(&core, &["left", "moving"], &[]);
         let destination = prepare_control_tab(&core, &["other"], &[]);
         core.sessions
-            .browser_resize("left", 1, "Source", 100, 30, true, false, &core.db)
+            .browser_resize("left", 1, "Source", 100, 30, 0, 0, true, false, &core.db)
             .unwrap();
         core.sessions
             .browser_resize(
@@ -3056,6 +3088,8 @@ fn moving_a_pane_adopts_its_destination_without_old_tab_teardown_releasing_it() 
                 "Destination",
                 70,
                 25,
+                0,
+                0,
                 true,
                 false,
                 &core.db,
@@ -3149,7 +3183,7 @@ fn split_tab_if_free_claims_and_resizes_free_or_same_channel_panes_without_steal
     let core = test_core(temp.path());
     prepare_control_tab(&core, &["left", "right"], &[]);
     core.sessions
-        .browser_resize("left", 1, "First", 90, 28, true, false, &core.db)
+        .browser_resize("left", 1, "First", 90, 28, 0, 0, true, false, &core.db)
         .unwrap();
     core.sessions.release_browser_channel(1);
     assert_eq!(
@@ -3163,10 +3197,32 @@ fn split_tab_if_free_claims_and_resizes_free_or_same_channel_panes_without_steal
 
     // Reconnecting with IfFree claims the free split tab and resizes every pane.
     core.sessions
-        .browser_resize("left", 2, "Reconnected", 104, 31, false, false, &core.db)
+        .browser_resize(
+            "left",
+            2,
+            "Reconnected",
+            104,
+            31,
+            0,
+            0,
+            false,
+            false,
+            &core.db,
+        )
         .unwrap();
     core.sessions
-        .browser_resize("right", 2, "Reconnected", 72, 39, false, false, &core.db)
+        .browser_resize(
+            "right",
+            2,
+            "Reconnected",
+            72,
+            39,
+            0,
+            0,
+            false,
+            false,
+            &core.db,
+        )
         .unwrap();
     assert_eq!(core.sessions.browser_controller("left", 2), Controller::You);
     assert_eq!(
@@ -3190,7 +3246,7 @@ fn split_tab_if_free_claims_and_resizes_free_or_same_channel_panes_without_steal
         Controller::None
     );
     core.sessions
-        .browser_resize("right", 3, "Other", 60, 20, false, false, &core.db)
+        .browser_resize("right", 3, "Other", 60, 20, 0, 0, false, false, &core.db)
         .unwrap();
     assert_eq!(
         core.sessions.browser_controller("right", 2),
@@ -3199,7 +3255,18 @@ fn split_tab_if_free_claims_and_resizes_free_or_same_channel_panes_without_steal
     assert_eq!(core.sessions.browser_controller("left", 2), Controller::You);
 
     core.sessions
-        .browser_resize("right", 2, "Reconnected", 76, 41, false, false, &core.db)
+        .browser_resize(
+            "right",
+            2,
+            "Reconnected",
+            76,
+            41,
+            0,
+            0,
+            false,
+            false,
+            &core.db,
+        )
         .unwrap();
     assert_eq!(
         core.sessions.browser_controller("right", 2),
@@ -3211,10 +3278,21 @@ fn split_tab_if_free_claims_and_resizes_free_or_same_channel_panes_without_steal
     );
 
     core.sessions
-        .take_back_terminal("left", 110, 42, &core.db)
+        .take_back_terminal("left", 110, 42, 0, 0, &core.db)
         .unwrap();
     core.sessions
-        .browser_resize("right", 2, "Reconnected", 60, 20, false, false, &core.db)
+        .browser_resize(
+            "right",
+            2,
+            "Reconnected",
+            60,
+            20,
+            0,
+            0,
+            false,
+            false,
+            &core.db,
+        )
         .unwrap();
     assert_eq!(
         core.sessions.browser_controller("left", 2),
@@ -3237,7 +3315,18 @@ fn split_tab_if_free_claims_and_resizes_free_or_same_channel_panes_without_steal
         .prepare_unlisted_terminal("split-client-owned", (80, 24), &core.db, &events)
         .unwrap();
     core.sessions
-        .browser_resize("left", 2, "Reconnected", 104, 31, true, false, &core.db)
+        .browser_resize(
+            "left",
+            2,
+            "Reconnected",
+            104,
+            31,
+            0,
+            0,
+            true,
+            false,
+            &core.db,
+        )
         .unwrap();
     crate::ops::node::node_tab_upsert(
         &core,
@@ -3257,6 +3346,8 @@ fn split_tab_if_free_claims_and_resizes_free_or_same_channel_panes_without_steal
             "Reconnected",
             88,
             34,
+            0,
+            0,
             false,
             false,
             &core.db,
@@ -3275,7 +3366,7 @@ fn split_tab_if_free_claims_and_resizes_free_or_same_channel_panes_without_steal
     );
 
     core.sessions
-        .take_back_terminal("left", 112, 40, &core.db)
+        .take_back_terminal("left", 112, 40, 0, 0, &core.db)
         .unwrap();
     core.sessions
         .prepare_unlisted_terminal("split-desktop-owned", (96, 28), &core.db, &events)
@@ -3300,6 +3391,8 @@ fn split_tab_if_free_claims_and_resizes_free_or_same_channel_panes_without_steal
             "Reconnected",
             64,
             22,
+            0,
+            0,
             false,
             false,
             &core.db,
@@ -3334,10 +3427,21 @@ fn release_browser_channel_touches_only_sessions_owned_by_that_channel_1377() {
             .unwrap();
     }
     core.sessions
-        .browser_resize("ch1-owned", 1, "Phone", 80, 24, true, false, &core.db)
+        .browser_resize("ch1-owned", 1, "Phone", 80, 24, 0, 0, true, false, &core.db)
         .unwrap();
     core.sessions
-        .browser_resize("ch2-owned", 2, "Tablet", 80, 24, true, false, &core.db)
+        .browser_resize(
+            "ch2-owned",
+            2,
+            "Tablet",
+            80,
+            24,
+            0,
+            0,
+            true,
+            false,
+            &core.db,
+        )
         .unwrap();
 
     // Hold `wedged`'s SessionState lock on another thread for the entire channel release check.
@@ -3374,4 +3478,475 @@ fn release_browser_channel_touches_only_sessions_owned_by_that_channel_1377() {
     let _ = unlock_tx.send(());
     holder.join().unwrap();
     core.sessions.drain_terminal_workers();
+}
+
+#[tokio::test]
+async fn companion_strips_30mib_kitty_transmission_without_empty_frame_or_resync_and_preserves_1016(
+) {
+    use crate::companion::core::DaemonCore;
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use runner_core::companion::*;
+
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(RecordingRuntime::default());
+    let core = Arc::new(test_core_with_runtime(temp.path(), runtime.clone()));
+    core.sessions
+        .init_kitty_relay_store(core.app_data_dir.join("kitty-relay"));
+    let role = {
+        let conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "probe", "probe", "trae", "probe");
+        crate::ops::role::get(&conn, "probe").unwrap()
+    };
+    let spawned = core
+        .sessions
+        .spawn_direct(
+            &role,
+            DirectLaunch {
+                cwd: Some(temp.path().to_str().unwrap().into()),
+                cols: Some(80),
+                rows: Some(24),
+                ..Default::default()
+            },
+            &core.app_data_dir,
+            core.db.clone(),
+            Arc::new(core.session_events()),
+        )
+        .unwrap();
+    core.sessions
+        .resize_with_cell_size(&spawned.id, 80, 24, 10, 20, &core.db)
+        .unwrap();
+
+    let backend = Arc::new(DaemonCore(Arc::downgrade(&core)));
+    let mut adapter = crate::companion::Adapter::new(backend.clone(), 88, "phone".into()).unwrap();
+    adapter
+        .request(ClientMessage::Attach(AttachRequest {
+            id: 1,
+            session: spawned.id.clone(),
+            cols: 80,
+            rows: 24,
+            cell_width: Some(10),
+            cell_height: Some(20),
+            control: ControlMode::Take,
+            history: Some(0),
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        companion_next(&mut adapter).await,
+        HostMessage::Result(_)
+    ));
+    let HostMessage::Snapshot(initial) = companion_next(&mut adapter).await else {
+        panic!("expected initial snapshot");
+    };
+    assert_eq!((initial.cell_width, initial.cell_height), (10, 20));
+    assert!(matches!(
+        companion_next(&mut adapter).await,
+        HostMessage::Resized(_)
+    ));
+
+    // Stream ~30 MiB of Kitty direct graphics (3072x2560 RGBA = 31,457,280 bytes raw -> ~41.9 MiB
+    // base64, chunked at 4096 bytes) flanked by ordinary text and DEC mode 1016.
+    let events = core.session_events();
+    core.sessions
+        .ingest_output_chunk(&spawned.id, None, b"BEFORE-\x1b[?1016h", &events);
+    let raw_bytes = 3072usize * 2560 * 4;
+    let chunk_raw = vec![0x7fu8; 3072]; // exact multiple of 3 -> 4096 base64 chars
+    let chunk_b64 = STANDARD.encode(&chunk_raw);
+    let total_chunks = raw_bytes / chunk_raw.len();
+    for idx in 0..total_chunks {
+        let more = u8::from(idx + 1 < total_chunks);
+        let cmd = if idx == 0 {
+            format!("\x1b_Ga=T,f=32,s=3072,v=2560,i=42,m={more};{chunk_b64}\x1b\\")
+        } else {
+            format!("\x1b_Gm={more};{chunk_b64}\x1b\\")
+        };
+        core.sessions
+            .ingest_output_chunk(&spawned.id, None, cmd.as_bytes(), &events);
+    }
+    core.sessions
+        .ingest_output_chunk(&spawned.id, None, b"-AFTER", &events);
+
+    // Collect companion outputs until `-AFTER` arrives. Verify zero graphics bytes, zero empty
+    // output messages, zero resyncs (snapshots), and preserved mode 1016.
+    let mut received = Vec::new();
+    while !received.windows(6).any(|w| w == b"-AFTER") {
+        match companion_next(&mut adapter).await {
+            HostMessage::Output(output) => {
+                assert!(
+                    !output.data.0.is_empty(),
+                    "companion must never receive an empty output message"
+                );
+                assert!(
+                    !output.data.0.windows(3).any(|w| w == b"\x1b_G"),
+                    "companion must never receive Kitty graphics sequences"
+                );
+                received.extend_from_slice(&output.data.0);
+            }
+            HostMessage::Snapshot(_) => {
+                panic!("30 MiB stripped graphics must not trigger a companion resync");
+            }
+            HostMessage::Resized(_) => {}
+            other => panic!("unexpected companion message: {other:?}"),
+        }
+    }
+    assert_eq!(received, b"BEFORE-\x1b[?1016h-AFTER");
+
+    // Verify a companion VT snapshot taken while the 30 MiB image is live carries no graphics and
+    // preserves mode 1016.
+    let comp_snap = core
+        .sessions
+        .attach_terminal_with_history(&spawned.id, 0)
+        .unwrap()
+        .snapshot;
+    assert!(
+        !comp_snap.bytes.windows(3).any(|w| w == b"\x1b_G"),
+        "companion snapshot must carry no Kitty graphics"
+    );
+    assert!(
+        comp_snap.bytes.windows(8).any(|w| w == b"\x1b[?1016h"),
+        "companion snapshot must preserve mode 1016"
+    );
+
+    core.sessions.kill(&spawned.id).unwrap();
+    core.sessions.drain_terminal_workers();
+}
+
+#[test]
+fn companion_terminal_attach_handles_close_and_rebind_interleaving() {
+    use std::sync::Barrier;
+
+    let temp = tempfile::tempdir().unwrap();
+    let core = test_core(temp.path());
+    let events: Arc<dyn SessionEvents> = Arc::new(core.session_events());
+
+    // Case 1: release_terminal races between CompanionTerminal::attach's Weak::upgrade and state.lock().
+    let session_id = "comp-race-close";
+    core.sessions
+        .prepare_unlisted_terminal(session_id, (40, 12), &core.db, &events)
+        .unwrap();
+    core.sessions
+        .ingest_output_chunk(session_id, None, b"GEN1-CLOSE", events.as_ref());
+    let (_initial_att, source) = core
+        .sessions
+        .attach_companion_terminal(session_id, 100)
+        .unwrap();
+
+    let entered_hook = Arc::new(Barrier::new(2));
+    let release_hook = Arc::new(Barrier::new(2));
+    let hook_entered = Arc::clone(&entered_hook);
+    let hook_release = Arc::clone(&release_hook);
+    let source_t = Arc::clone(&source);
+    let attach_thread = std::thread::spawn(move || {
+        source_t.attach_with_before_lock_hook(move || {
+            hook_entered.wait();
+            hook_release.wait();
+        })
+    });
+
+    entered_hook.wait();
+    core.sessions.forget_session_state(session_id);
+    release_hook.wait();
+
+    let mut att = attach_thread
+        .join()
+        .unwrap()
+        .expect("companion attach racing with release must receive final snapshot");
+    let replayed = runner_terminal::replay::Terminal::from_snapshot(&att.snapshot).unwrap();
+    assert!(
+        replayed.visible_lines()[0].contains("GEN1-CLOSE"),
+        "expected GEN1-CLOSE final snapshot, got {:?}",
+        replayed.visible_lines()
+    );
+    assert!(
+        att.frames.recv().is_err(),
+        "final snapshot attachment must close frames immediately"
+    );
+
+    // Case 2: in-place terminal replacement on the SAME SessionState races between Weak::upgrade and state.lock().
+    let session_id2 = "comp-race-rebind";
+    core.sessions
+        .prepare_unlisted_terminal(session_id2, (40, 12), &core.db, &events)
+        .unwrap();
+    core.sessions
+        .ingest_output_chunk(session_id2, None, b"GEN1-REBIND", events.as_ref());
+    let (_initial_att2, source2) = core
+        .sessions
+        .attach_companion_terminal(session_id2, 100)
+        .unwrap();
+
+    // Prepare a separate successor TerminalModel ready to install on the SAME SessionState.
+    let successor_id = "comp-race-rebind-successor";
+    core.sessions
+        .prepare_unlisted_terminal(successor_id, (40, 12), &core.db, &events)
+        .unwrap();
+    core.sessions
+        .ingest_output_chunk(successor_id, None, b"GEN2-NEW", events.as_ref());
+    let successor_model = core.sessions.terminal_model(successor_id).unwrap();
+
+    let entered_hook2 = Arc::new(Barrier::new(2));
+    let release_hook2 = Arc::new(Barrier::new(2));
+    let hook_entered2 = Arc::clone(&entered_hook2);
+    let hook_release2 = Arc::clone(&release_hook2);
+    let source2_t = Arc::clone(&source2);
+    let attach_thread2 = std::thread::spawn(move || {
+        source2_t.attach_with_before_lock_hook(move || {
+            hook_entered2.wait();
+            hook_release2.wait();
+        })
+    });
+
+    entered_hook2.wait();
+    // Mirror `install_handle`'s in-place replacement on the exact same `SessionState`:
+    // finish old companion terminals and install the successor model.
+    let workers = {
+        let state = core.sessions.session_state(session_id2).unwrap();
+        let mut guard = state.lock().unwrap();
+        guard.finish_companion_terminals();
+        for sub in guard.subscribers.drain(..) {
+            sub.queue.close();
+        }
+        guard
+            .terminal
+            .replace(Arc::clone(&successor_model))
+            .map(|m| m.stop_workers())
+            .unwrap_or_default()
+    };
+    release_hook2.wait();
+
+    let mut att2 = attach_thread2
+        .join()
+        .unwrap()
+        .expect("companion attach racing with in-place rebind must receive GEN1 final snapshot");
+    let replayed2 = runner_terminal::replay::Terminal::from_snapshot(&att2.snapshot).unwrap();
+    assert!(
+        replayed2.visible_lines()[0].contains("GEN1-REBIND"),
+        "must receive GEN1-REBIND, not GEN2-NEW: {:?}",
+        replayed2.visible_lines()
+    );
+    assert!(att2.frames.recv().is_err());
+    assert!(
+        source2.attach().is_err(),
+        "finished GEN1 companion source must never attach to successor generation on same SessionState"
+    );
+
+    for w in workers {
+        let _ = w.join();
+    }
+    core.sessions.discard_unlisted_terminal(session_id2);
+    core.sessions.discard_unlisted_terminal(successor_id);
+}
+
+#[test]
+fn ingest_output_preserves_vt_cancellation_boundary_for_visible_hidden_and_companion() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    use runner_core::protocol::terminal::TerminalFrame;
+
+    let temp = tempfile::tempdir().unwrap();
+    let core = test_core(temp.path());
+    let events: Arc<dyn SessionEvents> = Arc::new(core.session_events());
+    let session_id = "vt-boundary-all-subs";
+    core.sessions
+        .prepare_unlisted_terminal(session_id, (40, 12), &core.db, &events)
+        .unwrap();
+
+    let mut vis_att = core
+        .sessions
+        .attach_terminal_with_visibility(session_id, true)
+        .unwrap();
+    let mut hid_att = core
+        .sessions
+        .attach_terminal_with_visibility(session_id, false)
+        .unwrap();
+    let (mut comp_att, _comp_src) = core
+        .sessions
+        .attach_companion_terminal(session_id, 100)
+        .unwrap();
+
+    let img_b64 = STANDARD.encode([255u8, 0, 0, 255]);
+    let img_cmd = format!("\x1b_Ga=t,i=5,f=32,s=1,v=1,q=2;{img_b64}\x1b\\");
+    // Split bursts: CSI 2 -> relayed image -> CY-DONE.
+    core.sessions
+        .ingest_output_chunk(session_id, None, b"\x1b[2", events.as_ref());
+    core.sessions
+        .ingest_output_chunk(session_id, None, img_cmd.as_bytes(), events.as_ref());
+    core.sessions
+        .ingest_output_chunk(session_id, None, b"CY-DONE", events.as_ref());
+
+    let drain_into_replay =
+        |att: &mut runner_core::protocol::terminal::TerminalAttachment| -> String {
+            let mut term = runner_terminal::replay::Terminal::new(40, 12);
+            let mut collected = Vec::new();
+            while !collected.windows(7).any(|w| w == b"CY-DONE") {
+                match att.frames.recv().unwrap() {
+                    TerminalFrame::Output { bytes, .. } => {
+                        collected.extend_from_slice(&bytes);
+                        term.advance(&bytes);
+                    }
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+            term.visible_lines()[0].clone()
+        };
+
+    assert_eq!(drain_into_replay(&mut vis_att), "CY-DONE");
+    assert_eq!(drain_into_replay(&mut hid_att), "CY-DONE");
+    assert_eq!(drain_into_replay(&mut comp_att), "CY-DONE");
+
+    core.sessions.discard_unlisted_terminal(session_id);
+}
+
+#[test]
+fn handoff_write_failure_resyncs_visible_suppresses_hidden_and_ignores_companion() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    use runner_core::protocol::terminal::TerminalFrame;
+
+    let temp = tempfile::tempdir().unwrap();
+    let core = test_core(temp.path());
+    let events: Arc<dyn SessionEvents> = Arc::new(core.session_events());
+    let session_id = "handoff-fail-resync";
+    core.sessions
+        .prepare_unlisted_terminal(session_id, (40, 12), &core.db, &events)
+        .unwrap();
+
+    let mut vis_att = core
+        .sessions
+        .attach_terminal_with_visibility(session_id, true)
+        .unwrap();
+    let mut hid_att = core
+        .sessions
+        .attach_terminal_with_visibility(session_id, false)
+        .unwrap();
+    let hid_sub_id = hid_att.subscriber_id;
+    let (mut comp_att, _comp_src) = core
+        .sessions
+        .attach_companion_terminal(session_id, 100)
+        .unwrap();
+
+    // Break the daemon's relay directory so `write_handoff_for_screen` fails.
+    std::fs::remove_dir_all(core.sessions.kitty_relay_store().dir()).unwrap();
+
+    let img_b64 = STANDARD.encode([10u8, 20, 30, 255]);
+    let cmd = format!("\x1b_Ga=T,i=1,f=32,s=1,v=1,q=2;{img_b64}\x1b\\AFTER");
+    core.sessions
+        .ingest_output_chunk(session_id, None, cmd.as_bytes(), events.as_ref());
+
+    // Visible subscriber must receive TerminalFrame::Resync.
+    loop {
+        match vis_att.frames.recv().unwrap() {
+            TerminalFrame::Resync => break,
+            TerminalFrame::Output { .. } => continue,
+            other => panic!("unexpected visible frame: {other:?}"),
+        }
+    }
+
+    // Companion subscriber receives AFTER without a spurious Resync.
+    match comp_att.frames.recv().unwrap() {
+        TerminalFrame::Output { bytes, .. } => assert_eq!(bytes.as_slice(), b"AFTER"),
+        other => panic!("companion must not receive Resync on handoff failure, got {other:?}"),
+    }
+
+    // Hidden subscriber receives AFTER while hidden, and Resync once it becomes visible.
+    match hid_att.frames.recv().unwrap() {
+        TerminalFrame::Output { bytes, .. } => assert_eq!(bytes.as_slice(), b"AFTER"),
+        other => panic!("hidden subscriber should get text while hidden, got {other:?}"),
+    }
+    core.sessions
+        .set_terminal_visibility(session_id, hid_sub_id, true);
+    assert!(matches!(
+        hid_att.frames.recv().unwrap(),
+        TerminalFrame::Resync
+    ));
+
+    core.sessions.discard_unlisted_terminal(session_id);
+}
+
+#[test]
+fn rebind_abandoning_displayed_image_replacement_resyncs_immediately_without_output() {
+    use crate::session::manager::terminal::SessionTerminalBinding;
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    use runner_core::protocol::terminal::TerminalFrame;
+
+    let temp = tempfile::tempdir().unwrap();
+    let core = test_core(temp.path());
+    let events: Arc<dyn SessionEvents> = Arc::new(core.session_events());
+    let session_id = "rebind-silent-resync";
+    core.sessions
+        .prepare_unlisted_terminal(session_id, (40, 12), &core.db, &events)
+        .unwrap();
+
+    // Display image 1 first, then attach visible, hidden, and companion subscribers
+    // (each starts cleanly synced with image 1 in its initial snapshot and graphics_skipped == false).
+    let red = STANDARD.encode([255u8, 0, 0, 255]);
+    let initial = format!("\x1b_Ga=T,i=1,f=32,s=1,v=1,q=2;{red}\x1b\\READY");
+    core.sessions
+        .ingest_output_chunk(session_id, None, initial.as_bytes(), events.as_ref());
+
+    let mut vis_att = core
+        .sessions
+        .attach_terminal_with_visibility(session_id, true)
+        .unwrap();
+    let mut hid_att = core
+        .sessions
+        .attach_terminal_with_visibility(session_id, false)
+        .unwrap();
+    let hid_sub_id = hid_att.subscriber_id;
+    let (mut comp_att, _comp_src) = core
+        .sessions
+        .attach_companion_terminal(session_id, 100)
+        .unwrap();
+
+    // Start an incomplete chunked replacement for already-displayed image 1 (so image 1 stays on screen).
+    let partial = format!("\x1b_Ga=T,i=1,f=32,s=1,v=1,m=1,q=2;{red}\x1b\\");
+    core.sessions
+        .ingest_output_chunk(session_id, None, partial.as_bytes(), events.as_ref());
+
+    // Rebind the terminal to a silent successor process: no subsequent PTY bytes arrive!
+    let (terminal, started_at) = {
+        let state = core.sessions.session_state(session_id).unwrap();
+        let state = state.lock().unwrap();
+        (
+            state.terminal.clone().unwrap(),
+            state.terminal_started_at.clone().unwrap(),
+        )
+    };
+    core.sessions.rebind_terminal_session_from_binding(
+        session_id,
+        &terminal,
+        &started_at,
+        SessionTerminalBinding {
+            runtime: None,
+            agent: false,
+            cwd: None,
+            started_at: Some("gen-2".into()),
+            initial_title: "gen-2".into(),
+            initial_conversation_id: None,
+        },
+    );
+
+    // Visible subscriber must receive Resync immediately without any new PTY output.
+    assert!(
+        matches!(vis_att.frames.recv().unwrap(), TerminalFrame::Resync),
+        "visible mirror must receive Resync immediately when rebind deletes a replaced image"
+    );
+
+    // Hidden subscriber must have graphics_skipped set and receive Resync as soon as it becomes visible.
+    core.sessions
+        .set_terminal_visibility(session_id, hid_sub_id, true);
+    assert!(
+        matches!(hid_att.frames.recv().unwrap(), TerminalFrame::Resync),
+        "hidden mirror must receive Resync upon returning visible after silent rebind delete"
+    );
+
+    // Companion subscriber must not receive Resync (next plain output arrives cleanly without Resync).
+    core.sessions
+        .ingest_output_chunk(session_id, None, b"NEXT", events.as_ref());
+    match comp_att.frames.recv().unwrap() {
+        TerminalFrame::Output { bytes, .. } => assert_eq!(bytes.as_slice(), b"NEXT"),
+        other => panic!("companion must not receive Resync on rebind graphics delete: {other:?}"),
+    }
+
+    core.sessions.forget_session_state(session_id);
 }

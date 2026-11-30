@@ -245,6 +245,13 @@ typedef const struct GhosttyKittyGraphicsImageImpl* GhosttyKittyGraphicsImage;
 typedef struct GhosttyKittyGraphicsPlacementIteratorImpl* GhosttyKittyGraphicsPlacementIterator;
 
 /**
+ * Opaque handle to a Kitty graphics image iterator.
+ *
+ * @ingroup kitty_graphics
+ */
+typedef struct GhosttyKittyGraphicsImageIteratorImpl* GhosttyKittyGraphicsImageIterator;
+
+/**
  * Opaque handle to a render state instance.
  *
  * @ingroup render

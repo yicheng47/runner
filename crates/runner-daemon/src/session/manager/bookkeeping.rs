@@ -166,6 +166,65 @@ impl SessionManager {
             .and_then(|state| state.lock().unwrap().last_requested_size)
     }
 
+    pub(super) fn latest_requested_cell_size(&self, session_id: &str) -> Option<(u16, u16)> {
+        self.session_state(session_id).and_then(|state| {
+            let state = state.lock().unwrap();
+            state.last_requested_cell_size.or_else(|| {
+                state.terminal.as_ref().and_then(|model| {
+                    let cell = model.cell_size();
+                    (cell.width > 0 && cell.height > 0).then_some((cell.width, cell.height))
+                })
+            })
+        })
+    }
+
+    pub(super) fn last_desktop_cell_size(&self) -> Option<(u16, u16)> {
+        *self.last_desktop_cell_size.lock().unwrap()
+    }
+
+    pub(super) fn remember_desktop_cell_size(&self, cell: (u16, u16)) {
+        *self.last_desktop_cell_size.lock().unwrap() = Some(cell);
+    }
+
+    pub(crate) fn init_kitty_relay_store(&self, dir: PathBuf) {
+        let mut slot = self.kitty_relay_store.lock().unwrap();
+        if slot.is_some() {
+            return;
+        }
+        match runner_terminal::kitty::RelayStore::new(dir) {
+            Ok(store) => *slot = Some(Arc::new(store)),
+            Err(error) => log::warn!("init kitty relay store failed: {error}"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn subscriber_visibilities(&self, session_id: &str) -> Vec<bool> {
+        self.session_state(session_id)
+            .map(|state| {
+                state
+                    .lock()
+                    .unwrap()
+                    .subscribers
+                    .iter()
+                    .map(|s| s.visible)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn kitty_relay_store(&self) -> Arc<runner_terminal::kitty::RelayStore> {
+        let mut slot = self.kitty_relay_store.lock().unwrap();
+        if let Some(store) = slot.as_ref() {
+            return Arc::clone(store);
+        }
+        let store = Arc::new(
+            runner_terminal::kitty::RelayStore::ephemeral()
+                .expect("create ephemeral kitty relay store"),
+        );
+        *slot = Some(Arc::clone(&store));
+        store
+    }
+
     pub fn register_delivery_listener(
         &self,
         session_id: &str,

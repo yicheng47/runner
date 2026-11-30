@@ -1036,25 +1036,52 @@ impl SessionManager {
     /// the spawn-time grid regardless of how big the visible grid
     /// is.
     pub fn resize(&self, session_id: &str, cols: u16, rows: u16, pool: &Arc<DbPool>) -> Result<()> {
+        self.resize_with_cell_size(session_id, cols, rows, 0, 0, pool)
+    }
+
+    pub fn resize_with_cell_size(
+        &self,
+        session_id: &str,
+        cols: u16,
+        rows: u16,
+        cell_width: u16,
+        cell_height: u16,
+        pool: &Arc<DbPool>,
+    ) -> Result<()> {
         let mut control = self.terminal_control.lock().unwrap();
         self.resize_controlled(
             session_id,
             cols,
             rows,
+            cell_width,
+            cell_height,
             pool,
             terminal::ResizeControl::Desktop,
             &mut control,
         )
     }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn resize_controlled(
         &self,
         session_id: &str,
         cols: u16,
         rows: u16,
+        cell_width: u16,
+        cell_height: u16,
         pool: &Arc<DbPool>,
         control: terminal::ResizeControl,
         control_state: &mut terminal::ControlState,
     ) -> Result<()> {
+        let incoming_cell =
+            runner_core::protocol::terminal::normalize_cell_size(cell_width, cell_height);
+        if matches!(
+            control,
+            terminal::ResizeControl::Desktop | terminal::ResizeControl::TakeBack
+        ) {
+            if let Some(cell) = incoming_cell {
+                self.remember_desktop_cell_size(cell);
+            }
+        }
         let state = self.session_state_or_insert(session_id);
         let settle_ms = self
             .resize_settle_ms
@@ -1067,14 +1094,26 @@ impl SessionManager {
                 .as_ref()
                 .map(|model| model.size())
                 .or(session.last_requested_size);
+            let previous_cell = session
+                .terminal
+                .as_ref()
+                .map(|model| model.cell_size())
+                .filter(|cell| cell.is_known())
+                .map(|cell| (cell.width, cell.height))
+                .or(session.last_requested_cell_size);
+            let effective_cell = incoming_cell.or(previous_cell);
             let applied = control.apply(&mut session.controller);
             control_state.record_session_controller(session_id, &session.controller);
-            let size_changed = previous_size != Some((cols, rows));
+            let grid_size_changed = previous_size != Some((cols, rows));
+            let cell_size_changed = effective_cell != previous_cell;
+            let size_changed = grid_size_changed || cell_size_changed;
             let controller_changed = session.controller != previous_controller;
             log::debug!(
                 "resize request: session={session_id} {} -> {cols}x{rows} \
-                 size_changed={size_changed} controller={:?} -> {:?} applied={applied}",
+                 cell={:?} -> {:?} size_changed={size_changed} controller={:?} -> {:?} applied={applied}",
                 previous_size.map_or_else(|| "none".into(), |(c, r)| format!("{c}x{r}")),
+                previous_cell,
+                effective_cell,
                 previous_controller.wire(),
                 session.controller.wire(),
             );
@@ -1084,40 +1123,54 @@ impl SessionManager {
             if !applied || !(size_changed || controller_changed) {
                 return Ok(());
             }
+
+            let mut ioctl_count = 0;
+            // On Windows, a change of cell size alone updates runnerd and the mirrors
+            // without resizing ConPTY, which repaints on any resize.
+            let skip_conpty_cell_only = cfg!(windows) && !grid_size_changed && cell_size_changed;
+            if !(session.killed || session.resuming || skip_conpty_cell_only) {
+                if let Some(rt_session) = session
+                    .handle
+                    .as_ref()
+                    .map(|handle| handle.runtime_session.clone())
+                {
+                    ioctl_count = 1;
+                    let (pixel_width, pixel_height) =
+                        super::super::runtime::pty_pixel_size(cols, rows, effective_cell);
+                    if let Err(error) =
+                        self.runtime
+                            .resize(&rt_session, cols, rows, pixel_width, pixel_height)
+                    {
+                        session.controller = previous_controller;
+                        control_state.record_session_controller(session_id, &session.controller);
+                        return Err(error.into());
+                    }
+                }
+            }
+
             let controller = session.controller.wire();
+            let (out_cell_w, out_cell_h) = effective_cell.unwrap_or((0, 0));
             if let Some(model) = &session.terminal {
-                model.resize(cols, rows);
+                model.resize_with_cell_size(cols, rows, out_cell_w, out_cell_h);
             }
             session.output_seq += 1;
             let seq = session.output_seq;
-            Self::push_frame(
+            Self::push_plain_frame(
                 &mut session,
                 runner_core::protocol::terminal::TerminalFrame::Resized {
                     seq,
                     cols,
                     rows,
+                    cell_width: out_cell_w,
+                    cell_height: out_cell_h,
                     controller,
                 },
             );
             session.last_requested_size = Some((cols, rows));
+            session.last_requested_cell_size = effective_cell;
             session.last_requested_size_dirty = true;
             let stamp = session.bump_resize_stamp();
-
-            let mut ioctl_count = 0;
-            let resize_result = if session.killed || session.resuming {
-                Ok(())
-            } else if let Some(rt_session) = session
-                .handle
-                .as_ref()
-                .map(|handle| handle.runtime_session.clone())
-            {
-                ioctl_count = 1;
-                self.runtime
-                    .resize(&rt_session, cols, rows)
-                    .map_err(Into::into)
-            } else {
-                Ok(())
-            };
+            let resize_result: Result<()> = Ok(());
 
             let settle_generation = match session.pending_resize.as_mut() {
                 Some(pending) => {
@@ -1308,6 +1361,7 @@ impl SessionManager {
             let workers = state.release_terminal();
             state.output_seq = 0;
             state.last_requested_size = None;
+            state.last_requested_cell_size = None;
             state.last_requested_size_dirty = false;
             state.bump_resize_stamp();
             state.pending_resize = None;
@@ -1352,30 +1406,72 @@ impl SessionManager {
             }) {
                 return;
             }
-            state.output_seq += 1;
-            let seq = state.output_seq;
             state
                 .model
                 .apply(SessionEvent::Output, crate::session::clock::state_now());
-            Self::push_frame(
-                &mut state,
-                runner_core::protocol::terminal::TerminalFrame::Output {
-                    seq,
-                    bytes: bytes.to_vec(),
-                },
-            );
             let model = state.terminal.clone();
-            let observation = model
-                .as_ref()
-                .and_then(|model| model.feed_output(seq, bytes));
+            let observation = if let Some(model) = model.as_ref() {
+                match model.scan_output_for_graphics(bytes) {
+                    None => {
+                        state.output_seq += 1;
+                        let seq = state.output_seq;
+                        if !state.subscribers.is_empty() {
+                            Self::push_plain_frame(
+                                &mut state,
+                                runner_core::protocol::terminal::TerminalFrame::Output {
+                                    seq,
+                                    bytes: bytes.to_vec().into(),
+                                },
+                            );
+                        }
+                        model.feed_output(seq, bytes)
+                    }
+                    Some(items) => {
+                        let first_seq = state.output_seq + 1;
+                        let (observation, frames) = model.feed_graphics_items(first_seq, items);
+                        let last_seq =
+                            first_seq.saturating_add(frames.len().saturating_sub(1) as u64);
+                        state.output_seq = last_seq;
+                        for (idx, frame) in frames.into_iter().enumerate() {
+                            Self::push_graphics_frame(
+                                &mut state,
+                                first_seq + idx as u64,
+                                frame.into(),
+                            );
+                        }
+                        observation
+                    }
+                }
+            } else {
+                state.output_seq += 1;
+                let seq = state.output_seq;
+                if !state.subscribers.is_empty() {
+                    Self::push_plain_frame(
+                        &mut state,
+                        runner_core::protocol::terminal::TerminalFrame::Output {
+                            seq,
+                            bytes: bytes.to_vec().into(),
+                        },
+                    );
+                }
+                None
+            };
             if model
                 .as_ref()
                 .is_some_and(|model| model.take_resync_needed())
             {
-                Self::push_frame(
+                if let Some(model) = model.as_ref() {
+                    let _ = model.take_graphics_resync_needed();
+                }
+                Self::push_plain_frame(
                     &mut state,
                     runner_core::protocol::terminal::TerminalFrame::Resync,
                 );
+            } else if model
+                .as_ref()
+                .is_some_and(|model| model.take_graphics_resync_needed())
+            {
+                Self::push_graphics_resync(&mut state);
             }
             let program_statuses = model
                 .as_ref()

@@ -9,13 +9,15 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::kitty::CellSize;
 use crate::palette::{self, Color, NamedColor, Rgb, ScreenColors, TerminalPalette};
 use crate::types::{
     point_to_viewport, CellFlags, Column, CursorShape, CursorStyle, FindMatch, GridPoint,
     Hyperlink, Line, RenderCursor, SelectionRange, TerminalModeFlags,
 };
 use crate::vt::{
-    self, CellContentTag, CellInfo, GridPointTag, RenderCursorInfo, RenderState, Style, StyleColor,
+    self, CellContentTag, CellInfo, GridPointTag, RenderCursorInfo, RenderImagePlacement,
+    RenderState, Style, StyleColor,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -477,6 +479,11 @@ impl ScreenData {
 pub struct ViewportSnapshot {
     pub(crate) data: Arc<ScreenData>,
     pub(crate) find_highlights: Arc<HashMap<u64, Arc<[FindMatch]>>>,
+    pub(crate) session_cell_size: CellSize,
+    pub(crate) screen_lineage: u64,
+    pub(crate) image_placements: Arc<[RenderImagePlacement]>,
+    pub(crate) image_placements_generation: u64,
+    pub(crate) render_hold: bool,
 }
 
 impl ViewportSnapshot {
@@ -494,7 +501,28 @@ impl ViewportSnapshot {
         Self {
             data,
             find_highlights,
+            session_cell_size: CellSize::ZERO,
+            screen_lineage: 0,
+            image_placements: Arc::from([]),
+            image_placements_generation: 0,
+            render_hold: false,
         }
+    }
+
+    pub(crate) fn with_graphics(
+        mut self,
+        session_cell_size: CellSize,
+        screen_lineage: u64,
+        image_placements: Arc<[RenderImagePlacement]>,
+        image_placements_generation: u64,
+        render_hold: bool,
+    ) -> Self {
+        self.session_cell_size = session_cell_size;
+        self.screen_lineage = screen_lineage;
+        self.image_placements = image_placements;
+        self.image_placements_generation = image_placements_generation;
+        self.render_hold = render_hold;
+        self
     }
 
     pub(crate) fn with_find_highlights(
@@ -504,7 +532,43 @@ impl ViewportSnapshot {
         Self {
             data: Arc::clone(&self.data),
             find_highlights,
+            session_cell_size: self.session_cell_size,
+            screen_lineage: self.screen_lineage,
+            image_placements: Arc::clone(&self.image_placements),
+            image_placements_generation: self.image_placements_generation,
+            render_hold: self.render_hold,
         }
+    }
+
+    /// Session cell size in device pixels (`0x0` when unknown).
+    #[inline]
+    pub fn session_cell_size(&self) -> CellSize {
+        self.session_cell_size
+    }
+
+    /// Monotonic lineage identifying the active screen generation that produced
+    /// `image_placements`, preventing cross-screen or post-restore texture fallback.
+    #[inline]
+    pub fn screen_lineage(&self) -> u64 {
+        self.screen_lineage
+    }
+
+    /// Visible Kitty graphics placements read solely from `GhosttyRenderState`'s
+    /// unified image iterator (`GHOSTTY_RENDER_STATE_DATA_IMAGE_ITERATOR`).
+    #[inline]
+    pub fn image_placements(&self) -> &[RenderImagePlacement] {
+        &self.image_placements
+    }
+
+    #[inline]
+    pub fn image_placements_generation(&self) -> u64 {
+        self.image_placements_generation
+    }
+
+    /// True while DECSET 2026 synchronized-update render hold is active.
+    #[inline]
+    pub fn render_hold(&self) -> bool {
+        self.render_hold
     }
 
     /// Visible find matches for a registered find session, computed on the

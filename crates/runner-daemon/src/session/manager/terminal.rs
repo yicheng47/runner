@@ -3,7 +3,8 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{mpsc, OnceLock};
 
 use runner_core::protocol::terminal::{
-    TerminalAttachment, TerminalFrame, TerminalMetadata, TerminalPalette, TerminalSubscription,
+    SharedBytes, TerminalAttachment, TerminalFrame, TerminalMetadata, TerminalPalette,
+    TerminalSubscription, TERMINAL_QUEUE_MAX_BYTES,
 };
 use runner_core::protocol::ClientError;
 use runner_terminal::terminal::{
@@ -105,9 +106,17 @@ impl ResizeControl {
     }
 }
 
+fn frame_byte_cost(frame: &TerminalFrame) -> usize {
+    match frame {
+        TerminalFrame::Output { bytes, .. } => bytes.len(),
+        TerminalFrame::Resized { .. } | TerminalFrame::Resync => 64,
+    }
+}
+
 #[derive(Default)]
 struct QueueState {
     frames: VecDeque<TerminalFrame>,
+    bytes: usize,
     closed: bool,
     sink: Option<Arc<dyn Fn(Option<TerminalFrame>) -> bool + Send + Sync>>,
 }
@@ -116,8 +125,17 @@ pub(super) struct FrameQueue {
     state: Mutex<QueueState>,
     ready: Condvar,
 }
+
+pub(super) struct Subscriber {
+    pub(super) id: u64,
+    pub(super) queue: Arc<FrameQueue>,
+    pub(super) companion: bool,
+    pub(super) visible: bool,
+    pub(super) graphics_skipped: bool,
+}
+
 impl FrameQueue {
-    fn push(&self, frame: TerminalFrame) -> bool {
+    pub(super) fn push(&self, frame: TerminalFrame) -> bool {
         let sink = {
             let mut state = self.state.lock().unwrap();
             if state.closed {
@@ -126,11 +144,17 @@ impl FrameQueue {
             if let Some(sink) = state.sink.clone() {
                 Some(sink)
             } else {
-                if state.frames.len() == FRAME_CAPACITY {
+                let cost = frame_byte_cost(&frame);
+                let overflow = matches!(frame, TerminalFrame::Resync)
+                    || state.frames.len() >= FRAME_CAPACITY
+                    || state.bytes.saturating_add(cost) > TERMINAL_QUEUE_MAX_BYTES;
+                if overflow {
                     state.frames.clear();
+                    state.bytes = 0;
                     state.frames.push_back(TerminalFrame::Resync);
                     state.closed = true;
                 } else {
+                    state.bytes += cost;
                     state.frames.push_back(frame);
                 }
                 self.ready.notify_one();
@@ -151,7 +175,9 @@ impl FrameQueue {
     }
     #[cfg(test)]
     pub(super) fn drain(&self) -> Vec<TerminalFrame> {
-        self.state.lock().unwrap().frames.drain(..).collect()
+        let mut state = self.state.lock().unwrap();
+        state.bytes = 0;
+        state.frames.drain(..).collect()
     }
     pub(super) fn close(&self) {
         let sink = {
@@ -180,6 +206,7 @@ impl TerminalSubscription for Frames {
         let mut state = self.0.state.lock().unwrap();
         loop {
             if let Some(frame) = state.frames.pop_front() {
+                state.bytes = state.bytes.saturating_sub(frame_byte_cost(&frame));
                 return Ok(frame);
             }
             if state.closed {
@@ -192,6 +219,7 @@ impl TerminalSubscription for Frames {
         let sink: Arc<dyn Fn(Option<TerminalFrame>) -> bool + Send + Sync> = Arc::from(sink);
         let mut state = self.0.state.lock().unwrap();
         while let Some(frame) = state.frames.pop_front() {
+            state.bytes = state.bytes.saturating_sub(frame_byte_cost(&frame));
             if !sink(Some(frame)) {
                 state.closed = true;
                 return true;
@@ -232,28 +260,91 @@ impl TerminalInput {
     }
 }
 
+#[derive(Default)]
+struct CompanionFinalState {
+    snapshot: Option<runner_core::protocol::terminal::TerminalSnapshot>,
+    finished: bool,
+}
+
 pub struct CompanionTerminal {
     state: Weak<Mutex<SessionState>>,
     history: usize,
-    final_snapshot: Mutex<Option<runner_core::protocol::terminal::TerminalSnapshot>>,
+    final_state: Mutex<CompanionFinalState>,
 }
 impl CompanionTerminal {
     pub fn attach(&self) -> Result<TerminalAttachment> {
-        let state = self.state.upgrade();
-        let mut state = state.as_ref().map(|state| state.lock().unwrap());
-        if let Some(snapshot) = self.final_snapshot.lock().unwrap().take() {
-            let queue = Arc::new(FrameQueue::default());
-            queue.close();
-            return Ok(TerminalAttachment {
-                subscriber_id: 0,
-                snapshot,
-                frames: Box::new(Frames(queue)),
-            });
+        self.attach_inner(|| {})
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attach_with_before_lock_hook(
+        &self,
+        before_lock: impl FnOnce(),
+    ) -> Result<TerminalAttachment> {
+        self.attach_inner(before_lock)
+    }
+
+    fn attach_inner(&self, before_lock: impl FnOnce()) -> Result<TerminalAttachment> {
+        enum AttachPlan {
+            Final(runner_core::protocol::terminal::TerminalSnapshot),
+            Live {
+                rx: mpsc::Receiver<runner_core::protocol::terminal::TerminalSnapshot>,
+                controller: runner_core::protocol::terminal::TerminalController,
+                subscriber_id: u64,
+                queue: Arc<FrameQueue>,
+            },
         }
-        let state = state
-            .as_mut()
-            .ok_or_else(|| Error::msg("terminal released"))?;
-        SessionManager::attach_terminal_locked(state, Some(self.history))
+
+        let state = self.state.upgrade();
+        before_lock();
+        let plan = if let Some(state) = state {
+            let mut guard = state.lock().unwrap();
+            {
+                let mut final_state = self.final_state.lock().unwrap();
+                if let Some(snapshot) = final_state.snapshot.take() {
+                    AttachPlan::Final(snapshot)
+                } else if final_state.finished {
+                    return Err(Error::msg("terminal released"));
+                } else {
+                    drop(final_state);
+                    let (rx, controller, subscriber_id, queue) =
+                        SessionManager::enqueue_attach_locked(
+                            &mut guard,
+                            Some(self.history),
+                            true,
+                            true,
+                        )?;
+                    AttachPlan::Live {
+                        rx,
+                        controller,
+                        subscriber_id,
+                        queue,
+                    }
+                }
+            }
+        } else if let Some(snapshot) = self.final_state.lock().unwrap().snapshot.take() {
+            AttachPlan::Final(snapshot)
+        } else {
+            return Err(Error::msg("terminal released"));
+        };
+
+        match plan {
+            AttachPlan::Final(snapshot) => {
+                let queue = Arc::new(FrameQueue::default());
+                queue.close();
+                Ok(TerminalAttachment {
+                    subscriber_id: 0,
+                    snapshot,
+                    frames: Box::new(Frames(queue)),
+                })
+            }
+            AttachPlan::Live {
+                rx,
+                controller,
+                subscriber_id,
+                queue,
+            } => SessionManager::finish_attach_off_lock(rx, controller, subscriber_id, queue),
+        }
     }
 }
 impl SessionState {
@@ -267,8 +358,8 @@ impl SessionState {
             .map(|model| model.stop_workers())
             .unwrap_or_default();
         workers.extend(self.terminal_input_worker.take());
-        for (_, queue) in self.subscribers.drain(..) {
-            queue.close();
+        for sub in self.subscribers.drain(..) {
+            sub.queue.close();
         }
         workers
     }
@@ -279,10 +370,12 @@ impl SessionState {
             .drain(..)
             .filter_map(|source| source.upgrade())
         {
+            let mut final_state = source.final_state.lock().unwrap();
+            final_state.finished = true;
             if let Some(model) = &self.terminal {
                 let mut snapshot = model.snapshot_with_history(self.output_seq, source.history);
                 snapshot.controller = self.controller.wire();
-                *source.final_snapshot.lock().unwrap() = Some(snapshot);
+                final_state.snapshot = Some(snapshot);
             }
         }
     }
@@ -662,8 +755,15 @@ impl SessionManager {
         };
         #[cfg(test)]
         self.run_after_install_snapshot_hook(id);
-        let (model, started_at) =
-            self.create_terminal_from_binding(id, size.0, size.1, binding, pool, events)?;
+        let (model, started_at) = self.create_terminal_from_binding(
+            id,
+            size.0,
+            size.1,
+            self.last_desktop_cell_size(),
+            binding,
+            pool,
+            events,
+        )?;
         let (input, worker) = self.start_terminal_input(id, Arc::clone(&model), Arc::clone(events));
         let mut control = loop {
             let control = self.terminal_control.lock().unwrap();
@@ -679,8 +779,8 @@ impl SessionManager {
         let state = self.session_state_or_insert(id);
         let mut state = state.lock().unwrap();
         state.finish_companion_terminals();
-        for (_, queue) in state.subscribers.drain(..) {
-            queue.close();
+        for sub in state.subscribers.drain(..) {
+            sub.queue.close();
         }
         state.last_exit_was_killed = false;
         control.set_session_controller(id, &mut state, controller);
@@ -715,13 +815,15 @@ impl SessionManager {
             let conn = pool.get()?;
             session_terminal_binding(&conn, id)?
         };
-        self.create_terminal_from_binding(id, cols, rows, binding, pool, events)
+        self.create_terminal_from_binding(id, cols, rows, None, binding, pool, events)
     }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn create_terminal_from_binding(
         self: &Arc<Self>,
         id: &str,
         cols: u16,
         rows: u16,
+        initial_cell_size: Option<(u16, u16)>,
         binding: SessionTerminalBinding,
         pool: &DbPool,
         events: &Arc<dyn SessionEvents>,
@@ -775,6 +877,9 @@ impl SessionManager {
             started_at: Arc::clone(&started_at),
             model: OnceLock::new(),
         });
+        let cell_size = initial_cell_size
+            .map(|(width, height)| runner_terminal::kitty::CellSize::normalized(width, height))
+            .unwrap_or(runner_terminal::kitty::CellSize::ZERO);
         let model = TerminalModel::new(
             Arc::clone(&host) as Arc<dyn TerminalHost>,
             id.to_owned(),
@@ -784,6 +889,8 @@ impl SessionManager {
                 runtime: binding.runtime,
                 initial_title: binding.initial_title,
                 cwd: binding.cwd,
+                cell_size,
+                relay_store: Some(self.kitty_relay_store()),
             },
         )
         .map_err(|error| Error::msg(error.to_string()))?;
@@ -806,6 +913,20 @@ impl SessionManager {
         self.rebind_terminal_session_from_binding(id, terminal, started_at, binding);
         Ok(())
     }
+    pub(super) fn push_graphics_resync(state: &mut SessionState) {
+        state.subscribers.retain_mut(|sub| {
+            if sub.companion {
+                true
+            } else if !sub.visible {
+                sub.graphics_skipped = true;
+                true
+            } else {
+                sub.queue
+                    .push(runner_core::protocol::terminal::TerminalFrame::Resync)
+            }
+        });
+    }
+
     pub(super) fn rebind_terminal_session_from_binding(
         &self,
         id: &str,
@@ -828,6 +949,18 @@ impl SessionManager {
         terminal.sync_session_title(binding.initial_title, move || {
             *started_at.lock().unwrap() = next_started_at;
         });
+        if terminal.take_graphics_resync_needed() {
+            if let Some(state) = self.session_state(id) {
+                let mut state = state.lock().unwrap();
+                if state
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|current| std::ptr::eq(Arc::as_ptr(current), terminal))
+                {
+                    Self::push_graphics_resync(&mut state);
+                }
+            }
+        }
     }
     pub(crate) fn osc_title_tracker_for_generation(
         &self,
@@ -1024,11 +1157,17 @@ impl SessionManager {
         Ok(model)
     }
     pub fn attach_terminal(&self, id: &str) -> Result<TerminalAttachment> {
+        self.attach_terminal_with_visibility(id, true)
+    }
+    pub fn attach_terminal_with_visibility(
+        &self,
+        id: &str,
+        visible: bool,
+    ) -> Result<TerminalAttachment> {
         let state = self
             .session_state(id)
             .ok_or_else(|| Error::msg(format!("session not found: {id}")))?;
-        let mut state = state.lock().unwrap();
-        Self::attach_terminal_locked(&mut state, None)
+        Self::attach_terminal_state(&state, None, false, visible)
     }
     pub fn attach_terminal_with_history(
         &self,
@@ -1038,8 +1177,7 @@ impl SessionManager {
         let state = self
             .session_state(id)
             .ok_or_else(|| Error::msg(format!("session not found: {id}")))?;
-        let mut state = state.lock().unwrap();
-        Self::attach_terminal_locked(&mut state, Some(history))
+        Self::attach_terminal_state(&state, Some(history), true, true)
     }
     pub fn attach_companion_terminal(
         &self,
@@ -1052,32 +1190,74 @@ impl SessionManager {
         let source = Arc::new(CompanionTerminal {
             state: Arc::downgrade(&state),
             history: history.min(5000),
-            final_snapshot: Mutex::new(None),
+            final_state: Mutex::default(),
         });
-        let mut state = state.lock().unwrap();
-        let attachment = Self::attach_terminal_locked(&mut state, Some(source.history))?;
-        state
-            .companion_terminals
-            .retain(|source| source.strong_count() != 0);
-        state.companion_terminals.push(Arc::downgrade(&source));
+        let (rx, controller, subscriber_id, queue) = {
+            let mut guard = state.lock().unwrap();
+            let attached =
+                Self::enqueue_attach_locked(&mut guard, Some(source.history), true, true)?;
+            guard
+                .companion_terminals
+                .retain(|source| source.strong_count() != 0);
+            guard.companion_terminals.push(Arc::downgrade(&source));
+            attached
+        };
+        let attachment = Self::finish_attach_off_lock(rx, controller, subscriber_id, queue)?;
         Ok((attachment, source))
     }
-    fn attach_terminal_locked(
+    fn attach_terminal_state(
+        state: &Arc<Mutex<SessionState>>,
+        vt_history: Option<usize>,
+        companion: bool,
+        visible: bool,
+    ) -> Result<TerminalAttachment> {
+        let (rx, controller, subscriber_id, queue) = {
+            let mut guard = state.lock().unwrap();
+            Self::enqueue_attach_locked(&mut guard, vt_history, companion, visible)?
+        };
+        Self::finish_attach_off_lock(rx, controller, subscriber_id, queue)
+    }
+    fn enqueue_attach_locked(
         state: &mut SessionState,
         vt_history: Option<usize>,
-    ) -> Result<TerminalAttachment> {
+        companion: bool,
+        visible: bool,
+    ) -> Result<(
+        mpsc::Receiver<runner_core::protocol::terminal::TerminalSnapshot>,
+        runner_core::protocol::terminal::TerminalController,
+        u64,
+        Arc<FrameQueue>,
+    )> {
         let model = state
             .terminal
             .as_ref()
             .ok_or_else(|| Error::msg("terminal not found"))?;
-        let mut snapshot = match vt_history {
-            Some(history) => model.snapshot_with_history(state.output_seq, history),
-            None => model.snapshot(state.output_seq),
+        let rx = match vt_history {
+            Some(history) => model.request_snapshot_with_history(state.output_seq, history),
+            None => model.request_snapshot(state.output_seq),
         };
-        snapshot.controller = state.controller.wire();
+        let controller = state.controller.wire();
         let subscriber_id = NEXT_SUBSCRIBER_ID.fetch_add(1, Ordering::Relaxed);
         let queue = Arc::new(FrameQueue::default());
-        state.subscribers.push((subscriber_id, Arc::clone(&queue)));
+        state.subscribers.push(Subscriber {
+            id: subscriber_id,
+            queue: Arc::clone(&queue),
+            companion,
+            visible,
+            graphics_skipped: false,
+        });
+        Ok((rx, controller, subscriber_id, queue))
+    }
+    fn finish_attach_off_lock(
+        rx: mpsc::Receiver<runner_core::protocol::terminal::TerminalSnapshot>,
+        controller: runner_core::protocol::terminal::TerminalController,
+        subscriber_id: u64,
+        queue: Arc<FrameQueue>,
+    ) -> Result<TerminalAttachment> {
+        let mut snapshot = rx
+            .recv()
+            .map_err(|_| Error::msg("terminal actor stopped during snapshot"))?;
+        snapshot.controller = controller;
         Ok(TerminalAttachment {
             subscriber_id,
             snapshot,
@@ -1086,14 +1266,37 @@ impl SessionManager {
     }
     pub fn detach_terminal(&self, id: &str, subscriber: u64) {
         if let Some(state) = self.session_state(id) {
-            state.lock().unwrap().subscribers.retain(|(found, queue)| {
-                if *found == subscriber {
-                    queue.close();
+            state.lock().unwrap().subscribers.retain(|sub| {
+                if sub.id == subscriber {
+                    sub.queue.close();
                     false
                 } else {
                     true
                 }
             });
+        }
+    }
+    pub fn set_terminal_visibility(&self, id: &str, subscriber: u64, visible: bool) {
+        let Some(state) = self.session_state(id) else {
+            return;
+        };
+        let mut state = state.lock().unwrap();
+        let mut remove_idx = None;
+        for (idx, sub) in state.subscribers.iter_mut().enumerate() {
+            if sub.id != subscriber || sub.companion {
+                continue;
+            }
+            sub.visible = visible;
+            if visible && sub.graphics_skipped {
+                sub.graphics_skipped = false;
+                if !sub.queue.push(TerminalFrame::Resync) {
+                    remove_idx = Some(idx);
+                }
+            }
+            break;
+        }
+        if let Some(idx) = remove_idx {
+            state.subscribers.remove(idx);
         }
     }
     #[cfg(test)]
@@ -1243,21 +1446,58 @@ impl SessionManager {
             .expect("spawn terminal input thread");
         (input, worker)
     }
-    pub(super) fn push_frame(state: &mut SessionState, frame: TerminalFrame) {
+    pub(super) fn push_plain_frame(state: &mut SessionState, frame: TerminalFrame) {
         state
             .subscribers
-            .retain(|(_, queue)| queue.push(frame.clone()));
+            .retain(|sub| sub.queue.push(frame.clone()));
     }
+    pub(super) fn push_graphics_frame(state: &mut SessionState, seq: u64, bytes: SharedBytes) {
+        let needs_strip = state
+            .subscribers
+            .iter()
+            .any(|sub| sub.companion || !sub.visible);
+        if !needs_strip {
+            Self::push_plain_frame(state, TerminalFrame::Output { seq, bytes });
+            return;
+        }
+        let stripped = runner_terminal::kitty::strip_graphics_commands(&bytes);
+        let Some(stripped_vec) = stripped else {
+            Self::push_plain_frame(state, TerminalFrame::Output { seq, bytes });
+            return;
+        };
+        let stripped_bytes = (!stripped_vec.is_empty()).then(|| SharedBytes::from(stripped_vec));
+        state.subscribers.retain_mut(|sub| {
+            if !sub.companion && sub.visible {
+                return sub.queue.push(TerminalFrame::Output {
+                    seq,
+                    bytes: bytes.clone(),
+                });
+            }
+            if !sub.companion && !sub.visible {
+                sub.graphics_skipped = true;
+            }
+            match &stripped_bytes {
+                Some(filtered) => sub.queue.push(TerminalFrame::Output {
+                    seq,
+                    bytes: filtered.clone(),
+                }),
+                None => true,
+            }
+        });
+    }
+    #[allow(clippy::too_many_arguments)]
     pub fn resize_terminal(
         &self,
         id: &str,
         _origin: u64,
         cols: u16,
         rows: u16,
+        cell_width: u16,
+        cell_height: u16,
         pool: &Arc<DbPool>,
     ) -> Result<()> {
         // The sender also adopts the accepted size from the ordered frame stream.
-        self.resize(id, cols, rows, pool)
+        self.resize_with_cell_size(id, cols, rows, cell_width, cell_height, pool)
     }
     pub(super) fn control_group_on_conn(
         conn: &rusqlite::Connection,
@@ -1344,13 +1584,21 @@ impl SessionManager {
     fn push_controller(state: &mut SessionState) {
         if let Some(model) = &state.terminal {
             let (cols, rows) = model.size();
+            let cell = model.cell_size();
+            let (cell_width, cell_height) = if cell.is_known() {
+                (cell.width, cell.height)
+            } else {
+                state.last_requested_cell_size.unwrap_or((0, 0))
+            };
             state.output_seq += 1;
-            Self::push_frame(
+            Self::push_plain_frame(
                 state,
                 TerminalFrame::Resized {
                     seq: state.output_seq,
                     cols,
                     rows,
+                    cell_width,
+                    cell_height,
                     controller: state.controller.wire(),
                 },
             );
@@ -1466,13 +1714,24 @@ impl SessionManager {
         id: &str,
         cols: u16,
         rows: u16,
+        cell_width: u16,
+        cell_height: u16,
         pool: &Arc<DbPool>,
     ) -> Result<()> {
         let mut control = self.terminal_control.lock().unwrap();
         let (group, ids) = self.control_group(id, pool)?;
         control.groups.insert(group, Controller::Desktop);
         self.set_group_controller(&ids, id, &Controller::Desktop, &mut control);
-        self.resize_controlled(id, cols, rows, pool, ResizeControl::TakeBack, &mut control)
+        self.resize_controlled(
+            id,
+            cols,
+            rows,
+            cell_width,
+            cell_height,
+            pool,
+            ResizeControl::TakeBack,
+            &mut control,
+        )
     }
     #[allow(clippy::too_many_arguments)]
     pub fn browser_resize(
@@ -1482,6 +1741,8 @@ impl SessionManager {
         name: &str,
         cols: u16,
         rows: u16,
+        cell_width: u16,
+        cell_height: u16,
         take: bool,
         viewport: bool,
         pool: &Arc<DbPool>,
@@ -1535,6 +1796,8 @@ impl SessionManager {
             id,
             cols.clamp(20, 512),
             rows.clamp(8, 256),
+            cell_width,
+            cell_height,
             pool,
             ResizeControl::Browser {
                 channel,
