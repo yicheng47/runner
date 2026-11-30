@@ -46,6 +46,13 @@
     "files": {}
   },
   {
+    "runtime": "devin",
+    "files": {
+      "project/.devin/.runner-hooks.lock": "",
+      "project/.devin/hooks.v1.json": "{\n  \"SessionStart\": [\n    {\n      \"matcher\": \"\",\n      \"hooks\": [\n        {\n          \"type\": \"command\",\n          \"command\": \"if [ -n \\\"$RUNNER_HOOK_EXECUTABLE\\\" ] && [ -f \\\"$RUNNER_HOOK_EXECUTABLE\\\" ] && [ -x \\\"$RUNNER_HOOK_EXECUTABLE\\\" ]; then \\\"$RUNNER_HOOK_EXECUTABLE\\\" hook report --runtime devin --event SessionStart; fi; exit 0\",\n          \"timeout\": 10,\n          \"runner\": {\n            \"managed\": true,\n            \"schema\": 1\n          }\n        }\n      ]\n    }\n  ],\n  \"UserPromptSubmit\": [\n    {\n      \"matcher\": \"\",\n      \"hooks\": [\n        {\n          \"type\": \"command\",\n          \"command\": \"if [ -n \\\"$RUNNER_HOOK_EXECUTABLE\\\" ] && [ -f \\\"$RUNNER_HOOK_EXECUTABLE\\\" ] && [ -x \\\"$RUNNER_HOOK_EXECUTABLE\\\" ]; then \\\"$RUNNER_HOOK_EXECUTABLE\\\" hook report --runtime devin --event UserPromptSubmit; fi; exit 0\",\n          \"timeout\": 10,\n          \"runner\": {\n            \"managed\": true,\n            \"schema\": 1\n          }\n        }\n      ]\n    }\n  ],\n  \"SessionEnd\": [\n    {\n      \"matcher\": \"\",\n      \"hooks\": [\n        {\n          \"type\": \"command\",\n          \"command\": \"if [ -n \\\"$RUNNER_HOOK_EXECUTABLE\\\" ] && [ -f \\\"$RUNNER_HOOK_EXECUTABLE\\\" ] && [ -x \\\"$RUNNER_HOOK_EXECUTABLE\\\" ]; then \\\"$RUNNER_HOOK_EXECUTABLE\\\" hook report --runtime devin --event SessionEnd; fi; exit 0\",\n          \"timeout\": 10,\n          \"runner\": {\n            \"managed\": true,\n            \"schema\": 1\n          }\n        }\n      ]\n    }\n  ]\n}\n"
+    }
+  },
+  {
     "runtime": "shell",
     "files": {}
   },

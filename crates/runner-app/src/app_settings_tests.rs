@@ -735,6 +735,7 @@ fn agent_enablement_preserves_shipped_defaults_and_explicit_overrides() {
             Runtime::Cursor,
             Runtime::Grok,
             Runtime::OpenCode,
+            Runtime::Devin,
         ]
     );
     settings.disabled_agents.extend([
@@ -761,7 +762,12 @@ fn agent_enablement_preserves_shipped_defaults_and_explicit_overrides() {
 
 #[test]
 fn cursor_and_grok_model_discovery_follow_defaults_and_explicit_disablement() {
-    for runtime in [Runtime::Cursor, Runtime::Grok, Runtime::OpenCode] {
+    for runtime in [
+        Runtime::Cursor,
+        Runtime::Grok,
+        Runtime::OpenCode,
+        Runtime::Devin,
+    ] {
         let mut settings = AppSettings::default();
         assert!(settings.model_runtimes().contains(&runtime));
         settings.disabled_agents.insert(runtime.key().into());

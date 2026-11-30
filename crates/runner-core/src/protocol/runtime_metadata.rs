@@ -778,6 +778,69 @@ pub mod grok {
         })
     }
 }
+pub mod devin {
+    use super::super::runtime_options::*;
+    use super::*;
+
+    pub const SKILL_DIRS: &[&str] = &[".config/devin/skills", ".agents/skills"];
+
+    pub static PERMISSIONS: Permissions = Permissions {
+        offered: &[
+            PermissionMode::Default,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Auto,
+            PermissionMode::Bypass,
+        ],
+        strip_flags: &[("--permission-mode", true)],
+        equals_on_bool: false,
+        variadic_flag: None,
+        args: permission_args,
+        matches: mode_matches,
+        mission_bypass: None,
+        strip_on_mission_resume: false,
+    };
+
+    fn permission_args(mode: PermissionMode) -> Vec<String> {
+        match mode {
+            PermissionMode::AcceptEdits => strings(&["--permission-mode", "accept-edits"]),
+            PermissionMode::Auto => strings(&["--permission-mode", "smart"]),
+            PermissionMode::Bypass => strings(&["--permission-mode", "bypass"]),
+            _ => Vec::new(),
+        }
+    }
+
+    fn mode_matches(args: &[String], mode: PermissionMode) -> bool {
+        let expected: &[&str] = match mode {
+            PermissionMode::AcceptEdits => &["accept-edits"],
+            PermissionMode::Auto => &["smart"],
+            PermissionMode::Bypass => &["bypass", "dangerous", "yolo"],
+            _ => &[],
+        };
+        !expected.is_empty()
+            && expected
+                .iter()
+                .any(|expected| flag_value_matches(args, "--permission-mode", Some(expected)))
+    }
+
+    pub fn catalog() -> Option<RuntimeCatalog> {
+        Some(RuntimeCatalog {
+            name: Runtime::Devin,
+            min_version: Some("3000.13.4"),
+            display_name: Runtime::Devin.display_name(),
+            command: Runtime::Devin.command().unwrap(),
+            capabilities: RuntimeCapabilities::default(),
+            native_fork: false,
+            description: "Cognition Devin CLI",
+            install_url: "https://docs.devin.ai/cli",
+            default_enabled: true,
+            models: vec![default_model_option()],
+            efforts: Vec::new(),
+            skills_dirs: SKILL_DIRS,
+            update_args: &["update"],
+            npm_package: None,
+        })
+    }
+}
 pub mod opencode {
     use super::super::runtime_options::*;
     use super::*;
@@ -838,6 +901,7 @@ pub fn catalog_for(runtime: Runtime) -> Option<RuntimeCatalog> {
         Runtime::Cursor => cursor_agent::catalog(),
         Runtime::Grok => grok::catalog(),
         Runtime::OpenCode => opencode::catalog(),
+        Runtime::Devin => devin::catalog(),
         Runtime::Shell => None,
     }
 }
@@ -949,7 +1013,8 @@ impl RuntimeMetadata {
             | Runtime::Codex
             | Runtime::Pi
             | Runtime::Antigravity
-            | Runtime::OpenCode => true,
+            | Runtime::OpenCode
+            | Runtime::Devin => true,
             Runtime::Copilot | Runtime::Trae | Runtime::Cursor | Runtime::Grok | Runtime::Shell => {
                 false
             }
@@ -966,6 +1031,7 @@ impl RuntimeMetadata {
             Runtime::Cursor => &cursor_agent::PERMISSIONS,
             Runtime::Grok => &grok::PERMISSIONS,
             Runtime::OpenCode => &opencode::PERMISSIONS,
+            Runtime::Devin => &devin::PERMISSIONS,
             Runtime::Shell => &NO_PERMISSIONS,
         }
     }
@@ -997,6 +1063,7 @@ pub fn model_discovery_runtimes() -> Vec<Runtime> {
         Runtime::Cursor,
         Runtime::Grok,
         Runtime::OpenCode,
+        Runtime::Devin,
     ]
 }
 
@@ -1030,6 +1097,7 @@ mod permission_tests {
                 "claude-code",
                 strings(&["--permission-mode", "bypassPermissions"]),
             ),
+            ("devin", strings(&["--permission-mode", "bypass"])),
             ("shell", vec![]),
             ("unknown", vec![]),
         ] {
@@ -1039,6 +1107,68 @@ mod permission_tests {
                 "{runtime}"
             );
         }
+    }
+
+    #[test]
+    fn devin_permission_modes_map_infer_and_strip_documented_values() {
+        let permissions = for_key("devin").permissions();
+        assert_eq!(
+            permissions.mode_args(PermissionMode::AcceptEdits),
+            strings(&["--permission-mode", "accept-edits"])
+        );
+        assert_eq!(
+            permissions.mode_args(PermissionMode::Auto),
+            strings(&["--permission-mode", "smart"])
+        );
+        assert_eq!(
+            permissions.mode_args(PermissionMode::Bypass),
+            strings(&["--permission-mode", "bypass"])
+        );
+        for (args, mode) in [
+            (
+                strings(&["--permission-mode", "accept-edits"]),
+                PermissionMode::AcceptEdits,
+            ),
+            (strings(&["--permission-mode=smart"]), PermissionMode::Auto),
+            (
+                strings(&["--permission-mode", "dangerous"]),
+                PermissionMode::Bypass,
+            ),
+            (
+                strings(&["--permission-mode", "normal"]),
+                PermissionMode::Default,
+            ),
+        ] {
+            assert_eq!(permissions.infer(&args), mode, "{args:?}");
+        }
+        assert_eq!(
+            permissions.apply_mission(&strings(&[
+                "--model",
+                "swe",
+                "--permission-mode",
+                "normal",
+                "--verbose",
+            ])),
+            strings(&["--model", "swe", "--verbose", "--permission-mode", "bypass"])
+        );
+    }
+
+    #[test]
+    fn devin_catalog_uses_verified_metadata_without_inventing_effort() {
+        let catalog = devin::catalog().unwrap();
+        assert_eq!(catalog.name, Runtime::Devin);
+        assert_eq!(catalog.command, "devin");
+        assert_eq!(catalog.display_name, "Devin CLI");
+        assert_eq!(catalog.min_version, Some("3000.13.4"));
+        assert_eq!(catalog.install_url, "https://docs.devin.ai/cli");
+        assert_eq!(catalog.update_args, &["update"]);
+        assert_eq!(catalog.npm_package, None);
+        assert!(catalog.default_enabled);
+        assert!(!catalog.native_fork);
+        assert!(!catalog.capabilities.usage);
+        assert_eq!(catalog.skills_dirs, devin::SKILL_DIRS);
+        assert!(catalog.efforts.is_empty());
+        assert!(RuntimeMetadata(Runtime::Devin).accepts_input_mid_turn());
     }
 
     #[test]
@@ -1101,6 +1231,7 @@ mod mid_turn_tests {
                         | Runtime::Pi
                         | Runtime::Antigravity
                         | Runtime::OpenCode
+                        | Runtime::Devin
                 ),
                 "{runtime:?}"
             );

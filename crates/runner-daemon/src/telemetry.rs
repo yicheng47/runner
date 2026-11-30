@@ -40,6 +40,7 @@ const ALLOWED_RUNTIMES: &[&str] = &[
     "opencode",
     "grok",
     "trae",
+    "devin",
 ];
 
 #[derive(Debug, Clone)]
@@ -906,11 +907,7 @@ pub(crate) fn compute_meta(conn: &Connection, now: DateTime<Utc>) -> HeartbeatMe
         "SELECT DISTINCT COALESCE(s.agent_runtime, r.runtime)
            FROM sessions s
            LEFT JOIN roles r ON r.id = s.role_id
-          WHERE COALESCE(s.agent_runtime, r.runtime) IN (
-                  'claude-code', 'codex', 'antigravity', 'pi',
-                  'copilot', 'cursor', 'opencode', 'grok', 'trae'
-                )
-            AND s.started_at IS NOT NULL
+          WHERE s.started_at IS NOT NULL
             AND (
                   julianday(s.started_at) >= julianday(?1)
                OR (s.stopped_at IS NOT NULL AND julianday(s.stopped_at) >= julianday(?1))

@@ -1299,6 +1299,7 @@ fn launch_card_switches_follow_the_runtime_table() {
         Runtime::Antigravity,
         Runtime::Copilot,
         Runtime::Cursor,
+        Runtime::Devin,
     ] {
         let mut cx = gpui::TestAppContext::single();
         let mut row = runtime(RuntimeRowState::Detected);
@@ -2494,11 +2495,37 @@ fn hooks_section_renders_for_every_agent_in_order_installed_and_not_installed() 
     assert_eq!(grok_win.status_source, StatusSource::Osc7501);
     assert!(matches!(grok_win.content, HooksContent::Zero(_)));
 
-    let grok_expected = if cfg!(windows) {
-        (0, None)
-    } else {
-        (2, Some(2))
+    let devin_unix = hooks_spec_for_platform(Runtime::Devin, false).unwrap();
+    assert_eq!(devin_unix.count, 3);
+    assert_eq!(devin_unix.status_source, StatusSource::Osc7501);
+    match devin_unix.content {
+        HooksContent::Injected {
+            mechanism_code,
+            rows,
+            caption,
+            ..
+        } => {
+            assert_eq!(mechanism_code, ".devin/hooks.v1.json · runnerd IPC");
+            assert_eq!(rows.len(), 3);
+            assert!(!rows.iter().any(|row| row.event.resolve() == "Stop"));
+            assert_eq!(caption, HooksCaption::Hooks);
+        }
+        other => panic!("Devin on Unix should have injected hooks: {other:?}"),
+    }
+    let devin_win = hooks_spec_for_platform(Runtime::Devin, true).unwrap();
+    assert_eq!(devin_win.count, 0);
+    assert_eq!(devin_win.status_source, StatusSource::Osc7501);
+    assert!(matches!(devin_win.content, HooksContent::Zero(_)));
+
+    let platform_expected = |unix_rows| {
+        if cfg!(windows) {
+            (0, None)
+        } else {
+            (unix_rows, Some(unix_rows))
+        }
     };
+    let grok_expected = platform_expected(2);
+    let devin_expected = platform_expected(3);
     let expected = [
         (Runtime::Codex, 2, StatusSource::Osc7501, Some(2)),
         (Runtime::ClaudeCode, 2, StatusSource::Osc7501, Some(2)),
@@ -2511,6 +2538,12 @@ fn hooks_section_renders_for_every_agent_in_order_installed_and_not_installed() 
         (Runtime::Pi, 5, StatusSource::Osc7501, Some(5)),
         (Runtime::OpenCode, 1, StatusSource::Osc7501, Some(1)),
         (Runtime::Copilot, 13, StatusSource::HooksPlugin, Some(2)),
+        (
+            Runtime::Devin,
+            devin_expected.0,
+            StatusSource::Osc7501,
+            devin_expected.1,
+        ),
         (Runtime::Antigravity, 0, StatusSource::Osc7501, None),
         (Runtime::Trae, 0, StatusSource::Osc7501, None),
         (Runtime::Cursor, 0, StatusSource::TerminalActivity, None),

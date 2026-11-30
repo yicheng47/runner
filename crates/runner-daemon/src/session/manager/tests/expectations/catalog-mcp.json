@@ -174,6 +174,31 @@
       "written": "{\"mcp\": {\n  \"servers\": {\n    \"runner\": {\n      \"type\": \"local\",\n      \"command\": [\n        \"/golden/runner-mcp\"\n      ],\n      \"environment\": {}\n    }\n  }\n}}",
       "removed": true,
       "after": "{\"mcp\": {\n  \"servers\": {\n    \n  }\n}}"
+    },
+    {
+      "client": "Devin",
+      "key": "devin",
+      "runtime": "devin",
+      "label": "Devin CLI",
+      "config_file": "~/.config/devin/mcp_config.json",
+      "path": "<HOME>/.config/devin/mcp_config.json",
+      "json": true,
+      "entry_key": "mcpServers.runner",
+      "empty": {
+        "registered": false,
+        "matches_current": false,
+        "command": null,
+        "args": []
+      },
+      "registered": {
+        "registered": true,
+        "matches_current": true,
+        "command": "/golden/runner-mcp",
+        "args": []
+      },
+      "written": "{\"mcpServers\": {\n  \"runner\": {\n    \"command\": \"/golden/runner-mcp\",\n    \"args\": [],\n    \"env\": {}\n  }\n}}",
+      "removed": true,
+      "after": "{\"mcpServers\": {\n  \n}}"
     }
   ],
   "parse": [
@@ -190,12 +215,12 @@
     {
       "raw": "claude-code",
       "value": null,
-      "error": "unknown MCP client: \"claude-code\" (expected codex, claude_code, antigravity, copilot, trae, grok, or opencode)"
+      "error": "unknown MCP client: \"claude-code\" (expected codex, claude_code, antigravity, copilot, trae, grok, opencode, or devin)"
     },
     {
       "raw": "ClaudeCode",
       "value": null,
-      "error": "unknown MCP client: \"ClaudeCode\" (expected codex, claude_code, antigravity, copilot, trae, grok, or opencode)"
+      "error": "unknown MCP client: \"ClaudeCode\" (expected codex, claude_code, antigravity, copilot, trae, grok, opencode, or devin)"
     },
     {
       "raw": "antigravity",
@@ -215,22 +240,22 @@
     {
       "raw": "pi",
       "value": null,
-      "error": "unknown MCP client: \"pi\" (expected codex, claude_code, antigravity, copilot, trae, grok, or opencode)"
+      "error": "unknown MCP client: \"pi\" (expected codex, claude_code, antigravity, copilot, trae, grok, opencode, or devin)"
     },
     {
       "raw": "shell",
       "value": null,
-      "error": "unknown MCP client: \"shell\" (expected codex, claude_code, antigravity, copilot, trae, grok, or opencode)"
+      "error": "unknown MCP client: \"shell\" (expected codex, claude_code, antigravity, copilot, trae, grok, opencode, or devin)"
     },
     {
       "raw": "unknown",
       "value": null,
-      "error": "unknown MCP client: \"unknown\" (expected codex, claude_code, antigravity, copilot, trae, grok, or opencode)"
+      "error": "unknown MCP client: \"unknown\" (expected codex, claude_code, antigravity, copilot, trae, grok, opencode, or devin)"
     },
     {
       "raw": "",
       "value": null,
-      "error": "unknown MCP client: \"\" (expected codex, claude_code, antigravity, copilot, trae, grok, or opencode)"
+      "error": "unknown MCP client: \"\" (expected codex, claude_code, antigravity, copilot, trae, grok, opencode, or devin)"
     }
   ],
   "deserialize": [
@@ -262,12 +287,12 @@
     {
       "raw": "\"claude_code\"",
       "value": null,
-      "error": "unknown variant `claude_code`, expected one of `ClaudeCode`, `Codex`, `Trae`, `Copilot`, `Antigravity`, `Grok`, `OpenCode` at line 1 column 13"
+      "error": "unknown variant `claude_code`, expected one of `ClaudeCode`, `Codex`, `Trae`, `Copilot`, `Antigravity`, `Grok`, `OpenCode`, `Devin` at line 1 column 13"
     },
     {
       "raw": "\"unknown\"",
       "value": null,
-      "error": "unknown variant `unknown`, expected one of `ClaudeCode`, `Codex`, `Trae`, `Copilot`, `Antigravity`, `Grok`, `OpenCode` at line 1 column 9"
+      "error": "unknown variant `unknown`, expected one of `ClaudeCode`, `Codex`, `Trae`, `Copilot`, `Antigravity`, `Grok`, `OpenCode`, `Devin` at line 1 column 9"
     },
     {
       "raw": "{\"Codex\":null}",
@@ -302,7 +327,8 @@
     "Copilot",
     "Antigravity",
     "Grok",
-    "OpenCode"
+    "OpenCode",
+    "Devin"
   ],
   "for_runtime": [
     {
@@ -340,6 +366,10 @@
     {
       "runtime": "opencode",
       "client": "OpenCode"
+    },
+    {
+      "runtime": "devin",
+      "client": "Devin"
     },
     {
       "runtime": "shell",

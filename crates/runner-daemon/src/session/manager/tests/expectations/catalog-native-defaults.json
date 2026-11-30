@@ -54,6 +54,12 @@
     "effort": null
   },
   {
+    "runtime": "devin",
+    "seeded": false,
+    "model": null,
+    "effort": null
+  },
+  {
     "runtime": "shell",
     "seeded": false,
     "model": null,
@@ -111,6 +117,12 @@
     "runtime": "opencode",
     "seeded": true,
     "model": null,
+    "effort": null
+  },
+  {
+    "runtime": "devin",
+    "seeded": true,
+    "model": "devin-model",
     "effort": null
   },
   {

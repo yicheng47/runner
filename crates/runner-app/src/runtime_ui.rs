@@ -47,6 +47,8 @@ const CURSOR_CAPTION: &str =
     "ui.skills_in_cursor_skills_and_agents_skills_are_available_to_cursor_runner_does_not_toggle_t";
 const GROK_CAPTION: &str =
     "ui.skills_in_grok_skills_and_agents_skills_are_available_to_grok_runner_does_not_toggle_them";
+const DEVIN_CAPTION: &str =
+    "ui.skills_in_devin_skills_and_agents_skills_are_available_to_devin_runner_does_not_toggle_them";
 const READ_ONLY_CAPTION: &str =
     "ui.every_skill_in_these_roots_loads_in_every_new_session_runner_does_not_toggle_skills_for_th";
 
@@ -107,6 +109,10 @@ pub(crate) fn runtime_ui(runtime: Runtime) -> RuntimeUi {
         Runtime::Grok => {
             ui.icon = "grok.svg";
             ui.skills_caption = crate::i18n::text(GROK_CAPTION);
+        }
+        Runtime::Devin => {
+            ui.icon = "code.svg";
+            ui.skills_caption = crate::i18n::text(DEVIN_CAPTION);
         }
         Runtime::OpenCode => {
             ui.icon = "opencode-icon.png";

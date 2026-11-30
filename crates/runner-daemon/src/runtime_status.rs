@@ -728,6 +728,7 @@ mod tests {
                 (Runtime::Cursor, "Cursor", "cursor-agent"),
                 (Runtime::Grok, "Grok", "grok"),
                 (Runtime::OpenCode, "OpenCode v2", "opencode"),
+                (Runtime::Devin, "Devin CLI", "devin"),
             ],
         );
     }

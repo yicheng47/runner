@@ -258,6 +258,7 @@ mod tests {
                 Runtime::Codex,
                 Runtime::Copilot,
                 Runtime::Cursor,
+                Runtime::Devin,
                 Runtime::Grok,
                 Runtime::OpenCode,
                 Runtime::Pi
