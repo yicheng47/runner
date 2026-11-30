@@ -1323,7 +1323,7 @@ impl NativeRoot {
                 this.settings_page.command_install_task = None;
                 if let Some((result, snapshot)) = outcome {
                     this.app_store.update(cx, |store, store_cx| {
-                        if store.apply_command_default(snapshot) {
+                        if store.apply_command_default(snapshot, store_cx) {
                             store_cx.notify();
                         }
                     });

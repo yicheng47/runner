@@ -13,7 +13,7 @@ pub const RESTART_LIMIT_NOTICE: &str =
 pub const IN_USE_NOTICE: &str = "Another Runner build is using this data. Quit it, then try again.";
 
 pub struct ManagedTransport {
-    active: Mutex<Arc<SocketTransport>>,
+    active: Mutex<(u64, Arc<SocketTransport>)>,
     launch: Launch,
     events: tokio::sync::broadcast::Sender<ClientEvent>,
     observer: Mutex<Option<Weak<dyn TerminalLifecycle>>>,
@@ -36,7 +36,7 @@ impl ManagedTransport {
         let (events, _) = tokio::sync::broadcast::channel(8192);
         let (resume_recovery, resumes) = mpsc::channel::<mpsc::Sender<Result<(), ClientError>>>();
         let transport = Arc::new(Self {
-            active: Mutex::new(active),
+            active: Mutex::new((0, active)),
             launch,
             events,
             observer: Mutex::default(),
@@ -172,7 +172,11 @@ impl ManagedTransport {
                                         restarted = false;
                                     }
                                 }
-                                *owner.active.lock().unwrap() = active;
+                                {
+                                    let mut slot = owner.active.lock().unwrap();
+                                    slot.0 = slot.0.wrapping_add(1);
+                                    slot.1 = active;
+                                }
                                 owner.in_use.store(false, Ordering::Release);
                                 owner.recovery_paused.store(false, Ordering::Release);
                                 owner.emit(ClientEvent {
@@ -220,7 +224,17 @@ impl ManagedTransport {
         Ok(transport)
     }
     fn active(&self) -> Arc<SocketTransport> {
-        self.active.lock().unwrap().clone()
+        Arc::clone(&self.active.lock().unwrap().1)
+    }
+    pub fn connection_generation(&self) -> u64 {
+        self.active.lock().unwrap().0
+    }
+    pub fn pinned_connection(&self) -> (u64, DaemonClient) {
+        let slot = self.active.lock().unwrap();
+        (
+            slot.0,
+            DaemonClient::new(Arc::clone(&slot.1) as Arc<dyn Transport>),
+        )
     }
     fn connected(&self) -> Result<Arc<SocketTransport>, ClientError> {
         let active = self.active();

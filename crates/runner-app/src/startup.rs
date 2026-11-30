@@ -158,6 +158,71 @@ pub(crate) fn refresh_cached_app_icon() {
     }
 }
 
+/// Installs process-wide globals that must exist before the asynchronous startup
+/// bootstrap finishes (e.g., so early quit or menu shortcuts never see missing
+/// globals). Anything that reads `GlobalAppStore` (notifications, OSC 52
+/// clipboard, updater) must wait for [`install_post_store_globals`].
+pub(crate) fn install_pre_bootstrap_globals(paths: NativePaths, cx: &mut App) {
+    cx.set_app_identity(
+        &runner_core::app_paths::app_identifier(cfg!(debug_assertions)),
+        "Runner",
+    );
+    cx.set_global(GlobalNativePaths(paths));
+    cx.set_global(WindowLayoutCheckpoint::default());
+    cx.set_global(runner_app::lifecycle::QuitState::default());
+    let default_settings = AppSettings::default();
+    keymap::install_bindings(
+        cx,
+        &default_settings.keymap_overrides,
+        default_settings.terminal_ctrl_keys(),
+        false,
+    );
+    cx.set_menus(app_menus());
+}
+
+/// Registers `GlobalAppStore` and every store-dependent app global (notifications,
+/// OSC 52 clipboard, updater, user keybindings, localized menus) in the exact
+/// production startup order.
+pub(crate) fn install_post_store_globals(
+    app_store: Entity<AppStore>,
+    app_data_dir: &std::path::Path,
+    start_updater: bool,
+    cx: &mut App,
+) {
+    let keymap_overrides = app_store.read(cx).settings.keymap_overrides.clone();
+    let terminal_ctrl_keys = app_store.read(cx).settings.terminal_ctrl_keys();
+    #[cfg(target_os = "macos")]
+    let automatically_check_for_updates =
+        app_store.read(cx).settings.automatically_check_for_updates;
+    #[cfg(any(windows, target_os = "linux"))]
+    let automatically_download_updates = app_store.read(cx).settings.automatically_download_updates;
+    let skipped_update_version = app_store.read(cx).settings.skipped_update_version.clone();
+    keymap::install_bindings(cx, &keymap_overrides, terminal_ctrl_keys, false);
+    cx.set_global(GlobalAppStore(app_store));
+    notifications::install(cx);
+    crate::terminal::clipboard::install(cx);
+    #[cfg(target_os = "macos")]
+    let updater = cx.new(|cx| Updater::new(automatically_check_for_updates, cx));
+    #[cfg(any(windows, target_os = "linux"))]
+    let updater = cx.new(|cx| {
+        Updater::new(
+            automatically_download_updates,
+            app_data_dir.join("updates"),
+            cx,
+        )
+    });
+    #[cfg(target_os = "macos")]
+    let _ = app_data_dir;
+    updater.update(cx, |updater, _| {
+        updater.set_skipped_version(skipped_update_version)
+    });
+    cx.set_global(GlobalUpdater(updater.clone()));
+    if start_updater {
+        updater.read(cx).start();
+    }
+    cx.set_menus(app_menus());
+}
+
 #[cfg(not(test))]
 pub(crate) fn run() -> Result<()> {
     let paths = runner_app::bootstrap::native_paths()?;
@@ -192,10 +257,7 @@ pub(crate) fn run() -> Result<()> {
         Arc::new(std::sync::Mutex::new(None));
     let startup_watchdog = Arc::clone(&stall_watchdog);
     application.run(move |cx: &mut App| {
-        cx.set_app_identity(
-            &runner_core::app_paths::app_identifier(cfg!(debug_assertions)),
-            "Runner",
-        );
+        install_pre_bootstrap_globals(paths.clone(), cx);
         runner_app::appearance::install(cx);
         cx.text_system()
             .add_fonts(
@@ -219,75 +281,12 @@ pub(crate) fn run() -> Result<()> {
         #[cfg(target_os = "macos")]
         runner_app::bootstrap::install_wake(core.client.clone());
 
-        let (settings, settings_error) = match AppSettings::load(&ui_settings_path) {
-            Ok(settings) => (settings, None),
-            Err(error) => (AppSettings::default(), Some(error.to_string())),
-        };
-        i18n::set_active_locale(
-            settings
-                .language
-                .resolve(sys_locale::get_locale().as_deref()),
-        );
-        #[cfg(not(test))]
-        let home_dir = paths.home_dir.clone();
-        #[cfg(test)]
-        let home_dir = None;
-        #[cfg(all(not(test), target_os = "macos"))]
-        let command_install_support = Some(CommandInstallSupport::system(PathBuf::from(
-            "/usr/local/bin",
-        )));
-        #[cfg(all(not(test), target_os = "linux"))]
-        let command_install_support =
-            Some(CommandInstallSupport::system(PathBuf::from("/usr/bin")));
-        #[cfg(all(not(test), windows))]
-        let command_install_support = Some(CommandInstallSupport::system(PathBuf::new()));
-        #[cfg(test)]
-        let command_install_support = None;
-        let app_store = cx.new(|cx| {
-            AppStore::new(
-                core.clone(),
-                home_dir,
-                command_install_support,
-                ui_settings_path.clone(),
-                settings,
-                settings_error,
-                cx,
-            )
-        });
-        let keymap_overrides = app_store.read(cx).settings.keymap_overrides.clone();
-        let terminal_ctrl_keys = app_store.read(cx).settings.terminal_ctrl_keys();
-        #[cfg(target_os = "macos")]
-        let automatically_check_for_updates =
-            app_store.read(cx).settings.automatically_check_for_updates;
-        #[cfg(any(windows, target_os = "linux"))]
-        let automatically_download_updates =
-            app_store.read(cx).settings.automatically_download_updates;
-        let skipped_update_version = app_store.read(cx).settings.skipped_update_version.clone();
-        keymap::install_bindings(cx, &keymap_overrides, terminal_ctrl_keys, false);
-        cx.set_global(GlobalAppStore(app_store));
-        notifications::install(cx);
-        crate::terminal::clipboard::install(cx);
-        cx.set_global(GlobalNativePaths(paths.clone()));
-        #[cfg(target_os = "macos")]
-        let updater = cx.new(|cx| Updater::new(automatically_check_for_updates, cx));
-        #[cfg(any(windows, target_os = "linux"))]
-        let updater = cx.new(|cx| {
-            Updater::new(
-                automatically_download_updates,
-                paths.app_data_dir.join("updates"),
-                cx,
-            )
-        });
-        updater.update(cx, |updater, _| {
-            updater.set_skipped_version(skipped_update_version)
-        });
-        cx.set_global(GlobalUpdater(updater.clone()));
-        updater.read(cx).start();
-        cx.set_global(WindowLayoutCheckpoint::default());
-        cx.set_global(runner_app::lifecycle::QuitState::default());
         *startup_watchdog.lock().unwrap() = Some(
             stall_watchdog::StallWatchdogGuard::start_for_app(cx.foreground_executor().clone()),
         );
+
+        let quitting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let windows_restored = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         // App::shutdown clears its windows before polling the returned future, so the
         // checkpoint must run in this callback body rather than inside the future.
@@ -297,17 +296,28 @@ pub(crate) fn run() -> Result<()> {
         })));
         let quit_connection = connection.clone();
         let quit_watchdog = Arc::clone(&startup_watchdog);
+        let quit_flag = Arc::clone(&quitting);
+        let quit_windows_restored = Arc::clone(&windows_restored);
         #[cfg(windows)]
         let quit_relaunches = relaunches.clone();
         cx.on_app_quit(move |cx| {
+            quit_flag.store(true, std::sync::atomic::Ordering::Release);
             if let Some(mut guard) = quit_watchdog.lock().unwrap().take() {
                 guard.stop();
             }
             #[cfg(windows)]
             quit_relaunches.close();
             let dismissals = notifications::dismiss_all(cx);
-            save_window_settings(cx);
-            checkpoint_window_layout_on_quit(cx);
+            if quit_windows_restored.load(std::sync::atomic::Ordering::Acquire) {
+                save_window_settings(cx);
+                checkpoint_window_layout_on_quit(cx);
+            }
+            if let Some(store) = cx
+                .try_global::<GlobalAppStore>()
+                .map(|global| global.0.clone())
+            {
+                store.read(cx).flush_pending_settings_save();
+            }
             let stop = cx
                 .global::<runner_app::lifecycle::QuitState>()
                 .stop_sessions(runner_app::lifecycle::update_quit_pending());
@@ -329,8 +339,10 @@ pub(crate) fn run() -> Result<()> {
                     .and_then(|window| window.downcast::<NativeRoot>())
                 {
                     let _ = window.update(cx, |this, window, cx| this.request_quit(window, cx));
-                } else {
-                    let store = global_app_store(cx);
+                } else if let Some(store) = cx
+                    .try_global::<GlobalAppStore>()
+                    .map(|global| global.0.clone())
+                {
                     let state = store.read(cx);
                     let choice = runner_app::lifecycle::quit_choice(
                         runner_app::lifecycle::QuitRequest::User,
@@ -349,6 +361,8 @@ pub(crate) fn run() -> Result<()> {
                                 window.update(cx, |this, window, cx| this.request_quit(window, cx));
                         }
                     }
+                } else {
+                    surfaces::quit_dialog::finish_quit(runner_app::lifecycle::QuitChoice::Keep, cx);
                 }
             });
         });
@@ -358,7 +372,10 @@ pub(crate) fn run() -> Result<()> {
                 if cx.global::<runner_app::lifecycle::QuitState>().stopping {
                     return;
                 }
-                let live = global_app_store(cx).read(cx).live_session_count;
+                let live = cx
+                    .try_global::<GlobalAppStore>()
+                    .map(|global| global.0.read(cx).live_session_count)
+                    .unwrap_or(0);
                 let shown = live > 0
                     && cx
                         .active_window()
@@ -425,6 +442,9 @@ pub(crate) fn run() -> Result<()> {
         });
         cx.on_action(|_: &NewWindow, cx| {
             cx.defer(|cx| {
+                if cx.try_global::<GlobalAppStore>().is_none() {
+                    return;
+                }
                 if let Err(error) = open_new_runner_window(None, cx) {
                     eprintln!("Runner new window failed: {error:#}");
                 }
@@ -438,6 +458,11 @@ pub(crate) fn run() -> Result<()> {
         cx.on_action(|_: &CheckForUpdates, cx| {
             let active = cx.active_window();
             cx.defer(move |cx| {
+                if cx.try_global::<GlobalAppStore>().is_none()
+                    || cx.try_global::<GlobalUpdater>().is_none()
+                {
+                    return;
+                }
                 let native_window = |cx: &App| {
                     cx.windows()
                         .into_iter()
@@ -466,63 +491,120 @@ pub(crate) fn run() -> Result<()> {
                 }
             });
         });
-        cx.set_menus(app_menus());
 
-        let restored_layout = window_state::read_layout(&paths.app_data_dir);
-        for warning in &restored_layout.warnings {
-            eprintln!("Runner window-layout: restore fallback: {warning}");
-        }
-        let mut restored_labels = Vec::new();
-        for restored in window_state::restore_order(restored_layout.layout) {
-            let result = match restored {
-                window_state::RestoredWindowState::Main(state) => {
-                    open_runner_window("main".into(), state.route, None, cx)
-                }
-                window_state::RestoredWindowState::Secondary(state) => open_runner_window(
-                    runner_core::protocol::window::allocate_label(),
-                    state.route,
-                    Some(state.frame),
-                    cx,
-                ),
+        let bg_client = core.client.clone();
+        let bg_settings_path = ui_settings_path.clone();
+        let bg_app_data_dir = paths.app_data_dir.clone();
+        let bootstrap_task = cx.background_spawn(async move {
+            let (settings, settings_error) = match AppSettings::load(&bg_settings_path) {
+                Ok(settings) => (settings, None),
+                Err(error) => (AppSettings::default(), Some(error.to_string())),
             };
-            match result {
-                Ok(label) => restored_labels.push(label),
-                Err(error) => eprintln!("Runner window-layout restore failed: {error:#}"),
-            }
-        }
-        if restored_labels.is_empty() {
-            match open_runner_window("main".into(), None, None, cx) {
-                Ok(label) => restored_labels.push(label),
-                Err(error) => {
-                    eprintln!("Runner could not open a window: {error:#}");
-                    // A normal quit would save this windowless layout over the saved one.
-                    std::process::exit(1);
-                }
-            }
-        }
-        if let Some(label) = restored_labels.last() {
-            focus_other_window(label, cx);
-        }
-        let (_, restored_windows) = collect_window_layout(cx);
-        eprintln!(
-            "Runner window-layout: restored count={} {}",
-            restored_windows.len(),
-            format_window_layout_details(&restored_windows),
-        );
-        cx.activate(true);
+            let system_locale = sys_locale::get_locale();
+            let restored_layout = window_state::read_layout(&bg_app_data_dir);
+            let prepared = AppStore::prepare_initial(bg_client, &bg_app_data_dir);
+            (
+                settings,
+                settings_error,
+                system_locale,
+                restored_layout,
+                prepared,
+            )
+        });
+
+        let home_dir = paths.home_dir.clone();
+        #[cfg(target_os = "macos")]
+        let command_install_support = Some(CommandInstallSupport::system(PathBuf::from(
+            "/usr/local/bin",
+        )));
+        #[cfg(target_os = "linux")]
+        let command_install_support =
+            Some(CommandInstallSupport::system(PathBuf::from("/usr/bin")));
         #[cfg(windows)]
+        let command_install_support = Some(CommandInstallSupport::system(PathBuf::new()));
+        let app_data_dir = paths.app_data_dir.clone();
+        let bootstrap_quitting = Arc::clone(&quitting);
+        let bootstrap_windows_restored = Arc::clone(&windows_restored);
         cx.spawn(async move |cx| {
-            while let Some(handoff) = relaunches.next().await {
-                cx.update(|cx| {
-                    // Refused during a committed quit, so the launch starts once this one exits.
-                    if quit_committed(cx) {
-                        return;
-                    }
-                    handle_reopen(cx);
-                    focus_other_window("main", cx);
-                    handoff.accept();
+            let (settings, settings_error, system_locale, restored_layout, prepared) =
+                bootstrap_task.await;
+            cx.update(|cx| {
+                if bootstrap_quitting.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+                i18n::set_active_locale(settings.language.resolve(system_locale.as_deref()));
+                let app_store = cx.new(|cx| {
+                    AppStore::from_prepared(
+                        core.clone(),
+                        prepared,
+                        home_dir,
+                        command_install_support,
+                        ui_settings_path.clone(),
+                        settings,
+                        settings_error,
+                        cx,
+                    )
                 });
-            }
+                install_post_store_globals(app_store, &app_data_dir, true, cx);
+
+                for warning in &restored_layout.warnings {
+                    eprintln!("Runner window-layout: restore fallback: {warning}");
+                }
+                let mut restored_labels = Vec::new();
+                for restored in window_state::restore_order(restored_layout.layout) {
+                    let result = match restored {
+                        window_state::RestoredWindowState::Main(state) => {
+                            open_runner_window("main".into(), state.route, None, cx)
+                        }
+                        window_state::RestoredWindowState::Secondary(state) => open_runner_window(
+                            runner_core::protocol::window::allocate_label(),
+                            state.route,
+                            Some(state.frame),
+                            cx,
+                        ),
+                    };
+                    match result {
+                        Ok(label) => restored_labels.push(label),
+                        Err(error) => eprintln!("Runner window-layout restore failed: {error:#}"),
+                    }
+                }
+                if restored_labels.is_empty() {
+                    match open_runner_window("main".into(), None, None, cx) {
+                        Ok(label) => restored_labels.push(label),
+                        Err(error) => {
+                            eprintln!("Runner could not open a window: {error:#}");
+                            // A normal quit would save this windowless layout over the saved one.
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                bootstrap_windows_restored.store(true, std::sync::atomic::Ordering::Release);
+                if let Some(label) = restored_labels.last() {
+                    focus_other_window(label, cx);
+                }
+                let (_, restored_windows) = collect_window_layout(cx);
+                eprintln!(
+                    "Runner window-layout: restored count={} {}",
+                    restored_windows.len(),
+                    format_window_layout_details(&restored_windows),
+                );
+                cx.activate(true);
+                #[cfg(windows)]
+                cx.spawn(async move |cx| {
+                    while let Some(handoff) = relaunches.next().await {
+                        cx.update(|cx| {
+                            // Refused during a committed quit, so the launch starts once this one exits.
+                            if quit_committed(cx) {
+                                return;
+                            }
+                            handle_reopen(cx);
+                            focus_other_window("main", cx);
+                            handoff.accept();
+                        });
+                    }
+                })
+                .detach();
+            });
         })
         .detach();
     });

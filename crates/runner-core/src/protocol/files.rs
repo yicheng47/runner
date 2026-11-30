@@ -407,6 +407,9 @@ pub struct FilesChanged {
     /// The changed paths themselves, files or folders. Empty when the watcher
     /// cannot say what changed, so anything under the root may have.
     pub paths: Vec<String>,
+    /// `true` when the watched root directory itself is no longer an existing directory.
+    #[serde(default)]
+    pub root_missing: bool,
 }
 
 /// `files/status`: a watched root's git status changed.
@@ -606,6 +609,28 @@ mod tests {
         }))
         .unwrap();
         assert!(!status.truncated);
+    }
+
+    #[test]
+    fn files_changed_defaults_root_missing_to_false_for_old_payloads() {
+        let legacy: FilesChanged = serde_json::from_value(serde_json::json!({
+            "root": "/repo",
+            "folders": [""],
+            "paths": []
+        }))
+        .unwrap();
+        assert!(!legacy.root_missing);
+
+        let missing = FilesChanged {
+            root: PathBuf::from("/repo"),
+            folders: vec![String::new()],
+            paths: Vec::new(),
+            root_missing: true,
+        };
+        let wire = serde_json::to_value(&missing).unwrap();
+        assert_eq!(wire["root_missing"], serde_json::json!(true));
+        let roundtrip: FilesChanged = serde_json::from_value(wire).unwrap();
+        assert_eq!(roundtrip, missing);
     }
 
     #[test]

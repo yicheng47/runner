@@ -100,6 +100,7 @@ font-kit = { package = "zed-font-kit", version = "0.14.1-zed" }
 gpui = { package = "gpui-pre", version = "=0.3.14", features = ["test-support"] }
 
 [dev-dependencies]
+runner-core = { path = "../runner-core", features = ["test-support"] }
 runner-daemon = { path = "../runner-daemon", features = ["test-support"] }
 runner-terminal = { path = "../runner-terminal", features = ["test-support"] }
 

@@ -251,7 +251,7 @@ impl Watch {
                     && !self.root_missing
                     && self.refresh_status(&mut watcher, false)
                 {
-                    self.emit_changed(vec![String::new()], Vec::new());
+                    self.emit_changed(vec![String::new()], Vec::new(), false);
                 }
             }
         }
@@ -454,7 +454,7 @@ impl Watch {
             self.root_missing = true;
         }
         if first_notice || emit {
-            self.emit_changed(vec![String::new()], Vec::new());
+            self.emit_changed(vec![String::new()], Vec::new(), true);
         }
     }
 
@@ -467,7 +467,7 @@ impl Watch {
         }
         self.root_missing = false;
         if pending.rescan {
-            self.emit_changed(vec![String::new()], Vec::new());
+            self.emit_changed(vec![String::new()], Vec::new(), false);
         } else if !pending.paths.is_empty() {
             let mut folders = BTreeSet::new();
             for path in &pending.paths {
@@ -483,6 +483,7 @@ impl Watch {
             self.emit_changed(
                 folders.into_iter().collect(),
                 pending.paths.into_iter().collect(),
+                false,
             );
         }
         if self.repo.is_some() && (files_changed || pending.git) {
@@ -502,13 +503,14 @@ impl Watch {
         }
     }
 
-    fn emit_changed(&self, folders: Vec<String>, paths: Vec<String>) {
+    fn emit_changed(&self, folders: Vec<String>, paths: Vec<String>, root_missing: bool) {
         self.events.emit(
             FILES_CHANGED_EVENT,
             &FilesChanged {
                 root: self.root.clone(),
                 folders,
                 paths,
+                root_missing,
             },
         );
     }

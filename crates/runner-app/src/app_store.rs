@@ -309,6 +309,10 @@ pub(crate) enum RemoteWarning {
     PinLocked,
 }
 
+#[cfg(test)]
+type TestGateSlot =
+    Arc<Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>>;
+
 pub(crate) struct AppStore {
     pub(crate) remote_clients: Entity<crate::surfaces::remote_client::model::ClientState>,
     pub(crate) remote_status: Option<runner_core::remote::RemoteStatus>,
@@ -368,19 +372,41 @@ pub(crate) struct AppStore {
     pub(crate) worktree_checkouts:
         BTreeMap<WorktreeQueryKey, runner_core::protocol::worktree::WorktreeCheckout>,
     pub(crate) worktree_extra_keys: BTreeSet<WorktreeQueryKey>,
+    desired_worktree_keys: BTreeSet<WorktreeQueryKey>,
+    worktree_canonical_paths: BTreeMap<PathBuf, PathBuf>,
+    worktree_rpc_domains: BTreeMap<PathBuf, worktrees::WorktreeRpcDomain>,
+    local_volume: Option<worktrees::VolumeIdentity>,
+    local_app_data_canonical: PathBuf,
     worktree_in_flight: BTreeSet<WorktreeQueryKey>,
     worktree_refresh_needed: BTreeSet<WorktreeQueryKey>,
     pub(crate) worktree_auto_bases: BTreeMap<PathBuf, Option<String>>,
     worktree_base_in_flight: BTreeSet<PathBuf>,
-    worktree_base_refresh_needed: BTreeSet<PathBuf>,
-    watched_worktree_roots: BTreeSet<PathBuf>,
+    worktree_base_refresh_needed: BTreeMap<PathBuf, PathBuf>,
+    desired_watch_roots: BTreeMap<PathBuf, PathBuf>,
+    watched_worktree_roots: BTreeMap<PathBuf, worktrees::WatchedWorktreeRoot>,
+    watch_in_flight: BTreeMap<PathBuf, worktrees::WatchInFlight>,
+    watch_op_seq: u64,
+    watch_connection_pin: Option<Arc<dyn runner_app::bootstrap::ConnectionPin>>,
+    worktree_watch_fallback_gen: Arc<AtomicU64>,
     worktree_watch_consumers: usize,
-    worktree_watch_task: Option<Task<()>>,
+    worktree_watches_sync_scheduled: bool,
+    worktree_scheduler: worktrees::WorktreeScheduler,
+    #[cfg(test)]
+    worktree_pre_watch_gate: TestGateSlot,
     window_entries_epoch: u64,
     session_activity_epoch: u64,
     node_row_revisions: HashMap<String, u64>,
     node_viewed_floors: HashMap<String, String>,
     full_nodes_replaced_revision: u64,
+    settings_save_seq: Arc<AtomicU64>,
+    settings_save_state: Arc<Mutex<u64>>,
+    settings_save_task: Option<Task<()>>,
+    #[cfg(test)]
+    settings_save_after_write_gate: TestGateSlot,
+    #[cfg(test)]
+    settings_save_pre_lock_gate: TestGateSlot,
+    mcp_removal_completed: Arc<AtomicBool>,
+    mcp_removal_lock: Arc<Mutex<()>>,
     desired_skill_enabled: Arc<AtomicBool>,
     skill_status_seq: Arc<AtomicU64>,
     applied_skill_status_seq: u64,
@@ -390,12 +416,23 @@ pub(crate) struct AppStore {
     command_status_seq: Arc<AtomicU64>,
     applied_command_status_seq: u64,
     command_reconcile_lock: Arc<Mutex<()>>,
+    startup_runtime_init_task: Option<Task<()>>,
     window_coordinator: window_sync::WindowCoordinator,
     refresh_in_flight: bool,
     telemetry_refresh_pending: bool,
     pending_refresh: Option<(StoreRefreshKind, EntityRefreshKind)>,
     refresh_task: Option<Task<()>>,
     _tasks: [Task<()>; 5],
+}
+
+pub(crate) struct PreparedAppStore {
+    events: Box<dyn runner_core::protocol::EventSubscription>,
+    remote_events: Box<dyn runner_core::protocol::EventSubscription>,
+    bridge: Arc<TerminalBridge>,
+    wake_rx: futures::channel::mpsc::UnboundedReceiver<String>,
+    snapshot: FetchedStoreRefresh,
+    local_volume: Option<worktrees::VolumeIdentity>,
+    local_app_data_canonical: PathBuf,
 }
 
 impl AppStore {
@@ -456,9 +493,74 @@ impl AppStore {
         }
     }
 
+    /// Pre-subscribes daemon event streams, attaches live terminals, probes the
+    /// local app-data storage volume, and fetches the initial store snapshot off
+    /// GPUI's main thread so startup restores routes and onboarding state with
+    /// zero main-thread blocking or flash.
+    pub(crate) fn prepare_initial(client: DaemonClient, app_data_dir: &Path) -> PreparedAppStore {
+        let local_app_data_canonical =
+            runner_core::app_paths::normalize_checkout_path(app_data_dir);
+        let local_volume = worktrees::probe_volume_identity(&local_app_data_canonical);
+        let events = client.subscribe();
+        let remote_events = client.subscribe();
+        let (wake_tx, wake_rx) = futures::channel::mpsc::unbounded::<String>();
+        let waker: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |id| {
+            let _ = wake_tx.unbounded_send(id.to_owned());
+        });
+        let bridge = TerminalBridge::with_session_waker(client.clone(), waker)
+            .expect("terminal event bridge installation is infallible");
+        if let Err(error) = bridge.attach_live_sessions() {
+            eprintln!("attach live terminals: {error}");
+        }
+        let snapshot = fetch_store_refresh(
+            client,
+            StoreRefreshKind::All,
+            EntityRefreshKind::All,
+            false,
+            None,
+        );
+        PreparedAppStore {
+            events,
+            remote_events,
+            bridge,
+            wake_rx,
+            snapshot,
+            local_volume,
+            local_app_data_canonical,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn new(
+        core: runner_daemon::AppCore,
+        home_dir: Option<PathBuf>,
+        command_install_support: Option<CommandInstallSupport>,
+        settings_path: PathBuf,
+        settings: AppSettings,
+        settings_error: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let client = crate::test_support::client(&core);
+        let prepared = Self::prepare_initial(client.clone(), &core.app_data_dir);
+        Self::from_prepared(
+            core,
+            client,
+            prepared,
+            home_dir,
+            command_install_support,
+            settings_path,
+            settings,
+            settings_error,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_prepared(
         #[cfg(not(test))] host: runner_app::bootstrap::ClientHost,
         #[cfg(test)] core: runner_daemon::AppCore,
+        #[cfg(test)] client: DaemonClient,
+        prepared: PreparedAppStore,
         home_dir: Option<PathBuf>,
         command_install_support: Option<CommandInstallSupport>,
         settings_path: PathBuf,
@@ -468,21 +570,25 @@ impl AppStore {
     ) -> Self {
         #[cfg(test)]
         let host = runner_app::bootstrap::ClientHost {
-            client: crate::test_support::client(&core),
+            client: client.clone(),
+            connection_pin: None,
             app_data_dir: core.app_data_dir.clone(),
         };
         #[cfg(test)]
         crate::test_support::drain_tasks_when_app_drops(cx);
+        let PreparedAppStore {
+            mut events,
+            mut remote_events,
+            bridge,
+            mut wake_rx,
+            snapshot,
+            local_volume,
+            local_app_data_canonical,
+        } = prepared;
         let remote_clients = cx.new(|cx| {
             crate::surfaces::remote_client::model::ClientState::new(host.client.clone(), cx)
         });
         let terminal_updates = cx.new(|_| TerminalUpdates);
-        let (wake_tx, mut wake_rx) = futures::channel::mpsc::unbounded::<String>();
-        let waker: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |id| {
-            let _ = wake_tx.unbounded_send(id.to_owned());
-        });
-        let bridge = TerminalBridge::with_session_waker(host.client.clone(), waker)
-            .expect("terminal event bridge installation is infallible");
 
         let wake_task = cx.spawn(async move |weak, cx| {
             while let Some(id) = wake_rx.next().await {
@@ -541,11 +647,7 @@ impl AppStore {
             EntityRefreshKind,
             Option<DaemonEvent>,
         )>();
-        #[cfg(not(test))]
         let client = host.client.clone();
-        #[cfg(test)]
-        let client = crate::test_support::client(&core);
-        let mut events = client.subscribe();
         let events_bg_task = cx.background_spawn(async move {
             loop {
                 let refresh = match events.recv().await {
@@ -594,10 +696,7 @@ impl AppStore {
                             event.payload,
                         )
                         .ok()
-                        .filter(|changed| {
-                            changed.folders.iter().any(|folder| folder.is_empty())
-                                && !runner_core::app_paths::is_existing_dir(&changed.root)
-                        })
+                        .filter(|changed| changed.root_missing)
                         .map(|changed| {
                             (
                                 None,
@@ -727,12 +826,8 @@ impl AppStore {
             }
         });
 
-        if let Err(error) = bridge.attach_live_sessions() {
-            eprintln!("attach live terminals: {error}");
-        }
         let (remote_tx, mut remote_rx) = futures::channel::mpsc::unbounded();
         let remote_client = host.client.clone();
-        let mut remote_events = remote_client.subscribe();
         let remote_events_task = cx.background_spawn(async move {
             if let Ok(status) = remote_client.remote_status() {
                 let _ = remote_tx.unbounded_send((RemoteUpdate::Status(status), false));
@@ -809,6 +904,7 @@ impl AppStore {
                 }
             }
         });
+        let initial_mcp_removed = settings.mcp_registrations_removed;
         let initial_skill_enabled = settings.runner_skill_enabled;
         let initial_command_initialized = settings.initialized_command_install;
         let mut store = Self {
@@ -862,19 +958,41 @@ impl AppStore {
             restarted_sessions: None,
             worktree_checkouts: BTreeMap::new(),
             worktree_extra_keys: BTreeSet::new(),
+            desired_worktree_keys: BTreeSet::new(),
+            worktree_canonical_paths: BTreeMap::new(),
+            worktree_rpc_domains: BTreeMap::new(),
+            local_volume,
+            local_app_data_canonical,
             worktree_in_flight: BTreeSet::new(),
             worktree_refresh_needed: BTreeSet::new(),
             worktree_auto_bases: BTreeMap::new(),
             worktree_base_in_flight: BTreeSet::new(),
-            worktree_base_refresh_needed: BTreeSet::new(),
-            watched_worktree_roots: BTreeSet::new(),
+            worktree_base_refresh_needed: BTreeMap::new(),
+            desired_watch_roots: BTreeMap::new(),
+            watched_worktree_roots: BTreeMap::new(),
+            watch_in_flight: BTreeMap::new(),
+            watch_op_seq: 0,
+            watch_connection_pin: host.connection_pin,
+            worktree_watch_fallback_gen: Arc::new(AtomicU64::new(0)),
             worktree_watch_consumers: 0,
-            worktree_watch_task: None,
+            worktree_watches_sync_scheduled: false,
+            worktree_scheduler: worktrees::WorktreeScheduler::default(),
+            #[cfg(test)]
+            worktree_pre_watch_gate: Arc::new(Mutex::new(None)),
             window_entries_epoch: 0,
             session_activity_epoch: 0,
             node_row_revisions: HashMap::new(),
             node_viewed_floors: HashMap::new(),
             full_nodes_replaced_revision: 0,
+            settings_save_seq: Arc::new(AtomicU64::new(0)),
+            settings_save_state: Arc::new(Mutex::new(0)),
+            settings_save_task: None,
+            #[cfg(test)]
+            settings_save_after_write_gate: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            settings_save_pre_lock_gate: Arc::new(Mutex::new(None)),
+            mcp_removal_completed: Arc::new(AtomicBool::new(initial_mcp_removed)),
+            mcp_removal_lock: Arc::new(Mutex::new(())),
             desired_skill_enabled: Arc::new(AtomicBool::new(initial_skill_enabled)),
             skill_status_seq: Arc::new(AtomicU64::new(0)),
             applied_skill_status_seq: 0,
@@ -884,6 +1002,7 @@ impl AppStore {
             command_status_seq: Arc::new(AtomicU64::new(0)),
             applied_command_status_seq: 0,
             command_reconcile_lock: Arc::new(Mutex::new(())),
+            startup_runtime_init_task: None,
             window_coordinator: window_sync::WindowCoordinator::default(),
             refresh_in_flight: false,
             telemetry_refresh_pending: false,
@@ -897,25 +1016,67 @@ impl AppStore {
                 remote_fg_task,
             ],
         };
+        let had_settings_error = settings_error.is_some();
         if let Some(error) = settings_error {
             store.record_error(error);
-        } else {
-            store.initialize_mcp_removal();
-            store.initialize_skill_defaults();
-            store.initialize_command_default();
         }
-        store.refresh_sessions_inner();
-        store.refresh_roles_inner();
-        store.refresh_crews_inner();
-        store.refresh_nodes_inner();
-        store.refresh_projects_inner();
-        store.refresh_missions_blocking_inner();
-        store.refresh_activity_inner();
-        store.refresh_render_snapshots();
-        store.refresh_onboarding_inner();
+        store.apply_fetched_refresh(
+            StoreRefreshKind::All,
+            EntityRefreshKind::All,
+            StoreRevisions::default(),
+            0,
+            0,
+            snapshot,
+            cx,
+        );
         store.collecting_startup_errors = false;
+        if !had_settings_error {
+            store.schedule_startup_runtime_init(cx);
+        }
         store.sync_worktree_checkouts(cx);
         store
+    }
+
+    fn runtime_refresh_inputs(&self) -> RuntimeRefreshInputs {
+        RuntimeRefreshInputs {
+            settings: self.settings.clone(),
+            home_dir: self.home_dir.clone(),
+            app_data_dir: self.app_data_dir.clone(),
+            command_install_support: self.command_install_support.clone(),
+            mcp_removal_completed: Arc::clone(&self.mcp_removal_completed),
+            mcp_removal_lock: Arc::clone(&self.mcp_removal_lock),
+            desired_skill_enabled: Arc::clone(&self.desired_skill_enabled),
+            skill_status_seq: Arc::clone(&self.skill_status_seq),
+            skill_reconcile_lock: Arc::clone(&self.skill_reconcile_lock),
+            command_install_initialized: Arc::clone(&self.command_install_initialized),
+            command_status_seq: Arc::clone(&self.command_status_seq),
+            command_reconcile_lock: Arc::clone(&self.command_reconcile_lock),
+        }
+    }
+
+    fn apply_runtime_init(&mut self, runtime_init: RuntimeInitSnapshot, cx: &mut Context<Self>) {
+        let mut settings_dirty = self.apply_mcp_removal_completed(runtime_init.mcp_completed);
+        self.apply_skill_reconcile_outcome(runtime_init.skill_outcome);
+        settings_dirty |= self
+            .apply_command_default_state(runtime_init.command_default)
+            .1;
+        if settings_dirty {
+            self.schedule_settings_save(cx);
+        }
+    }
+
+    pub(super) fn schedule_startup_runtime_init(&mut self, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let inputs = self.runtime_refresh_inputs();
+        let bg = cx.background_spawn(async move { compute_runtime_init(&client, inputs) });
+        self.startup_runtime_init_task = Some(cx.spawn(async move |weak, cx| {
+            let runtime_init = bg.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.apply_runtime_init(runtime_init, cx);
+                this.startup_runtime_init_task = None;
+                cx.notify();
+            });
+        }));
     }
 
     pub(crate) fn refresh(&mut self, refresh: StoreRefreshKind, cx: &mut Context<Self>) {
@@ -1037,18 +1198,7 @@ impl AppStore {
         }
 
         let runtime_inputs = matches!(refresh, StoreRefreshKind::Runtimes | StoreRefreshKind::All)
-            .then(|| RuntimeRefreshInputs {
-                settings: self.settings.clone(),
-                home_dir: self.home_dir.clone(),
-                app_data_dir: self.app_data_dir.clone(),
-                command_install_support: self.command_install_support.clone(),
-                desired_skill_enabled: Arc::clone(&self.desired_skill_enabled),
-                skill_status_seq: Arc::clone(&self.skill_status_seq),
-                skill_reconcile_lock: Arc::clone(&self.skill_reconcile_lock),
-                command_install_initialized: Arc::clone(&self.command_install_initialized),
-                command_status_seq: Arc::clone(&self.command_status_seq),
-                command_reconcile_lock: Arc::clone(&self.command_reconcile_lock),
-            });
+            .then(|| self.runtime_refresh_inputs());
         let bg = cx.background_spawn(async move {
             fetch_store_refresh(
                 client,
@@ -1068,6 +1218,7 @@ impl AppStore {
                     started_window_epoch,
                     started_activity_epoch,
                     fetched,
+                    cx,
                 );
                 if matches!(
                     refresh,
@@ -1091,6 +1242,7 @@ impl AppStore {
         started_window_epoch: u64,
         started_activity_epoch: u64,
         fetched: FetchedStoreRefresh,
+        cx: &mut Context<Self>,
     ) {
         let _turn = crate::stall_watchdog::enter_turn("store.apply_refresh");
         if let Some(next) = fetched.onboarding {
@@ -1106,12 +1258,7 @@ impl AppStore {
             }
         }
         if let Some(runtime_init) = fetched.runtime_init {
-            if runtime_init.mcp_completed && !self.settings.mcp_registrations_removed {
-                self.settings.mcp_registrations_removed = true;
-                self.save_settings();
-            }
-            self.apply_skill_reconcile_outcome(runtime_init.skill_outcome);
-            self.apply_command_default(runtime_init.command_default);
+            self.apply_runtime_init(runtime_init, cx);
         }
         if let Some(roles_res) = fetched.roles {
             match roles_res {
@@ -1432,6 +1579,8 @@ impl AppStore {
         if !update(&mut self.settings) {
             return false;
         }
+        self.mcp_removal_completed
+            .store(self.settings.mcp_registrations_removed, Ordering::Release);
         self.desired_skill_enabled
             .store(self.settings.runner_skill_enabled, Ordering::Release);
         self.command_install_initialized
@@ -1465,9 +1614,83 @@ impl AppStore {
     }
 
     pub(crate) fn save_settings(&self) {
+        #[cfg(test)]
+        runner_core::app_paths::test_hooks::record_fs_syscall("save_settings", &self.settings_path);
+        let seq = self
+            .settings_save_seq
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        let mut written_seq = self.settings_save_state.lock().unwrap();
         if let Err(error) = self.settings.save(&self.settings_path) {
             eprintln!("Runner UI settings save failed: {error:#}");
+        } else {
+            *written_seq = seq;
         }
+    }
+
+    pub(crate) fn schedule_settings_save(&mut self, cx: &mut Context<Self>) {
+        let seq = self
+            .settings_save_seq
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        let settings = self.settings.clone();
+        let path = self.settings_path.clone();
+        let latest = Arc::clone(&self.settings_save_seq);
+        let state = Arc::clone(&self.settings_save_state);
+        #[cfg(test)]
+        let pre_lock_gate = Arc::clone(&self.settings_save_pre_lock_gate);
+        #[cfg(test)]
+        let after_write_gate = Arc::clone(&self.settings_save_after_write_gate);
+        let rx = worktrees::spawn_isolated_blocking("settings-save", move || {
+            #[cfg(test)]
+            if let Some((entered, release)) = pre_lock_gate.lock().unwrap().take() {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+            let mut written_seq = state.lock().unwrap();
+            if latest.load(Ordering::Acquire) != seq || *written_seq >= seq {
+                return;
+            }
+            if let Err(error) = settings.save(&path) {
+                eprintln!("Runner UI settings save failed: {error:#}");
+            } else {
+                *written_seq = seq;
+            }
+            #[cfg(test)]
+            if let Some((entered, release)) = after_write_gate.lock().unwrap().take() {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+        });
+        self.settings_save_task = Some(cx.spawn(async move |_, _| {
+            let _ = rx.await;
+        }));
+    }
+
+    pub(crate) fn flush_pending_settings_save(&self) {
+        let requested = self.settings_save_seq.load(Ordering::Acquire);
+        let mut written_seq = self.settings_save_state.lock().unwrap();
+        if *written_seq >= requested {
+            return;
+        }
+        #[cfg(test)]
+        runner_core::app_paths::test_hooks::record_fs_syscall("save_settings", &self.settings_path);
+        let seq = self
+            .settings_save_seq
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        if let Err(error) = self.settings.save(&self.settings_path) {
+            eprintln!("Runner UI settings save failed: {error:#}");
+        } else {
+            *written_seq = seq;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn settings_save_idle(&self) -> bool {
+        let requested = self.settings_save_seq.load(Ordering::Acquire);
+        let written = *self.settings_save_state.lock().unwrap();
+        written >= requested
     }
 
     fn refresh_sessions_inner(&mut self) {
@@ -1510,6 +1733,7 @@ impl AppStore {
         self.onboarding.has_crews || !self.crews.is_empty()
     }
 
+    #[cfg(test)]
     pub(crate) fn refresh_onboarding_inner(&mut self) {
         if let Ok(next) = self.client.onboarding_status() {
             if self.onboarding != next {
@@ -1531,28 +1755,7 @@ impl AppStore {
         }
     }
 
-    fn refresh_nodes_inner(&mut self) {
-        match self.client.node_list() {
-            Ok(nodes) => {
-                self.nodes = nodes;
-                self.revisions.nodes = self.revisions.nodes.wrapping_add(1);
-                self.revisions.tab_rows = self.revisions.tab_rows.wrapping_add(1);
-            }
-            Err(error) => self.record_error(error.to_string()),
-        }
-        self.refresh_activity_inner();
-    }
-
-    fn refresh_projects_inner(&mut self) {
-        match self.client.project_list() {
-            Ok(projects) => {
-                self.projects = projects;
-                self.revisions.projects = self.revisions.projects.wrapping_add(1);
-            }
-            Err(error) => self.record_error(error.to_string()),
-        }
-    }
-
+    #[cfg(test)]
     fn refresh_missions_blocking_inner(&mut self) {
         match self.client.mission_list_summary_impl(None) {
             Ok(missions) => {
@@ -1590,45 +1793,6 @@ impl AppStore {
                         || self.mission_agent_ids.contains(*id))
             })
             .count()
-    }
-
-    fn refresh_activity_inner(&mut self) {
-        match self.client.live_session_counts() {
-            Ok(counts) => {
-                self.live_session_count = counts.values().sum();
-                if !self.daemon_disconnected {
-                    self.stopped_session_count = self.live_session_count;
-                }
-            }
-            Err(_) => self.live_session_count = 0,
-        }
-        self.session_activity = self.client.session_activity_snapshot().unwrap_or_default();
-        match self.client.session_status_snapshot() {
-            Ok(statuses) => {
-                for summary in &mut self.missions {
-                    for (id, status) in &mut summary.session_statuses {
-                        if let Some(current) = statuses.get(id) {
-                            *status = current.clone();
-                        }
-                    }
-                }
-                self.session_statuses = statuses;
-            }
-            Err(error) => self.record_error(error.to_string()),
-        }
-        self.revisions.activity = self.revisions.activity.wrapping_add(1);
-    }
-
-    fn refresh_render_snapshots(&mut self) {
-        self.window_entries = self.client.window_snapshot().unwrap_or_default();
-        self.usage = self.client.usage_snapshot().unwrap_or_default();
-        self.claude_accounts = self.client.claude_accounts().unwrap_or_default();
-        if self.claude_accounts.multiple() {
-            self.claude_account_usage = self.client.claude_account_usage().unwrap_or_default();
-        } else {
-            self.claude_account_usage.clear();
-        }
-        self.file_link_environment = self.client.file_link_environment().unwrap_or_default();
     }
 
     fn record_error(&mut self, error: String) {
@@ -1676,12 +1840,50 @@ struct RuntimeRefreshInputs {
     home_dir: Option<PathBuf>,
     app_data_dir: PathBuf,
     command_install_support: Option<CommandInstallSupport>,
+    mcp_removal_completed: Arc<AtomicBool>,
+    mcp_removal_lock: Arc<Mutex<()>>,
     desired_skill_enabled: Arc<AtomicBool>,
     skill_status_seq: Arc<AtomicU64>,
     skill_reconcile_lock: Arc<Mutex<()>>,
     command_install_initialized: Arc<AtomicBool>,
     command_status_seq: Arc<AtomicU64>,
     command_reconcile_lock: Arc<Mutex<()>>,
+}
+
+fn compute_runtime_init(
+    client: &DaemonClient,
+    inputs: RuntimeRefreshInputs,
+) -> RuntimeInitSnapshot {
+    let mcp_completed = mcp_removal::reconcile_mcp_removal_serialized(
+        client,
+        inputs.settings,
+        inputs.home_dir.as_deref(),
+        &inputs.app_data_dir,
+        &inputs.mcp_removal_completed,
+        &inputs.mcp_removal_lock,
+    );
+    let skill_outcome = skill_defaults::reconcile_skill_defaults_serialized(
+        client,
+        inputs.home_dir.as_deref(),
+        &inputs.app_data_dir,
+        &inputs.desired_skill_enabled,
+        &inputs.skill_status_seq,
+        &inputs.skill_reconcile_lock,
+    );
+    let command_default = command_default::reconcile_command_default_serialized(
+        client,
+        inputs.home_dir.as_deref(),
+        inputs.app_data_dir.as_path(),
+        inputs.command_install_support.as_ref(),
+        &inputs.command_install_initialized,
+        &inputs.command_status_seq,
+        &inputs.command_reconcile_lock,
+    );
+    RuntimeInitSnapshot {
+        mcp_completed,
+        skill_outcome,
+        command_default,
+    }
 }
 
 struct RuntimeInitSnapshot {
@@ -1753,36 +1955,7 @@ fn fetch_store_refresh(
         .then(|| client.telemetry_status().ok())
         .flatten();
 
-    let runtime_init = runtime_inputs.map(|inputs| {
-        let mcp_completed = mcp_removal::compute_mcp_removal(
-            &client,
-            inputs.settings.clone(),
-            inputs.home_dir.as_deref(),
-            &inputs.app_data_dir,
-        );
-        let skill_outcome = skill_defaults::reconcile_skill_defaults_serialized(
-            &client,
-            inputs.home_dir.as_deref(),
-            &inputs.app_data_dir,
-            &inputs.desired_skill_enabled,
-            &inputs.skill_status_seq,
-            &inputs.skill_reconcile_lock,
-        );
-        let command_default = command_default::reconcile_command_default_serialized(
-            &client,
-            inputs.home_dir.as_deref(),
-            inputs.app_data_dir.as_path(),
-            inputs.command_install_support.as_ref(),
-            &inputs.command_install_initialized,
-            &inputs.command_status_seq,
-            &inputs.command_reconcile_lock,
-        );
-        RuntimeInitSnapshot {
-            mcp_completed,
-            skill_outcome,
-            command_default,
-        }
-    });
+    let runtime_init = runtime_inputs.map(|inputs| compute_runtime_init(&client, inputs));
 
     let roles = (entity_refresh == EntityRefreshKind::All).then(|| client.role_list());
     let crews = entity_refresh.crews().then(|| client.crew_list_all());

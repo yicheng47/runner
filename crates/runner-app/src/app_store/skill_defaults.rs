@@ -40,19 +40,6 @@ impl AppStore {
             .collect::<Vec<_>>();
         self.runner_skill_status = skill_status(&self.client, home, debug, &expected, &available);
     }
-    pub(crate) fn initialize_skill_defaults(&mut self) {
-        self.desired_skill_enabled
-            .store(self.settings.runner_skill_enabled, Ordering::Release);
-        let outcome = reconcile_skill_defaults_serialized(
-            &self.client,
-            self.home_dir.as_deref(),
-            &self.app_data_dir,
-            &self.desired_skill_enabled,
-            &self.skill_status_seq,
-            &self.skill_reconcile_lock,
-        );
-        self.apply_skill_reconcile_outcome(outcome);
-    }
     pub(super) fn apply_skill_reconcile_outcome(&mut self, outcome: SkillReconcileOutcome) -> bool {
         if outcome.seq >= self.applied_skill_status_seq
             && self.settings.runner_skill_enabled == outcome.enabled
@@ -369,6 +356,7 @@ mod tests {
                 cx,
             )
         });
+        cx.run_until_parked();
 
         let expected = agent_skill::render(true, &agent_skill::sidecar_path(&app_data));
         assert_eq!(
@@ -386,7 +374,10 @@ mod tests {
         assert!(store.read_with(&cx, |store, _| store.runner_skill_status().detected));
 
         fs::remove_dir_all(home.join(".agents/skills/runner-dev")).unwrap();
-        store.update(&mut cx, |store, _| store.initialize_skill_defaults());
+        store.update(&mut cx, |store, cx| {
+            store.schedule_skill_defaults_reconcile(cx);
+        });
+        cx.run_until_parked();
         assert_eq!(
             fs::read_to_string(home.join(".agents/skills/runner-dev/SKILL.md")).unwrap(),
             expected
@@ -418,6 +409,7 @@ mod tests {
                 cx,
             )
         });
+        cx.run_until_parked();
         for relative in agent_skill::SKILL_ROOTS {
             let folder = home.join(relative).join("runner-dev");
             if *relative == ".trae/skills" {

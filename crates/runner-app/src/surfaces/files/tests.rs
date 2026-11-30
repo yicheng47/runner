@@ -3149,6 +3149,7 @@ fn an_unchanged_change_event_during_markdown_drag_preserves_selection_and_copy()
                     root: root.clone(),
                     folders: vec![String::new()],
                     paths: vec!["DRAG.md".into()],
+                    root_missing: false,
                 }),
                 cx,
             );
@@ -3231,6 +3232,7 @@ fn a_link_target_or_formatting_edit_updates_page_while_preserving_selection() {
                     root: root.clone(),
                     folders: vec![String::new()],
                     paths: vec!["EDIT.md".into()],
+                    root_missing: false,
                 }),
                 cx,
             );
@@ -4540,6 +4542,7 @@ fn a_rescan_lists_every_loaded_folder_again() {
                 root: root.clone(),
                 folders: vec![String::new()],
                 paths: vec!["a.txt".into()],
+                root_missing: false,
             }),
             cx,
         )
@@ -4553,6 +4556,7 @@ fn a_rescan_lists_every_loaded_folder_again() {
                 root,
                 folders: vec![String::new()],
                 paths: vec![],
+                root_missing: false,
             }),
             cx,
         )
@@ -4887,6 +4891,7 @@ fn a_hidden_view_does_no_work_for_its_root_and_catches_up_when_shown() {
                 root: root.clone(),
                 folders: vec![String::new()],
                 paths: Vec::new(),
+                root_missing: false,
             }),
             cx,
         );

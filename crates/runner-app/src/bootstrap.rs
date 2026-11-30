@@ -7,9 +7,25 @@ pub fn native_paths() -> Result<NativePaths> {
     Ok(NativePaths::resolve()?)
 }
 
+pub trait ConnectionPin: Send + Sync {
+    fn generation(&self) -> u64;
+    fn pinned_connection(&self) -> (u64, DaemonClient);
+}
+
+impl ConnectionPin for runner_core::protocol::managed::ManagedTransport {
+    fn generation(&self) -> u64 {
+        self.connection_generation()
+    }
+
+    fn pinned_connection(&self) -> (u64, DaemonClient) {
+        self.pinned_connection()
+    }
+}
+
 #[derive(Clone)]
 pub struct ClientHost {
     pub client: DaemonClient,
+    pub connection_pin: Option<std::sync::Arc<dyn ConnectionPin>>,
     pub app_data_dir: PathBuf,
 }
 
@@ -31,9 +47,11 @@ pub fn connect(
         runner_core::daemon_process::Launch::new(paths.clone(), source, true),
         hash,
     )?;
+    let connection_pin = std::sync::Arc::clone(&connection) as std::sync::Arc<dyn ConnectionPin>;
     Ok((
         ClientHost {
             client: connection.client(),
+            connection_pin: Some(connection_pin),
             app_data_dir: paths.app_data_dir.clone(),
         },
         connection,
