@@ -24,14 +24,16 @@ pub(crate) use encode::{
     KeyEncoder, MouseEncoder, SizeReportStyle,
 };
 pub(crate) use render::{RenderColors, RenderCursorInfo, RenderDirty, RenderRow, RenderState};
+pub use render::{RenderImagePlacement, RenderKittyPlacementKind};
 pub(crate) use terminal::{
     ActiveScreen, CellContentTag, CellInfo, CellWide, ClipboardLocation, ColorScheme, FormatKind,
-    FormatOptions, GridPointTag, GridRef, ProgramStatusKind, ProgramStatusState, PromptKind,
-    RawProgramStatus, RowInfo, ScrollViewport, Scrollbar, Selection, SelectionAdjust,
+    FormatOptions, GridPointTag, GridRef, KittyImageInfo, ProgramStatusKind, ProgramStatusState,
+    PromptKind, RawProgramStatus, RowInfo, ScrollViewport, Scrollbar, Selection, SelectionAdjust,
     SelectionOrder, SelectionSpan, SemanticPromptEvent, SemanticPromptKind, SnapshotDecodeOptions,
     Style, StyleColor, Terminal, TerminalConfig, TerminalEffect, TrackedGridRef,
     DEFAULT_CONTINUATION_MAX_BYTES, DEFAULT_SCROLLBACK_LINES,
 };
+pub use terminal::{KittyImageFormat, KittyImagePixels};
 
 pub(crate) const STYLE_FLAG_BOLD: u16 = 1 << 0;
 pub(crate) const STYLE_FLAG_ITALIC: u16 = 1 << 1;

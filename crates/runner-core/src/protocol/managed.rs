@@ -306,6 +306,13 @@ impl Transport for ManagedTransport {
     fn attach(&self, id: &str) -> Result<TerminalAttachment, ClientError> {
         self.connected()?.attach(id)
     }
+    fn attach_with_visibility(
+        &self,
+        id: &str,
+        visible: bool,
+    ) -> Result<TerminalAttachment, ClientError> {
+        self.connected()?.attach_with_visibility(id, visible)
+    }
     fn attach_remote(
         &self,
         config: crate::remote::RemoteTerminal,
@@ -315,8 +322,20 @@ impl Transport for ManagedTransport {
     fn input(&self, id: &str, bytes: &[u8]) -> Result<(), ClientError> {
         self.connected()?.input(id, bytes)
     }
-    fn resize(&self, id: &str, origin: u64, cols: u16, rows: u16) {
-        self.active().resize(id, origin, cols, rows);
+    fn resize(
+        &self,
+        id: &str,
+        origin: u64,
+        cols: u16,
+        rows: u16,
+        cell_width: u16,
+        cell_height: u16,
+    ) {
+        self.active()
+            .resize(id, origin, cols, rows, cell_width, cell_height);
+    }
+    fn set_visibility(&self, id: &str, subscriber: u64, visible: bool) {
+        self.active().set_visibility(id, subscriber, visible);
     }
     fn observe_terminals(&self, observer: Weak<dyn TerminalLifecycle>) {
         *self.observer.lock().unwrap() = Some(observer);

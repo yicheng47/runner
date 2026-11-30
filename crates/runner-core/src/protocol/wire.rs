@@ -26,8 +26,18 @@ pub const ATTACH_ERROR: u8 = 16;
 pub const DETACH: u8 = 17;
 pub const SNAPSHOT_DATA: u8 = 18;
 pub const REQUEST_ERROR: u8 = 19;
+pub const SET_VISIBILITY: u8 = 20;
+pub const SNAPSHOT_ERROR: u8 = 21;
 pub const PROTOCOL_MISMATCH: &str =
     "Runner CLI and daemon use different client protocols. Restart Runner and retry.";
+
+/// JSON metadata appended to `SNAPSHOT` header frames alongside the binary fields.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotHeaderMeta {
+    pub controller: super::terminal::TerminalController,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub title_stack: Vec<Option<String>>,
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct RequestError {
@@ -204,6 +214,12 @@ pub fn snapshot_header(id: u64, subscriber: u64, snapshot: &TerminalSnapshot) ->
         .extend_from_slice(&snapshot.rows.to_le_bytes());
     frame
         .payload
+        .extend_from_slice(&snapshot.cell_width.to_le_bytes());
+    frame
+        .payload
+        .extend_from_slice(&snapshot.cell_height.to_le_bytes());
+    frame
+        .payload
         .extend_from_slice(&(snapshot.unfinished_len as u64).to_le_bytes());
     frame.payload.extend_from_slice(
         &snapshot
@@ -212,9 +228,11 @@ pub fn snapshot_header(id: u64, subscriber: u64, snapshot: &TerminalSnapshot) ->
             .unwrap_or(u32::MAX)
             .to_le_bytes(),
     );
-    frame
-        .payload
-        .extend(serde_json::to_vec(&snapshot.controller).unwrap());
+    let meta = SnapshotHeaderMeta {
+        controller: snapshot.controller.clone(),
+        title_stack: snapshot.title_stack.clone(),
+    };
+    frame.payload.extend(serde_json::to_vec(&meta).unwrap());
     frame
 }
 

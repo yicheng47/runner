@@ -188,6 +188,28 @@ impl Queue {
         self.bytes -= Self::cost(&frame);
         Some(frame)
     }
+    fn pop_merged(&mut self) -> Option<TerminalFrame> {
+        let frame = self.pop()?;
+        match frame {
+            TerminalFrame::Output { seq, bytes } => {
+                if matches!(
+                    self.frames.front(),
+                    Some(TerminalFrame::Output { bytes: next, .. })
+                        if bytes.len() + next.len() <= TERMINAL_CHUNK_SIZE
+                ) {
+                    let mut merged = bytes.into_vec();
+                    self.merge_output(&mut merged);
+                    Some(TerminalFrame::Output {
+                        seq,
+                        bytes: merged.into(),
+                    })
+                } else {
+                    Some(TerminalFrame::Output { seq, bytes })
+                }
+            }
+            other => Some(other),
+        }
+    }
     fn merge_output(&mut self, merged: &mut Vec<u8>) {
         while let Some(TerminalFrame::Output { bytes, .. }) = self.frames.front() {
             if merged.len() + bytes.len() > TERMINAL_CHUNK_SIZE {
@@ -223,11 +245,11 @@ struct Stream {
     awaiting_snapshot: bool,
     retry_at: Option<Instant>,
     retry_attempts: u8,
-    output: Option<(Vec<u8>, usize)>,
+    output: Option<(runner_core::protocol::terminal::SharedBytes, usize)>,
     last_output: Option<Instant>,
     clipboard: VecDeque<(String, String, usize)>,
     seq: u64,
-    initial_size: Option<(u16, u16, TerminalController)>,
+    initial_size: Option<(u16, u16, u16, u16, TerminalController)>,
     core: Arc<dyn Core>,
     lease: Option<Arc<Lease>>,
     channel: u64,
@@ -297,8 +319,15 @@ impl Stream {
             cancel,
             queue,
             seq: snapshot.seq,
-            initial_size: (!awaiting_snapshot)
-                .then(|| (snapshot.cols, snapshot.rows, snapshot.controller.clone())),
+            initial_size: (!awaiting_snapshot).then(|| {
+                (
+                    snapshot.cols,
+                    snapshot.rows,
+                    snapshot.cell_width,
+                    snapshot.cell_height,
+                    snapshot.controller.clone(),
+                )
+            }),
             snapshot: (!awaiting_snapshot).then_some((snapshot, 0)),
             awaiting_snapshot,
             retry_at: awaiting_snapshot.then(|| Instant::now() + Duration::from_millis(50)),
@@ -347,6 +376,8 @@ impl Stream {
                 seq: self.seq,
                 cols: snapshot.cols,
                 rows: snapshot.rows,
+                cell_width: snapshot.cell_width,
+                cell_height: snapshot.cell_height,
                 data: TerminalBytes(snapshot.bytes[*offset..end].to_vec()),
                 more: end < snapshot.bytes.len(),
                 preceding_char: snapshot.preceding_char,
@@ -358,12 +389,14 @@ impl Stream {
             }
             return Some(message);
         }
-        if let Some((cols, rows, controller)) = self.initial_size.take() {
+        if let Some((cols, rows, cell_width, cell_height, controller)) = self.initial_size.take() {
             return Some(HostMessage::Resized(Resized {
                 session: self.session.clone(),
                 seq: self.seq,
                 cols,
                 rows,
+                cell_width,
+                cell_height,
                 controller: self.controller(controller),
             }));
         }
@@ -404,21 +437,18 @@ impl Stream {
             if self.output_due().is_some_and(|due| due > Instant::now()) {
                 return None;
             }
-            let frame = {
-                let mut queue = self.queue.lock().unwrap();
-                let mut frame = queue.pop()?;
-                if let TerminalFrame::Output { bytes, .. } = &mut frame {
-                    queue.merge_output(bytes);
-                }
-                frame
-            };
+            let frame = self.queue.lock().unwrap().pop_merged()?;
             match frame {
                 TerminalFrame::Output { bytes, .. } => {
-                    self.output = Some((bytes, 0));
+                    if !bytes.is_empty() {
+                        self.output = Some((bytes, 0));
+                    }
                 }
                 TerminalFrame::Resized {
                     cols,
                     rows,
+                    cell_width,
+                    cell_height,
                     controller,
                     ..
                 } => {
@@ -428,6 +458,8 @@ impl Stream {
                         seq: self.seq,
                         cols,
                         rows,
+                        cell_width,
+                        cell_height,
                         controller: self.controller(controller),
                     }));
                 }
@@ -1059,13 +1091,21 @@ impl Adapter {
                             TerminalJob::Attach(request) => {
                                 let history = request.history_lines() as usize;
                                 let size = request.clamped_size();
+                                let cell_size = request.clamped_cell_size();
                                 let control = if request.control.effective() == ControlMode::Take {
                                     Control::Take
                                 } else {
                                     Control::IfFree
                                 };
                                 let result = (|| {
-                                    core.resize(&work_session, channel, &name, size, control)?;
+                                    core.resize(
+                                        &work_session,
+                                        channel,
+                                        &name,
+                                        size,
+                                        cell_size,
+                                        control,
+                                    )?;
                                     let attachment = match core.clone().attach(
                                         &work_session,
                                         history,
@@ -1096,11 +1136,13 @@ impl Adapter {
                             TerminalJob::Viewport { request, take } => {
                                 let _lease = lease;
                                 let size = request.clamped_size();
+                                let cell_size = request.clamped_cell_size();
                                 TerminalOutcome::Unit(core.resize(
                                     &request.session,
                                     channel,
                                     &name,
                                     size,
+                                    cell_size,
                                     if take {
                                         Control::Take
                                     } else {

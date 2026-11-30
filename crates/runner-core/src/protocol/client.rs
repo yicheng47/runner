@@ -58,6 +58,13 @@ pub trait Transport: Send + Sync {
     ) -> Result<super::terminal::TerminalAttachment, ClientError> {
         Err(ClientError::msg("terminal attachment is unavailable"))
     }
+    fn attach_with_visibility(
+        &self,
+        session_id: &str,
+        _visible: bool,
+    ) -> Result<super::terminal::TerminalAttachment, ClientError> {
+        self.attach(session_id)
+    }
     fn attach_remote(
         &self,
         _config: crate::remote::RemoteTerminal,
@@ -74,7 +81,17 @@ pub trait Transport: Send + Sync {
         _observer: std::sync::Weak<dyn super::terminal::TerminalLifecycle>,
     ) {
     }
-    fn resize(&self, _session_id: &str, _subscriber_id: u64, _cols: u16, _rows: u16) {}
+    fn resize(
+        &self,
+        _session_id: &str,
+        _subscriber_id: u64,
+        _cols: u16,
+        _rows: u16,
+        _cell_width: u16,
+        _cell_height: u16,
+    ) {
+    }
+    fn set_visibility(&self, _session_id: &str, _subscriber_id: u64, _visible: bool) {}
 }
 #[derive(Clone)]
 pub struct DaemonClient {
@@ -96,6 +113,13 @@ impl DaemonClient {
     ) -> Result<super::terminal::TerminalAttachment, ClientError> {
         self.transport.attach(session_id)
     }
+    pub fn attach_with_visibility(
+        &self,
+        session_id: &str,
+        visible: bool,
+    ) -> Result<super::terminal::TerminalAttachment, ClientError> {
+        self.transport.attach_with_visibility(session_id, visible)
+    }
     pub fn attach_remote(
         &self,
         config: crate::remote::RemoteTerminal,
@@ -111,8 +135,27 @@ impl DaemonClient {
     ) {
         self.transport.observe_terminals(observer);
     }
-    pub fn resize(&self, session_id: &str, subscriber_id: u64, cols: u16, rows: u16) {
-        self.transport.resize(session_id, subscriber_id, cols, rows);
+    pub fn resize(
+        &self,
+        session_id: &str,
+        subscriber_id: u64,
+        cols: u16,
+        rows: u16,
+        cell_width: u16,
+        cell_height: u16,
+    ) {
+        self.transport.resize(
+            session_id,
+            subscriber_id,
+            cols,
+            rows,
+            cell_width,
+            cell_height,
+        );
+    }
+    pub fn set_visibility(&self, session_id: &str, subscriber_id: u64, visible: bool) {
+        self.transport
+            .set_visibility(session_id, subscriber_id, visible);
     }
 }
 

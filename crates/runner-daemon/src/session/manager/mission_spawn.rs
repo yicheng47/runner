@@ -315,7 +315,14 @@ impl SessionManager {
                 size_source = "latest-measured-size";
             }
         }
+        let latest_cell = self
+            .latest_requested_cell_size(&session_id)
+            .or_else(|| self.last_desktop_cell_size());
+        if latest_cell.is_some() {
+            spec.initial_cell_size = latest_cell;
+        }
         let initial_size = spec.initial_size;
+        let initial_cell_size = spec.initial_cell_size;
         self.seed_runtime_project_trust(
             &session_id,
             &role.runtime,
@@ -451,6 +458,7 @@ impl SessionManager {
             },
             spawn_emit_ctx.clone(),
             initial_size,
+            initial_cell_size,
             &pool,
             &events,
         );

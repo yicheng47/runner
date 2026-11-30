@@ -369,8 +369,16 @@ comptime {
         @export(&c.snapshot_decoder_next, .{ .name = "ghostty_snapshot_decoder_next" });
         @export(&c.snapshot_decoder_decode, .{ .name = "ghostty_snapshot_decoder_decode" });
         @export(&c.kitty_graphics_get, .{ .name = "ghostty_kitty_graphics_get" });
+        @export(&c.kitty_graphics_for_screen, .{ .name = "ghostty_kitty_graphics_for_screen" });
         @export(&c.kitty_graphics_animation_tick, .{ .name = "ghostty_kitty_graphics_animation_tick" });
         @export(&c.kitty_graphics_image, .{ .name = "ghostty_kitty_graphics_image" });
+        @export(&c.kitty_graphics_image_by_id_or_number, .{ .name = "ghostty_kitty_graphics_image_by_id_or_number" });
+        @export(&c.kitty_graphics_image_frame_pixels, .{ .name = "ghostty_kitty_graphics_image_frame_pixels" });
+        @export(&c.kitty_graphics_image_frame_gap_ms, .{ .name = "ghostty_kitty_graphics_image_frame_gap_ms" });
+        @export(&c.kitty_graphics_image_iterator_new, .{ .name = "ghostty_kitty_graphics_image_iterator_new" });
+        @export(&c.kitty_graphics_image_iterator_free, .{ .name = "ghostty_kitty_graphics_image_iterator_free" });
+        @export(&c.kitty_graphics_image_next, .{ .name = "ghostty_kitty_graphics_image_next" });
+        @export(&c.kitty_graphics_image_iterator_current, .{ .name = "ghostty_kitty_graphics_image_iterator_current" });
         @export(&c.kitty_graphics_image_get, .{ .name = "ghostty_kitty_graphics_image_get" });
         @export(&c.kitty_graphics_image_get_multi, .{ .name = "ghostty_kitty_graphics_image_get_multi" });
         @export(&c.kitty_graphics_placement_iterator_new, .{ .name = "ghostty_kitty_graphics_placement_iterator_new" });
