@@ -152,16 +152,67 @@ fn halve_rgba(src: &RgbaImage) -> RgbaImage {
     RgbaImage::from_raw(dw, dh, dst).expect("halved RGBA buffer matches dimensions")
 }
 
-fn rgba_to_render_image(mut rgba: RgbaImage) -> Arc<RenderImage> {
-    for pixel in rgba.as_mut().as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
+pub(crate) fn bgra_to_render_image(bgra: RgbaImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new(SmallVec::from_const([image::Frame::new(
-        rgba,
+        bgra,
     )])))
 }
 
-fn clamp_frame_to_texture_limit(mut rgba: RgbaImage) -> RgbaImage {
+#[cfg(target_os = "macos")]
+fn swizzle_rgba_to_bgra_in_place(buf: &mut [u8], width: u32, height: u32) -> bool {
+    #[repr(C)]
+    struct VImageBuffer {
+        data: *mut std::ffi::c_void,
+        height: usize,
+        width: usize,
+        row_bytes: usize,
+    }
+    #[link(name = "Accelerate", kind = "framework")]
+    unsafe extern "C" {
+        fn vImagePermuteChannels_ARGB8888(
+            src: *const VImageBuffer,
+            dest: *const VImageBuffer,
+            permute_map: *const u8,
+            flags: u32,
+        ) -> isize;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let Some(row_bytes) = w.checked_mul(4) else {
+        return false;
+    };
+    if row_bytes.checked_mul(h) != Some(buf.len()) {
+        return false;
+    }
+    let vbuf = VImageBuffer {
+        data: buf.as_mut_ptr().cast(),
+        height: h,
+        width: w,
+        row_bytes,
+    };
+    const MAP: [u8; 4] = [2, 1, 0, 3];
+    // SAFETY: `vbuf` covers `buf` exactly (`row_bytes * h == buf.len()`), and
+    // Apple's `vImagePermuteChannels_ARGB8888` explicitly supports in-place
+    // operation when `src == dest`.
+    unsafe { vImagePermuteChannels_ARGB8888(&vbuf, &vbuf, MAP.as_ptr(), 0) == 0 }
+}
+
+pub(crate) fn rgba_to_render_image(mut rgba: RgbaImage) -> Arc<RenderImage> {
+    let (width, height) = rgba.dimensions();
+    #[cfg(target_os = "macos")]
+    let swizzled = swizzle_rgba_to_bgra_in_place(rgba.as_mut(), width, height);
+    #[cfg(not(target_os = "macos"))]
+    let swizzled = false;
+    let _ = (width, height);
+    if !swizzled {
+        for pixel in rgba.as_mut().as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+    }
+    bgra_to_render_image(rgba)
+}
+
+pub(crate) fn clamp_frame_to_texture_limit(mut rgba: RgbaImage) -> RgbaImage {
     while rgba.width() > MAX_TEXTURE_SIDE || rgba.height() > MAX_TEXTURE_SIDE {
         rgba = halve_rgba(&rgba);
     }

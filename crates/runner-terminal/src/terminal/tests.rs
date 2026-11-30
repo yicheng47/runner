@@ -6394,6 +6394,110 @@ fn dec_2026_grouped_decset_every_split_resize_parity_and_release_query_resolutio
 }
 
 #[test]
+fn dec_2026_held_column_resize_preserves_frozen_viewport_and_invalidates_stale_queued_selection() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+
+    let (mirror, frames, _) = scripted_mirror(false);
+    let _view = mirror.view();
+    frames
+        .send(Ok(TerminalFrame::Resized {
+            seq: 1,
+            cols: 16,
+            rows: 3,
+            cell_width: 10,
+            cell_height: 20,
+            controller: TerminalController::Desktop,
+        }))
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(2), || {
+        mirror.size() == (16, 3) && mirror.cell_size().is_known()
+    }));
+
+    let red = STANDARD.encode([255u8, 0, 0, 255]);
+    let blue = STANDARD.encode([0u8, 0, 255, 255]);
+    let pre_hold =
+        format!("\x1b_Ga=T,f=32,s=1,v=1,i=41,c=1,r=1,C=1,q=2;{red}\x1b\\alpha\r\nbravo\r\ncello");
+    mirror.test_feed(2, pre_hold.as_bytes());
+    let before = mirror.viewport_snapshot();
+    assert_eq!(before.view().visible_lines(), ["alpha", "bravo", "cello"]);
+    assert_eq!(
+        before
+            .image_placements()
+            .iter()
+            .map(|p| p.image_id)
+            .collect::<Vec<_>>(),
+        vec![41]
+    );
+
+    // Open DEC 2026 hold on a deterministic future clock, scroll live rows up
+    // (`alpha` leaves the 3-row viewport so live row 1 is now `cello`), and add
+    // an intermediate held Kitty image (`i=42`).
+    let t0 = Instant::now() + Duration::from_secs(30);
+    let held_chunk =
+        format!("\x1b[?2026h\r\ndelta\x1b_Ga=T,f=32,s=1,v=1,i=42,c=1,r=1,C=1,q=2;{blue}\x1b\\");
+    mirror.test_feed_at(3, held_chunk.as_bytes(), t0);
+    assert!(mirror.is_render_held());
+
+    // Queue a selection targeting the frozen middle row (`bravo`) before the
+    // column-only resize widens the grid (`rows_changed == false`).
+    mirror.start_selection(
+        SelectionKind::Simple,
+        Point::new(Line(1), Column(0)),
+        Side::Left,
+    );
+    mirror.update_selection(Point::new(Line(1), Column(4)), Side::Right);
+
+    frames
+        .send(Ok(TerminalFrame::Resized {
+            seq: 4,
+            cols: 17,
+            rows: 3,
+            cell_width: 10,
+            cell_height: 20,
+            controller: TerminalController::Desktop,
+        }))
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(2), || mirror.size() == (17, 3)));
+
+    // During the hold after the column resize: hold remains active, frozen text
+    // and pre-hold image stay visible with no intermediate held content, and
+    // Copy must not resolve the stale pre-resize coordinates onto `cello`.
+    assert!(mirror.is_render_held());
+    assert!(mirror.sync_state().1 > 0);
+    let during = mirror.viewport_snapshot();
+    assert_eq!(during.view().visible_lines(), ["alpha", "bravo", "cello"]);
+    assert_eq!(
+        during
+            .image_placements()
+            .iter()
+            .map(|p| p.image_id)
+            .collect::<Vec<_>>(),
+        vec![41],
+        "frozen viewport must keep only pre-hold image placements until release"
+    );
+    assert_eq!(
+        mirror.selection_text(),
+        None,
+        "column resize during hold must invalidate unmappable pre-resize queued selection instead of copying `cello`"
+    );
+
+    // Releasing the hold publishes the final redraw and held image at 17×3.
+    mirror.test_feed_at(5, b"\x1b[?2026l", t0 + Duration::from_millis(10));
+    assert!(!mirror.is_render_held());
+    let after = mirror.viewport_snapshot();
+    assert_eq!(after.view().visible_lines(), ["bravo", "cello", "delta"]);
+    assert!(
+        after.image_placements().iter().any(|p| p.image_id == 42),
+        "held Kitty image must appear once DEC 2026 releases"
+    );
+    assert_eq!(mirror.selection_text(), None);
+
+    drop(frames);
+    mirror.test_stop_frames();
+}
+
+#[test]
 fn dec_2026_preserves_scrolled_viewport_cached_find_and_anchors_across_ed3_alt_scroll_and_counts_native_updates(
 ) {
     use crate::terminal::find::{FindAction, FindQuery};

@@ -1507,6 +1507,62 @@ pub(super) async fn os_shutdown(
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub async fn serve_for_bench(
+    core: AppCore,
+    endpoint: IpcEndpoint,
+    mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
+) -> Result<()> {
+    let mut listener = IpcListener::bind(&endpoint)?;
+    let shutdown = CancellationToken::new();
+    let next_conn = std::sync::atomic::AtomicU64::new(1);
+    let welcome = wire::Welcome {
+        exe_sha256: "bench".into(),
+        pid: std::process::id(),
+        started_at: chrono::Utc::now().to_rfc3339(),
+        app_clients: 0,
+    };
+    let mut tasks = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = &mut shutdown_rx => {
+                shutdown.cancel();
+                break;
+            }
+            accepted = listener.accept() => {
+                let Ok(stream) = accepted else { break };
+                let id = next_conn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let conn_core = core.clone();
+                let conn_shutdown = shutdown.clone();
+                let conn_welcome = welcome.clone();
+                tasks.spawn(async move {
+                    let windows = Arc::new(ConnectionWindows {
+                        core: conn_core.clone(),
+                        owners: Arc::new(Mutex::default()),
+                        id,
+                        closed: CancellationToken::new(),
+                    });
+                    let (_tx, report) = tokio::sync::watch::channel(None);
+                    let _ = connection(
+                        stream,
+                        conn_core,
+                        conn_welcome,
+                        Default::default(),
+                        conn_shutdown,
+                        true,
+                        windows,
+                        report,
+                    )
+                    .await;
+                });
+            }
+        }
+    }
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) async fn remote_test_connection(
     stream: crate::ipc::IpcStream,

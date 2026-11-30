@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     fill, outline, point, px, relative, size, AnyTooltip, AnyView, App, Bounds, ContentMask,
-    Context, CursorStyle, DispatchPhase, Element, Entity, FocusHandle, Font, FontFallbacks,
-    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId,
+    Context, CursorStyle, DispatchPhase, Element, Entity, EntityId, FocusHandle, Font,
+    FontFallbacks, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId,
     MouseButton as GpuiMouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
     ScrollDelta, ScrollEvent, ShapedLine, SharedString, Style, Task, TextAlign, TextRun,
     UnderlineStyle, Window,
@@ -24,12 +24,15 @@ use gpui::{
 
 use runner_app::terminal_ime::{TerminalInput, TerminalInputHandler};
 use runner_app::terminal_resize::{
-    size_push_verdict, terminal_grid_size, SizePushVerdict, TerminalGridSize,
+    device_cell_size, resolve_size_push, terminal_grid_size, RemoteZeroCellState, SizePushVerdict,
+    TerminalGridSize,
 };
 use runner_app::theme;
 use runner_app::ui::tooltip::tooltip_view;
+use runner_terminal::kitty::CellSize;
 use runner_terminal::mappings::{
-    encode_mouse_motion, encode_mouse_press, encode_mouse_release, MouseButton, MouseModifiers,
+    encode_mouse_motion_at, encode_mouse_press_at, encode_mouse_release_at, session_pixel_position,
+    MouseButton, MouseModifiers, MousePosition,
 };
 use runner_terminal::palette::{self, Color, NamedColor, Rgb, TerminalPalette};
 use runner_terminal::terminal::{
@@ -42,6 +45,9 @@ use runner_terminal::{
 };
 
 use super::glyphs::{snapped_cell_bounds, ProceduralCell};
+use super::graphics::{
+    paint_band, PaintOutcome, PaintedImage, PrepaintGuard, TerminalTextureCache, TextureStore,
+};
 use crate::file_links::FileLinkRoute;
 
 /// A terminal row's height in pixels: the font size times the line-height
@@ -55,8 +61,23 @@ struct TerminalGeometry {
     bounds: Bounds<Pixels>,
     cell_width: Pixels,
     line_height: Pixels,
+    scale_factor: f32,
     cols: usize,
     rows: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReportedPosition {
+    Cell(usize, usize),
+    Pixel(u32, u32),
+}
+
+fn reported_position(sgr_pixels: bool, position: MousePosition) -> ReportedPosition {
+    if sgr_pixels {
+        ReportedPosition::Pixel(position.pixel_x, position.pixel_y)
+    } else {
+        ReportedPosition::Cell(position.column, position.row)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -82,7 +103,7 @@ enum DragKind {
         column_select: bool,
     },
     Reported {
-        last: (usize, usize, MouseModifiers),
+        last: (ReportedPosition, MouseModifiers),
     },
 }
 
@@ -137,8 +158,10 @@ type HoverSignature = (GridPoint, u64, usize, (u16, u16), Option<PathBuf>);
 pub(crate) struct TerminalInteraction {
     session: Arc<TerminalMirror>,
     pub(crate) pane_size: Option<TerminalGridSize>,
+    remote_zero_cell: RemoteZeroCellState,
     scroll_accumulator: f32,
     drag: Option<DragState>,
+    last_hover_motion: Option<(ReportedPosition, MouseModifiers)>,
     next_generation: u64,
     hovered_link: Option<TerminalLink>,
     hover_link_generation: u64,
@@ -151,6 +174,15 @@ pub(crate) struct TerminalInteraction {
     hover_since: Option<Instant>,
     link_tooltip: Option<LinkTooltip>,
     blink: CursorBlink,
+    graphics_registration: Option<(Arc<TextureStore>, u64, EntityId)>,
+}
+
+impl Drop for TerminalInteraction {
+    fn drop(&mut self) {
+        if let Some((store, mirror_id, entity_id)) = self.graphics_registration.take() {
+            store.unregister_pane(mirror_id, entity_id);
+        }
+    }
 }
 
 impl TerminalInteraction {
@@ -158,8 +190,10 @@ impl TerminalInteraction {
         Self {
             session,
             pane_size: None,
+            remote_zero_cell: RemoteZeroCellState::default(),
             scroll_accumulator: 0.,
             drag: None,
+            last_hover_motion: None,
             next_generation: 0,
             hovered_link: None,
             hover_link_generation: 0,
@@ -172,6 +206,7 @@ impl TerminalInteraction {
             hover_since: None,
             link_tooltip: None,
             blink: CursorBlink::default(),
+            graphics_registration: None,
         }
     }
 
@@ -309,8 +344,9 @@ impl TerminalInteraction {
         }
         if interactive {
             let (column, row) = viewport_cell(geometry, event.position);
+            let position = mouse_position(&self.session, geometry, event.position, column, row);
             self.session
-                .scroll(whole, event.modifiers.shift, column, row);
+                .scroll_at(whole, event.modifiers.shift, position);
         } else {
             self.session.scroll_local(whole);
         }
@@ -488,6 +524,7 @@ impl TerminalInteraction {
         let Some(button) = mouse_button(event.button) else {
             return;
         };
+        self.last_hover_motion = None;
         let hit = hit_test(&self.session, geometry, event.position);
         let mode = self.session.mode();
         let modifiers = mouse_modifiers(event.modifiers);
@@ -516,21 +553,24 @@ impl TerminalInteraction {
         }
 
         if reporting {
-            if let Some(bytes) = encode_mouse_press(
-                mode,
-                button,
+            let sgr_pixels = self.session.sgr_pixels();
+            let position = mouse_position(
+                &self.session,
+                geometry,
+                event.position,
                 hit.viewport_column,
                 hit.viewport_row,
-                modifiers,
-                false,
-            ) {
+            );
+            if let Some(bytes) =
+                encode_mouse_press_at(mode, sgr_pixels, button, position, modifiers, false)
+            {
                 let _ = self.session.write_user_bytes(&bytes);
             }
             self.drag = Some(DragState {
                 generation,
                 button,
                 kind: DragKind::Reported {
-                    last: (hit.viewport_column, hit.viewport_row, modifiers),
+                    last: (reported_position(sgr_pixels, position), modifiers),
                 },
                 autoscroll: 0,
                 endpoint_column: hit.point.column.0,
@@ -604,14 +644,23 @@ impl TerminalInteraction {
                 *moved |= hit.point != *initial;
             }
             DragKind::Reported { last } => {
+                let mode = self.session.mode();
+                let sgr_pixels = self.session.sgr_pixels();
+                let position = mouse_position(
+                    &self.session,
+                    geometry,
+                    event.position,
+                    hit.viewport_column,
+                    hit.viewport_row,
+                );
                 let modifiers = mouse_modifiers(event.modifiers);
-                let current = (hit.viewport_column, hit.viewport_row, modifiers);
+                let current = (reported_position(sgr_pixels, position), modifiers);
                 if interactive && *last != current {
-                    if let Some(bytes) = encode_mouse_motion(
-                        self.session.mode(),
-                        drag.button,
-                        hit.viewport_column,
-                        hit.viewport_row,
+                    if let Some(bytes) = encode_mouse_motion_at(
+                        mode,
+                        sgr_pixels,
+                        Some(drag.button),
+                        position,
                         modifiers,
                         false,
                     ) {
@@ -640,6 +689,38 @@ impl TerminalInteraction {
             }
         }
         self.drag = Some(drag);
+    }
+
+    fn hover_motion(
+        &mut self,
+        event: &MouseMoveEvent,
+        geometry: TerminalGeometry,
+        hovered: bool,
+        interactive: bool,
+    ) {
+        if !hovered || !interactive || event.modifiers.shift {
+            self.last_hover_motion = None;
+            return;
+        }
+        let mode = self.session.mode();
+        if !mode.contains(TermMode::MOUSE_MOTION) {
+            self.last_hover_motion = None;
+            return;
+        }
+        let sgr_pixels = self.session.sgr_pixels();
+        let (column, row) = viewport_cell(geometry, event.position);
+        let position = mouse_position(&self.session, geometry, event.position, column, row);
+        let modifiers = mouse_modifiers(event.modifiers);
+        let current = (reported_position(sgr_pixels, position), modifiers);
+        if self.last_hover_motion == Some(current) {
+            return;
+        }
+        if let Some(bytes) =
+            encode_mouse_motion_at(mode, sgr_pixels, None, position, modifiers, false)
+        {
+            let _ = self.session.write_user_bytes(&bytes);
+            self.last_hover_motion = Some(current);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -689,15 +770,19 @@ impl TerminalInteraction {
             }
             DragKind::Link { .. } => {}
             DragKind::Reported { .. } => {
+                let mode = self.session.mode();
+                let sgr_pixels = self.session.sgr_pixels();
+                let position = mouse_position(
+                    &self.session,
+                    geometry,
+                    event.position,
+                    hit.viewport_column,
+                    hit.viewport_row,
+                );
                 let modifiers = mouse_modifiers(event.modifiers);
                 if interactive {
-                    if let Some(bytes) = encode_mouse_release(
-                        self.session.mode(),
-                        button,
-                        hit.viewport_column,
-                        hit.viewport_row,
-                        modifiers,
-                        false,
+                    if let Some(bytes) = encode_mouse_release_at(
+                        mode, sgr_pixels, button, position, modifiers, false,
                     ) {
                         let _ = self.session.write_user_bytes(&bytes);
                     }
@@ -914,6 +999,37 @@ fn viewport_cell(geometry: TerminalGeometry, position: Point<Pixels>) -> (usize,
     (raw_column, viewport_row)
 }
 
+fn mouse_position(
+    session: &TerminalMirror,
+    geometry: TerminalGeometry,
+    position: Point<Pixels>,
+    column: usize,
+    row: usize,
+) -> MousePosition {
+    let viewer_cw = f32::from(geometry.cell_width);
+    let viewer_ch = f32::from(geometry.line_height);
+    let (dev_w, dev_h) = device_cell_size(viewer_cw, viewer_ch, geometry.scale_factor);
+    let (pixel_x, pixel_y) = session_pixel_position(
+        f32::from(position.x - geometry.bounds.left()),
+        f32::from(position.y - geometry.bounds.top()),
+        viewer_cw,
+        viewer_ch,
+        geometry.cols,
+        geometry.rows,
+        session.cell_size(),
+        CellSize {
+            width: dev_w,
+            height: dev_h,
+        },
+    );
+    MousePosition {
+        column,
+        row,
+        pixel_x,
+        pixel_y,
+    }
+}
+
 fn accumulate_scroll(accumulator: &mut f32, lines: f32) -> i32 {
     *accumulator += lines;
     let whole = accumulator.trunc() as i32;
@@ -1104,6 +1220,7 @@ impl TerminalElement {
             if phase != DispatchPhase::Capture {
                 return;
             }
+            let hovered = move_hitbox.is_hovered(window);
             let link_context = move_file_links
                 .as_ref()
                 .map(|route| route.link_context(cx))
@@ -1116,7 +1233,7 @@ impl TerminalElement {
                     event.modifiers,
                     geometry,
                     event.position,
-                    move_hitbox.is_hovered(window),
+                    hovered,
                     interactive,
                     &link_context,
                     window_handle,
@@ -1127,9 +1244,17 @@ impl TerminalElement {
                 cx.notify(current_view);
             }
             if event.pressed_button.is_none() {
+                if interaction.read(cx).drag.is_none() {
+                    interaction.update(cx, |interaction, _| {
+                        interaction.hover_motion(event, geometry, hovered, interactive);
+                    });
+                }
                 return;
             }
             if interaction.read(cx).drag.is_none() {
+                interaction.update(cx, |interaction, _| {
+                    interaction.last_hover_motion = None;
+                });
                 return;
             }
             interaction.update(cx, |interaction, _| {
@@ -1195,6 +1320,12 @@ impl TerminalElement {
 }
 
 pub struct GridPrepaint {
+    pane_background: Rgb,
+    screen_lineage: u64,
+    texture_store: Arc<TextureStore>,
+    prepaint_guard: Option<PrepaintGuard>,
+    image_bands: [Vec<PaintedImage>; 3],
+    has_image_placements: bool,
     backgrounds: Vec<(Bounds<Pixels>, Hsla)>,
     find_matches: Vec<Bounds<Pixels>>,
     find_current: Vec<Bounds<Pixels>>,
@@ -1208,6 +1339,7 @@ pub struct GridPrepaint {
     marked_text: Option<(Bounds<Pixels>, ShapedLine, Hsla)>,
     cell_width: Pixels,
     line_height: Pixels,
+    scale_factor: f32,
     cols: usize,
     rows: usize,
     mode: TermMode,
@@ -1278,43 +1410,73 @@ impl Element for TerminalElement {
                 input.cancel_composition();
             });
         }
+        let texture_store = TerminalTextureCache::attach_mirror(&self.session, cx);
+        let scale_factor = window.scale_factor();
         let measured = terminal_grid_size(
             f32::from(bounds.size.width),
             f32::from(bounds.size.height),
             f32::from(cell_width),
             f32::from(line_height),
+            scale_factor,
         );
-        self.interaction
-            .update(cx, |interaction, _| interaction.pane_size = measured);
         let (last_cols, last_rows) = self.session.size();
-        match size_push_verdict(
-            measured,
-            TerminalGridSize {
-                cols: last_cols,
-                rows: last_rows,
-            },
-            self.resize_owner,
-        ) {
+        let last_cell = self.session.cell_size();
+        let is_remote = self.session.is_remote();
+        let attach_epoch = self.session.attach_epoch();
+        let resize_epoch = self.session.resize_epoch();
+        let desktop_control = self.session.control().desktop();
+        let mirror_id = self.session.mirror_id();
+        let interaction_id = self.interaction.entity_id();
+        let verdict = self.interaction.update(cx, |interaction, _| {
+            if interaction.graphics_registration.is_none() {
+                interaction.graphics_registration =
+                    Some((Arc::clone(&texture_store), mirror_id, interaction_id));
+            }
+            interaction.pane_size = measured;
+            resolve_size_push(
+                measured,
+                last_cols,
+                last_rows,
+                (last_cell.width, last_cell.height),
+                is_remote,
+                self.resize_owner,
+                desktop_control,
+                attach_epoch,
+                resize_epoch,
+                &mut interaction.remote_zero_cell,
+            )
+        });
+        match verdict {
             SizePushVerdict::Push(size) => {
                 // Keep timing and formatting out of release prepaint unless
                 // debug tracing is explicitly enabled.
                 if tracing::enabled!(tracing::Level::DEBUG) {
                     let started = Instant::now();
-                    self.session.resize(size.cols, size.rows, 0, 0);
+                    self.session
+                        .resize(size.cols, size.rows, size.cell_width, size.cell_height);
                     tracing::debug!(
-                        "terminal resize prepaint: session={} size={}x{} push_us={}",
+                        "terminal resize prepaint: session={} size={}x{} cell={}x{} push_us={}",
                         self.session.session_id(),
                         size.cols,
                         size.rows,
+                        size.cell_width,
+                        size.cell_height,
                         started.elapsed().as_micros(),
                     );
                 } else {
-                    self.session.resize(size.cols, size.rows, 0, 0);
+                    self.session
+                        .resize(size.cols, size.rows, size.cell_width, size.cell_height);
                 }
             }
             SizePushVerdict::Unchanged | SizePushVerdict::SuppressedNonOwner => {}
             SizePushVerdict::SuppressedUnplaced => {
                 return GridPrepaint {
+                    pane_background: self.style.palette.background,
+                    screen_lineage: 0,
+                    texture_store,
+                    prepaint_guard: None,
+                    image_bands: Default::default(),
+                    has_image_placements: false,
                     backgrounds: Vec::new(),
                     find_matches: Vec::new(),
                     find_current: Vec::new(),
@@ -1328,6 +1490,7 @@ impl Element for TerminalElement {
                     marked_text: None,
                     cell_width,
                     line_height,
+                    scale_factor,
                     cols: last_cols as usize,
                     rows: last_rows as usize,
                     mode: TermMode::NONE,
@@ -1343,6 +1506,7 @@ impl Element for TerminalElement {
             bounds,
             cell_width,
             line_height,
+            scale_factor,
             cols: cols as usize,
             rows: rows as usize,
         };
@@ -1476,6 +1640,16 @@ impl Element for TerminalElement {
             .map(|highlights| (highlights.matches, highlights.current))
             .unwrap_or((&[], None));
         let mut next_match = 0;
+        let pane_key = (window.window_handle(), self.interaction.entity_id());
+        let (image_bands, missing_images, prepaint_guard) = texture_store.prepare_paint_bands(
+            self.session.mirror_id(),
+            pane_key,
+            &snapshot,
+            bounds,
+            cell_width,
+            line_height,
+            scale_factor,
+        );
         let marked_foreground = view.resolve_color(
             Color::Named(NamedColor::Foreground),
             &base,
@@ -1565,7 +1739,9 @@ impl Element for TerminalElement {
                 fg = fg * 0.66;
             }
 
-            if bg != terminal_palette.background {
+            let explicit_bg =
+                cell.bg() != Color::Named(NamedColor::Background) || flags.contains(Flags::INVERSE);
+            if bg != marked_background || (!image_bands[0].is_empty() && explicit_bg) {
                 let quad_bounds = Bounds::new(
                     point(
                         bounds.left() + cell_width * col as f32,
@@ -1587,12 +1763,18 @@ impl Element for TerminalElement {
                 }
             }
 
+            let cell_c = cell.c();
+            // Kitty Unicode placeholder cells (`U+10EEEE`) encode image and
+            // placement IDs in their foreground/underline attributes while
+            // Ghostty emits their visual runs in `snapshot.image_placements()`.
+            if cell_c == '\u{10EEEE}' {
+                continue;
+            }
             let link_underlined = hovered_link
                 .as_ref()
                 .is_some_and(|link| link.contains(cell.point));
             let uses_text_decorations =
                 link_underlined || flags.intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT);
-            let cell_c = cell.c();
             let cell_zerowidth = cell.zerowidth();
             let Some(text) = painted_cell_text(
                 cell_c,
@@ -1842,7 +2024,17 @@ impl Element for TerminalElement {
                     (cursor_bounds, line, to_hsla(marked_background, 1.))
                 });
 
+        if !missing_images.is_empty() {
+            texture_store.schedule_decode(&self.session, &self.interaction, missing_images, cx);
+        }
+
         GridPrepaint {
+            pane_background: marked_background,
+            screen_lineage: snapshot.screen_lineage(),
+            texture_store,
+            prepaint_guard: Some(prepaint_guard),
+            image_bands,
+            has_image_placements: !snapshot.image_placements().is_empty(),
             backgrounds,
             find_matches,
             find_current,
@@ -1856,6 +2048,7 @@ impl Element for TerminalElement {
             marked_text,
             cell_width,
             line_height,
+            scale_factor,
             cols: cols as usize,
             rows: rows as usize,
             mode,
@@ -1875,9 +2068,31 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        window.paint_quad(fill(bounds, to_hsla(self.style.palette.background, 1.)));
+        let pane_bg = to_hsla(prepaint.pane_background, 1.);
+        window.paint_quad(fill(bounds, pane_bg));
+        #[cfg(test)]
+        super::graphics::record_paint_event(super::graphics::PaintEvent::PaneBackground, cx);
+        let total_images = prepaint.image_bands[0].len()
+            + prepaint.image_bands[1].len()
+            + prepaint.image_bands[2].len();
+        let mut paint_outcomes: Vec<PaintOutcome> = Vec::with_capacity(total_images);
+        paint_band(
+            0,
+            &prepaint.image_bands[0],
+            bounds,
+            window,
+            #[cfg(test)]
+            &prepaint.texture_store,
+            #[cfg(test)]
+            cx,
+            &mut paint_outcomes,
+        );
         for (quad_bounds, color) in &prepaint.backgrounds {
             window.paint_quad(fill(*quad_bounds, *color));
+        }
+        #[cfg(test)]
+        if !prepaint.backgrounds.is_empty() {
+            super::graphics::record_paint_event(super::graphics::PaintEvent::CellBackgrounds, cx);
         }
         let highlight = theme::find_highlight();
         let radius = px(2. * self.style.app_zoom);
@@ -1900,6 +2115,21 @@ impl Element for TerminalElement {
         for quad_bounds in &prepaint.selections {
             window.paint_quad(fill(*quad_bounds, selection_color));
         }
+        #[cfg(test)]
+        if !prepaint.selections.is_empty() {
+            super::graphics::record_paint_event(super::graphics::PaintEvent::Selections, cx);
+        }
+        paint_band(
+            1,
+            &prepaint.image_bands[1],
+            bounds,
+            window,
+            #[cfg(test)]
+            &prepaint.texture_store,
+            #[cfg(test)]
+            cx,
+            &mut paint_outcomes,
+        );
         for cell in &prepaint.procedural {
             cell.paint(window);
         }
@@ -1913,7 +2143,46 @@ impl Element for TerminalElement {
                 cx,
             );
         }
+        #[cfg(test)]
+        if !prepaint.lines.is_empty() || !prepaint.procedural.is_empty() {
+            super::graphics::record_paint_event(super::graphics::PaintEvent::Text, cx);
+        }
+        paint_band(
+            2,
+            &prepaint.image_bands[2],
+            bounds,
+            window,
+            #[cfg(test)]
+            &prepaint.texture_store,
+            #[cfg(test)]
+            cx,
+            &mut paint_outcomes,
+        );
+        let painted_images = paint_outcomes.iter().any(|outcome| outcome.ok);
+        let pane_key = (window.window_handle(), self.interaction.entity_id());
+        let prepaint_guard = prepaint.prepaint_guard.take().unwrap_or_else(|| {
+            PrepaintGuard::empty(
+                Arc::clone(&prepaint.texture_store),
+                self.session.mirror_id(),
+            )
+        });
+        prepaint.texture_store.record_paint_results(
+            self.session.mirror_id(),
+            pane_key,
+            prepaint.screen_lineage,
+            &paint_outcomes,
+            prepaint_guard,
+            cx,
+        );
+        TerminalTextureCache::record_paint_window(
+            self.session.mirror_id(),
+            window,
+            painted_images || prepaint.has_image_placements,
+            cx,
+        );
         if let Some((cursor_bounds, line, background)) = &prepaint.marked_text {
+            #[cfg(test)]
+            super::graphics::record_paint_event(super::graphics::PaintEvent::CursorOrIme, cx);
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
                 window.paint_quad(fill(
                     Bounds::new(
@@ -1932,6 +2201,8 @@ impl Element for TerminalElement {
                 );
             });
         } else if let Some((cursor_bounds, shape)) = prepaint.cursor {
+            #[cfg(test)]
+            super::graphics::record_paint_event(super::graphics::PaintEvent::CursorOrIme, cx);
             let focused = self.focus_handle.is_focused(window);
             let color = to_hsla(self.style.palette.cursor, if focused { 1. } else { 0.5 });
             match shape {
@@ -2005,6 +2276,7 @@ impl Element for TerminalElement {
                 bounds,
                 cell_width: prepaint.cell_width,
                 line_height: prepaint.line_height,
+                scale_factor: prepaint.scale_factor,
                 cols: prepaint.cols,
                 rows: prepaint.rows,
             },
@@ -2043,11 +2315,15 @@ mod tests {
     };
     use runner_terminal::mappings::encode_scroll;
 
+    type RecordedResize = (String, u16, u16, u16, u16);
+
     #[derive(Default)]
     struct RecordingRuntime {
         outputs: Mutex<HashMap<String, std::sync::mpsc::Sender<RuntimeOutput>>>,
         writes: Mutex<Vec<(String, Vec<u8>)>>,
         written: Condvar,
+        resizes: Mutex<Vec<RecordedResize>>,
+        resized: Condvar,
     }
 
     impl RecordingRuntime {
@@ -2062,6 +2338,27 @@ mod tests {
                 .unwrap();
             assert!(!timeout.timed_out(), "queued terminal input did not arrive");
             assert_eq!(writes.len(), count);
+        }
+
+        fn wait_for_resize<F>(&self, predicate: F) -> RecordedResize
+        where
+            F: Fn(&RecordedResize) -> bool,
+        {
+            let (resizes, timeout) = self
+                .resized
+                .wait_timeout_while(
+                    self.resizes.lock().unwrap(),
+                    std::time::Duration::from_secs(5),
+                    |resizes| !resizes.iter().any(&predicate),
+                )
+                .unwrap();
+            assert!(!timeout.timed_out(), "expected PTY resize did not arrive");
+            resizes
+                .iter()
+                .rev()
+                .find(|r| predicate(r))
+                .cloned()
+                .unwrap()
         }
     }
 
@@ -2099,7 +2396,22 @@ mod tests {
             self.send_bytes(session, key.as_bytes())
         }
 
-        fn resize(&self, _: &RuntimeSession, _: u16, _: u16, _: u16, _: u16) -> RuntimeResult<()> {
+        fn resize(
+            &self,
+            session: &RuntimeSession,
+            cols: u16,
+            rows: u16,
+            cell_width: u16,
+            cell_height: u16,
+        ) -> RuntimeResult<()> {
+            self.resizes.lock().unwrap().push((
+                session.session_id.clone(),
+                cols,
+                rows,
+                cell_width,
+                cell_height,
+            ));
+            self.resized.notify_all();
             Ok(())
         }
 
@@ -2621,6 +2933,7 @@ mod tests {
                 160.,
                 cell_width,
                 super::row_height(14., factor),
+                1.,
             )
             .unwrap()
             .rows
@@ -2865,6 +3178,7 @@ mod tests {
             bounds: Bounds::new(point(px(120.), px(80.)), gpui::size(px(200.), px(160.))),
             cell_width: px(10.),
             line_height: px(20.),
+            scale_factor: 1.,
             cols: 20,
             rows: 8,
         };
@@ -3536,5 +3850,3074 @@ mod tests {
         emit_output(&runtime, &left_terminal, b"\x1b[?2026l", |terminal| {
             !terminal.is_render_held()
         });
+    }
+
+    fn paint_window<V: Render + 'static>(
+        visual: &mut VisualTestContext,
+        window: gpui::WindowHandle<V>,
+    ) {
+        let bounds = window
+            .update(visual, |_, win, cx| {
+                win.refresh();
+                cx.notify();
+                win.bounds().size
+            })
+            .unwrap();
+        visual.simulate_window_resize(window.into(), bounds);
+    }
+
+    fn wait_for_texture_state(
+        visual: &mut VisualTestContext,
+        store: &super::super::graphics::TextureStore,
+        mut condition: impl FnMut() -> bool,
+        msg: &str,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let seq = store.state_seq();
+            visual.run_until_parked();
+            if condition() {
+                return;
+            }
+            let now = std::time::Instant::now();
+            assert!(now < deadline, "{msg}");
+            let remaining = deadline.saturating_duration_since(now);
+            let _ = store.wait_for_state_change(seq, remaining);
+        }
+    }
+
+    #[test]
+    fn kitty_graphics_three_paint_bands_and_unicode_placeholder_rendering() {
+        use super::super::graphics::{
+            enable_paint_trace, take_paint_trace, PaintEvent, TerminalTextureCache,
+        };
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(RecordingRuntime::default());
+        let core = test_core(temp.path(), Arc::clone(&runtime));
+        let role = probe_role(&core);
+        let left_terminal = spawn_terminal(&core, &runtime, &role, temp.path());
+        let _left_view = left_terminal.view();
+
+        let mut cx = TestAppContext::single();
+        cx.background_executor.allow_parking();
+        cx.update(|cx| {
+            TerminalTextureCache::attach_mirror(&left_terminal, cx);
+            enable_paint_trace(cx);
+        });
+
+        struct SinglePaneHost {
+            pane: WheelPane,
+            interactive: bool,
+        }
+        impl Render for SinglePaneHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let style = TerminalStyle {
+                    palette: runner_terminal::palette::RUNNER,
+                    font: crate::app_settings::AppSettings::default()
+                        .terminal_font_family
+                        .font(cx),
+                    font_size: 14.,
+                    app_zoom: 1.,
+                    line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
+                    copy_on_select: false,
+                };
+                div().w(px(300.)).h(px(200.)).child(
+                    TerminalElement::new(
+                        Arc::clone(&self.pane.terminal),
+                        self.pane.interaction.clone(),
+                        self.pane.input.clone(),
+                        self.pane.focus.clone(),
+                        self.interactive,
+                        true,
+                        style,
+                    )
+                    .scrollable(true),
+                )
+            }
+        }
+
+        let pane = wheel_pane(&mut cx, &left_terminal);
+        let single_win = cx.add_window(|_, _| SinglePaneHost {
+            pane,
+            interactive: true,
+        });
+        let mut visual = VisualTestContext::from_window(single_win.into(), &cx);
+        visual.simulate_resize(gpui::size(px(320.), px(220.)));
+        let expected_rows = single_win
+            .read_with(&visual, |host, cx| host.pane.interaction.read(cx).pane_size)
+            .unwrap()
+            .unwrap()
+            .rows;
+        wait_for_rows(&left_terminal, expected_rows);
+
+        // 1. Virtual placeholder ONLY: verify U+10EEEE draws image in Band 1 without emitting
+        //    PaintEvent::Text or tofu glyphs/underlines.
+        let cyan = STANDARD.encode([0u8, 255, 255, 255]);
+        let placeholder_only = format!(
+            "\x1b[2J\x1b[H\
+             \x1b_Ga=t,i=5,f=32,s=1,v=1,q=2;{cyan}\x1b\\\
+             \x1b_Ga=p,i=5,p=1,U=1,c=2,r=1,q=2\x1b\\\
+             \x1b[4;38;5;5;58;5;1m\u{10EEEE}\u{0305}\u{0305}\u{10EEEE}\u{0305}\u{030D}\x1b[0m"
+        );
+        emit_output(
+            &runtime,
+            &left_terminal,
+            placeholder_only.as_bytes(),
+            |terminal| {
+                terminal
+                    .viewport_snapshot()
+                    .image_placements()
+                    .iter()
+                    .any(|p| p.image_id == 5)
+            },
+        );
+        paint_window(&mut visual, single_win);
+
+        let placeholder_trace = visual.update(|_, cx| take_paint_trace(cx));
+        assert!(
+            !placeholder_trace.contains(&PaintEvent::Text),
+            "U+10EEEE placeholder cells must not paint glyphs or underlines: {placeholder_trace:?}"
+        );
+        let virtual_images: Vec<_> = placeholder_trace
+            .iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    PaintEvent::Image {
+                        band: 1,
+                        image_id: 5,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(
+            virtual_images.len(),
+            1,
+            "virtual placeholder must paint exactly once in Band 1 without duplicates: {placeholder_trace:?}"
+        );
+
+        // 2. Full three-band ordering + explicit theme-matching cell background over Band 0
+        //    + fixed, relative, and virtual placements from the single render-state iterator.
+        let bg = runner_terminal::palette::RUNNER.background;
+        let red = STANDARD.encode([255u8, 0, 0, 255]);
+        let green = STANDARD.encode([0u8, 255, 0, 255]);
+        let blue = STANDARD.encode([0u8, 0, 255, 255]);
+        let yellow = STANDARD.encode([255u8, 255, 0, 255]);
+        let scene = format!(
+            "\x1b[2J\x1b[H\
+             \x1b_Ga=T,i=1,f=32,s=1,v=1,c=2,r=1,z=-2000000000,C=1,q=2;{red}\x1b\\\
+             \x1b_Ga=T,i=2,p=1,f=32,s=1,v=1,c=2,r=1,z=-5,C=1,q=2;{green}\x1b\\\
+             \x1b_Ga=T,i=3,f=32,s=1,v=1,c=2,r=1,z=1,C=1,q=2;{blue}\x1b\\\
+             \x1b_Ga=t,i=4,f=32,s=1,v=1,q=2;{yellow}\x1b\\\
+             \x1b_Ga=p,i=4,P=2,Q=1,H=2,V=0,c=2,r=1,z=2,q=2\x1b\\\
+             \x1b_Ga=p,i=5,p=1,U=1,c=2,r=1,q=2\x1b\\\
+             \x1b[48;2;{};{};{}mAB\x1b[0m\r\n\
+             \x1b[38;5;5;58;5;1m\u{10EEEE}\u{0305}\u{0305}\u{10EEEE}\u{0305}\u{030D}\x1b[0m",
+            bg.r, bg.g, bg.b
+        );
+        emit_output(&runtime, &left_terminal, scene.as_bytes(), |terminal| {
+            let ids: std::collections::HashSet<u32> = terminal
+                .viewport_snapshot()
+                .image_placements()
+                .iter()
+                .map(|p| p.image_id)
+                .collect();
+            ids.len() == 5
+        });
+        // Add a selection over "AB" so Selections also appear in the paint trace.
+        left_terminal.start_selection(
+            runner_terminal::SelectionKind::Simple,
+            GridPoint::new(Line(0), Column(0)),
+            Side::Left,
+        );
+        left_terminal.update_selection(GridPoint::new(Line(0), Column(1)), Side::Right);
+
+        paint_window(&mut visual, single_win);
+        let trace = visual.update(|_, cx| take_paint_trace(cx));
+        let pos = |pred: &dyn Fn(&PaintEvent) -> bool| -> usize {
+            trace
+                .iter()
+                .position(pred)
+                .unwrap_or_else(|| panic!("missing expected paint event in {trace:?}"))
+        };
+        let p_pane = pos(&|e| *e == PaintEvent::PaneBackground);
+        let p_img1 = pos(&|e| {
+            matches!(
+                e,
+                PaintEvent::Image {
+                    band: 0,
+                    image_id: 1,
+                    ..
+                }
+            )
+        });
+        let p_bg = pos(&|e| *e == PaintEvent::CellBackgrounds);
+        let p_sel = pos(&|e| *e == PaintEvent::Selections);
+        let p_img2 = pos(&|e| {
+            matches!(
+                e,
+                PaintEvent::Image {
+                    band: 1,
+                    image_id: 2,
+                    ..
+                }
+            )
+        });
+        let p_img5 = pos(&|e| {
+            matches!(
+                e,
+                PaintEvent::Image {
+                    band: 1,
+                    image_id: 5,
+                    ..
+                }
+            )
+        });
+        let p_text = pos(&|e| *e == PaintEvent::Text);
+        let p_img3 = pos(&|e| {
+            matches!(
+                e,
+                PaintEvent::Image {
+                    band: 2,
+                    image_id: 3,
+                    ..
+                }
+            )
+        });
+        let p_img4 = pos(&|e| {
+            matches!(
+                e,
+                PaintEvent::Image {
+                    band: 2,
+                    image_id: 4,
+                    ..
+                }
+            )
+        });
+        let p_cursor = pos(&|e| *e == PaintEvent::CursorOrIme);
+
+        assert!(
+            p_pane < p_img1,
+            "Band 0 must paint after PaneBackground: {trace:?}"
+        );
+        assert!(
+            p_img1 < p_bg,
+            "explicit CellBackgrounds must occlude Band 0: {trace:?}"
+        );
+        assert!(
+            p_bg < p_sel,
+            "Selections must paint after CellBackgrounds: {trace:?}"
+        );
+        assert!(
+            p_sel < p_img2 && p_sel < p_img5,
+            "Band 1 must paint after Selections: {trace:?}"
+        );
+        assert!(
+            p_img2 < p_text && p_img5 < p_text,
+            "Text must paint after Band 1: {trace:?}"
+        );
+        assert!(
+            p_text < p_img3 && p_text < p_img4,
+            "Band 2 must paint after Text: {trace:?}"
+        );
+        assert!(
+            p_img3 < p_cursor && p_img4 < p_cursor,
+            "Cursor/IME must paint on top of Band 2: {trace:?}"
+        );
+
+        let image_events: Vec<u32> = trace
+            .iter()
+            .filter_map(|e| match e {
+                PaintEvent::Image { image_id, .. } => Some(*image_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            image_events.len(),
+            5,
+            "fixed, relative, and virtual placements must paint without duplicates: {image_events:?}"
+        );
+
+        // 3. Overlapping placements of different kinds (Fixed p=9, Relative p=2, Virtual p=5)
+        //    sharing the same (z, image_id) must paint strictly in (z, image_id, placement_id) order.
+        let magenta = STANDARD.encode([255u8, 0, 255, 255]);
+        let anchor_px = STANDARD.encode([10u8, 10, 10, 255]);
+        let order_scene = format!(
+            "\x1b[2J\x1b[H\
+             \x1b_Ga=T,i=7,p=1,f=32,s=1,v=1,c=2,r=1,z=-10,C=1,q=2;{anchor_px}\x1b\\\
+             \x1b_Ga=t,i=6,f=32,s=1,v=1,q=2;{magenta}\x1b\\\
+             \x1b_Ga=p,i=6,p=9,c=2,r=1,z=-1,C=1,q=2\x1b\\\
+             \x1b_Ga=p,i=6,p=2,P=7,Q=1,H=0,V=0,c=2,r=1,z=-1,q=2\x1b\\\
+             \x1b_Ga=p,i=6,p=5,U=1,c=2,r=1,q=2\x1b\\\
+             \x1b[38;5;6;58;5;5m\u{10EEEE}\u{0305}\u{0305}\u{10EEEE}\u{0305}\u{030D}\x1b[0m"
+        );
+        emit_output(
+            &runtime,
+            &left_terminal,
+            order_scene.as_bytes(),
+            |terminal| {
+                let snap = terminal.viewport_snapshot();
+                let mut seen = std::collections::HashSet::new();
+                for p in snap.image_placements() {
+                    if p.image_id == 6 {
+                        seen.insert(p.placement_id);
+                    }
+                }
+                seen.len() == 3
+            },
+        );
+        // Verify all three placements of image 6 actually share the same z (band 1) with distinct kinds.
+        let snap6 = left_terminal.viewport_snapshot();
+        let img6_placements: Vec<_> = snap6
+            .image_placements()
+            .iter()
+            .filter(|p| p.image_id == 6)
+            .collect();
+        assert_eq!(img6_placements.len(), 3);
+        let shared_z = img6_placements[0].z;
+        assert!(
+            img6_placements.iter().all(|p| p.z == shared_z),
+            "expected Fixed, Relative, and Virtual placements of image 6 to share z={shared_z}: {img6_placements:?}"
+        );
+
+        paint_window(&mut visual, single_win);
+        let order_trace = visual.update(|_, cx| take_paint_trace(cx));
+        let painted_img6_ids: Vec<u32> = order_trace
+            .iter()
+            .filter_map(|e| match e {
+                PaintEvent::Image {
+                    image_id: 6,
+                    placement_id,
+                    ..
+                } => Some(*placement_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            painted_img6_ids,
+            vec![2, 5, 9],
+            "placements with equal (z, image_id) must sort by placement_id regardless of kind: {order_trace:?}"
+        );
+
+        // 4. Retained ViewportSnapshot must paint using its own snapshot.session_cell_size()
+        //    even after the mirror's mutable cell_size() changes.
+        let store = visual.update(|_, cx| TerminalTextureCache::store(cx));
+        let native_scene = format!(
+            "\x1b[2J\x1b[H\x1b_Ga=T,i=8,f=32,s=16,v=32,C=1,q=2;{}\x1b\\",
+            STANDARD.encode(vec![0xFFu8; 16 * 32 * 4])
+        );
+        emit_output(
+            &runtime,
+            &left_terminal,
+            native_scene.as_bytes(),
+            |terminal| {
+                terminal
+                    .viewport_snapshot()
+                    .image_placements()
+                    .iter()
+                    .any(|p| p.image_id == 8)
+            },
+        );
+        let retained_snap = left_terminal.viewport_snapshot();
+        let old_cell = retained_snap.session_cell_size();
+        assert!(old_cell.width > 0 && old_cell.height > 0);
+        let new_cell_w = old_cell.width.saturating_mul(2).min(1024);
+        let new_cell_h = old_cell.height.saturating_mul(2).min(1024);
+        let (cols, rows) = left_terminal.size();
+        left_terminal.resize(cols, rows, new_cell_w, new_cell_h);
+        emit_output(&runtime, &left_terminal, b" ", |terminal| {
+            let cur = terminal.cell_size();
+            cur.width == new_cell_w && cur.height == new_cell_h
+        });
+        assert_ne!(left_terminal.cell_size(), retained_snap.session_cell_size());
+        let test_bounds = Bounds::new(point(px(0.), px(0.)), gpui::size(px(300.), px(200.)));
+        let pane_key = (
+            single_win.into(),
+            single_win
+                .read_with(&visual, |host, _| host.pane.interaction.entity_id())
+                .unwrap(),
+        );
+        let (bands_retained, _, _guard_retained) = store.prepare_paint_bands(
+            left_terminal.mirror_id(),
+            pane_key,
+            &retained_snap,
+            test_bounds,
+            px(8.),
+            px(16.),
+            1.0,
+        );
+        let img8 = bands_retained[2]
+            .iter()
+            .find(|img| img.image_id == 8)
+            .expect("retained snapshot must still paint image 8");
+        let expected_w = 16.0 * (8.0 / f32::from(old_cell.width));
+        let expected_h = 32.0 * (16.0 / f32::from(old_cell.height));
+        assert!(
+            (f32::from(img8.dest_bounds.size.width) - expected_w).abs() < 0.01
+                && (f32::from(img8.dest_bounds.size.height) - expected_h).abs() < 0.01,
+            "retained snapshot must use its own session_cell_size ({old_cell:?}), not live {:?}: got {:?}",
+            left_terminal.cell_size(),
+            img8.dest_bounds.size
+        );
+    }
+
+    #[test]
+    fn kitty_graphics_texture_cache_releases_on_200_replacements_delete_eviction_lease_and_mirror_drop(
+    ) {
+        use super::super::graphics::{
+            enable_paint_trace, take_lifecycle_trace, take_paint_trace, LifecycleEvent,
+            TerminalTextureCache,
+        };
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+        use std::sync::atomic::AtomicUsize;
+
+        struct SinglePaneHost {
+            pane: WheelPane,
+        }
+        impl Render for SinglePaneHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let style = TerminalStyle {
+                    palette: runner_terminal::palette::RUNNER,
+                    font: crate::app_settings::AppSettings::default()
+                        .terminal_font_family
+                        .font(cx),
+                    font_size: 14.,
+                    app_zoom: 1.,
+                    line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
+                    copy_on_select: false,
+                };
+                div().w(px(300.)).h(px(200.)).child(TerminalElement::new(
+                    Arc::clone(&self.pane.terminal),
+                    self.pane.interaction.clone(),
+                    self.pane.input.clone(),
+                    self.pane.focus.clone(),
+                    true,
+                    true,
+                    style,
+                ))
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(RecordingRuntime::default());
+        let core = test_core(temp.path(), Arc::clone(&runtime));
+        let role = probe_role(&core);
+        let terminal = spawn_terminal(&core, &runtime, &role, temp.path());
+        let mirror_id = terminal.mirror_id();
+        let mut lease = Some(terminal.view());
+
+        let mut cx = TestAppContext::single();
+        cx.background_executor.allow_parking();
+        let store = cx.update(|cx| {
+            enable_paint_trace(cx);
+            TerminalTextureCache::attach_mirror(&terminal, cx)
+        });
+        let pane = wheel_pane(&mut cx, &terminal);
+        let window = cx.add_window(|_, _| SinglePaneHost { pane });
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        visual.simulate_resize(gpui::size(px(320.), px(220.)));
+
+        let send_image = |id: u32, r: u8, g: u8, b: u8| {
+            let px = STANDARD.encode([r, g, b, 255u8]);
+            let cmd = format!("\x1b_Ga=T,i={id},f=32,s=1,v=1,c=2,r=1,C=1,q=2;{px}\x1b\\");
+            let prev_gen = terminal
+                .viewport_snapshot()
+                .image_placements()
+                .iter()
+                .find(|p| p.image_id == id)
+                .map(|p| p.image_generation);
+            emit_output(&runtime, &terminal, cmd.as_bytes(), |t| {
+                t.viewport_snapshot()
+                    .image_placements()
+                    .iter()
+                    .any(|p| p.image_id == id && Some(p.image_generation) != prev_gen)
+            });
+        };
+
+        // 1. Paused redraw + 200 replacements:
+        //    - Unpainted intermediate generations (2..=200) discard immediately without leaking.
+        //    - The last painted generation (gen 1) stays cached & NOT dropped from GPU atlas
+        //      while Window A's redraw is paused or when replacement paint_image fails.
+        //    - Once Window A successfully paints the replacement, gen 1 drops STRICTLY AFTER
+        //      the replacement paint.
+        send_image(1, 255, 0, 0);
+        paint_window(&mut visual, window);
+        assert_eq!(store.cached_count(mirror_id), 1);
+        let initial_key = {
+            let snap = terminal.viewport_snapshot();
+            let p = snap
+                .image_placements()
+                .iter()
+                .find(|p| p.image_id == 1)
+                .unwrap();
+            (p.image_id, p.image_generation)
+        };
+        assert!(store.cached_image(mirror_id, initial_key).is_some());
+        let released_before = store.released_count();
+
+        for i in 1..=200u32 {
+            send_image(1, (i & 0xFF) as u8, ((i >> 1) & 0xFF) as u8, 42);
+        }
+        visual.run_until_parked();
+        assert_eq!(
+            store.cached_count(mirror_id),
+            2,
+            "paused redraw must discard all 199 unpainted intermediates while pinning only last-painted gen + latest live gen"
+        );
+        assert!(
+            store.cached_image(mirror_id, initial_key).is_some(),
+            "last painted generation must stay cached while redraw is paused"
+        );
+        assert_eq!(
+            store.released_count(),
+            released_before,
+            "GPU atlas must not drop last painted generation before replacement paints"
+        );
+
+        let latest_key = {
+            let snap = terminal.viewport_snapshot();
+            let p = snap
+                .image_placements()
+                .iter()
+                .find(|p| p.image_id == 1)
+                .unwrap();
+            (p.image_id, p.image_generation)
+        };
+        assert_ne!(latest_key, initial_key);
+
+        // If paint_image fails for the replacement, the same paint pass must draw the
+        // prior successfully painted generation (zero blank frame) and keep it pinned.
+        let _ = visual.update(|_, cx| take_paint_trace(cx));
+        store.set_fail_paint_key(Some(latest_key));
+        paint_window(&mut visual, window);
+        visual.run_until_parked();
+        let failed_replace_trace = visual.update(|_, cx| take_paint_trace(cx));
+        assert!(
+            failed_replace_trace.iter().any(|ev| matches!(
+                ev,
+                super::super::graphics::PaintEvent::Image {
+                    image_id: 1,
+                    generation,
+                    ..
+                } if *generation == initial_key.1
+            )),
+            "failed replacement draw must fall back to painting prior generation {} in the same pass: {failed_replace_trace:?}",
+            initial_key.1
+        );
+        assert!(
+            store.cached_image(mirror_id, initial_key).is_some(),
+            "failed replacement paint must not retire previous painted generation"
+        );
+        assert_eq!(store.released_count(), released_before);
+        store.set_fail_paint_key(None);
+
+        // Now paint the replacement cleanly: Painted(latest) MUST precede AtlasDropped(initial).
+        let _ = visual.update(|_, cx| take_lifecycle_trace(cx));
+        paint_window(&mut visual, window);
+        wait_for_texture_state(
+            &mut visual,
+            &store,
+            || {
+                store.cached_count(mirror_id) == 1
+                    && store.atlas_drop_count(initial_key) >= 1
+                    && store.released_count() > released_before
+            },
+            "successful replacement paint must retire previous painted generation",
+        );
+        assert!(store.cached_image(mirror_id, initial_key).is_none());
+        let lifecycle = visual.update(|_, cx| take_lifecycle_trace(cx));
+        let paint_pos = lifecycle
+            .iter()
+            .position(|ev| {
+                *ev == LifecycleEvent::Painted {
+                    window: window.into(),
+                    image_id: latest_key.0,
+                    generation: latest_key.1,
+                }
+            })
+            .unwrap_or_else(|| panic!("missing replacement paint event: {lifecycle:?}"));
+        let drop_pos = lifecycle
+            .iter()
+            .position(|ev| {
+                *ev == LifecycleEvent::AtlasDropped {
+                    image_id: initial_key.0,
+                    generation: initial_key.1,
+                }
+            })
+            .unwrap_or_else(|| panic!("missing atlas drop event for old gen: {lifecycle:?}"));
+        assert!(
+            paint_pos < drop_pos,
+            "replacement paint must occur strictly before atlas drop of old generation: {lifecycle:?}"
+        );
+
+        // 2. Two windows drawing at different times:
+        //    Window A painting gen B must NOT drop gen A until Window B also paints gen B.
+        let pane_b = visual.update(|_, cx| wheel_pane_app(cx, &terminal));
+        let window_b = cx.add_window(|_, _| SinglePaneHost { pane: pane_b });
+        let mut visual_b = VisualTestContext::from_window(window_b.into(), &cx);
+        visual_b.simulate_resize(gpui::size(px(320.), px(220.)));
+        paint_window(&mut visual, window);
+        paint_window(&mut visual_b, window_b);
+        let gen_a = latest_key.1;
+        let released_two_win = store.released_count();
+
+        send_image(1, 12, 34, 56);
+        let gen_b = terminal
+            .viewport_snapshot()
+            .image_placements()
+            .iter()
+            .find(|p| p.image_id == 1)
+            .unwrap()
+            .image_generation;
+        assert_ne!(gen_b, gen_a);
+
+        // Window A paints gen B first; Window B still displays gen A -> gen A must stay pinned.
+        let _ = visual.update(|_, cx| take_lifecycle_trace(cx));
+        paint_window(&mut visual, window);
+        visual.run_until_parked();
+        assert!(
+            store.cached_image(mirror_id, (1, gen_a)).is_some(),
+            "Window A painting replacement must not drop gen A while Window B still pins gen A"
+        );
+        assert_eq!(store.released_count(), released_two_win);
+
+        // Now Window B paints gen B -> gen A retires strictly AFTER Window B's paint.
+        paint_window(&mut visual_b, window_b);
+        wait_for_texture_state(
+            &mut visual_b,
+            &store,
+            || {
+                store.cached_image(mirror_id, (1, gen_a)).is_none()
+                    && store.atlas_drop_count((1, gen_a)) >= 1
+                    && store.released_count() > released_two_win
+            },
+            "gen A must retire once Window B also paints gen B",
+        );
+        let two_win_trace = visual_b.update(|_, cx| take_lifecycle_trace(cx));
+        let win_b_paint_pos = two_win_trace
+            .iter()
+            .position(|ev| {
+                *ev == LifecycleEvent::Painted {
+                    window: window_b.into(),
+                    image_id: 1,
+                    generation: gen_b,
+                }
+            })
+            .unwrap_or_else(|| panic!("missing Window B paint event: {two_win_trace:?}"));
+        let gen_a_drop_pos = two_win_trace
+            .iter()
+            .position(|ev| {
+                *ev == LifecycleEvent::AtlasDropped {
+                    image_id: 1,
+                    generation: gen_a,
+                }
+            })
+            .unwrap_or_else(|| panic!("missing gen A atlas drop event: {two_win_trace:?}"));
+        assert!(
+            win_b_paint_pos < gen_a_drop_pos,
+            "Window B's replacement paint must precede gen A atlas drop: {two_win_trace:?}"
+        );
+        // Close Window B cleanly before continuing single-window checks.
+        window_b
+            .update(&mut visual_b, |_, win, _| win.remove_window())
+            .unwrap();
+        visual.run_until_parked();
+
+        // 3. Delete image 1 WITHOUT another prepaint -> must release immediately.
+        let released_before_del = store.released_count();
+        emit_output(&runtime, &terminal, b"\x1b_Ga=d,d=I,i=1,q=2\x1b\\", |t| {
+            t.viewport_snapshot().image_placements().is_empty()
+        });
+        wait_for_texture_state(
+            &mut visual,
+            &store,
+            || store.cached_count(mirror_id) == 0 && store.released_count() > released_before_del,
+            "deleting image must release texture without another prepaint",
+        );
+
+        // 4. Actual storage-limit eviction WITHOUT another prepaint:
+        //    victim i=20 is evicted & released while unrelated placement i=21 stays visible & cached.
+        let model = core.sessions.terminal_model(terminal.session_id()).unwrap();
+        model.set_kitty_storage_limit(10_000);
+        let block_px = STANDARD.encode(vec![0x7Au8; 32 * 32 * 4]); // 4,096 B each
+        let send_block = |id: u32| {
+            let cmd = format!("\x1b_Ga=T,i={id},f=32,s=32,v=32,c=2,r=1,C=1,q=2;{block_px}\x1b\\");
+            emit_output(&runtime, &terminal, cmd.as_bytes(), |t| {
+                t.viewport_snapshot()
+                    .image_placements()
+                    .iter()
+                    .any(|p| p.image_id == id)
+            });
+        };
+        send_block(20);
+        send_block(21);
+        paint_window(&mut visual, window);
+        let key_20 = terminal
+            .viewport_snapshot()
+            .image_placements()
+            .iter()
+            .find(|p| p.image_id == 20)
+            .map(|p| (p.image_id, p.image_generation))
+            .unwrap();
+        let key_21 = terminal
+            .viewport_snapshot()
+            .image_placements()
+            .iter()
+            .find(|p| p.image_id == 21)
+            .map(|p| (p.image_id, p.image_generation))
+            .unwrap();
+        assert_eq!(store.cached_count(mirror_id), 2);
+        let released_before_evict = store.released_count();
+
+        // Third 4,096 B image pushes total to 12,288 B > 10,000 B -> evicts victim i=20,
+        // while unrelated i=21 remains visible and cached.
+        send_block(22);
+        wait_for_texture_state(
+            &mut visual,
+            &store,
+            || {
+                store.cached_image(mirror_id, key_20).is_none()
+                    && store.released_count() > released_before_evict
+            },
+            "storage-limit eviction must release victim texture without another prepaint",
+        );
+        assert!(
+            store.cached_image(mirror_id, key_21).is_some(),
+            "unrelated placement i=21 must remain cached after i=20 eviction"
+        );
+        assert!(
+            terminal
+                .viewport_snapshot()
+                .image_placements()
+                .iter()
+                .any(|p| p.image_id == 21),
+            "unrelated placement i=21 must stay visible after i=20 eviction"
+        );
+        model.set_kitty_storage_limit(runner_terminal::kitty::KITTY_PER_SCREEN_LIMIT);
+
+        // Clear all images cleanly before next section.
+        emit_output(&runtime, &terminal, b"\x1b_Ga=d,d=A,q=2\x1b\\", |t| {
+            t.viewport_snapshot().image_placements().is_empty()
+        });
+        wait_for_texture_state(
+            &mut visual,
+            &store,
+            || store.cached_count(mirror_id) == 0,
+            "clearing images must empty cache",
+        );
+
+        // 5. Transmit-only a=t images must cause ZERO texture conversions until placed via a=p.
+        let decode_calls = Arc::new(AtomicUsize::new(0));
+        let decode_calls_hook = Arc::clone(&decode_calls);
+        store.set_decode_hook(Some(Arc::new(move |_| {
+            decode_calls_hook.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        })));
+        let tx_only_px = STANDARD.encode(vec![0x55u8; 4 * 4 * 4]);
+        let tx_only_cmd = format!("\x1b_Ga=t,i=30,f=32,s=4,v=4,q=2;{tx_only_px}\x1b\\");
+        emit_output(&runtime, &terminal, tx_only_cmd.as_bytes(), |t| {
+            t.live_image_keys().iter().any(|&(id, _)| id == 30)
+        });
+        visual.run_until_parked();
+        assert_eq!(
+            decode_calls.load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "transmit-only a=t image must cause zero texture conversions"
+        );
+        assert_eq!(
+            store.cached_count(mirror_id),
+            0,
+            "transmit-only a=t image must not allocate a cached RenderImage"
+        );
+        // Placing i=30 via a=p triggers exactly one conversion.
+        emit_output(
+            &runtime,
+            &terminal,
+            b"\x1b_Ga=p,i=30,c=2,r=1,C=1,q=2\x1b\\",
+            |t| {
+                t.viewport_snapshot()
+                    .image_placements()
+                    .iter()
+                    .any(|p| p.image_id == 30)
+            },
+        );
+        assert_eq!(
+            decode_calls.load(std::sync::atomic::Ordering::Acquire),
+            1,
+            "placing i=30 via a=p must trigger exactly one texture conversion"
+        );
+        store.set_decode_hook(None);
+
+        // 6. Dropping the last TerminalView lease WITHOUT another prepaint releases all cached textures.
+        paint_window(&mut visual, window);
+        assert_eq!(store.cached_count(mirror_id), 1);
+        let released_before_lease = store.released_count();
+        lease.take();
+        wait_for_texture_state(
+            &mut visual,
+            &store,
+            || store.cached_count(mirror_id) == 0 && store.released_count() > released_before_lease,
+            "dropping last TerminalView lease must release textures without another prepaint",
+        );
+
+        // 7. Dropping the TerminalMirror itself WITHOUT another prepaint releases cached textures.
+        let mirror2 = spawn_terminal(&core, &runtime, &role, temp.path());
+        let mirror2_id = mirror2.mirror_id();
+        let _lease2 = mirror2.view();
+        visual.update(|_, cx| TerminalTextureCache::attach_mirror(&mirror2, cx));
+        let px4 = STANDARD.encode([128u8, 64, 32, 255]);
+        let cmd4 = format!("\x1b_Ga=T,i=4,f=32,s=1,v=1,c=2,r=1,C=1,q=2;{px4}\x1b\\");
+        emit_output(&runtime, &mirror2, cmd4.as_bytes(), |t| {
+            t.viewport_snapshot()
+                .image_placements()
+                .iter()
+                .any(|p| p.image_id == 4)
+        });
+        let pane2 = visual.update(|_, cx| wheel_pane_app(cx, &mirror2));
+        window
+            .update(&mut visual, |host, _, cx| {
+                host.pane = pane2;
+                cx.notify();
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+        assert_eq!(store.cached_count(mirror2_id), 1);
+        let released_before_drop = store.released_count();
+        let pane_back = visual.update(|_, cx| wheel_pane_app(cx, &terminal));
+        window
+            .update(&mut visual, |host, _, cx| {
+                host.pane = pane_back;
+                cx.notify();
+            })
+            .unwrap();
+        drop(mirror2);
+        drop(_lease2);
+        wait_for_texture_state(
+            &mut visual,
+            &store,
+            || store.cached_count(mirror2_id) == 0 && store.released_count() > released_before_drop,
+            "dropping TerminalMirror must release textures without another prepaint",
+        );
+    }
+
+    fn wheel_pane_app(cx: &mut gpui::App, terminal: &Arc<TerminalMirror>) -> WheelPane {
+        let interaction = cx.new(|_| TerminalInteraction::new(Arc::clone(terminal)));
+        let input = cx.new(|_| TerminalInput::new(Arc::clone(terminal)));
+        let focus = cx.focus_handle();
+        WheelPane {
+            terminal: Arc::clone(terminal),
+            interaction,
+            input,
+            focus,
+        }
+    }
+
+    #[test]
+    fn kitty_graphics_replacement_paints_zero_empty_frames_including_inside_render_hold() {
+        use super::super::graphics::{
+            enable_paint_trace, take_paint_trace, PaintEvent, TerminalTextureCache,
+        };
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+        use std::sync::atomic::AtomicUsize;
+
+        struct SinglePaneHost {
+            pane: WheelPane,
+        }
+        impl Render for SinglePaneHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let style = TerminalStyle {
+                    palette: runner_terminal::palette::RUNNER,
+                    font: crate::app_settings::AppSettings::default()
+                        .terminal_font_family
+                        .font(cx),
+                    font_size: 14.,
+                    app_zoom: 1.,
+                    line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
+                    copy_on_select: false,
+                };
+                div().w(px(300.)).h(px(200.)).child(TerminalElement::new(
+                    Arc::clone(&self.pane.terminal),
+                    self.pane.interaction.clone(),
+                    self.pane.input.clone(),
+                    self.pane.focus.clone(),
+                    true,
+                    true,
+                    style,
+                ))
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(RecordingRuntime::default());
+        let core = test_core(temp.path(), Arc::clone(&runtime));
+        let role = probe_role(&core);
+        let terminal = spawn_terminal(&core, &runtime, &role, temp.path());
+        let mirror_id = terminal.mirror_id();
+        let _view = terminal.view();
+
+        let mut cx = TestAppContext::single();
+        cx.background_executor.allow_parking();
+        let store = cx.update(|cx| {
+            enable_paint_trace(cx);
+            TerminalTextureCache::attach_mirror(&terminal, cx)
+        });
+        let decode_calls = Arc::new(AtomicUsize::new(0));
+        let decode_calls_hook = Arc::clone(&decode_calls);
+        store.set_decode_hook(Some(Arc::new(move |_key| {
+            decode_calls_hook.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        })));
+
+        let pane = wheel_pane(&mut cx, &terminal);
+        let window = cx.add_window(|_, _| SinglePaneHost { pane });
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        visual.simulate_resize(gpui::size(px(320.), px(220.)));
+
+        let emit_replace = |r: u8, g: u8, b: u8| {
+            let px = STANDARD.encode([r, g, b, 255u8]);
+            let cmd = format!("\x1b_Ga=T,i=1,f=32,s=1,v=1,c=2,r=1,C=1,q=2;{px}\x1b\\");
+            let prev_gen = terminal
+                .viewport_snapshot()
+                .image_placements()
+                .iter()
+                .find(|p| p.image_id == 1)
+                .map(|p| p.image_generation);
+            emit_output(&runtime, &terminal, cmd.as_bytes(), |t| {
+                t.viewport_snapshot()
+                    .image_placements()
+                    .iter()
+                    .any(|p| p.image_id == 1 && Some(p.image_generation) != prev_gen)
+            });
+        };
+
+        // 1. Initial paint + 10 sequential replacements: zero blank frames on every paint.
+        emit_replace(255, 0, 0);
+        for step in 0..10u8 {
+            if step > 0 {
+                emit_replace(step * 20, 100, 200);
+            }
+            paint_window(&mut visual, window);
+            let trace = visual.update(|_, cx| take_paint_trace(cx));
+            assert!(
+                trace
+                    .iter()
+                    .any(|e| matches!(e, PaintEvent::Image { image_id: 1, .. })),
+                "step {step} painted an empty frame without image 1: {trace:?}"
+            );
+        }
+        assert!(decode_calls.load(std::sync::atomic::Ordering::Relaxed) >= 10);
+
+        // 2. Replacement INSIDE DECSET 2026 render hold:
+        //    - Every repaint during hold keeps painting frozen gen without blanking.
+        //    - Old presented texture is NOT released from GPU atlas while hold is open.
+        //    - Closing hold publishes new gen with zero blanking and releases old texture.
+        let frozen_gen = terminal
+            .viewport_snapshot()
+            .image_placements()
+            .iter()
+            .find(|p| p.image_id == 1)
+            .unwrap()
+            .image_generation;
+        paint_window(&mut visual, window);
+        visual.run_until_parked();
+        let _ = visual.update(|_, cx| take_paint_trace(cx));
+        let released_before_hold = store.released_count();
+
+        let new_px = STANDARD.encode([10u8, 250, 30, 255]);
+        let held_replace =
+            format!("\x1b[?2026h\x1b_Ga=T,i=1,f=32,s=1,v=1,c=3,r=2,C=1,q=2;{new_px}\x1b\\");
+        emit_output(&runtime, &terminal, held_replace.as_bytes(), |t| {
+            t.is_render_held()
+                && t.live_image_keys()
+                    .iter()
+                    .any(|&(id, g)| id == 1 && g != frozen_gen)
+        });
+        assert_eq!(
+            store.deferred_release_count(mirror_id),
+            0,
+            "frozen presented texture stays cached (not drained) during hold"
+        );
+        assert!(
+            store.cached_image(mirror_id, (1, frozen_gen)).is_some(),
+            "frozen presented texture must stay in cache during DECSET 2026 hold"
+        );
+
+        // Repaint twice while hold is still open: must keep painting frozen placement without blanking.
+        for _ in 0..2 {
+            paint_window(&mut visual, window);
+            let trace = visual.update(|_, cx| take_paint_trace(cx));
+            assert!(
+                trace
+                    .iter()
+                    .any(|e| matches!(e, PaintEvent::Image { image_id: 1, .. })),
+                "repaint during DECSET 2026 hold painted an empty frame: {trace:?}"
+            );
+            assert_eq!(
+                store.released_count(),
+                released_before_hold,
+                "GPU atlas must not release frozen texture while render hold is open"
+            );
+        }
+
+        // End DECSET 2026 hold: new placement publishes immediately; old frozen gen stays
+        // pinned until replacement actually paints, then retires strictly AFTER paint.
+        emit_output(&runtime, &terminal, b"\x1b[?2026l", |t| {
+            !t.is_render_held()
+                && t.viewport_snapshot()
+                    .image_placements()
+                    .iter()
+                    .any(|p| p.image_id == 1 && p.image_generation != frozen_gen)
+        });
+        visual.run_until_parked();
+        assert!(
+            store.cached_image(mirror_id, (1, frozen_gen)).is_some(),
+            "old painted texture must stay cached until replacement actually paints after hold release"
+        );
+        assert_eq!(
+            store.released_count(),
+            released_before_hold,
+            "old texture must not drop before replacement paints after hold release"
+        );
+        paint_window(&mut visual, window);
+        let release_trace = visual.update(|_, cx| take_paint_trace(cx));
+        assert!(
+            release_trace
+                .iter()
+                .any(|e| matches!(e, PaintEvent::Image { image_id: 1, .. })),
+            "paint immediately after DECSET 2026 release must not flash blank: {release_trace:?}"
+        );
+        wait_for_texture_state(
+            &mut visual,
+            &store,
+            || {
+                store.cached_image(mirror_id, (1, frozen_gen)).is_none()
+                    && store.atlas_drop_count((1, frozen_gen)) >= 1
+                    && store.released_count() > released_before_hold
+            },
+            "old texture must be released once replacement paints after DECSET 2026 hold closes",
+        );
+
+        // 2b. Paused-before-prepaint + replace inside DECSET 2026 hold (while an earlier painted
+        //     generation is still pinned): the exact newly published frozen generation must stay
+        //     cached and paint during the hold (never blanking or reverting to stale earlier pixels).
+        let prev_painted_gen = terminal
+            .viewport_snapshot()
+            .image_placements()
+            .iter()
+            .find(|p| p.image_id == 1)
+            .unwrap()
+            .image_generation;
+        emit_replace(11, 22, 33);
+        let unpainted_frozen_gen = terminal
+            .viewport_snapshot()
+            .image_placements()
+            .iter()
+            .find(|p| p.image_id == 1)
+            .unwrap()
+            .image_generation;
+        assert_ne!(unpainted_frozen_gen, prev_painted_gen);
+        // Do NOT paint before opening DECSET 2026 and replacing i=1 inside the hold!
+        let in_hold_px = STANDARD.encode([77u8, 88, 99, 255]);
+        let held_replace_unpainted =
+            format!("\x1b[?2026h\x1b_Ga=T,i=1,f=32,s=1,v=1,c=3,r=2,C=1,q=2;{in_hold_px}\x1b\\");
+        emit_output(
+            &runtime,
+            &terminal,
+            held_replace_unpainted.as_bytes(),
+            |t| {
+                t.is_render_held()
+                    && t.live_image_keys()
+                        .iter()
+                        .any(|&(id, g)| id == 1 && g != unpainted_frozen_gen)
+            },
+        );
+        let in_hold_gen = terminal
+            .live_image_keys()
+            .into_iter()
+            .find(|&(id, _)| id == 1)
+            .unwrap()
+            .1;
+        assert_ne!(in_hold_gen, unpainted_frozen_gen);
+        visual.run_until_parked();
+        assert!(
+            store.cached_image(mirror_id, (1, unpainted_frozen_gen)).is_some(),
+            "exact frozen published generation must not be pruned as unpainted when DECSET 2026 replaces it"
+        );
+        let _ = visual.update(|_, cx| take_paint_trace(cx));
+        paint_window(&mut visual, window);
+        let during_hold_trace = visual.update(|_, cx| take_paint_trace(cx));
+        assert!(
+            during_hold_trace.iter().any(|ev| matches!(
+                ev,
+                PaintEvent::Image {
+                    image_id: 1,
+                    generation,
+                    ..
+                } if *generation == unpainted_frozen_gen
+            )),
+            "first repaint during hold must paint exact frozen generation {unpainted_frozen_gen}, not blank or stale {prev_painted_gen}: {during_hold_trace:?}"
+        );
+        emit_output(&runtime, &terminal, b"\x1b[?2026l", |t| {
+            !t.is_render_held()
+                && t.viewport_snapshot()
+                    .image_placements()
+                    .iter()
+                    .any(|p| p.image_id == 1 && p.image_generation == in_hold_gen)
+        });
+        let _ = visual.update(|_, cx| take_paint_trace(cx));
+        paint_window(&mut visual, window);
+        let after_hold_trace = visual.update(|_, cx| take_paint_trace(cx));
+        assert!(
+            after_hold_trace.iter().any(|ev| matches!(
+                ev,
+                PaintEvent::Image {
+                    image_id: 1,
+                    generation,
+                    ..
+                } if *generation == in_hold_gen
+            )),
+            "paint after hold release must paint replacement generation {in_hold_gen}: {after_hold_trace:?}"
+        );
+        wait_for_texture_state(
+            &mut visual,
+            &store,
+            || {
+                store
+                    .cached_image(mirror_id, (1, unpainted_frozen_gen))
+                    .is_none()
+                    && store.atlas_drop_count((1, unpainted_frozen_gen)) >= 1
+            },
+            "frozen generation painted during hold must retire after replacement paints",
+        );
+
+        // 2c. Paused-before-prepaint + DELETE inside DECSET 2026 hold:
+        //     the exact unpainted frozen generation must still paint during the hold and retire
+        //     once the hold closes.
+        emit_replace(144, 155, 166);
+        let del_frozen_gen = terminal
+            .viewport_snapshot()
+            .image_placements()
+            .iter()
+            .find(|p| p.image_id == 1)
+            .unwrap()
+            .image_generation;
+        assert_ne!(del_frozen_gen, in_hold_gen);
+        emit_output(
+            &runtime,
+            &terminal,
+            b"\x1b[?2026h\x1b_Ga=d,d=I,i=1,q=2\x1b\\",
+            |t| t.is_render_held() && !t.live_image_keys().iter().any(|&(id, _)| id == 1),
+        );
+        visual.run_until_parked();
+        assert!(
+            store.cached_image(mirror_id, (1, del_frozen_gen)).is_some(),
+            "exact frozen published generation must stay cached when deleted inside DECSET 2026 hold"
+        );
+        let _ = visual.update(|_, cx| take_paint_trace(cx));
+        paint_window(&mut visual, window);
+        let del_hold_trace = visual.update(|_, cx| take_paint_trace(cx));
+        assert!(
+            del_hold_trace.iter().any(|ev| matches!(
+                ev,
+                PaintEvent::Image {
+                    image_id: 1,
+                    generation,
+                    ..
+                } if *generation == del_frozen_gen
+            )),
+            "repaint during delete-in-hold must paint exact frozen generation {del_frozen_gen}: {del_hold_trace:?}"
+        );
+        emit_output(&runtime, &terminal, b"\x1b[?2026l", |t| {
+            !t.is_render_held() && t.viewport_snapshot().image_placements().is_empty()
+        });
+        wait_for_texture_state(
+            &mut visual,
+            &store,
+            || {
+                store.cached_image(mirror_id, (1, del_frozen_gen)).is_none()
+                    && store.atlas_drop_count((1, del_frozen_gen)) >= 1
+            },
+            "frozen generation deleted inside hold must retire once hold closes",
+        );
+        let _ = visual.update(|_, cx| take_paint_trace(cx));
+        paint_window(&mut visual, window);
+        let post_del_trace = visual.update(|_, cx| take_paint_trace(cx));
+        assert!(
+            !post_del_trace
+                .iter()
+                .any(|ev| matches!(ev, PaintEvent::Image { image_id: 1, .. })),
+            "image 1 must not paint after delete-in-hold closes: {post_del_trace:?}"
+        );
+
+        // 3. Fallback source crop preservation (same-size AND resized replacement while uncached).
+        let crop_4x4 = STANDARD.encode(vec![0xCCu8; 4 * 4 * 4]);
+        let crop_cmd = format!(
+            "\x1b[2J\x1b[H\x1b_Ga=T,i=40,p=1,f=32,s=4,v=4,x=1,y=1,w=2,h=2,c=2,r=1,C=1,q=2;{crop_4x4}\x1b\\"
+        );
+        emit_output(&runtime, &terminal, crop_cmd.as_bytes(), |t| {
+            t.viewport_snapshot()
+                .image_placements()
+                .iter()
+                .any(|p| p.image_id == 40)
+        });
+        paint_window(&mut visual, window);
+        let snap_crop_1 = terminal.viewport_snapshot();
+        let gen_crop_1 = snap_crop_1
+            .image_placements()
+            .iter()
+            .find(|p| p.image_id == 40)
+            .unwrap()
+            .image_generation;
+        let bounds_crop = Bounds::new(point(px(0.), px(0.)), gpui::size(px(300.), px(200.)));
+        let pane_key = (
+            window.into(),
+            window
+                .read_with(&visual, |host, _| host.pane.interaction.entity_id())
+                .unwrap(),
+        );
+        let (exact_bands, _, _guard_exact) = store.prepare_paint_bands(
+            mirror_id,
+            pane_key,
+            &snap_crop_1,
+            bounds_crop,
+            px(10.),
+            px(20.),
+            1.0,
+        );
+        let exact_img40 = exact_bands[2]
+            .iter()
+            .find(|img| img.image_id == 40)
+            .unwrap();
+        // Temporarily detach observer so the next replacements are uncached and exercise fallback.
+        terminal.set_graphics_observer(None);
+
+        // Same-size replacement (4x4 with same x=1,y=1,w=2,h=2 crop): fallback must preserve crop!
+        let crop_4x4_v2 = STANDARD.encode(vec![0xDDu8; 4 * 4 * 4]);
+        let crop_cmd_v2 = format!(
+            "\x1b_Ga=T,i=40,p=1,f=32,s=4,v=4,x=1,y=1,w=2,h=2,c=2,r=1,C=1,q=2;{crop_4x4_v2}\x1b\\"
+        );
+        emit_output(&runtime, &terminal, crop_cmd_v2.as_bytes(), |t| {
+            t.viewport_snapshot()
+                .image_placements()
+                .iter()
+                .any(|p| p.image_id == 40 && p.image_generation != gen_crop_1)
+        });
+        let snap_crop_2 = terminal.viewport_snapshot();
+        let gen_crop_2 = snap_crop_2
+            .image_placements()
+            .iter()
+            .find(|p| p.image_id == 40)
+            .unwrap()
+            .image_generation;
+        let (fallback_same_bands, missing_same, _guard_same) = store.prepare_paint_bands(
+            mirror_id,
+            pane_key,
+            &snap_crop_2,
+            bounds_crop,
+            px(10.),
+            px(20.),
+            1.0,
+        );
+        assert!(missing_same
+            .iter()
+            .any(|m| m.image_id == 40 && m.generation == gen_crop_2));
+        let fallback_same = fallback_same_bands[2]
+            .iter()
+            .find(|img| img.image_id == 40)
+            .expect("same-size fallback must paint previous generation");
+        assert_eq!(fallback_same.image_generation, gen_crop_1);
+        assert_eq!(
+            fallback_same.image_bounds, exact_img40.image_bounds,
+            "same-size fallback must preserve placement source crop instead of drawing the whole image"
+        );
+
+        // Resized replacement (8x8 with crop x=4,y=4,w=4,h=4 exceeding 4x4 fallback):
+        // fallback must reuse gen 1's last valid (1,1,2,2) crop instead of drawing the full 4x4 image!
+        let crop_8x8_v3 = STANDARD.encode(vec![0xEEu8; 8 * 8 * 4]);
+        let crop_cmd_v3 = format!(
+            "\x1b_Ga=T,i=40,p=1,f=32,s=8,v=8,x=4,y=4,w=4,h=4,c=2,r=1,C=1,q=2;{crop_8x8_v3}\x1b\\"
+        );
+        emit_output(&runtime, &terminal, crop_cmd_v3.as_bytes(), |t| {
+            t.viewport_snapshot()
+                .image_placements()
+                .iter()
+                .any(|p| p.image_id == 40 && p.image_generation != gen_crop_2)
+        });
+        let snap_crop_3 = terminal.viewport_snapshot();
+        let (fallback_resized_bands, _, _guard_resized) = store.prepare_paint_bands(
+            mirror_id,
+            pane_key,
+            &snap_crop_3,
+            bounds_crop,
+            px(10.),
+            px(20.),
+            1.0,
+        );
+        let fallback_resized = fallback_resized_bands[2]
+            .iter()
+            .find(|img| img.image_id == 40)
+            .expect("resized fallback must paint previous generation");
+        assert_eq!(fallback_resized.image_generation, gen_crop_1);
+        assert_eq!(
+            fallback_resized.image_bounds, exact_img40.image_bounds,
+            "resized fallback must preserve previous valid source crop instead of stretching full texture"
+        );
+
+        store.set_decode_hook(None);
+    }
+
+    #[test]
+    fn kitty_graphics_protects_prepare_commit_and_prepaint_paint_races_and_crop_churn() {
+        use super::super::graphics::{
+            enable_paint_trace, paint_band, take_lifecycle_trace, take_paint_trace, LifecycleEvent,
+            PaintEvent, PaintOutcome, PrepaintGuard, TerminalTextureCache,
+        };
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+        use std::sync::{Condvar, Mutex};
+
+        struct SinglePaneHost {
+            pane: WheelPane,
+        }
+        impl Render for SinglePaneHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let style = TerminalStyle {
+                    palette: runner_terminal::palette::RUNNER,
+                    font: crate::app_settings::AppSettings::default()
+                        .terminal_font_family
+                        .font(cx),
+                    font_size: 14.,
+                    app_zoom: 1.,
+                    line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
+                    copy_on_select: false,
+                };
+                div().w(px(300.)).h(px(200.)).child(TerminalElement::new(
+                    Arc::clone(&self.pane.terminal),
+                    self.pane.interaction.clone(),
+                    self.pane.input.clone(),
+                    self.pane.focus.clone(),
+                    true,
+                    true,
+                    style,
+                ))
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(RecordingRuntime::default());
+        let core = test_core(temp.path(), Arc::clone(&runtime));
+        let role = probe_role(&core);
+        let terminal = spawn_terminal(&core, &runtime, &role, temp.path());
+        let mirror_id = terminal.mirror_id();
+        let mut lease = Some(terminal.view());
+
+        let mut cx = TestAppContext::single();
+        cx.background_executor.allow_parking();
+        let store = cx.update(|cx| {
+            enable_paint_trace(cx);
+            TerminalTextureCache::attach_mirror(&terminal, cx)
+        });
+        struct EmptyHost;
+        impl Render for EmptyHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        let pane = wheel_pane(&mut cx, &terminal);
+        let interaction = pane.interaction.clone();
+        let window = cx.add_window(|_, _| SinglePaneHost { pane });
+        let scratch_window = cx.add_window(|_, _| EmptyHost);
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        let mut scratch_visual = VisualTestContext::from_window(scratch_window.into(), &cx);
+        visual.simulate_resize(gpui::size(px(320.), px(220.)));
+        let pane_key = (window.into(), interaction.entity_id());
+        let draw_bounds = Bounds::new(point(px(0.), px(0.)), gpui::size(px(300.), px(200.)));
+
+        let emit_raw = |bytes: &[u8]| {
+            runtime.outputs.lock().unwrap()[terminal.session_id()]
+                .send(RuntimeOutput::Stream(bytes.to_vec()))
+                .unwrap();
+        };
+
+        let send_image = |id: u32, r: u8, g: u8, b: u8| {
+            let px = STANDARD.encode([r, g, b, 255u8]);
+            let cmd = format!("\x1b_Ga=T,i={id},f=32,s=1,v=1,c=2,r=1,C=1,q=2;{px}\x1b\\");
+            let prev_gen = terminal
+                .viewport_snapshot()
+                .image_placements()
+                .iter()
+                .find(|p| p.image_id == id)
+                .map(|p| p.image_generation);
+            emit_output(&runtime, &terminal, cmd.as_bytes(), |t| {
+                t.viewport_snapshot()
+                    .image_placements()
+                    .iter()
+                    .any(|p| p.image_id == id && Some(p.image_generation) != prev_gen)
+            });
+        };
+
+        // 1. Stop deterministically between prepare/publish and commit:
+        //    foreground record_paint_results must NOT prune the prepared-but-uncommitted
+        //    generation against the previous live_keys, and painting it succeeds with zero
+        //    blanking and retires gen 1 exactly once.
+        send_image(1, 255, 0, 0);
+        paint_window(&mut visual, window);
+        visual.run_until_parked();
+        let gen1 = terminal
+            .viewport_snapshot()
+            .image_placements()
+            .iter()
+            .find(|p| p.image_id == 1)
+            .unwrap()
+            .image_generation;
+        let lineage1 = terminal.viewport_snapshot().screen_lineage();
+
+        struct BarrierGuard(Arc<(Mutex<(bool, bool)>, Condvar)>);
+        impl Drop for BarrierGuard {
+            fn drop(&mut self) {
+                let (lock, cvar) = &*self.0;
+                let mut state = lock.lock().unwrap();
+                state.1 = true;
+                cvar.notify_all();
+            }
+        }
+        let barrier_timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let barrier_timed_out_hook = Arc::clone(&barrier_timed_out);
+        let barrier = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let _barrier_guard = BarrierGuard(Arc::clone(&barrier));
+        let barrier_hook = Arc::clone(&barrier);
+        store.set_after_publish_hook(Some(Arc::new(move |mid| {
+            if mid != mirror_id {
+                return;
+            }
+            let (lock, cvar) = &*barrier_hook;
+            let mut state = lock.lock().unwrap();
+            if !state.0 {
+                state.0 = true;
+                cvar.notify_all();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !state.1 {
+                    let Some(rem) = deadline.checked_duration_since(std::time::Instant::now())
+                    else {
+                        barrier_timed_out_hook.store(true, std::sync::atomic::Ordering::Release);
+                        break;
+                    };
+                    let (next, _) = cvar.wait_timeout(state, rem).unwrap();
+                    state = next;
+                }
+            }
+        })));
+
+        let _ = visual.update(|_, cx| take_lifecycle_trace(cx));
+        let px2 = STANDARD.encode([0u8, 255, 0, 255]);
+        let cmd2 = format!("\x1b_Ga=T,i=1,f=32,s=1,v=1,c=2,r=1,C=1,q=2;{px2}\x1b\\");
+        emit_raw(cmd2.as_bytes());
+        {
+            let (lock, cvar) = &*barrier;
+            let mut state = lock.lock().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !state.0 {
+                let remaining = deadline
+                    .checked_duration_since(std::time::Instant::now())
+                    .expect("mirror actor did not pause after publish");
+                let (next, _) = cvar.wait_timeout(state, remaining).unwrap();
+                state = next;
+            }
+        }
+        // Mirror actor is now paused AFTER prepare + publish and BEFORE on_graphics_commit!
+        let snap2 = terminal.published_viewport_snapshot();
+        let gen2 = snap2
+            .image_placements()
+            .iter()
+            .find(|p| p.image_id == 1)
+            .unwrap()
+            .image_generation;
+        assert_ne!(gen2, gen1);
+        assert!(store.cached_image(mirror_id, (1, gen2)).is_some());
+
+        // Foreground record_paint_results runs against old live_keys: MUST NOT prune gen2!
+        let gen1_img = store.cached_image(mirror_id, (1, gen1)).unwrap();
+        visual.update(|_, cx| {
+            store.record_paint_results(
+                mirror_id,
+                pane_key,
+                lineage1,
+                &[PaintOutcome {
+                    image_id: 1,
+                    image_generation: gen1,
+                    screen_lineage: lineage1,
+                    image: gen1_img,
+                    ok: true,
+                }],
+                PrepaintGuard::empty(Arc::clone(&store), mirror_id),
+                cx,
+            );
+        });
+        assert!(
+            store.cached_image(mirror_id, (1, gen2)).is_some(),
+            "prepared-but-uncommitted gen2 must not be pruned by foreground record_paint_results"
+        );
+
+        // Paint gen2 while commit is still paused: succeeds with zero blanking!
+        paint_window(&mut visual, window);
+        let mid_trace = visual.update(|_, cx| take_paint_trace(cx));
+        assert!(
+            mid_trace.iter().any(|ev| matches!(
+                ev,
+                PaintEvent::Image {
+                    image_id: 1,
+                    generation,
+                    ..
+                } if *generation == gen2
+            )),
+            "painting published gen2 before commit must not blank: {mid_trace:?}"
+        );
+
+        assert!(
+            !barrier_timed_out.load(std::sync::atomic::Ordering::Acquire),
+            "mirror actor must still be paused before commit when foreground paint completes"
+        );
+        // Unblock mirror actor so on_graphics_commit finishes.
+        {
+            let (lock, cvar) = &*barrier;
+            let mut state = lock.lock().unwrap();
+            state.1 = true;
+            cvar.notify_all();
+        }
+        store.set_after_publish_hook(None);
+        wait_for_texture_state(
+            &mut visual,
+            &store,
+            || {
+                store.cached_image(mirror_id, (1, gen1)).is_none()
+                    && store.cached_image(mirror_id, (1, gen2)).is_some()
+                    && store.atlas_drop_count((1, gen1)) >= 1
+            },
+            "after commit completes, gen1 must retire and gen2 must remain live",
+        );
+        let commit_lifecycle = visual.update(|_, cx| take_lifecycle_trace(cx));
+        let gen1_drops = commit_lifecycle
+            .iter()
+            .filter(|ev| {
+                **ev == LifecycleEvent::AtlasDropped {
+                    image_id: 1,
+                    generation: gen1,
+                }
+            })
+            .count();
+        assert_eq!(
+            gen1_drops, 1,
+            "gen1 must retire exactly once across prepare/publish/commit race: {commit_lifecycle:?}"
+        );
+
+        // Clear image 1 cleanly before prepaint/paint interval tests.
+        emit_output(&runtime, &terminal, b"\x1b_Ga=d,d=A,q=2\x1b\\", |t| {
+            t.viewport_snapshot().image_placements().is_empty()
+        });
+        wait_for_texture_state(
+            &mut visual,
+            &store,
+            || store.cached_count(mirror_id) == 0,
+            "clearing images must empty cache",
+        );
+
+        // 2a. Stop between prepaint and first paint + DELETE in that interval:
+        //     first paint still succeeds (zero blank) and retires the uploaded texture exactly once.
+        send_image(50, 10, 20, 30);
+        let snap50 = terminal.viewport_snapshot();
+        let gen50 = snap50
+            .image_placements()
+            .iter()
+            .find(|p| p.image_id == 50)
+            .unwrap()
+            .image_generation;
+        let (bands50, _, guard50) = store.prepare_paint_bands(
+            mirror_id,
+            pane_key,
+            &snap50,
+            draw_bounds,
+            px(10.),
+            px(20.),
+            1.0,
+        );
+        assert_eq!(bands50[2].len(), 1);
+
+        // Delete image 50 BEFORE first paint runs!
+        let _ = visual.update(|_, cx| take_lifecycle_trace(cx));
+        emit_output(&runtime, &terminal, b"\x1b_Ga=d,d=I,i=50,q=2\x1b\\", |t| {
+            t.viewport_snapshot().image_placements().is_empty()
+        });
+        visual.run_until_parked();
+        assert!(
+            store.cached_image(mirror_id, (50, gen50)).is_some(),
+            "outstanding PrepaintGuard must keep gen50 owned until first paint consumes it"
+        );
+
+        // Now execute the deferred first paint (uploads to atlas) + record_paint_results
+        // inside a real GPUI DrawPhase::Paint pass.
+        let draw_bands = |visual: &mut VisualTestContext,
+                          band: Vec<super::super::graphics::PaintedImage>,
+                          lineage: u64,
+                          guard: PrepaintGuard|
+         -> Vec<PaintOutcome> {
+            let outcomes = Arc::new(Mutex::new(Vec::new()));
+            let outcomes_out = Arc::clone(&outcomes);
+            let store_draw = Arc::clone(&store);
+            let mut guard = Some(guard);
+            visual.draw(
+                point(px(0.), px(0.)),
+                gpui::size(
+                    gpui::AvailableSpace::Definite(draw_bounds.size.width),
+                    gpui::AvailableSpace::Definite(draw_bounds.size.height),
+                ),
+                move |_, _| {
+                    gpui::canvas(
+                        |_, _, _| {},
+                        move |_, _, win, cx| {
+                            let mut local = Vec::new();
+                            paint_band(2, &band, draw_bounds, win, &store_draw, cx, &mut local);
+                            if let Some(g) = guard.take() {
+                                store_draw.record_paint_results(
+                                    mirror_id, pane_key, lineage, &local, g, cx,
+                                );
+                            }
+                            *outcomes_out.lock().unwrap() = local;
+                        },
+                    )
+                    .size_full()
+                },
+            );
+            std::mem::take(&mut *outcomes.lock().unwrap())
+        };
+
+        let outcomes50 = draw_bands(
+            &mut scratch_visual,
+            bands50[2].clone(),
+            snap50.screen_lineage(),
+            guard50,
+        );
+        assert!(outcomes50.len() == 1 && outcomes50[0].ok);
+        wait_for_texture_state(
+            &mut visual,
+            &store,
+            || {
+                store.cached_image(mirror_id, (50, gen50)).is_none()
+                    && store.atlas_drop_count((50, gen50)) >= 1
+            },
+            "deleted texture painted from in-flight prepaint must retire after paint",
+        );
+        let del_lifecycle = visual.update(|_, cx| take_lifecycle_trace(cx));
+        let drops50 = del_lifecycle
+            .iter()
+            .filter(|ev| {
+                **ev == LifecycleEvent::AtlasDropped {
+                    image_id: 50,
+                    generation: gen50,
+                }
+            })
+            .count();
+        assert_eq!(
+            drops50, 1,
+            "uploaded texture deleted between prepaint and first paint must retire exactly once (no atlas leak): {del_lifecycle:?}"
+        );
+        // Flush any dirty window invalidation triggered by Section 2a's deletion before Section 2b.
+        paint_window(&mut visual, window);
+        visual.run_until_parked();
+
+        // 2b. Stop between prepaint and first paint + SUPERSEDE in that interval:
+        //     gen1 uploads during deferred first paint, stays pinned until gen2 paints,
+        //     then retires strictly once after gen2 paints.
+        send_image(51, 40, 50, 60);
+        let snap51_a = terminal.viewport_snapshot();
+        let gen51_a = snap51_a
+            .image_placements()
+            .iter()
+            .find(|p| p.image_id == 51)
+            .unwrap()
+            .image_generation;
+        let (bands51_a, _, guard51_a) = store.prepare_paint_bands(
+            mirror_id,
+            pane_key,
+            &snap51_a,
+            draw_bounds,
+            px(10.),
+            px(20.),
+            1.0,
+        );
+        let _ = visual.update(|_, cx| take_lifecycle_trace(cx));
+        send_image(51, 70, 80, 90);
+        let gen51_b = terminal
+            .viewport_snapshot()
+            .image_placements()
+            .iter()
+            .find(|p| p.image_id == 51)
+            .unwrap()
+            .image_generation;
+        assert_ne!(gen51_b, gen51_a);
+        assert!(store.cached_image(mirror_id, (51, gen51_a)).is_some());
+
+        let outcomes51 = draw_bands(
+            &mut scratch_visual,
+            bands51_a[2].clone(),
+            snap51_a.screen_lineage(),
+            guard51_a,
+        );
+        assert!(outcomes51.len() == 1 && outcomes51[0].ok);
+        visual.run_until_parked();
+        assert!(
+            store.cached_image(mirror_id, (51, gen51_a)).is_some(),
+            "superseded gen51_a just painted by pane must stay pinned until gen51_b paints"
+        );
+        paint_window(&mut visual, window);
+        wait_for_texture_state(
+            &mut visual,
+            &store,
+            || {
+                store.cached_image(mirror_id, (51, gen51_a)).is_none()
+                    && store.atlas_drop_count((51, gen51_a)) >= 1
+            },
+            "gen51_a must retire once gen51_b paints",
+        );
+        let sup_lifecycle = visual.update(|_, cx| take_lifecycle_trace(cx));
+        let drops51_a = sup_lifecycle
+            .iter()
+            .filter(|ev| {
+                **ev == LifecycleEvent::AtlasDropped {
+                    image_id: 51,
+                    generation: gen51_a,
+                }
+            })
+            .count();
+        assert_eq!(
+            drops51_a, 1,
+            "superseded texture painted from in-flight prepaint must retire exactly once: {sup_lifecycle:?}"
+        );
+
+        // 2c. Cancelled prepaint (dropped without paint) after delete discards with zero atlas drops.
+        emit_output(&runtime, &terminal, b"\x1b_Ga=d,d=A,q=2\x1b\\", |t| {
+            t.viewport_snapshot().image_placements().is_empty()
+        });
+        wait_for_texture_state(
+            &mut visual,
+            &store,
+            || store.cached_count(mirror_id) == 0,
+            "cache empty before cancel check",
+        );
+        send_image(52, 99, 88, 77);
+        let snap52 = terminal.viewport_snapshot();
+        let gen52 = snap52
+            .image_placements()
+            .iter()
+            .find(|p| p.image_id == 52)
+            .unwrap()
+            .image_generation;
+        let (_, _, guard52) = store.prepare_paint_bands(
+            mirror_id,
+            pane_key,
+            &snap52,
+            draw_bounds,
+            px(10.),
+            px(20.),
+            1.0,
+        );
+        let _ = visual.update(|_, cx| take_lifecycle_trace(cx));
+        emit_output(&runtime, &terminal, b"\x1b_Ga=d,d=I,i=52,q=2\x1b\\", |t| {
+            t.viewport_snapshot().image_placements().is_empty()
+        });
+        assert!(store.cached_image(mirror_id, (52, gen52)).is_some());
+        drop(guard52);
+        visual.run_until_parked();
+        assert!(store.cached_image(mirror_id, (52, gen52)).is_none());
+        let cancel_lifecycle = visual.update(|_, cx| take_lifecycle_trace(cx));
+        assert!(
+            cancel_lifecycle.is_empty(),
+            "cancelled unpainted prepaint must not schedule atlas drop: {cancel_lifecycle:?}"
+        );
+
+        // 3. Stable image with placement churn & multiple distinct crops:
+        //    - Deleted placement IDs must not persist in crop history.
+        //    - Resized fallback reuses each placement's own crop and never steals
+        //      another placement's crop for a brand-new placement ID.
+        let img60_px = STANDARD.encode(vec![0xAAu8; 4 * 4 * 4]);
+        emit_output(
+            &runtime,
+            &terminal,
+            format!("\x1b[2J\x1b[H\x1b_Ga=t,i=60,f=32,s=4,v=4,q=2;{img60_px}\x1b\\").as_bytes(),
+            |t| t.live_image_keys().iter().any(|&(id, _)| id == 60),
+        );
+        for pid in 1..=25u32 {
+            let churn = format!(
+                "\x1b_Ga=p,i=60,p={pid},x=1,y=1,w=2,h=2,c=2,r=1,C=1,q=2\x1b\\\
+                 \x1b_Ga=d,d=i,i=60,p={pid},q=2\x1b\\"
+            );
+            emit_raw(churn.as_bytes());
+        }
+        let two_crops = "\x1b_Ga=p,i=60,p=41,x=0,y=0,w=2,h=2,c=2,r=1,C=1,q=2\x1b\\\
+                         \x1b_Ga=p,i=60,p=42,x=2,y=2,w=2,h=2,c=2,r=1,C=1,q=2\x1b\\";
+        emit_output(&runtime, &terminal, two_crops.as_bytes(), |t| {
+            let snap = t.viewport_snapshot();
+            let ids: std::collections::HashSet<u32> = snap
+                .image_placements()
+                .iter()
+                .filter(|p| p.image_id == 60)
+                .map(|p| p.placement_id)
+                .collect();
+            ids.len() == 2 && ids.contains(&41) && ids.contains(&42)
+        });
+        let snap60 = terminal.viewport_snapshot();
+        let gen60 = snap60
+            .image_placements()
+            .iter()
+            .find(|p| p.image_id == 60)
+            .unwrap()
+            .image_generation;
+        let (bands60, _, _guard60) = store.prepare_paint_bands(
+            mirror_id,
+            pane_key,
+            &snap60,
+            draw_bounds,
+            px(10.),
+            px(20.),
+            1.0,
+        );
+        assert_eq!(
+            store.crop_history_len(mirror_id, (60, gen60)),
+            2,
+            "crop history must contain only active placements (deleted p=1..25 purged)"
+        );
+        let exact_p41 = bands60[2]
+            .iter()
+            .find(|img| img.image_id == 60 && img.placement_id == 41)
+            .unwrap()
+            .image_bounds;
+        let exact_p42 = bands60[2]
+            .iter()
+            .find(|img| img.image_id == 60 && img.placement_id == 42)
+            .unwrap()
+            .image_bounds;
+        assert_ne!(exact_p41, exact_p42);
+        drop(_guard60);
+
+        // Detach observer and replace image 60 with 8x8 carrying out-of-bounds crops on
+        // p=41, p=42, and brand-new p=43.
+        terminal.set_graphics_observer(None);
+        let img60_8x8 = STANDARD.encode(vec![0xBBu8; 8 * 8 * 4]);
+        let replace60 = format!(
+            "\x1b_Ga=t,i=60,f=32,s=8,v=8,q=2;{img60_8x8}\x1b\\\
+             \x1b_Ga=p,i=60,p=41,x=4,y=4,w=4,h=4,c=2,r=1,C=1,q=2\x1b\\\
+             \x1b_Ga=p,i=60,p=42,x=4,y=4,w=4,h=4,c=2,r=1,C=1,q=2\x1b\\\
+             \x1b_Ga=p,i=60,p=43,x=4,y=4,w=4,h=4,c=2,r=1,C=1,q=2\x1b\\"
+        );
+        emit_output(&runtime, &terminal, replace60.as_bytes(), |t| {
+            let snap = t.viewport_snapshot();
+            snap.image_placements()
+                .iter()
+                .filter(|p| p.image_id == 60 && p.image_generation != gen60)
+                .count()
+                == 3
+        });
+        let snap60_fb = terminal.viewport_snapshot();
+        let (bands60_fb, _, _guard60_fb) = store.prepare_paint_bands(
+            mirror_id,
+            pane_key,
+            &snap60_fb,
+            draw_bounds,
+            px(10.),
+            px(20.),
+            1.0,
+        );
+        let fb_p41 = bands60_fb[2]
+            .iter()
+            .find(|img| img.image_id == 60 && img.placement_id == 41)
+            .unwrap();
+        let fb_p42 = bands60_fb[2]
+            .iter()
+            .find(|img| img.image_id == 60 && img.placement_id == 42)
+            .unwrap();
+        let fb_p43 = bands60_fb[2]
+            .iter()
+            .find(|img| img.image_id == 60 && img.placement_id == 43)
+            .unwrap();
+        assert_eq!(fb_p41.image_bounds, exact_p41, "p=41 keeps its own crop");
+        assert_eq!(fb_p42.image_bounds, exact_p42, "p=42 keeps its own crop");
+        assert_eq!(
+            fb_p43.image_bounds, fb_p43.dest_bounds,
+            "brand-new p=43 must use full fallback texture, never stealing p=41/p=42's crop"
+        );
+        drop(_guard60_fb);
+
+        // 3b. Many distinct image IDs simultaneously in one pane (40 IDs) + partial failure:
+        //     verifies O(1)-indexed per-image pane pins preserve fallback on the failing image
+        //     while all other 39 images paint cleanly, and retire the replaced generation once
+        //     the replacement succeeds.
+        visual.update(|_, cx| TerminalTextureCache::attach_mirror(&terminal, cx));
+        emit_output(
+            &runtime,
+            &terminal,
+            b"\x1b[2J\x1b[H\x1b_Ga=d,d=A,q=2\x1b\\",
+            |t| t.viewport_snapshot().image_placements().is_empty(),
+        );
+        wait_for_texture_state(
+            &mut visual,
+            &store,
+            || store.cached_count(mirror_id) == 0,
+            "cache empty before multi-image check",
+        );
+        let mut multi_batch = String::new();
+        for idx in 0..40u32 {
+            let id = 100 + idx;
+            let row = (idx / 8) + 1;
+            let col = (idx % 8) * 3 + 1;
+            let px = STANDARD.encode([(idx * 5) as u8, 120, 200, 255]);
+            multi_batch.push_str(&format!(
+                "\x1b[{row};{col}H\x1b_Ga=T,i={id},f=32,s=1,v=1,c=1,r=1,C=1,q=2;{px}\x1b\\"
+            ));
+        }
+        emit_output(&runtime, &terminal, multi_batch.as_bytes(), |t| {
+            t.viewport_snapshot().image_placements().len() == 40
+        });
+        let _ = visual.update(|_, cx| take_paint_trace(cx));
+        paint_window(&mut visual, window);
+        let multi_trace = visual.update(|_, cx| take_paint_trace(cx));
+        let painted_ids: std::collections::HashSet<u32> = multi_trace
+            .iter()
+            .filter_map(|ev| match ev {
+                PaintEvent::Image { image_id, .. } => Some(*image_id),
+                _ => None,
+            })
+            .collect();
+        for id in 100..140u32 {
+            assert!(
+                painted_ids.contains(&id),
+                "expected all 40 distinct image IDs to paint, missing {id}"
+            );
+        }
+        let gen120_a = terminal
+            .viewport_snapshot()
+            .image_placements()
+            .iter()
+            .find(|p| p.image_id == 120)
+            .unwrap()
+            .image_generation;
+        send_image(120, 250, 10, 10);
+        let gen120_b = terminal
+            .viewport_snapshot()
+            .image_placements()
+            .iter()
+            .find(|p| p.image_id == 120)
+            .unwrap()
+            .image_generation;
+        assert_ne!(gen120_b, gen120_a);
+        store.set_fail_paint_key(Some((120, gen120_b)));
+        let _ = visual.update(|_, cx| take_paint_trace(cx));
+        paint_window(&mut visual, window);
+        let partial_fail_trace = visual.update(|_, cx| take_paint_trace(cx));
+        assert!(
+            partial_fail_trace.iter().any(|ev| matches!(
+                ev,
+                PaintEvent::Image {
+                    image_id: 120,
+                    generation,
+                    ..
+                } if *generation == gen120_a
+            )),
+            "failed replacement on image 120 must paint fallback {gen120_a} in same pass: {partial_fail_trace:?}"
+        );
+        for id in (100..140u32).filter(|&id| id != 120) {
+            assert!(
+                partial_fail_trace
+                    .iter()
+                    .any(|ev| matches!(ev, PaintEvent::Image { image_id, .. } if *image_id == id)),
+                "healthy sibling image {id} must still paint during partial failure"
+            );
+        }
+        visual.run_until_parked();
+        assert!(store.cached_image(mirror_id, (120, gen120_a)).is_some());
+        store.set_fail_paint_key(None);
+        let _ = visual.update(|_, cx| take_lifecycle_trace(cx));
+        paint_window(&mut visual, window);
+        wait_for_texture_state(
+            &mut visual,
+            &store,
+            || {
+                store.cached_image(mirror_id, (120, gen120_a)).is_none()
+                    && store.atlas_drop_count((120, gen120_a)) >= 1
+            },
+            "gen120_a must retire once gen120_b paints cleanly",
+        );
+        let multi_lifecycle = visual.update(|_, cx| take_lifecycle_trace(cx));
+        let drops120 = multi_lifecycle
+            .iter()
+            .filter(|ev| {
+                **ev == LifecycleEvent::AtlasDropped {
+                    image_id: 120,
+                    generation: gen120_a,
+                }
+            })
+            .count();
+        assert_eq!(drops120, 1, "gen120_a must drop once: {multi_lifecycle:?}");
+
+        // 3c. Background `schedule_decode` pixel read succeeds, then a DECSET 2026 held
+        //     replacement mutates live storage BEFORE `live_image_keys()` samples it, while
+        //     two distinct TerminalViewport windows share the mirror and the initiating pane
+        //     closes before decode completes:
+        //     - foreground completion must still accept the exact generation needed by the
+        //       frozen viewport (independently of `bg_live`);
+        //     - mirror-scoped invalidation must automatically repaint the surviving window
+        //       with the exact frozen generation during the hold without forcing a repaint;
+        //     - held VT updates remain suppressed until the hold closes.
+        struct ViewportPaneHost {
+            pane: Option<WheelPane>,
+        }
+        impl Render for ViewportPaneHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let Some(pane) = &self.pane else {
+                    return div().into_any_element();
+                };
+                let style = TerminalStyle {
+                    palette: runner_terminal::palette::RUNNER,
+                    font: crate::app_settings::AppSettings::default()
+                        .terminal_font_family
+                        .font(cx),
+                    font_size: 14.,
+                    app_zoom: 1.,
+                    line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
+                    copy_on_select: false,
+                };
+                div()
+                    .w(px(300.))
+                    .h(px(200.))
+                    .child(super::super::viewport::TerminalViewportElement::new(
+                        TerminalElement::new(
+                            Arc::clone(&pane.terminal),
+                            pane.interaction.clone(),
+                            pane.input.clone(),
+                            pane.focus.clone(),
+                            true,
+                            true,
+                            style,
+                        ),
+                    ))
+                    .into_any_element()
+            }
+        }
+
+        emit_output(
+            &runtime,
+            &terminal,
+            b"\x1b[2J\x1b[H\x1b_Ga=d,d=A,q=2\x1b\\",
+            |t| t.viewport_snapshot().image_placements().is_empty(),
+        );
+        wait_for_texture_state(
+            &mut visual,
+            &store,
+            || store.cached_count(mirror_id) == 0,
+            "cache empty before schedule_decode frozen-hold race",
+        );
+
+        let pane_a = visual.update(|_, cx| wheel_pane_app(cx, &terminal));
+        let pane_b = visual.update(|_, cx| wheel_pane_app(cx, &terminal));
+        let win_a = cx.add_window(|_, _| ViewportPaneHost { pane: Some(pane_a) });
+        let win_b = cx.add_window(|_, _| ViewportPaneHost { pane: Some(pane_b) });
+        let mut visual_a = VisualTestContext::from_window(win_a.into(), &cx);
+        let mut visual_b = VisualTestContext::from_window(win_b.into(), &cx);
+        visual_a.simulate_resize(gpui::size(px(320.), px(220.)));
+        visual_b.simulate_resize(gpui::size(px(320.), px(220.)));
+        paint_window(&mut visual_a, win_a);
+        paint_window(&mut visual_b, win_b);
+
+        let img80_a = STANDARD.encode([10u8, 200, 150, 255]);
+        emit_output(
+            &runtime,
+            &terminal,
+            format!("\x1b_Ga=T,i=80,f=32,s=1,v=1,c=2,r=1,C=1,q=2;{img80_a}\x1b\\").as_bytes(),
+            |t| {
+                t.viewport_snapshot()
+                    .image_placements()
+                    .iter()
+                    .any(|p| p.image_id == 80)
+            },
+        );
+        let gen80_a = terminal
+            .viewport_snapshot()
+            .image_placements()
+            .iter()
+            .find(|p| p.image_id == 80)
+            .unwrap()
+            .image_generation;
+        // Release the last viewer lease to evict textures from CPU/GPU cache,
+        // open DECSET 2026 while hidden (capturing frozen_viewport with gen80_a),
+        // then return visibility during the hold so both windows prepaint the
+        // exact same uncached frozen image while the observer stays attached.
+        lease.take();
+        wait_for_texture_state(
+            &mut visual_b,
+            &store,
+            || store.cached_image(mirror_id, (80, gen80_a)).is_none(),
+            "dropping last viewer lease must clear cached gen80_a",
+        );
+        emit_output(&runtime, &terminal, b"\x1b[?2026h", |t| t.is_render_held());
+        lease = Some(terminal.view());
+        // Serialize behind VisibilityChanged { visible: true } so the mirror has
+        // finished committing frozen_hold_keys while leaving gen80_a uncached.
+        assert!(terminal.live_image_keys().contains(&(80, gen80_a)));
+        assert!(store.cached_image(mirror_id, (80, gen80_a)).is_none());
+
+        let post_read_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let post_read_flag = Arc::clone(&post_read_ran);
+        let pr_runtime = Arc::clone(&runtime);
+        let pr_terminal = Arc::clone(&terminal);
+        let img80_b = STANDARD.encode([220u8, 30, 40, 255]);
+        store.set_post_read_hook(Some(Arc::new(move |(id, generation)| {
+            if id != 80 || generation != gen80_a {
+                return;
+            }
+            post_read_flag.store(true, std::sync::atomic::Ordering::Release);
+            let cmd = format!("\x1b_Ga=T,i=80,f=32,s=1,v=1,c=2,r=1,C=1,q=2;{img80_b}\x1b\\");
+            pr_runtime.outputs.lock().unwrap()[pr_terminal.session_id()]
+                .send(RuntimeOutput::Stream(cmd.into_bytes()))
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !(pr_terminal.is_render_held()
+                && pr_terminal
+                    .live_image_keys()
+                    .iter()
+                    .any(|&(lid, lgen)| lid == 80 && lgen != gen80_a))
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "held replacement for i=80 did not reach mirror before live_image_keys"
+                );
+                std::thread::yield_now();
+            }
+            let live_after = pr_terminal.live_image_keys();
+            assert!(!live_after.contains(&(80, gen80_a)));
+        })));
+
+        // Window A prepaints first and schedules the background decode; Window B
+        // prepaints the same uncached image while it is in-flight and skips scheduling.
+        paint_window(&mut visual_a, win_a);
+        paint_window(&mut visual_b, win_b);
+
+        // Close the initiating pane/window BEFORE decode completes so its
+        // weak interaction notification has no live recipient.
+        win_a
+            .update(&mut visual_a, |host, win, _| {
+                host.pane = None;
+                win.remove_window();
+            })
+            .unwrap();
+        let _ = visual_b.update(|_, cx| take_paint_trace(cx));
+
+        // Do NOT call paint_window on win_b: let mirror-scoped invalidation drive
+        // win_b's automatic repaint of exact frozen gen80_a during the open hold.
+        let win_b_handle: gpui::AnyWindowHandle = win_b.into();
+        let auto_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let seq = store.state_seq();
+            visual_b.run_until_parked();
+            let trace = visual_b.update(|_, cx| take_paint_trace(cx));
+            if trace.iter().any(|ev| {
+                matches!(
+                    ev,
+                    PaintEvent::Image {
+                        window,
+                        image_id: 80,
+                        generation,
+                        is_fallback: false,
+                        ..
+                    } if *window == win_b_handle && *generation == gen80_a
+                )
+            }) {
+                break;
+            }
+            let now = std::time::Instant::now();
+            assert!(
+                now < auto_deadline,
+                "surviving TerminalViewport window must automatically repaint exact frozen gen {gen80_a} during hold after initiating pane closes (post_read_ran={}, cached={})",
+                post_read_ran.load(std::sync::atomic::Ordering::Acquire),
+                store.cached_image(mirror_id, (80, gen80_a)).is_some(),
+            );
+            let _ = store.wait_for_state_change(seq, auto_deadline.saturating_duration_since(now));
+        }
+        assert!(post_read_ran.load(std::sync::atomic::Ordering::Acquire));
+        store.set_post_read_hook(None);
+
+        // Held VT updates remain suppressed while DECSET 2026 stays open.
+        let img80_c = STANDARD.encode([90u8, 40, 210, 255]);
+        emit_output(
+            &runtime,
+            &terminal,
+            format!("\x1b_Ga=T,i=80,f=32,s=1,v=1,c=2,r=1,C=1,q=2;{img80_c}\x1b\\").as_bytes(),
+            |t| {
+                t.is_render_held()
+                    && t.live_image_keys()
+                        .iter()
+                        .any(|&(lid, lgen)| lid == 80 && lgen > gen80_a + 1)
+            },
+        );
+        visual_b.run_until_parked();
+        let held_trace = visual_b.update(|_, cx| take_paint_trace(cx));
+        assert!(
+            !held_trace.iter().any(|ev| matches!(
+                ev,
+                PaintEvent::Image {
+                    image_id: 80,
+                    generation,
+                    ..
+                } if *generation != gen80_a
+            )),
+            "held replacement must stay suppressed while DECSET 2026 is open: {held_trace:?}"
+        );
+
+        // Close hold: replacement paints cleanly and gen80_a retires.
+        emit_output(&runtime, &terminal, b"\x1b[?2026l", |t| {
+            !t.is_render_held()
+                && t.viewport_snapshot()
+                    .image_placements()
+                    .iter()
+                    .any(|p| p.image_id == 80 && p.image_generation != gen80_a)
+        });
+        let gen80_final = terminal
+            .viewport_snapshot()
+            .image_placements()
+            .iter()
+            .find(|p| p.image_id == 80)
+            .unwrap()
+            .image_generation;
+        let _ = visual_b.update(|_, cx| take_paint_trace(cx));
+        paint_window(&mut visual_b, win_b);
+        let post_hold_80_trace = visual_b.update(|_, cx| take_paint_trace(cx));
+        assert!(
+            post_hold_80_trace.iter().any(|ev| matches!(
+                ev,
+                PaintEvent::Image {
+                    window,
+                    image_id: 80,
+                    generation,
+                    is_fallback: false,
+                    ..
+                } if *window == win_b_handle && *generation == gen80_final
+            )),
+            "replacement {gen80_final} must paint cleanly after hold closes: {post_hold_80_trace:?}"
+        );
+        // Also repaint main host window so no extra window still pins gen80_a.
+        paint_window(&mut visual, window);
+        wait_for_texture_state(
+            &mut visual_b,
+            &store,
+            || {
+                store.cached_image(mirror_id, (80, gen80_a)).is_none()
+                    && store.atlas_drop_count((80, gen80_a)) >= 1
+            },
+            "gen80_a must retire cleanly once gen80_final paints after hold close",
+        );
+        win_b
+            .update(&mut visual_b, |host, win, _| {
+                host.pane = None;
+                win.remove_window();
+            })
+            .unwrap();
+        visual.run_until_parked();
+
+        // 4. Async schedule_decode completing AFTER the last viewer leaves (with viewport_dirty set)
+        //    must not block the foreground or insert any texture.
+        terminal.set_graphics_observer(None);
+        let shared_lease = Arc::new(Mutex::new(lease.take()));
+        let hook_lease = Arc::clone(&shared_lease);
+        let hook_runtime = Arc::clone(&runtime);
+        let hook_terminal = Arc::clone(&terminal);
+        let hook_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_ran_flag = Arc::clone(&hook_ran);
+        store.set_decode_hook(Some(Arc::new(move |(id, _)| {
+            if id != 70 {
+                return;
+            }
+            hook_ran_flag.store(true, std::sync::atomic::Ordering::Release);
+            // Drop the last viewer lease while background decode is running, then emit
+            // hidden output so `viewport_dirty` becomes true before foreground completion runs.
+            let _ = hook_lease.lock().unwrap().take();
+            assert_eq!(hook_terminal.viewer_count(), 0);
+            let before_seq = hook_terminal.output_activity().last_seq;
+            hook_runtime.outputs.lock().unwrap()[hook_terminal.session_id()]
+                .send(RuntimeOutput::Stream(b"hidden-dirty-output\r\n".to_vec()))
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while hook_terminal.output_activity().last_seq == before_seq {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "hidden output did not advance mirror seq"
+                );
+                std::thread::yield_now();
+            }
+        })));
+        let img70_px = STANDARD.encode([1u8, 2, 3, 255]);
+        emit_output(
+            &runtime,
+            &terminal,
+            format!("\x1b[2J\x1b[H\x1b_Ga=T,i=70,f=32,s=1,v=1,c=2,r=1,C=1,q=2;{img70_px}\x1b\\")
+                .as_bytes(),
+            |t| {
+                t.viewport_snapshot()
+                    .image_placements()
+                    .iter()
+                    .any(|p| p.image_id == 70)
+            },
+        );
+        let snap70 = terminal.viewport_snapshot();
+        let (_, missing70, _guard70) = store.prepare_paint_bands(
+            mirror_id,
+            pane_key,
+            &snap70,
+            draw_bounds,
+            px(10.),
+            px(20.),
+            1.0,
+        );
+        assert!(missing70.iter().any(|m| m.image_id == 70));
+        drop(_guard70);
+        let seq_before = store.state_seq();
+        visual.update(|_, cx| {
+            store.schedule_decode(&terminal, &interaction, missing70, cx);
+        });
+        wait_for_texture_state(
+            &mut visual,
+            &store,
+            || {
+                hook_ran.load(std::sync::atomic::Ordering::Acquire)
+                    && store.state_seq() != seq_before
+                    && store.cached_count(mirror_id) == 0
+            },
+            "decode completing after last viewer leaves must not insert textures or block",
+        );
+        assert_eq!(terminal.viewer_count(), 0);
+        store.set_decode_hook(None);
+    }
+
+    #[test]
+    fn sgr_pixels_mouse_and_unpressed_mode_1003_hover_and_scale_change_resize() {
+        use gpui::{Modifiers, MouseButton, ScrollDelta, ScrollEvent};
+
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(RecordingRuntime::default());
+        let core = test_core(temp.path(), Arc::clone(&runtime));
+        let role = probe_role(&core);
+        let left_terminal = spawn_terminal(&core, &runtime, &role, temp.path());
+        let right_terminal = spawn_terminal(&core, &runtime, &role, temp.path());
+        let _left_view = left_terminal.view();
+        let _right_view = right_terminal.view();
+
+        let mut cx = TestAppContext::single();
+        cx.background_executor.allow_parking();
+        let (left, right) = (
+            wheel_pane(&mut cx, &left_terminal),
+            wheel_pane(&mut cx, &right_terminal),
+        );
+        let window = cx.add_window(|_, _| WheelHost {
+            left,
+            right,
+            left_interactive: true,
+            right_interactive: true,
+            right_scrollable: true,
+            font_size: 14.,
+            gap: 20.,
+            line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
+            copy_on_select: false,
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        visual.simulate_resize(gpui::size(px(700.), px(300.)));
+        let left_bounds = visual.debug_bounds("WHEEL_LEFT").unwrap();
+        let right_bounds = visual.debug_bounds("WHEEL_RIGHT").unwrap();
+
+        // 1. Verify PTY receives real non-zero device-pixel cell sizes from prepaint.
+        let left_id = left_terminal.session_id().to_owned();
+        let (_, _, _, cw, ch) = runtime.wait_for_resize(|r| r.0 == left_id && r.3 > 0 && r.4 > 0);
+        assert!(
+            cw > 0 && ch > 0,
+            "expected non-zero cell size, got {cw}x{ch}"
+        );
+        let expected_rows = window
+            .read_with(&visual, |host, cx| host.left.interaction.read(cx).pane_size)
+            .unwrap()
+            .unwrap()
+            .rows;
+        wait_for_rows(&left_terminal, expected_rows);
+
+        // 2. Enable mode 1003 (any-event motion) + 1006 (SGR) + 1016 (SGR-Pixels).
+        emit_output(
+            &runtime,
+            &left_terminal,
+            b"\x1b[?1003h\x1b[?1006h\x1b[?1016h",
+            |t| t.mode().contains(TermMode::MOUSE_MOTION) && t.sgr_pixels(),
+        );
+
+        let p0 = point(left_bounds.left() + px(15.), left_bounds.top() + px(16.));
+        let p1 = point(left_bounds.left() + px(18.), left_bounds.top() + px(16.));
+        let outside = point(right_bounds.left() + px(20.), right_bounds.top() + px(20.));
+
+        // Unpressed hover inside left pane emits zero-based SGR-Pixels motion (\x1b[<35;X;YM).
+        let before = runtime.writes.lock().unwrap().len();
+        visual.simulate_mouse_move(p0, None, Modifiers::default());
+        runtime.wait_for_writes(before + 1);
+        let hover0 = String::from_utf8(runtime.writes.lock().unwrap()[before].1.clone()).unwrap();
+        assert!(
+            hover0.starts_with("\x1b[<35;") && hover0.ends_with('M'),
+            "hover0={hover0:?}"
+        );
+
+        // Moving to exact same position does not emit a duplicate hover event.
+        visual.simulate_mouse_move(p0, None, Modifiers::default());
+        visual.run_until_parked();
+        assert_eq!(runtime.writes.lock().unwrap().len(), before + 1);
+
+        // Moving 3px within the same cell emits a new pixel coordinate (sub-cell tracking).
+        visual.simulate_mouse_move(p1, None, Modifiers::default());
+        runtime.wait_for_writes(before + 2);
+        let hover1 =
+            String::from_utf8(runtime.writes.lock().unwrap()[before + 1].1.clone()).unwrap();
+        assert_ne!(
+            hover0, hover1,
+            "sub-cell hover move must change pixel report"
+        );
+
+        // Shift bypasses hover reporting.
+        visual.simulate_mouse_move(p0, None, Modifiers::shift());
+        visual.run_until_parked();
+        assert_eq!(runtime.writes.lock().unwrap().len(), before + 2);
+
+        // Moving onto the right pane does not emit hover motion for the left pane.
+        visual.simulate_mouse_move(outside, None, Modifiers::default());
+        visual.run_until_parked();
+        let left_writes_after_outside = runtime
+            .writes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, _)| id == &left_id)
+            .count();
+        assert_eq!(left_writes_after_outside, before + 2);
+
+        // Press, sub-cell drag, release, and wheel under 1016 report pixel coordinates.
+        let before_drag = runtime.writes.lock().unwrap().len();
+        visual.simulate_mouse_down(p0, MouseButton::Left, Modifiers::default());
+        visual.simulate_mouse_move(p1, MouseButton::Left, Modifiers::default());
+        visual.simulate_mouse_up(p1, MouseButton::Left, Modifiers::default());
+        runtime.wait_for_writes(before_drag + 3);
+        let press =
+            String::from_utf8(runtime.writes.lock().unwrap()[before_drag].1.clone()).unwrap();
+        let drag =
+            String::from_utf8(runtime.writes.lock().unwrap()[before_drag + 1].1.clone()).unwrap();
+        let release =
+            String::from_utf8(runtime.writes.lock().unwrap()[before_drag + 2].1.clone()).unwrap();
+        assert!(
+            press.starts_with("\x1b[<0;") && press.ends_with('M'),
+            "press={press:?}"
+        );
+        assert!(
+            drag.starts_with("\x1b[<32;") && drag.ends_with('M'),
+            "drag={drag:?}"
+        );
+        assert!(
+            release.starts_with("\x1b[<0;") && release.ends_with('m'),
+            "release={release:?}"
+        );
+        assert_ne!(
+            press.trim_start_matches("\x1b[<0;").trim_end_matches('M'),
+            drag.trim_start_matches("\x1b[<32;").trim_end_matches('M'),
+            "sub-cell drag must report updated pixel coordinates"
+        );
+
+        let before_wheel = runtime.writes.lock().unwrap().len();
+        visual.simulate_event(ScrollEvent {
+            position: p1,
+            delta: ScrollDelta::Lines(point(0., -1.)),
+            ..Default::default()
+        });
+        runtime.wait_for_writes(before_wheel + 1);
+        let wheel =
+            String::from_utf8(runtime.writes.lock().unwrap()[before_wheel].1.clone()).unwrap();
+        assert!(
+            wheel.starts_with("\x1b[<65;") && wheel.ends_with('M'),
+            "wheel={wheel:?}"
+        );
+
+        // Disabling 1003 stops unpressed hover reports while keeping press/release working.
+        emit_output(&runtime, &left_terminal, b"\x1b[?1003l\x1b[?1016l", |t| {
+            !t.mode().contains(TermMode::MOUSE_MOTION) && !t.sgr_pixels()
+        });
+        let before_no_1003 = runtime.writes.lock().unwrap().len();
+        visual.simulate_mouse_move(p0, None, Modifiers::default());
+        visual.run_until_parked();
+        assert_eq!(runtime.writes.lock().unwrap().len(), before_no_1003);
+
+        // 3. Scale-factor-only change (1.0 -> 2.0) keeps identical cols/rows yet pushes a resize
+        //    with doubled device-pixel cell dimensions.
+        let s1 = runner_app::terminal_resize::terminal_grid_size(240., 160., 8., 16., 1.0).unwrap();
+        let s2 = runner_app::terminal_resize::terminal_grid_size(240., 160., 8., 16., 2.0).unwrap();
+        assert_eq!((s1.cols, s1.rows), (s2.cols, s2.rows));
+        assert_eq!(
+            (s2.cell_width, s2.cell_height),
+            (s1.cell_width * 2, s1.cell_height * 2)
+        );
+        let mut remote_state = runner_app::terminal_resize::RemoteZeroCellState::default();
+        assert_eq!(
+            runner_app::terminal_resize::resolve_size_push(
+                Some(s2),
+                s1.cols,
+                s1.rows,
+                (s1.cell_width, s1.cell_height),
+                false,
+                true,
+                true,
+                1,
+                1,
+                &mut remote_state,
+            ),
+            runner_app::terminal_resize::SizePushVerdict::Push(s2),
+            "scale-only change must push resize even when cols/rows stay identical"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "manual paired two-process Kitty transport benchmark (t=f vs t=s)"]
+    fn kitty_transport_end_to_end_benchmark() {
+        use std::collections::HashSet;
+        use std::io::Write as _;
+        use std::path::{Path, PathBuf};
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+        use runner_core::app_paths::IpcEndpoint;
+        use runner_core::protocol::socket::SocketTransport;
+        use runner_core::protocol::wire;
+        use runner_terminal::kitty::transport::{
+            current_process_metrics, PixelTransportMode, RelayStore, DEFAULT_GRACE_PERIOD,
+        };
+
+        use super::super::graphics::{
+            enable_paint_trace, take_paint_trace, PaintEvent, TerminalTextureCache,
+        };
+
+        const WIDTH: usize = 1648;
+        const HEIGHT: usize = 1200;
+        const LOGICAL_WIDTH: f32 = 824.0;
+        const LOGICAL_HEIGHT: f32 = 600.0;
+        const SCALE_FACTOR: f32 = 2.0;
+        const FRAME_BYTES: usize = WIDTH * HEIGHT * 4;
+        const FRAMES: usize = 90;
+
+        struct BenchPaneHost {
+            pane: WheelPane,
+        }
+        impl Render for BenchPaneHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let style = TerminalStyle {
+                    palette: runner_terminal::palette::RUNNER,
+                    font: crate::app_settings::AppSettings::default()
+                        .terminal_font_family
+                        .font(cx),
+                    font_size: 14.,
+                    app_zoom: 1.,
+                    line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
+                    copy_on_select: false,
+                };
+                div()
+                    .w(px(LOGICAL_WIDTH))
+                    .h(px(LOGICAL_HEIGHT))
+                    .child(TerminalElement::new(
+                        Arc::clone(&self.pane.terminal),
+                        self.pane.interaction.clone(),
+                        self.pane.input.clone(),
+                        self.pane.focus.clone(),
+                        true,
+                        true,
+                        style,
+                    ))
+            }
+        }
+
+        fn parse_kv(line: &str, key: &str) -> String {
+            line.split_whitespace()
+                .find_map(|tok| tok.strip_prefix(&format!("{key}=")))
+                .unwrap_or_else(|| panic!("missing key {key} in {line:?}"))
+                .to_owned()
+        }
+
+        match std::env::var("RUNNER_KITTY_BENCH_ROLE").as_deref() {
+            Ok("daemon") => {
+                let dir = PathBuf::from(std::env::var("RUNNER_KITTY_BENCH_DIR").unwrap());
+                let mode_str = std::env::var("RUNNER_KITTY_BENCH_MODE").unwrap();
+                let subs: usize = std::env::var("RUNNER_KITTY_BENCH_SUBS")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let mode = match mode_str.as_str() {
+                    "file" => PixelTransportMode::File,
+                    "shm" => PixelTransportMode::SharedMemory,
+                    other => panic!("unknown bench mode {other}"),
+                };
+
+                let runtime = Arc::new(RecordingRuntime::default());
+                let core = test_core(&dir, Arc::clone(&runtime));
+                let relay_store = Arc::new(
+                    RelayStore::with_mode(dir.join("kitty-relay"), DEFAULT_GRACE_PERIOD, mode)
+                        .unwrap(),
+                );
+                core.sessions.set_kitty_relay_store_for_bench(relay_store);
+                let role = probe_role(&core);
+                let spawned = core
+                    .sessions
+                    .spawn_direct(
+                        &role,
+                        runner_daemon::session::DirectLaunch {
+                            cwd: Some(dir.to_str().unwrap().into()),
+                            cols: Some(80),
+                            rows: Some(24),
+                            ..Default::default()
+                        },
+                        &core.app_data_dir,
+                        Arc::clone(&core.db),
+                        Arc::new(core.session_events()),
+                    )
+                    .unwrap();
+
+                // Pre-write and fsync two alternating RGBA source files before
+                // sampling process metrics so daemon disk accounting reflects only
+                // RelayStore transport I/O.
+                let mut paths = Vec::with_capacity(2);
+                for idx in 0..2u8 {
+                    let path = dir.join(format!("bench_src_{idx}.raw"));
+                    let mut pixels = vec![0x40u8.wrapping_add(idx * 0x55); FRAME_BYTES];
+                    pixels[0] = idx;
+                    pixels[3] = 255;
+                    let mut file = std::fs::File::create(&path).unwrap();
+                    file.write_all(&pixels).unwrap();
+                    file.sync_all().unwrap();
+                    paths.push(path);
+                }
+
+                let sock_path = dir.join("bench.sock");
+                let endpoint = IpcEndpoint(sock_path.clone());
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+                let server_core = core.core.clone();
+                let server_task = rt.spawn(async move {
+                    let _ = runner_daemon::daemon::server::serve_for_bench(
+                        server_core,
+                        endpoint,
+                        shutdown_rx,
+                    )
+                    .await;
+                });
+
+                // Wait until socket exists on disk, then publish ready metadata.
+                let bind_deadline = Instant::now() + Duration::from_secs(10);
+                while !sock_path.exists() {
+                    assert!(
+                        Instant::now() < bind_deadline,
+                        "bench daemon socket did not bind"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let ready = serde_json::json!({
+                    "session_id": spawned.id,
+                    "socket_path": sock_path.to_string_lossy(),
+                });
+                let ready_tmp = dir.join("ready.json.tmp");
+                std::fs::write(&ready_tmp, ready.to_string()).unwrap();
+                std::fs::rename(&ready_tmp, dir.join("ready.json")).unwrap();
+
+                let app_ready_path = dir.join("app_ready.json");
+                let sub_deadline = Instant::now() + Duration::from_secs(30);
+                while !(core.sessions.subscriber_visibilities(&spawned.id) == vec![true; subs]
+                    && app_ready_path.exists())
+                {
+                    assert!(
+                        Instant::now() < sub_deadline,
+                        "expected {subs} visible subscribers + app_ready.json, got {:?}",
+                        core.sessions.subscriber_visibilities(&spawned.id)
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let app_ready: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(&app_ready_path).unwrap())
+                        .unwrap();
+                let grid_cols = app_ready["cols"].as_u64().unwrap() as u16;
+                let grid_rows = app_ready["rows"].as_u64().unwrap() as u16;
+                let cmds: Vec<Vec<u8>> = paths
+                    .iter()
+                    .map(|path| {
+                        let encoded = STANDARD.encode(path.to_str().unwrap().as_bytes());
+                        format!(
+                            "\x1b[H\x1b_Ga=T,i=1,t=f,f=32,s={WIDTH},v={HEIGHT},c={grid_cols},r={grid_rows},C=1,q=2;{encoded}\x1b\\"
+                        )
+                        .into_bytes()
+                    })
+                    .collect();
+
+                let before = current_process_metrics();
+                let stream_start = Instant::now();
+                let tx = runtime.outputs.lock().unwrap()[&spawned.id].clone();
+                for frame in 0..FRAMES {
+                    let target = stream_start + Duration::from_secs_f64(frame as f64 / 30.0);
+                    if let Some(wait) = target.checked_duration_since(Instant::now()) {
+                        std::thread::sleep(wait);
+                    }
+                    tx.send(RuntimeOutput::Stream(cmds[frame % 2].clone()))
+                        .unwrap();
+                }
+                // Position completion marker on the bottom row without scrolling image 1.
+                tx.send(RuntimeOutput::Stream(
+                    format!("\x1b[{grid_rows};1HKITTY_BENCH_DONE").into_bytes(),
+                ))
+                .unwrap();
+
+                let done_path = dir.join("app_done");
+                let done_deadline = Instant::now() + Duration::from_secs(60);
+                while !done_path.exists() {
+                    assert!(Instant::now() < done_deadline, "app bench child timed out");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+
+                let after = current_process_metrics();
+                let _ = shutdown_tx.send(());
+                let _ = rt.block_on(server_task);
+
+                let cpu_ms = (after.cpu_ms - before.cpu_ms).max(0.0);
+                let rss_mib = after.max_rss_bytes as f64 / (1024.0 * 1024.0);
+                let phys_mib = after
+                    .phys_footprint_bytes
+                    .map(|b| b as f64 / (1024.0 * 1024.0))
+                    .unwrap_or(0.0);
+                let disk_written = match (before.disk_bytes_written, after.disk_bytes_written) {
+                    (Some(b), Some(a)) => a.saturating_sub(b),
+                    _ => 0,
+                };
+                let logical_payload_bytes = if mode == PixelTransportMode::File {
+                    FRAMES * FRAME_BYTES
+                } else {
+                    0
+                };
+                println!(
+                    "BENCH_DAEMON mode={mode_str} subs={subs} grid={grid_cols}x{grid_rows} cpu_ms={cpu_ms:.2} rss_mib={rss_mib:.2} phys_mib={phys_mib:.2} disk_written_bytes={disk_written} logical_payload_bytes={logical_payload_bytes}"
+                );
+            }
+            Ok("app") => {
+                let dir = PathBuf::from(std::env::var("RUNNER_KITTY_BENCH_DIR").unwrap());
+                let mode_str = std::env::var("RUNNER_KITTY_BENCH_MODE").unwrap();
+                let subs: usize = std::env::var("RUNNER_KITTY_BENCH_SUBS")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let ready: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(dir.join("ready.json")).unwrap())
+                        .unwrap();
+                let session_id = ready["session_id"].as_str().unwrap().to_owned();
+                let sock_path = PathBuf::from(ready["socket_path"].as_str().unwrap());
+
+                let transport = SocketTransport::connect(
+                    &IpcEndpoint(sock_path),
+                    wire::Hello {
+                        exe_sha256: "bench".into(),
+                        client: "bench-app".into(),
+                    },
+                )
+                .unwrap();
+                let client = transport.client();
+
+                let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+                let mut cx = TestAppContext::single();
+                cx.background_executor.allow_parking();
+                cx.update(enable_paint_trace);
+
+                let mut mirrors = Vec::with_capacity(subs);
+                let mut leases = Vec::with_capacity(subs);
+                let mut windows = Vec::with_capacity(subs);
+                let mut visuals = Vec::with_capacity(subs);
+                for _ in 0..subs {
+                    let wake_clone = Arc::clone(&wake);
+                    let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                        let (lock, cvar) = &*wake_clone;
+                        let mut tick = lock.lock().unwrap();
+                        *tick = tick.wrapping_add(1);
+                        cvar.notify_all();
+                    });
+                    let mirror = if mode_str == "shm" {
+                        TerminalMirror::attach_with_shared_mem_for_bench(
+                            client.clone(),
+                            session_id.clone(),
+                            waker,
+                        )
+                        .unwrap()
+                    } else {
+                        TerminalMirror::attach(client.clone(), session_id.clone(), waker).unwrap()
+                    };
+                    cx.update(|cx| TerminalTextureCache::attach_mirror(&mirror, cx));
+                    let pane = wheel_pane(&mut cx, &mirror);
+                    let window = cx.add_window(|_, _| BenchPaneHost { pane });
+                    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+                    visual.simulate_scale_factor_change(SCALE_FACTOR);
+                    visual.simulate_resize(gpui::size(px(LOGICAL_WIDTH), px(LOGICAL_HEIGHT)));
+                    paint_window(&mut visual, window);
+                    leases.push(mirror.view());
+                    mirrors.push(mirror);
+                    windows.push(window);
+                    visuals.push(visual);
+                }
+
+                // Wait for the full-pane 824x600 @ 2.0x resize + device-pixel cell size
+                // acknowledgment from the daemon before streaming begins.
+                let resize_deadline = Instant::now() + Duration::from_secs(10);
+                while !mirrors
+                    .iter()
+                    .all(|m| m.cell_size().is_known() && m.size() != (80, 24))
+                {
+                    assert!(
+                        Instant::now() < resize_deadline,
+                        "full-pane resize did not propagate: {:?}",
+                        mirrors
+                            .iter()
+                            .map(|m| (m.size(), m.cell_size()))
+                            .collect::<Vec<_>>()
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let (grid_cols, grid_rows) = mirrors[0].size();
+                let cell = mirrors[0].cell_size();
+                let baseline_seq: Vec<u64> = mirrors
+                    .iter()
+                    .map(|m| m.output_activity().last_seq)
+                    .collect();
+
+                let app_ready = serde_json::json!({
+                    "cols": grid_cols,
+                    "rows": grid_rows,
+                });
+                let app_ready_tmp = dir.join("app_ready.json.tmp");
+                std::fs::write(&app_ready_tmp, app_ready.to_string()).unwrap();
+                std::fs::rename(&app_ready_tmp, dir.join("app_ready.json")).unwrap();
+
+                let before = current_process_metrics();
+                let cadence = Duration::from_secs_f64(1.0 / 30.0);
+                let mut wall_start: Option<Instant> = None;
+                let mut started = vec![false; subs];
+                let mut last_sampled_seq = baseline_seq.clone();
+                let mut last_sampled_gen: Vec<Option<u64>> = vec![None; subs];
+                let mut last_paint_at: Vec<Instant> = vec![Instant::now(); subs];
+                let mut painted_unique_gens: Vec<HashSet<u64>> = vec![HashSet::new(); subs];
+                let mut paint_passes = 0usize;
+                let mut exact_new_paints = 0usize;
+                let mut repeated_frames = 0usize;
+                let mut fallback_frames = 0usize;
+                let mut blank_frames = 0usize;
+
+                let deadline = Instant::now() + Duration::from_secs(60);
+                loop {
+                    let tick = *wake.0.lock().unwrap();
+                    let now = Instant::now();
+                    let mut all_done = true;
+                    for i in 0..subs {
+                        let seq = mirrors[i].output_activity().last_seq;
+                        let snap = mirrors[i].published_viewport_snapshot();
+                        let cur_gen = snap
+                            .image_placements()
+                            .iter()
+                            .find(|p| p.image_id == 1)
+                            .map(|p| p.image_generation);
+                        if !started[i] && seq > baseline_seq[i] {
+                            started[i] = true;
+                            wall_start.get_or_insert(now);
+                            last_paint_at[i] = now;
+                        }
+                        let done_text = snap
+                            .view()
+                            .visible_lines()
+                            .iter()
+                            .any(|line| line.contains("KITTY_BENCH_DONE"));
+                        if !done_text {
+                            all_done = false;
+                        }
+                        let should_sample = started[i]
+                            && (seq != last_sampled_seq[i]
+                                || cur_gen != last_sampled_gen[i]
+                                || now.saturating_duration_since(last_paint_at[i]) >= cadence);
+                        if should_sample {
+                            let target_win: gpui::AnyWindowHandle = windows[i].into();
+                            let _ = visuals[i].update(|_, cx| take_paint_trace(cx));
+                            paint_window(&mut visuals[i], windows[i]);
+                            visuals[i].run_until_parked();
+                            let trace = visuals[i].update(|_, cx| take_paint_trace(cx));
+                            let painted: Vec<(u64, bool)> = trace
+                                .iter()
+                                .filter_map(|ev| match ev {
+                                    PaintEvent::Image {
+                                        window,
+                                        image_id: 1,
+                                        generation,
+                                        is_fallback,
+                                        ..
+                                    } if *window == target_win => Some((*generation, *is_fallback)),
+                                    _ => None,
+                                })
+                                .collect();
+                            paint_passes += 1;
+                            if painted.is_empty() {
+                                blank_frames += 1;
+                            } else if painted.iter().any(|&(_, is_fb)| is_fb) {
+                                fallback_frames += 1;
+                            } else {
+                                let mut any_new = false;
+                                for &(g, _) in &painted {
+                                    if painted_unique_gens[i].insert(g) {
+                                        any_new = true;
+                                    }
+                                }
+                                if any_new {
+                                    exact_new_paints += 1;
+                                } else {
+                                    repeated_frames += 1;
+                                }
+                            }
+                            last_sampled_seq[i] = seq;
+                            last_sampled_gen[i] = cur_gen;
+                            last_paint_at[i] = Instant::now();
+                        }
+                    }
+                    if all_done {
+                        break;
+                    }
+                    let remaining = deadline
+                        .checked_duration_since(Instant::now())
+                        .expect("app bench child timed out waiting for KITTY_BENCH_DONE");
+                    let guard = wake.0.lock().unwrap();
+                    if *guard == tick {
+                        let _ = wake
+                            .1
+                            .wait_timeout(guard, remaining.min(Duration::from_millis(5)))
+                            .unwrap();
+                    }
+                }
+
+                let wall_s = wall_start
+                    .map(|start| start.elapsed().as_secs_f64())
+                    .unwrap_or(0.0)
+                    .max(1e-6);
+                let after = current_process_metrics();
+                drop(leases);
+                visuals[0].run_until_parked();
+                std::fs::write(dir.join("app_done"), b"ok").unwrap();
+
+                let min_distinct_painted = painted_unique_gens
+                    .iter()
+                    .map(HashSet::len)
+                    .min()
+                    .unwrap_or(0);
+                let missed_frames = FRAMES.saturating_sub(min_distinct_painted);
+                let fps = min_distinct_painted as f64 / wall_s;
+                let cpu_ms = (after.cpu_ms - before.cpu_ms).max(0.0);
+                let rss_mib = after.max_rss_bytes as f64 / (1024.0 * 1024.0);
+                let phys_mib = after
+                    .phys_footprint_bytes
+                    .map(|b| b as f64 / (1024.0 * 1024.0))
+                    .unwrap_or(0.0);
+                let disk_written = match (before.disk_bytes_written, after.disk_bytes_written) {
+                    (Some(b), Some(a)) => a.saturating_sub(b),
+                    _ => 0,
+                };
+                println!(
+                    "BENCH_APP mode={mode_str} subs={subs} pane_px={}x{} cell_px={}x{} grid={grid_cols}x{grid_rows} wall_s={wall_s:.3} fps={fps:.2} paint_passes={paint_passes} exact_new_paints={exact_new_paints} distinct_painted_gens={min_distinct_painted} blank_frames={blank_frames} fallback_frames={fallback_frames} repeated_frames={repeated_frames} missed_frames={missed_frames} cpu_ms={cpu_ms:.2} rss_mib={rss_mib:.2} phys_mib={phys_mib:.2} disk_written_bytes={disk_written}",
+                    (LOGICAL_WIDTH * SCALE_FACTOR) as u32,
+                    (LOGICAL_HEIGHT * SCALE_FACTOR) as u32,
+                    cell.width,
+                    cell.height,
+                );
+            }
+            _ => {
+                let exe = std::env::current_exe().unwrap();
+                let test_name = "terminal::element::tests::kitty_transport_end_to_end_benchmark";
+                let scenarios = [("file", 1usize), ("file", 2usize), ("shm", 1usize)];
+                for (mode, subs) in scenarios {
+                    let temp = tempfile::tempdir().unwrap();
+                    let dir: &Path = temp.path();
+                    let daemon = Command::new(&exe)
+                        .args(["--exact", test_name, "--ignored", "--nocapture"])
+                        .env("RUNNER_KITTY_BENCH_ROLE", "daemon")
+                        .env("RUNNER_KITTY_BENCH_DIR", dir)
+                        .env("RUNNER_KITTY_BENCH_MODE", mode)
+                        .env("RUNNER_KITTY_BENCH_SUBS", subs.to_string())
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped())
+                        .spawn()
+                        .unwrap();
+
+                    let ready_path = dir.join("ready.json");
+                    let ready_deadline = Instant::now() + Duration::from_secs(30);
+                    while !ready_path.exists() {
+                        assert!(
+                            Instant::now() < ready_deadline,
+                            "daemon child did not write ready.json for {mode}/{subs}"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+
+                    let app_out = Command::new(&exe)
+                        .args(["--exact", test_name, "--ignored", "--nocapture"])
+                        .env("RUNNER_KITTY_BENCH_ROLE", "app")
+                        .env("RUNNER_KITTY_BENCH_DIR", dir)
+                        .env("RUNNER_KITTY_BENCH_MODE", mode)
+                        .env("RUNNER_KITTY_BENCH_SUBS", subs.to_string())
+                        .output()
+                        .unwrap();
+                    let daemon_out = daemon.wait_with_output().unwrap();
+                    let app_stdout = String::from_utf8_lossy(&app_out.stdout);
+                    let app_stderr = String::from_utf8_lossy(&app_out.stderr);
+                    let daemon_stdout = String::from_utf8_lossy(&daemon_out.stdout);
+                    let daemon_stderr = String::from_utf8_lossy(&daemon_out.stderr);
+                    assert!(
+                        app_out.status.success(),
+                        "app child failed for {mode}/{subs}:\nstdout:\n{app_stdout}\nstderr:\n{app_stderr}"
+                    );
+                    assert!(
+                        daemon_out.status.success(),
+                        "daemon child failed for {mode}/{subs}:\nstdout:\n{daemon_stdout}\nstderr:\n{daemon_stderr}"
+                    );
+                    let daemon_line = daemon_stdout
+                        .lines()
+                        .find(|l| l.starts_with("BENCH_DAEMON "))
+                        .unwrap_or_else(|| panic!("missing BENCH_DAEMON line:\n{daemon_stdout}"));
+                    let app_line = app_stdout
+                        .lines()
+                        .find(|l| l.starts_with("BENCH_APP "))
+                        .unwrap_or_else(|| panic!("missing BENCH_APP line:\n{app_stdout}"));
+                    println!("{daemon_line}");
+                    println!("{app_line}");
+                    let blank_frames: usize = parse_kv(app_line, "blank_frames").parse().unwrap();
+                    let fallback_frames: usize =
+                        parse_kv(app_line, "fallback_frames").parse().unwrap();
+                    let distinct_painted_gens: usize =
+                        parse_kv(app_line, "distinct_painted_gens").parse().unwrap();
+                    assert_eq!(blank_frames, 0, "expected 0 blank frames for {mode}/{subs}");
+                    assert_eq!(
+                        fallback_frames, 0,
+                        "expected 0 fallback frames for {mode}/{subs}"
+                    );
+                    assert!(
+                        distinct_painted_gens >= 80,
+                        "expected >=80 distinct painted generations for {mode}/{subs}, got {distinct_painted_gens}"
+                    );
+                }
+            }
+        }
     }
 }

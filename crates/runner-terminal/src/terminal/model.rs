@@ -181,6 +181,11 @@ enum ModelCommand {
     UnsentNotice {
         reply: Sender<bool>,
     },
+    #[cfg(any(test, feature = "test-support"))]
+    SetKittyStorageLimit {
+        limit: u64,
+        reply: Sender<()>,
+    },
     Stop,
 }
 
@@ -1837,6 +1842,11 @@ impl ModelActor {
                 let data = self.active_screen_data();
                 let _ = reply.send(self.input_tracker.unsent_notice(&data.view()));
             }
+            #[cfg(any(test, feature = "test-support"))]
+            ModelCommand::SetKittyStorageLimit { limit, reply } => {
+                let _ = self.term.set_kitty_image_storage_limit(limit);
+                let _ = reply.send(());
+            }
         }
         true
     }
@@ -1874,6 +1884,17 @@ impl TerminalModel {
 
     pub fn is_shell(&self) -> bool {
         self.is_shell
+    }
+
+    pub fn set_kitty_storage_limit(&self, limit: u64) {
+        let (tx, rx) = mpsc::channel();
+        if self
+            .cmd_tx
+            .send(ModelCommand::SetKittyStorageLimit { limit, reply: tx })
+            .is_ok()
+        {
+            let _ = rx.recv();
+        }
     }
 }
 

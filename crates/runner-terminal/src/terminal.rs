@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender, TryRecvError};
@@ -59,20 +59,34 @@ pub struct LiveImageKey {
     pub generation: u64,
 }
 
-/// Lifecycle observer allowing the app's GPU texture store to retire stale
-/// Kitty graphics textures deterministically without waiting for another paint.
+/// Lifecycle observer allowing the app's GPU texture store to decode live
+/// images before viewport publication and retire stale textures after
+/// publication without waiting for another paint.
 pub trait MirrorGraphicsObserver: Send + Sync + 'static {
-    fn on_graphics_sync(
+    fn on_graphics_prepare(
+        &self,
+        mirror_id: u64,
+        live_keys: &[LiveImageKey],
+        viewers: &Arc<AtomicUsize>,
+        sync_open: &Arc<AtomicBool>,
+        fetch_pixels: &mut dyn FnMut(u32) -> Option<KittyImagePixels>,
+    );
+    #[allow(clippy::too_many_arguments)]
+    fn on_graphics_commit(
         &self,
         mirror_id: u64,
         sync_seq: u64,
         live_keys: Vec<LiveImageKey>,
+        frozen_keys: Vec<LiveImageKey>,
         render_held: bool,
         viewers: &Arc<AtomicUsize>,
         sync_open: &Arc<AtomicBool>,
     );
-    fn on_last_viewer_dropped(&self, mirror_id: u64);
+    fn on_sync_ended(&self, mirror_id: u64);
+    fn on_last_viewer_dropped(&self, mirror_id: u64, viewers: &Arc<AtomicUsize>);
     fn on_mirror_dropped(&self, mirror_id: u64);
+    #[cfg(any(test, feature = "test-support"))]
+    fn on_graphics_published_for_test(&self, _mirror_id: u64) {}
 }
 use crate::{
     fixtures::FixtureRecorder,
@@ -588,9 +602,18 @@ enum MirrorCommand {
     VisibilityChanged {
         visible: bool,
     },
+    SyncGraphicsObserver,
     KittyImagePixels {
         image_id: u32,
         reply: Sender<Option<KittyImagePixels>>,
+    },
+    KittyImagePixelsIfGeneration {
+        image_id: u32,
+        generation: u64,
+        reply: Sender<Option<KittyImagePixels>>,
+    },
+    LiveImageKeys {
+        reply: Sender<Vec<(u32, u64)>>,
     },
     #[cfg(test)]
     KittyImageCount {
@@ -728,6 +751,8 @@ struct MirrorShared {
     session_id: String,
     subscriber_id: AtomicU64,
     is_remote: bool,
+    attach_epoch: AtomicU64,
+    resize_epoch: AtomicU64,
     visibility_sync: Mutex<()>,
     reported_visible: AtomicBool,
     graphics_observer: Mutex<Option<Arc<dyn MirrorGraphicsObserver>>>,
@@ -793,6 +818,10 @@ impl MirrorShared {
         }
     }
 
+    fn graphics_observer(&self) -> Option<Arc<dyn MirrorGraphicsObserver>> {
+        self.graphics_observer.lock().unwrap().clone()
+    }
+
     fn refresh_metadata(&self) {
         if let Ok(metadata) = self.client.terminal_metadata(&self.session_id) {
             *self.metadata.lock().unwrap() = metadata;
@@ -810,6 +839,9 @@ impl MirrorShared {
             control.apply(controller);
             changed
         };
+        if changed && self.control().desktop() {
+            self.resize_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         let mut pending = self.composition_clear_pending.lock().unwrap();
         if *pending
             && self.control().desktop()
@@ -973,8 +1005,10 @@ struct MirrorActor {
     alternate_lineage: u64,
     next_lineage: u64,
     graphics_sync_seq: u64,
-    last_notified_graphics: Option<(u64, u64, bool)>,
+    last_notified_graphics: Option<(u64, u64, Option<u64>, bool)>,
     handoff_resync_needed: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    allow_shm_for_bench: bool,
 }
 
 fn mirror_vt_config(
@@ -983,8 +1017,17 @@ fn mirror_vt_config(
     cell_size: CellSize,
     scrollback: usize,
     enable_graphics: bool,
+    #[cfg(any(test, feature = "test-support"))] allow_shm_for_bench: bool,
 ) -> TerminalConfig {
     let cell = CellSize::normalized(cell_size.width, cell_size.height);
+    #[cfg(any(test, feature = "test-support"))]
+    let (medium_file, medium_shm) = if allow_shm_for_bench {
+        (false, enable_graphics)
+    } else {
+        (enable_graphics, false)
+    };
+    #[cfg(not(any(test, feature = "test-support")))]
+    let (medium_file, medium_shm) = (enable_graphics, false);
     TerminalConfig {
         cols: cols.max(1),
         rows: rows.max(1),
@@ -996,9 +1039,9 @@ fn mirror_vt_config(
         } else {
             0
         },
-        kitty_image_medium_file: enable_graphics,
+        kitty_image_medium_file: medium_file,
         kitty_image_medium_temp_dir: None,
-        kitty_image_medium_shared_mem: false,
+        kitty_image_medium_shared_mem: medium_shm,
         enable_host_callbacks: false,
         enable_render_hold: true,
         ..TerminalConfig::default()
@@ -1012,11 +1055,20 @@ fn new_mirror_terminal(
     cell_size: CellSize,
     scrollback: usize,
     enable_graphics: bool,
+    #[cfg(any(test, feature = "test-support"))] allow_shm_for_bench: bool,
     palette: palette::TerminalPalette,
     cursor_shape: CursorShape,
     cursor_blinking: bool,
 ) -> Result<vt::Terminal> {
-    let config = mirror_vt_config(cols, rows, cell_size, scrollback, enable_graphics);
+    let config = mirror_vt_config(
+        cols,
+        rows,
+        cell_size,
+        scrollback,
+        enable_graphics,
+        #[cfg(any(test, feature = "test-support"))]
+        allow_shm_for_bench,
+    );
     let mut term = vt::Terminal::new(&config)?;
     let _ = term.set_theme_defaults(palette);
     let _ = term.set_default_cursor_style(cursor_shape, cursor_blinking);
@@ -1051,24 +1103,9 @@ impl MirrorActor {
         self.next_lineage = self.next_lineage.wrapping_add(1).max(1);
     }
 
-    fn notify_graphics_observer(&mut self, force: bool) {
-        let render_held = self.render_hold_deadline.is_some();
-        self.shared.sync_open.store(render_held, Ordering::Release);
-        if self.coalesce_bursts {
-            return;
-        }
+    fn collect_live_image_keys(&self) -> (u64, Vec<LiveImageKey>) {
         let lineage = self.active_screen_lineage();
-        let storage_gen = self.term.kitty_graphics_generation();
-        let state = (lineage, storage_gen, render_held);
-        if !force && self.last_notified_graphics == Some(state) {
-            return;
-        }
-        let observer = self.shared.graphics_observer.lock().unwrap().clone();
-        self.last_notified_graphics = Some(state);
-        let Some(observer) = observer else {
-            return;
-        };
-        let live_keys = self
+        let keys = self
             .term
             .kitty_graphics_images()
             .into_iter()
@@ -1078,15 +1115,131 @@ impl MirrorActor {
                 generation: img.generation,
             })
             .collect();
+        (lineage, keys)
+    }
+
+    fn collect_visible_placement_keys(
+        &self,
+        placements: &[RenderImagePlacement],
+    ) -> Vec<LiveImageKey> {
+        if placements.is_empty() {
+            return Vec::new();
+        }
+        let lineage = self.active_screen_lineage();
+        let mut seen = HashSet::with_capacity(placements.len());
+        let mut keys = Vec::with_capacity(placements.len());
+        for p in placements {
+            if seen.insert((p.image_id, p.image_generation)) {
+                keys.push(LiveImageKey {
+                    screen_lineage: lineage,
+                    image_id: p.image_id,
+                    generation: p.image_generation,
+                });
+            }
+        }
+        keys
+    }
+
+    fn prepare_graphics_for_publish(&mut self, placements: &[RenderImagePlacement], force: bool) {
+        if self.coalesce_bursts
+            || placements.is_empty()
+            || self.shared.viewers.load(Ordering::Acquire) == 0
+        {
+            return;
+        }
+        let render_held = self.render_hold_deadline.is_some() || self.hold_state.is_some();
+        if render_held {
+            return;
+        }
+        let lineage = self.active_screen_lineage();
+        let storage_gen = self.term.kitty_graphics_generation();
+        let state = (lineage, storage_gen, self.cached_placements_gen, false);
+        if !force && self.last_notified_graphics == Some(state) {
+            return;
+        }
+        let Some(observer) = self.shared.graphics_observer() else {
+            return;
+        };
+        let visible_keys = self.collect_visible_placement_keys(placements);
+        observer.on_graphics_prepare(
+            self.shared.mirror_id,
+            &visible_keys,
+            &self.shared.viewers,
+            &self.shared.sync_open,
+            &mut |id| self.term.kitty_image_pixels(id),
+        );
+    }
+
+    fn commit_graphics_after_publish(&mut self, force: bool) {
+        let render_held = self.render_hold_deadline.is_some() || self.hold_state.is_some();
+        self.shared.sync_open.store(render_held, Ordering::Release);
+        if self.coalesce_bursts {
+            return;
+        }
+        let lineage = self.active_screen_lineage();
+        let storage_gen = self.term.kitty_graphics_generation();
+        let state = (
+            lineage,
+            storage_gen,
+            self.cached_placements_gen,
+            render_held,
+        );
+        let was_held = self
+            .last_notified_graphics
+            .is_some_and(|(_, _, _, held)| held);
+        if !force && self.last_notified_graphics == Some(state) {
+            return;
+        }
+        let observer = self.shared.graphics_observer();
+        self.last_notified_graphics = Some(state);
+        let Some(observer) = observer else {
+            return;
+        };
+        let (_, live_keys) = self.collect_live_image_keys();
+        let frozen_keys = if render_held {
+            let frozen = self
+                .hold_state
+                .as_ref()
+                .map(|hold| Arc::clone(&hold.frozen_viewport))
+                .unwrap_or_else(|| Arc::clone(&*self.shared.published.lock().unwrap()));
+            let frozen_lineage = frozen.screen_lineage();
+            let mut seen = HashSet::new();
+            let mut keys = Vec::new();
+            for p in frozen.image_placements() {
+                if seen.insert((p.image_id, p.image_generation)) {
+                    keys.push(LiveImageKey {
+                        image_id: p.image_id,
+                        generation: p.image_generation,
+                        screen_lineage: frozen_lineage,
+                    });
+                }
+            }
+            keys
+        } else {
+            Vec::new()
+        };
         self.graphics_sync_seq = self.graphics_sync_seq.wrapping_add(1);
-        observer.on_graphics_sync(
+        observer.on_graphics_commit(
             self.shared.mirror_id,
             self.graphics_sync_seq,
             live_keys,
+            frozen_keys,
             render_held,
             &self.shared.viewers,
             &self.shared.sync_open,
         );
+        if was_held && !render_held {
+            observer.on_sync_ended(self.shared.mirror_id);
+        }
+    }
+
+    fn sync_graphics_observer_with_published(&mut self, force: bool) {
+        let render_held = self.render_hold_deadline.is_some() || self.hold_state.is_some();
+        if !render_held && self.shared.viewers.load(Ordering::Acquire) > 0 {
+            let published = Arc::clone(&*self.shared.published.lock().unwrap());
+            self.prepare_graphics_for_publish(published.image_placements(), force);
+        }
+        self.commit_graphics_after_publish(force);
     }
 
     fn tick_animations(&mut self, publish_on_change: bool) {
@@ -1270,9 +1423,10 @@ impl MirrorActor {
         *self.shared.selection_kind.lock().unwrap() = self.selection.as_ref().map(|s| s.kind);
         *self.shared.size.lock().unwrap() = (self.term.cols(), self.term.rows());
         *self.shared.cell_size.lock().unwrap() = CellSize::from_px(self.term.cell_size_px());
-        self.shared
-            .sync_open
-            .store(self.render_hold_deadline.is_some(), Ordering::Release);
+        self.shared.sync_open.store(
+            self.render_hold_deadline.is_some() || self.hold_state.is_some(),
+            Ordering::Release,
+        );
         self.sync_render_state_updates();
     }
 
@@ -1306,13 +1460,13 @@ impl MirrorActor {
         if self.hold_state.is_some() {
             self.shared.viewport_dirty.store(false, Ordering::Release);
             self.sync_shared_metadata();
-            self.notify_graphics_observer(false);
+            self.commit_graphics_after_publish(false);
             return;
         }
         if !force && self.shared.viewers.load(Ordering::Acquire) == 0 {
             self.shared.viewport_dirty.store(true, Ordering::Release);
             self.sync_shared_metadata();
-            self.notify_graphics_observer(false);
+            self.commit_graphics_after_publish(false);
             return;
         }
         self.update_render_state();
@@ -1324,10 +1478,15 @@ impl MirrorActor {
         let _ = self.render_state.clean();
         let highlights = self.compute_source_find_highlights(&self.term, &data);
         let snapshot = self.build_viewport_snapshot(data, highlights);
+        self.prepare_graphics_for_publish(snapshot.image_placements(), false);
         *self.shared.published.lock().unwrap() = Arc::new(snapshot);
         self.shared.viewport_dirty.store(false, Ordering::Release);
         self.sync_shared_metadata();
-        self.notify_graphics_observer(false);
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(observer) = self.shared.graphics_observer() {
+            observer.on_graphics_published_for_test(self.shared.mirror_id);
+        }
+        self.commit_graphics_after_publish(false);
     }
 
     fn full_screen_data(&mut self) -> ScreenData {
@@ -1856,7 +2015,7 @@ impl MirrorActor {
                 seq,
             );
             self.sync_shared_metadata();
-            self.notify_graphics_observer(false);
+            self.commit_graphics_after_publish(false);
             return;
         }
 
@@ -1888,7 +2047,7 @@ impl MirrorActor {
             );
             self.shared.viewport_dirty.store(true, Ordering::Release);
             self.sync_shared_metadata();
-            self.notify_graphics_observer(false);
+            self.commit_graphics_after_publish(false);
         } else {
             self.update_render_state();
             let data = ScreenData::from_render_state(
@@ -1926,10 +2085,15 @@ impl MirrorActor {
             );
             let highlights = self.compute_source_find_highlights(&self.term, &data);
             let snapshot = self.build_viewport_snapshot(data, highlights);
+            self.prepare_graphics_for_publish(snapshot.image_placements(), false);
             *self.shared.published.lock().unwrap() = Arc::new(snapshot);
             self.shared.viewport_dirty.store(false, Ordering::Release);
             self.sync_shared_metadata();
-            self.notify_graphics_observer(false);
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(observer) = self.shared.graphics_observer() {
+                observer.on_graphics_published_for_test(self.shared.mirror_id);
+            }
+            self.commit_graphics_after_publish(false);
         }
     }
 
@@ -2040,7 +2204,15 @@ impl MirrorActor {
         let enable_graphics = !self.coalesce_bursts;
         let snapshot_non_empty = snapshot.stream.is_some() || !snapshot.bytes.is_empty();
 
-        let config = mirror_vt_config(cols, rows, cell_size, self.scrollback, enable_graphics);
+        let config = mirror_vt_config(
+            cols,
+            rows,
+            cell_size,
+            self.scrollback,
+            enable_graphics,
+            #[cfg(any(test, feature = "test-support"))]
+            self.allow_shm_for_bench,
+        );
         let decode_opts = SnapshotDecodeOptions {
             max_continuation_bytes: DEFAULT_CONTINUATION_MAX_BYTES,
             retain_continuation: true,
@@ -2092,6 +2264,8 @@ impl MirrorActor {
                     cell_size,
                     self.scrollback,
                     enable_graphics,
+                    #[cfg(any(test, feature = "test-support"))]
+                    self.allow_shm_for_bench,
                     self.palette.theme,
                     self.cursor_shape,
                     self.cursor_blinking,
@@ -2251,6 +2425,8 @@ impl MirrorActor {
         }
         self.render_state = RenderState::new().expect("mirror render state");
         self.last_visible_text_hash = None;
+        self.shared.attach_epoch.fetch_add(1, Ordering::AcqRel);
+        self.shared.resize_epoch.fetch_add(1, Ordering::AcqRel);
         self.scroll_tracker.reset(&self.term);
         if held {
             self.next_anim_deadline = None;
@@ -2272,12 +2448,12 @@ impl MirrorActor {
             self.hold_state = Some(hold);
             self.shared.viewport_dirty.store(false, Ordering::Release);
             self.sync_shared_metadata();
-            self.notify_graphics_observer(true);
+            self.commit_graphics_after_publish(true);
         } else {
             self.tick_animations(false);
             self.drain_queued_find_ops();
             self.publish_live_viewport(!had_synced_view);
-            self.notify_graphics_observer(true);
+            self.sync_graphics_observer_with_published(true);
         }
         Ok(())
     }
@@ -2287,6 +2463,8 @@ impl MirrorActor {
         mut frames: Box<dyn TerminalSubscription>,
     ) -> Option<Box<dyn TerminalSubscription>> {
         self.stream_generation = self.stream_generation.wrapping_add(1);
+        self.shared.attach_epoch.fetch_add(1, Ordering::AcqRel);
+        self.shared.resize_epoch.fetch_add(1, Ordering::AcqRel);
         let generation = self.stream_generation;
         self.mailbox.reset(generation);
         let mailbox = Arc::clone(&self.mailbox);
@@ -2411,6 +2589,7 @@ impl MirrorActor {
             return false;
         }
         self.sequence.last = seq;
+        self.shared.resize_epoch.fetch_add(1, Ordering::AcqRel);
         let now = Instant::now();
         self.release_burst(now);
         self.resize_local(cols, rows, cell_width, cell_height);
@@ -2423,10 +2602,7 @@ impl MirrorActor {
     fn resize_local(&mut self, cols: u16, rows: u16, cell_width: u16, cell_height: u16) {
         let old = (self.term.cols(), self.term.rows());
         let rows_changed = old.1 != rows;
-        let old_hold = self.hold_state.take();
-        self.render_hold_deadline = None;
-        self.held_sync_bytes = 0;
-        self.sync_wrote_visible = false;
+        let held = self.render_hold_deadline.is_some() || self.hold_state.is_some();
         let current_cell = CellSize::from_px(self.term.cell_size_px());
         let requested_cell = CellSize::normalized(cell_width, cell_height);
         let target_cell = if requested_cell.is_known() {
@@ -2440,7 +2616,12 @@ impl MirrorActor {
             u32::from(target_cell.width),
             u32::from(target_cell.height),
         );
+        // Ignore synthetic RenderHold(false) emitted by ghostty_terminal_resize.
         let _ = self.term.take_effects();
+        if held {
+            let _ = self.term.set_mode(vt::dec_mode(2026), true);
+            let _ = self.term.take_effects();
+        }
         if old != (cols, rows) {
             self.scroll_tracker.reset(&self.term);
         }
@@ -2449,11 +2630,13 @@ impl MirrorActor {
             self.selection = None;
             self.deferred_selection_ops.clear();
         }
-        if let Some(mut hold) = old_hold {
-            self.apply_queued_hold_interactions(&mut hold);
+        self.last_visible_text_hash = None;
+        if held {
+            self.sync_shared_metadata();
+            self.commit_graphics_after_publish(false);
+            return;
         }
         self.tick_animations(false);
-        self.last_visible_text_hash = None;
         self.publish_live_viewport(false);
     }
 
@@ -3057,14 +3240,41 @@ impl MirrorActor {
             }
             MirrorCommand::VisibilityChanged { visible } => {
                 if visible {
+                    self.sync_graphics_observer_with_published(true);
                     self.tick_animations(true);
                 } else {
                     self.next_anim_deadline = None;
                 }
             }
+            MirrorCommand::SyncGraphicsObserver => {
+                self.sync_graphics_observer_with_published(true);
+            }
             MirrorCommand::KittyImagePixels { image_id, reply } => {
                 let pixels = self.term.kitty_image_pixels(image_id);
                 let _ = reply.send(pixels);
+            }
+            MirrorCommand::KittyImagePixelsIfGeneration {
+                image_id,
+                generation,
+                reply,
+            } => {
+                let matches = self
+                    .term
+                    .kitty_image_by_id_or_number(image_id, 0)
+                    .is_some_and(|img| img.generation == generation);
+                let pixels = matches
+                    .then(|| self.term.kitty_image_pixels(image_id))
+                    .flatten();
+                let _ = reply.send(pixels);
+            }
+            MirrorCommand::LiveImageKeys { reply } => {
+                let keys = self
+                    .term
+                    .kitty_graphics_images()
+                    .into_iter()
+                    .map(|img| (img.id, img.generation))
+                    .collect();
+                let _ = reply.send(keys);
             }
             #[cfg(test)]
             MirrorCommand::KittyImageCount { reply } => {
@@ -3526,7 +3736,7 @@ impl Drop for TerminalMirror {
                 let _ = worker.thread.join();
             }
         }
-        if let Some(observer) = self.shared.graphics_observer.lock().unwrap().clone() {
+        if let Some(observer) = self.shared.graphics_observer() {
             observer.on_mirror_dropped(self.shared.mirror_id);
         }
     }
@@ -3574,8 +3784,8 @@ impl Drop for TerminalView {
             let _ = self
                 .cmd_tx
                 .send(MirrorCommand::VisibilityChanged { visible: false });
-            if let Some(observer) = self.shared.graphics_observer.lock().unwrap().clone() {
-                observer.on_last_viewer_dropped(self.shared.mirror_id);
+            if let Some(observer) = self.shared.graphics_observer() {
+                observer.on_last_viewer_dropped(self.shared.mirror_id, &self.shared.viewers);
             }
         }
     }
@@ -3789,7 +3999,26 @@ impl TerminalMirror {
         session_id: String,
         waker: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Arc<Self>> {
-        Self::connect(client, session_id, waker, false)
+        Self::connect(
+            client,
+            session_id,
+            waker,
+            false,
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )
+    }
+
+    /// Benchmark-only mirror constructor that accepts `t=s` POSIX shared memory
+    /// handoffs instead of `t=f` files so Open Question 1 can run a paired
+    /// end-to-end transport comparison without enabling `t=s` in shipped builds.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn attach_with_shared_mem_for_bench(
+        client: DaemonClient,
+        session_id: String,
+        waker: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Arc<Self>> {
+        Self::connect(client, session_id, waker, false, true)
     }
 
     /// A mirror of another computer's terminal, which paints output bursts once.
@@ -3798,7 +4027,14 @@ impl TerminalMirror {
         session_id: String,
         waker: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Arc<Self>> {
-        Self::connect(client, session_id, waker, true)
+        Self::connect(
+            client,
+            session_id,
+            waker,
+            true,
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )
     }
 
     fn connect(
@@ -3806,6 +4042,7 @@ impl TerminalMirror {
         session_id: String,
         waker: Arc<dyn Fn() + Send + Sync>,
         coalesce_bursts: bool,
+        #[cfg(any(test, feature = "test-support"))] allow_shm_for_bench: bool,
     ) -> Result<Arc<Self>> {
         crate::vt::init_sys();
         let attachment = if coalesce_bursts {
@@ -3843,6 +4080,8 @@ impl TerminalMirror {
             session_id: session_id.clone(),
             subscriber_id: AtomicU64::new(attachment.subscriber_id),
             is_remote: coalesce_bursts,
+            attach_epoch: AtomicU64::new(1),
+            resize_epoch: AtomicU64::new(1),
             visibility_sync: Mutex::new(()),
             reported_visible: AtomicBool::new(false),
             graphics_observer: Mutex::new(None),
@@ -3881,6 +4120,8 @@ impl TerminalMirror {
                         initial_cell_size,
                         DEFAULT_SCROLLBACK_LINES,
                         enable_graphics,
+                        #[cfg(any(test, feature = "test-support"))]
+                        allow_shm_for_bench,
                         palette::RUNNER,
                         CursorShape::Block,
                         true,
@@ -3938,6 +4179,8 @@ impl TerminalMirror {
                         graphics_sync_seq: 0,
                         last_notified_graphics: None,
                         handoff_resync_needed: false,
+                        #[cfg(any(test, feature = "test-support"))]
+                        allow_shm_for_bench,
                     })
                 })();
                 let mut actor = match init {
@@ -4018,8 +4261,68 @@ impl TerminalMirror {
         self.shared.mirror_id
     }
 
+    pub fn is_remote(&self) -> bool {
+        self.shared.is_remote
+    }
+
+    pub fn attach_epoch(&self) -> u64 {
+        self.shared.attach_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn resize_epoch(&self) -> u64 {
+        self.shared.resize_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn wake_viewers_now(&self) -> bool {
+        if self.shared.sync_open.load(Ordering::Acquire)
+            || self.shared.viewers.load(Ordering::Acquire) == 0
+        {
+            return false;
+        }
+        (self.shared.waker)();
+        true
+    }
+
+    pub fn viewer_count(&self) -> usize {
+        self.shared.viewers.load(Ordering::Acquire)
+    }
+
+    pub fn is_sync_open(&self) -> bool {
+        self.shared.sync_open.load(Ordering::Acquire)
+    }
+
+    pub fn sgr_pixels(&self) -> bool {
+        self.mode().contains(TerminalModeFlags::SGR_PIXELS_MOUSE)
+    }
+
+    pub fn live_image_keys(&self) -> Vec<(u32, u64)> {
+        let (tx, rx) = mpsc::channel();
+        if self
+            .cmd_tx
+            .send(MirrorCommand::LiveImageKeys { reply: tx })
+            .is_err()
+        {
+            return Vec::new();
+        }
+        rx.recv().unwrap_or_default()
+    }
+
     pub fn set_graphics_observer(&self, observer: Option<Arc<dyn MirrorGraphicsObserver>>) {
-        *self.shared.graphics_observer.lock().unwrap() = observer;
+        let mut slot = self.shared.graphics_observer.lock().unwrap();
+        let unchanged = match (slot.as_ref(), observer.as_ref()) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if unchanged {
+            return;
+        }
+        let should_sync = observer.is_some();
+        *slot = observer;
+        drop(slot);
+        if should_sync {
+            let _ = self.cmd_tx.send(MirrorCommand::SyncGraphicsObserver);
+        }
     }
 
     pub fn kitty_image_pixels(&self, image_id: u32) -> Option<KittyImagePixels> {
@@ -4027,6 +4330,22 @@ impl TerminalMirror {
         self.cmd_tx
             .send(MirrorCommand::KittyImagePixels {
                 image_id,
+                reply: tx,
+            })
+            .ok()?;
+        rx.recv().ok().flatten()
+    }
+
+    pub fn kitty_image_pixels_if_generation(
+        &self,
+        image_id: u32,
+        generation: u64,
+    ) -> Option<KittyImagePixels> {
+        let (tx, rx) = mpsc::channel();
+        self.cmd_tx
+            .send(MirrorCommand::KittyImagePixelsIfGeneration {
+                image_id,
+                generation,
                 reply: tx,
             })
             .ok()?;
@@ -4107,6 +4426,12 @@ impl TerminalMirror {
         if self.shared.viewport_dirty.load(Ordering::Acquire) {
             self.sync_viewport();
         }
+        Arc::clone(&*self.shared.published.lock().unwrap())
+    }
+
+    /// Strictly non-blocking read of the currently published `ViewportSnapshot`,
+    /// never triggering a synchronous `sync_viewport()` actor round-trip.
+    pub fn published_viewport_snapshot(&self) -> Arc<ViewportSnapshot> {
         Arc::clone(&*self.shared.published.lock().unwrap())
     }
 
@@ -4997,6 +5322,7 @@ pub struct TerminalBridge {
     client: DaemonClient,
     sessions: Mutex<HashMap<String, Arc<TerminalMirror>>>,
     palette: Mutex<Option<palette::TerminalPalette>>,
+    graphics_observer: Mutex<Option<Arc<dyn MirrorGraphicsObserver>>>,
     waker: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
@@ -5013,11 +5339,20 @@ impl TerminalBridge {
             client,
             sessions: Mutex::default(),
             palette: Mutex::default(),
+            graphics_observer: Mutex::default(),
             waker,
         });
         let observer: Arc<dyn runner_core::protocol::terminal::TerminalLifecycle> = bridge.clone();
         bridge.client.observe_terminals(Arc::downgrade(&observer));
         Ok(bridge)
+    }
+
+    pub fn set_graphics_observer(&self, observer: Arc<dyn MirrorGraphicsObserver>) {
+        *self.graphics_observer.lock().unwrap() = Some(Arc::clone(&observer));
+        let mirrors: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
+        for mirror in mirrors {
+            mirror.set_graphics_observer(Some(Arc::clone(&observer)));
+        }
     }
 
     pub fn attach(&self, session_id: &str) -> Result<Arc<TerminalMirror>> {
@@ -5032,6 +5367,10 @@ impl TerminalBridge {
             session_id.to_owned(),
             Arc::new(move || wake(&id)),
         )?;
+        let observer = self.graphics_observer.lock().unwrap().clone();
+        if let Some(observer) = observer {
+            mirror.set_graphics_observer(Some(observer));
+        }
         mirror.set_palette(self.palette.lock().unwrap().unwrap_or(palette::RUNNER));
         sessions.insert(session_id.to_owned(), Arc::clone(&mirror));
         Ok(mirror)
@@ -5187,10 +5526,6 @@ impl TerminalMirror {
 
     pub fn sync_state(&self) -> (Option<Instant>, usize, bool) {
         *self.shared.sync_snapshot.lock().unwrap()
-    }
-
-    pub fn viewer_count(&self) -> usize {
-        self.shared.viewers.load(Ordering::Acquire)
     }
 
     #[cfg(test)]

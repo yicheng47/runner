@@ -583,6 +583,63 @@ pub fn write_shm_object(pixels: &[u8]) -> io::Result<String> {
     Ok(name)
 }
 
+#[cfg(all(unix, any(test, feature = "test-support")))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProcessMetrics {
+    pub cpu_ms: f64,
+    pub max_rss_bytes: u64,
+    pub phys_footprint_bytes: Option<u64>,
+    pub disk_bytes_written: Option<u64>,
+}
+
+#[cfg(all(unix, any(test, feature = "test-support")))]
+pub fn current_process_metrics() -> ProcessMetrics {
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    let (cpu_ms, max_rss_bytes) = if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0
+    {
+        let user_ms =
+            usage.ru_utime.tv_sec as f64 * 1_000.0 + usage.ru_utime.tv_usec as f64 / 1_000.0;
+        let sys_ms =
+            usage.ru_stime.tv_sec as f64 * 1_000.0 + usage.ru_stime.tv_usec as f64 / 1_000.0;
+        #[cfg(target_os = "macos")]
+        let rss_bytes = usage.ru_maxrss.max(0) as u64;
+        #[cfg(not(target_os = "macos"))]
+        let rss_bytes = usage.ru_maxrss.max(0) as u64 * 1024;
+        (user_ms + sys_ms, rss_bytes)
+    } else {
+        (0.0, 0)
+    };
+
+    #[cfg(target_os = "macos")]
+    let (phys_footprint_bytes, disk_bytes_written) = {
+        let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::proc_pid_rusage(
+                libc::getpid(),
+                libc::RUSAGE_INFO_V4,
+                (&mut info as *mut libc::rusage_info_v4).cast::<libc::rusage_info_t>(),
+            )
+        };
+        if rc == 0 {
+            (
+                Some(info.ri_phys_footprint),
+                Some(info.ri_diskio_byteswritten),
+            )
+        } else {
+            (None, None)
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (phys_footprint_bytes, disk_bytes_written) = (None, None);
+
+    ProcessMetrics {
+        cpu_ms,
+        max_rss_bytes,
+        phys_footprint_bytes,
+        disk_bytes_written,
+    }
+}
+
 #[cfg(unix)]
 pub fn unlink_shm_object(name: &str) {
     if let Ok(c_name) = std::ffi::CString::new(name) {

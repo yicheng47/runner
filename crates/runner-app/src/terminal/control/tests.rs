@@ -338,7 +338,12 @@ pub(crate) fn attached<T: 'static>(
 ) -> AttachedChat {
     let interaction = cx.new(|_| super::super::TerminalInteraction::new(terminal.clone()));
     interaction.update(cx, |interaction, _| {
-        interaction.pane_size = Some(runner_app::terminal_resize::TerminalGridSize { cols, rows })
+        interaction.pane_size = Some(runner_app::terminal_resize::TerminalGridSize {
+            cols,
+            rows,
+            cell_width: 0,
+            cell_height: 0,
+        })
     });
     let input = cx.new(|_| TerminalInput::new(terminal.clone()));
     let focus = cx.focus_handle();

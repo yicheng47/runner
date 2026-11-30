@@ -197,8 +197,13 @@ impl SessionManager {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn subscriber_visibilities(&self, session_id: &str) -> Vec<bool> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_kitty_relay_store_for_bench(&self, store: Arc<runner_terminal::kitty::RelayStore>) {
+        *self.kitty_relay_store.lock().unwrap() = Some(store);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn subscriber_visibilities(&self, session_id: &str) -> Vec<bool> {
         self.session_state(session_id)
             .map(|state| {
                 state
