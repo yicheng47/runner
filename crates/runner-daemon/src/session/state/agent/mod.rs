@@ -89,6 +89,18 @@ pub enum AgentEvent {
     ProgramWaitOverlay {
         active: bool,
     },
+    /// pi subagent activity reported by Runner's pi extension (`subagents:started` /
+    /// `subagents:completed` / `subagents:failed` via `pi.events`). Background
+    /// subagents run in-process while the parent run has settled, so pi's OSC 7501
+    /// root record sits at done/idle and never reports them (pi emits no child
+    /// records). While any subagent is active the session counts as Working,
+    /// without arming hook status authority.
+    ProgramSubagentStarted {
+        id: String,
+    },
+    ProgramSubagentFinished {
+        id: String,
+    },
     /// Identity-hook watcher is unavailable or failed on a runtime whose
     /// primary status comes from OSC 7501; lets startup fall back to output
     /// settle when no OSC 7501 arrives without invalidating live OSC 7501.
@@ -334,6 +346,8 @@ impl AgentModel {
             | AgentEvent::ProgramSessionOutcome { .. }
             | AgentEvent::ProgramSessionFinished { .. }
             | AgentEvent::ProgramWaitOverlay { .. }
+            | AgentEvent::ProgramSubagentStarted { .. }
+            | AgentEvent::ProgramSubagentFinished { .. }
             | AgentEvent::ProgramIdentityUnavailable
             | AgentEvent::ProgramOutcomeUnavailable => return false,
             AgentEvent::StartupReady => {

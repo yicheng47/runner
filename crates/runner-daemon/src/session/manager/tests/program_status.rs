@@ -2021,6 +2021,133 @@ fn pi_custom_prompt_overlay_holds_and_releases_mission_delivery_with_dedup_and_s
 }
 
 #[test]
+fn pi_subagents_keep_session_working_after_parent_run_settles() {
+    use crate::session::state::agent::AgentEvent as A;
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = crate::test_support::test_core_with_runtime(fake_runtime());
+    let events: Arc<dyn SessionEvents> = Arc::new(core.session_events());
+    let mut pi_role = role("pi", &[]);
+    pi_role.runtime = "pi".into();
+    pi_role.command = "fake".into();
+
+    let mut m = crate::session::manager::tests::mission();
+    m.crew_id = Some("c".into());
+    let slot_id = insert_crew_role(&core.db, &m.id, &pi_role.id);
+    let mut slot = crate::session::manager::tests::slot_for(&pi_role);
+    slot.id = slot_id;
+    slot.slot_handle = "pi".into();
+
+    let pending = core
+        .sessions
+        .register_mission_session(
+            &m,
+            &pi_role,
+            &slot,
+            dir.path(),
+            dir.path().join("events.ndjson"),
+            Arc::clone(&core.db),
+            None,
+            None,
+            None,
+            "goal",
+        )
+        .unwrap();
+    let id = pending.session_id.clone();
+    core.sessions
+        .complete_mission_session_spawn(
+            pending,
+            Arc::clone(&events),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+    let terminal = core
+        .sessions
+        .create_terminal(&id, 80, 24, &core.db, &events)
+        .unwrap();
+    core.sessions
+        .session_state(&id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .terminal = Some(terminal);
+
+    let ingest = |seq: &str| {
+        core.sessions.ingest_output_chunk(
+            &id,
+            Some(&m.id),
+            format!("\x1b]7501;{seq}\x1b\\").as_bytes(),
+            events.as_ref(),
+        );
+    };
+    let activity = || core.sessions.agent_status(&id).observation.activity;
+
+    // Parent run works, then settles: idle.
+    ingest("state=working:app=pi");
+    assert_eq!(activity(), Activity::Working);
+    ingest("state=done:app=pi");
+    assert_eq!(activity(), Activity::Idle);
+
+    // A background subagent starts after the parent settled: Working again.
+    core.sessions.publish_agent_event(
+        &id,
+        A::ProgramSubagentStarted { id: "sub-1".into() },
+        events.as_ref(),
+    );
+    assert_eq!(activity(), Activity::Working);
+
+    // A second subagent starts; a root done report must not clear Working.
+    core.sessions.publish_agent_event(
+        &id,
+        A::ProgramSubagentStarted { id: "sub-2".into() },
+        events.as_ref(),
+    );
+    ingest("state=done:app=pi");
+    assert_eq!(activity(), Activity::Working);
+
+    // One finishes: still Working; a duplicate finish is a no-op.
+    core.sessions.publish_agent_event(
+        &id,
+        A::ProgramSubagentFinished { id: "sub-1".into() },
+        events.as_ref(),
+    );
+    assert_eq!(activity(), Activity::Working);
+    core.sessions.publish_agent_event(
+        &id,
+        A::ProgramSubagentFinished { id: "sub-1".into() },
+        events.as_ref(),
+    );
+    assert_eq!(activity(), Activity::Working);
+
+    // Last one finishes: back to Idle.
+    core.sessions.publish_agent_event(
+        &id,
+        A::ProgramSubagentFinished { id: "sub-2".into() },
+        events.as_ref(),
+    );
+    assert_eq!(activity(), Activity::Idle);
+
+    // A new parent turn still reports Working on its own, and its done keeps
+    // Working while a subagent is active.
+    ingest("state=working:app=pi");
+    core.sessions.publish_agent_event(
+        &id,
+        A::ProgramSubagentStarted { id: "sub-3".into() },
+        events.as_ref(),
+    );
+    ingest("state=done:app=pi");
+    assert_eq!(activity(), Activity::Working);
+    core.sessions.publish_agent_event(
+        &id,
+        A::ProgramSubagentFinished { id: "sub-3".into() },
+        events.as_ref(),
+    );
+    assert_eq!(activity(), Activity::Idle);
+
+    core.sessions.kill(&id).unwrap();
+}
+
+#[test]
 fn grok_and_opencode_osc7501_chats_and_missions_cover_waits_delivery_outcomes_cancel_children_legacy_switch_and_fallback(
 ) {
     use crate::session::state::agent::{AgentEvent as A, ProgramOutcomePolicy};

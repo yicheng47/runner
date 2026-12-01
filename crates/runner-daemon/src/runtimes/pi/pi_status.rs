@@ -192,6 +192,27 @@ export default async function (pi) {
     if (ctx.mode !== "tui") return;
     return append(event, { reason: event.reason });
   });
+
+  // pi-subagents lifecycle events (pi.events bus): background subagents run
+  // in-process while the parent run has settled, so pi's OSC 7501 root record
+  // never reports them. Forward them so Runner can keep the session Working
+  // while any subagent runs (#1556). Guarded: pi.events and the extension
+  // itself may be absent on older pi versions.
+  if (typeof pi.events?.on === "function") {
+    const reportSubagent = (type) => (data) => {
+      try {
+        const id = data && typeof data.id === "string" ? data.id : null;
+        if (!id) return;
+        return append({ type }, { subagent_id: id });
+      } catch {}
+    };
+    const started = reportSubagent("subagents_started");
+    const finished = reportSubagent("subagents_finished");
+    pi.events.on("subagents:started", started);
+    pi.events.on("subagents:resumed", started);
+    pi.events.on("subagents:completed", finished);
+    pi.events.on("subagents:failed", finished);
+  }
 }
 "#;
 
@@ -224,6 +245,7 @@ struct StatusReport {
     reason: Option<String>,
     kind: Option<String>,
     pub(crate) session_id: Option<String>,
+    subagent_id: Option<String>,
     #[serde(alias = "transcript_path")]
     session_file: Option<PathBuf>,
     #[serde(alias = "prompt")]
@@ -297,6 +319,14 @@ impl PiParser {
                 Some(AgentEvent::ProgramWaitOverlay { active: false })
             }
             "session_shutdown" => Some(AgentEvent::ProgramWaitOverlay { active: false }),
+            "subagents_started" => {
+                let id = report.subagent_id.filter(|id| !id.is_empty())?;
+                Some(AgentEvent::ProgramSubagentStarted { id })
+            }
+            "subagents_finished" => {
+                let id = report.subagent_id.filter(|id| !id.is_empty())?;
+                Some(AgentEvent::ProgramSubagentFinished { id })
+            }
             _ => None,
         }
     }
@@ -512,6 +542,33 @@ mod tests {
             )),
             Some(AgentEvent::ProgramWaitOverlay { active: false })
         ));
+    }
+
+    #[test]
+    fn subagents_events_map_to_started_and_finished_by_id() {
+        let mut parser = PiParser::default();
+        assert!(matches!(
+            parser.hook(report(json!({
+                "hook_event_name": "subagents_started",
+                "subagent_id": "sub-1",
+            }))),
+            Some(AgentEvent::ProgramSubagentStarted { id }) if id == "sub-1"
+        ));
+        assert!(matches!(
+            parser.hook(report(json!({
+                "hook_event_name": "subagents_finished",
+                "subagent_id": "sub-1",
+            }))),
+            Some(AgentEvent::ProgramSubagentFinished { id }) if id == "sub-1"
+        ));
+        for missing in [
+            json!({"hook_event_name": "subagents_started"}),
+            json!({"hook_event_name": "subagents_started", "subagent_id": ""}),
+            json!({"hook_event_name": "subagents_finished"}),
+            json!({"hook_event_name": "subagents_finished", "subagent_id": ""}),
+        ] {
+            assert!(parser.hook(report(missing)).is_none());
+        }
     }
 
     #[test]
@@ -1140,5 +1197,78 @@ await finish();
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    }
+
+    #[test]
+    fn embedded_extension_forwards_pi_subagent_events() {
+        if Command::new("node").arg("--version").output().is_err() {
+            eprintln!("skipping pi extension test: node is not on PATH");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("runner-status.mjs"),
+            extension_with_deadline(10_000),
+        )
+        .unwrap();
+        let package = root
+            .path()
+            .join("node_modules/@earendil-works/pi-coding-agent");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(
+            package.join("package.json"),
+            r#"{"name":"@earendil-works/pi-coding-agent","type":"module","exports":"./index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            package.join("index.js"),
+            "export const VERSION = '1.1.0';\n",
+        )
+        .unwrap();
+        let driver = root.path().join("driver.mjs");
+        fs::write(
+            &driver,
+            format!(
+                "{IPC_FIXTURE}{}",
+                r#"
+import extension from "./runner-status.mjs";
+const handlers = new Map();
+const eventHandlers = new Map();
+const pi = {
+  on(name, handler) { handlers.set(name, handler); },
+  events: { on(channel, handler) { eventHandlers.set(channel, handler); } },
+};
+await extension(pi);
+const fire = (channel, data) => eventHandlers.get(channel)(data);
+await fire("subagents:started", { id: "sub-1" });
+await fire("subagents:resumed", { id: "sub-2" });
+await fire("subagents:completed", { id: "sub-1" });
+await fire("subagents:failed", { id: "sub-2" });
+await fire("subagents:started", {});
+await fire("subagents:started", { id: 7 });
+await finish();
+"#
+            ),
+        )
+        .unwrap();
+        let capture = root.path().join("reports.json");
+        let output = Command::new("node")
+            .arg(&driver)
+            .current_dir(root.path())
+            .env("CAPTURE_REPORTS", &capture)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty() && output.stderr.is_empty());
+        let reports: Vec<Value> = serde_json::from_slice(&fs::read(&capture).unwrap()).unwrap();
+        assert_eq!(reports.len(), 4);
+        assert_eq!(reports[0]["hook_event_name"], "subagents_started");
+        assert_eq!(reports[0]["subagent_id"], "sub-1");
+        assert_eq!(reports[1]["hook_event_name"], "subagents_started");
+        assert_eq!(reports[1]["subagent_id"], "sub-2");
+        assert_eq!(reports[2]["hook_event_name"], "subagents_finished");
+        assert_eq!(reports[2]["subagent_id"], "sub-1");
+        assert_eq!(reports[3]["hook_event_name"], "subagents_finished");
+        assert_eq!(reports[3]["subagent_id"], "sub-2");
     }
 }

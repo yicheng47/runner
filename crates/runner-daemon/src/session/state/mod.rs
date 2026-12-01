@@ -364,6 +364,7 @@ pub(crate) struct SessionModel {
     program_cancelled_sessions: std::collections::BTreeSet<String>,
     program_pending_session_outcomes: std::collections::BTreeMap<String, PendingSessionOutcome>,
     program_active_children: std::collections::BTreeSet<String>,
+    program_active_subagents: std::collections::BTreeSet<String>,
     program_turn_sessions: std::collections::BTreeSet<String>,
     program_turn_started_at: Option<i64>,
     program_last_turn_idle_at: Option<i64>,
@@ -715,6 +716,7 @@ impl SessionModel {
                     self.program_cancelled_sessions.clear();
                     self.program_pending_session_outcomes.clear();
                     self.program_active_children.clear();
+                    self.program_active_subagents.clear();
                     self.program_turn_sessions.clear();
                     self.program_turn_started_at = None;
                     self.program_last_turn_idle_at = None;
@@ -896,6 +898,12 @@ impl SessionModel {
                 let mut observation = AgentObservation {
                     activity: if report_state == State::Working {
                         Activity::Working
+                    } else if matches!(report_state, State::Idle | State::Done)
+                        && !self.program_active_subagents.is_empty()
+                    {
+                        // Background pi subagents keep the session Working after the
+                        // parent run settles; pi reports no child records for them (#1556).
+                        Activity::Working
                     } else {
                         Activity::Idle
                     },
@@ -992,6 +1000,7 @@ impl SessionModel {
                 self.program_cancelled_sessions.clear();
                 self.program_pending_session_outcomes.clear();
                 self.program_active_children.clear();
+                self.program_active_subagents.clear();
                 self.program_turn_sessions.clear();
                 self.program_turn_started_at = None;
                 self.program_last_turn_idle_at = None;
@@ -1019,6 +1028,7 @@ impl SessionModel {
                 self.program_cancelled_sessions.clear();
                 self.program_pending_session_outcomes.clear();
                 self.program_active_children.clear();
+                self.program_active_subagents.clear();
                 self.program_turn_sessions.clear();
                 self.program_turn_started_at = None;
                 self.program_last_turn_idle_at = None;
@@ -1189,6 +1199,18 @@ impl SessionModel {
                 }
                 if let agent::AgentEvent::ProgramWaitOverlay { active } = event {
                     return self.apply_program_wait_overlay(active, live, now);
+                }
+                if let agent::AgentEvent::ProgramSubagentStarted { id } = &event {
+                    if !self.program_active_subagents.insert(id.clone()) {
+                        return effects;
+                    }
+                    return self.apply_program_subagents(live, now);
+                }
+                if let agent::AgentEvent::ProgramSubagentFinished { id } = &event {
+                    if !self.program_active_subagents.remove(id.as_str()) {
+                        return effects;
+                    }
+                    return self.apply_program_subagents(live, now);
                 }
                 if let agent::AgentEvent::ProgramSessionOutcome {
                     outcome,
@@ -1434,6 +1456,7 @@ impl SessionModel {
                 self.program_cancelled_sessions.clear();
                 self.program_pending_session_outcomes.clear();
                 self.program_active_children.clear();
+                self.program_active_subagents.clear();
                 self.program_turn_sessions.clear();
                 self.program_turn_started_at = None;
                 self.program_last_turn_idle_at = None;
@@ -1682,6 +1705,7 @@ impl SessionModel {
                 self.program_cancelled_sessions.clear();
                 self.program_pending_session_outcomes.clear();
                 self.program_active_children.clear();
+                self.program_active_subagents.clear();
                 self.program_turn_sessions.clear();
                 self.program_turn_started_at = None;
                 self.program_last_turn_idle_at = None;
@@ -1751,6 +1775,43 @@ impl SessionModel {
                 Some(SessionActivityState::Idle) => Activity::Idle,
                 None => Activity::Unavailable,
             };
+        }
+        let completion_armed = self.completion_armed;
+        let mut effects = self.publish_snapshot(observation, live, now);
+        self.completion_armed = completion_armed;
+        effects.publication = effects
+            .publication
+            .map(|(state, _)| (state, StatusSource::ProgramStatus));
+        effects
+    }
+
+    /// Re-derive Working from active pi subagents without touching waits or the
+    /// parent turn: while any subagent runs the session stays Working even though
+    /// pi's OSC 7501 root record reports done/idle after the parent run settles.
+    /// When the last subagent finishes, activity falls back to Idle unless the
+    /// parent is in a turn or a native wait is open (a later root report
+    /// recomputes it then). A wait still outranks Working for display.
+    fn apply_program_subagents(&mut self, live: bool, now: Now) -> Effects {
+        if !self.program_status_authority
+            || self.hook_status_armed
+            || matches!(self.status.lifecycle, Lifecycle::Stopped | Lifecycle::Error)
+        {
+            return Effects::default();
+        }
+        let mut observation = self.status.observation.clone();
+        if !self.program_active_subagents.is_empty() {
+            if observation.activity == Activity::Working {
+                return Effects::default();
+            }
+            observation.activity = Activity::Working;
+        } else if observation.activity == Activity::Working
+            && !self.program_turn.native_working
+            && self.program_status_wait.is_none()
+            && observation.program_status.is_some()
+        {
+            observation.activity = Activity::Idle;
+        } else {
+            return Effects::default();
         }
         let completion_armed = self.completion_armed;
         let mut effects = self.publish_snapshot(observation, live, now);
