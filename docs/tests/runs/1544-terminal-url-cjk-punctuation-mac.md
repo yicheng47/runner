@@ -7,7 +7,7 @@
 - Tested 2026-11-30 on macOS 26.6.2 (25G83), arm64, with zsh 5.9. Runner, the development CLI and the daemon were 0.20.5. The build used Rust and Cargo 1.98.1 and Zig 0.17.0.
 - Built `fix/1544-terminal-url-cjk-punctuation` with `ZIG=/Users/jason/.local/share/zig/0.17.0/zig make run` under `script/qa-lock`, using the issue worktree's own `target/`. The worktree was clean before building. The empty tracked diff SHA-256 was `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`.
 - Launched `Runner QA1544.app` with a disposable profile under `/private/tmp/r1544.T0N3lF/h`. The app and CLI binaries matched the build byte for byte. `dev-status.json` records the private development endpoint and outside-mission CLI mode. The only session was the zsh terminal `01M8NWGKPAKA4WDHVR2905EA93`, which Runner opened in `/private/tmp/r1544.T0N3lF/shell` with 149 columns. No agent account was needed.
-- Exercised the URL hover and activation behavior from [TERM-LINK-01 and TERM-LINK-03](../regression/terminal.md) selected in the [mission brief](../../impls/briefs/1544-terminal-url-cjk-punctuation.md). Windows and Linux native testing was skipped in this macOS run. The coder tracks automated coverage and CI separately.
+- Exercised the URL hover and activation behavior from [TERM-LINK-01 and TERM-LINK-03](../regression/terminal.md) selected in the [mission brief](https://github.com/yicheng47/runner/blob/v0.21.0/docs/impls/briefs/1544-terminal-url-cjk-punctuation.md). Windows and Linux native testing was skipped in this macOS run. The coder tracks automated coverage and CI separately.
 
 ## Live results
 
