@@ -31,6 +31,7 @@ pub(super) struct RemotePane {
     pub(super) attachment: AttachedChat,
     control_failed: bool,
     pub(super) auto_taken: bool,
+    last_wake_label: Option<(String, Option<PathBuf>, runner_terminal::terminal::TerminalControl)>,
 }
 
 pub(crate) struct RemoteWindow {
@@ -375,7 +376,26 @@ impl RemoteClient {
         let usage = clients.read(cx).watch_usage(computer.id.clone(), false);
         let (wake, mut wakes) = futures::channel::mpsc::unbounded();
         cx.spawn(async move |weak, cx| {
+            use futures::FutureExt as _;
             while let Some(id) = wakes.next().await {
+                let mut changed = std::collections::BTreeSet::from([id]);
+                let delay = cx
+                    .background_executor()
+                    .timer(std::time::Duration::from_millis(4))
+                    .fuse();
+                futures::pin_mut!(delay);
+                loop {
+                    futures::select_biased! {
+                        _ = delay => break,
+                        next_id = wakes.next().fuse() => {
+                            if let Some(next_id) = next_id {
+                                changed.insert(next_id);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
                 if weak
                     .update(cx, |root, cx| {
                         if root
@@ -384,13 +404,28 @@ impl RemoteClient {
                             .as_ref()
                             .is_some_and(|remote| remote.epoch == epoch)
                         {
-                            root.app_store
-                                .read(cx)
-                                .terminal_updates
-                                .clone()
-                                .update(cx, |_, cx| cx.emit(id));
-                            root.remote_client.reconcile_auto_take(cx);
-                            cx.notify();
+                            let mut labels_changed = false;
+                            let updates = root.app_store.read(cx).terminal_updates.clone();
+                            for id in changed {
+                                if let Some(remote) = root.remote_client.workspace.as_mut() {
+                                    if let Some(pane) = remote.terminals.get_mut(&id) {
+                                        let label = (
+                                            pane.attachment.terminal.title(),
+                                            pane.attachment.terminal.live_cwd(),
+                                            pane.attachment.terminal.control(),
+                                        );
+                                        if pane.last_wake_label.as_ref() != Some(&label) {
+                                            pane.last_wake_label = Some(label);
+                                            labels_changed = true;
+                                        }
+                                    }
+                                }
+                                updates.update(cx, |_, cx| cx.emit(id));
+                            }
+                            if labels_changed {
+                                root.remote_client.reconcile_auto_take(cx);
+                                cx.notify();
+                            }
                         }
                     })
                     .is_err()

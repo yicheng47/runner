@@ -246,6 +246,7 @@ pub(crate) struct ClientState {
     connection_revisions: HashMap<String, u64>,
     loads: HashMap<String, LoadRevision>,
     reconcile_generation: u64,
+    state_revision: u64,
     pub(crate) connections: HashMap<String, Connection>,
     latencies: HashMap<String, u64>,
     slow_links: HashSet<String>,
@@ -347,6 +348,7 @@ impl ClientState {
             connection_revisions: HashMap::new(),
             loads: HashMap::new(),
             reconcile_generation: 0,
+            state_revision: 0,
             connections: HashMap::new(),
             latencies: HashMap::new(),
             slow_links: HashSet::new(),
@@ -446,7 +448,18 @@ impl ClientState {
             .get(computer)
             .is_some_and(|access| access.lacks("ping"))
     }
+    pub(crate) fn state_revision(&self) -> u64 {
+        self.state_revision
+    }
     pub(super) fn apply(&mut self, update: Update) {
+        let slow_before = matches!(&update, Update::Event(event) if event.name == "remote/latency")
+            .then(|| self.slow_links.clone());
+        self.apply_inner(update);
+        if slow_before.as_ref().map_or(true, |prev| prev != &self.slow_links) {
+            self.state_revision = self.state_revision.wrapping_add(1);
+        }
+    }
+    fn apply_inner(&mut self, update: Update) {
         match update {
             Update::UsageWatch(computer, popover, acquire) => {
                 self.update_usage_watch(computer, popover, acquire)

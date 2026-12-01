@@ -883,6 +883,7 @@ impl RemoteClient {
                     attachment,
                     control_failed: false,
                     auto_taken: false,
+                    last_wake_label: None,
                 };
                 remote.recovery.remove(id);
                 remote.terminals.insert(id.to_owned(), pane);

@@ -39,6 +39,7 @@ pub(crate) struct RemoteClient {
     app_store: Entity<AppStore>,
     root_focus: FocusHandle,
     usage_popover: Option<usage::UsageWatch>,
+    last_clients_revision: u64,
     _subscription: Subscription,
 }
 
@@ -50,7 +51,13 @@ impl RemoteClient {
         cx: &mut Context<NativeRoot>,
     ) -> Self {
         let clients = app_store.read(cx).remote_clients.clone();
+        let last_clients_revision = clients.read(cx).state_revision();
         let subscription = cx.observe_in(&clients, window, |root, clients, window, cx| {
+            let rev = clients.read(cx).state_revision();
+            if rev == root.remote_client.last_clients_revision {
+                return;
+            }
+            root.remote_client.last_clients_revision = rev;
             let forgotten = root.remote_client.workspace.as_ref().is_some_and(|remote| {
                 clients.read(cx).connection(&remote.computer.id) == Connection::Forgotten
             });
@@ -67,6 +74,7 @@ impl RemoteClient {
             usage_popover: None,
             app_store,
             root_focus,
+            last_clients_revision,
             _subscription: subscription,
         }
     }
