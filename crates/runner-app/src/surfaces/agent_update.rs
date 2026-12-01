@@ -211,15 +211,20 @@ fn exit_message(kind: runner_core::protocol::RuntimeTaskKind, exit_code: Option<
 
 /// A first guess at the terminal grid; the element resizes the PTY to the
 /// grid it actually lays out on first paint.
-fn initial_grid(style: &TerminalStyle) -> (u16, u16) {
+fn initial_grid(style: &TerminalStyle, scale_factor: f32) -> (u16, u16) {
     let cell_width = style.font_size * 0.6;
-    let line_height = style.row_height();
+    let line_height = style.raw_line_height();
     let width = (PANEL_WIDTH - 44. - 28.) * style.app_zoom;
     let height = (TERMINAL_HEIGHT - 24.) * style.app_zoom;
-    (
-        (width / cell_width).floor().max(20.) as u16,
-        (height / line_height).floor().max(5.) as u16,
+    crate::terminal::grid::measure_terminal_grid(
+        width,
+        height,
+        cell_width,
+        line_height,
+        scale_factor,
     )
+    .map(|grid| (grid.cols.max(20), grid.rows.max(5)))
+    .unwrap_or((20, 5))
 }
 
 struct UpdateTerminal {
@@ -301,7 +306,10 @@ impl AgentUpdateDialog {
             .as_ref()
             .map(|(client, _)| client.clone())
             .unwrap_or_else(|| self.app_store.read(cx).client.clone());
-        let size = initial_grid(&terminal_style_for(&self.app_store.read(cx).settings, cx));
+        let size = initial_grid(
+            &terminal_style_for(&self.app_store.read(cx).settings, cx),
+            window.scale_factor(),
+        );
         let (wake_tx, mut wake_rx) = futures::channel::mpsc::unbounded::<()>();
         let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let _ = wake_tx.unbounded_send(());

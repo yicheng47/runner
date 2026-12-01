@@ -240,12 +240,16 @@ impl MissionWorkspace {
             .max(160.);
         let font_size = self.settings(cx).terminal_font_size as f32 * self.settings(cx).app_zoom;
         let cell_width = font_size * 0.6;
-        let line_height =
-            crate::terminal::element::row_height(font_size, self.settings(cx).terminal_line_height);
-        (
-            (width / cell_width).floor().max(2.) as u16,
-            (height / line_height).floor().max(2.) as u16,
+        let line_height = font_size * self.settings(cx).terminal_line_height;
+        crate::terminal::grid::measure_terminal_grid(
+            width,
+            height,
+            cell_width,
+            line_height,
+            window.scale_factor(),
         )
+        .map(|grid| (grid.cols, grid.rows))
+        .unwrap_or((2, 2))
     }
 
     pub(crate) fn estimated_mission_terminal_size(&self, window: &Window, cx: &App) -> (u16, u16) {
@@ -293,12 +297,16 @@ impl MissionWorkspace {
             .max(80. * zoom);
         let font_size = self.settings(cx).terminal_font_size as f32 * self.settings(cx).app_zoom;
         let cell_width = font_size * 0.6;
-        let line_height =
-            crate::terminal::element::row_height(font_size, self.settings(cx).terminal_line_height);
-        (
-            (width / cell_width).floor().max(2.) as u16,
-            (height / line_height).floor().max(2.) as u16,
+        let line_height = font_size * self.settings(cx).terminal_line_height;
+        crate::terminal::grid::measure_terminal_grid(
+            width,
+            height,
+            cell_width,
+            line_height,
+            window.scale_factor(),
         )
+        .map(|grid| (grid.cols, grid.rows))
+        .unwrap_or((2, 2))
     }
 
     pub(crate) fn drawer_focused(&self, window: &Window, cx: &App) -> bool {

@@ -1,5 +1,7 @@
 use gpui::{fill, point, px, size, Bounds, ContentMask, Hsla, PathBuilder, Pixels, Point, Window};
 
+use super::grid::{sanitize_scale, CellRectDp};
+
 #[path = "glyph_data.rs"]
 mod data;
 
@@ -71,35 +73,11 @@ enum Glyph {
     Braille(u8),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Rect {
-    left: f32,
-    top: f32,
-    right: f32,
-    bottom: f32,
-}
-
-impl Rect {
-    fn width(self) -> f32 {
-        self.right - self.left
-    }
-
-    fn height(self) -> f32 {
-        self.bottom - self.top
-    }
-
-    fn to_bounds(self) -> Bounds<Pixels> {
-        Bounds::new(
-            point(px(self.left), px(self.top)),
-            size(px(self.width()), px(self.height())),
-        )
-    }
-}
-
 pub(crate) struct ProceduralCell {
     glyph: Glyph,
+    rect_dp: CellRectDp,
     bounds: Bounds<Pixels>,
-    cell_width: Pixels,
+    scale_factor: f32,
     foreground: Hsla,
     background: Hsla,
     font_size: Pixels,
@@ -108,16 +86,18 @@ pub(crate) struct ProceduralCell {
 impl ProceduralCell {
     pub(crate) fn new(
         character: char,
-        bounds: Bounds<Pixels>,
-        cell_width: Pixels,
+        rect_dp: CellRectDp,
+        scale_factor: f32,
         foreground: Hsla,
         background: Hsla,
         font_size: Pixels,
     ) -> Option<Self> {
+        let scale_factor = sanitize_scale(scale_factor);
         Some(Self {
             glyph: glyph(character)?,
-            bounds,
-            cell_width,
+            rect_dp,
+            bounds: rect_dp.to_bounds(scale_factor),
+            scale_factor,
             foreground,
             background,
             font_size,
@@ -128,7 +108,7 @@ impl ProceduralCell {
         if matches!(self.glyph, Glyph::Braille(0)) {
             return;
         }
-        let scale_factor = window.scale_factor();
+        let scale_factor = self.scale_factor;
         window.with_content_mask(
             Some(ContentMask {
                 bounds: self.bounds,
@@ -140,21 +120,10 @@ impl ProceduralCell {
                     }
                 }
                 Glyph::Braille(pattern) => {
-                    paint_braille(pattern, Rect::from(self.bounds), self.foreground, window)
+                    paint_braille(pattern, self.rect_dp, scale_factor, self.foreground, window)
                 }
             },
         );
-    }
-}
-
-impl From<Bounds<Pixels>> for Rect {
-    fn from(bounds: Bounds<Pixels>) -> Self {
-        Self {
-            left: f32::from(bounds.left()),
-            top: f32::from(bounds.top()),
-            right: f32::from(bounds.right()),
-            bottom: f32::from(bounds.bottom()),
-        }
     }
 }
 
@@ -168,39 +137,14 @@ fn glyph(character: char) -> Option<Glyph> {
     data::table_parts(character).map(Glyph::Parts)
 }
 
-pub(crate) fn snapped_cell_bounds(
-    terminal_bounds: Bounds<Pixels>,
-    cell_width: Pixels,
-    line_height: Pixels,
-    row: usize,
-    column: usize,
-    scale_factor: f32,
-) -> Bounds<Pixels> {
-    let origin_x = f32::from(terminal_bounds.left());
-    let origin_y = f32::from(terminal_bounds.top());
-    let cell_width = f32::from(cell_width);
-    let line_height = f32::from(line_height);
-    Rect {
-        left: snap(origin_x + cell_width * column as f32, scale_factor),
-        top: snap(origin_y + line_height * row as f32, scale_factor),
-        right: snap(origin_x + cell_width * (column + 1) as f32, scale_factor),
-        bottom: snap(origin_y + line_height * (row + 1) as f32, scale_factor),
-    }
-    .to_bounds()
-}
-
-fn snap(value: f32, scale_factor: f32) -> f32 {
-    (value * scale_factor).round() / scale_factor
-}
-
 fn paint_part(part: Part, cell: &ProceduralCell, scale_factor: f32, window: &mut Window) {
-    let cell_area = Rect::from(cell.bounds);
-    let cell_width = f32::from(cell.cell_width);
+    let cell_area = cell.rect_dp;
+    let cell_width_dp = cell.rect_dp.width();
     match part {
         Part::Octants(rects) => {
             for rect in rects {
                 window.paint_quad(fill(
-                    octant_bounds(cell_area, *rect, scale_factor).to_bounds(),
+                    octant_bounds(cell_area, *rect).to_bounds(scale_factor),
                     cell.foreground,
                 ));
             }
@@ -219,7 +163,7 @@ fn paint_part(part: Part, cell: &ProceduralCell, scale_factor: f32, window: &mut
                     Draw::Fill,
                     0.,
                     cell_area,
-                    cell_width,
+                    cell_width_dp,
                     0.,
                     0.,
                     false,
@@ -240,16 +184,16 @@ fn paint_part(part: Part, cell: &ProceduralCell, scale_factor: f32, window: &mut
         } => {
             let area = scale_area(cell_area, scale, f32::from(cell.font_size), scale_factor);
             let width = resolved_stroke_width(draw, stroke_width, cell.font_size);
-            let padding_unit = f32::from(cell.font_size) / 24.;
+            let padding_unit_dp = (f32::from(cell.font_size) / 24.) * scale_factor;
             paint_path(
                 data,
                 None,
                 draw,
                 width,
                 area,
-                cell_width,
-                left_padding * padding_unit,
-                right_padding * padding_unit,
+                cell_width_dp,
+                left_padding * padding_unit_dp,
+                right_padding * padding_unit_dp,
                 snap,
                 cell.foreground,
                 scale_factor,
@@ -272,7 +216,7 @@ fn paint_part(part: Part, cell: &ProceduralCell, scale_factor: f32, window: &mut
                 draw,
                 width,
                 area,
-                cell_width,
+                cell_width_dp,
                 0.,
                 0.,
                 true,
@@ -293,7 +237,7 @@ fn paint_part(part: Part, cell: &ProceduralCell, scale_factor: f32, window: &mut
                 draw,
                 width,
                 area,
-                cell_width,
+                cell_width_dp,
                 0.,
                 0.,
                 false,
@@ -315,44 +259,41 @@ fn resolved_stroke_width(draw: Draw, stroke_width: f32, font_size: Pixels) -> f3
     }
 }
 
-fn scale_area(cell: Rect, scale: Scale, font_size: f32, scale_factor: f32) -> Rect {
+fn scale_area(cell: CellRectDp, scale: Scale, font_size: f32, scale_factor: f32) -> CellRectDp {
     if scale == Scale::Cell {
         return cell;
     }
     // GPUI exposes the em advance and font size but not xterm's measured character line box, so
-    // CHAR shapes use the full cell width and a centered font-size-tall approximation.
-    let char_height = font_size.min(cell.height());
-    let center = (cell.top + cell.bottom) / 2.;
-    Rect {
+    // CHAR shapes use the full cell width and a floor-anchored font-size-tall integer dp box.
+    let cell_height_dp = cell.height();
+    let char_height_dp = ((font_size * scale_factor).round() as i32).clamp(0, cell_height_dp);
+    let top = cell.top + (cell_height_dp - char_height_dp) / 2;
+    CellRectDp {
         left: cell.left,
         right: cell.right,
-        top: snap(center - char_height / 2., scale_factor),
-        bottom: snap(center + char_height / 2., scale_factor),
+        top,
+        bottom: top + char_height_dp,
     }
 }
 
-fn octant_bounds(cell: Rect, octant: Octant, scale_factor: f32) -> Rect {
-    Rect {
-        left: snap(
-            cell.left + cell.width() * octant.x as f32 / 8.,
-            scale_factor,
-        ),
-        top: snap(
-            cell.top + cell.height() * octant.y as f32 / 8.,
-            scale_factor,
-        ),
-        right: snap(
-            cell.left + cell.width() * (octant.x + octant.width) as f32 / 8.,
-            scale_factor,
-        ),
-        bottom: snap(
-            cell.top + cell.height() * (octant.y + octant.height) as f32 / 8.,
-            scale_factor,
-        ),
+fn octant_bounds(cell: CellRectDp, octant: Octant) -> CellRectDp {
+    let w = cell.width();
+    let h = cell.height();
+    CellRectDp {
+        left: cell.left + (w * i32::from(octant.x)) / 8,
+        top: cell.top + (h * i32::from(octant.y)) / 8,
+        right: cell.left + (w * i32::from(octant.x + octant.width)) / 8,
+        bottom: cell.top + (h * i32::from(octant.y + octant.height)) / 8,
     }
 }
 
-fn paint_braille(pattern: u8, area: Rect, color: Hsla, window: &mut Window) {
+fn paint_braille(
+    pattern: u8,
+    area: CellRectDp,
+    scale_factor: f32,
+    color: Hsla,
+    window: &mut Window,
+) {
     const POSITIONS: [(u8, u8); 8] = [
         (1, 0),
         (1, 2),
@@ -363,16 +304,20 @@ fn paint_braille(pattern: u8, area: Rect, color: Hsla, window: &mut Window) {
         (1, 6),
         (5, 6),
     ];
-    let x_eighth = area.width() / 8.;
-    let padding_y = area.height() * 0.1;
-    let y_eighth = area.height() * 0.8 / 8.;
+    let left = area.left as f32 / scale_factor;
+    let top = area.top as f32 / scale_factor;
+    let width = area.width() as f32 / scale_factor;
+    let height = area.height() as f32 / scale_factor;
+    let x_eighth = width / 8.;
+    let padding_y = height * 0.1;
+    let y_eighth = height * 0.8 / 8.;
     let radius = x_eighth.min(y_eighth);
     for (bit, (x, y)) in POSITIONS.into_iter().enumerate() {
         if pattern & (1 << bit) == 0 {
             continue;
         }
-        let center_x = area.left + (x + 1) as f32 * x_eighth;
-        let center_y = area.top + padding_y + (y + 1) as f32 * y_eighth;
+        let center_x = left + (x + 1) as f32 * x_eighth;
+        let center_y = top + padding_y + (y + 1) as f32 * y_eighth;
         window.paint_quad(
             fill(
                 Bounds::new(
@@ -386,84 +331,78 @@ fn paint_braille(pattern: u8, area: Rect, color: Hsla, window: &mut Window) {
     }
 }
 
-fn snapped_stroke_device_pixels(stroke_width: f32, scale_factor: f32) -> f32 {
+fn snapped_stroke_device_pixels(stroke_width: f32, scale_factor: f32) -> i32 {
     if stroke_width <= 0. {
-        0.
+        0
     } else {
-        (stroke_width * scale_factor).round().max(1.)
+        (stroke_width * scale_factor).round().max(1.) as i32
     }
 }
 
 fn bounds_from_device_pixels(
-    left_dp: f32,
-    top_dp: f32,
-    right_dp: f32,
-    bottom_dp: f32,
+    left_dp: i32,
+    top_dp: i32,
+    right_dp: i32,
+    bottom_dp: i32,
     scale_factor: f32,
 ) -> Bounds<Pixels> {
-    Bounds::from_corners(
-        point(px(left_dp / scale_factor), px(top_dp / scale_factor)),
-        point(px(right_dp / scale_factor), px(bottom_dp / scale_factor)),
-    )
+    CellRectDp::new(left_dp, top_dp, right_dp, bottom_dp).to_bounds(scale_factor)
 }
 
 #[derive(Clone, Copy)]
 struct AxisBounds {
-    start_dp: f32,
-    end_dp: f32,
+    start_dp: i32,
+    end_dp: i32,
 }
 
 impl AxisBounds {
-    fn from_logical(start: f32, end: f32, scale_factor: f32) -> Self {
-        Self {
-            start_dp: (start * scale_factor).round(),
-            end_dp: (end * scale_factor).round(),
-        }
+    const fn new(start_dp: i32, end_dp: i32) -> Self {
+        Self { start_dp, end_dp }
     }
 
-    fn extent_dp(self) -> f32 {
+    const fn extent_dp(self) -> i32 {
         self.end_dp - self.start_dp
     }
 
-    fn stroke_span_dp(self, value: f32, stroke_dp: f32) -> (f32, f32) {
-        let anchor = (value * self.extent_dp()).floor();
-        let min_dp = self.start_dp + anchor - (stroke_dp / 2.).floor();
+    fn stroke_span_dp(self, value: f32, stroke_dp: i32) -> (i32, i32) {
+        let anchor = (value * self.extent_dp() as f32).floor() as i32;
+        let min_dp = self.start_dp + anchor - stroke_dp / 2;
         (min_dp, min_dp + stroke_dp)
     }
 
-    fn endpoint_dp(self, value: f32) -> f32 {
+    fn endpoint_dp(self, value: f32) -> i32 {
         if value == 0. {
             self.start_dp
         } else if value == 1. {
             self.end_dp
         } else {
-            let extent = self.extent_dp();
+            let extent = self.extent_dp() as f32;
             let raw = (value * extent).clamp(0., extent);
-            self.start_dp + raw.floor()
+            self.start_dp + raw.floor() as i32
         }
     }
 
-    fn snapped_center_dp(self, value: f32, stroke_dp: f32, clamp_to_cell: bool) -> f32 {
+    fn snapped_center_dp(self, value: f32, stroke_dp: i32, clamp_to_cell: bool) -> f32 {
         if value == 0. {
-            return self.start_dp;
+            return self.start_dp as f32;
         }
         if value == 1. {
-            return self.end_dp;
+            return self.end_dp as f32;
         }
-        let extent = self.extent_dp();
+        let extent = self.extent_dp() as f32;
         let raw = if clamp_to_cell {
             (value * extent).clamp(0., extent)
         } else {
             value * extent
         };
-        let center = if stroke_dp > 0. {
-            let min_rel = raw.floor() - (stroke_dp / 2.).floor();
-            self.start_dp + min_rel + stroke_dp / 2.
+        let center = if stroke_dp > 0 {
+            let min_rel = raw.floor() as i32 - stroke_dp / 2;
+            (self.start_dp + min_rel) as f32 + stroke_dp as f32 / 2.
         } else {
-            self.start_dp + raw.floor()
+            (self.start_dp + raw.floor() as i32) as f32
         };
         if clamp_to_cell {
-            center.clamp(self.start_dp, self.end_dp)
+            center.clamp(self.start_dp as f32, self.end_dp as f32)
         } else {
             center
         }
@@ -482,10 +421,10 @@ fn paint_path(
     dynamic: Option<(&'static str, &'static str)>,
     draw: Draw,
     stroke_width: f32,
-    area: Rect,
-    cell_width: f32,
-    left_padding: f32,
-    right_padding: f32,
+    area: CellRectDp,
+    cell_width_dp: i32,
+    left_padding_dp: f32,
+    right_padding_dp: f32,
     snap_coordinates: bool,
     color: Hsla,
     scale_factor: f32,
@@ -494,12 +433,12 @@ fn paint_path(
     let stroke_dp = if draw == Draw::Stroke {
         snapped_stroke_device_pixels(stroke_width, scale_factor)
     } else {
-        0.
+        0
     };
     let transform = PathTransform {
         area,
-        left_padding,
-        right_padding,
+        left_padding_dp,
+        right_padding_dp,
         snap_coordinates,
         clamp_snapped: dynamic.is_some(),
         stroke_dp,
@@ -510,7 +449,7 @@ fn paint_path(
             data,
             dynamic,
             area,
-            cell_width,
+            cell_width_dp,
             transform,
             stroke_dp,
             |bounds| window.paint_quad(fill(bounds, color)),
@@ -518,8 +457,8 @@ fn paint_path(
     {
         return;
     }
-    let builder_stroke_width = if snap_coordinates && stroke_dp > 0. {
-        stroke_dp / scale_factor
+    let builder_stroke_width = if snap_coordinates && stroke_dp > 0 {
+        stroke_dp as f32 / scale_factor
     } else {
         stroke_width
     };
@@ -528,7 +467,7 @@ fn paint_path(
         Draw::Stroke => PathBuilder::stroke(px(builder_stroke_width)),
     };
     let mut state = PathState::default();
-    for_each_resolved_token(data, dynamic, area, cell_width, |command, values| {
+    for_each_resolved_token(data, dynamic, area, cell_width_dp, |command, values| {
         emit_command(&mut builder, &mut state, command, values, transform);
     });
     if let Ok(path) = builder.build() {
@@ -539,18 +478,18 @@ fn paint_path(
 fn for_each_resolved_token(
     data: &'static str,
     dynamic: Option<(&'static str, &'static str)>,
-    area: Rect,
-    cell_width: f32,
+    area: CellRectDp,
+    cell_width_dp: i32,
     mut callback: impl FnMut(u8, &[f32]),
 ) {
     let mut base_tokens = data.split_ascii_whitespace();
     let mut x_tokens = dynamic.map(|(x, _)| x.split_ascii_whitespace());
     let mut y_tokens = dynamic.map(|(_, y)| y.split_ascii_whitespace());
     let xp = 0.15;
-    let yp = if area.height() == 0. {
+    let yp = if area.height() == 0 {
         0.
     } else {
-        0.15 * cell_width / area.height()
+        0.15 * cell_width_dp as f32 / area.height() as f32
     };
 
     for token in &mut base_tokens {
@@ -584,10 +523,10 @@ fn for_each_resolved_token(
 fn for_each_axis_aligned_stroke_quad(
     data: &'static str,
     dynamic: Option<(&'static str, &'static str)>,
-    area: Rect,
-    cell_width: f32,
+    area: CellRectDp,
+    cell_width_dp: i32,
     transform: PathTransform,
-    stroke_dp: f32,
+    stroke_dp: i32,
     mut emit: impl FnMut(Bounds<Pixels>),
 ) -> bool {
     let mut current = (0.0_f32, 0.0_f32);
@@ -596,7 +535,7 @@ fn for_each_axis_aligned_stroke_quad(
         data,
         dynamic,
         area,
-        cell_width,
+        cell_width_dp,
         |command, values| match command {
             b'M' => current = (values[0], values[1]),
             b'L' => {
@@ -612,7 +551,7 @@ fn for_each_axis_aligned_stroke_quad(
     if !valid {
         return false;
     }
-    if stroke_dp <= 0. {
+    if stroke_dp <= 0 {
         return true;
     }
 
@@ -624,7 +563,7 @@ fn for_each_axis_aligned_stroke_quad(
         data,
         dynamic,
         area,
-        cell_width,
+        cell_width_dp,
         |command, values| match command {
             b'M' => {
                 current = (values[0], values[1]);
@@ -682,7 +621,7 @@ fn emit_axis_step(
     last_direction: &mut Option<AxisDirection>,
     x_axis: AxisBounds,
     y_axis: AxisBounds,
-    stroke_dp: f32,
+    stroke_dp: i32,
     scale_factor: f32,
     emit: &mut impl FnMut(Bounds<Pixels>),
 ) {
@@ -719,7 +658,7 @@ fn miter_join_bounds(
     x_axis: AxisBounds,
     y_axis: AxisBounds,
     corner: (f32, f32),
-    stroke_dp: f32,
+    stroke_dp: i32,
     scale_factor: f32,
 ) -> Bounds<Pixels> {
     let (left_dp, right_dp) = x_axis.stroke_span_dp(corner.0, stroke_dp);
@@ -732,7 +671,7 @@ fn axis_segment_bounds(
     to: (f32, f32),
     x_axis: AxisBounds,
     y_axis: AxisBounds,
-    stroke_dp: f32,
+    stroke_dp: i32,
     scale_factor: f32,
 ) -> Bounds<Pixels> {
     if from.1 == to.1 {
@@ -777,26 +716,25 @@ fn parse_token(token: &str, values: &mut [f32; 7]) -> (u8, usize) {
 
 #[derive(Clone, Copy)]
 struct PathTransform {
-    area: Rect,
-    left_padding: f32,
-    right_padding: f32,
+    area: CellRectDp,
+    left_padding_dp: f32,
+    right_padding_dp: f32,
     snap_coordinates: bool,
     clamp_snapped: bool,
-    stroke_dp: f32,
+    stroke_dp: i32,
     scale_factor: f32,
 }
 
 impl PathTransform {
     fn x_axis(self) -> AxisBounds {
-        AxisBounds::from_logical(
-            self.area.left + self.left_padding,
-            self.area.right - self.right_padding,
-            self.scale_factor,
+        AxisBounds::new(
+            self.area.left + self.left_padding_dp.floor() as i32,
+            self.area.right - self.right_padding_dp.floor() as i32,
         )
     }
 
     fn y_axis(self) -> AxisBounds {
-        AxisBounds::from_logical(self.area.top, self.area.bottom, self.scale_factor)
+        AxisBounds::new(self.area.top, self.area.bottom)
     }
 
     fn x(self, value: f32) -> Pixels {
@@ -806,8 +744,14 @@ impl PathTransform {
                 .snapped_center_dp(value, self.stroke_dp, self.clamp_snapped)
                 / self.scale_factor);
         }
-        let width = self.area.width() - self.left_padding - self.right_padding;
-        px(self.area.left + self.left_padding + value * width)
+        if value == 0. && self.left_padding_dp == 0. {
+            return px(self.area.left as f32 / self.scale_factor);
+        }
+        if value == 1. && self.right_padding_dp == 0. {
+            return px(self.area.right as f32 / self.scale_factor);
+        }
+        let width_dp = self.area.width() as f32 - self.left_padding_dp - self.right_padding_dp;
+        px((self.area.left as f32 + self.left_padding_dp + value * width_dp) / self.scale_factor)
     }
 
     fn y(self, value: f32) -> Pixels {
@@ -817,7 +761,13 @@ impl PathTransform {
                 .snapped_center_dp(value, self.stroke_dp, self.clamp_snapped)
                 / self.scale_factor);
         }
-        px(self.area.top + value * self.area.height())
+        if value == 0. {
+            return px(self.area.top as f32 / self.scale_factor);
+        }
+        if value == 1. {
+            return px(self.area.bottom as f32 / self.scale_factor);
+        }
+        px((self.area.top as f32 + value * self.area.height() as f32) / self.scale_factor)
     }
 }
 
@@ -899,8 +849,8 @@ fn emit_command(
             let to = xy(values[5], values[6]);
             builder.arc_to(
                 point(
-                    px(values[0] * transform.area.width()),
-                    px(values[1] * transform.area.height()),
+                    px(values[0] * transform.area.width() as f32 / transform.scale_factor),
+                    px(values[1] * transform.area.height() as f32 / transform.scale_factor),
                 ),
                 px(values[2]),
                 values[3] != 0.,
@@ -917,10 +867,30 @@ fn emit_command(
 
 #[cfg(test)]
 mod tests {
+    use super::super::grid::{round_half_toward_zero, DeviceGrid};
     use super::*;
 
     fn test_bounds(left: f32, top: f32, width: f32, height: f32) -> Bounds<Pixels> {
         Bounds::new(point(px(left), px(top)), size(px(width), px(height)))
+    }
+
+    fn test_cell_dp(
+        terminal_bounds: Bounds<Pixels>,
+        cell_width: f32,
+        line_height: f32,
+        row: usize,
+        col: usize,
+        scale_factor: f32,
+    ) -> CellRectDp {
+        let grid = DeviceGrid::from_bounds(
+            terminal_bounds,
+            cell_width,
+            line_height,
+            scale_factor,
+            80,
+            60,
+        );
+        grid.cell_rect_dp(row, col)
     }
 
     #[test]
@@ -1010,7 +980,7 @@ mod tests {
     /// Mirrors GPUI's `round_half_toward_zero` / `Window::snap_bounds` so tests
     /// assert the exact physical device pixels painted for every quad.
     fn gpui_round_half_toward_zero(value: f32) -> f32 {
-        (value.abs() - 0.5).ceil().copysign(value)
+        round_half_toward_zero(value)
     }
 
     fn gpui_snap_bounds(bounds: Bounds<Pixels>, scale_factor: f32) -> DeviceRect {
@@ -1029,15 +999,14 @@ mod tests {
 
     fn collect_axis_quads(
         character: char,
-        cell: Bounds<Pixels>,
-        cell_width: f32,
+        cell_area: CellRectDp,
         font_size: f32,
         scale_factor: f32,
     ) -> Vec<DeviceRect> {
         let Some(Glyph::Parts(parts)) = glyph(character) else {
             panic!("missing procedural glyph U+{:04X}", character as u32);
         };
-        let cell_area = Rect::from(cell);
+        let cell_width_dp = cell_area.width();
         let mut quads = Vec::new();
         for part in parts {
             match *part {
@@ -1054,11 +1023,11 @@ mod tests {
                     let area = scale_area(cell_area, scale, font_size, scale_factor);
                     let width = resolved_stroke_width(draw, stroke_width, px(font_size));
                     let stroke_dp = snapped_stroke_device_pixels(width, scale_factor);
-                    let padding_unit = font_size / 24.;
+                    let padding_unit_dp = (font_size / 24.) * scale_factor;
                     let transform = PathTransform {
                         area,
-                        left_padding: left_padding * padding_unit,
-                        right_padding: right_padding * padding_unit,
+                        left_padding_dp: left_padding * padding_unit_dp,
+                        right_padding_dp: right_padding * padding_unit_dp,
                         snap_coordinates: snap,
                         clamp_snapped: false,
                         stroke_dp,
@@ -1069,7 +1038,7 @@ mod tests {
                             data,
                             None,
                             area,
-                            cell_width,
+                            cell_width_dp,
                             transform,
                             stroke_dp,
                             |bounds| quads.push(gpui_snap_bounds(bounds, scale_factor)),
@@ -1092,8 +1061,8 @@ mod tests {
                     let stroke_dp = snapped_stroke_device_pixels(width, scale_factor);
                     let transform = PathTransform {
                         area,
-                        left_padding: 0.,
-                        right_padding: 0.,
+                        left_padding_dp: 0.,
+                        right_padding_dp: 0.,
                         snap_coordinates: true,
                         clamp_snapped: true,
                         stroke_dp,
@@ -1104,7 +1073,7 @@ mod tests {
                             base,
                             Some((x, y)),
                             area,
-                            cell_width,
+                            cell_width_dp,
                             transform,
                             stroke_dp,
                             |bounds| quads.push(gpui_snap_bounds(bounds, scale_factor)),
@@ -1129,8 +1098,8 @@ mod tests {
             (2.0, 2, 6),
         ] {
             let terminal = test_bounds(0.3, 0.2, 400., 300.);
-            let cell = snapped_cell_bounds(terminal, px(9.73), px(21.4), 2, 3, scale_factor);
-            let cell_dp = gpui_snap_bounds(cell, scale_factor);
+            let cell = test_cell_dp(terminal, 9.73, 21.4, 2, 3, scale_factor);
+            let cell_dp = gpui_snap_bounds(cell.to_bounds(scale_factor), scale_factor);
             for (character, expected_thickness) in [
                 ('┌', expected_light),
                 ('┐', expected_light),
@@ -1141,7 +1110,7 @@ mod tests {
                 ('┗', expected_heavy),
                 ('┛', expected_heavy),
             ] {
-                let quads = collect_axis_quads(character, cell, 9.73, 14., scale_factor);
+                let quads = collect_axis_quads(character, cell, 14., scale_factor);
                 // Vertical segment + miter square + horizontal segment.
                 assert_eq!(
                     quads.len(),
@@ -1214,16 +1183,10 @@ mod tests {
                             39 => right_ch,
                             _ => mid_ch,
                         };
-                        let cell = snapped_cell_bounds(
-                            terminal,
-                            px(cell_width),
-                            px(line_height),
-                            3,
-                            col,
-                            scale_factor,
-                        );
-                        let cell_dp = gpui_snap_bounds(cell, scale_factor);
-                        let quads = collect_axis_quads(ch, cell, cell_width, 14., scale_factor);
+                        let cell =
+                            test_cell_dp(terminal, cell_width, line_height, 3, col, scale_factor);
+                        let cell_dp = gpui_snap_bounds(cell.to_bounds(scale_factor), scale_factor);
+                        let quads = collect_axis_quads(ch, cell, 14., scale_factor);
 
                         let mut left_edges: Vec<(i32, i32, i32)> = quads
                             .iter()
@@ -1289,16 +1252,10 @@ mod tests {
                             39 => bot_ch,
                             _ => mid_ch,
                         };
-                        let cell = snapped_cell_bounds(
-                            terminal,
-                            px(cell_width),
-                            px(line_height),
-                            row,
-                            5,
-                            scale_factor,
-                        );
-                        let cell_dp = gpui_snap_bounds(cell, scale_factor);
-                        let quads = collect_axis_quads(ch, cell, cell_width, 14., scale_factor);
+                        let cell =
+                            test_cell_dp(terminal, cell_width, line_height, row, 5, scale_factor);
+                        let cell_dp = gpui_snap_bounds(cell.to_bounds(scale_factor), scale_factor);
+                        let quads = collect_axis_quads(ch, cell, 14., scale_factor);
 
                         let mut top_edges: Vec<(i32, i32, i32)> = quads
                             .iter()
@@ -1356,10 +1313,10 @@ mod tests {
         for scale_factor in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
             let terminal = test_bounds(0.3, 0.2, 400., 300.);
             for col in 0..10 {
-                let cell = snapped_cell_bounds(terminal, px(9.73), px(21.4), 2, col, scale_factor);
-                let cell_dp = gpui_snap_bounds(cell, scale_factor);
+                let cell = test_cell_dp(terminal, 9.73, 21.4, 2, col, scale_factor);
+                let cell_dp = gpui_snap_bounds(cell.to_bounds(scale_factor), scale_factor);
                 for ch in ['╼', '╾'] {
-                    let mut quads = collect_axis_quads(ch, cell, 9.73, 14., scale_factor);
+                    let mut quads = collect_axis_quads(ch, cell, 14., scale_factor);
                     assert_eq!(quads.len(), 2);
                     quads.sort_by_key(|q| q.left);
                     assert_eq!(quads[0].left, cell_dp.left);
@@ -1370,7 +1327,7 @@ mod tests {
                     );
                 }
                 for ch in ['╽', '╿'] {
-                    let mut quads = collect_axis_quads(ch, cell, 9.73, 14., scale_factor);
+                    let mut quads = collect_axis_quads(ch, cell, 14., scale_factor);
                     assert_eq!(quads.len(), 2);
                     quads.sort_by_key(|q| q.top);
                     assert_eq!(quads[0].top, cell_dp.top);
@@ -1388,12 +1345,12 @@ mod tests {
     fn rounded_corners_match_adjacent_straight_strokes_at_every_scale() {
         for scale_factor in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
             let terminal = test_bounds(0.3, 0.2, 400., 300.);
-            let cell = snapped_cell_bounds(terminal, px(9.73), px(21.4), 2, 3, scale_factor);
-            let right_cell = snapped_cell_bounds(terminal, px(9.73), px(21.4), 2, 4, scale_factor);
-            let below_cell = snapped_cell_bounds(terminal, px(9.73), px(21.4), 3, 3, scale_factor);
+            let cell = test_cell_dp(terminal, 9.73, 21.4, 2, 3, scale_factor);
+            let right_cell = test_cell_dp(terminal, 9.73, 21.4, 2, 4, scale_factor);
+            let below_cell = test_cell_dp(terminal, 9.73, 21.4, 3, 3, scale_factor);
 
-            let right_rule = collect_axis_quads('─', right_cell, 9.73, 14., scale_factor)[0];
-            let below_rule = collect_axis_quads('│', below_cell, 9.73, 14., scale_factor)[0];
+            let right_rule = collect_axis_quads('─', right_cell, 14., scale_factor)[0];
+            let below_rule = collect_axis_quads('│', below_cell, 14., scale_factor)[0];
 
             let Some(Glyph::Parts(
                 &[Part::DynamicPath {
@@ -1408,13 +1365,13 @@ mod tests {
             else {
                 panic!("missing rounded corner glyph");
             };
-            let area = scale_area(Rect::from(cell), scale, 14., scale_factor);
+            let area = scale_area(cell, scale, 14., scale_factor);
             let width = resolved_stroke_width(draw, stroke_width, px(14.));
             let stroke_dp = snapped_stroke_device_pixels(width, scale_factor);
             let transform = PathTransform {
                 area,
-                left_padding: 0.,
-                right_padding: 0.,
+                left_padding_dp: 0.,
+                right_padding_dp: 0.,
                 snap_coordinates: true,
                 clamp_snapped: true,
                 stroke_dp,
@@ -1422,12 +1379,8 @@ mod tests {
             };
 
             let mut points = Vec::new();
-            for_each_resolved_token(
-                base,
-                Some((x, y)),
-                area,
-                9.73,
-                |command, values| match command {
+            for_each_resolved_token(base, Some((x, y)), area, cell.width(), |command, values| {
+                match command {
                     b'M' | b'L' => points.push((
                         f32::from(transform.x(values[0])) * scale_factor,
                         f32::from(transform.y(values[1])) * scale_factor,
@@ -1437,12 +1390,12 @@ mod tests {
                         f32::from(transform.y(values[5])) * scale_factor,
                     )),
                     _ => {}
-                },
-            );
+                }
+            });
 
             let start = *points.first().unwrap();
             let end = *points.last().unwrap();
-            let half = stroke_dp / 2.;
+            let half = stroke_dp as f32 / 2.;
             // Vertical tail at bottom edge matches `│` below pixel-for-pixel.
             assert!((start.1 - below_rule.top as f32).abs() < 1e-3);
             assert!(((start.0 - half) - below_rule.left as f32).abs() < 1e-3);
@@ -1513,30 +1466,17 @@ mod tests {
                 },
             ),
         ] {
-            let cell = snapped_cell_bounds(terminal, px(9.), px(18.), 0, 0, scale_factor);
-            assert_eq!(
-                collect_axis_quads('─', cell, 9., 14., scale_factor),
-                [h_light]
-            );
-            assert_eq!(
-                collect_axis_quads('━', cell, 9., 14., scale_factor),
-                [h_heavy]
-            );
-            assert_eq!(
-                collect_axis_quads('│', cell, 9., 14., scale_factor),
-                [v_light]
-            );
-            assert_eq!(
-                collect_axis_quads('┃', cell, 9., 14., scale_factor),
-                [v_heavy]
-            );
+            let cell = test_cell_dp(terminal, 9., 18., 0, 0, scale_factor);
+            assert_eq!(collect_axis_quads('─', cell, 14., scale_factor), [h_light]);
+            assert_eq!(collect_axis_quads('━', cell, 14., scale_factor), [h_heavy]);
+            assert_eq!(collect_axis_quads('│', cell, 14., scale_factor), [v_light]);
+            assert_eq!(collect_axis_quads('┃', cell, 14., scale_factor), [v_heavy]);
         }
 
         // Preserve 1.0x dashed-stroke placement and lengths (U+2504/U+2505 triple dash on a 9px cell).
-        let cell_1x =
-            snapped_cell_bounds(test_bounds(0., 0., 400., 300.), px(9.), px(18.), 0, 0, 1.);
+        let cell_1x = test_cell_dp(test_bounds(0., 0., 400., 300.), 9., 18., 0, 0, 1.);
         assert_eq!(
-            collect_axis_quads('\u{2504}', cell_1x, 9., 14., 1.),
+            collect_axis_quads('\u{2504}', cell_1x, 14., 1.),
             [
                 DeviceRect {
                     left: 0,
@@ -1559,7 +1499,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            collect_axis_quads('\u{2505}', cell_1x, 9., 14., 1.),
+            collect_axis_quads('\u{2505}', cell_1x, 14., 1.),
             [
                 DeviceRect {
                     left: 0,
@@ -1583,10 +1523,9 @@ mod tests {
         );
 
         // Preserve 2.0x placement on odd physical device extents (e.g. 19x43 dp from 9.5x21.5).
-        let odd_2x =
-            snapped_cell_bounds(test_bounds(0., 0., 400., 300.), px(9.5), px(21.5), 0, 0, 2.);
+        let odd_2x = test_cell_dp(test_bounds(0., 0., 400., 300.), 9.5, 21.5, 0, 0, 2.);
         assert_eq!(
-            gpui_snap_bounds(odd_2x, 2.),
+            gpui_snap_bounds(odd_2x.to_bounds(2.), 2.),
             DeviceRect {
                 left: 0,
                 top: 0,
@@ -1595,7 +1534,7 @@ mod tests {
             }
         );
         assert_eq!(
-            collect_axis_quads('─', odd_2x, 9.5, 14., 2.),
+            collect_axis_quads('─', odd_2x, 14., 2.),
             [DeviceRect {
                 left: 0,
                 top: 20,
@@ -1604,7 +1543,7 @@ mod tests {
             }]
         );
         assert_eq!(
-            collect_axis_quads('━', odd_2x, 9.5, 14., 2.),
+            collect_axis_quads('━', odd_2x, 14., 2.),
             [DeviceRect {
                 left: 0,
                 top: 18,
@@ -1613,7 +1552,7 @@ mod tests {
             }]
         );
         assert_eq!(
-            collect_axis_quads('│', odd_2x, 9.5, 14., 2.),
+            collect_axis_quads('│', odd_2x, 14., 2.),
             [DeviceRect {
                 left: 8,
                 top: 0,
@@ -1622,7 +1561,7 @@ mod tests {
             }]
         );
         assert_eq!(
-            collect_axis_quads('┃', odd_2x, 9.5, 14., 2.),
+            collect_axis_quads('┃', odd_2x, 14., 2.),
             [DeviceRect {
                 left: 6,
                 top: 0,
@@ -1647,22 +1586,15 @@ mod tests {
             for (cell_width, line_height) in [(9.0_f32, 18.0_f32), (9.5, 21.5), (9.73, 21.4)] {
                 let term = test_bounds(10.3, 20.2, 400., 300.);
                 for (row, col) in [(0, 0), (2, 3), (5, 7)] {
-                    let cell = snapped_cell_bounds(
-                        term,
-                        px(cell_width),
-                        px(line_height),
-                        row,
-                        col,
-                        scale_factor,
-                    );
-                    let cell_dp = gpui_snap_bounds(cell, scale_factor);
+                    let cell = test_cell_dp(term, cell_width, line_height, row, col, scale_factor);
+                    let cell_dp = gpui_snap_bounds(cell.to_bounds(scale_factor), scale_factor);
                     let w_dp = cell_dp.width() as f32;
                     let h_dp = cell_dp.height() as f32;
                     for ch in [
                         '─', '━', '│', '┃', '┄', '┅', '┆', '┇', '┈', '┉', '╌', '╍', '╎', '╏', '┌',
                         '┏', '┐', '└', '┘', '╼', '╾', '╽', '╿',
                     ] {
-                        let actual = collect_axis_quads(ch, cell, cell_width, 14., scale_factor);
+                        let actual = collect_axis_quads(ch, cell, 14., scale_factor);
                         let Some(Glyph::Parts(parts)) = glyph(ch) else {
                             unreachable!();
                         };
@@ -1677,60 +1609,54 @@ mod tests {
                             let half_dp = stroke_width * scale_factor / 2.;
                             let mut cur = (0.0_f32, 0.0_f32);
                             let mut has_prev = false;
-                            for_each_resolved_token(
-                                data,
-                                None,
-                                Rect::from(cell),
-                                cell_width,
-                                |cmd, vals| {
-                                    let next = match cmd {
-                                        b'M' => {
-                                            cur = (
-                                                legacy_axis(cell_dp.left as f32, w_dp, vals[0]),
-                                                legacy_axis(cell_dp.top as f32, h_dp, vals[1]),
-                                            );
-                                            has_prev = false;
-                                            return;
-                                        }
-                                        b'L' => (
+                            for_each_resolved_token(data, None, cell, cell.width(), |cmd, vals| {
+                                let next = match cmd {
+                                    b'M' => {
+                                        cur = (
                                             legacy_axis(cell_dp.left as f32, w_dp, vals[0]),
                                             legacy_axis(cell_dp.top as f32, h_dp, vals[1]),
-                                        ),
-                                        _ => unreachable!(),
-                                    };
-                                    let snap_dp = |l: f32, t: f32, r: f32, b: f32| DeviceRect {
-                                        left: gpui_round_half_toward_zero(l) as i32,
-                                        top: gpui_round_half_toward_zero(t) as i32,
-                                        right: gpui_round_half_toward_zero(r) as i32,
-                                        bottom: gpui_round_half_toward_zero(b) as i32,
-                                    };
-                                    if has_prev {
-                                        expected.push(snap_dp(
-                                            cur.0 - half_dp,
-                                            cur.1 - half_dp,
-                                            cur.0 + half_dp,
-                                            cur.1 + half_dp,
-                                        ));
+                                        );
+                                        has_prev = false;
+                                        return;
                                     }
-                                    if cur.1 == next.1 {
-                                        expected.push(snap_dp(
-                                            cur.0.min(next.0),
-                                            cur.1 - half_dp,
-                                            cur.0.max(next.0),
-                                            cur.1 + half_dp,
-                                        ));
-                                    } else {
-                                        expected.push(snap_dp(
-                                            cur.0 - half_dp,
-                                            cur.1.min(next.1),
-                                            cur.0 + half_dp,
-                                            cur.1.max(next.1),
-                                        ));
-                                    }
-                                    has_prev = cur != next;
-                                    cur = next;
-                                },
-                            );
+                                    b'L' => (
+                                        legacy_axis(cell_dp.left as f32, w_dp, vals[0]),
+                                        legacy_axis(cell_dp.top as f32, h_dp, vals[1]),
+                                    ),
+                                    _ => unreachable!(),
+                                };
+                                let snap_dp = |l: f32, t: f32, r: f32, b: f32| DeviceRect {
+                                    left: gpui_round_half_toward_zero(l) as i32,
+                                    top: gpui_round_half_toward_zero(t) as i32,
+                                    right: gpui_round_half_toward_zero(r) as i32,
+                                    bottom: gpui_round_half_toward_zero(b) as i32,
+                                };
+                                if has_prev {
+                                    expected.push(snap_dp(
+                                        cur.0 - half_dp,
+                                        cur.1 - half_dp,
+                                        cur.0 + half_dp,
+                                        cur.1 + half_dp,
+                                    ));
+                                }
+                                if cur.1 == next.1 {
+                                    expected.push(snap_dp(
+                                        cur.0.min(next.0),
+                                        cur.1 - half_dp,
+                                        cur.0.max(next.0),
+                                        cur.1 + half_dp,
+                                    ));
+                                } else {
+                                    expected.push(snap_dp(
+                                        cur.0 - half_dp,
+                                        cur.1.min(next.1),
+                                        cur.0 + half_dp,
+                                        cur.1.max(next.1),
+                                    ));
+                                }
+                                has_prev = cur != next;
+                                cur = next;
+                            });
                         }
                         assert_eq!(
                             actual,
@@ -1745,40 +1671,78 @@ mod tests {
     }
 
     #[test]
-    fn full_blocks_tile_at_every_scale_and_zoom() {
+    fn full_blocks_and_floor_anchored_octants_tile_at_every_scale_and_zoom() {
         for scale_factor in [1., 1.25, 1.5, 1.75, 2.] {
             for (cell_width, line_height) in [(8.4, 18.), (9.73, 21.4), (11.125, 24.75)] {
                 let terminal = test_bounds(0.3, 0.2, 400., 300.);
-                let first = Rect::from(snapped_cell_bounds(
-                    terminal,
-                    px(cell_width),
-                    px(line_height),
-                    2,
-                    3,
-                    scale_factor,
-                ));
-                let right = Rect::from(snapped_cell_bounds(
-                    terminal,
-                    px(cell_width),
-                    px(line_height),
-                    2,
-                    4,
-                    scale_factor,
-                ));
-                let below = Rect::from(snapped_cell_bounds(
-                    terminal,
-                    px(cell_width),
-                    px(line_height),
-                    3,
-                    3,
-                    scale_factor,
-                ));
+                let first = test_cell_dp(terminal, cell_width, line_height, 2, 3, scale_factor);
+                let right = test_cell_dp(terminal, cell_width, line_height, 2, 4, scale_factor);
+                let below = test_cell_dp(terminal, cell_width, line_height, 3, 3, scale_factor);
                 let full = Octant::new(0, 0, 8, 8);
-                let first_fill = octant_bounds(first, full, scale_factor);
-                let right_fill = octant_bounds(right, full, scale_factor);
-                let below_fill = octant_bounds(below, full, scale_factor);
+                let first_fill = octant_bounds(first, full);
+                let right_fill = octant_bounds(right, full);
+                let below_fill = octant_bounds(below, full);
+                assert_eq!(first_fill, first);
                 assert_eq!(first_fill.right, right_fill.left);
                 assert_eq!(first_fill.bottom, below_fill.top);
+
+                // Floor-anchored sub-octants split cleanly without gaps or overlaps.
+                let left_half = octant_bounds(first, Octant::new(0, 0, 4, 8));
+                let right_half = octant_bounds(first, Octant::new(4, 0, 4, 8));
+                assert_eq!(left_half.left, first.left);
+                assert_eq!(left_half.right, first.left + (first.width() * 4) / 8);
+                assert_eq!(left_half.right, right_half.left);
+                assert_eq!(right_half.right, first.right);
+
+                let top_quarter = octant_bounds(first, Octant::new(0, 0, 8, 2));
+                let bot_three_quarters = octant_bounds(first, Octant::new(0, 2, 8, 6));
+                assert_eq!(top_quarter.top, first.top);
+                assert_eq!(top_quarter.bottom, first.top + (first.height() * 2) / 8);
+                assert_eq!(top_quarter.bottom, bot_three_quarters.top);
+                assert_eq!(bot_three_quarters.bottom, first.bottom);
+            }
+        }
+    }
+
+    #[test]
+    fn procedural_cells_match_background_quads_on_even_and_odd_rows() {
+        for scale_factor in [1.25_f32, 1.5, 1.75, 2.0] {
+            for (origin_x, origin_y, font_size) in [
+                (0.0_f32, 40.0_f32, 13.0_f32),
+                (13.25, 40.5, 13.0 * 1.25),
+                (29.75, 17.25, 15.0 * 1.2),
+            ] {
+                let bounds = test_bounds(origin_x, origin_y, 800., 600.);
+                let em = font_size * 0.6;
+                let lh = font_size * 1.4;
+                let grid = DeviceGrid::from_bounds(bounds, em, lh, scale_factor, 80, 24);
+                for row in 0..8 {
+                    for col in 0..8 {
+                        let cell_rect = grid.cell_rect_dp(row, col);
+                        let bg_dp = gpui_snap_bounds(grid.cell_bounds(row, col, 1), scale_factor);
+                        let full_block = octant_bounds(cell_rect, Octant::new(0, 0, 8, 8))
+                            .to_bounds(scale_factor);
+                        let block_dp = gpui_snap_bounds(full_block, scale_factor);
+                        assert_eq!(
+                            block_dp, bg_dp,
+                            "procedural full-block diverged from background on row={row} col={col} scale={scale_factor}"
+                        );
+                        let proc_cell = ProceduralCell::new(
+                            '█',
+                            cell_rect,
+                            scale_factor,
+                            gpui::white(),
+                            gpui::black(),
+                            px(font_size),
+                        )
+                        .expect("full block is procedural");
+                        assert_eq!(
+                            gpui_snap_bounds(proc_cell.bounds, scale_factor),
+                            bg_dp,
+                            "procedural mask diverged from background on row={row} col={col} scale={scale_factor}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -1786,15 +1750,21 @@ mod tests {
     #[test]
     fn powerline_fills_join_their_cell_edges_at_every_scale() {
         for scale_factor in [1., 1.25, 1.5, 1.75, 2.] {
-            let cell = Rect::from(snapped_cell_bounds(
+            let cell = test_cell_dp(
                 test_bounds(0.3, 0.2, 400., 300.),
-                px(9.73),
-                px(21.4),
+                9.73,
+                21.4,
                 2,
                 3,
                 scale_factor,
-            ));
-            for (character, expected_x) in [('\u{e0b0}', cell.left), ('\u{e0b2}', cell.right)] {
+            );
+            let cell_bounds = cell.to_bounds(scale_factor);
+            let expected_top = px(cell.top as f32 / scale_factor);
+            let expected_bottom = px(cell.bottom as f32 / scale_factor);
+            assert_eq!(cell_bounds.top(), expected_top);
+            assert_eq!(cell_bounds.bottom(), expected_bottom);
+            for (character, expected_x_dp) in [('\u{e0b0}', cell.left), ('\u{e0b2}', cell.right)] {
+                let expected_x = px(expected_x_dp as f32 / scale_factor);
                 let Some(Glyph::Parts(parts)) = glyph(character) else {
                     panic!("powerline separator missing");
                 };
@@ -1807,27 +1777,35 @@ mod tests {
                 else {
                     panic!("powerline separator is not a path");
                 };
-                let padding_unit = 14. / 24.;
+                let padding_unit_dp = (14. / 24.) * scale_factor;
                 let transform = PathTransform {
                     area: cell,
-                    left_padding: left_padding * padding_unit,
-                    right_padding: right_padding * padding_unit,
+                    left_padding_dp: left_padding * padding_unit_dp,
+                    right_padding_dp: right_padding * padding_unit_dp,
                     snap_coordinates: false,
                     clamp_snapped: false,
-                    stroke_dp: 0.,
+                    stroke_dp: 0,
                     scale_factor,
                 };
                 let mut edge_points = Vec::new();
-                for_each_resolved_token(data, None, cell, 9.73, |command, values| {
+                for_each_resolved_token(data, None, cell, cell.width(), |command, values| {
                     if matches!(command, b'M' | b'L') {
                         let point = (transform.x(values[0]), transform.y(values[1]));
-                        if point.0 == px(expected_x) {
+                        if point.0 == expected_x {
                             edge_points.push(point);
                         }
                     }
                 });
-                assert!(edge_points.contains(&(px(expected_x), px(cell.top))));
-                assert!(edge_points.contains(&(px(expected_x), px(cell.bottom))));
+                assert!(
+                    edge_points.contains(&(expected_x, expected_top)),
+                    "missing top join for U+{:04X} at {scale_factor}x: {edge_points:?}",
+                    character as u32
+                );
+                assert!(
+                    edge_points.contains(&(expected_x, expected_bottom)),
+                    "missing bottom join for U+{:04X} at {scale_factor}x: {edge_points:?}",
+                    character as u32
+                );
             }
         }
     }
@@ -1852,13 +1830,8 @@ mod tests {
                 for_each_resolved_token(
                     data,
                     dynamic,
-                    Rect {
-                        left: 0.,
-                        top: 0.,
-                        right: 9.,
-                        bottom: 18.,
-                    },
-                    9.,
+                    CellRectDp::new(0, 0, 9, 18),
+                    9,
                     |command, values| {
                         let expected = match command {
                             b'M' | b'L' | b'T' => 2,

@@ -183,12 +183,16 @@ impl NativeRoot {
             - (PANE_HEADER_HEIGHT + 8.) * settings.app_zoom;
         let font_size = self.settings(cx).terminal_font_size as f32 * self.settings(cx).app_zoom;
         let cell_width = font_size * 0.6;
-        let line_height =
-            crate::terminal::element::row_height(font_size, self.settings(cx).terminal_line_height);
-        (
-            (pane_width / cell_width).floor().max(2.) as u16,
-            (pane_height / line_height).floor().max(2.) as u16,
+        let line_height = font_size * self.settings(cx).terminal_line_height;
+        crate::terminal::grid::measure_terminal_grid(
+            pane_width,
+            pane_height,
+            cell_width,
+            line_height,
+            window.scale_factor(),
         )
+        .map(|grid| (grid.cols, grid.rows))
+        .unwrap_or((2, 2))
     }
 
     pub(crate) fn estimated_drawer_terminal_size(
@@ -221,12 +225,16 @@ impl NativeRoot {
             (layout.drawer_height() - (32. + 5. + 24.)).max(80.) * self.settings(cx).app_zoom;
         let font_size = self.settings(cx).terminal_font_size as f32 * self.settings(cx).app_zoom;
         let cell_width = font_size * 0.6;
-        let line_height =
-            crate::terminal::element::row_height(font_size, self.settings(cx).terminal_line_height);
-        (
-            (width / cell_width).floor().max(2.) as u16,
-            (height / line_height).floor().max(2.) as u16,
+        let line_height = font_size * self.settings(cx).terminal_line_height;
+        crate::terminal::grid::measure_terminal_grid(
+            width,
+            height,
+            cell_width,
+            line_height,
+            window.scale_factor(),
         )
+        .map(|grid| (grid.cols, grid.rows))
+        .unwrap_or((2, 2))
     }
 
     pub(crate) fn active_tab_is_terminal(&self, cx: &App) -> bool {

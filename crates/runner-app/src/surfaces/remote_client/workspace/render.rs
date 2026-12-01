@@ -156,18 +156,9 @@ impl RemoteClient {
             let style = self.terminal_style(cx);
             let measure = gpui::canvas(
                 move |bounds, window, cx| {
-                    let font = window.text_system().resolve_font(&style.font);
-                    let cell = window
-                        .text_system()
-                        .em_advance(font, px(style.font_size))
-                        .unwrap_or(px(style.font_size * 0.6));
-                    if let Some(size) = runner_app::terminal_resize::terminal_grid_size(
-                        f32::from(bounds.size.width),
-                        f32::from(bounds.size.height),
-                        f32::from(cell),
-                        style.row_height(),
-                        window.scale_factor(),
-                    ) {
+                    if let Some(size) =
+                        crate::terminal::grid::measure_pane_grid(bounds.size, &style, window)
+                    {
                         let owner = owner.clone();
                         let session = session.clone();
                         cx.defer(move |cx| {

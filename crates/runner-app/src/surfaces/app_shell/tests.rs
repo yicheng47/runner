@@ -2164,10 +2164,14 @@ fn estimated_terminal_rows_fill_the_island_area_to_its_margins() {
     let mut visual = VisualTestContext::from_window(host.into(), &cx);
     let layout = runner_app::pane_layout::PaneLayout::single(Some("pane"), &["pane".into()]);
     let settings = store.read_with(&visual, |store, _| store.settings.clone());
-    let line_height = crate::terminal::element::row_height(
-        settings.terminal_font_size as f32,
-        settings.terminal_line_height,
+    let scale_factor = visual.update(|window, _| window.scale_factor());
+    let raw_line_height = settings.terminal_font_size as f32 * settings.terminal_line_height;
+    let (_, cell_h_dp) = crate::terminal::grid::device_cell_size_dp(
+        settings.terminal_font_size as f32 * 0.6,
+        raw_line_height,
+        scale_factor,
     );
+    let line_height = f32::from(cell_h_dp) / scale_factor;
     let rows = 30.;
     let height = crate::platform_ui::ISLAND_AREA_TOP
         + runner_app::ui::work_card::ISLAND_MARGIN
