@@ -1,3 +1,5 @@
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use gpui::{div, prelude::FluentBuilder, px, Div, ParentElement, Styled, Window};
@@ -33,4 +35,83 @@ pub(super) fn top_frame_border(titlebar: Div, window: &Window) -> Div {
             )
         },
     )
+}
+
+/// The icon file Runner writes next to its own data so Windows can find it
+/// for toast notifications (see `ensure_windows_toast_icon`).
+const TOAST_ICON_FILE_NAME: &str = "runner.ico";
+
+/// The app's icon, embedded at compile time from `assets/icon.ico` (the same
+/// file the Windows build embeds into `Runner.exe`).
+const ICON_BYTES: &[u8] = include_bytes!("../../../../assets/icon.ico");
+
+/// Registers Runner's icon for its Windows toast notifications.
+///
+/// GPUI only writes `DisplayName` into the AppUserModelId key, and the
+/// installer only gives installed builds a Start menu shortcut to resolve the
+/// icon from, so portable and dev builds show a generic placeholder. Writing
+/// the icon file next to Runner's data and pointing `IconUri` at it covers
+/// every build. Best effort: any failure is swallowed so startup never breaks
+/// over a cosmetic registration.
+pub(crate) fn ensure_windows_toast_icon(app_id: &str, app_data_dir: &Path) {
+    if let Err(_error) = ensure_windows_toast_icon_inner(app_id, app_data_dir) {
+        // Best effort only; a missing toast icon must not break startup.
+    }
+}
+
+fn ensure_windows_toast_icon_inner(app_id: &str, app_data_dir: &Path) -> io::Result<()> {
+    let icon_path = write_toast_icon(app_data_dir)?;
+    ensure_registry_values(app_id, &icon_path)
+}
+
+/// Writes the icon bytes under `app_data_dir` when the file is missing or
+/// stale, and returns its path.
+fn write_toast_icon(app_data_dir: &Path) -> io::Result<PathBuf> {
+    let icon_path = app_data_dir.join(TOAST_ICON_FILE_NAME);
+    let needs_write = match std::fs::read(&icon_path) {
+        Ok(existing) => existing != ICON_BYTES,
+        Err(_) => true,
+    };
+    if needs_write {
+        std::fs::create_dir_all(app_data_dir)?;
+        std::fs::write(&icon_path, ICON_BYTES)?;
+    }
+    Ok(icon_path)
+}
+
+/// Registry key Windows consults for an unpackaged app's toast name and icon.
+fn app_user_model_id_key(app_id: &str) -> String {
+    format!(r"Software\Classes\AppUserModelId\{app_id}")
+}
+
+fn ensure_registry_values(app_id: &str, icon_path: &Path) -> io::Result<()> {
+    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+
+    let icon_uri = icon_path.to_string_lossy().into_owned();
+    let (key, _) =
+        RegKey::predef(HKEY_CURRENT_USER).create_subkey(app_user_model_id_key(app_id))?;
+    if key.get_value::<String, _>("DisplayName").ok().as_deref() != Some("Runner") {
+        key.set_value("DisplayName", &"Runner")?;
+    }
+    if key.get_value::<String, _>("IconUri").ok().as_deref() != Some(icon_uri.as_str()) {
+        key.set_value("IconUri", &icon_uri)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toast_registry_key_scopes_to_the_app_identifier() {
+        assert_eq!(
+            app_user_model_id_key("com.wycstudios.runner"),
+            r"Software\Classes\AppUserModelId\com.wycstudios.runner"
+        );
+        assert_eq!(
+            app_user_model_id_key("com.wycstudios.runner-dev"),
+            r"Software\Classes\AppUserModelId\com.wycstudios.runner-dev"
+        );
+    }
 }

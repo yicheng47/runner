@@ -167,6 +167,11 @@ pub(crate) fn install_pre_bootstrap_globals(paths: NativePaths, cx: &mut App) {
         &runner_core::app_paths::app_identifier(cfg!(debug_assertions)),
         "Runner",
     );
+    #[cfg(windows)]
+    platform_ui::ensure_windows_toast_icon(
+        &runner_core::app_paths::app_identifier(cfg!(debug_assertions)),
+        &paths.app_data_dir,
+    );
     cx.set_global(GlobalNativePaths(paths));
     cx.set_global(WindowLayoutCheckpoint::default());
     cx.set_global(runner_app::lifecycle::QuitState::default());
