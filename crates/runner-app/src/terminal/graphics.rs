@@ -14,7 +14,7 @@ use gpui::{
 };
 use runner_app::terminal_resize::device_cell_size;
 use runner_terminal::terminal::{LiveImageKey, MirrorGraphicsObserver, TerminalMirror};
-use runner_terminal::{KittyImageFormat, KittyImagePixels, ViewportSnapshot};
+use runner_terminal::{CellSize, KittyImageFormat, KittyImagePixels, ViewportSnapshot};
 
 use super::element::TerminalInteraction;
 
@@ -593,15 +593,7 @@ impl TextureStore {
             1.0
         };
         let session_cell = snapshot.session_cell_size();
-        let (sx, sy) = if session_cell.width > 0 && session_cell.height > 0 {
-            (
-                viewer_cw / f32::from(session_cell.width),
-                viewer_ch / f32::from(session_cell.height),
-            )
-        } else {
-            let _ = device_cell_size(viewer_cw, viewer_ch, scale);
-            (1.0 / scale, 1.0 / scale)
-        };
+        let (sx, sy) = resolve_kitty_paint_scale(viewer_cw, viewer_ch, session_cell, scale);
 
         let pane_left = f32::from(pane_bounds.left());
         let pane_top = f32::from(pane_bounds.top());
@@ -639,12 +631,18 @@ impl TextureStore {
                     continue;
                 }
 
-                let dest_x = pane_left
-                    + (placement.viewport_col as f32) * viewer_cw
-                    + (placement.cell_offset_x as f32) * sx;
-                let dest_y = pane_top
-                    + (placement.viewport_row as f32) * viewer_ch
-                    + (placement.cell_offset_y as f32) * sy;
+                let dest_x = snap_device_pixel(
+                    pane_left
+                        + (placement.viewport_col as f32) * viewer_cw
+                        + (placement.cell_offset_x as f32) * sx,
+                    scale,
+                );
+                let dest_y = snap_device_pixel(
+                    pane_top
+                        + (placement.viewport_row as f32) * viewer_ch
+                        + (placement.cell_offset_y as f32) * sy,
+                    scale,
+                );
 
                 // Cull placements completely outside the pane.
                 if dest_x + dest_w <= pane_left
@@ -1971,9 +1969,59 @@ pub(crate) fn record_lifecycle_event(event: LifecycleEvent, cx: &mut App) {
     }
 }
 
+fn resolve_kitty_paint_scale(
+    viewer_cw: f32,
+    viewer_ch: f32,
+    session_cell: CellSize,
+    scale: f32,
+) -> (f32, f32) {
+    let (viewer_dev_cw, viewer_dev_ch) = device_cell_size(viewer_cw, viewer_ch, scale);
+    if session_cell.width > 0 && session_cell.height > 0 {
+        (
+            if session_cell.width == viewer_dev_cw {
+                1.0 / scale
+            } else {
+                viewer_cw / f32::from(session_cell.width)
+            },
+            if session_cell.height == viewer_dev_ch {
+                1.0 / scale
+            } else {
+                viewer_ch / f32::from(session_cell.height)
+            },
+        )
+    } else {
+        (1.0 / scale, 1.0 / scale)
+    }
+}
+
+fn snap_device_pixel(logical: f32, scale: f32) -> f32 {
+    (logical * scale).round() / scale
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_kitty_scale_and_origin_preserve_device_pixels_at_fractional_dpi() {
+        let scale = 1.75_f32;
+        let viewer_cw = 10.8_f32;
+        let viewer_ch = 21.0_f32;
+        let (dev_w, dev_h) = device_cell_size(viewer_cw, viewer_ch, scale);
+        let (sx, sy) = resolve_kitty_paint_scale(
+            viewer_cw,
+            viewer_ch,
+            CellSize {
+                width: dev_w,
+                height: dev_h,
+            },
+            scale,
+        );
+        assert!((144.0 * sx * scale - 144.0).abs() < 1e-4);
+        assert!((100.0 * sy * scale - 100.0).abs() < 1e-4);
+        let snapped_x = snap_device_pixel(12.37, scale);
+        assert!(((snapped_x * scale) - (snapped_x * scale).round()).abs() < 1e-5);
+    }
 
     #[test]
     fn band_for_z_partitions_three_kitty_layers() {
