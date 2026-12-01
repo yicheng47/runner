@@ -196,11 +196,7 @@ fn mission_drawer_island_stacks_below_mission_with_full_height_rail() {
                 }
             }
         }
-        for (height, expected_rows) in if zoom == 1. {
-            [(120., 4), (280., 11), (600., 29)]
-        } else {
-            [(120., 4), (280., 11), (600., 28)]
-        } {
+        for (height, expected_rows) in [(120., 4), (280., 11), (600., 29)] {
             workspace.update(&mut visual, |workspace, cx| {
                 workspace.layout.drawer.set_height(height);
                 cx.notify();

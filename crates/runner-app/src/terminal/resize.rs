@@ -173,14 +173,7 @@ pub fn resolve_size_push(
 /// Converts logical cell metrics and display scale into device pixels, clamped
 /// to the Kitty/wire range of `1..=1024` pixels per side.
 pub fn device_cell_size(cell_width: f32, line_height: f32, scale_factor: f32) -> (u16, u16) {
-    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
-        scale_factor
-    } else {
-        1.0
-    };
-    let width = (cell_width * scale).round().clamp(1.0, 1024.0) as u16;
-    let height = (line_height * scale).round().clamp(1.0, 1024.0) as u16;
-    (width, height)
+    super::grid::device_cell_size_dp(cell_width, line_height, scale_factor)
 }
 
 pub fn terminal_grid_size(
@@ -190,16 +183,7 @@ pub fn terminal_grid_size(
     line_height: f32,
     scale_factor: f32,
 ) -> Option<TerminalGridSize> {
-    if width <= 0. || height <= 0. {
-        return None;
-    }
-    let (cell_px_w, cell_px_h) = device_cell_size(cell_width, line_height, scale_factor);
-    Some(TerminalGridSize {
-        cols: (width / cell_width).floor().max(2.) as u16,
-        rows: (height / line_height).floor().max(2.) as u16,
-        cell_width: cell_px_w,
-        cell_height: cell_px_h,
-    })
+    super::grid::measure_terminal_grid(width, height, cell_width, line_height, scale_factor)
 }
 
 pub fn size_push_verdict(
@@ -259,6 +243,19 @@ mod tests {
             size_push_verdict(Some(standard), retina, false),
             SizePushVerdict::SuppressedNonOwner
         );
+
+        // Fractional logical cell advances round per display scale, so moving
+        // between 1.0x and 2.0x triggers one clean reflow alongside the cell size.
+        let frac_1x = terminal_grid_size(800., 400., 8.4, 19.6, 1.0).unwrap();
+        let frac_2x = terminal_grid_size(800., 400., 8.4, 19.6, 2.0).unwrap();
+        assert_eq!((frac_1x.cell_width, frac_1x.cell_height), (8, 20));
+        assert_eq!((frac_2x.cell_width, frac_2x.cell_height), (17, 39));
+        assert_eq!((frac_1x.cols, frac_1x.rows), (100, 20));
+        assert_eq!((frac_2x.cols, frac_2x.rows), (94, 20));
+        assert_eq!(
+            size_push_verdict(Some(frac_2x), frac_1x, true),
+            SizePushVerdict::Push(frac_2x)
+        );
     }
 
     #[test]
@@ -278,11 +275,16 @@ mod tests {
     }
 
     #[test]
-    fn unplaced_pane_has_no_grid_size() {
+    fn unplaced_and_sub_pixel_panes_have_no_grid_size() {
         assert_eq!(
             terminal_grid_size(0., 800., 8., 18., 2.0),
             None,
             "zero-width layout must not become a plausible PTY fit"
+        );
+        assert_eq!(
+            terminal_grid_size(0.4, 800., 8., 18., 2.0),
+            None,
+            "sub-1-device-pixel layout must stay suppressed"
         );
         assert_eq!(
             size_push_verdict(None, LAST, true),

@@ -12,11 +12,11 @@ use gpui::{
     point, px, size, AnyWindowHandle, App, AppContext as _, Bounds, ContentMask, Corners, Entity,
     EntityId, EventEmitter, Global, Pixels, RenderImage, Task, Window,
 };
-use runner_app::terminal_resize::device_cell_size;
 use runner_terminal::terminal::{LiveImageKey, MirrorGraphicsObserver, TerminalMirror};
 use runner_terminal::{KittyImageFormat, KittyImagePixels, ViewportSnapshot};
 
 use super::element::TerminalInteraction;
+use super::grid::{round_half_toward_zero, CellRectDp, DeviceGrid};
 
 /// Threshold separating images painted behind cell backgrounds (`z < Z_BELOW_CELL_BG`)
 /// from images painted between cell backgrounds and text (`Z_BELOW_CELL_BG <= z < 0`).
@@ -362,23 +362,33 @@ impl MirrorCache {
     }
 }
 
-fn image_bounds_for_crop(
-    dest_x: f32,
-    dest_y: f32,
-    dest_w: f32,
-    dest_h: f32,
+pub(crate) fn image_bounds_for_crop(
+    dest_bounds: Bounds<Pixels>,
+    dest_rect_dp: CellRectDp,
+    scale_factor: f32,
     tex_w: u32,
     tex_h: u32,
     crop: SourceRect,
 ) -> Bounds<Pixels> {
     let (src_x, src_y, src_w, src_h) = crop;
-    let scale_x = dest_w / (src_w as f32);
-    let scale_y = dest_h / (src_h as f32);
-    let full_x = dest_x - (src_x as f32) * scale_x;
-    let full_y = dest_y - (src_y as f32) * scale_y;
-    let full_w = (tex_w as f32) * scale_x;
-    let full_h = (tex_h as f32) * scale_y;
-    Bounds::new(point(px(full_x), px(full_y)), size(px(full_w), px(full_h)))
+    // Return `dest_bounds` verbatim when uncropped so GPUI's exact float
+    // equality fast path (`visible_bounds == image_bounds`) always hits.
+    if src_x == 0 && src_y == 0 && src_w == tex_w && src_h == tex_h {
+        return dest_bounds;
+    }
+    let dest_w_dp = dest_rect_dp.width() as f64;
+    let dest_h_dp = dest_rect_dp.height() as f64;
+    let scale_x = dest_w_dp / f64::from(src_w);
+    let scale_y = dest_h_dp / f64::from(src_h);
+    let scale = f64::from(scale_factor);
+    let full_x = (f64::from(dest_rect_dp.left) - f64::from(src_x) * scale_x) / scale;
+    let full_y = (f64::from(dest_rect_dp.top) - f64::from(src_y) * scale_y) / scale;
+    let full_w = (f64::from(tex_w) * scale_x) / scale;
+    let full_h = (f64::from(tex_h) * scale_y) / scale;
+    Bounds::new(
+        point(px(full_x as f32), px(full_y as f32)),
+        size(px(full_w as f32), px(full_h as f32)),
+    )
 }
 
 fn resolve_crop(
@@ -556,18 +566,16 @@ impl TextureStore {
 
     /// Computes the three sorted paint bands solely from `snapshot.image_placements()`
     /// (produced by `GHOSTTY_RENDER_STATE_DATA_IMAGE_ITERATOR`) using the snapshot's
-    /// own `session_cell_size()`, reserves every texture referenced by the returned
-    /// bands in a `PrepaintGuard`, and returns any visible images not yet decoded.
-    #[allow(clippy::too_many_arguments)]
+    /// own `session_cell_size()` and the pane's `DeviceGrid`, reserves every texture
+    /// referenced by the returned bands in a `PrepaintGuard`, and returns any visible
+    /// images not yet decoded.
     pub(crate) fn prepare_paint_bands(
         self: &Arc<Self>,
         mirror_id: u64,
         pane_key: PaneKey,
         snapshot: &ViewportSnapshot,
         pane_bounds: Bounds<Pixels>,
-        cell_width: Pixels,
-        line_height: Pixels,
-        scale_factor: f32,
+        grid: DeviceGrid,
     ) -> ([Vec<PaintedImage>; 3], Vec<MissingImage>, PrepaintGuard) {
         let placements = snapshot.image_placements();
         if placements.is_empty() {
@@ -578,35 +586,15 @@ impl TextureStore {
             );
         }
 
-        let viewer_cw = f32::from(cell_width);
-        let viewer_ch = f32::from(line_height);
-        if !(viewer_cw > 0.0 && viewer_ch > 0.0 && viewer_cw.is_finite() && viewer_ch.is_finite()) {
-            return (
-                Default::default(),
-                Vec::new(),
-                PrepaintGuard::empty(Arc::clone(self), mirror_id),
-            );
-        }
-        let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
-            scale_factor
-        } else {
-            1.0
-        };
         let session_cell = snapshot.session_cell_size();
-        let (sx, sy) = if session_cell.width > 0 && session_cell.height > 0 {
-            (
-                viewer_cw / f32::from(session_cell.width),
-                viewer_ch / f32::from(session_cell.height),
-            )
-        } else {
-            let _ = device_cell_size(viewer_cw, viewer_ch, scale);
-            (1.0 / scale, 1.0 / scale)
-        };
-
-        let pane_left = f32::from(pane_bounds.left());
-        let pane_top = f32::from(pane_bounds.top());
-        let pane_right = f32::from(pane_bounds.right());
-        let pane_bottom = f32::from(pane_bounds.bottom());
+        let pane_left_dp =
+            round_half_toward_zero(f32::from(pane_bounds.left()) * grid.scale_factor) as i32;
+        let pane_top_dp =
+            round_half_toward_zero(f32::from(pane_bounds.top()) * grid.scale_factor) as i32;
+        let pane_right_dp =
+            round_half_toward_zero(f32::from(pane_bounds.right()) * grid.scale_factor) as i32;
+        let pane_bottom_dp =
+            round_half_toward_zero(f32::from(pane_bounds.bottom()) * grid.scale_factor) as i32;
         let screen_lineage = snapshot.screen_lineage();
 
         let mut bands: [Vec<PaintedImage>; 3] = Default::default();
@@ -621,39 +609,19 @@ impl TextureStore {
             let mut entry = mirrors.get_mut(&mirror_id);
 
             for placement in placements {
-                let dest_w = if placement.pixel_width > 0 {
-                    (placement.pixel_width as f32) * sx
-                } else if placement.grid_cols > 0 {
-                    (placement.grid_cols as f32) * viewer_cw
-                } else {
+                let Some(dest_rect_dp) = grid.kitty_dest_rect_dp(placement, session_cell) else {
                     continue;
                 };
-                let dest_h = if placement.pixel_height > 0 {
-                    (placement.pixel_height as f32) * sy
-                } else if placement.grid_rows > 0 {
-                    (placement.grid_rows as f32) * viewer_ch
-                } else {
-                    continue;
-                };
-                if !(dest_w > 0.0 && dest_h > 0.0 && dest_w.is_finite() && dest_h.is_finite()) {
-                    continue;
-                }
-
-                let dest_x = pane_left
-                    + (placement.viewport_col as f32) * viewer_cw
-                    + (placement.cell_offset_x as f32) * sx;
-                let dest_y = pane_top
-                    + (placement.viewport_row as f32) * viewer_ch
-                    + (placement.cell_offset_y as f32) * sy;
 
                 // Cull placements completely outside the pane.
-                if dest_x + dest_w <= pane_left
-                    || dest_x >= pane_right
-                    || dest_y + dest_h <= pane_top
-                    || dest_y >= pane_bottom
+                if dest_rect_dp.right <= pane_left_dp
+                    || dest_rect_dp.left >= pane_right_dp
+                    || dest_rect_dp.bottom <= pane_top_dp
+                    || dest_rect_dp.top >= pane_bottom_dp
                 {
                     continue;
                 }
+                let dest_bounds = grid.rect_dp_to_bounds(dest_rect_dp);
 
                 let tex_key = (placement.image_id, placement.image_generation);
                 let Some(cache) = entry.as_deref_mut() else {
@@ -725,10 +693,9 @@ impl TextureStore {
                             saved,
                         );
                         let fb_bounds = image_bounds_for_crop(
-                            dest_x,
-                            dest_y,
-                            dest_w,
-                            dest_h,
+                            dest_bounds,
+                            dest_rect_dp,
+                            grid.scale_factor,
                             prev_tex.source_width,
                             prev_tex.source_height,
                             fb_crop,
@@ -807,10 +774,14 @@ impl TextureStore {
                     reserved_keys.push(fb_key);
                 }
 
-                let dest_bounds =
-                    Bounds::new(point(px(dest_x), px(dest_y)), size(px(dest_w), px(dest_h)));
-                let image_bounds =
-                    image_bounds_for_crop(dest_x, dest_y, dest_w, dest_h, tex_w, tex_h, crop);
+                let image_bounds = image_bounds_for_crop(
+                    dest_bounds,
+                    dest_rect_dp,
+                    grid.scale_factor,
+                    tex_w,
+                    tex_h,
+                    crop,
+                );
 
                 bands[band_for_z(placement.z)].push(PaintedImage {
                     z: placement.z,
@@ -2074,5 +2045,28 @@ mod tests {
             data: vec![0; 8],
         })
         .is_none());
+    }
+
+    #[test]
+    fn uncropped_image_bounds_return_dest_bounds_verbatim_for_fast_path() {
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 4.0 / 3.0] {
+            let rect_dp = CellRectDp::new(37, 51, 37 + 144, 51 + 100);
+            let dest_bounds = rect_dp.to_bounds(scale);
+            let uncropped =
+                image_bounds_for_crop(dest_bounds, rect_dp, scale, 144, 100, (0, 0, 144, 100));
+            assert_eq!(
+                uncropped, dest_bounds,
+                "uncropped image_bounds must equal dest_bounds verbatim at scale={scale}"
+            );
+
+            // A 50% sub-rect expands image_bounds to 2x dest_bounds width and height.
+            let cropped =
+                image_bounds_for_crop(dest_bounds, rect_dp, scale, 144, 100, (36, 25, 72, 50));
+            assert_ne!(cropped, dest_bounds);
+            let expected_w = (288.0 / f64::from(scale)) as f32;
+            let expected_h = (200.0 / f64::from(scale)) as f32;
+            assert!((f32::from(cropped.size.width) - expected_w).abs() < 1e-4);
+            assert!((f32::from(cropped.size.height) - expected_h).abs() < 1e-4);
+        }
     }
 }

@@ -341,20 +341,8 @@ pub(crate) fn measure_panes<E: ParentElement>(
                     .child(
                         gpui::canvas(
                             move |bounds, window, cx| {
-                                let font_size = gpui::px(style.font_size);
-                                let font = window.text_system().resolve_font(&style.font);
-                                let cell_width = window
-                                    .text_system()
-                                    .em_advance(font, font_size)
-                                    .unwrap_or(gpui::px(style.font_size * 0.6));
-                                let line_height = style.row_height();
-                                let size = runner_app::terminal_resize::terminal_grid_size(
-                                    f32::from(bounds.size.width),
-                                    f32::from(bounds.size.height),
-                                    f32::from(cell_width),
-                                    line_height,
-                                    window.scale_factor(),
-                                );
+                                let size =
+                                    super::grid::measure_pane_grid(bounds.size, &style, window);
                                 for interaction in &interactions {
                                     interaction
                                         .update(cx, |interaction, _| interaction.pane_size = size);

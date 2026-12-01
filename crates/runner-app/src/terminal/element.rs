@@ -1,12 +1,15 @@
-//! Custom GPUI element painting the terminal screen view: cell
-//! backgrounds as quads, glyphs as shaped lines, cursor on top.
+//! Custom GPUI element painting the terminal screen view on one authoritative
+//! integer device-pixel grid (`DeviceGrid`): backgrounds, selections, find
+//! highlights, procedural box-drawing/blocks, grid-locked text & decorations,
+//! Kitty images, cursor, and IME preedit.
 //!
-//! Alignment strategy: same-style ASCII spans are shaped as one run
-//! (monospace advance == cell width, so columns stay true); custom
-//! terminal graphics are painted procedurally; remaining non-ASCII is
-//! shaped per cell and painted at its own column origin, so a fallback
-//! font's advance can never skew the grid. gpui caches shaped lines,
-//! so per-cell shaping of repetitive glyphs stays cheap.
+//! Alignment strategy: ASCII spans coalesce into font-only `TextRun`s shaped
+//! via GPUI's cached `TextSystem::layout_line` (preserving `calt` ligatures
+//! without color/decoration cache churn) and paint glyph-by-glyph at exact
+//! integer device-pixel column origins inside one text-only `paint_layer`;
+//! custom terminal graphics paint procedurally on integer `CellRectDp`;
+//! non-ASCII, wide, and combining cells shape per cell and paint at their
+//! column origin so fallback font advances never skew the grid.
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -17,22 +20,20 @@ use gpui::{
     fill, outline, point, px, relative, size, AnyTooltip, AnyView, App, Bounds, ContentMask,
     Context, CursorStyle, DispatchPhase, Element, Entity, EntityId, FocusHandle, Font,
     FontFallbacks, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId,
-    MouseButton as GpuiMouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ScrollDelta, ScrollEvent, ShapedLine, SharedString, Style, Task, TextAlign, TextRun,
-    UnderlineStyle, Window,
+    LineLayout, MouseButton as GpuiMouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, ScrollDelta, ScrollEvent, ShapedLine, SharedString, StrikethroughStyle, Style,
+    Task, TextAlign, TextRun, UnderlineStyle, Window,
 };
 
 use runner_app::terminal_ime::{TerminalInput, TerminalInputHandler};
 use runner_app::terminal_resize::{
-    device_cell_size, resolve_size_push, terminal_grid_size, RemoteZeroCellState, SizePushVerdict,
-    TerminalGridSize,
+    resolve_size_push, RemoteZeroCellState, SizePushVerdict, TerminalGridSize,
 };
 use runner_app::theme;
 use runner_app::ui::tooltip::tooltip_view;
-use runner_terminal::kitty::CellSize;
 use runner_terminal::mappings::{
-    encode_mouse_motion_at, encode_mouse_press_at, encode_mouse_release_at, session_pixel_position,
-    MouseButton, MouseModifiers, MousePosition,
+    encode_mouse_motion_at, encode_mouse_press_at, encode_mouse_release_at, MouseButton,
+    MouseModifiers, MousePosition,
 };
 use runner_terminal::palette::{self, Color, NamedColor, Rgb, TerminalPalette};
 use runner_terminal::terminal::{
@@ -44,26 +45,26 @@ use runner_terminal::{
     ViewportSnapshot,
 };
 
-use super::glyphs::{snapped_cell_bounds, ProceduralCell};
+use super::glyphs::ProceduralCell;
 use super::graphics::{
     paint_band, PaintOutcome, PaintedImage, PrepaintGuard, TerminalTextureCache, TextureStore,
 };
+use super::grid::{measure_terminal_grid, round_half_toward_zero, DeviceGrid};
 use crate::file_links::FileLinkRoute;
 
-/// A terminal row's height in pixels: the font size times the line-height
-/// setting, rounded so rows land on whole pixels.
-pub fn row_height(font_size: f32, line_height_factor: f32) -> f32 {
+/// A row's height in logical pixels: the font size times the line-height
+/// setting, rounded to whole logical pixels. Retained for test expectations on
+/// non-terminal UI callers (e.g. file viewer line height); terminal panes snap
+/// line height in device pixels via `DeviceGrid`.
+#[cfg(test)]
+pub(crate) fn row_height(font_size: f32, line_height_factor: f32) -> f32 {
     (font_size * line_height_factor).round()
 }
 
 #[derive(Clone, Copy)]
 struct TerminalGeometry {
-    bounds: Bounds<Pixels>,
-    cell_width: Pixels,
-    line_height: Pixels,
-    scale_factor: f32,
-    cols: usize,
-    rows: usize,
+    pane_bounds: Bounds<Pixels>,
+    grid: DeviceGrid,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -546,7 +547,7 @@ impl TerminalInteraction {
                     autoscroll: 0,
                     endpoint_column: hit.point.column.0,
                     endpoint_side: hit.side,
-                    rows: geometry.rows,
+                    rows: usize::from(geometry.grid.rows),
                 });
                 return;
             }
@@ -575,7 +576,7 @@ impl TerminalInteraction {
                 autoscroll: 0,
                 endpoint_column: hit.point.column.0,
                 endpoint_side: hit.side,
-                rows: geometry.rows,
+                rows: usize::from(geometry.grid.rows),
             });
             return;
         }
@@ -609,7 +610,7 @@ impl TerminalInteraction {
                     autoscroll: 0,
                     endpoint_column: hit.point.column.0,
                     endpoint_side: hit.side,
-                    rows: geometry.rows,
+                    rows: usize::from(geometry.grid.rows),
                 });
                 self.spawn_autoscroll(generation, cx);
             }
@@ -675,7 +676,7 @@ impl TerminalInteraction {
                 column_select,
                 ..
             } => {
-                drag.autoscroll = autoscroll_amount(geometry.bounds, event.position);
+                drag.autoscroll = autoscroll_amount(geometry.pane_bounds, event.position);
                 if drag.autoscroll > 0 {
                     hit = viewport_edge_hit(&self.session, geometry, hit, *column_select, true);
                 } else if drag.autoscroll < 0 {
@@ -684,7 +685,7 @@ impl TerminalInteraction {
                 *moved |= hit.point != initial.point || hit.side != initial.side;
                 drag.endpoint_column = hit.point.column.0;
                 drag.endpoint_side = hit.side;
-                drag.rows = geometry.rows;
+                drag.rows = usize::from(geometry.grid.rows);
                 self.session.update_selection(hit.point, hit.side);
             }
         }
@@ -907,14 +908,14 @@ fn viewport_edge_hit(
     let viewport_row = if top {
         0
     } else {
-        geometry.rows.saturating_sub(1)
+        usize::from(geometry.grid.rows).saturating_sub(1)
     };
     let viewport_column = if column_select {
         hit.viewport_column
     } else if top {
         0
     } else {
-        geometry.cols.saturating_sub(1)
+        usize::from(geometry.grid.cols).saturating_sub(1)
     };
     let side = if column_select {
         hit.side
@@ -932,38 +933,163 @@ fn viewport_edge_hit(
     }
 }
 
-/// Adds a find match's cell to its row's quad. Cells join by grid column
-/// and match: summed widths drift from `cell_width * col` at fractional
-/// cell widths, so comparing pixel edges would split one match into boxes.
-fn push_match_cell(
-    quads: &mut Vec<Bounds<Pixels>>,
-    end: &mut Option<(usize, usize, usize)>,
-    (found, row, col, cell_cols): (usize, usize, usize, usize),
-    cell: Bounds<Pixels>,
-) {
-    match (*end, quads.last_mut()) {
-        (Some(last_end), Some(last)) if last_end == (found, row, col) => {
-            last.size.width += cell.size.width;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GridSpan {
+    row: usize,
+    col_start: usize,
+    col_end: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BgRun {
+    row: usize,
+    col_start: usize,
+    col_end: usize,
+    color: Hsla,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FindSpan {
+    match_idx: usize,
+    row: usize,
+    col_start: usize,
+    col_end: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecorationMetricSource {
+    /// Unshaped cells (spaces, procedural cells) use stable `base_font` metrics
+    /// rather than borrowing metrics from unrelated rows.
+    Base,
+    /// Non-ASCII cells shape their `LineLayout` during the cell walk and lock
+    /// their decoration Y to that layout immediately.
+    FixedY(i32),
+    /// ASCII spans shape after the cell walk; resolve from `ascii_spans[idx]`.
+    AsciiSpan(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PendingDecorationRun<S> {
+    row: usize,
+    col_start: usize,
+    col_end: usize,
+    style: S,
+    source: DecorationMetricSource,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DecorationRun<S> {
+    row: usize,
+    col_start: usize,
+    col_end: usize,
+    y_dp: i32,
+    style: S,
+}
+
+fn push_bg_cell(runs: &mut Vec<BgRun>, row: usize, col: usize, cell_cols: usize, color: Hsla) {
+    match runs.last_mut() {
+        Some(last) if last.row == row && last.col_end == col && last.color == color => {
+            last.col_end = col + cell_cols;
         }
-        _ => quads.push(cell),
+        _ => runs.push(BgRun {
+            row,
+            col_start: col,
+            col_end: col + cell_cols,
+            color,
+        }),
     }
-    *end = Some((found, row, col + cell_cols));
+}
+
+fn push_selection_cell(spans: &mut Vec<GridSpan>, row: usize, col: usize, cell_cols: usize) {
+    match spans.last_mut() {
+        Some(last) if last.row == row && last.col_end == col => {
+            last.col_end = col + cell_cols;
+        }
+        _ => spans.push(GridSpan {
+            row,
+            col_start: col,
+            col_end: col + cell_cols,
+        }),
+    }
+}
+
+/// Adds a find match's cell to its row's grid span. Merging strictly by
+/// `(match_idx, row, col_end)` and projecting through `DeviceGrid::span_bounds`
+/// eliminates floating-point width drift and quad splitting at every scale.
+fn push_match_cell(
+    spans: &mut Vec<FindSpan>,
+    (match_idx, row, col, cell_cols): (usize, usize, usize, usize),
+) {
+    match spans.last_mut() {
+        Some(last) if last.match_idx == match_idx && last.row == row && last.col_end == col => {
+            last.col_end = col + cell_cols;
+        }
+        _ => spans.push(FindSpan {
+            match_idx,
+            row,
+            col_start: col,
+            col_end: col + cell_cols,
+        }),
+    }
+}
+
+fn push_pending_decoration_cell<S: PartialEq>(
+    runs: &mut Vec<PendingDecorationRun<S>>,
+    row: usize,
+    col: usize,
+    cell_cols: usize,
+    style: S,
+    source: DecorationMetricSource,
+) {
+    match runs.last_mut() {
+        Some(last)
+            if last.row == row
+                && last.col_end == col
+                && last.style == style
+                && last.source == source =>
+        {
+            last.col_end = col + cell_cols;
+        }
+        _ => runs.push(PendingDecorationRun {
+            row,
+            col_start: col,
+            col_end: col + cell_cols,
+            style,
+            source,
+        }),
+    }
+}
+
+fn coalesce_resolved_decorations<S: Copy + PartialEq>(
+    pending: Vec<PendingDecorationRun<S>>,
+    resolve_y: impl Fn(DecorationMetricSource) -> i32,
+) -> Vec<DecorationRun<S>> {
+    let mut merged: Vec<DecorationRun<S>> = Vec::new();
+    for run in pending {
+        let y_dp = resolve_y(run.source);
+        match merged.last_mut() {
+            Some(last)
+                if last.row == run.row
+                    && last.col_end == run.col_start
+                    && last.style == run.style
+                    && last.y_dp == y_dp =>
+            {
+                last.col_end = run.col_end;
+            }
+            _ => merged.push(DecorationRun {
+                row: run.row,
+                col_start: run.col_start,
+                col_end: run.col_end,
+                y_dp,
+                style: run.style,
+            }),
+        }
+    }
+    merged
 }
 
 fn point_for_viewport(display_offset: usize, row: usize, column: usize) -> GridPoint {
     viewport_to_point(display_offset, ViewportPoint::new(row, Column(column)))
-}
-
-fn cell_and_side(local_x: f32, cell_width: f32, raw_column: usize) -> (usize, Side) {
-    let offset = local_x - raw_column as f32 * cell_width;
-    (
-        raw_column,
-        if offset <= cell_width / 2. {
-            Side::Left
-        } else {
-            Side::Right
-        },
-    )
 }
 
 fn hit_test(
@@ -971,32 +1097,18 @@ fn hit_test(
     geometry: TerminalGeometry,
     position: Point<Pixels>,
 ) -> TerminalHit {
-    let (raw_column, viewport_row) = viewport_cell(geometry, position);
-    let local_x = f32::from(position.x - geometry.bounds.left()).clamp(
-        0.,
-        (f32::from(geometry.cell_width) * geometry.cols as f32).max(1.) - 0.001,
-    );
+    let (column, viewport_row, side) = geometry.grid.cell_and_side(position);
     let display_offset = session.display_offset();
-    let (column, side) = cell_and_side(local_x, f32::from(geometry.cell_width), raw_column);
     TerminalHit {
         point: point_for_viewport(display_offset, viewport_row, column),
         side,
-        viewport_column: raw_column,
+        viewport_column: column,
         viewport_row,
     }
 }
 
 fn viewport_cell(geometry: TerminalGeometry, position: Point<Pixels>) -> (usize, usize) {
-    let grid_width = f32::from(geometry.cell_width) * geometry.cols as f32;
-    let grid_height = f32::from(geometry.line_height) * geometry.rows as f32;
-    let local_x =
-        f32::from(position.x - geometry.bounds.left()).clamp(0., grid_width.max(1.) - 0.001);
-    let local_y =
-        f32::from(position.y - geometry.bounds.top()).clamp(0., grid_height.max(1.) - 0.001);
-    let raw_column = (local_x / f32::from(geometry.cell_width)) as usize;
-    let viewport_row = (local_y / f32::from(geometry.line_height)) as usize;
-
-    (raw_column, viewport_row)
+    geometry.grid.viewport_cell(position)
 }
 
 fn mouse_position(
@@ -1006,22 +1118,9 @@ fn mouse_position(
     column: usize,
     row: usize,
 ) -> MousePosition {
-    let viewer_cw = f32::from(geometry.cell_width);
-    let viewer_ch = f32::from(geometry.line_height);
-    let (dev_w, dev_h) = device_cell_size(viewer_cw, viewer_ch, geometry.scale_factor);
-    let (pixel_x, pixel_y) = session_pixel_position(
-        f32::from(position.x - geometry.bounds.left()),
-        f32::from(position.y - geometry.bounds.top()),
-        viewer_cw,
-        viewer_ch,
-        geometry.cols,
-        geometry.rows,
-        session.cell_size(),
-        CellSize {
-            width: dev_w,
-            height: dev_h,
-        },
-    );
+    let (pixel_x, pixel_y) = geometry
+        .grid
+        .sgr_pixel_position(position, session.cell_size());
     MousePosition {
         column,
         row,
@@ -1055,21 +1154,6 @@ fn cell_text(c: char, zerowidth: Option<&[char]>) -> Option<String> {
     let mut text = String::from(c);
     text.extend(zerowidth.into_iter().flatten());
     Some(text)
-}
-
-/// Text shaped for painting a cell. Plain spaces stay unshaped outside
-/// decorated runs, while spaces inside a hovered link or carrying underline or
-/// strikethrough decorations are kept so the decoration runs continuously.
-fn painted_cell_text(
-    c: char,
-    zerowidth: Option<&[char]>,
-    hidden: bool,
-    decorated: bool,
-) -> Option<String> {
-    if hidden {
-        return None;
-    }
-    cell_text(c, zerowidth).or_else(|| decorated.then(|| String::from(' ')))
 }
 
 fn text_presentation_font(base: &Font) -> Font {
@@ -1119,8 +1203,8 @@ pub struct TerminalStyle {
 }
 
 impl TerminalStyle {
-    pub fn row_height(&self) -> f32 {
-        row_height(self.font_size, self.line_height_factor)
+    pub(crate) fn raw_line_height(&self) -> f32 {
+        self.font_size * self.line_height_factor
     }
 }
 
@@ -1319,6 +1403,235 @@ impl TerminalElement {
     }
 }
 
+struct AsciiSpan {
+    row: usize,
+    col: usize,
+    layout: Arc<LineLayout>,
+    baseline_dp: i32,
+    underline_y_dp: i32,
+    strikethrough_y_dp: i32,
+    colors: Vec<Hsla>,
+    #[cfg(test)]
+    text: String,
+    #[cfg(test)]
+    runs: Vec<TextRun>,
+}
+
+struct SingleCellText {
+    row: usize,
+    col: usize,
+    layout: Arc<LineLayout>,
+    baseline_dp: i32,
+    color: Hsla,
+}
+
+struct PaintedUnderline {
+    origin: Point<Pixels>,
+    width: Pixels,
+    style: UnderlineStyle,
+}
+
+struct PaintedStrikethrough {
+    origin: Point<Pixels>,
+    width: Pixels,
+    style: StrikethroughStyle,
+}
+
+struct AsciiSpanBuilder {
+    row: usize,
+    col: usize,
+    text: String,
+    runs: Vec<TextRun>,
+    colors: Vec<Hsla>,
+    /// True when this 1-cell span holds the focused block cursor cell so
+    /// neighboring ASCII cells never merge into a ligature across the cursor.
+    isolated_cursor: bool,
+}
+
+fn font_only_run(len: usize, font: Font) -> TextRun {
+    TextRun {
+        len,
+        font,
+        color: gpui::white(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }
+}
+
+fn layout_baseline_dp(layout: &LineLayout, cell_h_px: Pixels, scale_factor: f32) -> i32 {
+    let padding_top = (cell_h_px - layout.ascent - layout.descent) / 2.;
+    let baseline_offset = padding_top + layout.ascent;
+    round_half_toward_zero(f32::from(baseline_offset) * scale_factor) as i32
+}
+
+fn layout_decoration_offsets_dp(
+    layout: &LineLayout,
+    cell_h_px: Pixels,
+    scale_factor: f32,
+) -> (i32, i32) {
+    let padding_top = (cell_h_px - layout.ascent - layout.descent) / 2.;
+    let baseline_offset = padding_top + layout.ascent;
+    let underline_offset = gpui::underline_y_offset(cell_h_px, layout.ascent, layout.descent);
+    let strikethrough_offset =
+        ((f32::from(layout.ascent) * 0.5) + f32::from(baseline_offset)) * 0.5;
+    (
+        round_half_toward_zero(f32::from(underline_offset) * scale_factor) as i32,
+        round_half_toward_zero(strikethrough_offset * scale_factor) as i32,
+    )
+}
+
+fn glyph_cull_bounds(
+    x: Pixels,
+    row_top: Pixels,
+    row_bottom: Pixels,
+    left_overhang: Pixels,
+    right_overhang: Pixels,
+    vertical_overhang: Pixels,
+) -> Bounds<Pixels> {
+    Bounds::from_corners(
+        point(x - left_overhang, row_top - vertical_overhang),
+        point(x + right_overhang, row_bottom + vertical_overhang),
+    )
+}
+
+fn ascii_run_glyph_positions<'a>(
+    span: &'a AsciiSpan,
+    run: &'a gpui::ShapedRun,
+    grid: DeviceGrid,
+) -> impl Iterator<Item = (gpui::GlyphId, bool, usize, Point<Pixels>, Hsla)> + 'a {
+    let baseline_y_px = grid.dp_to_px(grid.row_y_dp(span.row) + span.baseline_dp);
+    let mut last_index: Option<usize> = None;
+    let mut cluster_start_x = px(0.);
+    run.glyphs.iter().map(move |g| {
+        let col_x_px = grid.dp_to_px(grid.col_x_dp(span.col + g.index));
+        let x = if last_index == Some(g.index) {
+            col_x_px + (g.position.x - cluster_start_x)
+        } else {
+            last_index = Some(g.index);
+            cluster_start_x = g.position.x;
+            col_x_px
+        };
+        let origin = point(x, baseline_y_px + g.position.y);
+        let color = span
+            .colors
+            .get(g.index)
+            .copied()
+            .unwrap_or_else(|| span.colors.last().copied().unwrap_or_else(gpui::white));
+        (g.id, g.is_emoji, g.index, origin, color)
+    })
+}
+
+#[cfg(test)]
+fn ascii_span_glyph_positions<'a>(
+    span: &'a AsciiSpan,
+    grid: DeviceGrid,
+) -> impl Iterator<Item = (gpui::FontId, gpui::GlyphId, bool, Point<Pixels>, Hsla)> + 'a {
+    span.layout.runs.iter().flat_map(move |run| {
+        let font_id = run.font_id;
+        ascii_run_glyph_positions(span, run, grid).map(
+            move |(glyph_id, is_emoji, _, origin, color)| {
+                (font_id, glyph_id, is_emoji, origin, color)
+            },
+        )
+    })
+}
+
+fn paint_ascii_span(span: &AsciiSpan, grid: DeviceGrid, font_size: Pixels, window: &mut Window) {
+    let mask_bounds = window.content_mask().bounds;
+    let text_system = window.text_system().clone();
+    let row_top = grid.dp_to_px(grid.row_y_dp(span.row));
+    let row_bottom = grid.dp_to_px(grid.row_y_dp(span.row + 1));
+    let cell_w = grid.cell_width_px();
+    let cell_h = grid.cell_height_px();
+
+    for run in &span.layout.runs {
+        let max_glyph_size = text_system.bounding_box(run.font_id, font_size).size;
+        let v_overhang = max_glyph_size.height.max(cell_h);
+        if row_bottom + v_overhang <= mask_bounds.top()
+            || row_top - v_overhang >= mask_bounds.bottom()
+        {
+            continue;
+        }
+        let right_overhang = max_glyph_size.width.max(cell_w * 2.);
+        for (glyph_id, is_emoji, index, origin, color) in ascii_run_glyph_positions(span, run, grid)
+        {
+            // Allow left ink overhang across preceding cells in the span so
+            // multi-cell ligatures anchored at their final column (e.g. `->`,
+            // `===`, `<==>`) still paint when their tail cell sits past the
+            // right edge of the active content mask.
+            let left_overhang = max_glyph_size
+                .width
+                .max(cell_w * (index.min(8) as f32 + 1.));
+            if !glyph_cull_bounds(
+                origin.x,
+                row_top,
+                row_bottom,
+                left_overhang,
+                right_overhang,
+                v_overhang,
+            )
+            .intersects(&mask_bounds)
+            {
+                continue;
+            }
+            if is_emoji {
+                let _ = window.paint_emoji(origin, run.font_id, glyph_id, font_size);
+            } else {
+                let _ = window.paint_glyph(origin, run.font_id, glyph_id, font_size, color);
+            }
+        }
+    }
+}
+
+fn paint_single_cell_layout(
+    cell: &SingleCellText,
+    grid: DeviceGrid,
+    font_size: Pixels,
+    window: &mut Window,
+) {
+    let mask_bounds = window.content_mask().bounds;
+    let text_system = window.text_system().clone();
+    let col_x_px = grid.dp_to_px(grid.col_x_dp(cell.col));
+    let row_top = grid.dp_to_px(grid.row_y_dp(cell.row));
+    let row_bottom = grid.dp_to_px(grid.row_y_dp(cell.row + 1));
+    let baseline_y_px = grid.dp_to_px(grid.row_y_dp(cell.row) + cell.baseline_dp);
+    let cell_w = grid.cell_width_px();
+    let cell_h = grid.cell_height_px();
+
+    for run in &cell.layout.runs {
+        let max_glyph_size = text_system.bounding_box(run.font_id, font_size).size;
+        let v_overhang = max_glyph_size.height.max(cell_h);
+        if row_bottom + v_overhang <= mask_bounds.top()
+            || row_top - v_overhang >= mask_bounds.bottom()
+        {
+            continue;
+        }
+        let left_overhang = max_glyph_size.width.max(cell_w);
+        let right_overhang = max_glyph_size.width.max(cell_w * 2.);
+        for g in &run.glyphs {
+            let origin = point(col_x_px + g.position.x, baseline_y_px + g.position.y);
+            if !glyph_cull_bounds(
+                origin.x,
+                row_top,
+                row_bottom,
+                left_overhang,
+                right_overhang,
+                v_overhang,
+            )
+            .intersects(&mask_bounds)
+            {
+                continue;
+            }
+            if g.is_emoji {
+                let _ = window.paint_emoji(origin, run.font_id, g.id, font_size);
+            } else {
+                let _ = window.paint_glyph(origin, run.font_id, g.id, font_size, cell.color);
+            }
+        }
+    }
+}
+
 pub struct GridPrepaint {
     pane_background: Rgb,
     screen_lineage: u64,
@@ -1331,31 +1644,20 @@ pub struct GridPrepaint {
     find_current: Vec<Bounds<Pixels>>,
     selections: Vec<Bounds<Pixels>>,
     procedural: Vec<ProceduralCell>,
-    lines: Vec<(Point<Pixels>, ShapedLine)>,
+    ascii_spans: Vec<AsciiSpan>,
+    non_ascii_cells: Vec<SingleCellText>,
+    underlines: Vec<PaintedUnderline>,
+    strikethroughs: Vec<PaintedStrikethrough>,
     cursor: Option<(Bounds<Pixels>, CursorShape)>,
     cursor_procedural: Option<ProceduralCell>,
-    cursor_text: Option<(Point<Pixels>, ShapedLine)>,
+    cursor_text: Option<SingleCellText>,
     cursor_cell: Option<Bounds<Pixels>>,
     marked_text: Option<(Bounds<Pixels>, ShapedLine, Hsla)>,
-    cell_width: Pixels,
-    line_height: Pixels,
-    scale_factor: f32,
-    cols: usize,
-    rows: usize,
+    grid: DeviceGrid,
     mode: TermMode,
     hovered_link: Option<TerminalLink>,
     link_modifier_held: bool,
     hitbox: Hitbox,
-}
-
-struct StyledSpan {
-    col: usize,
-    text: String,
-    runs: Vec<TextRun>,
-    /// True only while every cell in the span is narrow ASCII; only
-    /// such spans may be extended (their byte len == column count and
-    /// the monospace advance is exact).
-    ascii_only: bool,
 }
 
 impl Element for TerminalElement {
@@ -1402,7 +1704,7 @@ impl Element for TerminalElement {
         let cell_width = text_system
             .em_advance(font_id, font_size)
             .unwrap_or(px(self.style.font_size * 0.6));
-        let line_height = px(self.style.row_height());
+        let raw_line_height = self.style.raw_line_height();
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
         if !self.session.control().desktop() {
@@ -1412,11 +1714,11 @@ impl Element for TerminalElement {
         }
         let texture_store = TerminalTextureCache::attach_mirror(&self.session, cx);
         let scale_factor = window.scale_factor();
-        let measured = terminal_grid_size(
+        let measured = measure_terminal_grid(
             f32::from(bounds.size.width),
             f32::from(bounds.size.height),
             f32::from(cell_width),
-            f32::from(line_height),
+            raw_line_height,
             scale_factor,
         );
         let (last_cols, last_rows) = self.session.size();
@@ -1470,6 +1772,14 @@ impl Element for TerminalElement {
             }
             SizePushVerdict::Unchanged | SizePushVerdict::SuppressedNonOwner => {}
             SizePushVerdict::SuppressedUnplaced => {
+                let grid = DeviceGrid::from_bounds(
+                    bounds,
+                    f32::from(cell_width),
+                    raw_line_height,
+                    scale_factor,
+                    last_cols,
+                    last_rows,
+                );
                 return GridPrepaint {
                     pane_background: self.style.palette.background,
                     screen_lineage: 0,
@@ -1482,17 +1792,16 @@ impl Element for TerminalElement {
                     find_current: Vec::new(),
                     selections: Vec::new(),
                     procedural: Vec::new(),
-                    lines: Vec::new(),
+                    ascii_spans: Vec::new(),
+                    non_ascii_cells: Vec::new(),
+                    underlines: Vec::new(),
+                    strikethroughs: Vec::new(),
                     cursor: None,
                     cursor_procedural: None,
                     cursor_text: None,
                     cursor_cell: None,
                     marked_text: None,
-                    cell_width,
-                    line_height,
-                    scale_factor,
-                    cols: last_cols as usize,
-                    rows: last_rows as usize,
+                    grid,
                     mode: TermMode::NONE,
                     hovered_link: None,
                     link_modifier_held: false,
@@ -1502,13 +1811,17 @@ impl Element for TerminalElement {
         }
         let snapshot = self.session.viewport_snapshot();
         let (cols, rows) = (snapshot.cols() as u16, snapshot.rows() as u16);
-        let geometry = TerminalGeometry {
+        let grid = DeviceGrid::from_bounds(
             bounds,
-            cell_width,
-            line_height,
+            f32::from(cell_width),
+            raw_line_height,
             scale_factor,
-            cols: cols as usize,
-            rows: rows as usize,
+            cols,
+            rows,
+        );
+        let geometry = TerminalGeometry {
+            pane_bounds: bounds,
+            grid,
         };
         // Hitbox ids are fresh every frame and `mouse_hit_test` is only
         // recomputed after prepaint, so `hitbox.is_hovered` is always false
@@ -1611,16 +1924,16 @@ impl Element for TerminalElement {
 
         let terminal_palette = self.style.palette;
         let base = palette::base_palette_for(terminal_palette);
-        let mut backgrounds: Vec<(Bounds<Pixels>, Hsla)> = Vec::new();
-        let mut selections: Vec<Bounds<Pixels>> = Vec::new();
-        let mut selection_end = None;
-        let mut find_matches: Vec<Bounds<Pixels>> = Vec::new();
-        let mut find_current: Vec<Bounds<Pixels>> = Vec::new();
-        let mut find_match_end = None;
-        let mut find_current_end = None;
+        let mut bg_runs: Vec<BgRun> = Vec::new();
+        let mut selection_spans: Vec<GridSpan> = Vec::new();
+        let mut find_match_spans: Vec<FindSpan> = Vec::new();
+        let mut find_current_spans: Vec<FindSpan> = Vec::new();
         let find_text = theme::find_highlight().text;
         let mut procedural = Vec::new();
-        let mut spans: Vec<(usize, StyledSpan)> = Vec::new();
+        let mut ascii_span_builders: Vec<AsciiSpanBuilder> = Vec::new();
+        let mut non_ascii_cells: Vec<SingleCellText> = Vec::new();
+        let mut pending_underlines: Vec<PendingDecorationRun<UnderlineStyle>> = Vec::new();
+        let mut pending_strikethroughs: Vec<PendingDecorationRun<StrikethroughStyle>> = Vec::new();
         let mut cursor = None;
         let mut cursor_procedural = None;
         let mut cursor_text = None;
@@ -1632,6 +1945,11 @@ impl Element for TerminalElement {
         let mode = view.mode();
         let display_offset = view.display_offset();
         let renderable_cursor = view.cursor();
+        let focused = self.focus_handle.is_focused(window);
+        // Gate block-cursor span isolation on focus + block shape (independent
+        // of blink phase) so ligatures never flicker on blink ticks.
+        let focused_block_cursor_point = (focused && renderable_cursor.shape == CursorShape::Block)
+            .then_some(renderable_cursor.point);
         let highlights = self
             .find
             .as_ref()
@@ -1646,9 +1964,7 @@ impl Element for TerminalElement {
             pane_key,
             &snapshot,
             bounds,
-            cell_width,
-            line_height,
-            scale_factor,
+            grid,
         );
         let marked_foreground = view.resolve_color(
             Color::Named(NamedColor::Foreground),
@@ -1660,6 +1976,7 @@ impl Element for TerminalElement {
             &base,
             terminal_palette,
         );
+        let cell_h_px = grid.cell_height_px();
 
         for cell in view.visible_cells() {
             let (row, col) = (cell.viewport_row, cell.viewport_col);
@@ -1674,22 +1991,7 @@ impl Element for TerminalElement {
                 cursor_cols = cell_cols;
             }
             if cell.selected && !flags.contains(Flags::WIDE_CHAR_SPACER) {
-                let quad_bounds = Bounds::new(
-                    point(
-                        bounds.left() + cell_width * col as f32,
-                        bounds.top() + line_height * row as f32,
-                    ),
-                    size(cell_width * cell_cols as f32, line_height),
-                );
-                match (selection_end, selections.last_mut()) {
-                    (Some((last_row, last_column)), Some(last))
-                        if last_row == row && last_column == col =>
-                    {
-                        last.size.width += quad_bounds.size.width;
-                    }
-                    _ => selections.push(quad_bounds),
-                }
-                selection_end = Some((row, col + cell_cols));
+                push_selection_cell(&mut selection_spans, row, col, cell_cols);
             }
 
             while highlighted
@@ -1706,23 +2008,11 @@ impl Element for TerminalElement {
                     .get(next_match)
                     .is_some_and(|found| found.contains(&cell.point));
             if in_match && !flags.contains(Flags::WIDE_CHAR_SPACER) {
-                let quad_bounds = Bounds::new(
-                    point(
-                        bounds.left() + cell_width * col as f32,
-                        bounds.top() + line_height * row as f32,
-                    ),
-                    size(cell_width * cell_cols as f32, line_height),
-                );
                 let cell_at = (next_match, row, col, cell_cols);
                 if in_current {
-                    push_match_cell(
-                        &mut find_current,
-                        &mut find_current_end,
-                        cell_at,
-                        quad_bounds,
-                    );
+                    push_match_cell(&mut find_current_spans, cell_at);
                 } else {
-                    push_match_cell(&mut find_matches, &mut find_match_end, cell_at, quad_bounds);
+                    push_match_cell(&mut find_match_spans, cell_at);
                 }
             }
 
@@ -1742,90 +2032,128 @@ impl Element for TerminalElement {
             let explicit_bg =
                 cell.bg() != Color::Named(NamedColor::Background) || flags.contains(Flags::INVERSE);
             if bg != marked_background || (!image_bands[0].is_empty() && explicit_bg) {
-                let quad_bounds = Bounds::new(
-                    point(
-                        bounds.left() + cell_width * col as f32,
-                        bounds.top() + line_height * row as f32,
-                    ),
-                    size(cell_width * cell_cols as f32, line_height),
-                );
-                // Merge with the previous quad when contiguous and
-                // same color, to keep quad count sane.
-                match backgrounds.last_mut() {
-                    Some((last, color))
-                        if *color == to_hsla(bg, 1.)
-                            && last.top() == quad_bounds.top()
-                            && last.right() == quad_bounds.left() =>
-                    {
-                        last.size.width += quad_bounds.size.width;
-                    }
-                    _ => backgrounds.push((quad_bounds, to_hsla(bg, 1.))),
-                }
+                push_bg_cell(&mut bg_runs, row, col, cell_cols, to_hsla(bg, 1.));
             }
 
             let cell_c = cell.c();
             // Kitty Unicode placeholder cells (`U+10EEEE`) encode image and
             // placement IDs in their foreground/underline attributes while
             // Ghostty emits their visual runs in `snapshot.image_placements()`.
-            if cell_c == '\u{10EEEE}' {
+            // Hidden cells (`Flags::HIDDEN`) skip glyphs and text decorations.
+            if cell_c == '\u{10EEEE}' || flags.contains(Flags::HIDDEN) {
                 continue;
             }
             let link_underlined = hovered_link
                 .as_ref()
                 .is_some_and(|link| link.contains(cell.point));
-            let uses_text_decorations =
-                link_underlined || flags.intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT);
-            let cell_zerowidth = cell.zerowidth();
-            let Some(text) = painted_cell_text(
-                cell_c,
-                cell_zerowidth,
-                flags.contains(Flags::HIDDEN),
-                uses_text_decorations,
-            ) else {
-                continue;
+            let link_armed = link_underlined && link_modifier_held;
+            let text_color = if in_current {
+                find_text
+            } else if link_armed {
+                theme::accent()
+            } else {
+                to_hsla(fg, 1.)
             };
-            if !uses_text_decorations {
-                if let Some(procedural_cell) = ProceduralCell::new(
-                    cell_c,
-                    snapped_cell_bounds(
-                        bounds,
-                        cell_width,
-                        line_height,
+            let underline = if link_underlined {
+                Some(UnderlineStyle {
+                    color: Some(text_color),
+                    thickness: px(self.style.app_zoom),
+                    wavy: false,
+                })
+            } else if flags.intersects(Flags::ALL_UNDERLINES) {
+                Some(UnderlineStyle {
+                    color: Some(to_hsla(
+                        cell.underline_color()
+                            .map(|color| view.resolve_color(color, &base, terminal_palette))
+                            .unwrap_or(fg),
+                        1.,
+                    )),
+                    thickness: px(self.style.app_zoom),
+                    wavy: flags.contains(Flags::UNDERCURL),
+                })
+            } else {
+                None
+            };
+            let strikethrough = if flags.contains(Flags::STRIKEOUT) {
+                Some(StrikethroughStyle {
+                    color: Some(to_hsla(fg, 1.)),
+                    thickness: px(self.style.app_zoom),
+                })
+            } else {
+                None
+            };
+            let cell_zerowidth = cell.zerowidth();
+            let Some(text) = cell_text(cell_c, cell_zerowidth) else {
+                // Unshaped spaces keep stable base-font decoration metrics so
+                // hovered links stay unbroken across interior spaces without
+                // shaping dummy spaces or borrowing metrics from other rows.
+                if let Some(style) = underline {
+                    push_pending_decoration_cell(
+                        &mut pending_underlines,
                         row,
                         col,
-                        window.scale_factor(),
-                    ),
-                    cell_width,
-                    if in_current {
-                        find_text
-                    } else {
-                        to_hsla(fg, 1.)
-                    },
-                    to_hsla(bg, 1.),
-                    font_size,
-                ) {
-                    if cell.point == renderable_cursor.point
-                        && renderable_cursor.shape == CursorShape::Block
-                    {
-                        cursor_procedural = ProceduralCell::new(
-                            cell_c,
-                            snapped_cell_bounds(
-                                bounds,
-                                cell_width,
-                                line_height,
-                                row,
-                                col,
-                                window.scale_factor(),
-                            ),
-                            cell_width,
-                            to_hsla(terminal_palette.cursor_accent, 1.),
-                            to_hsla(terminal_palette.cursor, 1.),
-                            font_size,
-                        );
-                    }
-                    procedural.push(procedural_cell);
-                    continue;
+                        cell_cols,
+                        style,
+                        DecorationMetricSource::Base,
+                    );
                 }
+                if let Some(style) = strikethrough {
+                    push_pending_decoration_cell(
+                        &mut pending_strikethroughs,
+                        row,
+                        col,
+                        cell_cols,
+                        style,
+                        DecorationMetricSource::Base,
+                    );
+                }
+                continue;
+            };
+            let cell_rect_dp = if wide {
+                grid.span_rect_dp(row, col, col + cell_cols)
+            } else {
+                grid.cell_rect_dp(row, col)
+            };
+            if let Some(procedural_cell) = ProceduralCell::new(
+                cell_c,
+                cell_rect_dp,
+                grid.scale_factor,
+                text_color,
+                to_hsla(bg, 1.),
+                font_size,
+            ) {
+                if let Some(style) = underline {
+                    push_pending_decoration_cell(
+                        &mut pending_underlines,
+                        row,
+                        col,
+                        cell_cols,
+                        style,
+                        DecorationMetricSource::Base,
+                    );
+                }
+                if let Some(style) = strikethrough {
+                    push_pending_decoration_cell(
+                        &mut pending_strikethroughs,
+                        row,
+                        col,
+                        cell_cols,
+                        style,
+                        DecorationMetricSource::Base,
+                    );
+                }
+                if focused_block_cursor_point == Some(cell.point) {
+                    cursor_procedural = ProceduralCell::new(
+                        cell_c,
+                        cell_rect_dp,
+                        grid.scale_factor,
+                        to_hsla(terminal_palette.cursor_accent, 1.),
+                        to_hsla(terminal_palette.cursor, 1.),
+                        font_size,
+                    );
+                }
+                procedural.push(procedural_cell);
+                continue;
             }
 
             let mut cell_font: Font = if wants_text_presentation(cell_c, wide, cell_zerowidth) {
@@ -1849,122 +2177,149 @@ impl Element for TerminalElement {
                     &text,
                 );
             }
-            let link_armed = link_underlined && link_modifier_held;
-            let text_color = if in_current {
-                find_text
-            } else if link_armed {
-                theme::accent()
-            } else {
-                to_hsla(fg, 1.)
-            };
-            let underline = if link_underlined {
-                Some(gpui::UnderlineStyle {
-                    color: Some(text_color),
-                    thickness: px(self.style.app_zoom),
-                    wavy: false,
-                })
-            } else if flags.intersects(Flags::ALL_UNDERLINES) {
-                Some(gpui::UnderlineStyle {
-                    color: Some(to_hsla(
-                        cell.underline_color()
-                            .map(|color| view.resolve_color(color, &base, terminal_palette))
-                            .unwrap_or(fg),
-                        1.,
-                    )),
-                    thickness: px(self.style.app_zoom),
-                    wavy: flags.contains(Flags::UNDERCURL),
-                })
-            } else {
-                None
-            };
-            let strikethrough = if flags.contains(Flags::STRIKEOUT) {
-                Some(gpui::StrikethroughStyle {
-                    color: Some(to_hsla(fg, 1.)),
-                    thickness: px(self.style.app_zoom),
-                })
-            } else {
-                None
-            };
 
-            let run = TextRun {
-                len: text.len(),
-                font: cell_font,
-                color: text_color,
-                background_color: None,
-                underline,
-                strikethrough,
-            };
-            if cell.point == renderable_cursor.point
-                && renderable_cursor.shape == CursorShape::Block
-            {
-                let mut cursor_run = run.clone();
-                cursor_run.color = to_hsla(terminal_palette.cursor_accent, 1.);
-                cursor_run.underline = None;
-                cursor_run.strikethrough = None;
-                cursor_text = Some((
-                    point(
-                        bounds.left() + cell_width * col as f32,
-                        bounds.top() + line_height * row as f32,
-                    ),
-                    window.text_system().shape_line(
-                        SharedString::from(text.clone()),
-                        font_size,
-                        &[cursor_run],
-                        None,
-                    ),
-                ));
+            let isolated_cursor = focused_block_cursor_point == Some(cell.point);
+            if isolated_cursor {
+                let cursor_run = font_only_run(text.len(), cell_font.clone());
+                let layout = window.text_system().layout_line(
+                    SharedString::from(text.clone()),
+                    font_size,
+                    &[cursor_run],
+                    None,
+                );
+                let baseline_dp = layout_baseline_dp(&layout, cell_h_px, grid.scale_factor);
+                cursor_text = Some(SingleCellText {
+                    row,
+                    col,
+                    layout,
+                    baseline_dp,
+                    color: to_hsla(terminal_palette.cursor_accent, 1.),
+                });
             }
 
-            // Extend the open span only when BOTH the span so far
-            // and this cell are simple ASCII — an ASCII cell after
-            // a non-ASCII narrow glyph (box drawing, braille)
-            // must start its own span, or it inherits the
-            // fallback font's advance and skews off the grid.
+            // Extend the open ASCII span only when both the span so far and
+            // this cell are simple narrow ASCII (neither isolated by a focused
+            // block cursor): byte indices then equal column offsets and
+            // font-only runs preserve `calt` ligatures while keeping GPUI's
+            // `LineLayoutCache` warm across color/decoration changes.
             let simple = !wide && cell_c.is_ascii() && cell_zerowidth.is_none();
-            let extended = simple
-                && match spans.last_mut() {
-                    Some((last_row, span))
-                        if *last_row == row
-                            && span.ascii_only
-                            && span.col + span.text.len() == col =>
-                    {
-                        match span.runs.last_mut() {
-                            Some(last_run)
-                                if last_run.font == run.font
-                                    && last_run.color == run.color
-                                    && last_run.underline == run.underline
-                                    && last_run.strikethrough == run.strikethrough =>
-                            {
-                                last_run.len += run.len;
-                            }
-                            _ => span.runs.push(run.clone()),
+            if simple {
+                let run = font_only_run(text.len(), cell_font);
+                let can_extend = !isolated_cursor
+                    && ascii_span_builders.last().is_some_and(|span| {
+                        !span.isolated_cursor
+                            && span.row == row
+                            && span.col + span.text.len() == col
+                    });
+                if can_extend {
+                    let span = ascii_span_builders.last_mut().unwrap();
+                    match span.runs.last_mut() {
+                        Some(last_run) if last_run.font == run.font => {
+                            last_run.len += run.len;
                         }
-                        span.text.push_str(&text);
-                        true
+                        _ => span.runs.push(run),
                     }
-                    _ => false,
-                };
-            if !extended {
-                spans.push((
-                    row,
-                    StyledSpan {
+                    span.text.push_str(&text);
+                    span.colors.push(text_color);
+                } else {
+                    ascii_span_builders.push(AsciiSpanBuilder {
+                        row,
                         col,
                         text,
                         runs: vec![run],
-                        ascii_only: simple,
-                    },
-                ));
+                        colors: vec![text_color],
+                        isolated_cursor,
+                    });
+                }
+                let span_idx = ascii_span_builders.len() - 1;
+                if let Some(style) = underline {
+                    push_pending_decoration_cell(
+                        &mut pending_underlines,
+                        row,
+                        col,
+                        cell_cols,
+                        style,
+                        DecorationMetricSource::AsciiSpan(span_idx),
+                    );
+                }
+                if let Some(style) = strikethrough {
+                    push_pending_decoration_cell(
+                        &mut pending_strikethroughs,
+                        row,
+                        col,
+                        cell_cols,
+                        style,
+                        DecorationMetricSource::AsciiSpan(span_idx),
+                    );
+                }
+            } else {
+                let run = font_only_run(text.len(), cell_font);
+                let layout = window.text_system().layout_line(
+                    SharedString::from(text),
+                    font_size,
+                    &[run],
+                    None,
+                );
+                let baseline_dp = layout_baseline_dp(&layout, cell_h_px, grid.scale_factor);
+                if underline.is_some() || strikethrough.is_some() {
+                    let (ul_y_dp, st_y_dp) =
+                        layout_decoration_offsets_dp(&layout, cell_h_px, grid.scale_factor);
+                    if let Some(style) = underline {
+                        push_pending_decoration_cell(
+                            &mut pending_underlines,
+                            row,
+                            col,
+                            cell_cols,
+                            style,
+                            DecorationMetricSource::FixedY(ul_y_dp),
+                        );
+                    }
+                    if let Some(style) = strikethrough {
+                        push_pending_decoration_cell(
+                            &mut pending_strikethroughs,
+                            row,
+                            col,
+                            cell_cols,
+                            style,
+                            DecorationMetricSource::FixedY(st_y_dp),
+                        );
+                    }
+                }
+                non_ascii_cells.push(SingleCellText {
+                    row,
+                    col,
+                    layout,
+                    baseline_dp,
+                    color: text_color,
+                });
             }
         }
 
+        let backgrounds: Vec<(Bounds<Pixels>, Hsla)> = bg_runs
+            .into_iter()
+            .map(|run| {
+                (
+                    grid.span_bounds(run.row, run.col_start, run.col_end),
+                    run.color,
+                )
+            })
+            .collect();
+        let selections: Vec<Bounds<Pixels>> = selection_spans
+            .into_iter()
+            .map(|span| grid.span_bounds(span.row, span.col_start, span.col_end))
+            .collect();
+        let find_matches: Vec<Bounds<Pixels>> = find_match_spans
+            .into_iter()
+            .map(|span| grid.span_bounds(span.row, span.col_start, span.col_end))
+            .collect();
+        let find_current: Vec<Bounds<Pixels>> = find_current_spans
+            .into_iter()
+            .map(|span| grid.span_bounds(span.row, span.col_start, span.col_end))
+            .collect();
+
         if let Some(vp) = point_to_viewport(display_offset, renderable_cursor.point) {
             if vp.line < rows as usize && vp.column.0 < cols as usize {
-                let origin = point(
-                    bounds.left() + cell_width * vp.column.0 as f32,
-                    bounds.top() + line_height * vp.line as f32,
-                );
-                let bounds =
-                    Bounds::new(origin, size(cell_width * cursor_cols as f32, line_height));
+                let bounds = grid.cell_bounds(vp.line, vp.column.0, cursor_cols);
                 cursor_cell = Some(bounds);
                 if renderable_cursor.shape != CursorShape::Hidden {
                     cursor = Some((bounds, renderable_cursor.shape));
@@ -1973,10 +2328,7 @@ impl Element for TerminalElement {
                 }
             }
         }
-        let blinking = cursor_blinks
-            && cursor.is_some()
-            && self.focus_handle.is_focused(window)
-            && window.is_window_active();
+        let blinking = cursor_blinks && cursor.is_some() && focused && window.is_window_active();
         let restart = (
             self.session.output_activity().last_seq,
             self.session.typed_count(),
@@ -1988,22 +2340,87 @@ impl Element for TerminalElement {
             cursor = None;
         }
 
-        let lines = spans
+        let ascii_spans: Vec<AsciiSpan> = ascii_span_builders
             .into_iter()
-            .map(|(row, span)| {
-                let shaped = window.text_system().shape_line(
+            .map(|span| {
+                #[cfg(test)]
+                let text = span.text.clone();
+                let layout = window.text_system().layout_line(
                     SharedString::from(span.text),
                     font_size,
                     &span.runs,
                     None,
                 );
-                (
-                    point(
-                        bounds.left() + cell_width * span.col as f32,
-                        bounds.top() + line_height * row as f32,
-                    ),
-                    shaped,
-                )
+                let baseline_dp = layout_baseline_dp(&layout, cell_h_px, grid.scale_factor);
+                let (underline_y_dp, strikethrough_y_dp) =
+                    layout_decoration_offsets_dp(&layout, cell_h_px, grid.scale_factor);
+                AsciiSpan {
+                    row: span.row,
+                    col: span.col,
+                    layout,
+                    baseline_dp,
+                    underline_y_dp,
+                    strikethrough_y_dp,
+                    colors: span.colors,
+                    #[cfg(test)]
+                    text,
+                    #[cfg(test)]
+                    runs: span.runs,
+                }
+            })
+            .collect();
+
+        let needs_base_metrics = pending_underlines
+            .iter()
+            .any(|run| run.source == DecorationMetricSource::Base)
+            || pending_strikethroughs
+                .iter()
+                .any(|run| run.source == DecorationMetricSource::Base);
+        let (base_underline_y_dp, base_strikethrough_y_dp) = if needs_base_metrics {
+            let base_layout = window.text_system().layout_line(
+                SharedString::from("x"),
+                font_size,
+                &[font_only_run(1, base_font.clone())],
+                None,
+            );
+            layout_decoration_offsets_dp(&base_layout, cell_h_px, grid.scale_factor)
+        } else {
+            (0, 0)
+        };
+        let underline_runs =
+            coalesce_resolved_decorations(pending_underlines, |source| match source {
+                DecorationMetricSource::Base => base_underline_y_dp,
+                DecorationMetricSource::FixedY(y_dp) => y_dp,
+                DecorationMetricSource::AsciiSpan(idx) => ascii_spans[idx].underline_y_dp,
+            });
+        let strikethrough_runs =
+            coalesce_resolved_decorations(pending_strikethroughs, |source| match source {
+                DecorationMetricSource::Base => base_strikethrough_y_dp,
+                DecorationMetricSource::FixedY(y_dp) => y_dp,
+                DecorationMetricSource::AsciiSpan(idx) => ascii_spans[idx].strikethrough_y_dp,
+            });
+        let underlines: Vec<PaintedUnderline> = underline_runs
+            .into_iter()
+            .map(|run| PaintedUnderline {
+                origin: point(
+                    grid.dp_to_px(grid.col_x_dp(run.col_start)),
+                    grid.dp_to_px(grid.row_y_dp(run.row) + run.y_dp),
+                ),
+                width: grid
+                    .dp_to_px(((run.col_end - run.col_start) as i32) * i32::from(grid.cell_w_dp)),
+                style: run.style,
+            })
+            .collect();
+        let strikethroughs: Vec<PaintedStrikethrough> = strikethrough_runs
+            .into_iter()
+            .map(|run| PaintedStrikethrough {
+                origin: point(
+                    grid.dp_to_px(grid.col_x_dp(run.col_start)),
+                    grid.dp_to_px(grid.row_y_dp(run.row) + run.y_dp),
+                ),
+                width: grid
+                    .dp_to_px(((run.col_end - run.col_start) as i32) * i32::from(grid.cell_w_dp)),
+                style: run.style,
             })
             .collect();
 
@@ -2050,17 +2467,16 @@ impl Element for TerminalElement {
             find_current,
             selections,
             procedural,
-            lines,
+            ascii_spans,
+            non_ascii_cells,
+            underlines,
+            strikethroughs,
             cursor,
             cursor_procedural,
             cursor_text,
             cursor_cell,
             marked_text,
-            cell_width,
-            line_height,
-            scale_factor,
-            cols: cols as usize,
-            rows: rows as usize,
+            grid,
             mode,
             hovered_link,
             link_modifier_held,
@@ -2078,6 +2494,8 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let grid = prepaint.grid;
+        let font_size = px(self.style.font_size);
         let pane_bg = to_hsla(prepaint.pane_background, 1.);
         window.paint_quad(fill(bounds, pane_bg));
         #[cfg(test)]
@@ -2143,18 +2561,32 @@ impl Element for TerminalElement {
         for cell in &prepaint.procedural {
             cell.paint(window);
         }
-        for (origin, line) in &prepaint.lines {
-            let _ = line.paint(
-                *origin,
-                prepaint.line_height,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
+        let has_text = !prepaint.ascii_spans.is_empty()
+            || !prepaint.non_ascii_cells.is_empty()
+            || !prepaint.underlines.is_empty()
+            || !prepaint.strikethroughs.is_empty();
+        if has_text {
+            window.paint_layer(|window| {
+                for span in &prepaint.ascii_spans {
+                    paint_ascii_span(span, grid, font_size, window);
+                }
+                for cell in &prepaint.non_ascii_cells {
+                    paint_single_cell_layout(cell, grid, font_size, window);
+                }
+                for underline in &prepaint.underlines {
+                    window.paint_underline(underline.origin, underline.width, &underline.style);
+                }
+                for strikethrough in &prepaint.strikethroughs {
+                    window.paint_strikethrough(
+                        strikethrough.origin,
+                        strikethrough.width,
+                        &strikethrough.style,
+                    );
+                }
+            });
         }
         #[cfg(test)]
-        if !prepaint.lines.is_empty() || !prepaint.procedural.is_empty() {
+        if has_text || !prepaint.procedural.is_empty() {
             super::graphics::record_paint_event(super::graphics::PaintEvent::Text, cx);
         }
         paint_band(
@@ -2197,13 +2629,13 @@ impl Element for TerminalElement {
                 window.paint_quad(fill(
                     Bounds::new(
                         cursor_bounds.origin,
-                        size(line.width.max(prepaint.cell_width), prepaint.line_height),
+                        size(line.width.max(grid.cell_width_px()), grid.cell_height_px()),
                     ),
                     *background,
                 ));
                 let _ = line.paint(
                     cursor_bounds.origin,
-                    prepaint.line_height,
+                    grid.cell_height_px(),
                     TextAlign::Left,
                     None,
                     window,
@@ -2226,15 +2658,8 @@ impl Element for TerminalElement {
                             if let Some(cell) = &prepaint.cursor_procedural {
                                 cell.paint(window);
                             }
-                            if let Some((origin, line)) = &prepaint.cursor_text {
-                                let _ = line.paint(
-                                    *origin,
-                                    prepaint.line_height,
-                                    TextAlign::Left,
-                                    None,
-                                    window,
-                                    cx,
-                                );
+                            if let Some(cell) = &prepaint.cursor_text {
+                                paint_single_cell_layout(cell, grid, font_size, window);
                             }
                         },
                     );
@@ -2256,12 +2681,9 @@ impl Element for TerminalElement {
                 CursorShape::Hidden => {}
             }
         }
-        let input_bounds = prepaint.cursor_cell.unwrap_or_else(|| {
-            Bounds::new(
-                bounds.origin,
-                size(prepaint.cell_width, prepaint.line_height),
-            )
-        });
+        let input_bounds = prepaint
+            .cursor_cell
+            .unwrap_or_else(|| grid.cell_bounds(0, 0, 1));
         window.handle_input(
             &self.focus_handle,
             TerminalInputHandler::new(input_bounds, self.input.clone()),
@@ -2283,12 +2705,8 @@ impl Element for TerminalElement {
         window.set_cursor_style(cursor_style, &prepaint.hitbox);
         self.register_mouse_listeners(
             TerminalGeometry {
-                bounds,
-                cell_width: prepaint.cell_width,
-                line_height: prepaint.line_height,
-                scale_factor: prepaint.scale_factor,
-                cols: prepaint.cols,
-                rows: prepaint.rows,
+                pane_bounds: bounds,
+                grid,
             },
             prepaint.hitbox.clone(),
             window,
@@ -2317,10 +2735,15 @@ mod tests {
         CellFlags as Flags, Column, GridPoint, Line, Side, TerminalModeFlags as TermMode,
     };
 
+    use super::super::grid::{
+        measure_pane_grid, measure_terminal_grid, round_half_toward_zero, DeviceGrid,
+    };
     use super::{
-        accumulate_scroll, autoscroll_amount, cell_and_side, cell_text, link_modifier,
-        painted_cell_text, point_for_viewport, push_match_cell, text_presentation_font,
-        viewport_cell, wants_text_presentation, TerminalElement, TerminalGeometry, TerminalInput,
+        accumulate_scroll, ascii_span_glyph_positions, autoscroll_amount, cell_text,
+        coalesce_resolved_decorations, link_modifier, point_for_viewport, push_match_cell,
+        push_pending_decoration_cell, text_presentation_font, viewport_cell,
+        wants_text_presentation, AsciiSpan, DecorationMetricSource, DecorationRun, GridPrepaint,
+        PendingDecorationRun, TerminalElement, TerminalGeometry, TerminalInput,
         TerminalInteraction, TerminalStyle,
     };
     use runner_terminal::mappings::encode_scroll;
@@ -2628,28 +3051,30 @@ mod tests {
 
     #[test]
     fn a_find_match_is_one_box_per_row_at_a_fractional_cell_width() {
-        use gpui::size;
-        let (left, cell_width, line_height) = (px(6.), px(10.4), px(20.8));
-        let mut quads = Vec::new();
-        let mut end = None;
+        let bounds = Bounds::new(point(px(6.), px(0.)), gpui::size(px(300.), px(100.)));
+        let grid = DeviceGrid::from_bounds(bounds, 10.4, 20.8, 1.25, 24, 4);
+        let mut find_spans = Vec::new();
         let mut push = |found, row: usize, cols: std::ops::Range<usize>| {
             for col in cols {
-                let cell = Bounds::new(
-                    point(left + cell_width * col as f32, line_height * row as f32),
-                    size(cell_width, line_height),
-                );
-                push_match_cell(&mut quads, &mut end, (found, row, col, 1), cell);
+                push_match_cell(&mut find_spans, (found, row, col, 1));
             }
         };
         push(0, 1, 5..14);
         push(1, 1, 14..16);
         push(1, 2, 0..3);
-        let spans = quads
+        let spans = find_spans
             .iter()
-            .map(|quad| {
+            .map(|span| {
+                let quad = grid.span_bounds(span.row, span.col_start, span.col_end);
+                let col_start_dp =
+                    round_half_toward_zero(f32::from(quad.left()) * grid.scale_factor) as i32
+                        - grid.origin_x_dp;
+                let width_dp = round_half_toward_zero(f32::from(quad.right()) * grid.scale_factor)
+                    as i32
+                    - round_half_toward_zero(f32::from(quad.left()) * grid.scale_factor) as i32;
                 (
-                    ((quad.left() - left) / cell_width).round() as usize,
-                    (quad.size.width / cell_width).round() as usize,
+                    (col_start_dp / i32::from(grid.cell_w_dp)) as usize,
+                    (width_dp / i32::from(grid.cell_w_dp)) as usize,
                 )
             })
             .collect::<Vec<_>>();
@@ -2930,23 +3355,20 @@ mod tests {
         });
         let mut visual = VisualTestContext::from_window(window.into(), &cx);
         visual.simulate_resize(gpui::size(px(700.), px(300.)));
-        let cell_width = visual.update(|window, cx| {
+        let (cell_width, scale_factor) = visual.update(|window, cx| {
             let font = crate::app_settings::AppSettings::default()
                 .terminal_font_family
                 .font(cx);
             let id = window.text_system().resolve_font(&font);
-            f32::from(window.text_system().em_advance(id, px(14.)).unwrap())
+            (
+                f32::from(window.text_system().em_advance(id, px(14.)).unwrap()),
+                window.scale_factor(),
+            )
         });
         let expected_rows = |factor: f32| {
-            runner_app::terminal_resize::terminal_grid_size(
-                240.,
-                160.,
-                cell_width,
-                super::row_height(14., factor),
-                1.,
-            )
-            .unwrap()
-            .rows
+            measure_terminal_grid(240., 160., cell_width, 14. * factor, scale_factor)
+                .unwrap()
+                .rows
         };
         assert_eq!(super::row_height(14., 1.0), 14.);
         assert_eq!(super::row_height(14., 1.6), 22.);
@@ -3184,13 +3606,10 @@ mod tests {
 
     #[test]
     fn wheel_pointer_uses_displayed_pane_geometry_through_encoding() {
+        let pane_bounds = Bounds::new(point(px(120.), px(80.)), gpui::size(px(200.), px(160.)));
         let geometry = TerminalGeometry {
-            bounds: Bounds::new(point(px(120.), px(80.)), gpui::size(px(200.), px(160.))),
-            cell_width: px(10.),
-            line_height: px(20.),
-            scale_factor: 1.,
-            cols: 20,
-            rows: 8,
+            pane_bounds,
+            grid: DeviceGrid::new(pane_bounds.origin, 10, 20, 20, 8, 1.),
         };
         let header = viewport_cell(geometry, point(px(195.), px(85.)));
         let content = viewport_cell(geometry, point(px(195.), px(165.)));
@@ -3207,10 +3626,7 @@ mod tests {
         );
 
         let changed = TerminalGeometry {
-            cell_width: px(15.),
-            line_height: px(25.),
-            cols: 13,
-            rows: 6,
+            grid: DeviceGrid::new(pane_bounds.origin, 15, 25, 13, 6, 1.),
             ..geometry
         };
         assert_eq!(viewport_cell(changed, point(px(195.), px(165.))), (5, 3));
@@ -3240,11 +3656,13 @@ mod tests {
         // libghostty-vt moves the cursor on HT without storing `'\t'` in
         // column 2, while preserving any existing styled space or space +
         // combining mark at column 2 when redraw fills columns 3-7.
+        // Grid-column decorations now underline styled spaces without shaping
+        // a dummy space glyph.
         for (bytes, expected_painted, expect_colored_underline) in [
             (&b"ab\t\rab\x1b[Ccdefg"[..], None, false),
             (
                 b"ab\x1b[4;58;5;1m \x1b[0m\r\x1b[2C\t\r\x1b[3Ccdefg",
-                Some(" "),
+                None,
                 true,
             ),
             (b"ab\t\rab\x1b[C\xcc\x81cdefg", None, false),
@@ -3265,19 +3683,34 @@ mod tests {
                     Some(runner_terminal::palette::Color::Indexed(1))
                 );
             }
+            let mut pending_underlines: Vec<PendingDecorationRun<bool>> = Vec::new();
             let texts = (0..8)
                 .map(|col| {
                     let cell = at(col);
-                    painted_cell_text(
-                        cell.c(),
-                        cell.zerowidth(),
-                        cell.flags().contains(Flags::HIDDEN),
-                        cell.flags()
-                            .intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT),
-                    )
+                    if cell.flags().contains(Flags::HIDDEN) {
+                        return None;
+                    }
+                    if cell.flags().intersects(Flags::ALL_UNDERLINES) {
+                        push_pending_decoration_cell(
+                            &mut pending_underlines,
+                            0,
+                            col,
+                            1,
+                            true,
+                            DecorationMetricSource::Base,
+                        );
+                    }
+                    cell_text(cell.c(), cell.zerowidth())
                 })
                 .collect::<Vec<_>>();
+            let underline_runs = coalesce_resolved_decorations(pending_underlines, |_| 14);
             assert_eq!(texts[2].as_deref(), expected_painted);
+            assert_eq!(
+                underline_runs
+                    .iter()
+                    .any(|run| run.col_start == 2 && run.col_end == 3),
+                expect_colored_underline
+            );
             let letters = [0, 1, 3, 4, 5, 6, 7]
                 .map(|col| texts[col].as_deref().unwrap())
                 .concat();
@@ -3297,33 +3730,46 @@ mod tests {
         let term = runner_terminal::replay::replay_bytes(30, 2, b"  docs/my plan.md  ");
         let screen = term.screen();
         let link_cols = 2..17;
+        let mut pending_underlines: Vec<PendingDecorationRun<bool>> = Vec::new();
         let texts = (0..19)
             .map(|col| {
                 let cell = screen.cell(GridPoint::new(Line(0), Column(col))).unwrap();
-                painted_cell_text(
-                    cell.c(),
-                    cell.zerowidth(),
-                    cell.flags().contains(Flags::HIDDEN),
-                    link_cols.contains(&col),
-                )
+                if cell.flags().contains(Flags::HIDDEN) {
+                    return None;
+                }
+                if link_cols.contains(&col) {
+                    let source = if col == 9 {
+                        DecorationMetricSource::Base
+                    } else {
+                        DecorationMetricSource::AsciiSpan(usize::from(col > 9))
+                    };
+                    push_pending_decoration_cell(&mut pending_underlines, 0, col, 1, true, source);
+                }
+                cell_text(cell.c(), cell.zerowidth())
             })
             .collect::<Vec<_>>();
-        // Padding outside the hovered link stays unshaped.
+        let underline_runs = coalesce_resolved_decorations(pending_underlines, |_| 14);
+        // Padding outside the hovered link stays unshaped and un-underlined.
         assert_eq!(texts[0], None);
         assert_eq!(texts[1], None);
         assert_eq!(texts[17], None);
         assert_eq!(texts[18], None);
-        // The interior space inside the hovered link is kept so its underline is unbroken.
-        assert_eq!(texts[9].as_deref(), Some(" "));
-        let linked: String = texts[2..17].iter().flatten().cloned().collect();
-        assert_eq!(linked, "docs/my plan.md");
-        // Hidden cells stay unshaped even inside a link, and tabs still normalize to spaces.
-        assert_eq!(painted_cell_text(' ', None, true, true), None);
+        // The interior space inside the hovered link is NOT shaped as a dummy
+        // space glyph, while grid-column underline coalescing keeps one
+        // unbroken underline run across columns 2..17 when metrics match.
+        assert_eq!(texts[9], None);
         assert_eq!(
-            painted_cell_text('\t', None, false, true).as_deref(),
-            Some(" ")
+            underline_runs,
+            vec![DecorationRun {
+                row: 0,
+                col_start: 2,
+                col_end: 17,
+                y_dp: 14,
+                style: true,
+            }]
         );
-        assert_eq!(painted_cell_text('\t', None, false, false), None);
+        let linked: String = texts[2..17].iter().flatten().cloned().collect();
+        assert_eq!(linked, "docs/myplan.md");
     }
 
     #[test]
@@ -3378,21 +3824,31 @@ mod tests {
 
     #[test]
     fn pixel_hit_testing_uses_half_cells_and_exact_edges() {
-        assert_eq!(cell_and_side(0., 10., 0), (0, Side::Left));
-        assert_eq!(cell_and_side(4.999, 10., 0), (0, Side::Left));
-        assert_eq!(cell_and_side(5., 10., 0), (0, Side::Left));
-        assert_eq!(cell_and_side(5.001, 10., 0), (0, Side::Right));
-        assert_eq!(cell_and_side(20., 10., 2), (2, Side::Left));
+        let grid = DeviceGrid::new(point(px(0.), px(0.)), 10, 20, 10, 4, 1.);
+        let at = |x| {
+            let (col, _, side) = grid.cell_and_side(point(px(x), px(5.)));
+            (col, side)
+        };
+        assert_eq!(at(0.), (0, Side::Left));
+        assert_eq!(at(4.999), (0, Side::Left));
+        assert_eq!(at(5.), (0, Side::Left));
+        assert_eq!(at(5.001), (0, Side::Right));
+        assert_eq!(at(20.), (2, Side::Left));
     }
 
     #[test]
     fn wide_cell_hit_testing_keeps_primary_and_spacer_cell_boundaries() {
-        assert_eq!(cell_and_side(30., 10., 3), (3, Side::Left));
-        assert_eq!(cell_and_side(35., 10., 3), (3, Side::Left));
-        assert_eq!(cell_and_side(35.001, 10., 3), (3, Side::Right));
-        assert_eq!(cell_and_side(40., 10., 4), (4, Side::Left));
-        assert_eq!(cell_and_side(45., 10., 4), (4, Side::Left));
-        assert_eq!(cell_and_side(45.001, 10., 4), (4, Side::Right));
+        let grid = DeviceGrid::new(point(px(0.), px(0.)), 10, 20, 10, 4, 1.);
+        let at = |x| {
+            let (col, _, side) = grid.cell_and_side(point(px(x), px(5.)));
+            (col, side)
+        };
+        assert_eq!(at(30.), (3, Side::Left));
+        assert_eq!(at(35.), (3, Side::Left));
+        assert_eq!(at(35.001), (3, Side::Right));
+        assert_eq!(at(40.), (4, Side::Left));
+        assert_eq!(at(45.), (4, Side::Left));
+        assert_eq!(at(45.001), (4, Side::Right));
     }
 
     #[test]
@@ -4251,21 +4707,20 @@ mod tests {
                 .read_with(&visual, |host, _| host.pane.interaction.entity_id())
                 .unwrap(),
         );
+        let test_grid = DeviceGrid::new(test_bounds.origin, 8, 16, 37, 12, 1.0);
         let (bands_retained, _, _guard_retained) = store.prepare_paint_bands(
             left_terminal.mirror_id(),
             pane_key,
             &retained_snap,
             test_bounds,
-            px(8.),
-            px(16.),
-            1.0,
+            test_grid,
         );
         let img8 = bands_retained[2]
             .iter()
             .find(|img| img.image_id == 8)
             .expect("retained snapshot must still paint image 8");
-        let expected_w = 16.0 * (8.0 / f32::from(old_cell.width));
-        let expected_h = 32.0 * (16.0 / f32::from(old_cell.height));
+        let expected_w = (16.0 * 8.0 / f32::from(old_cell.width)).round().max(1.0);
+        let expected_h = (32.0 * 16.0 / f32::from(old_cell.height)).round().max(1.0);
         assert!(
             (f32::from(img8.dest_bounds.size.width) - expected_w).abs() < 0.01
                 && (f32::from(img8.dest_bounds.size.height) - expected_h).abs() < 0.01,
@@ -5089,15 +5544,9 @@ mod tests {
                 .read_with(&visual, |host, _| host.pane.interaction.entity_id())
                 .unwrap(),
         );
-        let (exact_bands, _, _guard_exact) = store.prepare_paint_bands(
-            mirror_id,
-            pane_key,
-            &snap_crop_1,
-            bounds_crop,
-            px(10.),
-            px(20.),
-            1.0,
-        );
+        let crop_grid = DeviceGrid::new(bounds_crop.origin, 10, 20, 30, 10, 1.0);
+        let (exact_bands, _, _guard_exact) =
+            store.prepare_paint_bands(mirror_id, pane_key, &snap_crop_1, bounds_crop, crop_grid);
         let exact_img40 = exact_bands[2]
             .iter()
             .find(|img| img.image_id == 40)
@@ -5123,15 +5572,8 @@ mod tests {
             .find(|p| p.image_id == 40)
             .unwrap()
             .image_generation;
-        let (fallback_same_bands, missing_same, _guard_same) = store.prepare_paint_bands(
-            mirror_id,
-            pane_key,
-            &snap_crop_2,
-            bounds_crop,
-            px(10.),
-            px(20.),
-            1.0,
-        );
+        let (fallback_same_bands, missing_same, _guard_same) =
+            store.prepare_paint_bands(mirror_id, pane_key, &snap_crop_2, bounds_crop, crop_grid);
         assert!(missing_same
             .iter()
             .any(|m| m.image_id == 40 && m.generation == gen_crop_2));
@@ -5158,15 +5600,8 @@ mod tests {
                 .any(|p| p.image_id == 40 && p.image_generation != gen_crop_2)
         });
         let snap_crop_3 = terminal.viewport_snapshot();
-        let (fallback_resized_bands, _, _guard_resized) = store.prepare_paint_bands(
-            mirror_id,
-            pane_key,
-            &snap_crop_3,
-            bounds_crop,
-            px(10.),
-            px(20.),
-            1.0,
-        );
+        let (fallback_resized_bands, _, _guard_resized) =
+            store.prepare_paint_bands(mirror_id, pane_key, &snap_crop_3, bounds_crop, crop_grid);
         let fallback_resized = fallback_resized_bands[2]
             .iter()
             .find(|img| img.image_id == 40)
@@ -5446,15 +5881,9 @@ mod tests {
             .find(|p| p.image_id == 50)
             .unwrap()
             .image_generation;
-        let (bands50, _, guard50) = store.prepare_paint_bands(
-            mirror_id,
-            pane_key,
-            &snap50,
-            draw_bounds,
-            px(10.),
-            px(20.),
-            1.0,
-        );
+        let draw_grid = DeviceGrid::new(draw_bounds.origin, 10, 20, 30, 10, 1.0);
+        let (bands50, _, guard50) =
+            store.prepare_paint_bands(mirror_id, pane_key, &snap50, draw_bounds, draw_grid);
         assert_eq!(bands50[2].len(), 1);
 
         // Delete image 50 BEFORE first paint runs!
@@ -5550,15 +5979,8 @@ mod tests {
             .find(|p| p.image_id == 51)
             .unwrap()
             .image_generation;
-        let (bands51_a, _, guard51_a) = store.prepare_paint_bands(
-            mirror_id,
-            pane_key,
-            &snap51_a,
-            draw_bounds,
-            px(10.),
-            px(20.),
-            1.0,
-        );
+        let (bands51_a, _, guard51_a) =
+            store.prepare_paint_bands(mirror_id, pane_key, &snap51_a, draw_bounds, draw_grid);
         let _ = visual.update(|_, cx| take_lifecycle_trace(cx));
         send_image(51, 70, 80, 90);
         let gen51_b = terminal
@@ -5626,15 +6048,8 @@ mod tests {
             .find(|p| p.image_id == 52)
             .unwrap()
             .image_generation;
-        let (_, _, guard52) = store.prepare_paint_bands(
-            mirror_id,
-            pane_key,
-            &snap52,
-            draw_bounds,
-            px(10.),
-            px(20.),
-            1.0,
-        );
+        let (_, _, guard52) =
+            store.prepare_paint_bands(mirror_id, pane_key, &snap52, draw_bounds, draw_grid);
         let _ = visual.update(|_, cx| take_lifecycle_trace(cx));
         emit_output(&runtime, &terminal, b"\x1b_Ga=d,d=I,i=52,q=2\x1b\\", |t| {
             t.viewport_snapshot().image_placements().is_empty()
@@ -5686,15 +6101,8 @@ mod tests {
             .find(|p| p.image_id == 60)
             .unwrap()
             .image_generation;
-        let (bands60, _, _guard60) = store.prepare_paint_bands(
-            mirror_id,
-            pane_key,
-            &snap60,
-            draw_bounds,
-            px(10.),
-            px(20.),
-            1.0,
-        );
+        let (bands60, _, _guard60) =
+            store.prepare_paint_bands(mirror_id, pane_key, &snap60, draw_bounds, draw_grid);
         assert_eq!(
             store.crop_history_len(mirror_id, (60, gen60)),
             2,
@@ -5732,15 +6140,8 @@ mod tests {
                 == 3
         });
         let snap60_fb = terminal.viewport_snapshot();
-        let (bands60_fb, _, _guard60_fb) = store.prepare_paint_bands(
-            mirror_id,
-            pane_key,
-            &snap60_fb,
-            draw_bounds,
-            px(10.),
-            px(20.),
-            1.0,
-        );
+        let (bands60_fb, _, _guard60_fb) =
+            store.prepare_paint_bands(mirror_id, pane_key, &snap60_fb, draw_bounds, draw_grid);
         let fb_p41 = bands60_fb[2]
             .iter()
             .find(|img| img.image_id == 60 && img.placement_id == 41)
@@ -6180,15 +6581,9 @@ mod tests {
             },
         );
         let snap70 = terminal.viewport_snapshot();
-        let (_, missing70, _guard70) = store.prepare_paint_bands(
-            mirror_id,
-            pane_key,
-            &snap70,
-            draw_bounds,
-            px(10.),
-            px(20.),
-            1.0,
-        );
+        let draw_grid = DeviceGrid::new(draw_bounds.origin, 10, 20, 30, 10, 1.0);
+        let (_, missing70, _guard70) =
+            store.prepare_paint_bands(mirror_id, pane_key, &snap70, draw_bounds, draw_grid);
         assert!(missing70.iter().any(|m| m.image_id == 70));
         drop(_guard70);
         let seq_before = store.state_seq();
@@ -6927,6 +7322,2078 @@ mod tests {
                         "expected >=80 distinct painted generations for {mode}/{subs}, got {distinct_painted_gens}"
                     );
                 }
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct CapturedAsciiSpan {
+        row: usize,
+        col: usize,
+        text: String,
+        runs: Vec<gpui::TextRun>,
+        colors: Vec<gpui::Hsla>,
+        layout: Arc<gpui::LineLayout>,
+        baseline_dp: i32,
+    }
+
+    #[derive(Clone)]
+    struct CapturedSingleCell {
+        row: usize,
+        col: usize,
+        layout: Arc<gpui::LineLayout>,
+        color: gpui::Hsla,
+    }
+
+    #[derive(Clone)]
+    struct CapturedDecoration<S> {
+        origin: gpui::Point<gpui::Pixels>,
+        width: gpui::Pixels,
+        style: S,
+    }
+
+    #[derive(Clone)]
+    struct CapturedPrepaint {
+        grid: DeviceGrid,
+        backgrounds: Vec<(Bounds<gpui::Pixels>, gpui::Hsla)>,
+        find_matches: Vec<Bounds<gpui::Pixels>>,
+        find_current: Vec<Bounds<gpui::Pixels>>,
+        procedural_count: usize,
+        ascii_spans: Vec<CapturedAsciiSpan>,
+        non_ascii_cells: Vec<CapturedSingleCell>,
+        underlines: Vec<CapturedDecoration<gpui::UnderlineStyle>>,
+        strikethroughs: Vec<CapturedDecoration<gpui::StrikethroughStyle>>,
+        cursor: Option<(Bounds<gpui::Pixels>, runner_terminal::CursorShape)>,
+        cursor_text: Option<CapturedSingleCell>,
+        cursor_cell: Option<Bounds<gpui::Pixels>>,
+    }
+
+    struct CaptureTerminal {
+        inner: TerminalElement,
+        out: Arc<Mutex<Option<CapturedPrepaint>>>,
+    }
+
+    impl gpui::Element for CaptureTerminal {
+        type RequestLayoutState = ();
+        type PrepaintState = GridPrepaint;
+
+        fn id(&self) -> Option<gpui::ElementId> {
+            None
+        }
+
+        fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+            None
+        }
+
+        fn request_layout(
+            &mut self,
+            id: Option<&gpui::GlobalElementId>,
+            inspector_id: Option<&gpui::InspectorElementId>,
+            window: &mut Window,
+            cx: &mut gpui::App,
+        ) -> (gpui::LayoutId, ()) {
+            self.inner.request_layout(id, inspector_id, window, cx)
+        }
+
+        fn prepaint(
+            &mut self,
+            id: Option<&gpui::GlobalElementId>,
+            inspector_id: Option<&gpui::InspectorElementId>,
+            bounds: Bounds<gpui::Pixels>,
+            state: &mut (),
+            window: &mut Window,
+            cx: &mut gpui::App,
+        ) -> GridPrepaint {
+            let prepaint = self
+                .inner
+                .prepaint(id, inspector_id, bounds, state, window, cx);
+            let captured = CapturedPrepaint {
+                grid: prepaint.grid,
+                backgrounds: prepaint.backgrounds.clone(),
+                find_matches: prepaint.find_matches.clone(),
+                find_current: prepaint.find_current.clone(),
+                procedural_count: prepaint.procedural.len(),
+                ascii_spans: prepaint
+                    .ascii_spans
+                    .iter()
+                    .map(|span| CapturedAsciiSpan {
+                        row: span.row,
+                        col: span.col,
+                        text: span.text.clone(),
+                        runs: span.runs.clone(),
+                        colors: span.colors.clone(),
+                        layout: Arc::clone(&span.layout),
+                        baseline_dp: span.baseline_dp,
+                    })
+                    .collect(),
+                non_ascii_cells: prepaint
+                    .non_ascii_cells
+                    .iter()
+                    .map(|cell| CapturedSingleCell {
+                        row: cell.row,
+                        col: cell.col,
+                        layout: Arc::clone(&cell.layout),
+                        color: cell.color,
+                    })
+                    .collect(),
+                underlines: prepaint
+                    .underlines
+                    .iter()
+                    .map(|u| CapturedDecoration {
+                        origin: u.origin,
+                        width: u.width,
+                        style: u.style,
+                    })
+                    .collect(),
+                strikethroughs: prepaint
+                    .strikethroughs
+                    .iter()
+                    .map(|s| CapturedDecoration {
+                        origin: s.origin,
+                        width: s.width,
+                        style: s.style,
+                    })
+                    .collect(),
+                cursor: prepaint.cursor,
+                cursor_text: prepaint
+                    .cursor_text
+                    .as_ref()
+                    .map(|cell| CapturedSingleCell {
+                        row: cell.row,
+                        col: cell.col,
+                        layout: Arc::clone(&cell.layout),
+                        color: cell.color,
+                    }),
+                cursor_cell: prepaint.cursor_cell,
+            };
+            *self.out.lock().unwrap() = Some(captured);
+            prepaint
+        }
+
+        fn paint(
+            &mut self,
+            id: Option<&gpui::GlobalElementId>,
+            inspector_id: Option<&gpui::InspectorElementId>,
+            bounds: Bounds<gpui::Pixels>,
+            state: &mut (),
+            prepaint: &mut GridPrepaint,
+            window: &mut Window,
+            cx: &mut gpui::App,
+        ) {
+            self.inner
+                .paint(id, inspector_id, bounds, state, prepaint, window, cx);
+        }
+    }
+
+    struct CaptureHost {
+        pane: WheelPane,
+        captured: Arc<Mutex<Option<CapturedPrepaint>>>,
+        pad_x: f32,
+        pad_y: f32,
+        pane_w: f32,
+        pane_h: f32,
+        font_size: f32,
+        line_height_factor: f32,
+        find: Option<Entity<super::super::TerminalFind>>,
+    }
+
+    impl Render for CaptureHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let style = TerminalStyle {
+                palette: runner_terminal::palette::RUNNER,
+                font: crate::app_settings::AppSettings::default()
+                    .terminal_font_family
+                    .font(cx),
+                font_size: self.font_size,
+                app_zoom: 1.,
+                line_height_factor: self.line_height_factor,
+                copy_on_select: false,
+            };
+            let mut el = TerminalElement::new(
+                Arc::clone(&self.pane.terminal),
+                self.pane.interaction.clone(),
+                self.pane.input.clone(),
+                self.pane.focus.clone(),
+                true,
+                true,
+                style,
+            )
+            .scrollable(true);
+            if let Some(find) = &self.find {
+                el = el.find(find.clone());
+            }
+            div()
+                .size_full()
+                .pl(px(self.pad_x))
+                .pt(px(self.pad_y))
+                .child(
+                    div()
+                        .debug_selector(|| "CAPTURE_PANE".to_owned())
+                        .w(px(self.pane_w))
+                        .h(px(self.pane_h))
+                        .child(CaptureTerminal {
+                            inner: el,
+                            out: Arc::clone(&self.captured),
+                        }),
+                )
+        }
+    }
+
+    fn snapshot_cell_char(terminal: &TerminalMirror, row: usize, col: usize) -> Option<char> {
+        let snap = terminal.viewport_snapshot();
+        snap.view()
+            .visible_cells()
+            .find(|c| c.viewport_row == row && c.viewport_col == col)
+            .map(|c| c.c())
+    }
+
+    fn wait_for_pane_grid(
+        visual: &mut VisualTestContext,
+        window: gpui::WindowHandle<CaptureHost>,
+        terminal: &TerminalMirror,
+    ) -> runner_app::terminal_resize::TerminalGridSize {
+        let target = window
+            .read_with(visual, |host, cx| host.pane.interaction.read(cx).pane_size)
+            .unwrap()
+            .expect("TerminalElement::prepaint must record measured pane_size");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let snap = terminal.viewport_snapshot();
+            if terminal.size() == (target.cols, target.rows)
+                && snap.cols() == target.cols as usize
+                && snap.rows() == target.rows as usize
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "terminal resize to {target:?} was not published: size={:?} snap={}x{}",
+                terminal.size(),
+                snap.cols(),
+                snap.rows()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        window.update(visual, |_, _, cx| cx.notify()).unwrap();
+        visual.refresh().unwrap();
+        target
+    }
+
+    #[test]
+    fn uniform_120_col_background_emits_one_grid_locked_quad() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(RecordingRuntime::default());
+        let core = test_core(temp.path(), Arc::clone(&runtime));
+        let terminal = spawn_terminal(&core, &runtime, &probe_role(&core), temp.path());
+        let _view_lease = terminal.view();
+        let mut cx = TestAppContext::single();
+        cx.background_executor.allow_parking();
+        let pane = wheel_pane(&mut cx, &terminal);
+        let captured = Arc::new(Mutex::new(None));
+        let window = cx.add_window(|_, _| CaptureHost {
+            pane,
+            captured: Arc::clone(&captured),
+            pad_x: 10.25,
+            pad_y: 10.75,
+            pane_w: 1120.,
+            pane_h: 240.,
+            font_size: 13.,
+            line_height_factor: 1.4,
+            find: None,
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        visual.simulate_resize(gpui::size(px(1200.), px(300.)));
+        let target = wait_for_pane_grid(&mut visual, window, &terminal);
+        assert!(
+            target.cols >= 120,
+            "pane must be wide enough for 120 cols, got {}",
+            target.cols
+        );
+        let initial_snap = captured.lock().unwrap().clone().unwrap();
+        assert_eq!(initial_snap.grid.cols, target.cols);
+        assert_eq!(initial_snap.grid.rows, target.rows);
+
+        let mut payload = String::from("\x1b[2J\x1b[H\x1b[48;2;58;59;63m");
+        payload.push_str(&" ".repeat(120));
+        payload.push_str("\x1b[0m\r\n");
+        // Row 1: two adjacent differently-colored 60-col statusline spans.
+        payload.push_str("\x1b[48;2;40;80;120m");
+        payload.push_str(&"A".repeat(60));
+        payload.push_str("\x1b[48;2;120;80;40m");
+        payload.push_str(&"B".repeat(60));
+        payload.push_str("\x1b[0m");
+        emit_output(&runtime, &terminal, payload.as_bytes(), |t| {
+            snapshot_cell_char(t, 1, 119) == Some('B')
+        });
+        window.update(&mut visual, |_, _, cx| cx.notify()).unwrap();
+        visual.refresh().unwrap();
+
+        let snap = captured.lock().unwrap().clone().unwrap();
+        let row0_top = snap.grid.dp_to_px(snap.grid.row_y_dp(0));
+        let row1_top = snap.grid.dp_to_px(snap.grid.row_y_dp(1));
+        let row0_bgs: Vec<_> = snap
+            .backgrounds
+            .iter()
+            .filter(|(b, _)| b.top() == row0_top)
+            .collect();
+        assert_eq!(
+            row0_bgs.len(),
+            1,
+            "120-col uniform background row must merge into exactly 1 quad, got {}",
+            row0_bgs.len()
+        );
+        let expected_row0 = snap.grid.span_bounds(0, 0, 120);
+        assert_eq!(row0_bgs[0].0, expected_row0);
+
+        let row1_bgs: Vec<_> = snap
+            .backgrounds
+            .iter()
+            .filter(|(b, _)| b.top() == row1_top)
+            .collect();
+        assert_eq!(row1_bgs.len(), 2);
+        assert_eq!(row1_bgs[0].0, snap.grid.span_bounds(1, 0, 60));
+        assert_eq!(row1_bgs[1].0, snap.grid.span_bounds(1, 60, 120));
+        // Exact integer device-pixel boundary between adjacent differently-colored spans.
+        let left_right_dp =
+            round_half_toward_zero(f32::from(row1_bgs[0].0.right()) * snap.grid.scale_factor)
+                as i32;
+        let right_left_dp =
+            round_half_toward_zero(f32::from(row1_bgs[1].0.left()) * snap.grid.scale_factor) as i32;
+        assert_eq!(left_right_dp, right_left_dp);
+    }
+
+    #[test]
+    fn option_c_ascii_spans_preserve_font_only_runs_cache_keys_clusters_and_colors() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(RecordingRuntime::default());
+        let core = test_core(temp.path(), Arc::clone(&runtime));
+        let terminal = spawn_terminal(&core, &runtime, &probe_role(&core), temp.path());
+        let _view_lease = terminal.view();
+        let mut cx = TestAppContext::single();
+        cx.background_executor.allow_parking();
+        let pane = wheel_pane(&mut cx, &terminal);
+        let find_focus = pane.focus.clone();
+        let find =
+            cx.new(|cx| super::super::TerminalFind::new(Arc::clone(&terminal), find_focus, cx));
+        let captured = Arc::new(Mutex::new(None));
+        let window = cx.add_window(|_, _| CaptureHost {
+            pane,
+            captured: Arc::clone(&captured),
+            pad_x: 10.,
+            pad_y: 10.,
+            pane_w: 640.,
+            pane_h: 200.,
+            font_size: 14.,
+            line_height_factor: 1.4,
+            find: Some(find.clone()),
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        visual.simulate_resize(gpui::size(px(700.), px(260.)));
+        wait_for_pane_grid(&mut visual, window, &terminal);
+
+        // Multi-color ASCII ligature sequence with two `->` occurrences: color
+        // changes between `-` and `>` must NOT split the font-only TextRun or
+        // invalidate GPUI's LineLayoutCache.
+        let line = "\x1b[2J\x1b[H\x1b[31m-\x1b[32m> \x1b[33m===\x1b[0m -> != <= <> := ::\r\n";
+        emit_output(&runtime, &terminal, line.as_bytes(), |t| {
+            snapshot_cell_char(t, 0, 23) == Some(':')
+        });
+        window.update(&mut visual, |_, _, cx| cx.notify()).unwrap();
+        visual.refresh().unwrap();
+        let snap_before = captured.lock().unwrap().clone().unwrap();
+
+        let arrow_before = snap_before
+            .ascii_spans
+            .iter()
+            .find(|s| s.row == 0 && s.col == 0)
+            .expect("expected `->` ASCII span at col 0");
+        assert_eq!(arrow_before.text, "->");
+        assert_eq!(
+            arrow_before.runs.len(),
+            1,
+            "color changes inside `->` must stay a single font-only TextRun so calt ligatures survive"
+        );
+        assert_eq!(arrow_before.runs[0].len, 2);
+        assert_eq!(arrow_before.runs[0].color, gpui::white());
+        assert!(arrow_before.runs[0].underline.is_none());
+        assert!(arrow_before.runs[0].strikethrough.is_none());
+        assert_eq!(arrow_before.colors.len(), 2);
+        assert_ne!(
+            arrow_before.colors[0], arrow_before.colors[1],
+            "per-cell colors must remain distinct in O(1) side vector"
+        );
+
+        let eq_before = snap_before
+            .ascii_spans
+            .iter()
+            .find(|s| s.row == 0 && s.col == 3)
+            .expect("expected `===` ASCII span at col 3");
+        assert_eq!(eq_before.text, "===");
+        assert_eq!(eq_before.runs.len(), 1);
+
+        // Change only foreground colors on `->` (SGR 34/35): font-only runs
+        // stay identical and GPUI's LineLayoutCache hands back the exact same
+        // Arc<LineLayout> without re-shaping.
+        let initial_fg = terminal
+            .viewport_snapshot()
+            .view()
+            .visible_cells()
+            .find(|c| c.viewport_row == 0 && c.viewport_col == 0)
+            .unwrap()
+            .fg();
+        emit_output(&runtime, &terminal, b"\x1b[H\x1b[34m-\x1b[35m>\r\n", |t| {
+            let snap = t.viewport_snapshot();
+            snap.view()
+                .visible_cells()
+                .find(|c| c.viewport_row == 0 && c.viewport_col == 0)
+                .is_some_and(|c| c.fg() != initial_fg)
+        });
+        window.update(&mut visual, |_, _, cx| cx.notify()).unwrap();
+        visual.refresh().unwrap();
+        let snap_after = captured.lock().unwrap().clone().unwrap();
+        let arrow_after = snap_after
+            .ascii_spans
+            .iter()
+            .find(|s| s.row == 0 && s.col == 0)
+            .unwrap();
+        assert_eq!(arrow_after.runs, arrow_before.runs);
+        assert!(
+            Arc::ptr_eq(&arrow_before.layout, &arrow_after.layout),
+            "changing only cell colors must hit GPUI's LineLayoutCache with zero re-shaping"
+        );
+        assert_ne!(arrow_after.colors, arrow_before.colors);
+
+        // Open Find for `->`: non-current match keeps identical font-only run
+        // and hits LineLayoutCache; current match bolds its font cleanly; both
+        // emit exact DeviceGrid span bounds.
+        window
+            .update(&mut visual, |_, window, cx| {
+                super::super::find::tests::open_with_query(&find, "->", window, cx);
+                cx.notify();
+            })
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            visual.run_until_parked();
+            window.update(&mut visual, |_, _, cx| cx.notify()).unwrap();
+            visual.refresh().unwrap();
+            let snap_find = captured.lock().unwrap().clone().unwrap();
+            if !snap_find.find_current.is_empty() && !snap_find.find_matches.is_empty() {
+                assert_eq!(snap_find.find_current.len(), 1);
+                assert_eq!(snap_find.find_matches.len(), 1);
+                let match_col0 = snap_find.grid.span_bounds(0, 0, 2);
+                let match_col7 = snap_find.grid.span_bounds(0, 7, 9);
+                assert!(
+                    (snap_find.find_current[0] == match_col0
+                        && snap_find.find_matches[0] == match_col7)
+                        || (snap_find.find_current[0] == match_col7
+                            && snap_find.find_matches[0] == match_col0),
+                    "find quads must project onto exact DeviceGrid span bounds"
+                );
+                let non_current_col = if snap_find.find_matches[0] == match_col0 {
+                    0
+                } else {
+                    7
+                };
+                let non_current_span = snap_find
+                    .ascii_spans
+                    .iter()
+                    .find(|s| s.row == 0 && s.col == non_current_col)
+                    .unwrap();
+                assert!(
+                    Arc::ptr_eq(&arrow_before.layout, &non_current_span.layout),
+                    "non-current find match must not bust LineLayoutCache"
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "find highlights did not appear"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // Multi-glyph same-index cluster & GPOS vertical offset preservation:
+        let grid = DeviceGrid::new(point(px(10.), px(20.)), 11, 21, 80, 24, 1.25);
+        let red = gpui::hsla(0., 1., 0.5, 1.);
+        let green = gpui::hsla(0.33, 1., 0.5, 1.);
+        let blue = gpui::hsla(0.66, 1., 0.5, 1.);
+        let synthetic_layout = Arc::new(gpui::LineLayout {
+            font_size: px(14.),
+            width: px(30.),
+            ascent: px(12.),
+            descent: px(4.),
+            len: 3,
+            runs: vec![gpui::ShapedRun {
+                font_id: gpui::FontId(1),
+                glyphs: vec![
+                    gpui::ShapedGlyph {
+                        id: gpui::GlyphId(10),
+                        position: point(px(0.), px(0.)),
+                        index: 0,
+                        is_emoji: false,
+                    },
+                    gpui::ShapedGlyph {
+                        id: gpui::GlyphId(20),
+                        position: point(px(10.), px(0.5)),
+                        index: 1,
+                        is_emoji: false,
+                    },
+                    gpui::ShapedGlyph {
+                        id: gpui::GlyphId(21),
+                        position: point(px(13.5), px(-2.5)),
+                        index: 1,
+                        is_emoji: false,
+                    },
+                    gpui::ShapedGlyph {
+                        id: gpui::GlyphId(30),
+                        position: point(px(21.), px(1.0)),
+                        index: 2,
+                        is_emoji: false,
+                    },
+                ],
+            }],
+        });
+        let synthetic_span = AsciiSpan {
+            row: 2,
+            col: 5,
+            layout: synthetic_layout,
+            baseline_dp: 15,
+            underline_y_dp: 17,
+            strikethrough_y_dp: 11,
+            colors: vec![red, green, blue],
+            text: "abc".into(),
+            runs: Vec::new(),
+        };
+        let positions: Vec<_> = ascii_span_glyph_positions(&synthetic_span, grid).collect();
+        assert_eq!(positions.len(), 4);
+        let base_y = grid.dp_to_px(grid.row_y_dp(2) + 15);
+        assert_eq!(
+            positions[0].3,
+            point(grid.dp_to_px(grid.col_x_dp(5)), base_y)
+        );
+        assert_eq!(positions[0].4, red);
+        // Cluster index 1, glyph 0 anchors at col 6 with +0.5 y offset.
+        assert_eq!(
+            positions[1].3,
+            point(grid.dp_to_px(grid.col_x_dp(6)), base_y + px(0.5))
+        );
+        assert_eq!(positions[1].4, green);
+        // Cluster index 1, glyph 1 preserves delta (13.5 - 10.0 = +3.5) and y = -2.5 without stacking.
+        assert_eq!(
+            positions[2].3,
+            point(grid.dp_to_px(grid.col_x_dp(6)) + px(3.5), base_y + px(-2.5))
+        );
+        assert_eq!(positions[2].4, green);
+        // Next cell index 2 locks back onto col 7 with +1.0 y offset.
+        assert_eq!(
+            positions[3].3,
+            point(grid.dp_to_px(grid.col_x_dp(7)), base_y + px(1.0))
+        );
+        assert_eq!(positions[3].4, blue);
+    }
+
+    #[test]
+    fn focused_block_cursor_isolates_ligature_cells_independent_of_blink() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(RecordingRuntime::default());
+        let core = test_core(temp.path(), Arc::clone(&runtime));
+        let terminal = spawn_terminal(&core, &runtime, &probe_role(&core), temp.path());
+        let _view_lease = terminal.view();
+        let mut cx = TestAppContext::single();
+        cx.background_executor.allow_parking();
+        let pane = wheel_pane(&mut cx, &terminal);
+        let captured = Arc::new(Mutex::new(None));
+        let window = cx.add_window(|_, _| CaptureHost {
+            pane,
+            captured: Arc::clone(&captured),
+            pad_x: 10.,
+            pad_y: 10.,
+            pane_w: 600.,
+            pane_h: 180.,
+            font_size: 14.,
+            line_height_factor: 1.4,
+            find: None,
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        visual.simulate_resize(gpui::size(px(640.), px(220.)));
+        wait_for_pane_grid(&mut visual, window, &terminal);
+
+        // Activate the window and focus the terminal so the real window-active
+        // focus gate and cursor blink timer drive visible vs. hidden phases.
+        visual.update(|window, _| window.activate_window());
+        visual.run_until_parked();
+        window
+            .update(&mut visual, |host, window, cx| {
+                host.pane.focus.focus(window, cx);
+                cx.notify();
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+
+        let move_and_capture = |visual: &mut VisualTestContext, col: usize| -> CapturedPrepaint {
+            let seq = format!("\x1b[2J\x1b[H\x1b[1 q-> ===\x1b[1;{}H", col + 1);
+            emit_output(&runtime, &terminal, seq.as_bytes(), |t| {
+                let snap = t.viewport_snapshot();
+                let cursor = snap.view().cursor();
+                cursor.point == GridPoint::new(Line(0), Column(col))
+                    && cursor.shape == runner_terminal::CursorShape::Block
+                    && cursor.blinking
+                    && snapshot_cell_char(t, 0, 5) == Some('=')
+            });
+            window.update(visual, |_, _, cx| cx.notify()).unwrap();
+            visual.refresh().unwrap();
+            captured.lock().unwrap().clone().unwrap()
+        };
+
+        // Cursor on `-` (col 0) and `>` (col 1) of `->`, and every cell of `===` (cols 3, 4, 5).
+        for (col, expected_spans) in [
+            (0usize, vec![(0, "-"), (1, ">"), (3, "===")]),
+            (1usize, vec![(0, "-"), (1, ">"), (3, "===")]),
+            (3usize, vec![(0, "->"), (3, "="), (4, "==")]),
+            (4usize, vec![(0, "->"), (3, "="), (4, "="), (5, "=")]),
+            (5usize, vec![(0, "->"), (3, "=="), (5, "=")]),
+        ] {
+            let snap = move_and_capture(&mut visual, col);
+            let row0: Vec<(usize, &str)> = snap
+                .ascii_spans
+                .iter()
+                .filter(|s| s.row == 0)
+                .map(|s| (s.col, s.text.as_str()))
+                .collect();
+            assert_eq!(
+                row0, expected_spans,
+                "focused block cursor at col {col} must isolate its cell from surrounding ligature spans"
+            );
+            let cursor_text = snap
+                .cursor_text
+                .as_ref()
+                .expect("focused block cursor must shape contextless cursor_text");
+            assert_eq!((cursor_text.row, cursor_text.col), (0, col));
+            assert_eq!(cursor_text.layout.len, 1);
+            assert_eq!(
+                cursor_text.color,
+                super::to_hsla(runner_terminal::palette::RUNNER.cursor_accent, 1.)
+            );
+            assert_eq!(snap.cursor_cell, Some(snap.grid.cell_bounds(0, col, 1)));
+        }
+
+        // Toggle blink OFF while focused on col 1 (`>`): assert the cursor
+        // actually blinked off (`cursor.is_none()`) AND span isolation did NOT change!
+        let snap_on = move_and_capture(&mut visual, 1);
+        assert!(snap_on.cursor.is_some());
+        visual
+            .executor()
+            .advance_clock(super::CURSOR_BLINK_INTERVAL);
+        visual.run_until_parked();
+        window.update(&mut visual, |_, _, cx| cx.notify()).unwrap();
+        visual.refresh().unwrap();
+        let snap_off = captured.lock().unwrap().clone().unwrap();
+        assert!(
+            snap_off.cursor.is_none(),
+            "blink-off frame must actually hide the cursor before comparing isolated spans"
+        );
+        let row0_off: Vec<(usize, &str)> = snap_off
+            .ascii_spans
+            .iter()
+            .filter(|s| s.row == 0)
+            .map(|s| (s.col, s.text.as_str()))
+            .collect();
+        assert_eq!(
+            row0_off,
+            vec![(0, "-"), (1, ">"), (3, "===")],
+            "blink-off phase must preserve focused block cursor span isolation to prevent ligature flicker"
+        );
+
+        // Blur the pane: unfocused block cursor draws hollow outline, so ligature spans coalesce again.
+        window
+            .update(&mut visual, |_, window, cx| {
+                window.blur(cx);
+                cx.notify();
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+        let snap_blurred = captured.lock().unwrap().clone().unwrap();
+        let row0_blurred: Vec<(usize, &str)> = snap_blurred
+            .ascii_spans
+            .iter()
+            .filter(|s| s.row == 0)
+            .map(|s| (s.col, s.text.as_str()))
+            .collect();
+        assert_eq!(
+            row0_blurred,
+            vec![(0, "->"), (3, "===")],
+            "unfocused terminal must not split ligature spans"
+        );
+    }
+
+    #[test]
+    fn grid_column_decorations_skip_hidden_keep_hovered_spaces_and_preserve_procedural_cells() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(RecordingRuntime::default());
+        let core = test_core(temp.path(), Arc::clone(&runtime));
+        let terminal = spawn_terminal(&core, &runtime, &probe_role(&core), temp.path());
+        let _view_lease = terminal.view();
+        let mut cx = TestAppContext::single();
+        cx.background_executor.allow_parking();
+        let pane = wheel_pane(&mut cx, &terminal);
+        let captured = Arc::new(Mutex::new(None));
+        let window = cx.add_window(|_, _| CaptureHost {
+            pane,
+            captured: Arc::clone(&captured),
+            pad_x: 10.,
+            pad_y: 10.,
+            pane_w: 640.,
+            pane_h: 220.,
+            font_size: 14.,
+            line_height_factor: 1.4,
+            find: None,
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        visual.simulate_resize(gpui::size(px(700.), px(260.)));
+        wait_for_pane_grid(&mut visual, window, &terminal);
+
+        // Row 0: underlined "ab c" (cols 0..4), hidden+underlined+strikeout 'X' (col 4),
+        // strikeout "yz" (cols 5..7), undercurl "w" (col 7)
+        // Row 1: underlined procedural cells `─█` (cols 0..3)
+        // Row 2: padded OSC-8 link `  docs/my plan.md  ` (cols 2..17)
+        let payload = concat!(
+            "\x1b[2J\x1b[H",
+            "\x1b[4mab c\x1b[0m\x1b[4;8;9mX\x1b[0m\x1b[9myz\x1b[0m\x1b[4:3mw\x1b[0m\r\n",
+            "\x1b[4m\u{2500}\u{2588}\u{e0b0}\x1b[0m\r\n",
+            "  \x1b]8;;https://example.com\x1b\\docs/my plan.md\x1b]8;;\x1b\\  ",
+        );
+        emit_output(&runtime, &terminal, payload.as_bytes(), |t| {
+            snapshot_cell_char(t, 2, 16) == Some('d')
+        });
+
+        // Hover over col 5, row 2 (`s` inside `docs/my plan.md`) so the link is underlined.
+        let grid = captured.lock().unwrap().clone().unwrap().grid;
+        let hover_pos = point(
+            grid.dp_to_px(grid.col_x_dp(5) + i32::from(grid.cell_w_dp) / 2),
+            grid.dp_to_px(grid.row_y_dp(2) + i32::from(grid.cell_h_dp) / 2),
+        );
+        visual.simulate_mouse_move(hover_pos, None, gpui::Modifiers::default());
+        window.update(&mut visual, |_, _, cx| cx.notify()).unwrap();
+        visual.refresh().unwrap();
+
+        let snap = captured.lock().unwrap().clone().unwrap();
+        let cw = i32::from(snap.grid.cell_w_dp);
+
+        // Row 0: `Flags::HIDDEN` at col 4 produces no glyph, no underline, no strikethrough.
+        let row0_text: String = snap
+            .ascii_spans
+            .iter()
+            .filter(|s| s.row == 0)
+            .map(|s| s.text.as_str())
+            .collect();
+        assert!(!row0_text.contains('X'), "hidden cell must not be shaped");
+        assert!(
+            !snap
+                .ascii_spans
+                .iter()
+                .filter(|s| s.row == 0)
+                .any(|s| s.text.contains(' ')),
+            "underlined space must not shape a dummy space glyph"
+        );
+        // Row 0 underline covers cols 0..4 (exact dp width 4 * cell_w_dp), NOT col 4.
+        let row0_ul = snap
+            .underlines
+            .iter()
+            .find(|u| {
+                u.origin.x == snap.grid.dp_to_px(snap.grid.col_x_dp(0))
+                    && u.origin.y < snap.grid.dp_to_px(snap.grid.row_y_dp(1))
+            })
+            .expect("expected row 0 underline for `ab c`");
+        assert_eq!(row0_ul.width, snap.grid.dp_to_px(4 * cw));
+        assert!(!row0_ul.style.wavy);
+        let row0_curl = snap
+            .underlines
+            .iter()
+            .find(|u| {
+                u.origin.x == snap.grid.dp_to_px(snap.grid.col_x_dp(7))
+                    && u.origin.y < snap.grid.dp_to_px(snap.grid.row_y_dp(1))
+            })
+            .expect("expected undercurl on col 7");
+        assert!(row0_curl.style.wavy);
+        assert_eq!(row0_curl.width, snap.grid.dp_to_px(cw));
+        // Row 0 strikethrough covers only cols 5..7 (exact dp width 2 * cell_w_dp), NOT hidden col 4.
+        assert_eq!(snap.strikethroughs.len(), 1);
+        assert_eq!(
+            snap.strikethroughs[0].origin.x,
+            snap.grid.dp_to_px(snap.grid.col_x_dp(5))
+        );
+        assert_eq!(snap.strikethroughs[0].width, snap.grid.dp_to_px(2 * cw));
+        assert!(snap.strikethroughs[0].style.color.is_some());
+
+        // Row 1: underlined procedural cells stay procedural (`procedural_count == 3`, zero non-ASCII text)
+        // while receiving a grid-column underline spanning cols 0..3.
+        assert_eq!(
+            snap.procedural_count, 3,
+            "underlined procedural cells must remain procedural rather than falling back to font shaping"
+        );
+        assert!(
+            snap.non_ascii_cells.iter().all(|c| c.row != 1),
+            "underlined procedural cells must not fall back to non_ascii_cells"
+        );
+        let row1_ul = snap
+            .underlines
+            .iter()
+            .find(|u| {
+                u.origin.y >= snap.grid.dp_to_px(snap.grid.row_y_dp(1))
+                    && u.origin.y < snap.grid.dp_to_px(snap.grid.row_y_dp(2))
+            })
+            .expect("expected grid underline over procedural cells on row 1");
+        assert_eq!(row1_ul.origin.x, snap.grid.dp_to_px(snap.grid.col_x_dp(0)));
+        assert_eq!(row1_ul.width, snap.grid.dp_to_px(3 * cw));
+
+        // Row 2: hovered link emits ONE unbroken underline across cols 2..17 (15 cols),
+        // excluding leading/trailing padding spaces and shaping no interior dummy space.
+        let row2_uls: Vec<_> = snap
+            .underlines
+            .iter()
+            .filter(|u| u.origin.y >= snap.grid.dp_to_px(snap.grid.row_y_dp(2)))
+            .collect();
+        assert_eq!(
+            row2_uls.len(),
+            1,
+            "hovered link must emit one unbroken underline"
+        );
+        assert_eq!(
+            row2_uls[0].origin.x,
+            snap.grid.dp_to_px(snap.grid.col_x_dp(2))
+        );
+        assert_eq!(row2_uls[0].width, snap.grid.dp_to_px(15 * cw));
+        let row2_spans: Vec<(usize, &str)> = snap
+            .ascii_spans
+            .iter()
+            .filter(|s| s.row == 2)
+            .map(|s| (s.col, s.text.as_str()))
+            .collect();
+        assert_eq!(
+            row2_spans,
+            vec![(2, "docs/my"), (10, "plan.md")],
+            "hovered link interior space must not be shaped as a dummy space"
+        );
+    }
+
+    #[test]
+    fn non_ascii_cjk_combining_and_emoji_align_without_skewing_ascii() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(RecordingRuntime::default());
+        let core = test_core(temp.path(), Arc::clone(&runtime));
+        let terminal = spawn_terminal(&core, &runtime, &probe_role(&core), temp.path());
+        let _view_lease = terminal.view();
+        let mut cx = TestAppContext::single();
+        cx.background_executor.allow_parking();
+        let pane = wheel_pane(&mut cx, &terminal);
+        let captured = Arc::new(Mutex::new(None));
+        let window = cx.add_window(|_, _| CaptureHost {
+            pane,
+            captured: Arc::clone(&captured),
+            pad_x: 10.,
+            pad_y: 10.,
+            pane_w: 640.,
+            pane_h: 200.,
+            font_size: 14.,
+            line_height_factor: 1.4,
+            find: None,
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        visual.simulate_resize(gpui::size(px(700.), px(240.)));
+        wait_for_pane_grid(&mut visual, window, &terminal);
+
+        // Col 0..2: wide CJK `中` (2 cols)
+        // Col 2: combining `e` + U+0301 (1 col)
+        // Col 3: text-presentation narrow symbol `⏺` (U+23FA, 1 col)
+        // Next: VS16 emoji `⏺\u{fe0f}` (1 or 2 cols per terminal width) followed immediately by ASCII `OK`.
+        let payload = "\x1b[2J\x1b[H\u{4e2d}e\u{0301}\u{23fa}\u{23fa}\u{fe0f}OK";
+        emit_output(&runtime, &terminal, payload.as_bytes(), |t| {
+            let snap = t.viewport_snapshot();
+            snap.view()
+                .visible_cells()
+                .any(|c| c.viewport_row == 0 && c.viewport_col < 12 && c.c() == 'K')
+        });
+        window.update(&mut visual, |_, _, cx| cx.notify()).unwrap();
+        visual.refresh().unwrap();
+
+        let snap = captured.lock().unwrap().clone().unwrap();
+        let vp_snap = terminal.viewport_snapshot();
+        let ok_col = vp_snap
+            .view()
+            .visible_cells()
+            .find(|c| c.viewport_row == 0 && c.viewport_col < 12 && c.c() == 'O')
+            .map(|c| c.viewport_col)
+            .expect("expected ASCII `O` after non-ASCII cells");
+        assert!(
+            ok_col >= 5,
+            "expected CJK(2) + é(1) + ⏺(1) + ⏺️(1..=2) before OK, got {ok_col}"
+        );
+
+        let non_ascii_cols: Vec<usize> = snap
+            .non_ascii_cells
+            .iter()
+            .filter(|c| c.row == 0)
+            .map(|c| c.col)
+            .collect();
+        assert_eq!(
+            non_ascii_cols,
+            vec![0, 2, 3, 4],
+            "wide CJK, combining accent, narrow symbol, and VS16 emoji must each shape at their exact DeviceGrid columns"
+        );
+        let ok_span = snap
+            .ascii_spans
+            .iter()
+            .find(|s| s.row == 0 && s.text == "OK")
+            .expect("trailing ASCII `OK` must form its own span");
+        assert_eq!(ok_span.col, ok_col);
+        let ok_positions: Vec<_> = ascii_span_glyph_positions(
+            &AsciiSpan {
+                row: ok_span.row,
+                col: ok_span.col,
+                layout: Arc::clone(&ok_span.layout),
+                baseline_dp: ok_span.baseline_dp,
+                underline_y_dp: 0,
+                strikethrough_y_dp: 0,
+                colors: ok_span.colors.clone(),
+                text: ok_span.text.clone(),
+                runs: ok_span.runs.clone(),
+            },
+            snap.grid,
+        )
+        .collect();
+        assert_eq!(ok_positions.len(), 2);
+        assert_eq!(
+            ok_positions[0].3.x,
+            snap.grid.dp_to_px(snap.grid.col_x_dp(ok_col))
+        );
+        assert_eq!(
+            ok_positions[1].3.x,
+            snap.grid.dp_to_px(snap.grid.col_x_dp(ok_col + 1))
+        );
+    }
+
+    #[test]
+    fn kitty_144x100_native_placement_maps_1_to_1_and_sgr_pixels_round_trips() {
+        use super::super::graphics::TerminalTextureCache;
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(RecordingRuntime::default());
+        let core = test_core(temp.path(), Arc::clone(&runtime));
+        let terminal = spawn_terminal(&core, &runtime, &probe_role(&core), temp.path());
+        let _view_lease = terminal.view();
+        let mut cx = TestAppContext::single();
+        cx.background_executor.allow_parking();
+        let pane = wheel_pane(&mut cx, &terminal);
+        let window = cx.add_window(|_, _| CaptureHost {
+            pane,
+            captured: Arc::new(Mutex::new(None)),
+            pad_x: 0.,
+            pad_y: 0.,
+            pane_w: 800.,
+            pane_h: 500.,
+            font_size: 15.,
+            line_height_factor: 1.4,
+            find: None,
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        visual.simulate_resize(gpui::size(px(800.), px(500.)));
+        let store = visual.update(|_, cx| TerminalTextureCache::attach_mirror(&terminal, cx));
+        let pane_key = (
+            window.into(),
+            window
+                .read_with(&visual, |host, _| host.pane.interaction.entity_id())
+                .unwrap(),
+        );
+
+        // Build a 144x100 RGB (`f=24`) alternating red/green 1-px vertical stripe image.
+        let mut rgb = Vec::with_capacity(144 * 100 * 3);
+        for _y in 0..100 {
+            for x in 0..144 {
+                if x % 2 == 0 {
+                    rgb.extend_from_slice(&[255, 0, 0]);
+                } else {
+                    rgb.extend_from_slice(&[0, 255, 0]);
+                }
+            }
+        }
+        let encoded = STANDARD.encode(&rgb);
+
+        for (scale, font_size, zoom, origin) in [
+            (1.75f32, 15.0f32, 1.2f32, point(px(10.25), px(12.75))),
+            (1.25f32, 13.0f32, 1.0f32, point(px(8.0), px(16.0))),
+        ] {
+            let em_advance = font_size * zoom * 0.6;
+            let raw_line_height = font_size * zoom * 1.4;
+            let measured =
+                measure_terminal_grid(800., 500., em_advance, raw_line_height, scale).unwrap();
+            let bounds = Bounds::new(origin, gpui::size(px(800.), px(500.)));
+            let grid = DeviceGrid::from_bounds(
+                bounds,
+                em_advance,
+                raw_line_height,
+                scale,
+                measured.cols,
+                measured.rows,
+            );
+            assert_eq!(grid.cell_w_dp, measured.cell_width);
+            assert_eq!(grid.cell_h_dp, measured.cell_height);
+
+            // Resize mirror to the owning DeviceGrid's exact cell size, then transmit 144x100 RGB image.
+            terminal.resize(
+                measured.cols,
+                measured.rows,
+                measured.cell_width,
+                measured.cell_height,
+            );
+            let cmd =
+                format!("\x1b[2J\x1b[H\x1b_Ga=T,i=99,f=24,s=144,v=100,C=1,q=2;{encoded}\x1b\\");
+            emit_output(&runtime, &terminal, cmd.as_bytes(), |t| {
+                let snap = t.viewport_snapshot();
+                snap.session_cell_size().width == measured.cell_width
+                    && snap.session_cell_size().height == measured.cell_height
+                    && snap.image_placements().iter().any(|p| p.image_id == 99)
+            });
+            let snap = terminal.viewport_snapshot();
+            let (bands, _, _guard) =
+                store.prepare_paint_bands(terminal.mirror_id(), pane_key, &snap, bounds, grid);
+            let painted = bands[2]
+                .iter()
+                .find(|img| img.image_id == 99)
+                .expect("expected 144x100 placement in band 2");
+
+            // Exact 144x100 device-pixel projection under GPUI's round_half_toward_zero.
+            let left_dp =
+                round_half_toward_zero(f32::from(painted.dest_bounds.left()) * scale) as i32;
+            let top_dp =
+                round_half_toward_zero(f32::from(painted.dest_bounds.top()) * scale) as i32;
+            let right_dp =
+                round_half_toward_zero(f32::from(painted.dest_bounds.right()) * scale) as i32;
+            let bottom_dp =
+                round_half_toward_zero(f32::from(painted.dest_bounds.bottom()) * scale) as i32;
+            assert_eq!(
+                (right_dp - left_dp, bottom_dp - top_dp),
+                (144, 100),
+                "native 144x100 placement at scale={scale} zoom={zoom} must map 1:1 in device pixels"
+            );
+            assert_eq!(
+                painted.image_bounds, painted.dest_bounds,
+                "uncropped placement must return dest_bounds verbatim for GPUI fast path"
+            );
+
+            // SGR-Pixels (1016) & hit-testing round-trip exact pixel indices inside the 144x100 image.
+            let session_cell = snap.session_cell_size();
+            for (px_x, px_y) in [(0i32, 0i32), (1, 0), (71, 49), (143, 99)] {
+                let pos = point(
+                    grid.dp_to_px(grid.origin_x_dp + px_x),
+                    grid.dp_to_px(grid.origin_y_dp + px_y),
+                );
+                assert_eq!(
+                    grid.sgr_pixel_position(pos, session_cell),
+                    (px_x as u32, px_y as u32),
+                    "SGR-Pixels 1016 must round-trip exact pixel ({px_x}, {px_y}) at scale={scale}"
+                );
+                assert_eq!(
+                    grid.viewport_cell(pos),
+                    (
+                        (px_x / i32::from(grid.cell_w_dp)) as usize,
+                        (px_y / i32::from(grid.cell_h_dp)) as usize,
+                    )
+                );
+            }
+
+            // Mismatched remote viewer scales proportionally with finite non-zero bounds.
+            let remote_grid = DeviceGrid::new(origin, 10, 20, measured.cols, measured.rows, scale);
+            let (remote_bands, _, _remote_guard) = store.prepare_paint_bands(
+                terminal.mirror_id(),
+                pane_key,
+                &snap,
+                bounds,
+                remote_grid,
+            );
+            let remote = remote_bands[2]
+                .iter()
+                .find(|img| img.image_id == 99)
+                .unwrap();
+            assert!(
+                f32::from(remote.dest_bounds.size.width).is_finite()
+                    && f32::from(remote.dest_bounds.size.width) > 0.
+                    && f32::from(remote.dest_bounds.size.height).is_finite()
+                    && f32::from(remote.dest_bounds.size.height) > 0.
+            );
+            assert_eq!(remote.image_bounds, remote.dest_bounds);
+        }
+    }
+
+    #[test]
+    fn shared_sizing_callers_match_terminal_element_across_scales_and_zooms() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(RecordingRuntime::default());
+        let core = test_core(temp.path(), Arc::clone(&runtime));
+        let terminal = spawn_terminal(&core, &runtime, &probe_role(&core), temp.path());
+        let _view_lease = terminal.view();
+        let mut cx = TestAppContext::single();
+        cx.background_executor.allow_parking();
+        let pane = wheel_pane(&mut cx, &terminal);
+        let captured = Arc::new(Mutex::new(None));
+        let window = cx.add_window(|_, _| CaptureHost {
+            pane,
+            captured: Arc::clone(&captured),
+            pad_x: 12.25,
+            pad_y: 7.75,
+            pane_w: 513.,
+            pane_h: 277.,
+            font_size: 13. * 1.25,
+            line_height_factor: 1.4,
+            find: None,
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        visual.simulate_resize(gpui::size(px(640.), px(360.)));
+
+        let element_measured = window
+            .read_with(&visual, |host, cx| host.pane.interaction.read(cx).pane_size)
+            .unwrap()
+            .expect("TerminalElement::prepaint must record pane_size");
+        let helper_measured = visual.update(|window, cx| {
+            let style = TerminalStyle {
+                palette: runner_terminal::palette::RUNNER,
+                font: crate::app_settings::AppSettings::default()
+                    .terminal_font_family
+                    .font(cx),
+                font_size: 13. * 1.25,
+                app_zoom: 1.25,
+                line_height_factor: 1.4,
+                copy_on_select: false,
+            };
+            let pane_grid = measure_pane_grid(gpui::size(px(513.), px(277.)), &style, window)
+                .expect("measure_pane_grid must match TerminalElement");
+            // Also verify `terminal_resize::terminal_grid_size` delegates identically across scales.
+            let font_id = window.text_system().resolve_font(&style.font);
+            let cell_w = f32::from(
+                window
+                    .text_system()
+                    .em_advance(font_id, px(style.font_size))
+                    .unwrap(),
+            );
+            for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+                let a = measure_terminal_grid(513., 277., cell_w, style.raw_line_height(), scale);
+                let b = runner_app::terminal_resize::terminal_grid_size(
+                    513.,
+                    277.,
+                    cell_w,
+                    style.raw_line_height(),
+                    scale,
+                );
+                assert_eq!(
+                    a, b,
+                    "resize.rs delegation must match grid.rs at scale={scale}"
+                );
+            }
+            pane_grid
+        });
+        assert_eq!(element_measured, helper_measured);
+    }
+
+    #[test]
+    fn decorations_use_per_layout_metrics_independent_of_unrelated_rows() {
+        use std::borrow::Cow;
+
+        struct MultiMetricTextSystem;
+
+        impl MultiMetricTextSystem {
+            fn metrics_for(
+                font_id: gpui::FontId,
+                text: &str,
+                font_size: gpui::Pixels,
+            ) -> (gpui::Pixels, gpui::Pixels) {
+                if !text.is_ascii() {
+                    (font_size * 1.05, font_size * 0.55)
+                } else if font_id == gpui::FontId(2) {
+                    (font_size * 1.15, font_size * 0.45)
+                } else if font_id == gpui::FontId(3) {
+                    (font_size * 0.90, font_size * 0.30)
+                } else {
+                    (font_size * 0.70, font_size * 0.15)
+                }
+            }
+        }
+
+        impl gpui::PlatformTextSystem for MultiMetricTextSystem {
+            fn add_fonts(&self, _fonts: Vec<Cow<'static, [u8]>>) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn all_font_names(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn font_id(&self, descriptor: &gpui::Font) -> anyhow::Result<gpui::FontId> {
+                if descriptor.weight >= gpui::FontWeight::BOLD {
+                    Ok(gpui::FontId(2))
+                } else if descriptor.style == gpui::FontStyle::Italic {
+                    Ok(gpui::FontId(3))
+                } else {
+                    Ok(gpui::FontId(1))
+                }
+            }
+            fn font_metrics(&self, font_id: gpui::FontId) -> gpui::FontMetrics {
+                gpui::NoopTextSystem::new().font_metrics(font_id)
+            }
+            fn typographic_bounds(
+                &self,
+                font_id: gpui::FontId,
+                glyph_id: gpui::GlyphId,
+            ) -> anyhow::Result<Bounds<f32>> {
+                gpui::NoopTextSystem::new().typographic_bounds(font_id, glyph_id)
+            }
+            fn advance(
+                &self,
+                font_id: gpui::FontId,
+                glyph_id: gpui::GlyphId,
+            ) -> anyhow::Result<gpui::Size<f32>> {
+                gpui::NoopTextSystem::new().advance(font_id, glyph_id)
+            }
+            fn glyph_for_char(&self, font_id: gpui::FontId, ch: char) -> Option<gpui::GlyphId> {
+                gpui::NoopTextSystem::new().glyph_for_char(font_id, ch)
+            }
+            fn glyph_raster_bounds(
+                &self,
+                params: &gpui::RenderGlyphParams,
+            ) -> anyhow::Result<Bounds<gpui::DevicePixels>> {
+                gpui::NoopTextSystem::new().glyph_raster_bounds(params)
+            }
+            fn rasterize_glyph(
+                &self,
+                params: &gpui::RenderGlyphParams,
+                raster_bounds: Bounds<gpui::DevicePixels>,
+            ) -> anyhow::Result<(gpui::Size<gpui::DevicePixels>, Vec<u8>)> {
+                gpui::NoopTextSystem::new().rasterize_glyph(params, raster_bounds)
+            }
+            fn layout_line(
+                &self,
+                text: &str,
+                font_size: gpui::Pixels,
+                runs: &[gpui::FontRun],
+            ) -> gpui::LineLayout {
+                let mut layout = gpui::NoopTextSystem::new().layout_line(text, font_size, runs);
+                let mut max_ascent = px(0.);
+                let mut max_descent = px(0.);
+                for run in runs {
+                    let (a, d) = Self::metrics_for(run.font_id, text, font_size);
+                    max_ascent = max_ascent.max(a);
+                    max_descent = max_descent.max(d);
+                }
+                layout.ascent = max_ascent;
+                layout.descent = max_descent;
+                layout
+            }
+            fn recommended_rendering_mode(
+                &self,
+                font_id: gpui::FontId,
+                font_size: gpui::Pixels,
+            ) -> gpui::TextRenderingMode {
+                gpui::NoopTextSystem::new().recommended_rendering_mode(font_id, font_size)
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(RecordingRuntime::default());
+        let core = test_core(temp.path(), Arc::clone(&runtime));
+        let terminal = spawn_terminal(&core, &runtime, &probe_role(&core), temp.path());
+        let _view_lease = terminal.view();
+        let mut cx = TestAppContext::build_with_text_system(
+            gpui::TestDispatcher::new(0),
+            None,
+            Arc::new(MultiMetricTextSystem),
+        );
+        cx.background_executor.allow_parking();
+        let pane = wheel_pane(&mut cx, &terminal);
+        let captured = Arc::new(Mutex::new(None));
+        let window = cx.add_window(|_, _| CaptureHost {
+            pane,
+            captured: Arc::clone(&captured),
+            pad_x: 10.,
+            pad_y: 10.,
+            pane_w: 640.,
+            pane_h: 220.,
+            font_size: 16.,
+            line_height_factor: 1.5,
+            find: None,
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        visual.simulate_resize(gpui::size(px(700.), px(260.)));
+        wait_for_pane_grid(&mut visual, window, &terminal);
+
+        // Row 0: unrelated BOLD text — must NOT shift row 1 or row 2 decorations.
+        // Row 1 (underlined):
+        //   cols 0..2: regular `ab` + col 2: space (`Base` == regular) -> merged 0..3
+        //   cols 3..5: wide CJK `中` (non-ASCII metrics) -> separate 3..5
+        //   cols 5..7: procedural `─█` (`Base`) + col 7: space (`Base`) -> merged 5..8
+        //   cols 8..10: bold `XY` -> separate 8..10
+        //   col 10: space (`Base`) -> separate 10..11
+        //   cols 11..13: italic `zz` -> separate 11..13
+        // Row 2 (strikethrough):
+        //   cols 0..2: regular `ab` + col 2: space (`Base`) -> merged 0..3
+        //   cols 3..5: wide CJK `中` -> separate 3..5
+        //   cols 5..7: procedural `─` + space (`Base`) -> merged 5..7
+        //   cols 7..9: bold `XY` -> separate 7..9
+        let payload = concat!(
+            "\x1b[2J\x1b[H",
+            "\x1b[1mUNRELATED_BOLD_HEADER\x1b[0m\r\n",
+            "\x1b[4mab \u{4e2d}\u{2500}\u{2588} \x1b[1mXY\x1b[22m \x1b[3mzz\x1b[0m\r\n",
+            "\x1b[9mab \u{4e2d}\u{2500} \x1b[1mXY\x1b[0m",
+        );
+        emit_output(&runtime, &terminal, payload.as_bytes(), |t| {
+            snapshot_cell_char(t, 2, 8) == Some('Y')
+        });
+        window.update(&mut visual, |_, _, cx| cx.notify()).unwrap();
+        visual.refresh().unwrap();
+
+        let snap = captured.lock().unwrap().clone().unwrap();
+        let grid = snap.grid;
+        let cw = i32::from(grid.cell_w_dp);
+        let cell_h_px = grid.cell_height_px();
+        let font_size = px(16.);
+
+        let expected_y = |font_id: gpui::FontId, sample: &str| -> (i32, i32) {
+            let (ascent, descent) = MultiMetricTextSystem::metrics_for(font_id, sample, font_size);
+            let dummy = gpui::LineLayout {
+                font_size,
+                width: px(10.),
+                ascent,
+                descent,
+                runs: Vec::new(),
+                len: sample.len(),
+            };
+            super::layout_decoration_offsets_dp(&dummy, cell_h_px, grid.scale_factor)
+        };
+        let (reg_ul, reg_st) = expected_y(gpui::FontId(1), "x");
+        let (bold_ul, bold_st) = expected_y(gpui::FontId(2), "X");
+        let (italic_ul, _) = expected_y(gpui::FontId(3), "z");
+        let (cjk_ul, cjk_st) = expected_y(gpui::FontId(1), "\u{4e2d}");
+        assert_ne!(reg_ul, bold_ul);
+        assert_ne!(reg_ul, italic_ul);
+        assert_ne!(reg_ul, cjk_ul);
+        assert_ne!(reg_st, bold_st);
+        assert_ne!(reg_st, cjk_st);
+
+        let row1_uls: Vec<(gpui::Pixels, gpui::Pixels, gpui::Pixels)> = snap
+            .underlines
+            .iter()
+            .map(|u| (u.origin.x, u.origin.y, u.width))
+            .collect();
+        let row1_y = |dy: i32| grid.dp_to_px(grid.row_y_dp(1) + dy);
+        assert_eq!(
+            row1_uls,
+            vec![
+                (
+                    grid.dp_to_px(grid.col_x_dp(0)),
+                    row1_y(reg_ul),
+                    grid.dp_to_px(3 * cw)
+                ),
+                (
+                    grid.dp_to_px(grid.col_x_dp(3)),
+                    row1_y(cjk_ul),
+                    grid.dp_to_px(2 * cw)
+                ),
+                (
+                    grid.dp_to_px(grid.col_x_dp(5)),
+                    row1_y(reg_ul),
+                    grid.dp_to_px(3 * cw)
+                ),
+                (
+                    grid.dp_to_px(grid.col_x_dp(8)),
+                    row1_y(bold_ul),
+                    grid.dp_to_px(2 * cw)
+                ),
+                (
+                    grid.dp_to_px(grid.col_x_dp(10)),
+                    row1_y(reg_ul),
+                    grid.dp_to_px(cw)
+                ),
+                (
+                    grid.dp_to_px(grid.col_x_dp(11)),
+                    row1_y(italic_ul),
+                    grid.dp_to_px(2 * cw)
+                ),
+            ],
+            "each decorated layout must use its own metrics and include Y in the merge key"
+        );
+
+        let row2_sts: Vec<(gpui::Pixels, gpui::Pixels, gpui::Pixels)> = snap
+            .strikethroughs
+            .iter()
+            .map(|s| (s.origin.x, s.origin.y, s.width))
+            .collect();
+        let row2_y = |dy: i32| grid.dp_to_px(grid.row_y_dp(2) + dy);
+        assert_eq!(
+            row2_sts,
+            vec![
+                (
+                    grid.dp_to_px(grid.col_x_dp(0)),
+                    row2_y(reg_st),
+                    grid.dp_to_px(3 * cw)
+                ),
+                (
+                    grid.dp_to_px(grid.col_x_dp(3)),
+                    row2_y(cjk_st),
+                    grid.dp_to_px(2 * cw)
+                ),
+                (
+                    grid.dp_to_px(grid.col_x_dp(5)),
+                    row2_y(reg_st),
+                    grid.dp_to_px(2 * cw)
+                ),
+                (
+                    grid.dp_to_px(grid.col_x_dp(7)),
+                    row2_y(bold_st),
+                    grid.dp_to_px(2 * cw)
+                ),
+            ],
+            "strikethroughs must resolve per-layout Y and stay independent of unrelated bold row 0"
+        );
+    }
+
+    #[test]
+    fn direct_glyph_painters_cull_offscreen_glyphs_while_keeping_overhanging_ligatures() {
+        use std::borrow::Cow;
+
+        struct CountingTextSystem {
+            rasterized: Arc<Mutex<Vec<gpui::GlyphId>>>,
+        }
+
+        impl gpui::PlatformTextSystem for CountingTextSystem {
+            fn add_fonts(&self, _fonts: Vec<Cow<'static, [u8]>>) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn all_font_names(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn font_id(&self, _descriptor: &gpui::Font) -> anyhow::Result<gpui::FontId> {
+                Ok(gpui::FontId(1))
+            }
+            fn font_metrics(&self, font_id: gpui::FontId) -> gpui::FontMetrics {
+                gpui::NoopTextSystem::new().font_metrics(font_id)
+            }
+            fn typographic_bounds(
+                &self,
+                font_id: gpui::FontId,
+                glyph_id: gpui::GlyphId,
+            ) -> anyhow::Result<Bounds<f32>> {
+                gpui::NoopTextSystem::new().typographic_bounds(font_id, glyph_id)
+            }
+            fn advance(
+                &self,
+                font_id: gpui::FontId,
+                _glyph_id: gpui::GlyphId,
+            ) -> anyhow::Result<gpui::Size<f32>> {
+                gpui::NoopTextSystem::new().advance(font_id, gpui::GlyphId(1))
+            }
+            fn glyph_for_char(&self, _font_id: gpui::FontId, ch: char) -> Option<gpui::GlyphId> {
+                Some(gpui::GlyphId(ch as u32))
+            }
+            fn glyph_raster_bounds(
+                &self,
+                params: &gpui::RenderGlyphParams,
+            ) -> anyhow::Result<Bounds<gpui::DevicePixels>> {
+                self.rasterized.lock().unwrap().push(params.glyph_id);
+                Ok(Bounds::new(
+                    point(gpui::DevicePixels(0), gpui::DevicePixels(0)),
+                    gpui::size(gpui::DevicePixels(8), gpui::DevicePixels(14)),
+                ))
+            }
+            fn rasterize_glyph(
+                &self,
+                _params: &gpui::RenderGlyphParams,
+                raster_bounds: Bounds<gpui::DevicePixels>,
+            ) -> anyhow::Result<(gpui::Size<gpui::DevicePixels>, Vec<u8>)> {
+                let len = (raster_bounds.size.width.0.max(0) * raster_bounds.size.height.0.max(0))
+                    as usize;
+                Ok((raster_bounds.size, vec![255; len]))
+            }
+            fn layout_line(
+                &self,
+                text: &str,
+                font_size: gpui::Pixels,
+                _runs: &[gpui::FontRun],
+            ) -> gpui::LineLayout {
+                let mut pos = px(0.);
+                let em = font_size * 0.6;
+                let mut glyphs = Vec::new();
+                for (ix, c) in text.char_indices() {
+                    glyphs.push(gpui::ShapedGlyph {
+                        id: gpui::GlyphId(c as u32),
+                        position: point(pos, px(0.)),
+                        index: ix,
+                        is_emoji: false,
+                    });
+                    pos += em;
+                }
+                gpui::LineLayout {
+                    font_size,
+                    width: pos,
+                    ascent: font_size * 0.8,
+                    descent: font_size * 0.2,
+                    runs: vec![gpui::ShapedRun {
+                        font_id: gpui::FontId(1),
+                        glyphs,
+                    }],
+                    len: text.len(),
+                }
+            }
+            fn recommended_rendering_mode(
+                &self,
+                font_id: gpui::FontId,
+                font_size: gpui::Pixels,
+            ) -> gpui::TextRenderingMode {
+                gpui::NoopTextSystem::new().recommended_rendering_mode(font_id, font_size)
+            }
+        }
+
+        struct ClippedNonOwnerHost {
+            pane: WheelPane,
+            clip_w: f32,
+            clip_h: f32,
+        }
+
+        impl Render for ClippedNonOwnerHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let style = TerminalStyle {
+                    palette: runner_terminal::palette::RUNNER,
+                    font: crate::app_settings::AppSettings::default()
+                        .terminal_font_family
+                        .font(cx),
+                    font_size: 14.,
+                    app_zoom: 1.,
+                    line_height_factor: 1.4,
+                    copy_on_select: false,
+                };
+                div().size_full().child(
+                    div()
+                        .w(px(self.clip_w))
+                        .h(px(self.clip_h))
+                        .overflow_hidden()
+                        .child(TerminalElement::new(
+                            Arc::clone(&self.pane.terminal),
+                            self.pane.interaction.clone(),
+                            self.pane.input.clone(),
+                            self.pane.focus.clone(),
+                            true,
+                            false, // non-owner keeps the 80x24 snapshot larger than the clip box
+                            style,
+                        )),
+                )
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(RecordingRuntime::default());
+        let core = test_core(temp.path(), Arc::clone(&runtime));
+        let terminal = spawn_terminal(&core, &runtime, &probe_role(&core), temp.path());
+        let _view_lease = terminal.view();
+
+        let rasterized = Arc::new(Mutex::new(Vec::new()));
+        let mut cx = TestAppContext::build_with_text_system(
+            gpui::TestDispatcher::new(0),
+            None,
+            Arc::new(CountingTextSystem {
+                rasterized: Arc::clone(&rasterized),
+            }),
+        );
+        cx.background_executor.allow_parking();
+        let pane = wheel_pane(&mut cx, &terminal);
+
+        // Clip width = 80 px (~9 cells at 14 px -> cell_w ~= 8.5 px), clip height = 40 px (~2 rows).
+        // Row 0: cols 0..4 `ABCD` (visible), cols 7..11 `===>` (anchored at col 10 just past
+        //        the 80 px clip right edge; left overhang reaches into cols 7..9), col 55 `Z` (offscreen).
+        // Row 18: offscreen ASCII `Q`, wide CJK `中`, and narrow symbol `⏺` (far below 40 px clip).
+        let payload = concat!(
+            "\x1b[2J\x1b[H",
+            "ABCD   ===>",
+            "\x1b[1;56HZ",
+            "\x1b[19;1HQ\u{4e2d}\u{23fa}",
+        );
+        emit_output(&runtime, &terminal, payload.as_bytes(), |t| {
+            snapshot_cell_char(t, 18, 0) == Some('Q')
+        });
+
+        let window = cx.add_window(|_, _| ClippedNonOwnerHost {
+            pane,
+            clip_w: 80.,
+            clip_h: 40.,
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        visual.simulate_resize(gpui::size(px(300.), px(200.)));
+        window.update(&mut visual, |_, _, cx| cx.notify()).unwrap();
+        visual.refresh().unwrap();
+
+        let painted = rasterized.lock().unwrap().clone();
+        let has = |ch: char| painted.contains(&gpui::GlyphId(ch as u32));
+        assert!(
+            has('A') && has('B') && has('C') && has('D'),
+            "visible row 0 ASCII must paint: {painted:?}"
+        );
+        assert!(
+            has('>'),
+            "ligature tail anchored just past clip right edge must NOT be culled so left overhang stays visible: {painted:?}"
+        );
+        assert!(
+            !has('Z'),
+            "far-right offscreen ASCII glyph must be culled before rasterization: {painted:?}"
+        );
+        assert!(
+            !has('Q') && !has('\u{4e2d}') && !has('\u{23fa}'),
+            "offscreen bottom-row ASCII/CJK/symbol glyphs must be culled before rasterization: {painted:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bundled_jetbrains_mono_shapes_calt_ligatures_and_plain_block_cursor_glyphs() {
+        use std::borrow::Cow;
+
+        struct CoreTextJetBrainsTextSystem;
+
+        impl CoreTextJetBrainsTextSystem {
+            const CALT_DISABLED_BIT: usize = 0b100;
+
+            fn face_for(font_id: gpui::FontId) -> font_kit::font::Font {
+                // Matches `assets::JETBRAINS_MONO_FONTS` order:
+                // 0 = Regular, 1 = Italic, 2 = Bold, 3 = BoldItalic.
+                let idx = font_id.0 & 0b11;
+                font_kit::font::Font::from_bytes(
+                    Arc::new(crate::assets::JETBRAINS_MONO_FONTS[idx].to_vec()),
+                    0,
+                )
+                .expect("bundled JetBrains Mono font must load")
+            }
+
+            fn ct_font_for(font_id: gpui::FontId, font_size: f64) -> core_text::font::CTFont {
+                let base = Self::face_for(font_id)
+                    .native_font()
+                    .clone_with_font_size(font_size);
+                if (font_id.0 & Self::CALT_DISABLED_BIT) == 0 {
+                    return base;
+                }
+                use core_foundation::array::CFArray;
+                use core_foundation::base::TCFType;
+                use core_foundation::dictionary::CFDictionary;
+                use core_foundation::number::CFNumber;
+                use core_foundation::string::{CFString, CFStringRef};
+                use core_text::font::{CTFont, CTFontRef};
+                use core_text::font_descriptor::{
+                    kCTFontFeatureSettingsAttribute, new_from_attributes, CTFontDescriptorRef,
+                };
+
+                #[link(name = "CoreText", kind = "framework")]
+                unsafe extern "C" {
+                    static kCTFontOpenTypeFeatureTag: CFStringRef;
+                    static kCTFontOpenTypeFeatureValue: CFStringRef;
+                    fn CTFontCreateCopyWithAttributes(
+                        font: CTFontRef,
+                        size: f64,
+                        matrix: *const std::ffi::c_void,
+                        attributes: CTFontDescriptorRef,
+                    ) -> CTFontRef;
+                }
+
+                unsafe {
+                    let tag_key = CFString::wrap_under_get_rule(kCTFontOpenTypeFeatureTag);
+                    let val_key = CFString::wrap_under_get_rule(kCTFontOpenTypeFeatureValue);
+                    let entry = CFDictionary::from_CFType_pairs(&[
+                        (tag_key, CFString::new("calt").as_CFType()),
+                        (val_key, CFNumber::from(0i32).as_CFType()),
+                    ]);
+                    let feature_array = CFArray::from_CFTypes(&[entry]);
+                    let feature_key =
+                        CFString::wrap_under_get_rule(kCTFontFeatureSettingsAttribute);
+                    let desc = new_from_attributes(&CFDictionary::from_CFType_pairs(&[(
+                        feature_key,
+                        feature_array.as_CFType(),
+                    )]));
+                    let copied = CTFontCreateCopyWithAttributes(
+                        base.as_concrete_TypeRef(),
+                        font_size,
+                        std::ptr::null(),
+                        desc.as_concrete_TypeRef(),
+                    );
+                    CTFont::wrap_under_create_rule(copied)
+                }
+            }
+        }
+
+        impl gpui::PlatformTextSystem for CoreTextJetBrainsTextSystem {
+            fn add_fonts(&self, _fonts: Vec<Cow<'static, [u8]>>) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn all_font_names(&self) -> Vec<String> {
+                vec![crate::terminal::fonts::BUNDLED_FONT.to_owned()]
+            }
+            fn font_id(&self, descriptor: &gpui::Font) -> anyhow::Result<gpui::FontId> {
+                if descriptor.family.as_ref() != crate::terminal::fonts::BUNDLED_FONT {
+                    anyhow::bail!(
+                        "expected bundled terminal font {}, got {}",
+                        crate::terminal::fonts::BUNDLED_FONT,
+                        descriptor.family
+                    );
+                }
+                let bold = descriptor.weight >= gpui::FontWeight::BOLD;
+                let italic = descriptor.style == gpui::FontStyle::Italic;
+                let face_idx = match (bold, italic) {
+                    (false, false) => 0,
+                    (false, true) => 1,
+                    (true, false) => 2,
+                    (true, true) => 3,
+                };
+                let calt_off = if descriptor.features.is_calt_enabled() == Some(false) {
+                    Self::CALT_DISABLED_BIT
+                } else {
+                    0
+                };
+                Ok(gpui::FontId(face_idx | calt_off))
+            }
+            fn font_metrics(&self, font_id: gpui::FontId) -> gpui::FontMetrics {
+                let m = Self::face_for(font_id).metrics();
+                gpui::FontMetrics {
+                    units_per_em: m.units_per_em,
+                    ascent: m.ascent,
+                    descent: m.descent,
+                    line_gap: m.line_gap,
+                    underline_position: m.underline_position,
+                    underline_thickness: m.underline_thickness,
+                    cap_height: m.cap_height,
+                    x_height: m.x_height,
+                    bounding_box: Bounds::new(
+                        point(m.bounding_box.origin_x(), m.bounding_box.origin_y()),
+                        gpui::size(m.bounding_box.width(), m.bounding_box.height()),
+                    ),
+                }
+            }
+            fn typographic_bounds(
+                &self,
+                font_id: gpui::FontId,
+                glyph_id: gpui::GlyphId,
+            ) -> anyhow::Result<Bounds<f32>> {
+                gpui::NoopTextSystem::new().typographic_bounds(font_id, glyph_id)
+            }
+            fn advance(
+                &self,
+                font_id: gpui::FontId,
+                glyph_id: gpui::GlyphId,
+            ) -> anyhow::Result<gpui::Size<f32>> {
+                let adv = Self::face_for(font_id)
+                    .advance(glyph_id.0)
+                    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                Ok(gpui::size(adv.x(), adv.y()))
+            }
+            fn glyph_for_char(&self, font_id: gpui::FontId, ch: char) -> Option<gpui::GlyphId> {
+                Self::face_for(font_id)
+                    .glyph_for_char(ch)
+                    .map(gpui::GlyphId)
+            }
+            fn glyph_raster_bounds(
+                &self,
+                params: &gpui::RenderGlyphParams,
+            ) -> anyhow::Result<Bounds<gpui::DevicePixels>> {
+                gpui::NoopTextSystem::new().glyph_raster_bounds(params)
+            }
+            fn rasterize_glyph(
+                &self,
+                params: &gpui::RenderGlyphParams,
+                raster_bounds: Bounds<gpui::DevicePixels>,
+            ) -> anyhow::Result<(gpui::Size<gpui::DevicePixels>, Vec<u8>)> {
+                gpui::NoopTextSystem::new().rasterize_glyph(params, raster_bounds)
+            }
+            fn layout_line(
+                &self,
+                text: &str,
+                font_size: gpui::Pixels,
+                font_runs: &[gpui::FontRun],
+            ) -> gpui::LineLayout {
+                use core_foundation::attributed_string::CFMutableAttributedString;
+                use core_foundation::base::{CFRange, TCFType};
+                use core_foundation::string::CFString;
+                use core_text::line::CTLine;
+                use core_text::string_attributes::kCTFontAttributeName;
+
+                let mut string = CFMutableAttributedString::new();
+                let mut rest = text;
+                let mut max_ascent = 0.0f32;
+                let mut max_descent = 0.0f32;
+                let mut break_ligature = false;
+                for run in font_runs {
+                    let (slice, tail) = rest.split_at(run.len);
+                    rest = tail;
+                    let utf16_start = string.char_len();
+                    string.replace_str(&CFString::new(slice), CFRange::init(utf16_start, 0));
+                    let utf16_end = string.char_len();
+                    let len = utf16_end - utf16_start;
+                    let face = Self::face_for(run.font_id);
+                    let metrics = face.metrics();
+                    let scale = f32::from(font_size) / metrics.units_per_em as f32;
+                    max_ascent = max_ascent.max(metrics.ascent * scale);
+                    max_descent = max_descent.max(-metrics.descent * scale);
+                    let run_size = if break_ligature {
+                        f32::from(font_size).next_up()
+                    } else {
+                        f32::from(font_size)
+                    };
+                    let ct_font = Self::ct_font_for(run.font_id, f64::from(run_size));
+                    unsafe {
+                        string.set_attribute(
+                            CFRange::init(utf16_start, len),
+                            kCTFontAttributeName,
+                            &ct_font,
+                        );
+                    }
+                    if len > 0 {
+                        break_ligature = !break_ligature;
+                    }
+                }
+
+                let line = CTLine::new_with_attributed_string(string.as_concrete_TypeRef());
+                let mut utf16_to_utf8 = Vec::new();
+                for (byte_ix, ch) in text.char_indices() {
+                    for _ in 0..ch.len_utf16() {
+                        utf16_to_utf8.push(byte_ix);
+                    }
+                }
+                let mut runs = Vec::new();
+                for run in line.glyph_runs().into_iter() {
+                    let mut glyphs = Vec::with_capacity(run.glyph_count() as usize);
+                    for ((&gid, pos), &utf16_ix) in run
+                        .glyphs()
+                        .iter()
+                        .zip(run.positions().iter())
+                        .zip(run.string_indices().iter())
+                    {
+                        let index = utf16_to_utf8
+                            .get(utf16_ix as usize)
+                            .copied()
+                            .unwrap_or(text.len());
+                        glyphs.push(gpui::ShapedGlyph {
+                            id: gpui::GlyphId(gid as u32),
+                            position: point(px(pos.x as f32), px(pos.y as f32)),
+                            index,
+                            is_emoji: false,
+                        });
+                    }
+                    runs.push(gpui::ShapedRun {
+                        font_id: font_runs
+                            .first()
+                            .map(|r| r.font_id)
+                            .unwrap_or(gpui::FontId(0)),
+                        glyphs,
+                    });
+                }
+                let bounds = line.get_typographic_bounds();
+                gpui::LineLayout {
+                    runs,
+                    font_size,
+                    width: px(bounds.width as f32),
+                    ascent: px(max_ascent),
+                    descent: px(max_descent),
+                    len: text.len(),
+                }
+            }
+            fn recommended_rendering_mode(
+                &self,
+                font_id: gpui::FontId,
+                font_size: gpui::Pixels,
+            ) -> gpui::TextRenderingMode {
+                gpui::NoopTextSystem::new().recommended_rendering_mode(font_id, font_size)
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(RecordingRuntime::default());
+        let core = test_core(temp.path(), Arc::clone(&runtime));
+        let terminal = spawn_terminal(&core, &runtime, &probe_role(&core), temp.path());
+        let _view_lease = terminal.view();
+
+        let mut cx = TestAppContext::build_with_text_system(
+            gpui::TestDispatcher::new(0),
+            None,
+            Arc::new(CoreTextJetBrainsTextSystem),
+        );
+        cx.background_executor.allow_parking();
+        let pane = wheel_pane(&mut cx, &terminal);
+        let captured = Arc::new(Mutex::new(None));
+        let window = cx.add_window(|_, _| CaptureHost {
+            pane,
+            captured: Arc::clone(&captured),
+            pad_x: 10.,
+            pad_y: 10.,
+            pane_w: 640.,
+            pane_h: 200.,
+            font_size: 14.,
+            line_height_factor: 1.4,
+            find: None,
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        visual.simulate_resize(gpui::size(px(700.), px(240.)));
+        wait_for_pane_grid(&mut visual, window, &terminal);
+
+        let glyph_ids = |layout: &gpui::LineLayout| -> Vec<gpui::GlyphId> {
+            layout
+                .runs
+                .iter()
+                .flat_map(|run| run.glyphs.iter().map(|g| g.id))
+                .collect()
+        };
+        let shape_with_features =
+            |visual: &mut VisualTestContext, text: &str, features: gpui::FontFeatures| {
+                visual.update(|window, cx| {
+                    let mut font = crate::app_settings::AppSettings::default()
+                        .terminal_font_family
+                        .font(cx);
+                    font.features = features;
+                    let layout = window.text_system().layout_line(
+                        gpui::SharedString::from(text.to_owned()),
+                        px(14.),
+                        &[super::font_only_run(text.len(), font)],
+                        None,
+                    );
+                    glyph_ids(&layout)
+                })
+            };
+        let plain_dash = shape_with_features(&mut visual, "-", gpui::FontFeatures::default());
+        let plain_gt = shape_with_features(&mut visual, ">", gpui::FontFeatures::default());
+        let plain_eq = shape_with_features(&mut visual, "=", gpui::FontFeatures::default());
+        let plain_bang = shape_with_features(&mut visual, "!", gpui::FontFeatures::default());
+        assert_eq!(plain_dash.len(), 1);
+        assert_eq!(plain_gt.len(), 1);
+        assert_eq!(plain_eq.len(), 1);
+        assert_eq!(plain_bang.len(), 1);
+
+        // Negative control: verify disabling `calt` on the same shaper breaks `->`
+        // and `===` back into plain standalone glyphs so the checks below would
+        // genuinely fail if terminal runs disabled ligatures.
+        assert_eq!(
+            shape_with_features(&mut visual, "->", gpui::FontFeatures::disable_ligatures()),
+            vec![plain_dash[0], plain_gt[0]],
+            "disabling calt must produce plain `-` and `>` glyphs"
+        );
+        assert_eq!(
+            shape_with_features(&mut visual, "===", gpui::FontFeatures::disable_ligatures()),
+            vec![plain_eq[0], plain_eq[0], plain_eq[0]],
+            "disabling calt must produce plain `=` glyphs"
+        );
+
+        // Emit mixed-color `->`, plus `=>`, `!=`, and `===` (cursor parked on row 1, unfocused).
+        let payload = "\x1b[2J\x1b[H\x1b[31m-\x1b[32m> => != ===\r\n";
+        emit_output(&runtime, &terminal, payload.as_bytes(), |t| {
+            snapshot_cell_char(t, 0, 11) == Some('=')
+        });
+        window.update(&mut visual, |_, _, cx| cx.notify()).unwrap();
+        visual.refresh().unwrap();
+        let snap = captured.lock().unwrap().clone().unwrap();
+
+        let span_gids = |snap: &CapturedPrepaint, col: usize, expected_text: &str| {
+            let span = snap
+                .ascii_spans
+                .iter()
+                .find(|s| s.row == 0 && s.col == col)
+                .unwrap_or_else(|| panic!("expected ASCII span at col {col} ({expected_text})"));
+            assert_eq!(span.text, expected_text);
+            assert_eq!(
+                span.runs[0].font.family.as_ref(),
+                crate::terminal::fonts::BUNDLED_FONT,
+                "terminal TextRun must use the bundled JetBrains Mono family"
+            );
+            assert_ne!(
+                span.runs[0].font.features.is_calt_enabled(),
+                Some(false),
+                "terminal TextRun must permit calt ligatures"
+            );
+            glyph_ids(&span.layout)
+        };
+        // Real calt ligature shaping MUST differ from individually shaped characters.
+        assert_ne!(
+            span_gids(&snap, 0, "->"),
+            [plain_dash[0], plain_gt[0]],
+            "mixed-color `->` must form a real JetBrains Mono calt ligature"
+        );
+        assert_ne!(
+            span_gids(&snap, 3, "=>"),
+            [plain_eq[0], plain_gt[0]],
+            "`=>` must form a real JetBrains Mono calt ligature"
+        );
+        assert_ne!(
+            span_gids(&snap, 6, "!="),
+            [plain_bang[0], plain_eq[0]],
+            "`!=` must form a real JetBrains Mono calt ligature"
+        );
+        assert_ne!(
+            span_gids(&snap, 9, "==="),
+            [plain_eq[0], plain_eq[0], plain_eq[0]],
+            "`===` must form a real JetBrains Mono calt ligature"
+        );
+
+        // Activate window and focus terminal through the real GPUI activation API
+        // so the shipped `window.is_window_active()` gate drives blink phases.
+        visual.update(|window, _| window.activate_window());
+        visual.run_until_parked();
+        window
+            .update(&mut visual, |host, window, cx| {
+                host.pane.focus.focus(window, cx);
+                cx.notify();
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+
+        for (cursor_col, expected_cursor_gid) in [
+            (0usize, plain_dash[0]),
+            (1usize, plain_gt[0]),
+            (10usize, plain_eq[0]),
+        ] {
+            let seq = format!("\x1b[1 q\x1b[1;{}H", cursor_col + 1);
+            emit_output(&runtime, &terminal, seq.as_bytes(), |t| {
+                let snap = t.viewport_snapshot();
+                let cursor = snap.view().cursor();
+                cursor.point == GridPoint::new(Line(0), Column(cursor_col))
+                    && cursor.shape == runner_terminal::CursorShape::Block
+                    && cursor.blinking
+            });
+            window.update(&mut visual, |_, _, cx| cx.notify()).unwrap();
+            visual.refresh().unwrap();
+            let snap_on = captured.lock().unwrap().clone().unwrap();
+            assert!(snap_on.cursor.is_some());
+            let cursor_gids = glyph_ids(&snap_on.cursor_text.as_ref().unwrap().layout);
+            assert_eq!(
+                cursor_gids,
+                vec![expected_cursor_gid],
+                "focused block cursor at col {cursor_col} must paint plain standalone glyph"
+            );
+            if cursor_col <= 1 {
+                assert_eq!(span_gids(&snap_on, 0, "-"), plain_dash);
+                assert_eq!(span_gids(&snap_on, 1, ">"), plain_gt);
+            } else {
+                assert_eq!(span_gids(&snap_on, 9, "="), plain_eq);
+                assert_eq!(span_gids(&snap_on, 10, "="), plain_eq);
+                assert_eq!(span_gids(&snap_on, 11, "="), plain_eq);
+            }
+
+            // Advance blink timer to blink OFF and assert cursor truly disappears while
+            // plain glyph IDs stay identical (no ligature flicker).
+            visual
+                .executor()
+                .advance_clock(super::CURSOR_BLINK_INTERVAL);
+            visual.run_until_parked();
+            window.update(&mut visual, |_, _, cx| cx.notify()).unwrap();
+            visual.refresh().unwrap();
+            let snap_off = captured.lock().unwrap().clone().unwrap();
+            assert!(
+                snap_off.cursor.is_none(),
+                "cursor must actually be hidden during blink-off phase at col {cursor_col}"
+            );
+            if cursor_col <= 1 {
+                assert_eq!(span_gids(&snap_off, 0, "-"), plain_dash);
+                assert_eq!(span_gids(&snap_off, 1, ">"), plain_gt);
+            } else {
+                assert_eq!(span_gids(&snap_off, 9, "="), plain_eq);
+                assert_eq!(span_gids(&snap_off, 10, "="), plain_eq);
+                assert_eq!(span_gids(&snap_off, 11, "="), plain_eq);
             }
         }
     }
