@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 pub use runner_core::protocol::terminal::InputEvent;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::mappings::InputKind;
 use crate::palette::Color;
@@ -43,6 +43,8 @@ struct Composer {
 #[derive(Clone, Debug)]
 struct Probe {
     typed: String,
+    full_text: String,
+    paste_tail: String,
     rows_before: Vec<String>,
     styles_before: Vec<Vec<CellStyle>>,
     cursor: Option<(usize, usize)>,
@@ -516,20 +518,14 @@ impl InputTracker {
         self.state = match state {
             TrackerState::Idle => TrackerState::Probing(new_probe(text, pasted, now, screen)),
             TrackerState::Probing(mut probe) => {
-                probe.typed.push_str(&probe_text(text));
-                probe.weak_match |= pasted && weak_paste_match(text);
-                probe.started = now;
-                probe.submitted = None;
+                append_probe_content(&mut probe, text, pasted, now);
                 TrackerState::Probing(probe)
             }
             TrackerState::Reprobing {
                 mut probe,
                 composer,
             } => {
-                probe.typed.push_str(&probe_text(text));
-                probe.weak_match |= pasted && weak_paste_match(text);
-                probe.started = now;
-                probe.submitted = None;
+                append_probe_content(&mut probe, text, pasted, now);
                 TrackerState::Reprobing { probe, composer }
             }
             TrackerState::Drafting(mut composer) => {
@@ -833,6 +829,8 @@ fn cursor_position(screen: &ScreenView<'_>) -> Option<(usize, usize)> {
 fn new_probe(text: &str, pasted: bool, now: Instant, screen: &ScreenView<'_>) -> Probe {
     Probe {
         typed: probe_text(text),
+        full_text: text.to_owned(),
+        paste_tail: String::new(),
         rows_before: visible_rows(screen),
         styles_before: visible_row_styles(screen),
         cursor: cursor_position(screen),
@@ -840,6 +838,20 @@ fn new_probe(text: &str, pasted: bool, now: Instant, screen: &ScreenView<'_>) ->
         weak_match: pasted && weak_paste_match(text),
         submitted: None,
     }
+}
+
+fn append_probe_content(probe: &mut Probe, text: &str, pasted: bool, now: Instant) {
+    let piece = probe_text(text);
+    probe.typed.push_str(&piece);
+    probe.full_text.push_str(text);
+    if pasted && weak_paste_match(text) {
+        probe.weak_match = true;
+        probe.paste_tail.clear();
+    } else if probe.weak_match {
+        probe.paste_tail.push_str(&piece);
+    }
+    probe.started = now;
+    probe.submitted = None;
 }
 
 fn cell_style(cell: CellView<'_>) -> CellStyle {
@@ -950,20 +962,41 @@ fn probe_placeholder_style(
     (placeholder != draft).then_some(placeholder)
 }
 
+struct EchoProbeContext<'a> {
+    typed: &'a str,
+    full_text: &'a str,
+    paste_tail: &'a str,
+    weak_match: bool,
+    columns: usize,
+    cursor_before: Option<(usize, usize)>,
+    cursor_after: Option<(usize, usize)>,
+    submitted: bool,
+}
+
+struct PrefixMatch {
+    prefix: String,
+    kind: EchoMatchKind,
+    collapsed: bool,
+}
+
 fn locate_probe_echo(
     probe: &Probe,
     after: &[String],
     screen: &ScreenView<'_>,
 ) -> Option<EchoMatch> {
-    let submitted_cursor = probe.submitted.and_then(|_| cursor_position(screen));
-    locate_echo_with_cursors(
+    locate_echo_for_probe(
         &probe.rows_before,
         after,
-        &probe.typed,
-        probe.weak_match,
-        screen.cols(),
-        probe.cursor,
-        submitted_cursor,
+        &EchoProbeContext {
+            typed: &probe.typed,
+            full_text: &probe.full_text,
+            paste_tail: &probe.paste_tail,
+            weak_match: probe.weak_match,
+            columns: screen.cols(),
+            cursor_before: probe.cursor,
+            cursor_after: cursor_position(screen),
+            submitted: probe.submitted.is_some(),
+        },
     )
 }
 
@@ -975,45 +1008,23 @@ fn locate_echo(
     weak_match: bool,
     columns: usize,
 ) -> Option<EchoMatch> {
-    locate_echo_with_cursors(before, after, typed, weak_match, columns, None, None)
+    locate_echo_for_probe(
+        before,
+        after,
+        &EchoProbeContext {
+            typed,
+            full_text: typed,
+            paste_tail: "",
+            weak_match,
+            columns,
+            cursor_before: None,
+            cursor_after: None,
+            submitted: false,
+        },
+    )
 }
 
-fn count_row(rows: &[String], target: &str) -> usize {
-    rows.iter().filter(|row| row.as_str() == target).count()
-}
-
-fn looks_like_collapsed_paste(remainder: &str) -> bool {
-    let trimmed = remainder.trim();
-    trimmed.starts_with('[')
-        && trimmed.ends_with(']')
-        && trimmed.to_ascii_lowercase().contains("pasted")
-}
-
-fn submitted_transcript_matches(
-    text: &str,
-    prefix: &str,
-    typed: &str,
-    kind: EchoMatchKind,
-    weak_match: bool,
-    columns: usize,
-) -> bool {
-    if kind != EchoMatchKind::Weak {
-        return true;
-    }
-    let remainder = text[prefix.len()..].trim_end();
-    if weak_match && looks_like_collapsed_paste(remainder) {
-        return true;
-    }
-    let stem = remainder.strip_suffix('…').unwrap_or(remainder).trim_end();
-    let max_cell_fit = columns.saturating_sub(prefix.width() + 1).max(1);
-    let min_wrapped_width = typed
-        .split_whitespace()
-        .next()
-        .map_or(1, UnicodeWidthStr::width)
-        .min(max_cell_fit);
-    stem.width() >= min_wrapped_width && typed.starts_with(stem)
-}
-
+#[cfg(test)]
 fn locate_echo_with_cursors(
     before: &[String],
     after: &[String],
@@ -1023,11 +1034,407 @@ fn locate_echo_with_cursors(
     cursor_before: Option<(usize, usize)>,
     submitted_cursor: Option<(usize, usize)>,
 ) -> Option<EchoMatch> {
+    locate_echo_for_probe(
+        before,
+        after,
+        &EchoProbeContext {
+            typed,
+            full_text: typed,
+            paste_tail: "",
+            weak_match,
+            columns,
+            cursor_before,
+            cursor_after: submitted_cursor,
+            submitted: submitted_cursor.is_some(),
+        },
+    )
+}
+
+fn count_row(rows: &[String], target: &str) -> usize {
+    rows.iter().filter(|row| row.as_str() == target).count()
+}
+
+fn is_collapsed_paste_token(token: &str) -> bool {
+    token.starts_with('[')
+        && token.ends_with(']')
+        && !token[1..token.len() - 1].contains(['[', ']'])
+        && token.to_ascii_lowercase().contains("pasted")
+}
+
+fn matches_collapsed_paste(candidate: &str, typed: &str, paste_tail: &str) -> bool {
+    let mut first_marker_start = None;
+    let mut last_marker_end = None;
+    let mut search = 0;
+    while let Some(rel_open) = candidate[search..].find('[') {
+        let open = search + rel_open;
+        let Some(rel_close) = candidate[open + 1..].find(']') else {
+            break;
+        };
+        let close = open + 1 + rel_close;
+        let token = &candidate[open..=close];
+        if is_collapsed_paste_token(token) {
+            if let Some(prev_end) = last_marker_end {
+                if !candidate[prev_end..open].trim().is_empty() {
+                    return false;
+                }
+            } else {
+                first_marker_start = Some(open);
+            }
+            last_marker_end = Some(close + 1);
+            search = close + 1;
+        } else {
+            search = open + 1;
+        }
+    }
+    let (Some(start), Some(end)) = (first_marker_start, last_marker_end) else {
+        return false;
+    };
+    let before_marker = &candidate[..start];
+    if !before_marker.is_empty() && (typed.is_empty() || !typed.starts_with(before_marker)) {
+        return false;
+    }
+    let after_marker = &candidate[end..];
+    if after_marker.trim().is_empty() {
+        return true;
+    }
+    if paste_tail.is_empty() {
+        return false;
+    }
+    let expected = if paste_tail.starts_with(char::is_whitespace) {
+        after_marker
+    } else {
+        after_marker.trim_start()
+    };
+    let stem = expected.strip_suffix('…').unwrap_or(expected).trim_end();
+    !stem.is_empty() && paste_tail.starts_with(stem)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WeakEchoMatch {
+    Collapsed,
+    Text,
+}
+
+fn weak_remainder_matches(
+    candidate: &str,
+    available_width: usize,
+    typed: &str,
+    paste_tail: &str,
+    weak_match: bool,
+) -> Option<WeakEchoMatch> {
+    if candidate.is_empty() {
+        return None;
+    }
+    if weak_match && matches_collapsed_paste(candidate, typed, paste_tail) {
+        return Some(WeakEchoMatch::Collapsed);
+    }
+    if typed.is_empty() {
+        return None;
+    }
+    if weak_match
+        && candidate.strip_prefix(typed).is_some_and(|rest| {
+            rest.is_empty() || rest.starts_with(|character: char| !character.is_alphanumeric())
+        })
+    {
+        return Some(WeakEchoMatch::Text);
+    }
+    let stem = candidate.strip_suffix('…').unwrap_or(candidate).trim_end();
+    if stem.is_empty() {
+        return None;
+    }
+    let max_cell_fit = available_width.saturating_sub(1).max(1);
+    let min_wrapped_width = typed
+        .split_whitespace()
+        .next()
+        .map_or(1, UnicodeWidthStr::width)
+        .min((max_cell_fit / 2).max(1));
+    (stem.width() >= min_wrapped_width && typed.starts_with(stem)).then_some(WeakEchoMatch::Text)
+}
+
+fn weak_echo_matches(
+    before: &str,
+    after: &str,
+    prefix: &str,
+    typed: &str,
+    paste_tail: &str,
+    weak_match: bool,
+    columns: usize,
+) -> Option<WeakEchoMatch> {
+    let remainder = &after[prefix.len()..];
+    let raw = remainder.trim_end();
+    let available = columns.saturating_sub(prefix.width());
+    if let Some(matched) = weak_remainder_matches(raw, available, typed, paste_tail, weak_match) {
+        return Some(matched);
+    }
+    let stable_suffix = common_suffix(before, after);
+    if !stable_suffix.trim().is_empty() {
+        if let Some(before_suffix) = remainder.strip_suffix(stable_suffix) {
+            let is_decoration = stable_suffix
+                .chars()
+                .all(|character| !character.is_alphanumeric())
+                || stable_suffix.starts_with("  ")
+                || before_suffix.ends_with("  ");
+            if is_decoration {
+                let decorated_available = available.saturating_sub(stable_suffix.width());
+                return weak_remainder_matches(
+                    before_suffix.trim_end(),
+                    decorated_available,
+                    typed,
+                    paste_tail,
+                    weak_match,
+                );
+            }
+        }
+    }
+    None
+}
+
+fn is_frame_border_of(row: &str, glyph: char) -> bool {
+    matches!(glyph, '─' | '━' | '═')
+        && row.chars().count() >= 3
+        && row.chars().all(|character| character == glyph)
+}
+
+fn is_frame_border_row(row: &str) -> bool {
+    row.chars()
+        .next()
+        .is_some_and(|glyph| is_frame_border_of(row, glyph))
+}
+
+fn prompt_prefix_at_cursor(text: &str, col: usize) -> Option<&str> {
+    let trimmed = text.trim_end();
+    if trimmed.is_empty() || col == 0 {
+        return None;
+    }
+    let mut width = 0;
+    for (index, character) in text.char_indices() {
+        let next_width = width + character.width().unwrap_or(0);
+        if next_width > col {
+            return None;
+        }
+        width = next_width;
+        if width == col {
+            let prefix = &text[..index + character.len_utf8()];
+            return looks_like_prompt_prefix(prefix).then_some(prefix.trim_end());
+        }
+    }
+    // `row_to_string` strips trailing prompt whitespace up to the cursor column (e.g. "❯" at col 2).
+    (trimmed.width() < col
+        && trimmed
+            .chars()
+            .last()
+            .is_some_and(|glyph| !glyph.is_alphanumeric()))
+    .then_some(trimmed)
+}
+
+fn is_known_composer_prompt_stem(stem: &str) -> bool {
+    let Some(glyph) = stem.chars().last() else {
+        return false;
+    };
+    match glyph {
+        '❯' | '›' | '$' => true,
+        '>' => {
+            let lead = &stem[..stem.len() - glyph.len_utf8()];
+            lead.chars()
+                .all(|character| character.is_whitespace() || matches!(character, '│' | '|'))
+        }
+        _ => false,
+    }
+}
+
+fn row_has_composer_prompt_at_cursor(rows: &[String], row: usize, col: usize) -> bool {
+    let Some(text) = rows.get(row) else {
+        return false;
+    };
+    let Some(stem) = prompt_prefix_at_cursor(text, col) else {
+        return false;
+    };
+    is_known_composer_prompt_stem(stem) || composer_frame_border(rows, row).is_some()
+}
+
+fn strip_optional_box_edge<'a>(text: &'a str, prefix: &str) -> &'a str {
+    match prefix.chars().next() {
+        Some(edge @ ('│' | '|')) => text.trim().trim_matches(edge).trim(),
+        _ => text.trim(),
+    }
+}
+
+/// Verifies that rows `row + 1..=end_row` sequentially continue `full_text` from where `after[row]`
+/// left off, stopping on valid line or wrap boundaries rather than matching arbitrary substrings.
+fn continuations_match_input(
+    after: &[String],
+    row: usize,
+    end_row: usize,
+    prefix: &str,
+    full_text: &str,
+    columns: usize,
+    require_boundary_on_last: bool,
+) -> bool {
+    if end_row <= row || full_text.is_empty() {
+        return false;
+    }
+    let Some(first_raw) = after
+        .get(row)
+        .and_then(|line| line.get(prefix.len()..))
+        .map(str::trim_end)
+    else {
+        return false;
+    };
+    let first_stem = first_raw.strip_suffix('…').unwrap_or(first_raw).trim_end();
+    let first_content = match prefix.chars().next() {
+        Some(edge @ ('│' | '|')) => first_stem.trim_end_matches(edge).trim_end(),
+        _ => first_stem,
+    };
+    if first_content.is_empty() {
+        return false;
+    }
+    let Some(mut rest) = full_text
+        .strip_prefix(first_content)
+        .or_else(|| full_text.trim_start().strip_prefix(first_content))
+    else {
+        return false;
+    };
+
+    for continuation in row + 1..=end_row {
+        let Some(text) = after.get(continuation) else {
+            return false;
+        };
+        if row_matches_prefix(text, prefix) || is_frame_border_row(text) {
+            return false;
+        }
+        if let Some(after_newline) = rest
+            .strip_prefix("\r\n")
+            .or_else(|| rest.strip_prefix('\n'))
+            .or_else(|| rest.strip_prefix('\r'))
+        {
+            rest = after_newline;
+        } else {
+            rest = rest.trim_start_matches([' ', '\t']);
+        }
+        let trimmed = strip_optional_box_edge(text, prefix);
+        if trimmed.is_empty() {
+            if rest.starts_with(['\n', '\r']) {
+                continue;
+            }
+            if continuation == end_row
+                && rest.is_empty()
+                && (full_text.ends_with(['\n', '\r'])
+                    || after
+                        .get(continuation - 1)
+                        .is_some_and(|prev| prev.width() + 2 >= columns))
+            {
+                return true;
+            }
+            return false;
+        }
+        let line_rest = rest.trim_start_matches([' ', '\t']);
+        let Some(after_row) = line_rest.strip_prefix(trimmed) else {
+            return false;
+        };
+        if continuation == end_row && require_boundary_on_last && !after_row.is_empty() {
+            let at_newline = after_row.starts_with(['\n', '\r']);
+            let next_word_width = after_row
+                .split_whitespace()
+                .next()
+                .map_or(0, UnicodeWidthStr::width);
+            let wrapped_at_edge = text.width() + next_word_width + 1 > columns
+                || (after_row.starts_with(char::is_whitespace)
+                    && trimmed.width() >= (columns / 2).max(1));
+            if !at_newline && !wrapped_at_edge {
+                return false;
+            }
+        }
+        rest = after_row;
+    }
+    true
+}
+
+fn cursor_in_echo(
+    before: &[String],
+    after: &[String],
+    row: usize,
+    prefix: &str,
+    ctx: &EchoProbeContext<'_>,
+    collapsed: bool,
+) -> bool {
+    let Some((cursor_row, cursor_col)) = ctx.cursor_after else {
+        return false;
+    };
+    if cursor_row == row {
+        return cursor_col >= prefix.width();
+    }
+    if collapsed || cursor_row < row {
+        return false;
+    }
+    if ctx.cursor_before == Some((cursor_row, cursor_col))
+        && before.get(cursor_row) == after.get(cursor_row)
+    {
+        return false;
+    }
+    continuations_match_input(
+        after,
+        row,
+        cursor_row,
+        prefix,
+        ctx.full_text,
+        ctx.columns,
+        false,
+    )
+}
+
+fn framed_echo_after(
+    before: &[String],
+    before_row: usize,
+    after: &[String],
+    row: usize,
+    prefix: &str,
+    ctx: &EchoProbeContext<'_>,
+    collapsed: bool,
+) -> bool {
+    let Some(border) = composer_frame_border(before, before_row) else {
+        return false;
+    };
+    let Some(top) = row.checked_sub(1).and_then(|index| after.get(index)) else {
+        return false;
+    };
+    if !is_frame_border_of(top, border) {
+        return false;
+    }
+    if after.get(row + 1).is_some_and(|bottom| bottom == top) {
+        return true;
+    }
+    if collapsed {
+        return false;
+    }
+    for bottom_row in row + 2..after.len() {
+        if after.get(bottom_row) == Some(top) {
+            return continuations_match_input(
+                after,
+                row,
+                bottom_row - 1,
+                prefix,
+                ctx.full_text,
+                ctx.columns,
+                true,
+            );
+        }
+    }
+    false
+}
+
+fn locate_echo_for_probe(
+    before: &[String],
+    after: &[String],
+    ctx: &EchoProbeContext<'_>,
+) -> Option<EchoMatch> {
     let prompt_at_cursor_before = |prefix: &str| {
-        let (line, col) = cursor_before?;
+        let (line, col) = ctx.cursor_before?;
         let text = before.get(line)?;
         (row_matches_prefix(text, prefix) && col >= prefix.width()).then_some(line)
     };
+    let pre_input_prompt_row = ctx.cursor_before.and_then(|(line, col)| {
+        row_has_composer_prompt_at_cursor(before, line, col).then_some(line)
+    });
     after
         .iter()
         .enumerate()
@@ -1038,34 +1445,87 @@ fn locate_echo_with_cursors(
                 .enumerate()
                 .filter_map(move |(before_row, before_text)| {
                     let before_changed = after.get(before_row) != Some(before_text);
-                    let (prefix, kind) =
-                        match_prompt_prefix(before_text, text, typed, weak_match, columns)?;
-                    let cursor_prompt = prompt_at_cursor_before(&prefix);
+                    let matched = match_prompt_prefix_with_tail(
+                        before_text,
+                        text,
+                        ctx.typed,
+                        ctx.paste_tail,
+                        ctx.weak_match,
+                        ctx.columns,
+                    )?;
+                    let cursor_prompt = prompt_at_cursor_before(&matched.prefix);
                     if cursor_prompt.is_some_and(|cursor_row| cursor_row != before_row) {
+                        return None;
+                    }
+                    let anchored_before = cursor_prompt == Some(before_row);
+                    // When the pre-input cursor positively identifies a composer prompt row, never
+                    // transfer ownership to a different pre-input row or prompt prefix just
+                    // because a split transcript repaint temporarily leaves the cursor elsewhere.
+                    if pre_input_prompt_row
+                        .is_some_and(|cursor_row| cursor_row != before_row || !anchored_before)
+                    {
+                        return None;
+                    }
+                    let shifted = count_row(after, text) <= count_row(before, text);
+                    let has_new_continuation = anchored_before
+                        && !matched.collapsed
+                        && after.get(row + 1).is_some_and(|next| {
+                            !next.trim().is_empty()
+                                && count_row(after, next) > count_row(before, next)
+                                && continuations_match_input(
+                                    after,
+                                    row,
+                                    row + 1,
+                                    &matched.prefix,
+                                    ctx.full_text,
+                                    ctx.columns,
+                                    true,
+                                )
+                        });
+                    let live_after =
+                        cursor_in_echo(before, after, row, &matched.prefix, ctx, matched.collapsed)
+                            || framed_echo_after(
+                                before,
+                                before_row,
+                                after,
+                                row,
+                                &matched.prefix,
+                                ctx,
+                                matched.collapsed,
+                            )
+                            || has_new_continuation;
+                    // Reject rows whose text merely shifted across the viewport unless positive
+                    // live-editor evidence (cursor, frame, or new wrapped continuation) confirms
+                    // this row is the live composer.
+                    if before_changed && shifted && !live_after {
                         return None;
                     }
                     // A submit resolved in one frame leaves a pinned bottom composer back at its
                     // pre-input row while moving the submitted prompt into transcript history.
                     let cleared_at_cursor = !before_changed
-                        && cursor_prompt == Some(before_row)
-                        && submitted_cursor == Some((before_row, prefix.width()))
-                        && count_row(after, text) > count_row(before, text)
-                        && submitted_transcript_matches(
-                            text, &prefix, typed, kind, weak_match, columns,
-                        );
-                    (before_changed || cleared_at_cursor).then_some(EchoMatch {
-                        row,
-                        before_row,
-                        empty_before: before_text.trim_end() == prefix.trim_end(),
-                        prefix,
-                        kind,
-                    })
+                        && anchored_before
+                        && ctx.submitted
+                        && ctx.cursor_after == Some((before_row, matched.prefix.width()))
+                        && !shifted;
+                    (before_changed || cleared_at_cursor).then_some((
+                        EchoMatch {
+                            row,
+                            before_row,
+                            empty_before: before_text.trim_end() == matched.prefix.trim_end(),
+                            prefix: matched.prefix,
+                            kind: matched.kind,
+                        },
+                        anchored_before,
+                        live_after,
+                    ))
                 })
         })
-        .min_by_key(|matched| {
+        .min_by_key(|(matched, anchored_before, live_after)| {
             (
+                !(*live_after && *anchored_before),
+                !*live_after,
+                !*anchored_before,
                 matched.kind,
-                prompt_at_cursor_before(&matched.prefix) != Some(matched.before_row),
                 matched.row != matched.before_row,
                 !matched.empty_before,
                 matched.prefix.chars().count(),
@@ -1073,8 +1533,10 @@ fn locate_echo_with_cursors(
                 matched.row,
             )
         })
+        .map(|(matched, _, _)| matched)
 }
 
+#[cfg(test)]
 fn match_prompt_prefix(
     before: &str,
     after: &str,
@@ -1082,6 +1544,18 @@ fn match_prompt_prefix(
     weak_match: bool,
     columns: usize,
 ) -> Option<(String, EchoMatchKind)> {
+    match_prompt_prefix_with_tail(before, after, typed, "", weak_match, columns)
+        .map(|matched| (matched.prefix, matched.kind))
+}
+
+fn match_prompt_prefix_with_tail(
+    before: &str,
+    after: &str,
+    typed: &str,
+    paste_tail: &str,
+    weak_match: bool,
+    columns: usize,
+) -> Option<PrefixMatch> {
     if before == after {
         return None;
     }
@@ -1097,43 +1571,94 @@ fn match_prompt_prefix(
                 continue;
             };
             if suffix.chars().all(|character| !character.is_alphanumeric()) {
-                return Some((prefix.to_owned(), EchoMatchKind::Exact));
+                return Some(PrefixMatch {
+                    prefix: prefix.to_owned(),
+                    kind: EchoMatchKind::Exact,
+                    collapsed: false,
+                });
             }
             let stable_suffix = common_suffix(before, after);
             if stable_suffix.len() <= suffix.len() && !stable_suffix.trim().is_empty() {
-                decorated = Some((prefix.to_owned(), EchoMatchKind::Decorated));
+                decorated = Some(PrefixMatch {
+                    prefix: prefix.to_owned(),
+                    kind: EchoMatchKind::Decorated,
+                    collapsed: false,
+                });
             }
         }
     }
     if decorated.is_some() {
         return decorated;
     }
-    let prefix = common_prefix(before, after);
-    let prefix = if looks_like_prompt_prefix(prefix) {
-        prefix
-    } else {
-        prefix.char_indices().rev().find_map(|(index, character)| {
-            let candidate = &prefix[..index + character.len_utf8()];
-            looks_like_prompt_prefix(candidate).then_some(candidate)
-        })?
+    let shared_end = shared_prompt_prefix_end(before, after);
+    let shared = &after[..shared_end];
+    let find_weak = |expected: &str| {
+        shared
+            .char_indices()
+            .rev()
+            .map(|(index, character)| index + character.len_utf8())
+            .find_map(|candidate_end| {
+                let prefix = &after[..candidate_end];
+                if !looks_like_prompt_prefix(prefix) || !row_matches_prefix(before, prefix) {
+                    return None;
+                }
+                if !weak_match && expected.width() <= columns.saturating_sub(prefix.width()) {
+                    return None;
+                }
+                weak_echo_matches(
+                    before, after, prefix, expected, paste_tail, weak_match, columns,
+                )
+                .map(|weak| PrefixMatch {
+                    prefix: prefix.to_owned(),
+                    kind: EchoMatchKind::Weak,
+                    collapsed: weak == WeakEchoMatch::Collapsed,
+                })
+            })
     };
-    if !weak_match && typed.width() <= columns.saturating_sub(prefix.width()) {
-        return None;
+    if let Some(matched) = find_weak(typed) {
+        return Some(matched);
     }
-    let remainder = &after[prefix.len()..];
-    (looks_like_prompt_prefix(prefix) && !remainder.trim().is_empty())
-        .then(|| (prefix.to_owned(), EchoMatchKind::Weak))
+    let trimmed_typed = typed.trim_start();
+    if !trimmed_typed.is_empty() && trimmed_typed.len() < typed.len() {
+        return find_weak(trimmed_typed);
+    }
+    None
 }
 
-fn common_prefix<'a>(left: &'a str, right: &str) -> &'a str {
-    let mut end = 0;
-    for ((left_index, left_char), right_char) in left.char_indices().zip(right.chars()) {
-        if left_char != right_char {
-            break;
-        }
-        end = left_index + left_char.len_utf8();
+/// Byte offset in `after` covering the shared prefix with `before` (treating trailing/prompt
+/// whitespace variants as equivalent), extended across following whitespace in `after` when
+/// `before` had its trailing whitespace stripped by `row_to_string`.
+fn shared_prompt_prefix_end(before: &str, after: &str) -> usize {
+    if before.trim_end().is_empty() {
+        return 0;
     }
-    &left[..end]
+    let mut before_chars = before.chars();
+    let mut after_indices = after.char_indices().peekable();
+    let mut end = 0;
+    loop {
+        match (before_chars.next(), after_indices.peek().copied()) {
+            (Some(left), Some((index, right)))
+                if left == right || (left.is_whitespace() && right.is_whitespace()) =>
+            {
+                end = index + right.len_utf8();
+                after_indices.next();
+            }
+            (None, Some(_)) => {
+                if !before.ends_with(char::is_whitespace) {
+                    while let Some((index, right)) = after_indices.peek().copied() {
+                        if !right.is_whitespace() {
+                            break;
+                        }
+                        end = index + right.len_utf8();
+                        after_indices.next();
+                    }
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    end
 }
 
 fn common_suffix<'a>(left: &str, right: &'a str) -> &'a str {

@@ -2473,6 +2473,485 @@ fn recheck_diagnostic_dedup_survives_visibility_flicker_during_resize() {
 }
 
 #[test]
+fn weak_match_recognizes_trimmed_empty_prompts_and_rejects_shifted_transcripts_1404() {
+    let wrapped = "Run /bin/sleep 25 using Bash. While it is running, check for any addressed \
+                   inbox notice from another crew member, run `runner msg read`, acknowledge it \
+                   once, and finish with QA1404-DONE in one concise reply.";
+    assert_eq!(wrapped.len(), 207);
+    let first_row = &wrapped[..74];
+
+    // Trimmed empty prompts (Claude NBSP and ASCII space) match wrapped pastes.
+    for (before, prefix) in [
+        ("❯", "❯\u{a0}"),
+        ("❯", "❯ "),
+        (">", "> "),
+        ("›", "› "),
+        ("$", "$ "),
+        ("  ❯", "  ❯\u{a0}"),
+        ("│ ›", "│ › "),
+    ] {
+        let after = format!("{prefix}{first_row}");
+        assert_eq!(
+            match_prompt_prefix(before, &after, wrapped, true, 78),
+            Some((prefix.into(), EchoMatchKind::Weak)),
+            "before={before:?} prefix={prefix:?}"
+        );
+    }
+
+    // Trimmed empty prompts also match collapsed pastes and NBSP/ASCII whitespace variants.
+    assert_eq!(
+        match_prompt_prefix(
+            "❯",
+            "❯\u{a0}[Pasted text #1 +5 lines]",
+            "line one",
+            true,
+            78,
+        ),
+        Some(("❯\u{a0}".into(), EchoMatchKind::Weak))
+    );
+    assert_eq!(
+        match_prompt_prefix(">", "> [Pasted Content 512 chars]", "line one", true, 78),
+        Some(("> ".into(), EchoMatchKind::Weak))
+    );
+    assert_eq!(
+        match_prompt_prefix(
+            "❯\u{a0}Try a task",
+            &format!("❯ {first_row}"),
+            wrapped,
+            true,
+            78,
+        ),
+        Some(("❯ ".into(), EchoMatchKind::Weak))
+    );
+
+    // Pasted leading spaces stay in the remainder rather than widening the learned prefix.
+    let indented = format!("  {wrapped}");
+    assert_eq!(
+        match_prompt_prefix("❯", &format!("❯\u{a0}  {first_row}"), &indented, true, 78,),
+        Some(("❯\u{a0}".into(), EchoMatchKind::Weak))
+    );
+
+    // Decorated composers and flattened multiline pastes still match.
+    assert_eq!(
+        match_prompt_prefix(
+            "│ › Ask Codex                                           │",
+            &format!("│ › {} │", &wrapped[..50]),
+            wrapped,
+            true,
+            57,
+        ),
+        Some(("│ › ".into(), EchoMatchKind::Weak))
+    );
+    assert_eq!(
+        match_prompt_prefix(
+            "> Try a task            <ret> send",
+            "> [Pasted text #1 +5 lines]   <ret> send",
+            "line one",
+            true,
+            40,
+        ),
+        Some(("> ".into(), EchoMatchKind::Weak))
+    );
+    assert_eq!(
+        match_prompt_prefix(">", "> line one line two", "line one", true, 78),
+        Some(("> ".into(), EchoMatchKind::Weak))
+    );
+
+    // Missing prompt separators, blank before rows, and unrelated transcript rows never match.
+    assert_eq!(
+        match_prompt_prefix("❯", &format!("❯{first_row}"), wrapped, true, 78),
+        None
+    );
+    assert_eq!(
+        match_prompt_prefix("", &format!("❯\u{a0}{first_row}"), wrapped, true, 78),
+        None
+    );
+    assert_eq!(
+        match_prompt_prefix("- first bullet", "- second bullet", wrapped, true, 78),
+        None
+    );
+    assert_eq!(
+        match_prompt_prefix("✻ Churned for 4s", "✻ Brewed for 5s", wrapped, true, 78),
+        None
+    );
+    assert_eq!(
+        match_prompt_prefix("- first item", "- Run item", wrapped, true, 78),
+        None
+    );
+
+    // Shifted transcript rows cannot hijack locate_echo even without cursor anchoring, and a
+    // transcript-only scroll before the paste echoes leaves the probe pending.
+    let before = vec![
+        "❯ seed prompt".into(),
+        "- first bullet".into(),
+        "- second bullet".into(),
+        "✻ Churned for 4s".into(),
+        "❯".into(),
+    ];
+    let transcript_scroll_only = vec![
+        "- first bullet".into(),
+        "- second bullet".into(),
+        "✻ Churned for 4s".into(),
+        "".into(),
+        "❯".into(),
+    ];
+    assert_eq!(
+        locate_echo_with_cursors(
+            &before,
+            &transcript_scroll_only,
+            wrapped,
+            true,
+            78,
+            Some((4, 2)),
+            None,
+        ),
+        None
+    );
+
+    let after = vec![
+        "- first bullet".into(),
+        "- second bullet".into(),
+        format!("❯\u{a0}{first_row}"),
+        format!("  {}", &wrapped[74..148]),
+        format!("  {}", &wrapped[148..]),
+    ];
+    assert_eq!(
+        locate_echo(&before, &after, wrapped, true, 78),
+        Some(EchoMatch {
+            row: 2,
+            before_row: 4,
+            prefix: "❯\u{a0}".into(),
+            empty_before: true,
+            kind: EchoMatchKind::Weak,
+        })
+    );
+
+    // A scrolled pre-existing collapsed paste cannot satisfy a new paste probe even if the old
+    // composer row was temporarily cleared.
+    let before_pasted = vec![
+        "❯ [Pasted text #1 +19 lines]".into(),
+        "✻ Churned for 4s".into(),
+        "❯".into(),
+    ];
+    let after_scrolled_paste = vec![
+        "✻ Churned for 4s".into(),
+        "❯ [Pasted text #1 +19 lines]".into(),
+        "".into(),
+    ];
+    assert_eq!(
+        locate_echo_with_cursors(
+            &before_pasted,
+            &after_scrolled_paste,
+            "new line one",
+            true,
+            78,
+            Some((2, 2)),
+            None,
+        ),
+        None
+    );
+}
+
+#[test]
+fn claude_wrapped_paste_matches_empty_nbsp_composer_and_recovers_after_submit_1404() {
+    let wrapped = "Run /bin/sleep 25 using Bash. While it is running, check for any addressed \
+                   inbox notice from another crew member, run `runner msg read`, acknowledge it \
+                   once, and finish with QA1404-DONE in one concise reply.";
+    assert_eq!(wrapped.len(), 207);
+    let row1 = &wrapped[..74];
+    let row2 = &wrapped[74..148];
+    let row3 = &wrapped[148..];
+    let border = "─".repeat(78);
+
+    for (case, empty_after, delayed_cursor) in [
+        ("blank composer", "", false),
+        ("dim suggestion", "\x1b[2mTry something\x1b[22m", false),
+        ("delayed cursor recheck", "", true),
+    ] {
+        let start = Instant::now();
+        let mut term = new_term(78, 24);
+        feed(
+            &mut term,
+            format!(
+                "\x1b[10;1H❯ seed prompt\
+                 \x1b[12;1H● Seed reply\
+                 \x1b[13;1H- first bullet\
+                 \x1b[14;1H- second bullet\
+                 \x1b[16;1H✻ Churned for 4s\
+                 \x1b[18;1H{border}\
+                 \x1b[19;1H❯\u{a0}\
+                 \x1b[20;1H{border}\
+                 \x1b[19;3H"
+            )
+            .as_bytes(),
+        );
+        // Confirm row_to_string strips trailing NBSP from the empty Claude composer.
+        assert_eq!(row_to_string(&term, 18), "❯", "{case}");
+
+        let mut tracker = InputTracker::new(start);
+        tracker.initial_observation(start);
+
+        tracker.observe_input(
+            &InputEvent::Paste {
+                text: wrapped.into(),
+            },
+            start,
+            &term.screen(),
+        );
+        // Expanding the composer to 3 rows scrolls transcript bullets and spinner up 2 rows.
+        feed(
+            &mut term,
+            format!(
+                "\x1b[2J\x1b[8;1H❯ seed prompt\
+                 \x1b[10;1H● Seed reply\
+                 \x1b[11;1H- first bullet\
+                 \x1b[12;1H- second bullet\
+                 \x1b[14;1H✻ Churned for 4s\
+                 \x1b[16;1H{border}\
+                 \x1b[17;1H❯\u{a0}{row1}\
+                 \x1b[18;1H  {row2}\
+                 \x1b[19;1H  {row3}\
+                 \x1b[20;1H{border}\
+                 \x1b[19;62H"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(
+            tracker
+                .observe_output(start + Duration::from_millis(10), &term.screen())
+                .unwrap()
+                .state,
+            InputState::Drafting,
+            "{case}: wrapped paste enters Drafting"
+        );
+        // While unsubmitted, recheck keeps Drafting.
+        assert!(
+            tracker
+                .recheck_delivery(start + Duration::from_secs(5), &term.screen())
+                .is_none(),
+            "{case}: unsubmitted wrapped paste stays Drafting"
+        );
+        assert_eq!(
+            tracker.current_reported_state().state,
+            InputState::Drafting,
+            "{case}"
+        );
+
+        assert_eq!(
+            tracker
+                .observe_input(
+                    &InputEvent::Key {
+                        kind: InputKind::Submit,
+                    },
+                    start + Duration::from_secs(6),
+                    &term.screen(),
+                )
+                .unwrap()
+                .state,
+            InputState::Submitted,
+            "{case}"
+        );
+
+        if delayed_cursor {
+            // Simulate a frame where the tracked row still displays the submitted prompt while
+            // the empty composer appears below with the cursor initially parked on the footer.
+            feed(
+                &mut term,
+                format!(
+                    "\x1b[2J\x1b[11;1H- first bullet\
+                     \x1b[12;1H- second bullet\
+                     \x1b[14;1H✻ Churned for 4s\
+                     \x1b[17;1H❯\u{a0}{row1}\
+                     \x1b[19;1H● Bash(/bin/sleep 25)\
+                     \x1b[20;1H  ⎿  Running…\
+                     \x1b[21;1H{border}\
+                     \x1b[22;1H❯\u{a0}{empty_after}\
+                     \x1b[23;1H{border}\
+                     \x1b[24;1H"
+                )
+                .as_bytes(),
+            );
+            assert_eq!(
+                tracker
+                    .observe_output(
+                        start + Duration::from_secs(6) + Duration::from_millis(10),
+                        &term.screen()
+                    )
+                    .unwrap()
+                    .state,
+                InputState::Drafting,
+                "{case}: parked cursor waits for composer focus"
+            );
+            // Once the cursor sits on the empty composer, recheck_delivery clears Drafting.
+            feed(&mut term, b"\x1b[22;3H");
+            assert_eq!(
+                tracker
+                    .recheck_delivery(start + Duration::from_secs(10), &term.screen())
+                    .unwrap()
+                    .state,
+                InputState::Idle,
+                "{case}: recheck clears Drafting at empty composer"
+            );
+        } else {
+            feed(
+                &mut term,
+                format!(
+                    "\x1b[2J\x1b[8;1H- first bullet\
+                     \x1b[9;1H- second bullet\
+                     \x1b[11;1H✻ Churned for 4s\
+                     \x1b[13;1H❯ {row1}\
+                     \x1b[14;1H  {row2}\
+                     \x1b[15;1H  {row3}\
+                     \x1b[16;1H● Bash(/bin/sleep 25)\
+                     \x1b[17;1H  ⎿  Running…\
+                     \x1b[18;1H{border}\
+                     \x1b[19;1H❯\u{a0}{empty_after}\
+                     \x1b[20;1H{border}\
+                     \x1b[19;3H"
+                )
+                .as_bytes(),
+            );
+            assert_eq!(
+                tracker
+                    .observe_output(
+                        start + Duration::from_secs(6) + Duration::from_millis(10),
+                        &term.screen()
+                    )
+                    .unwrap()
+                    .state,
+                InputState::Idle,
+                "{case}: submit clears to Idle"
+            );
+            assert!(
+                tracker
+                    .recheck_delivery(start + Duration::from_secs(10), &term.screen())
+                    .is_none(),
+                "{case}: recheck stays Idle"
+            );
+        }
+        assert_eq!(
+            tracker.current_reported_state().state,
+            InputState::Idle,
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn unsubmitted_wrapped_and_collapsed_pastes_into_empty_claude_composer_hold_until_cleared_1404() {
+    let wrapped = "Run /bin/sleep 25 using Bash. While it is running, check for any addressed \
+                   inbox notice from another crew member, run `runner msg read`, acknowledge it \
+                   once, and finish with QA1404-DONE in one concise reply.";
+    let border = "─".repeat(78);
+
+    for (case, paste_text, echoed_rows, cursor_pos) in [
+        (
+            "wrapped 3-row paste",
+            wrapped,
+            format!(
+                "\x1b[16;1H{border}\
+                 \x1b[17;1H❯\u{a0}{}\
+                 \x1b[18;1H  {}\
+                 \x1b[19;1H  {}\
+                 \x1b[20;1H{border}",
+                &wrapped[..74],
+                &wrapped[74..148],
+                &wrapped[148..],
+            ),
+            "\x1b[19;62H",
+        ),
+        (
+            "collapsed multiline paste",
+            "line one\nline two\nline three\nline four\nline five\nline six",
+            format!(
+                "\x1b[18;1H{border}\
+                 \x1b[19;1H❯\u{a0}[Pasted text #1 +5 lines]\
+                 \x1b[20;1H{border}"
+            ),
+            "\x1b[19;29H",
+        ),
+    ] {
+        let start = Instant::now();
+        let mut term = new_term(78, 24);
+        feed(
+            &mut term,
+            format!(
+                "\x1b[13;1H- first bullet\
+                 \x1b[14;1H- second bullet\
+                 \x1b[16;1H✻ Churned for 4s\
+                 \x1b[18;1H{border}\
+                 \x1b[19;1H❯\u{a0}\
+                 \x1b[20;1H{border}\
+                 \x1b[19;3H"
+            )
+            .as_bytes(),
+        );
+        let mut tracker = InputTracker::new(start);
+        tracker.initial_observation(start);
+
+        tracker.observe_input(
+            &InputEvent::Paste {
+                text: paste_text.into(),
+            },
+            start,
+            &term.screen(),
+        );
+        feed(
+            &mut term,
+            format!(
+                "\x1b[2J\x1b[11;1H- first bullet\
+                 \x1b[12;1H- second bullet\
+                 \x1b[14;1H✻ Churned for 4s\
+                 {echoed_rows}{cursor_pos}"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(
+            tracker
+                .observe_output(start + Duration::from_millis(10), &term.screen())
+                .unwrap()
+                .state,
+            InputState::Drafting,
+            "{case}"
+        );
+        assert!(
+            tracker
+                .recheck_delivery(start + Duration::from_secs(30), &term.screen())
+                .is_none(),
+            "{case}: draft stays held across recheck"
+        );
+        assert_eq!(
+            tracker.current_reported_state().state,
+            InputState::Drafting,
+            "{case}"
+        );
+
+        // Clearing the composer returns to Idle.
+        feed(
+            &mut term,
+            format!(
+                "\x1b[2J\x1b[13;1H- first bullet\
+                 \x1b[14;1H- second bullet\
+                 \x1b[16;1H✻ Churned for 4s\
+                 \x1b[18;1H{border}\
+                 \x1b[19;1H❯\u{a0}\
+                 \x1b[20;1H{border}\
+                 \x1b[19;3H"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(
+            tracker
+                .observe_output(start + Duration::from_secs(31), &term.screen())
+                .unwrap()
+                .state,
+            InputState::Idle,
+            "{case}: clear returns to Idle"
+        );
+    }
+}
+
+#[test]
 #[ignore = "manual M6.1 handoff measurement"]
 fn measure_tracker_cost_on_a_200_by_60_grid() {
     const ITERATIONS: u32 = 20_000;

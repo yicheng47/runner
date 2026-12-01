@@ -1,0 +1,6 @@
+0 Idle composing=false visible=true
+15 Drafting composing=false visible=true
+50 Submitted composing=false visible=true
+80 Idle composing=false visible=true
+2010 Drafting composing=false visible=true
+3000 Idle composing=false visible=true
