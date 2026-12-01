@@ -506,10 +506,11 @@ impl crate::companion::core::Core for TestCore {
         channel: u64,
         name: &str,
         size: (u16, u16),
+        cell_size: (u16, u16),
         control: crate::companion::core::Control,
     ) -> crate::companion::core::Result<()> {
         if let Some(core) = self.backend.get() {
-            return core.resize(session, channel, name, size, control);
+            return core.resize(session, channel, name, size, cell_size, control);
         }
         let mode = match control {
             crate::companion::core::Control::Take => "take",
@@ -599,6 +600,8 @@ async fn terminal_attachment_maps_snapshot_output_resize_input_and_control() {
         session: "session".into(),
         cols: 100,
         rows: 40,
+        cell_width: 0,
+        cell_height: 0,
         take_control: true,
     };
     let mut attachment = fixture.client.attach(config).await.unwrap();
@@ -609,7 +612,7 @@ async fn terminal_attachment_maps_snapshot_output_resize_input_and_control() {
     let tx = fixture.core.streams.lock().unwrap()[0].clone();
     tx.send(TerminalFrame::Output {
         seq: 1,
-        bytes: b"output-canary".to_vec(),
+        bytes: b"output-canary".to_vec().into(),
     })
     .unwrap();
     let mut frames = tokio::task::spawn_blocking(move || { assert!(matches!(attachment.frames.recv().unwrap(), TerminalFrame::Output { seq: 11, ref bytes } if bytes == b"output-canary")); attachment }).await.unwrap();
@@ -617,6 +620,8 @@ async fn terminal_attachment_maps_snapshot_output_resize_input_and_control() {
         seq: 2,
         cols: 120,
         rows: 50,
+        cell_width: 0,
+        cell_height: 0,
         controller: TerminalController::None,
     })
     .unwrap();
@@ -636,7 +641,7 @@ async fn terminal_attachment_maps_snapshot_output_resize_input_and_control() {
     .unwrap();
     tx.send(TerminalFrame::Output {
         seq: 3,
-        bytes: b"after-resize".to_vec(),
+        bytes: b"after-resize".to_vec().into(),
     })
     .unwrap();
     let frames = tokio::task::spawn_blocking(move || {
@@ -655,12 +660,12 @@ async fn terminal_attachment_maps_snapshot_output_resize_input_and_control() {
         .unwrap();
     fixture
         .client
-        .viewport("2".into(), "session".into(), 110, 45, true)
+        .viewport("2".into(), "session".into(), 110, 45, 0, 0, true)
         .await
         .unwrap();
     fixture
         .client
-        .viewport("2".into(), "session".into(), 90, 30, false)
+        .viewport("2".into(), "session".into(), 90, 30, 0, 0, false)
         .await
         .unwrap();
     assert_eq!(
@@ -1243,6 +1248,8 @@ async fn a_client_without_credit_does_not_stall_a_second_client() {
                 session: "session".into(),
                 cols: 80,
                 rows: 24,
+                cell_width: None,
+                cell_height: None,
                 control: c::ControlMode::IfFree,
                 history: None,
             }))
@@ -1276,6 +1283,8 @@ async fn dropped_terminal_reconnects_with_snapshot_and_does_not_replay_input() {
         session: "session".into(),
         cols: 80,
         rows: 24,
+        cell_width: 0,
+        cell_height: 0,
         take_control: true,
     };
     let mut attachment = fixture.client.attach(config.clone()).await.unwrap();
@@ -1286,7 +1295,7 @@ async fn dropped_terminal_reconnects_with_snapshot_and_does_not_replay_input() {
         .unwrap();
     fixture
         .client
-        .viewport("2".into(), "session".into(), 80, 24, false)
+        .viewport("2".into(), "session".into(), 80, 24, 0, 0, false)
         .await
         .unwrap();
     let mut events = fixture.client.0.events.subscribe();
@@ -1604,6 +1613,8 @@ fn terminal_config() -> RemoteTerminal {
         session: "session".into(),
         cols: 80,
         rows: 24,
+        cell_width: 0,
+        cell_height: 0,
         take_control: true,
     }
 }
@@ -1615,7 +1626,7 @@ async fn a_joining_subscriber_replays_snapshot_output_and_resize_without_invalid
     let tx = fixture.core.streams.lock().unwrap()[0].clone();
     tx.send(TerminalFrame::Output {
         seq: 1,
-        bytes: b"before join".to_vec(),
+        bytes: b"before join".to_vec().into(),
     })
     .unwrap();
     let (first, frame) = receive_terminal(first).await;
@@ -1624,6 +1635,8 @@ async fn a_joining_subscriber_replays_snapshot_output_and_resize_without_invalid
         seq: 2,
         cols: 120,
         rows: 50,
+        cell_width: 0,
+        cell_height: 0,
         controller: TerminalController::None,
     })
     .unwrap();
@@ -1649,7 +1662,7 @@ async fn a_joining_subscriber_replays_snapshot_output_and_resize_without_invalid
     assert_eq!(fixture.core.streams.lock().unwrap().len(), 1);
     tx.send(TerminalFrame::Output {
         seq: 3,
-        bytes: b"both".to_vec(),
+        bytes: b"both".to_vec().into(),
     })
     .unwrap();
     for attachment in [first, second] {
@@ -1668,7 +1681,7 @@ async fn two_subscribers_recover_repeatedly_and_settle_without_a_resync_loop() {
         let tx = fixture.core.streams.lock().unwrap().last().unwrap().clone();
         tx.send(TerminalFrame::Output {
             seq: 1,
-            bytes: b"shared output".to_vec(),
+            bytes: b"shared output".to_vec().into(),
         })
         .unwrap();
         let (next, frame) = receive_terminal(first).await;
@@ -1718,13 +1731,13 @@ async fn reconnect_uses_the_latest_viewport_from_ipc_resize_and_take_control() {
         if take {
             fixture
                 .client
-                .viewport("2".into(), "session".into(), 120, 50, true)
+                .viewport("2".into(), "session".into(), 120, 50, 0, 0, true)
                 .await
                 .unwrap();
         } else {
             fixture
                 .client
-                .queue_viewport("2".into(), "session".into(), 120, 50)
+                .queue_viewport("2".into(), "session".into(), 120, 50, 0, 0)
                 .await
                 .unwrap();
         }
@@ -1819,7 +1832,7 @@ async fn replay_rollover_resyncs_once_then_both_subscribers_settle() {
     for seq in 1..=33 {
         tx.send(TerminalFrame::Output {
             seq,
-            bytes: vec![b'x'; c::TERMINAL_CHUNK_SIZE],
+            bytes: vec![b'x'; c::TERMINAL_CHUNK_SIZE].into(),
         })
         .unwrap();
         let (next, frame) = receive_terminal(first).await;
@@ -1838,7 +1851,7 @@ async fn replay_rollover_resyncs_once_then_both_subscribers_settle() {
     let tx = fixture.core.streams.lock().unwrap()[1].clone();
     tx.send(TerminalFrame::Output {
         seq: 1,
-        bytes: b"settled".to_vec(),
+        bytes: b"settled".to_vec().into(),
     })
     .unwrap();
     for attachment in [first, second] {
@@ -2143,13 +2156,15 @@ async fn ipc_recovery_after_more_than_64_tiny_frames_settles_and_preserves_conte
                 screen.push(b'a' + round);
                 TerminalFrame::Output {
                     seq: index + 1,
-                    bytes: vec![b'a' + round],
+                    bytes: vec![b'a' + round].into(),
                 }
             } else {
                 TerminalFrame::Resized {
                     seq: index + 1,
                     cols: 80,
                     rows: 24,
+                    cell_width: 0,
+                    cell_height: 0,
                     controller: TerminalController::Desktop,
                 }
             };
@@ -2174,7 +2189,7 @@ async fn ipc_recovery_after_more_than_64_tiny_frames_settles_and_preserves_conte
         let tx = fixture.core.streams.lock().unwrap().last().unwrap().clone();
         tx.send(TerminalFrame::Output {
             seq: 1,
-            bytes: b"tail".to_vec(),
+            bytes: b"tail".to_vec().into(),
         })
         .unwrap();
         written(&mut *events, &[wire::OUTPUT], 1).await;
@@ -2679,4 +2694,148 @@ async fn keep_alive(fixture: &Fixture, seconds: u64) {
             .values()
             .all(|route| route.ready.load(Ordering::Acquire)));
     }
+}
+
+#[tokio::test]
+async fn remote_terminal_strips_kitty_graphics_from_pre_phase1_host_snapshot_and_split_output() {
+    use runner_core::protocol::{
+        ClientError, DaemonClient, EventError, EventSubscription, Request, Response, Transport,
+    };
+    use runner_terminal::terminal::TerminalMirror;
+
+    struct ClosedEvents;
+    impl EventSubscription for ClosedEvents {
+        fn recv(
+            &mut self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = std::result::Result<
+                            runner_core::protocol::ClientEvent,
+                            EventError,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async { Err(EventError::Closed) })
+        }
+    }
+    struct SingleAttachment(StdMutex<Option<TerminalAttachment>>);
+    impl Transport for SingleAttachment {
+        fn call(&self, _request: Request) -> std::result::Result<Response, ClientError> {
+            Err(ClientError::msg("unused"))
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            Box::new(ClosedEvents)
+        }
+        fn attach(&self, _id: &str) -> std::result::Result<TerminalAttachment, ClientError> {
+            self.0
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| ClientError::msg("already attached"))
+        }
+    }
+
+    let fixture = Fixture::new().await;
+    *fixture.core.fake.bytes.lock().unwrap() =
+        b"snap\x1b_Ga=T,f=24,s=1,v=1;AAAA\x1b\\ok\r\n".to_vec();
+    fixture.pair().await;
+    let attachment = fixture
+        .client
+        .attach(RemoteTerminal {
+            computer: "2".into(),
+            session: "session".into(),
+            cols: 80,
+            rows: 24,
+            cell_width: 0,
+            cell_height: 0,
+            take_control: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(attachment.snapshot.bytes, b"snapok\r\n");
+
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel::<()>();
+    let client = DaemonClient::new(Arc::new(SingleAttachment(StdMutex::new(Some(attachment)))));
+    let mirror = TerminalMirror::attach_remote(
+        client,
+        "session".into(),
+        Arc::new(move || {
+            let _ = wake_tx.send(());
+        }),
+    )
+    .unwrap();
+    let _viewer = mirror.view();
+
+    fn wait_row1(m: &TerminalMirror, rx: &std::sync::mpsc::Receiver<()>, expected: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let lines = m.visible_lines();
+            let row1 = lines.get(1).map(String::as_str).unwrap_or("");
+            if row1 == expected {
+                break;
+            }
+            let rem = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .unwrap_or_else(|| {
+                    panic!("timed out waiting for row1 == {expected:?}, got {row1:?}")
+                });
+            let _ = rx.recv_timeout(rem);
+        }
+    }
+
+    let tx = fixture.core.streams.lock().unwrap()[0].clone();
+    tx.send(TerminalFrame::Output {
+        seq: 1,
+        bytes: b"before\x1b_Ga=T,f=24,s=1,v=1;".to_vec().into(),
+    })
+    .unwrap();
+    let mirror_wait = Arc::clone(&mirror);
+    let wake_rx = tokio::task::spawn_blocking(move || {
+        wait_row1(&mirror_wait, &wake_rx, "before");
+        wake_rx
+    })
+    .await
+    .unwrap();
+
+    tx.send(TerminalFrame::Output {
+        seq: 2,
+        bytes: b"AAAA\x1b\\after".to_vec().into(),
+    })
+    .unwrap();
+    let mirror_wait = Arc::clone(&mirror);
+    let wake_rx = tokio::task::spawn_blocking(move || {
+        wait_row1(&mirror_wait, &wake_rx, "beforeafter");
+        wake_rx
+    })
+    .await
+    .unwrap();
+
+    tx.send(TerminalFrame::Output {
+        seq: 3,
+        bytes: b"\x1b_Ga=T,f=24,s=1,v=1;AAAA\x1b\\".to_vec().into(),
+    })
+    .unwrap();
+    tx.send(TerminalFrame::Output {
+        seq: 4,
+        bytes: b"tail".to_vec().into(),
+    })
+    .unwrap();
+    let mirror_wait = Arc::clone(&mirror);
+    tokio::task::spawn_blocking(move || {
+        wait_row1(&mirror_wait, &wake_rx, "beforeaftertail");
+    })
+    .await
+    .unwrap();
+
+    assert!(
+        mirror.viewport_snapshot().image_placements().is_empty(),
+        "remote mirror must store zero placements from pre-Phase-1 hosts"
+    );
+    let lines = mirror.visible_lines();
+    assert_eq!(lines[0], "snapok");
+    assert_eq!(lines[1], "beforeaftertail");
+    drop(mirror);
 }

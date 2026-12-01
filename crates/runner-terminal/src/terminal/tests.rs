@@ -330,7 +330,11 @@ fn reconnect_cancels_an_idle_subscription_replaced_by_resync() {
                     unavailable: false,
                     cols: 80,
                     rows: 24,
+                    cell_width: 0,
+                    cell_height: 0,
                     bytes: Vec::new(),
+                    title_stack: Vec::new(),
+                    stream: None,
                     unfinished_len: 0,
                     preceding_char: None,
                     activity: None,
@@ -543,7 +547,11 @@ impl runner_core::protocol::Transport for ScriptedHost {
                 unavailable: false,
                 cols: 80,
                 rows: 24,
+                cell_width: 0,
+                cell_height: 0,
                 bytes: Vec::new(),
+                title_stack: Vec::new(),
+                stream: None,
                 unfinished_len: 0,
                 preceding_char: None,
                 activity: None,
@@ -605,7 +613,7 @@ fn send_output(frames: &mpsc::Sender<ScriptedFrame>, seq: u64, bytes: &[u8]) {
     frames
         .send(Ok(TerminalFrame::Output {
             seq,
-            bytes: bytes.to_vec(),
+            bytes: bytes.to_vec().into(),
         }))
         .unwrap();
 }
@@ -806,7 +814,11 @@ fn output_advances_the_scroll_mark_and_a_hold_keeps_the_viewport_still() {
                     unavailable: false,
                     cols: 20,
                     rows: 5,
+                    cell_width: 0,
+                    cell_height: 0,
                     bytes: Vec::new(),
+                    title_stack: Vec::new(),
+                    stream: None,
                     unfinished_len: 0,
                     preceding_char: None,
                     activity: None,
@@ -949,6 +961,8 @@ fn output_advances_the_scroll_mark_and_a_hold_keeps_the_viewport_still() {
             seq,
             cols: 24,
             rows: 5,
+            cell_width: 0,
+            cell_height: 0,
             controller: Default::default(),
         })
         .unwrap();
@@ -1657,7 +1671,11 @@ fn snapshot_mirror(seq: u64, chunks: &[&[u8]]) -> Arc<TerminalMirror> {
         unavailable: false,
         cols: 80,
         rows: 24,
+        cell_width: 0,
+        cell_height: 0,
         bytes: crate::snapshot::serialize(&term, &unfinished),
+        title_stack: Vec::new(),
+        stream: None,
         unfinished_len: unfinished.len(),
         preceding_char: term.preceding_char(),
         activity: None,
@@ -3143,6 +3161,445 @@ fn editor_scheme_links_and_osc8_bare_paths_resolve_and_reject_malformed_uris() {
 }
 
 #[test]
+fn terminal_url_stops_at_cjk_fullwidth_typographic_and_box_punctuation() {
+    // Exact #1544 repro: Chinese prose and fullwidth punctuation before and after a URL.
+    let repro = "需要你手动贴：https://github.com/o3ku/SongBird/issues/new，标题建议：";
+    let repro_url = "https://github.com/o3ku/SongBird/issues/new";
+    let repro_term = link_term(120, repro.as_bytes());
+    let repro_start = 14; // 7 wide chars before the URL
+    let repro_end = repro_start + repro_url.len() - 1; // 56
+    let expected = terminal_link_at(&repro_term, Point::new(Line(0), Column(repro_start)), &[])
+        .expect("repro URL should match");
+    assert_eq!(expected.target, LinkTarget::Url(repro_url.into()));
+    assert_eq!(expected.start, Point::new(Line(0), Column(repro_start)));
+    assert_eq!(expected.end, Point::new(Line(0), Column(repro_end)));
+    for col in [repro_start, repro_start + 20, repro_end] {
+        assert_eq!(
+            terminal_link_at(&repro_term, Point::new(Line(0), Column(col)), &[]),
+            Some(expected.clone()),
+            "repro col {col}"
+        );
+    }
+    assert!(!expected.contains(Point::new(Line(0), Column(12))));
+    assert!(!expected.contains(Point::new(Line(0), Column(repro_end + 1))));
+    for col in [12, 13, 57, 58, 59, 60, 65, 67, 68] {
+        assert!(
+            terminal_link_at(&repro_term, Point::new(Line(0), Column(col)), &[]).is_none(),
+            "repro non-link col {col}"
+        );
+    }
+
+    // Trailing CJK, fullwidth, halfwidth, and typographic delimiters stop both body and final
+    // regex classes whether followed by prose or at end of line.
+    let base_url = "https://example.com/a";
+    for delim in [
+        "，", "。", "、", "：", "；", "！", "？", "—", "…", "～", "｡", "､", "･",
+    ] {
+        for suffix in ["说明", ""] {
+            let line = format!("{base_url}{delim}{suffix}");
+            let term = link_term(80, line.as_bytes());
+            let link = terminal_link_at(&term, Point::new(Line(0), Column(5)), &[])
+                .unwrap_or_else(|| panic!("expected URL in {line:?}"));
+            assert_eq!(link.target, LinkTarget::Url(base_url.into()), "{line:?}");
+            assert_eq!(link.start, Point::new(Line(0), Column(0)), "{line:?}");
+            assert_eq!(
+                link.end,
+                Point::new(Line(0), Column(base_url.len() - 1)),
+                "{line:?}"
+            );
+            let total_cols = unicode_width::UnicodeWidthStr::width(line.as_str());
+            for col in base_url.len()..total_cols {
+                assert!(
+                    terminal_link_at(&term, Point::new(Line(0), Column(col)), &[]).is_none(),
+                    "delimiter/prose col {col} in {line:?}"
+                );
+            }
+        }
+    }
+
+    // Paired CJK, fullwidth, halfwidth, typographic, and box-drawing wrappers.
+    for (open, close) in [
+        ("（", "）"),
+        ("【", "】"),
+        ("「", "」"),
+        ("『", "』"),
+        ("《", "》"),
+        ("〈", "〉"),
+        ("〔", "〕"),
+        ("“", "”"),
+        ("‘", "’"),
+        ("｢", "｣"),
+        ("│", "│"),
+    ] {
+        let line = format!("{open}{base_url}{close}说明");
+        let term = link_term(80, line.as_bytes());
+        let open_cols = unicode_width::UnicodeWidthStr::width(open);
+        let url_end_col = open_cols + base_url.len() - 1;
+        let link = terminal_link_at(&term, Point::new(Line(0), Column(open_cols)), &[])
+            .unwrap_or_else(|| panic!("expected wrapped URL in {line:?}"));
+        assert_eq!(link.target, LinkTarget::Url(base_url.into()), "{line:?}");
+        assert_eq!(
+            link.start,
+            Point::new(Line(0), Column(open_cols)),
+            "{line:?}"
+        );
+        assert_eq!(
+            link.end,
+            Point::new(Line(0), Column(url_end_col)),
+            "{line:?}"
+        );
+        for col in 0..open_cols {
+            assert!(
+                terminal_link_at(&term, Point::new(Line(0), Column(col)), &[]).is_none(),
+                "opening wrapper col {col} in {line:?}"
+            );
+        }
+        let total_cols = unicode_width::UnicodeWidthStr::width(line.as_str());
+        for col in (url_end_col + 1)..total_cols {
+            assert!(
+                terminal_link_at(&term, Point::new(Line(0), Column(col)), &[]).is_none(),
+                "closing wrapper/prose col {col} in {line:?}"
+            );
+        }
+    }
+
+    // Trailing ASCII punctuation before CJK punctuation still backtracks cleanly.
+    for (line, ascii_tail_len) in [
+        ("https://example.com/a.，说明", 1usize),
+        ("https://example.com/a:,?~，说明", 4usize),
+        ("https://example.com/a!，说明", 1usize),
+    ] {
+        let term = link_term(80, line.as_bytes());
+        let link = terminal_link_at(&term, Point::new(Line(0), Column(5)), &[]).unwrap();
+        assert_eq!(link.target, LinkTarget::Url(base_url.into()), "{line:?}");
+        assert_eq!(link.start, Point::new(Line(0), Column(0)), "{line:?}");
+        assert_eq!(
+            link.end,
+            Point::new(Line(0), Column(base_url.len() - 1)),
+            "{line:?}"
+        );
+        let total_cols = unicode_width::UnicodeWidthStr::width(line);
+        for col in base_url.len()..(base_url.len() + ascii_tail_len + 2).min(total_cols) {
+            assert!(
+                terminal_link_at(&term, Point::new(Line(0), Column(col)), &[]).is_none(),
+                "trailing punctuation col {col} in {line:?}"
+            );
+        }
+    }
+
+    // Adjacent URLs separated only by CJK punctuation stay distinct.
+    let pair = "https://example.com/a，https://example.com/b";
+    let pair_term = link_term(80, pair.as_bytes());
+    let first = terminal_link_at(&pair_term, Point::new(Line(0), Column(5)), &[]).unwrap();
+    assert_eq!(
+        first.target,
+        LinkTarget::Url("https://example.com/a".into())
+    );
+    assert_eq!(first.start, Point::new(Line(0), Column(0)));
+    assert_eq!(first.end, Point::new(Line(0), Column(20)));
+    assert!(terminal_link_at(&pair_term, Point::new(Line(0), Column(21)), &[]).is_none());
+    assert!(terminal_link_at(&pair_term, Point::new(Line(0), Column(22)), &[]).is_none());
+    let second = terminal_link_at(&pair_term, Point::new(Line(0), Column(25)), &[]).unwrap();
+    assert_eq!(
+        second.target,
+        LinkTarget::Url("https://example.com/b".into())
+    );
+    assert_eq!(second.start, Point::new(Line(0), Column(23)));
+    assert_eq!(second.end, Point::new(Line(0), Column(43)));
+
+    // Bare scheme immediately before CJK punctuation produces no link.
+    let bare_scheme = link_term(40, "https://，说明".as_bytes());
+    for col in 0..14 {
+        assert!(terminal_link_at(&bare_scheme, Point::new(Line(0), Column(col)), &[]).is_none());
+    }
+
+    // Wrapped underlined URL followed by CJK punctuation stops before the punctuation.
+    let wrapped = link_term(
+        31,
+        "  （\x1b[4;34mhttps://example.com/repo/\x1b[0m\r\n  \x1b[4;34mcommit/abc123\x1b[0m），说明"
+            .as_bytes(),
+    );
+    let top = terminal_link_at(&wrapped, Point::new(Line(0), Column(6)), &[]).unwrap();
+    let bottom = terminal_link_at(&wrapped, Point::new(Line(1), Column(4)), &[]).unwrap();
+    assert_eq!(top, bottom);
+    assert_eq!(
+        top.target,
+        LinkTarget::Url("https://example.com/repo/commit/abc123".into())
+    );
+    assert_eq!(top.start, Point::new(Line(0), Column(4)));
+    assert_eq!(top.end, Point::new(Line(1), Column(14)));
+    assert!(terminal_link_at(&wrapped, Point::new(Line(0), Column(2)), &[]).is_none());
+    assert!(terminal_link_at(&wrapped, Point::new(Line(0), Column(3)), &[]).is_none());
+    for col in 15..=22 {
+        assert!(
+            terminal_link_at(&wrapped, Point::new(Line(1), Column(col)), &[]).is_none(),
+            "wrapped trailing col {col}"
+        );
+    }
+
+    // Soft-wrapped URL followed by CJK punctuation stops before the punctuation.
+    let soft = link_term(20, "https://example.com/repo/path，说明".as_bytes());
+    let soft_top = terminal_link_at(&soft, Point::new(Line(0), Column(5)), &[]).unwrap();
+    let soft_bottom = terminal_link_at(&soft, Point::new(Line(1), Column(3)), &[]).unwrap();
+    assert_eq!(soft_top, soft_bottom);
+    assert_eq!(
+        soft_top.target,
+        LinkTarget::Url("https://example.com/repo/path".into())
+    );
+    assert_eq!(soft_top.start, Point::new(Line(0), Column(0)));
+    assert_eq!(soft_top.end, Point::new(Line(1), Column(8)));
+    for col in 9..=14 {
+        assert!(
+            terminal_link_at(&soft, Point::new(Line(1), Column(col)), &[]).is_none(),
+            "soft-wrapped trailing col {col}"
+        );
+    }
+
+    // Unchanged ASCII URL cases (mid-URL comma, parens, nested file:// query param).
+    let comma = link_term(
+        80,
+        "https://example.com/a,b https://example.com/a,b，说明".as_bytes(),
+    );
+    let comma_ascii = terminal_link_at(&comma, Point::new(Line(0), Column(5)), &[]).unwrap();
+    assert_eq!(
+        comma_ascii.target,
+        LinkTarget::Url("https://example.com/a,b".into())
+    );
+    assert_eq!(comma_ascii.end, Point::new(Line(0), Column(22)));
+    let comma_cjk = terminal_link_at(&comma, Point::new(Line(0), Column(30)), &[]).unwrap();
+    assert_eq!(
+        comma_cjk.target,
+        LinkTarget::Url("https://example.com/a,b".into())
+    );
+    assert_eq!(comma_cjk.start, Point::new(Line(0), Column(24)));
+    assert_eq!(comma_cjk.end, Point::new(Line(0), Column(46)));
+    assert!(terminal_link_at(&comma, Point::new(Line(0), Column(47)), &[]).is_none());
+
+    let paren = link_term(80, b"https://example.com/path(42)");
+    let paren_link = terminal_link_at(&paren, Point::new(Line(0), Column(5)), &[]).unwrap();
+    assert_eq!(
+        paren_link.target,
+        LinkTarget::Url("https://example.com/path".into())
+    );
+    assert_eq!(paren_link.end, Point::new(Line(0), Column(23)));
+
+    let nested_url = "https://example.org/open?target=file:///tmp/report.md";
+    let nested_line = format!("{nested_url}，说明");
+    let nested = link_term(120, nested_line.as_bytes());
+    let nested_outer = terminal_link_at(&nested, Point::new(Line(0), Column(8)), &[]).unwrap();
+    let nested_inner = terminal_link_at(
+        &nested,
+        Point::new(Line(0), Column(nested_url.len() - 4)),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(nested_outer, nested_inner);
+    assert_eq!(nested_outer.target, LinkTarget::Url(nested_url.into()));
+    assert_eq!(nested_outer.start, Point::new(Line(0), Column(0)));
+    assert_eq!(
+        nested_outer.end,
+        Point::new(Line(0), Column(nested_url.len() - 1))
+    );
+    assert!(
+        terminal_link_at(&nested, Point::new(Line(0), Column(nested_url.len())), &[]).is_none()
+    );
+}
+
+#[test]
+fn terminal_cjk_iri_and_local_uri_punctuation_boundaries() {
+    // CJK-path IRI preserves wide Unicode letters and stops at CJK punctuation, with wide-char
+    // hover working on both leading and spacer cells.
+    let iri = "https://zh.wikipedia.org/wiki/中文";
+    let iri_line = format!("{iri}，详见这里");
+    let iri_term = link_term(80, iri_line.as_bytes());
+    let expected = terminal_link_at(&iri_term, Point::new(Line(0), Column(5)), &[]).unwrap();
+    assert_eq!(expected.target, LinkTarget::Url(iri.into()));
+    assert_eq!(expected.start, Point::new(Line(0), Column(0)));
+    // `https://zh.wikipedia.org/wiki/` occupies cols 0..=29; `中` is 30..=31; `文` is 32..=33.
+    assert_eq!(expected.end, Point::new(Line(0), Column(32)));
+    assert!(expected.contains(Point::new(Line(0), Column(30))));
+    assert!(expected.contains(Point::new(Line(0), Column(32))));
+    assert!(!expected.contains(Point::new(Line(0), Column(34))));
+    for col in [0, 29, 30, 31, 32, 33] {
+        assert_eq!(
+            terminal_link_at(&iri_term, Point::new(Line(0), Column(col)), &[]),
+            Some(expected.clone()),
+            "IRI wide-char hover col {col}"
+        );
+    }
+    for col in [34, 35, 36, 37, 40] {
+        assert!(
+            terminal_link_at(&iri_term, Point::new(Line(0), Column(col)), &[]).is_none(),
+            "IRI trailing col {col}"
+        );
+    }
+
+    // Unicode scripts (Hiragana, Katakana, Hangul, Latin-accented) and fullwidth digits/letters
+    // outside the punctuation sub-ranges remain part of the IRI.
+    let scripts_iri = "https://example.com/日本語/ひらがな/カタカナ/한글/café/１２３ＡＢＣ";
+    let scripts_line = format!("{scripts_iri}，说明");
+    let scripts_term = link_term(120, scripts_line.as_bytes());
+    let scripts_link =
+        terminal_link_at(&scripts_term, Point::new(Line(0), Column(5)), &[]).unwrap();
+    assert_eq!(scripts_link.target, LinkTarget::Url(scripts_iri.into()));
+    let comma_col = unicode_width::UnicodeWidthStr::width(scripts_iri);
+    assert!(terminal_link_at(&scripts_term, Point::new(Line(0), Column(comma_col)), &[]).is_none());
+
+    // Non-file editor URI and local file/editor URIs with CJK/fullwidth delimiters.
+    let editor_non_file = link_term(80, "cursor://settings/editor，说明".as_bytes());
+    let editor_link =
+        terminal_link_at(&editor_non_file, Point::new(Line(0), Column(5)), &[]).unwrap();
+    assert_eq!(
+        editor_link.target,
+        LinkTarget::Url("cursor://settings/editor".into())
+    );
+    assert_eq!(editor_link.start, Point::new(Line(0), Column(0)));
+    assert_eq!(editor_link.end, Point::new(Line(0), Column(23)));
+    assert!(terminal_link_at(&editor_non_file, Point::new(Line(0), Column(24)), &[]).is_none());
+    assert!(terminal_link_at(&editor_non_file, Point::new(Line(0), Column(26)), &[]).is_none());
+
+    let file_bang = link_term(80, "file:///tmp/a.rs！".as_bytes());
+    let file_bang_link = terminal_link_at(&file_bang, Point::new(Line(0), Column(5)), &[]).unwrap();
+    assert_eq!(
+        file_bang_link.target,
+        LinkTarget::File {
+            path: PathBuf::from("/tmp/a.rs"),
+            line: None,
+            column: None,
+        }
+    );
+    assert_eq!(file_bang_link.start, Point::new(Line(0), Column(0)));
+    assert_eq!(file_bang_link.end, Point::new(Line(0), Column(15)));
+    assert!(terminal_link_at(&file_bang, Point::new(Line(0), Column(16)), &[]).is_none());
+    assert!(terminal_link_at(&file_bang, Point::new(Line(0), Column(17)), &[]).is_none());
+
+    let vscode_q = link_term(80, "vscode://file/tmp/a.rs？".as_bytes());
+    let vscode_q_link = terminal_link_at(&vscode_q, Point::new(Line(0), Column(5)), &[]).unwrap();
+    assert_eq!(
+        vscode_q_link.target,
+        LinkTarget::File {
+            path: PathBuf::from("/tmp/a.rs"),
+            line: None,
+            column: None,
+        }
+    );
+    assert_eq!(vscode_q_link.start, Point::new(Line(0), Column(0)));
+    assert_eq!(vscode_q_link.end, Point::new(Line(0), Column(21)));
+    assert!(terminal_link_at(&vscode_q, Point::new(Line(0), Column(22)), &[]).is_none());
+    assert!(terminal_link_at(&vscode_q, Point::new(Line(0), Column(23)), &[]).is_none());
+
+    let file_cjk = link_term(80, "file:///tmp/计划.md。".as_bytes());
+    let file_cjk_link = terminal_link_at(&file_cjk, Point::new(Line(0), Column(5)), &[]).unwrap();
+    assert_eq!(
+        file_cjk_link.target,
+        LinkTarget::File {
+            path: PathBuf::from("/tmp/计划.md"),
+            line: None,
+            column: None,
+        }
+    );
+    assert_eq!(file_cjk_link.start, Point::new(Line(0), Column(0)));
+    // `file:///tmp/` is cols 0..=11; `计` 12..=13; `划` 14..=15; `.md` 16..=18; `。` 19..=20.
+    assert_eq!(file_cjk_link.end, Point::new(Line(0), Column(18)));
+    for col in [12, 13, 14, 15, 18] {
+        assert_eq!(
+            terminal_link_at(&file_cjk, Point::new(Line(0), Column(col)), &[]),
+            Some(file_cjk_link.clone()),
+            "file CJK col {col}"
+        );
+    }
+    assert!(terminal_link_at(&file_cjk, Point::new(Line(0), Column(19)), &[]).is_none());
+    assert!(terminal_link_at(&file_cjk, Point::new(Line(0), Column(20)), &[]).is_none());
+
+    let file_book = link_term(80, "《file:///tmp/a.rs.》".as_bytes());
+    let file_book_link = terminal_link_at(&file_book, Point::new(Line(0), Column(5)), &[]).unwrap();
+    assert_eq!(
+        file_book_link.target,
+        LinkTarget::File {
+            path: PathBuf::from("/tmp/a.rs"),
+            line: None,
+            column: None,
+        }
+    );
+    assert_eq!(file_book_link.start, Point::new(Line(0), Column(2)));
+    assert_eq!(file_book_link.end, Point::new(Line(0), Column(17)));
+    for col in [0, 1, 18, 19, 20] {
+        assert!(terminal_link_at(&file_book, Point::new(Line(0), Column(col)), &[]).is_none());
+    }
+
+    // Spaced plain paths share the same expanded CJK/fullwidth boundary set.
+    let temp = tempfile::tempdir().unwrap();
+    let root = test_root(&temp);
+    let plan_file = native_path(&root, "docs/my plan.md");
+    std::fs::create_dir_all(plan_file.parent().unwrap()).unwrap();
+    std::fs::write(&plan_file, "# plan\n").unwrap();
+    let cwds = [root.as_path()];
+
+    for (line, start_col, excl_cols) in [
+        ("查看 docs/my plan.md！", 5usize, vec![20usize, 21]),
+        ("《docs/my plan.md》", 2usize, vec![0usize, 1, 17, 18]),
+    ] {
+        let term = link_term(80, line.as_bytes());
+        let link = terminal_link_at(&term, Point::new(Line(0), Column(start_col + 8)), &cwds)
+            .unwrap_or_else(|| panic!("expected spaced path in {line:?}"));
+        assert_eq!(
+            link.target,
+            LinkTarget::File {
+                path: plan_file.clone(),
+                line: None,
+                column: None,
+            },
+            "{line:?}"
+        );
+        assert_eq!(link.start, Point::new(Line(0), Column(start_col)));
+        assert_eq!(
+            link.end,
+            Point::new(Line(0), Column(start_col + "docs/my plan.md".len() - 1))
+        );
+        for col in excl_cols {
+            assert!(
+                terminal_link_at(&term, Point::new(Line(0), Column(col)), &cwds).is_none(),
+                "spaced path excluded col {col} in {line:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn non_ascii_link_boundary_set_stays_aligned_across_regex_and_predicates() {
+    let boundary_re =
+        regex::Regex::new(&format!("[{}]", links::NON_ASCII_LINK_BOUNDARY_REGEX_CLASS))
+            .expect("valid non-ASCII link boundary regex");
+    let mut buf = [0u8; 4];
+    for c in ('\u{0000}'..='\u{FFFF}').chain(['😀', '𠀀']) {
+        let expected = links::is_non_ascii_link_boundary(c);
+        if c.is_ascii() {
+            assert!(!expected, "ASCII {c:?} must not be a non-ASCII boundary");
+        }
+        assert_eq!(
+            boundary_re.is_match(c.encode_utf8(&mut buf)),
+            expected,
+            "regex/predicate mismatch for U+{:04X} ({c:?})",
+            c as u32
+        );
+        if !c.is_ascii() && !c.is_whitespace() {
+            assert_eq!(
+                links::is_local_uri_terminator(c),
+                expected,
+                "local URI terminator mismatch for U+{:04X} ({c:?})",
+                c as u32
+            );
+            assert_eq!(
+                links::is_spaced_word_delimiter(c),
+                expected,
+                "spaced word delimiter mismatch for U+{:04X} ({c:?})",
+                c as u32
+            );
+        }
+    }
+}
+
+#[test]
 fn link_probe_budget_caps_lookups_and_extra_root_resolves_via_link_at_with() {
     let temp = tempfile::tempdir().unwrap();
     let spawn_dir = temp.path().join("spawn");
@@ -3541,7 +3998,11 @@ fn selection_copies_tabs_as_spaces_including_across_soft_wraps() {
                     unavailable: false,
                     cols: self.cols,
                     rows: self.rows,
+                    cell_width: 0,
+                    cell_height: 0,
                     bytes: Vec::new(),
+                    title_stack: Vec::new(),
+                    stream: None,
                     unfinished_len: 0,
                     preceding_char: None,
                     activity: None,
@@ -3846,6 +4307,8 @@ fn unavailable_and_corrupt_snapshots_never_blank_a_synced_mirror() {
         seq: 5,
         cols: 42,
         rows: 11,
+        cell_width: 0,
+        cell_height: 0,
         controller: browser_controller.clone(),
     });
     assert!(wait_until(Duration::from_secs(2), || {
@@ -3872,11 +4335,13 @@ fn unavailable_and_corrupt_snapshots_never_blank_a_synced_mirror() {
         seq: 6,
         cols: 50,
         rows: 12,
+        cell_width: 0,
+        cell_height: 0,
         controller: TerminalController::Desktop,
     });
     transport.queues.lock().unwrap()[2].push(TerminalFrame::Output {
         seq: 7,
-        bytes: b"IGNORED".to_vec(),
+        bytes: b"IGNORED".to_vec().into(),
     });
     assert!(wait_until(Duration::from_secs(2), || {
         mirror.output_activity().last_seq == 4 && mirror.visible_lines()[0] == "KEEPMEMORE"
@@ -3893,7 +4358,7 @@ fn unavailable_and_corrupt_snapshots_never_blank_a_synced_mirror() {
     }));
     transport.queues.lock().unwrap()[3].push(TerminalFrame::Output {
         seq: 5,
-        bytes: b"m!".to_vec(),
+        bytes: b"m!".to_vec().into(),
     });
     assert!(wait_until(Duration::from_secs(2), || {
         mirror.output_activity().last_seq == 5 && mirror.visible_lines()[0] == "KEEPMEMORE!"
@@ -3982,6 +4447,8 @@ fn unavailable_and_corrupt_snapshots_never_blank_a_synced_mirror() {
                 seq: 9,
                 cols: 55,
                 rows: 15,
+                cell_width: 0,
+                cell_height: 0,
                 controller: remote.clone(),
             })
             .unwrap();
@@ -4587,7 +5054,11 @@ fn mirror_push_sink_uses_one_thread_publishes_lazily_and_exits_cleanly_on_drop()
                     unavailable: false,
                     cols: 20,
                     rows: 4,
+                    cell_width: 0,
+                    cell_height: 0,
                     bytes: Vec::new(),
+                    title_stack: Vec::new(),
+                    stream: None,
                     unfinished_len: 0,
                     preceding_char: None,
                     activity: None,
@@ -4619,19 +5090,19 @@ fn mirror_push_sink_uses_one_thread_publishes_lazily_and_exits_cleanly_on_drop()
     let updates_after_attach = mirror.test_render_state_updates();
     queue.sink.lock().unwrap().as_ref().unwrap()(Some(TerminalFrame::Output {
         seq: 1,
-        bytes: b"HIDDEN_LINE".to_vec(),
+        bytes: b"HIDDEN_LINE".to_vec().into(),
     }));
     queue.sink.lock().unwrap().as_ref().unwrap()(Some(TerminalFrame::Output {
         seq: 2,
-        bytes: b"\x1b[2;5H\x1b[31;1m".to_vec(),
+        bytes: b"\x1b[2;5H\x1b[31;1m".to_vec().into(),
     }));
     queue.sink.lock().unwrap().as_ref().unwrap()(Some(TerminalFrame::Output {
         seq: 3,
-        bytes: b"\x1b[2J\x1b[1;1H".to_vec(),
+        bytes: b"\x1b[2J\x1b[1;1H".to_vec().into(),
     }));
     queue.sink.lock().unwrap().as_ref().unwrap()(Some(TerminalFrame::Output {
         seq: 4,
-        bytes: b"HIDDEN_AFTER".to_vec(),
+        bytes: b"HIDDEN_AFTER".to_vec().into(),
     }));
     assert!(wait_until(Duration::from_secs(2), || {
         mirror.output_activity().last_seq == 4
@@ -4878,7 +5349,11 @@ fn push_mailbox_bounds_backlog_to_single_resync_and_services_deadlines_under_tra
                     unavailable: false,
                     cols: 30,
                     rows: 4,
+                    cell_width: 0,
+                    cell_height: 0,
                     bytes,
+                    title_stack: Vec::new(),
+                    stream: None,
                     unfinished_len: 0,
                     preceding_char: None,
                     activity: None,
@@ -4915,7 +5390,7 @@ fn push_mailbox_bounds_backlog_to_single_resync_and_services_deadlines_under_tra
         .unwrap();
     assert!(sink(Some(TerminalFrame::Output {
         seq: 1,
-        bytes: b"FIRST".to_vec(),
+        bytes: b"FIRST".to_vec().into(),
     })));
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
@@ -4923,7 +5398,7 @@ fn push_mailbox_bounds_backlog_to_single_resync_and_services_deadlines_under_tra
     for seq in 2..=(TERMINAL_QUEUE_CAPACITY as u64 + 16) {
         if !sink(Some(TerminalFrame::Output {
             seq,
-            bytes: b"flood".to_vec(),
+            bytes: b"flood".to_vec().into(),
         })) {
             overflowed_at = Some(seq);
             break;
@@ -4964,7 +5439,7 @@ fn push_mailbox_bounds_backlog_to_single_resync_and_services_deadlines_under_tra
     *transport.gate.lock().unwrap() = Some((gate1_entered_tx, gate1_release_rx));
     assert!(sink2(Some(TerminalFrame::Output {
         seq: 201,
-        bytes: b"\r\n\x1b[?2026hHELD".to_vec(),
+        bytes: b"\r\n\x1b[?2026hHELD".to_vec().into(),
     })));
     gate1_entered_rx
         .recv_timeout(Duration::from_secs(5))
@@ -4979,7 +5454,7 @@ fn push_mailbox_bounds_backlog_to_single_resync_and_services_deadlines_under_tra
     for seq in 202..=BACKLOG_END {
         assert!(sink2(Some(TerminalFrame::Output {
             seq,
-            bytes: b".".to_vec(),
+            bytes: b".".to_vec().into(),
         })));
     }
 
@@ -5459,7 +5934,11 @@ fn recv_based_mirror_drop_cancels_idle_reader_and_avoids_self_join_deadlock() {
                     unavailable: false,
                     cols: 20,
                     rows: 4,
+                    cell_width: 0,
+                    cell_height: 0,
                     bytes: Vec::new(),
+                    title_stack: Vec::new(),
+                    stream: None,
                     unfinished_len: 0,
                     preceding_char: None,
                     activity: None,
@@ -5525,7 +6004,7 @@ fn recv_based_mirror_drop_cancels_idle_reader_and_avoids_self_join_deadlock() {
     }));
     tx.send(Ok(TerminalFrame::Output {
         seq: 1,
-        bytes: b"hi".to_vec(),
+        bytes: b"hi".to_vec().into(),
     }))
     .unwrap();
     meta_entered_rx
@@ -6334,6 +6813,8 @@ fn dec_2026_grouped_decset_every_split_resize_parity_and_release_query_resolutio
             seq: 2,
             cols: 26,
             rows: 3,
+            cell_width: 0,
+            cell_height: 0,
             controller: TerminalController::Desktop,
         }))
         .unwrap();
@@ -6349,6 +6830,110 @@ fn dec_2026_grouped_decset_every_split_resize_parity_and_release_query_resolutio
     for worker in host.stop_workers() {
         worker.join().unwrap();
     }
+}
+
+#[test]
+fn dec_2026_held_column_resize_preserves_frozen_viewport_and_invalidates_stale_queued_selection() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+
+    let (mirror, frames, _) = scripted_mirror(false);
+    let _view = mirror.view();
+    frames
+        .send(Ok(TerminalFrame::Resized {
+            seq: 1,
+            cols: 16,
+            rows: 3,
+            cell_width: 10,
+            cell_height: 20,
+            controller: TerminalController::Desktop,
+        }))
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(2), || {
+        mirror.size() == (16, 3) && mirror.cell_size().is_known()
+    }));
+
+    let red = STANDARD.encode([255u8, 0, 0, 255]);
+    let blue = STANDARD.encode([0u8, 0, 255, 255]);
+    let pre_hold =
+        format!("\x1b_Ga=T,f=32,s=1,v=1,i=41,c=1,r=1,C=1,q=2;{red}\x1b\\alpha\r\nbravo\r\ncello");
+    mirror.test_feed(2, pre_hold.as_bytes());
+    let before = mirror.viewport_snapshot();
+    assert_eq!(before.view().visible_lines(), ["alpha", "bravo", "cello"]);
+    assert_eq!(
+        before
+            .image_placements()
+            .iter()
+            .map(|p| p.image_id)
+            .collect::<Vec<_>>(),
+        vec![41]
+    );
+
+    // Open DEC 2026 hold on a deterministic future clock, scroll live rows up
+    // (`alpha` leaves the 3-row viewport so live row 1 is now `cello`), and add
+    // an intermediate held Kitty image (`i=42`).
+    let t0 = Instant::now() + Duration::from_secs(30);
+    let held_chunk =
+        format!("\x1b[?2026h\r\ndelta\x1b_Ga=T,f=32,s=1,v=1,i=42,c=1,r=1,C=1,q=2;{blue}\x1b\\");
+    mirror.test_feed_at(3, held_chunk.as_bytes(), t0);
+    assert!(mirror.is_render_held());
+
+    // Queue a selection targeting the frozen middle row (`bravo`) before the
+    // column-only resize widens the grid (`rows_changed == false`).
+    mirror.start_selection(
+        SelectionKind::Simple,
+        Point::new(Line(1), Column(0)),
+        Side::Left,
+    );
+    mirror.update_selection(Point::new(Line(1), Column(4)), Side::Right);
+
+    frames
+        .send(Ok(TerminalFrame::Resized {
+            seq: 4,
+            cols: 17,
+            rows: 3,
+            cell_width: 10,
+            cell_height: 20,
+            controller: TerminalController::Desktop,
+        }))
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(2), || mirror.size() == (17, 3)));
+
+    // During the hold after the column resize: hold remains active, frozen text
+    // and pre-hold image stay visible with no intermediate held content, and
+    // Copy must not resolve the stale pre-resize coordinates onto `cello`.
+    assert!(mirror.is_render_held());
+    assert!(mirror.sync_state().1 > 0);
+    let during = mirror.viewport_snapshot();
+    assert_eq!(during.view().visible_lines(), ["alpha", "bravo", "cello"]);
+    assert_eq!(
+        during
+            .image_placements()
+            .iter()
+            .map(|p| p.image_id)
+            .collect::<Vec<_>>(),
+        vec![41],
+        "frozen viewport must keep only pre-hold image placements until release"
+    );
+    assert_eq!(
+        mirror.selection_text(),
+        None,
+        "column resize during hold must invalidate unmappable pre-resize queued selection instead of copying `cello`"
+    );
+
+    // Releasing the hold publishes the final redraw and held image at 17×3.
+    mirror.test_feed_at(5, b"\x1b[?2026l", t0 + Duration::from_millis(10));
+    assert!(!mirror.is_render_held());
+    let after = mirror.viewport_snapshot();
+    assert_eq!(after.view().visible_lines(), ["bravo", "cello", "delta"]);
+    assert!(
+        after.image_placements().iter().any(|p| p.image_id == 42),
+        "held Kitty image must appear once DEC 2026 releases"
+    );
+    assert_eq!(mirror.selection_text(), None);
+
+    drop(frames);
+    mirror.test_stop_frames();
 }
 
 #[test]
@@ -7019,8 +7604,9 @@ fn dec_2026_offscreen_copy_scrolled_queued_selection_dropped_viewport_anchor_and
         );
 
         // Synchronous Copy during four repeated DECSET ?2026 reopens 65 ms
-        // apart returns live grid text immediately in microseconds without
-        // releasing the hold or updating the frozen published snapshot.
+        // apart returns live grid text immediately without releasing the hold
+        // or updating the frozen published snapshot (driven on a deterministic
+        // future clock so loaded CI runners cannot overshoot the 150 ms bound).
         mirror.test_feed(20, b"\x1b[2J\x1b[Hhello world");
         mirror.start_selection(
             SelectionKind::Simple,
@@ -7029,37 +7615,33 @@ fn dec_2026_offscreen_copy_scrolled_queued_selection_dropped_viewport_anchor_and
         );
         mirror.update_selection(Point::new(Line(0), Column(4)), Side::Right);
         assert_eq!(mirror.selection_text().as_deref(), Some("hello"));
-        mirror.test_feed(21, b"\x1b[?2026h\x1b[1;1HLIVE!\x1b[2;1Hlive-mid-hold");
+        let t_copy = Instant::now() + Duration::from_secs(30);
+        mirror.test_feed_at(
+            21,
+            b"\x1b[?2026h\x1b[1;1HLIVE!\x1b[2;1Hlive-mid-hold",
+            t_copy,
+        );
         assert!(mirror.is_render_held());
         let before_updates = mirror.test_render_state_updates();
 
-        let (reopens_done_tx, reopens_done_rx) = mpsc::channel::<()>();
-        let (close_tx, close_rx) = mpsc::channel::<()>();
-        let feeder_mirror = Arc::clone(&mirror);
-        let feeder = std::thread::spawn(move || {
-            for seq in 22..=25 {
-                std::thread::sleep(Duration::from_millis(65));
-                feeder_mirror.test_feed(seq, b"\x1b[?2026h");
-            }
-            let _ = reopens_done_tx.send(());
-            let _ = close_rx.recv_timeout(Duration::from_secs(2));
-            feeder_mirror.test_feed(26, b"\x1b[?2026l");
-        });
-        reopens_done_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("all four 65 ms DEC 2026 reopens applied");
+        for (step, seq) in (22u64..=25).enumerate() {
+            mirror.test_feed_at(
+                seq,
+                b"\x1b[?2026h",
+                t_copy + Duration::from_millis(65 * (step as u64 + 1)),
+            );
+        }
         assert!(
             mirror.is_render_held(),
             "hold must remain active after four 65 ms reopens"
         );
-        let started = Instant::now();
-        let live = mirror.selection_text();
-        let copy_elapsed = started.elapsed();
-        assert_eq!(live.as_deref(), Some("LIVE!"));
-        assert!(
-            copy_elapsed < Duration::from_millis(5),
-            "synchronous selection_text after 4x65 ms reopens took {copy_elapsed:?}"
+        assert_eq!(
+            mirror.sync_state().0,
+            Some(t_copy + Duration::from_millis(260) + MIRROR_SYNC_HOLD_TIMEOUT),
+            "four 65 ms reopens must extend the hold deadline by 260 ms"
         );
+        let live = mirror.selection_text();
+        assert_eq!(live.as_deref(), Some("LIVE!"));
         assert!(mirror.is_render_held());
         assert_eq!(mirror.test_render_state_updates(), before_updates);
         assert_eq!(
@@ -7067,8 +7649,7 @@ fn dec_2026_offscreen_copy_scrolled_queued_selection_dropped_viewport_anchor_and
             "hello world",
             "published display must remain frozen on pre-hold frame"
         );
-        let _ = close_tx.send(());
-        feeder.join().unwrap();
+        mirror.test_feed_at(26, b"\x1b[?2026l", t_copy + Duration::from_millis(265));
         assert!(!mirror.is_render_held());
         assert_eq!(mirror.test_render_state_updates(), before_updates + 1);
         assert_eq!(
@@ -7379,7 +7960,11 @@ fn sync_copy_and_input_ordering_during_dec_2026_hold_preserve_later_selections()
                     unavailable: false,
                     cols: 40,
                     rows: 3,
+                    cell_width: 0,
+                    cell_height: 0,
                     bytes: Vec::new(),
+                    title_stack: Vec::new(),
+                    stream: None,
                     unfinished_len: 0,
                     preceding_char: None,
                     activity: None,
@@ -7518,4 +8103,1066 @@ fn sync_copy_and_input_ordering_during_dec_2026_hold_preserve_later_selections()
             SelectionSeed::Ready(Some("PASS".into()))
         );
     }
+}
+
+#[test]
+fn mirror_visibility_transitions_missing_handoff_resync_media_policy_animation_pause_and_unified_placements(
+) {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    use std::collections::VecDeque;
+
+    struct VisibilityTrackingTransport {
+        attaches: Mutex<Vec<bool>>,
+        visibility_events: Mutex<Vec<(u64, bool)>>,
+        snapshots: Mutex<VecDeque<TerminalSnapshot>>,
+        frames_tx: Mutex<Vec<mpsc::Sender<std::result::Result<TerminalFrame, ClientError>>>>,
+    }
+
+    struct ChannelSub {
+        rx: mpsc::Receiver<std::result::Result<TerminalFrame, ClientError>>,
+        cancel_tx: mpsc::Sender<std::result::Result<TerminalFrame, ClientError>>,
+    }
+
+    impl TerminalSubscription for ChannelSub {
+        fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
+            self.rx.recv().map_err(|_| ClientError::msg("closed"))?
+        }
+
+        fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+            let tx = self.cancel_tx.clone();
+            Arc::new(move || {
+                let _ = tx.send(Err(ClientError::msg("cancelled")));
+            })
+        }
+    }
+
+    impl runner_core::protocol::Transport for VisibilityTrackingTransport {
+        fn attach_with_visibility(
+            &self,
+            _: &str,
+            visible: bool,
+        ) -> std::result::Result<TerminalAttachment, ClientError> {
+            let mut attaches = self.attaches.lock().unwrap();
+            attaches.push(visible);
+            let subscriber_id = attaches.len() as u64;
+            drop(attaches);
+            let snapshot = self
+                .snapshots
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| TerminalSnapshot {
+                    seq: 0,
+                    format: SnapshotFormat::Vt,
+                    unavailable: false,
+                    cols: 40,
+                    rows: 12,
+                    cell_width: 10,
+                    cell_height: 20,
+                    bytes: Vec::new(),
+                    title_stack: Vec::new(),
+                    stream: None,
+                    unfinished_len: 0,
+                    preceding_char: None,
+                    activity: None,
+                    controller: Default::default(),
+                });
+            let (tx, rx) = mpsc::channel();
+            self.frames_tx.lock().unwrap().push(tx.clone());
+            Ok(TerminalAttachment {
+                subscriber_id,
+                snapshot,
+                frames: Box::new(ChannelSub { rx, cancel_tx: tx }),
+            })
+        }
+
+        fn set_visibility(&self, _: &str, subscriber: u64, visible: bool) {
+            self.visibility_events
+                .lock()
+                .unwrap()
+                .push((subscriber, visible));
+        }
+
+        fn call(
+            &self,
+            _: runner_core::protocol::Request,
+        ) -> std::result::Result<runner_core::protocol::Response, ClientError> {
+            Ok(runner_core::protocol::Response::terminal_metadata(Ok(
+                TerminalMetadata::default(),
+            )))
+        }
+        fn subscribe(&self) -> Box<dyn runner_core::protocol::EventSubscription> {
+            unreachable!()
+        }
+        fn attach(&self, id: &str) -> std::result::Result<TerminalAttachment, ClientError> {
+            self.attach_with_visibility(id, true)
+        }
+        fn input(&self, _: &str, _: &[u8]) -> std::result::Result<(), ClientError> {
+            Ok(())
+        }
+        fn resize(&self, _: &str, _: u64, _: u16, _: u16, _: u16, _: u16) {}
+    }
+
+    // 1. Visibility frames fire ONLY on 0 <-> >0 transitions (not 1 -> 2 -> 1), plus initial attach=false.
+    let transport = Arc::new(VisibilityTrackingTransport {
+        attaches: Mutex::new(Vec::new()),
+        visibility_events: Mutex::new(Vec::new()),
+        snapshots: Mutex::new(VecDeque::new()),
+        frames_tx: Mutex::new(Vec::new()),
+    });
+    let mirror = TerminalMirror::attach(
+        DaemonClient::new(Arc::clone(&transport) as Arc<dyn runner_core::protocol::Transport>),
+        "vis-test".into(),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    assert_eq!(*transport.attaches.lock().unwrap(), vec![false]);
+    assert!(transport.visibility_events.lock().unwrap().is_empty());
+
+    let v1 = mirror.view();
+    let v2 = mirror.view();
+    assert_eq!(
+        *transport.visibility_events.lock().unwrap(),
+        vec![(1, true)]
+    );
+    drop(v2);
+    assert_eq!(
+        *transport.visibility_events.lock().unwrap(),
+        vec![(1, true)]
+    );
+    drop(v1);
+    assert_eq!(
+        *transport.visibility_events.lock().unwrap(),
+        vec![(1, true), (1, false)]
+    );
+
+    // 2. Mirror refuses t=t (does NOT delete the temp file!) and refuses t=s.
+    let _v = mirror.view();
+    let temp_dir = std::env::temp_dir().join(format!(
+        "runner-tty-graphics-protocol-mirror-refuse-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&temp_dir);
+    let temp_file = temp_dir.join("tty-graphics-protocol-do-not-delete.rgba");
+    std::fs::write(&temp_file, [255u8, 0, 0, 255]).unwrap();
+    let temp_b64 = STANDARD.encode(temp_file.to_string_lossy().as_bytes());
+    let tt_cmd = format!("\x1b_Ga=T,t=t,f=32,s=1,v=1,i=10,q=2;{temp_b64}\x1b\\");
+    mirror.test_feed(1, tt_cmd.as_bytes());
+    assert!(
+        temp_file.exists(),
+        "mirror must disable t=t and never unlink program temp files"
+    );
+    assert_eq!(mirror.test_kitty_image_count(), 0);
+    let _ = std::fs::remove_file(&temp_file);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    // 3. Two mirrors read the same handoff file without conflict.
+    let store = crate::kitty::RelayStore::ephemeral().unwrap();
+    let handoff = store
+        .write_handoff("sess", 11, 1, 0, &[255, 0, 0, 255])
+        .unwrap();
+    let path_b64 = STANDARD.encode(handoff.payload.as_bytes());
+    let tf_cmd = format!("\x1b_Ga=T,t=f,f=32,s=1,v=1,i=11,c=2,r=2,q=2;{path_b64}\x1b\\");
+    mirror.test_feed(2, tf_cmd.as_bytes());
+    assert_eq!(
+        mirror.kitty_image_pixels(11).map(|p| p.data),
+        Some(vec![255, 0, 0, 255])
+    );
+
+    let mirror2 = TerminalMirror::attach(
+        DaemonClient::new(Arc::clone(&transport) as Arc<dyn runner_core::protocol::Transport>),
+        "vis-test-2".into(),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let _v2 = mirror2.view();
+    mirror2.test_feed(1, tf_cmd.as_bytes());
+    assert_eq!(
+        mirror2.kitty_image_pixels(11).map(|p| p.data),
+        Some(vec![255, 0, 0, 255])
+    );
+    drop(mirror2);
+
+    // 4. Unified GHOSTTY_RENDER_STATE_DATA_IMAGE_ITERATOR delivers fixed + relative + virtual
+    //    placements with zero duplicates, gated by image_placements_generation.
+    // Image 11 already has 1 fixed placement (p=0). Add a second placement (p=2) + relative child
+    // (i=12 anchored to i=11,p=2) + virtual placement (i=13, U=1) with placeholder cells.
+    let green_b64 = STANDARD.encode([0u8, 255, 0, 255]);
+    let blue_b64 = STANDARD.encode([0u8, 0, 255, 255]);
+    let placements_cmd = format!(
+        "\x1b_Ga=p,i=11,p=2,c=1,r=1,q=2\x1b\\\
+         \x1b_Ga=T,f=32,s=1,v=1,i=12,P=11,Q=2,H=1,V=0,c=1,r=1,q=2;{green_b64}\x1b\\\
+         \x1b_Ga=T,f=32,s=1,v=1,i=13,U=1,c=1,r=1,q=2;{blue_b64}\x1b\\\
+         \x1b[38;5;13m\u{10EEEE}\u{0305}\u{0305}\x1b[0m"
+    );
+    mirror.test_feed(3, placements_cmd.as_bytes());
+    let snap = mirror.viewport_snapshot();
+    let ids: Vec<u32> = snap.image_placements().iter().map(|p| p.image_id).collect();
+    assert_eq!(
+        ids.iter().filter(|&&id| id == 11).count(),
+        2,
+        "fixed parent placements: {ids:?}"
+    );
+    assert_eq!(
+        ids.iter().filter(|&&id| id == 12).count(),
+        1,
+        "relative child placement: {ids:?}"
+    );
+    assert_eq!(
+        ids.iter().filter(|&&id| id == 13).count(),
+        1,
+        "virtual placeholder placement: {ids:?}"
+    );
+    // Move cursor off the placeholder row, then write unrelated plain text on another row:
+    // image_placements_generation must stay unchanged so the mirror skips re-reading placements.
+    mirror.test_feed(4, b"\x1b[10;1Hplain1");
+    let gen_after_move = mirror.viewport_snapshot().image_placements_generation();
+    mirror.test_feed(5, b"\x1b[10;1Hplain2");
+    let snap2 = mirror.viewport_snapshot();
+    assert_eq!(snap2.image_placements_generation(), gen_after_move);
+
+    // 5. Missing handoff file triggers automatic resync instead of diverging.
+    let attaches_before = transport.attaches.lock().unwrap().len();
+    let missing_b64 = STANDARD.encode(b"/nonexistent/runner-kitty-missing-handoff.rgba");
+    let missing_cmd = format!("\x1b_Ga=T,t=f,f=32,s=1,v=1,i=99,q=2;{missing_b64}\x1b\\");
+    transport.frames_tx.lock().unwrap()[0]
+        .send(Ok(TerminalFrame::Output {
+            seq: 6,
+            bytes: missing_cmd.into_bytes().into(),
+        }))
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            transport.attaches.lock().unwrap().len() > attaches_before
+        }),
+        "missing handoff must trigger automatic resync"
+    );
+    assert!(
+        *transport.attaches.lock().unwrap().last().unwrap(),
+        "resync while visible must attach with visible=true"
+    );
+
+    // 6. Animations tick ONLY while viewers > 0 (pause while hidden, advance when visible).
+    drop(_v);
+    let anim_cmd = format!(
+        "\x1b_Ga=T,f=32,s=1,v=1,i=20,c=1,r=1,q=2;{green_b64}\x1b\\\
+         \x1b_Ga=f,f=32,s=1,v=1,i=20,z=20,q=2;{blue_b64}\x1b\\\
+         \x1b_Ga=a,i=20,r=1,z=20,q=2\x1b\\\
+         \x1b_Ga=a,i=20,s=3,q=2\x1b\\"
+    );
+    mirror.test_feed(7, anim_cmd.as_bytes());
+    assert_eq!(mirror.test_kitty_image_current_frame(20), Some(1));
+    assert!(
+        !mirror.test_kitty_has_anim_deadline(),
+        "animation timer must not be scheduled while viewers == 0"
+    );
+    // Acquiring a view starts ticking and advances to frame 2.
+    let visible_now = mirror.view();
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            mirror.test_kitty_image_current_frame(20) == Some(2)
+        }),
+        "animation must advance frames once mirror is visible"
+    );
+    drop(visible_now);
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            !mirror.test_kitty_has_anim_deadline()
+        }),
+        "dropping last view must disarm animation ticking"
+    );
+    drop(mirror);
+}
+
+#[test]
+fn model_retires_handoff_files_on_csi_2j_frame_delete_and_animation_replace_while_alive() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+
+    struct NoopHost;
+    impl TerminalHost for NoopHost {
+        fn write_input(&self, _: &str, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn write_reply(&self, _: &str, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn report_input_state(&self, _: &str, _: InputObservation) {}
+        fn set_live_title(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn resize(&self, _: &str, _: u16, _: u16) -> Result<()> {
+            Ok(())
+        }
+        fn is_local_host(&self, _: &str) -> bool {
+            true
+        }
+        fn clipboard_store(&self, _: &str, _: ClipboardTarget, _: &str) {}
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("relay-store");
+    let store = Arc::new(
+        crate::kitty::RelayStore::with_grace_period(dir.clone(), Duration::from_millis(30))
+            .unwrap(),
+    );
+    let model = TerminalModel::new(
+        Arc::new(NoopHost),
+        "live-reap".into(),
+        40,
+        12,
+        ModelOptions {
+            relay_store: Some(Arc::clone(&store)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let count_raw_files = || -> usize {
+        std::fs::read_dir(&dir)
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+
+    let mut seq = 0u64;
+    let mut feed_burst = |bytes: &[u8]| {
+        if let Some(items) = model.scan_output_for_graphics(bytes) {
+            let first = seq + 1;
+            let (_, frames) = model.feed_graphics_items(first, items);
+            seq = first.saturating_add(frames.len().saturating_sub(1) as u64);
+        } else {
+            seq += 1;
+            model.feed_output(seq, bytes);
+        }
+    };
+
+    // 1. Repeated draw + CSI 2 J erase with fresh IDs must not grow disk use while session stays alive.
+    let red = STANDARD.encode([255u8, 0, 0, 255]);
+    for id in 1..=5u32 {
+        let draw = format!("\x1b_Ga=T,i={id},f=32,s=1,v=1,q=2;{red}\x1b\\");
+        feed_burst(draw.as_bytes());
+        assert!(count_raw_files() >= 1);
+        feed_burst(b"\x1b[2J");
+    }
+    assert!(
+        wait_until(Duration::from_secs(2), || count_raw_files() == 0),
+        "CSI 2 J must retire cleared handoffs after grace while session stays alive (remaining={})",
+        count_raw_files()
+    );
+
+    // 2. Animation frame delete (d=f) and replacing an animation with a static image retire old frame files.
+    let green = STANDARD.encode([0u8, 255, 0, 255]);
+    let blue = STANDARD.encode([0u8, 0, 255, 255]);
+    let anim = format!(
+        "\x1b_Ga=T,i=20,f=32,s=1,v=1,q=2;{red}\x1b\\\
+         \x1b_Ga=f,i=20,f=32,s=1,v=1,z=50,q=2;{green}\x1b\\\
+         \x1b_Ga=f,i=20,f=32,s=1,v=1,z=50,q=2;{blue}\x1b\\"
+    );
+    feed_burst(anim.as_bytes());
+    assert_eq!(count_raw_files(), 3, "base + frame 2 + frame 3 files");
+
+    // Delete frame 3 via d=f -> old frame files retire while base remains.
+    feed_burst(b"\x1b_Ga=d,d=f,i=20,r=3,q=2\x1b\\");
+    assert!(
+        wait_until(Duration::from_secs(2), || count_raw_files() == 1),
+        "d=f must retire deleted animation frame files while session stays alive (remaining={})",
+        count_raw_files()
+    );
+
+    // Add frame 2 again, then replace image 20 with a static image -> only the new base file survives.
+    let add_f2 = format!("\x1b_Ga=f,i=20,f=32,s=1,v=1,z=50,q=2;{green}\x1b\\");
+    feed_burst(add_f2.as_bytes());
+    assert!(count_raw_files() >= 2);
+    let replace_static = format!("\x1b_Ga=T,i=20,f=32,s=1,v=1,q=2;{blue}\x1b\\");
+    feed_burst(replace_static.as_bytes());
+    assert!(
+        wait_until(Duration::from_secs(2), || count_raw_files() == 1),
+        "replacing an animation with a static image must retire old animation frames (remaining={})",
+        count_raw_files()
+    );
+
+    // 3. write_handoff failures for both a=t and a=f flag graphics_resync_needed instead of silently dropping.
+    let broken_root = tempfile::tempdir().unwrap();
+    let broken_dir = broken_root.path().join("broken-relay");
+    let broken_store = Arc::new(
+        crate::kitty::RelayStore::with_grace_period(broken_dir.clone(), Duration::from_millis(30))
+            .unwrap(),
+    );
+    let broken_model = TerminalModel::new(
+        Arc::new(NoopHost),
+        "broken-handoff".into(),
+        40,
+        12,
+        ModelOptions {
+            relay_store: Some(Arc::clone(&broken_store)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Remove directory so subsequent write_handoff calls fail.
+    std::fs::remove_dir_all(&broken_dir).unwrap();
+    let cmd_t = format!("\x1b_Ga=T,i=1,f=32,s=1,v=1,q=2;{red}\x1b\\");
+    let items_t = broken_model
+        .scan_output_for_graphics(cmd_t.as_bytes())
+        .unwrap();
+    broken_model.feed_graphics_items(1, items_t);
+    assert!(
+        broken_model.take_graphics_resync_needed(),
+        "a=T handoff write failure must flag graphics_resync_needed"
+    );
+    let cmd_f = format!("\x1b_Ga=f,i=1,f=32,s=1,v=1,z=50,q=2;{green}\x1b\\");
+    let items_f = broken_model
+        .scan_output_for_graphics(cmd_f.as_bytes())
+        .unwrap();
+    broken_model.feed_graphics_items(2, items_f);
+    assert!(
+        broken_model.take_graphics_resync_needed(),
+        "a=f handoff write failure must flag graphics_resync_needed"
+    );
+    // Host still owns the decoded image so a snapshot resync recovers both frames.
+    let snap = broken_model.snapshot(2);
+    assert!(!snap.unavailable);
+    drop((broken_model, model));
+}
+
+#[test]
+fn mirror_animation_deadline_suppressed_during_render_hold_and_rearmed_on_release() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+
+    struct HoldAnimTransport {
+        frames_tx: Mutex<Option<mpsc::Sender<std::result::Result<TerminalFrame, ClientError>>>>,
+    }
+
+    struct ChanSub {
+        rx: mpsc::Receiver<std::result::Result<TerminalFrame, ClientError>>,
+        cancel_tx: mpsc::Sender<std::result::Result<TerminalFrame, ClientError>>,
+    }
+
+    impl runner_core::protocol::terminal::TerminalSubscription for ChanSub {
+        fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
+            self.rx.recv().map_err(|_| ClientError::msg("closed"))?
+        }
+        fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+            let tx = self.cancel_tx.clone();
+            Arc::new(move || {
+                let _ = tx.send(Err(ClientError::msg("cancelled")));
+            })
+        }
+    }
+
+    impl runner_core::protocol::Transport for HoldAnimTransport {
+        fn attach_with_visibility(
+            &self,
+            _: &str,
+            _: bool,
+        ) -> std::result::Result<TerminalAttachment, ClientError> {
+            let (tx, rx) = mpsc::channel();
+            *self.frames_tx.lock().unwrap() = Some(tx.clone());
+            Ok(TerminalAttachment {
+                subscriber_id: 1,
+                snapshot: TerminalSnapshot {
+                    seq: 0,
+                    format: SnapshotFormat::Vt,
+                    cols: 40,
+                    rows: 12,
+                    cell_width: 10,
+                    cell_height: 20,
+                    ..Default::default()
+                },
+                frames: Box::new(ChanSub { rx, cancel_tx: tx }),
+            })
+        }
+        fn attach(&self, id: &str) -> std::result::Result<TerminalAttachment, ClientError> {
+            self.attach_with_visibility(id, true)
+        }
+        fn call(
+            &self,
+            _: runner_core::protocol::Request,
+        ) -> std::result::Result<runner_core::protocol::Response, ClientError> {
+            Ok(runner_core::protocol::Response::terminal_metadata(Ok(
+                TerminalMetadata::default(),
+            )))
+        }
+        fn subscribe(&self) -> Box<dyn runner_core::protocol::EventSubscription> {
+            unreachable!()
+        }
+        fn input(&self, _: &str, _: &[u8]) -> std::result::Result<(), ClientError> {
+            Ok(())
+        }
+        fn resize(&self, _: &str, _: u64, _: u16, _: u16, _: u16, _: u16) {}
+    }
+
+    let transport = Arc::new(HoldAnimTransport {
+        frames_tx: Mutex::new(None),
+    });
+    let mirror = TerminalMirror::attach(
+        DaemonClient::new(Arc::clone(&transport) as Arc<dyn runner_core::protocol::Transport>),
+        "hold-anim".into(),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let _view = mirror.view();
+    let tx = transport.frames_tx.lock().unwrap().clone().unwrap();
+
+    // Start a fast looping animation (15 ms frame gap).
+    let red = STANDARD.encode([255u8, 0, 0, 255]);
+    let blue = STANDARD.encode([0u8, 0, 255, 255]);
+    let anim = format!(
+        "\x1b_Ga=T,f=32,s=1,v=1,i=1,c=1,r=1,q=2;{red}\x1b\\\
+         \x1b_Ga=f,f=32,s=1,v=1,i=1,z=15,q=2;{blue}\x1b\\\
+         \x1b_Ga=a,i=1,r=1,z=15,v=1,s=3,q=2\x1b\\"
+    );
+    tx.send(Ok(TerminalFrame::Output {
+        seq: 1,
+        bytes: anim.into_bytes().into(),
+    }))
+    .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            mirror.test_kitty_image_current_frame(1) == Some(2)
+        }),
+        "animation must tick while visible before hold"
+    );
+    assert!(mirror.test_kitty_has_anim_deadline());
+
+    // 1. Deterministic clock check (no wall-clock race against MIRROR_SYNC_HOLD_TIMEOUT = 150ms):
+    //    entering DEC 2026 hold clears next_anim_deadline and pins next_deadline() to the exact
+    //    hold deadline (never an earlier expired animation deadline).
+    let t0 = Instant::now() + Duration::from_secs(10);
+    mirror.test_feed_at(2, b"\x1b[?2026hDET-HELD", t0);
+    assert!(
+        !mirror.test_kitty_has_anim_deadline(),
+        "render hold must clear animation deadline immediately"
+    );
+    assert_eq!(
+        mirror.sync_state().0,
+        Some(t0 + MIRROR_SYNC_HOLD_TIMEOUT),
+        "hold deadline must be t0 + 150ms"
+    );
+    assert_eq!(
+        mirror.test_next_deadline(),
+        Some(t0 + MIRROR_SYNC_HOLD_TIMEOUT),
+        "actor next_deadline() must be the hold deadline, not an animation deadline"
+    );
+    assert!(
+        !mirror
+            .visible_lines()
+            .iter()
+            .any(|line| line.contains("DET-HELD")),
+        "held output must stay hidden while DEC 2026 hold is open"
+    );
+    mirror.test_feed_at(3, b" DET-DONE\x1b[?2026l", t0 + Duration::from_millis(40));
+    assert_eq!(
+        mirror.sync_state().0,
+        None,
+        "explicit release must clear hold before timeout"
+    );
+    assert!(mirror
+        .visible_lines()
+        .iter()
+        .any(|line| line.contains("DET-HELD DET-DONE")));
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            mirror.test_kitty_has_anim_deadline()
+        }),
+        "animation deadline must rearm after deterministic hold release"
+    );
+
+    // 2. Live async stream check without fixed sleeps: verify hold is active (has not timed out)
+    //    when release is sent, then verify release publishes and animation keeps advancing.
+    tx.send(Ok(TerminalFrame::Output {
+        seq: 4,
+        bytes: b"\r\n\x1b[?2026hLIVE-HELD".to_vec().into(),
+    }))
+    .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            !mirror.test_kitty_has_anim_deadline() && mirror.sync_state().0.is_some()
+        }),
+        "live DEC 2026 hold must suppress animation deadline while active"
+    );
+    assert!(
+        !mirror
+            .visible_lines()
+            .iter()
+            .any(|line| line.contains("LIVE-HELD")),
+        "held live text must not have timed out before release is sent"
+    );
+    tx.send(Ok(TerminalFrame::Output {
+        seq: 5,
+        bytes: b" LIVE-DONE\x1b[?2026l".to_vec().into(),
+    }))
+    .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            mirror
+                .visible_lines()
+                .iter()
+                .any(|line| line.contains("LIVE-HELD LIVE-DONE"))
+        }),
+        "live hold release must publish combined text"
+    );
+    assert_eq!(mirror.sync_state().0, None);
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            mirror.test_kitty_has_anim_deadline()
+        }),
+        "animation deadline must rearm after live render hold release"
+    );
+    let frame_after_release = mirror.test_kitty_image_current_frame(1).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            mirror.test_kitty_image_current_frame(1) != Some(frame_after_release)
+        }),
+        "animation must continue advancing frames after render hold release"
+    );
+    drop((_view, mirror));
+}
+
+#[test]
+fn sync_session_title_abandons_pending_kitty_upload_on_both_screens() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+
+    struct NoopHost;
+    impl TerminalHost for NoopHost {
+        fn write_input(&self, _: &str, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn write_reply(&self, _: &str, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn report_input_state(&self, _: &str, _: InputObservation) {}
+        fn set_live_title(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn resize(&self, _: &str, _: u16, _: u16) -> Result<()> {
+            Ok(())
+        }
+        fn is_local_host(&self, _: &str) -> bool {
+            true
+        }
+        fn clipboard_store(&self, _: &str, _: ClipboardTarget, _: &str) {}
+    }
+
+    let model = TerminalModel::new(
+        Arc::new(NoopHost),
+        "rebind-kitty".into(),
+        40,
+        12,
+        ModelOptions::default(),
+    )
+    .unwrap();
+
+    let mut seq = 0u64;
+    let feed_burst = |seq: &mut u64, bytes: &[u8]| -> Vec<Vec<u8>> {
+        if let Some(items) = model.scan_output_for_graphics(bytes) {
+            let first = *seq + 1;
+            let (_, frames) = model.feed_graphics_items(first, items);
+            *seq = first.saturating_add(frames.len().saturating_sub(1) as u64);
+            frames
+        } else {
+            *seq += 1;
+            model.feed_output(*seq, bytes);
+            vec![bytes.to_vec()]
+        }
+    };
+
+    let red_half = STANDARD.encode([255u8, 0, 0, 255]);
+    let green = STANDARD.encode([0u8, 255, 0, 255]);
+    let blue_half = STANDARD.encode([0u8, 0, 255, 255]);
+    let yellow = STANDARD.encode([255u8, 255, 0, 255]);
+    let cyan = STANDARD.encode([0u8, 255, 255, 255]);
+
+    // 1. Active screen (primary): Gen 1 leaves an m=1 chunked upload pending, then process rebinds.
+    let gen1_primary = format!("\x1b_Ga=T,i=1,f=32,s=1,v=2,m=1,q=2;{red_half}\x1b\\");
+    assert!(feed_burst(&mut seq, gen1_primary.as_bytes()).is_empty());
+    model.sync_session_title("gen2".into(), || {});
+
+    // Gen 2 sends a fresh direct transmit for i=2: must NOT continue Gen 1's i=1 upload!
+    let gen2_primary = format!("\x1b_Ga=T,i=2,f=32,s=1,v=1,q=2;{green}\x1b\\");
+    let frames = feed_burst(&mut seq, gen2_primary.as_bytes());
+    let joined: Vec<u8> = frames.into_iter().flatten().collect();
+    assert!(
+        String::from_utf8_lossy(&joined).contains("i=2,"),
+        "gen 2 transmit must relay i=2, not gen 1's i=1: {}",
+        String::from_utf8_lossy(&joined)
+    );
+    let mut snap = model.snapshot(seq);
+    let mut restored = vt::Terminal::decode_snapshot_reader(
+        snap.take_reader(),
+        vt::SnapshotDecodeOptions {
+            kitty_image_storage_limit: crate::kitty::MIRROR_KITTY_PER_SCREEN_LIMIT,
+            ..Default::default()
+        },
+        &vt::TerminalConfig {
+            cols: 40,
+            rows: 12,
+            kitty_image_storage_limit: crate::kitty::MIRROR_KITTY_PER_SCREEN_LIMIT,
+            ..Default::default()
+        },
+        snap.title_stack.clone(),
+    )
+    .unwrap();
+    assert!(restored.kitty_image_pixels(1).is_none());
+    assert_eq!(
+        restored.kitty_image_pixels(2).map(|p| p.data),
+        Some(vec![0, 255, 0, 255])
+    );
+
+    // 2. Both screens: leave m=1 pending on Primary, switch to Alternate (`CSI ? 47 h`),
+    //    leave m=1 pending on Alternate too, then rebind while Alternate is active!
+    let gen2_pending_primary = format!("\x1b_Ga=T,i=10,f=32,s=1,v=2,m=1,q=2;{red_half}\x1b\\");
+    assert!(feed_burst(&mut seq, gen2_pending_primary.as_bytes()).is_empty());
+    feed_burst(&mut seq, b"\x1b[?47h");
+    let gen2_pending_alt = format!("\x1b_Ga=T,i=11,f=32,s=1,v=2,m=1,q=2;{blue_half}\x1b\\");
+    assert!(feed_burst(&mut seq, gen2_pending_alt.as_bytes()).is_empty());
+    model.sync_session_title("gen3".into(), || {});
+
+    // Gen 3 on Alternate sends i=12 (yellow): must not continue i=11!
+    let gen3_alt = format!("\x1b_Ga=T,i=12,f=32,s=1,v=1,q=2;{yellow}\x1b\\");
+    let frames_alt = feed_burst(&mut seq, gen3_alt.as_bytes());
+    let joined_alt: Vec<u8> = frames_alt.into_iter().flatten().collect();
+    assert!(String::from_utf8_lossy(&joined_alt).contains("i=12,"));
+
+    // Gen 3 switches back to Primary (`CSI ? 47 l`) and sends i=13 (cyan): must not continue i=10!
+    feed_burst(&mut seq, b"\x1b[?47l");
+    let gen3_primary = format!("\x1b_Ga=T,i=13,f=32,s=1,v=1,q=2;{cyan}\x1b\\");
+    let frames_pri = feed_burst(&mut seq, gen3_primary.as_bytes());
+    let joined_pri: Vec<u8> = frames_pri.into_iter().flatten().collect();
+    assert!(String::from_utf8_lossy(&joined_pri).contains("i=13,"));
+
+    // Verify both screens in snapshot hold ONLY Gen 3's images/pixels (12 on alt, 13 on primary).
+    let mut snap2 = model.snapshot(seq);
+    restored = vt::Terminal::decode_snapshot_reader(
+        snap2.take_reader(),
+        vt::SnapshotDecodeOptions {
+            kitty_image_storage_limit: crate::kitty::MIRROR_KITTY_PER_SCREEN_LIMIT,
+            ..Default::default()
+        },
+        &vt::TerminalConfig {
+            cols: 40,
+            rows: 12,
+            kitty_image_storage_limit: crate::kitty::MIRROR_KITTY_PER_SCREEN_LIMIT,
+            ..Default::default()
+        },
+        snap2.title_stack.clone(),
+    )
+    .unwrap();
+    assert!(restored.kitty_image_pixels(10).is_none());
+    assert_eq!(
+        restored.kitty_image_pixels(13).map(|p| p.data),
+        Some(vec![0, 255, 255, 255])
+    );
+    restored.vt_write(b"\x1b[?47h");
+    assert!(restored.kitty_image_pixels(11).is_none());
+    assert_eq!(
+        restored.kitty_image_pixels(12).map(|p| p.data),
+        Some(vec![255, 255, 0, 255])
+    );
+}
+
+#[test]
+fn vt_rep_reload_preserves_title_stack_and_replay_accepts_streamed_binary_snapshot() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+
+    struct NoopHost;
+    impl TerminalHost for NoopHost {
+        fn write_input(&self, _: &str, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn write_reply(&self, _: &str, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn report_input_state(&self, _: &str, _: InputObservation) {}
+        fn set_live_title(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn resize(&self, _: &str, _: u16, _: u16) -> Result<()> {
+            Ok(())
+        }
+        fn is_local_host(&self, _: &str) -> bool {
+            true
+        }
+        fn clipboard_store(&self, _: &str, _: ClipboardTarget, _: &str) {}
+    }
+
+    let model = TerminalModel::new(
+        Arc::new(NoopHost),
+        "title-rep-stream".into(),
+        40,
+        12,
+        ModelOptions {
+            cell_size: crate::kitty::CellSize::new(10, 20),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Push title "outer", set title "inner", and write 'A' then overwrite with 'B' on row 1
+    // after printing 'Z' on row 2 so VT replay's last printed char differs from host's previous_char ('Z').
+    model.feed_output(
+        1,
+        b"\x1b]2;outer\x1b\\\x1b[22;2t\x1b]2;inner\x1b\\AB\x1b[2;1HZ\x1b[1;3H",
+    );
+    let vt_snap = model.snapshot_with_history(1, 100);
+    assert_eq!(vt_snap.format, SnapshotFormat::Vt);
+    assert_eq!(vt_snap.preceding_char, Some('Z'));
+
+    // 1. Headless `replay::Terminal::from_snapshot` preserves title stack across REP reload.
+    let mut replayed = crate::replay::Terminal::from_snapshot(&vt_snap).unwrap();
+    assert_eq!(replayed.title_stack(), vec![Some("outer".to_owned())]);
+    replayed.advance(b"\x1b[2b\x1b[23;2t");
+    assert!(
+        replayed.visible_lines()[0].starts_with("ABZZ"),
+        "REP must repeat 'Z': {:?}",
+        replayed.visible_lines()[0]
+    );
+    assert_eq!(
+        replayed.vt().title(),
+        "outer",
+        "CSI 23;2 t must pop preserved title stack after REP reload"
+    );
+
+    // 2. `TerminalMirror` VT snapshot restore also preserves title stack across REP reload.
+    struct SingleSnapTransport {
+        snap: Mutex<Option<TerminalSnapshot>>,
+    }
+    struct IdleSub(Mutex<Option<mpsc::Receiver<()>>>);
+    impl runner_core::protocol::terminal::TerminalSubscription for IdleSub {
+        fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
+            let rx = self.0.lock().unwrap().take();
+            if let Some(rx) = rx {
+                let _ = rx.recv();
+            }
+            Err(ClientError::msg("closed"))
+        }
+        fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+    }
+    impl runner_core::protocol::Transport for SingleSnapTransport {
+        fn attach_with_visibility(
+            &self,
+            _: &str,
+            _: bool,
+        ) -> std::result::Result<TerminalAttachment, ClientError> {
+            let (_tx, rx) = mpsc::channel();
+            Ok(TerminalAttachment {
+                subscriber_id: 1,
+                snapshot: self.snap.lock().unwrap().take().unwrap(),
+                frames: Box::new(IdleSub(Mutex::new(Some(rx)))),
+            })
+        }
+        fn attach(&self, id: &str) -> std::result::Result<TerminalAttachment, ClientError> {
+            self.attach_with_visibility(id, true)
+        }
+        fn call(
+            &self,
+            _: runner_core::protocol::Request,
+        ) -> std::result::Result<runner_core::protocol::Response, ClientError> {
+            Ok(runner_core::protocol::Response::terminal_metadata(Ok(
+                TerminalMetadata::default(),
+            )))
+        }
+        fn subscribe(&self) -> Box<dyn runner_core::protocol::EventSubscription> {
+            unreachable!()
+        }
+        fn input(&self, _: &str, _: &[u8]) -> std::result::Result<(), ClientError> {
+            Ok(())
+        }
+        fn resize(&self, _: &str, _: u64, _: u16, _: u16, _: u16, _: u16) {}
+    }
+    let mirror = TerminalMirror::attach(
+        DaemonClient::new(Arc::new(SingleSnapTransport {
+            snap: Mutex::new(Some(vt_snap)),
+        }) as Arc<dyn runner_core::protocol::Transport>),
+        "mirror-rep-title".into(),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let _v = mirror.view();
+    assert_eq!(
+        mirror.test_vt_title_and_stack(),
+        ("inner".to_owned(), vec![Some("outer".to_owned())]),
+        "mirror must preserve title stack across VT REP reload before pop"
+    );
+    mirror.test_feed(2, b"\x1b[2b\x1b[23;2t");
+    assert!(
+        mirror.visible_lines()[0].starts_with("ABZZ"),
+        "mirror REP must repeat 'Z': {:?}",
+        mirror.visible_lines()[0]
+    );
+    assert_eq!(
+        mirror.test_vt_title_and_stack(),
+        ("outer".to_owned(), Vec::new()),
+        "mirror CSI 23;2 t must pop preserved title stack after VT REP reload"
+    );
+    drop((_v, mirror));
+
+    // 3. `replay::Terminal::from_snapshot` accepts streamed local GhosttyBinary snapshots
+    //    (both explicit SnapshotStream and a >4 MiB spilled snapshot with graphics).
+    let raw_bin = model.snapshot(1);
+    assert_eq!(raw_bin.format, SnapshotFormat::GhosttyBinary);
+    let streamed_small = TerminalSnapshot {
+        stream: Some(
+            runner_core::protocol::terminal::SnapshotStream::from_reader(std::io::Cursor::new(
+                raw_bin.bytes.clone(),
+            )),
+        ),
+        bytes: Vec::new(),
+        ..raw_bin
+    };
+    let from_small_stream = crate::replay::Terminal::from_snapshot(&streamed_small).unwrap();
+    assert_eq!(
+        from_small_stream.title_stack(),
+        vec![Some("outer".to_owned())]
+    );
+    assert!(from_small_stream.visible_lines()[0].starts_with("AB"));
+
+    // Real spilled >4 MiB snapshot containing a 5 MiB Kitty image.
+    let big_pixels = vec![0x5Au8; 1024 * 1280 * 4]; // 5 MiB RGBA
+    let big_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(big_file.path(), &big_pixels).unwrap();
+    let path_b64 = STANDARD.encode(big_file.path().to_string_lossy().as_bytes());
+    let big_cmd = format!("\x1b_Ga=T,i=99,t=f,f=32,s=1024,v=1280,C=1,q=2;{path_b64}\x1b\\");
+    let items = model.scan_output_for_graphics(big_cmd.as_bytes()).unwrap();
+    model.feed_graphics_items(2, items);
+    let spilled = model.snapshot(2);
+    assert!(
+        spilled.bytes.is_empty() && spilled.stream.is_some(),
+        "5 MiB snapshot must spill into SnapshotStream"
+    );
+    let from_spilled = crate::replay::Terminal::from_snapshot(&spilled).unwrap();
+    assert_eq!(from_spilled.title_stack(), vec![Some("outer".to_owned())]);
+    assert!(from_spilled.visible_lines()[0].starts_with("AB"));
+}
+
+#[test]
+fn alt_screen_clear_and_exit_retires_handoffs_and_isolates_successor_models() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+
+    struct NoopHost;
+    impl TerminalHost for NoopHost {
+        fn write_input(&self, _: &str, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn write_reply(&self, _: &str, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn report_input_state(&self, _: &str, _: InputObservation) {}
+        fn set_live_title(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn resize(&self, _: &str, _: u16, _: u16) -> Result<()> {
+            Ok(())
+        }
+        fn is_local_host(&self, _: &str) -> bool {
+            true
+        }
+        fn clipboard_store(&self, _: &str, _: ClipboardTarget, _: &str) {}
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        crate::kitty::RelayStore::with_grace_period(
+            tmp.path().join("kitty-relay"),
+            Duration::from_millis(20),
+        )
+        .unwrap(),
+    );
+    let list_raw_files = || -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(store.dir())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("raw"))
+            .collect()
+    };
+
+    // 1. Model 1 enters alternate screen, uploads image 1, then clears alternate screen AND exits
+    //    alternate screen in a single plain PTY write (`CSI 2 J` + `CSI ? 1049 l`).
+    //    The alternate-screen handoff file must retire while Model 1 stays live on primary.
+    let m1 = TerminalModel::new(
+        Arc::new(NoopHost),
+        "shared-session-id".into(),
+        40,
+        12,
+        ModelOptions {
+            relay_store: Some(Arc::clone(&store)),
+            ..ModelOptions::default()
+        },
+    )
+    .unwrap();
+    let px = STANDARD.encode([255u8, 0, 0, 255]);
+    let enter_and_upload = format!("\x1b[?1049h\x1b_Ga=T,i=1,f=32,s=1,v=1,q=2;{px}\x1b\\");
+    let items = m1
+        .scan_output_for_graphics(enter_and_upload.as_bytes())
+        .unwrap();
+    let (_, frames) = m1.feed_graphics_items(1, items);
+    assert!(!frames.is_empty());
+    let alt_files = list_raw_files();
+    assert_eq!(alt_files.len(), 1, "expected one alt-screen handoff file");
+    let alt_file = alt_files[0].clone();
+
+    // Clear alternate screen and leave it in one plain burst (fast path `feed_output`).
+    assert!(m1.scan_output_for_graphics(b"\x1b[2J\x1b[?1049l").is_none());
+    m1.feed_output(10, b"\x1b[2J\x1b[?1049l");
+    assert!(
+        wait_until(Duration::from_secs(2), || !alt_file.exists()),
+        "alt-screen handoff file must retire after CSI 2 J + CSI ? 1049 l while session stays live"
+    );
+
+    // 2. Install successor Model 2 with the exact same public session ID BEFORE Model 1 shuts down.
+    //    Retiring Model 1 must not delete Model 2's active handoff file.
+    let m2 = TerminalModel::new(
+        Arc::new(NoopHost),
+        "shared-session-id".into(),
+        40,
+        12,
+        ModelOptions {
+            relay_store: Some(Arc::clone(&store)),
+            ..ModelOptions::default()
+        },
+    )
+    .unwrap();
+    let px2 = STANDARD.encode([0u8, 255, 0, 255]);
+    let upload2 = format!("\x1b_Ga=T,i=2,f=32,s=1,v=1,q=2;{px2}\x1b\\");
+    let items2 = m2.scan_output_for_graphics(upload2.as_bytes()).unwrap();
+    let (_, frames2) = m2.feed_graphics_items(1, items2);
+    assert!(!frames2.is_empty());
+    let m2_files = list_raw_files();
+    assert_eq!(m2_files.len(), 1, "expected successor handoff file");
+    let m2_file = m2_files[0].clone();
+
+    // Shut down Model 1 and join its worker threads; Model 2's file must remain intact & readable.
+    let m1_workers = m1.stop_workers();
+    for worker in m1_workers {
+        let _ = worker.join();
+    }
+    drop(m1);
+    assert!(
+        m2_file.exists(),
+        "retiring old model must not remove successor model's handoff file"
+    );
+    assert_eq!(std::fs::read(&m2_file).unwrap(), vec![0u8, 255, 0, 255]);
+
+    // Shutting down Model 2 cleans up its own handoff file immediately.
+    let m2_workers = m2.stop_workers();
+    for worker in m2_workers {
+        let _ = worker.join();
+    }
+    drop(m2);
+    assert!(
+        !m2_file.exists(),
+        "successor model shutdown must clean up its own handoff file"
+    );
 }

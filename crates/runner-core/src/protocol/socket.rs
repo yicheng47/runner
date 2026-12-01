@@ -176,6 +176,7 @@ struct PendingAttach {
 #[derive(Default)]
 struct FrameState {
     frames: VecDeque<TerminalFrame>,
+    bytes: usize,
     closed: bool,
     output: Vec<u8>,
     sink: Option<Arc<dyn Fn(Option<TerminalFrame>) -> bool + Send + Sync>>,
@@ -186,6 +187,12 @@ struct Frames {
     ready: Condvar,
 }
 impl Frames {
+    fn frame_bytes(frame: &TerminalFrame) -> usize {
+        match frame {
+            TerminalFrame::Output { bytes, .. } => bytes.len(),
+            TerminalFrame::Resized { .. } | TerminalFrame::Resync => 0,
+        }
+    }
     fn push(&self, frame: TerminalFrame) {
         let sink = {
             let mut state = self.state.lock().unwrap();
@@ -195,12 +202,17 @@ impl Frames {
             if let Some(sink) = state.sink.clone() {
                 Some(sink)
             } else {
-                if state.frames.len() == TERMINAL_QUEUE_CAPACITY {
+                let size = Self::frame_bytes(&frame);
+                if state.frames.len() == TERMINAL_QUEUE_CAPACITY
+                    || state.bytes.saturating_add(size) > TERMINAL_QUEUE_MAX_BYTES
+                {
                     state.frames.clear();
+                    state.bytes = 0;
                     state.output.clear();
                     state.frames.push_back(TerminalFrame::Resync);
                     state.closed = true;
                 } else {
+                    state.bytes += size;
                     state.frames.push_back(frame);
                 }
                 self.ready.notify_all();
@@ -238,6 +250,7 @@ impl Drop for Subscription {
         self.queue.close();
         if let Some(owner) = self.owner.upgrade() {
             owner.frames.lock().unwrap().remove(&self.id);
+            owner.snapshot_streams.lock().unwrap().remove(&self.id);
             let _ = owner.send(wire::numbered(wire::DETACH, self.id));
         }
     }
@@ -251,6 +264,7 @@ impl TerminalSubscription for Subscription {
         let mut state = self.queue.state.lock().unwrap();
         loop {
             if let Some(frame) = state.frames.pop_front() {
+                state.bytes = state.bytes.saturating_sub(Frames::frame_bytes(&frame));
                 return Ok(frame);
             }
             if state.closed {
@@ -263,6 +277,7 @@ impl TerminalSubscription for Subscription {
         let sink: Arc<dyn Fn(Option<TerminalFrame>) -> bool + Send + Sync> = Arc::from(sink);
         let mut state = self.queue.state.lock().unwrap();
         while let Some(frame) = state.frames.pop_front() {
+            state.bytes = state.bytes.saturating_sub(Frames::frame_bytes(&frame));
             if !sink(Some(frame)) {
                 state.closed = true;
                 return true;
@@ -283,6 +298,9 @@ pub struct SocketTransport {
     one_way: Mutex<()>,
     pending: Mutex<HashMap<u64, mpsc::Sender<Result<Response, ClientError>>>>,
     attaching: Mutex<HashMap<u64, PendingAttach>>,
+    snapshot_streams: Mutex<HashMap<u64, SnapshotStreamSink>>,
+    #[cfg(test)]
+    snapshot_stream_limits: Mutex<(usize, usize)>,
     frames: Mutex<HashMap<u64, Weak<Frames>>>,
     events: tokio::sync::broadcast::Sender<wire::Event>,
     launch_resume_report: Mutex<Option<AutoResumeReport>>,
@@ -351,6 +369,12 @@ impl SocketTransport {
             one_way: Mutex::default(),
             pending: Mutex::default(),
             attaching: Mutex::default(),
+            snapshot_streams: Mutex::default(),
+            #[cfg(test)]
+            snapshot_stream_limits: Mutex::new((
+                SNAPSHOT_STREAM_RAM_LIMIT,
+                SNAPSHOT_STREAM_MAX_STAGED_BYTES,
+            )),
             frames: Mutex::default(),
             events,
             launch_resume_report: Mutex::default(),
@@ -492,6 +516,9 @@ impl SocketTransport {
         for (_, pending) in self.attaching.lock().unwrap().drain() {
             let _ = pending.done.send(Err(ClientError::msg(reason)));
         }
+        for (_, sink) in self.snapshot_streams.lock().unwrap().drain() {
+            sink.fail(reason);
+        }
         for (_, queue) in self.frames.lock().unwrap().drain() {
             if let Some(queue) = queue.upgrade() {
                 queue.close();
@@ -542,6 +569,26 @@ impl SocketTransport {
                         .send(Err(ClientError::msg(String::from_utf8_lossy(binary.0))));
                 }
             }
+            wire::SNAPSHOT_ERROR => {
+                let mut binary = Binary(&frame.payload);
+                let id = binary.u64()?;
+                let message = String::from_utf8_lossy(binary.0).into_owned();
+                if let Some(sink) = self.snapshot_streams.lock().unwrap().remove(&id) {
+                    sink.fail(message.clone());
+                }
+                if let Some(pending) = self.attaching.lock().unwrap().remove(&id) {
+                    let _ = pending.done.send(Err(ClientError::msg(message)));
+                }
+                if let Some(queue) = self
+                    .frames
+                    .lock()
+                    .unwrap()
+                    .remove(&id)
+                    .and_then(|weak| weak.upgrade())
+                {
+                    queue.close();
+                }
+            }
             wire::SNAPSHOT => {
                 let mut binary = Binary(&frame.payload);
                 let id = binary.u64()?;
@@ -566,10 +613,47 @@ impl SocketTransport {
                 };
                 let cols = binary.u16()?;
                 let rows = binary.u16()?;
+                let cell_width = binary.u16()?;
+                let cell_height = binary.u16()?;
                 let unfinished_len = binary.u64()? as usize;
                 let preceding_char = char::from_u32(binary.u32()?);
-                let controller = serde_json::from_slice(binary.0)?;
-                if let Some(pending) = self.attaching.lock().unwrap().get_mut(&id) {
+                let meta: wire::SnapshotHeaderMeta = serde_json::from_slice(binary.0)?;
+                let mut attaching = self.attaching.lock().unwrap();
+                if format == crate::protocol::terminal::SnapshotFormat::GhosttyBinary
+                    && !unavailable
+                {
+                    if let Some(pending) = attaching.remove(&id) {
+                        pending.subscriber.store(subscriber, Ordering::Relaxed);
+                        #[cfg(test)]
+                        let (ram_limit, max_staged_bytes) =
+                            *self.snapshot_stream_limits.lock().unwrap();
+                        #[cfg(test)]
+                        let (sink, stream) = SnapshotStream::staged(ram_limit, max_staged_bytes);
+                        #[cfg(not(test))]
+                        let (sink, stream) = SnapshotStream::new_staged();
+                        self.snapshot_streams.lock().unwrap().insert(id, sink);
+                        self.frames
+                            .lock()
+                            .unwrap()
+                            .insert(id, Arc::downgrade(&pending.queue));
+                        let _ = pending.done.send(Ok(TerminalSnapshot {
+                            seq,
+                            activity,
+                            format,
+                            unavailable,
+                            cols,
+                            rows,
+                            cell_width,
+                            cell_height,
+                            title_stack: meta.title_stack,
+                            bytes: Vec::new(),
+                            stream: Some(stream),
+                            unfinished_len,
+                            preceding_char,
+                            controller: meta.controller,
+                        }));
+                    }
+                } else if let Some(pending) = attaching.get_mut(&id) {
                     pending.subscriber.store(subscriber, Ordering::Relaxed);
                     pending.snapshot = Some(TerminalSnapshot {
                         seq,
@@ -578,10 +662,14 @@ impl SocketTransport {
                         unavailable,
                         cols,
                         rows,
+                        cell_width,
+                        cell_height,
+                        title_stack: meta.title_stack,
                         bytes: Vec::new(),
+                        stream: None,
                         unfinished_len,
                         preceding_char,
-                        controller,
+                        controller: meta.controller,
                     });
                 }
             }
@@ -589,30 +677,61 @@ impl SocketTransport {
                 let mut binary = Binary(&frame.payload);
                 let id = binary.u64()?;
                 let last = binary.take(1)?[0] != 0;
-                let mut attaching = self.attaching.lock().unwrap();
-                if let Some(pending) = attaching.get_mut(&id) {
-                    let snapshot = pending
-                        .snapshot
-                        .as_mut()
-                        .ok_or_else(|| wire::invalid("snapshot without header"))?;
-                    if snapshot.bytes.len() + binary.0.len() > wire::MAX_FRAME {
-                        return Err(wire::invalid("snapshot too large"));
+                let streamed = {
+                    let mut streams = self.snapshot_streams.lock().unwrap();
+                    if let Some(sink) = streams.get(&id) {
+                        let send_ok = if binary.0.is_empty() {
+                            true
+                        } else {
+                            sink.push(binary.0.to_vec())
+                        };
+                        if last && send_ok {
+                            sink.finish();
+                            streams.remove(&id);
+                        } else if !send_ok {
+                            streams.remove(&id);
+                        }
+                        true
+                    } else {
+                        false
                     }
-                    snapshot.bytes.extend_from_slice(binary.0);
-                    if last {
-                        let pending = attaching.remove(&id).unwrap();
-                        self.frames
-                            .lock()
-                            .unwrap()
-                            .insert(id, Arc::downgrade(&pending.queue));
-                        let _ = pending.done.send(Ok(pending.snapshot.unwrap()));
+                };
+                if !streamed {
+                    let mut attaching = self.attaching.lock().unwrap();
+                    if let Some(pending) = attaching.get_mut(&id) {
+                        let snapshot = pending
+                            .snapshot
+                            .as_mut()
+                            .ok_or_else(|| wire::invalid("snapshot without header"))?;
+                        snapshot.bytes.extend_from_slice(binary.0);
+                        if last {
+                            let pending = attaching.remove(&id).unwrap();
+                            self.frames
+                                .lock()
+                                .unwrap()
+                                .insert(id, Arc::downgrade(&pending.queue));
+                            let _ = pending.done.send(Ok(pending.snapshot.unwrap()));
+                        }
                     }
                 }
             }
             wire::OUTPUT | wire::RESIZED | wire::RESYNC | wire::TERMINAL_CLOSED => {
                 let mut binary = Binary(&frame.payload);
                 let id = binary.u64()?;
-                let queue = self.frames.lock().unwrap().get(&id).and_then(Weak::upgrade);
+                if frame.kind == wire::TERMINAL_CLOSED {
+                    if let Some(sink) = self.snapshot_streams.lock().unwrap().remove(&id) {
+                        sink.fail("terminal connection closed");
+                    }
+                }
+                let queue = if frame.kind == wire::TERMINAL_CLOSED {
+                    self.frames
+                        .lock()
+                        .unwrap()
+                        .remove(&id)
+                        .and_then(|weak| weak.upgrade())
+                } else {
+                    self.frames.lock().unwrap().get(&id).and_then(Weak::upgrade)
+                };
                 if let Some(queue) = queue {
                     match frame.kind {
                         wire::OUTPUT => {
@@ -627,7 +746,10 @@ impl SocketTransport {
                                 if last {
                                     let bytes = std::mem::take(&mut state.output);
                                     drop(state);
-                                    queue.push(TerminalFrame::Output { seq, bytes });
+                                    queue.push(TerminalFrame::Output {
+                                        seq,
+                                        bytes: bytes.into(),
+                                    });
                                 }
                             }
                         }
@@ -636,6 +758,8 @@ impl SocketTransport {
                                 seq: binary.u64()?,
                                 cols: binary.u16()?,
                                 rows: binary.u16()?,
+                                cell_width: binary.u16()?,
+                                cell_height: binary.u16()?,
                                 controller: serde_json::from_slice(binary.0)?,
                             });
                         }
@@ -692,13 +816,20 @@ impl Transport for SocketTransport {
         *self.observer.lock().unwrap() = Some(observer);
     }
     fn attach(&self, session_id: &str) -> Result<TerminalAttachment, ClientError> {
-        self.attach_terminal(session_id, None)
+        self.attach_terminal(session_id, None, true)
+    }
+    fn attach_with_visibility(
+        &self,
+        session_id: &str,
+        visible: bool,
+    ) -> Result<TerminalAttachment, ClientError> {
+        self.attach_terminal(session_id, None, visible)
     }
     fn attach_remote(
         &self,
         config: crate::remote::RemoteTerminal,
     ) -> Result<TerminalAttachment, ClientError> {
-        self.attach_terminal(&config.address(), Some(&config))
+        self.attach_terminal(&config.address(), Some(&config), true)
     }
     fn input(&self, session_id: &str, bytes: &[u8]) -> Result<(), ClientError> {
         let _ordered = self.one_way.lock().unwrap();
@@ -713,12 +844,22 @@ impl Transport for SocketTransport {
         }
         Ok(())
     }
-    fn resize(&self, session_id: &str, subscriber: u64, cols: u16, rows: u16) {
+    fn resize(
+        &self,
+        session_id: &str,
+        subscriber: u64,
+        cols: u16,
+        rows: u16,
+        cell_width: u16,
+        cell_height: u16,
+    ) {
         let _ordered = self.one_way.lock().unwrap();
         if let Ok(mut payload) = wire::session_payload(session_id) {
             payload.extend_from_slice(&subscriber.to_le_bytes());
             payload.extend_from_slice(&cols.to_le_bytes());
             payload.extend_from_slice(&rows.to_le_bytes());
+            payload.extend_from_slice(&cell_width.to_le_bytes());
+            payload.extend_from_slice(&cell_height.to_le_bytes());
             if let Err(error) = self.send(Frame {
                 kind: wire::RESIZE,
                 payload,
@@ -729,12 +870,24 @@ impl Transport for SocketTransport {
             }
         }
     }
+    fn set_visibility(&self, session_id: &str, subscriber: u64, visible: bool) {
+        let _ordered = self.one_way.lock().unwrap();
+        if let Ok(mut payload) = wire::session_payload(session_id) {
+            payload.extend_from_slice(&subscriber.to_le_bytes());
+            payload.push(u8::from(visible));
+            let _ = self.send(Frame {
+                kind: wire::SET_VISIBILITY,
+                payload,
+            });
+        }
+    }
 }
 impl SocketTransport {
     fn attach_terminal(
         &self,
         session_id: &str,
         config: Option<&crate::remote::RemoteTerminal>,
+        visible: bool,
     ) -> Result<TerminalAttachment, ClientError> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (done, result) = mpsc::channel();
@@ -759,6 +912,8 @@ impl SocketTransport {
                     ClientError::msg("Could not encode remote terminal configuration")
                 })?,
             );
+        } else if !visible {
+            frame.payload.push(0);
         }
         let snapshot = self.send(frame).and_then(|()| {
             result
@@ -781,6 +936,8 @@ impl SocketTransport {
                 }),
             }),
             Err(error) => {
+                self.snapshot_streams.lock().unwrap().remove(&id);
+                self.frames.lock().unwrap().remove(&id);
                 let _ = self.send(wire::numbered(wire::DETACH, id));
                 Err(error)
             }
@@ -1060,11 +1217,39 @@ mod tests {
         for seq in 0..=TERMINAL_QUEUE_CAPACITY as u64 {
             queue.push(TerminalFrame::Output {
                 seq,
-                bytes: vec![42],
+                bytes: vec![42].into(),
             });
         }
         let mut state = queue.state.lock().unwrap();
         assert!(state.closed);
+        assert_eq!(state.frames.len(), 1);
+        assert!(matches!(
+            state.frames.pop_front(),
+            Some(TerminalFrame::Resync)
+        ));
+    }
+
+    #[test]
+    fn client_terminal_byte_overflow_requests_resync() {
+        let queue = Frames::default();
+        // 3 * 44 MiB = 132 MiB > 128 MiB cap, well below 64 frames.
+        let chunk = 44 * 1024 * 1024;
+        queue.push(TerminalFrame::Output {
+            seq: 1,
+            bytes: vec![0; chunk].into(),
+        });
+        queue.push(TerminalFrame::Output {
+            seq: 2,
+            bytes: vec![0; chunk].into(),
+        });
+        assert!(!queue.state.lock().unwrap().closed);
+        queue.push(TerminalFrame::Output {
+            seq: 3,
+            bytes: vec![0; chunk].into(),
+        });
+        let mut state = queue.state.lock().unwrap();
+        assert!(state.closed);
+        assert_eq!(state.bytes, 0);
         assert_eq!(state.frames.len(), 1);
         assert!(matches!(
             state.frames.pop_front(),
@@ -1101,11 +1286,15 @@ mod tests {
                 unavailable,
                 cols: 100,
                 rows: 32,
+                cell_width: 18,
+                cell_height: 36,
+                title_stack: vec![Some("first".into()), None, Some("top".into())],
                 bytes: if unavailable {
                     Vec::new()
                 } else {
                     b"hello".to_vec()
                 },
+                stream: None,
                 unfinished_len: 0,
                 preceding_char: Some('o'),
                 activity,
@@ -1149,14 +1338,20 @@ mod tests {
                 },
             )
             .unwrap();
-            let attachment = socket.attach("session-1").unwrap();
+            let mut attachment = socket.attach("session-1").unwrap();
             assert_eq!(attachment.subscriber_id, 9);
             assert_eq!(attachment.snapshot.unavailable, unavailable);
             assert_eq!(attachment.snapshot.seq, expected.seq);
             assert_eq!(attachment.snapshot.format, expected.format);
             assert_eq!(attachment.snapshot.cols, expected.cols);
             assert_eq!(attachment.snapshot.rows, expected.rows);
-            assert_eq!(attachment.snapshot.bytes, expected.bytes);
+            assert_eq!(attachment.snapshot.cell_width, expected.cell_width);
+            assert_eq!(attachment.snapshot.cell_height, expected.cell_height);
+            assert_eq!(attachment.snapshot.title_stack, expected.title_stack);
+            assert_eq!(
+                attachment.snapshot.collect_bytes().unwrap(),
+                expected.bytes.as_slice()
+            );
             assert_eq!(attachment.snapshot.unfinished_len, expected.unfinished_len);
             assert_eq!(attachment.snapshot.preceding_char, expected.preceding_char);
             assert_eq!(attachment.snapshot.activity, expected.activity);
@@ -1165,6 +1360,93 @@ mod tests {
             drop(socket);
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn binary_snapshot_streams_past_max_frame_without_truncating() {
+        use std::io::Read as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let endpoint = IpcEndpoint(root.path().join("runnerd.sock"));
+        let listener = std::os::unix::net::UnixListener::bind(&endpoint.0).unwrap();
+        let total_bytes: usize = wire::MAX_FRAME + 2 * 1024 * 1024;
+        let chunk_size = wire::TERMINAL_CHUNK - 17;
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert_eq!(Frame::read(&mut stream).unwrap().kind, wire::HELLO);
+            Frame::json(
+                wire::WELCOME,
+                &wire::Welcome {
+                    exe_sha256: "hash".into(),
+                    pid: 1,
+                    started_at: "now".into(),
+                    app_clients: 0,
+                },
+            )
+            .unwrap()
+            .write(&mut stream)
+            .unwrap();
+            let attach = Frame::read(&mut stream).unwrap();
+            assert_eq!(attach.kind, wire::ATTACH);
+            let mut binary = wire::Binary(&attach.payload);
+            let id = binary.u64().unwrap();
+            assert_eq!(binary.string().unwrap(), "big-session");
+            let header = TerminalSnapshot {
+                seq: 1,
+                activity: None,
+                format: crate::protocol::terminal::SnapshotFormat::GhosttyBinary,
+                unavailable: false,
+                cols: 80,
+                rows: 24,
+                cell_width: 16,
+                cell_height: 32,
+                controller: crate::protocol::terminal::TerminalController::Desktop,
+                title_stack: vec![Some("big".into())],
+                bytes: Vec::new(),
+                stream: None,
+                unfinished_len: 0,
+                preceding_char: None,
+            };
+            wire::snapshot_header(id, 42, &header)
+                .write(&mut stream)
+                .unwrap();
+            let chunk_buf = vec![0x5Au8; chunk_size];
+            let mut sent = 0usize;
+            while sent < total_bytes {
+                let n = (total_bytes - sent).min(chunk_size);
+                sent += n;
+                let mut data = wire::numbered(wire::SNAPSHOT_DATA, id);
+                data.payload.push(u8::from(sent == total_bytes));
+                data.payload.extend_from_slice(&chunk_buf[..n]);
+                data.write(&mut stream).unwrap();
+            }
+            let _ = Frame::read(&mut stream);
+        });
+        let socket = SocketTransport::connect(
+            &endpoint,
+            wire::Hello {
+                exe_sha256: "hash".into(),
+                client: "test".into(),
+            },
+        )
+        .unwrap();
+        let mut attachment = socket.attach("big-session").unwrap();
+        assert_eq!(attachment.snapshot.title_stack, vec![Some("big".into())]);
+        let mut reader = attachment.snapshot.take_reader();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut read_total = 0usize;
+        loop {
+            let n = reader.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            assert!(buf[..n].iter().all(|&b| b == 0x5A));
+            read_total += n;
+        }
+        assert_eq!(read_total, total_bytes);
+        drop(attachment);
+        drop(socket);
+        server.join().unwrap();
     }
 }
 
@@ -1240,6 +1522,316 @@ mod deadline_tests {
     }
 }
 
+#[cfg(all(test, unix))]
+mod snapshot_stream_tests {
+    use super::*;
+
+    #[test]
+    fn streamed_snapshot_error_propagates_and_disposes_sender_without_hanging() {
+        use std::io::Read as _;
+        let root = tempfile::tempdir().unwrap();
+        let endpoint = IpcEndpoint(root.path().join("runnerd.sock"));
+        let listener = std::os::unix::net::UnixListener::bind(&endpoint.0).unwrap();
+        let (close, closing) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert_eq!(Frame::read(&mut stream).unwrap().kind, wire::HELLO);
+            Frame::json(
+                wire::WELCOME,
+                &wire::Welcome {
+                    exe_sha256: "hash".into(),
+                    pid: 1,
+                    started_at: "now".into(),
+                    app_clients: 0,
+                },
+            )
+            .unwrap()
+            .write(&mut stream)
+            .unwrap();
+
+            let attach = Frame::read(&mut stream).unwrap();
+            assert_eq!(attach.kind, wire::ATTACH);
+            let mut bin = Binary(&attach.payload);
+            let attach_id = bin.u64().unwrap();
+
+            // Send SNAPSHOT header (GhosttyBinary), 1 non-final chunk, then SNAPSHOT_ERROR.
+            let snap = TerminalSnapshot {
+                seq: 1,
+                format: SnapshotFormat::GhosttyBinary,
+                cols: 80,
+                rows: 24,
+                ..Default::default()
+            };
+            wire::snapshot_header(attach_id, 1, &snap)
+                .write(&mut stream)
+                .unwrap();
+            let mut chunk = wire::numbered(wire::SNAPSHOT_DATA, attach_id);
+            chunk.payload.push(0);
+            chunk.payload.extend_from_slice(b"partial-snapshot-prefix");
+            chunk.write(&mut stream).unwrap();
+
+            let mut err = wire::numbered(wire::SNAPSHOT_ERROR, attach_id);
+            err.payload
+                .extend_from_slice(b"injected mid-stream read error");
+            err.write(&mut stream).unwrap();
+
+            // Shared connection stays healthy for a subsequent RPC.
+            let call_frame = loop {
+                let frame = Frame::read(&mut stream).unwrap();
+                if frame.kind == wire::DETACH {
+                    continue;
+                }
+                break frame;
+            };
+            assert_eq!(call_frame.kind, wire::REQUEST);
+            let call: wire::Call = call_frame.decode().unwrap();
+            Frame::json(
+                wire::RESPONSE,
+                &wire::Reply {
+                    id: call.id,
+                    response: Response::app_version(Ok("healthy".into())),
+                },
+            )
+            .unwrap()
+            .write(&mut stream)
+            .unwrap();
+            let _ = closing.recv_timeout(REQUEST_TIMEOUT);
+        });
+
+        let socket = SocketTransport::connect(
+            &endpoint,
+            wire::Hello {
+                exe_sha256: "hash".into(),
+                client: "test".into(),
+            },
+        )
+        .unwrap();
+        let mut attached = socket.attach("sess-err").unwrap();
+        let mut reader = attached.snapshot.take_reader();
+        let mut buf = Vec::new();
+        let read_err = reader
+            .read_to_end(&mut buf)
+            .expect_err("mid-stream SNAPSHOT_ERROR must fail reader instead of hanging");
+        assert!(
+            read_err
+                .to_string()
+                .contains("injected mid-stream read error"),
+            "unexpected error: {read_err}"
+        );
+        assert!(
+            socket.snapshot_streams.lock().unwrap().is_empty(),
+            "SNAPSHOT_ERROR must dispose of snapshot stream sink"
+        );
+        assert!(
+            attached.frames.recv().is_err(),
+            "SNAPSHOT_ERROR must close the attachment frame queue"
+        );
+
+        let reply = socket.call(Request::app_version {}).unwrap();
+        match reply {
+            Response::app_version(Ok(ver)) => assert_eq!(ver, "healthy"),
+            other => panic!("unexpected response: {other:?}"),
+        }
+        let _ = close.send(());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn stalled_snapshot_decoder_bounds_staging_without_blocking_shared_connection() {
+        use std::io::Read as _;
+        let root = tempfile::tempdir().unwrap();
+        let endpoint = IpcEndpoint(root.path().join("runnerd.sock"));
+        let listener = std::os::unix::net::UnixListener::bind(&endpoint.0).unwrap();
+        let (push_overflow_tx, push_overflow_rx) = mpsc::channel::<()>();
+        let (overflow_sent_tx, overflow_sent_rx) = mpsc::channel::<()>();
+        let (close_tx, close_rx) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert_eq!(Frame::read(&mut stream).unwrap().kind, wire::HELLO);
+            Frame::json(
+                wire::WELCOME,
+                &wire::Welcome {
+                    exe_sha256: "hash".into(),
+                    pid: 1,
+                    started_at: "now".into(),
+                    app_clients: 0,
+                },
+            )
+            .unwrap()
+            .write(&mut stream)
+            .unwrap();
+
+            // 1. Attach A (stalled decoder): send header + 32 KiB (> 16 KiB RAM limit, <= 64 KiB cap).
+            let attach_a = Frame::read(&mut stream).unwrap();
+            assert_eq!(attach_a.kind, wire::ATTACH);
+            let id_a = Binary(&attach_a.payload).u64().unwrap();
+            let snap_a = TerminalSnapshot {
+                seq: 1,
+                format: SnapshotFormat::GhosttyBinary,
+                cols: 80,
+                rows: 24,
+                ..Default::default()
+            };
+            wire::snapshot_header(id_a, 1, &snap_a)
+                .write(&mut stream)
+                .unwrap();
+            let chunk_16k = vec![0xAB; 16 * 1024];
+            for _ in 0..2 {
+                let mut f = wire::numbered(wire::SNAPSHOT_DATA, id_a);
+                f.payload.push(0);
+                f.payload.extend_from_slice(&chunk_16k);
+                f.write(&mut stream).unwrap();
+            }
+
+            // 2. While A is completely stalled, handle RPC + Attach B on the SAME connection.
+            let rpc1 = Frame::read(&mut stream).unwrap();
+            assert_eq!(rpc1.kind, wire::REQUEST);
+            let call1: wire::Call = rpc1.decode().unwrap();
+            Frame::json(
+                wire::RESPONSE,
+                &wire::Reply {
+                    id: call1.id,
+                    response: Response::app_version(Ok("rpc-ok".into())),
+                },
+            )
+            .unwrap()
+            .write(&mut stream)
+            .unwrap();
+
+            let attach_b = Frame::read(&mut stream).unwrap();
+            assert_eq!(attach_b.kind, wire::ATTACH);
+            let id_b = Binary(&attach_b.payload).u64().unwrap();
+            let snap_b = TerminalSnapshot {
+                seq: 2,
+                format: SnapshotFormat::GhosttyBinary,
+                cols: 80,
+                rows: 24,
+                ..Default::default()
+            };
+            wire::snapshot_header(id_b, 2, &snap_b)
+                .write(&mut stream)
+                .unwrap();
+            let mut b_data = wire::numbered(wire::SNAPSHOT_DATA, id_b);
+            b_data.payload.push(1);
+            b_data.payload.extend_from_slice(b"snap-b-body");
+            b_data.write(&mut stream).unwrap();
+            let mut b_out = wire::numbered(wire::OUTPUT, id_b);
+            b_out.payload.extend_from_slice(&3u64.to_le_bytes());
+            b_out.payload.push(1);
+            b_out.payload.extend_from_slice(b"live-b");
+            b_out.write(&mut stream).unwrap();
+
+            // 3. Push A past its 64 KiB max_staged_bytes cap and finish with a second RPC.
+            push_overflow_rx.recv_timeout(REQUEST_TIMEOUT).unwrap();
+            for _ in 0..3 {
+                let mut f = wire::numbered(wire::SNAPSHOT_DATA, id_a);
+                f.payload.push(0);
+                f.payload.extend_from_slice(&chunk_16k);
+                f.write(&mut stream).unwrap();
+            }
+            let _ = overflow_sent_tx.send(());
+
+            let rpc2 = loop {
+                let frame = Frame::read(&mut stream).unwrap();
+                if frame.kind == wire::DETACH {
+                    continue;
+                }
+                break frame;
+            };
+            assert_eq!(rpc2.kind, wire::REQUEST);
+            let call2: wire::Call = rpc2.decode().unwrap();
+            Frame::json(
+                wire::RESPONSE,
+                &wire::Reply {
+                    id: call2.id,
+                    response: Response::app_version(Ok("post-overflow-ok".into())),
+                },
+            )
+            .unwrap()
+            .write(&mut stream)
+            .unwrap();
+            let _ = close_rx.recv_timeout(REQUEST_TIMEOUT);
+        });
+
+        let socket = SocketTransport::connect(
+            &endpoint,
+            wire::Hello {
+                exe_sha256: "hash".into(),
+                client: "test".into(),
+            },
+        )
+        .unwrap();
+        // Configure tight per-attach staging limits: 16 KiB RAM, 64 KiB total staged.
+        *socket.snapshot_stream_limits.lock().unwrap() = (16 * 1024, 64 * 1024);
+
+        // Attach A and deliberately stall (do not read from A's snapshot stream yet).
+        let mut attach_a = socket.attach("sess-a").unwrap();
+
+        // Shared RPC completes without blocking even though A is stalled past its RAM limit.
+        match socket.call(Request::app_version {}).unwrap() {
+            Response::app_version(Ok(v)) => assert_eq!(v, "rpc-ok"),
+            other => panic!("unexpected rpc1: {other:?}"),
+        }
+
+        // Verify A spilled out of RAM (mem_bytes == 0, spilled == 32 KiB).
+        {
+            let streams = socket.snapshot_streams.lock().unwrap();
+            assert_eq!(streams.len(), 1);
+            let sink_a = streams.values().next().unwrap();
+            assert_eq!(
+                sink_a.mem_bytes(),
+                0,
+                "stalled decoder must spill past ram_limit instead of growing RAM"
+            );
+            assert_eq!(sink_a.spilled_bytes(), 32 * 1024);
+        }
+
+        // Attach B on the SAME shared connection receives its snapshot & live output unimpeded.
+        let mut attach_b = socket.attach("sess-b").unwrap();
+        let mut b_body = Vec::new();
+        attach_b
+            .snapshot
+            .take_reader()
+            .read_to_end(&mut b_body)
+            .unwrap();
+        assert_eq!(b_body, b"snap-b-body");
+        match attach_b.frames.recv().unwrap() {
+            TerminalFrame::Output { seq, bytes } => {
+                assert_eq!(seq, 3);
+                assert_eq!(bytes.as_slice(), b"live-b");
+            }
+            _ => panic!("expected live output on attach B"),
+        }
+
+        // Overflow A past max_staged_bytes; A fails cleanly, sink is disposed, connection stays up.
+        push_overflow_tx.send(()).unwrap();
+        overflow_sent_rx.recv_timeout(REQUEST_TIMEOUT).unwrap();
+
+        match socket.call(Request::app_version {}).unwrap() {
+            Response::app_version(Ok(v)) => assert_eq!(v, "post-overflow-ok"),
+            other => panic!("unexpected rpc2: {other:?}"),
+        }
+        assert!(
+            socket.snapshot_streams.lock().unwrap().is_empty(),
+            "overflowing staging cap must dispose of snapshot stream sink"
+        );
+        let mut a_buf = Vec::new();
+        let a_err = attach_a
+            .snapshot
+            .take_reader()
+            .read_to_end(&mut a_buf)
+            .expect_err("stalled decoder past staging cap must receive an error");
+        assert!(
+            a_err.to_string().contains("staging limit exceeded"),
+            "unexpected overflow error: {a_err}"
+        );
+
+        drop((attach_a, attach_b));
+        let _ = close_tx.send(());
+        server.join().unwrap();
+    }
+}
+
 #[cfg(test)]
 mod remote_deadline_tests {
     use super::*;
@@ -1274,6 +1866,8 @@ mod remote_deadline_tests {
                 session: "session".into(),
                 cols: 80,
                 rows: 24,
+                cell_width: 0,
+                cell_height: 0,
             },
         ] {
             assert_eq!(

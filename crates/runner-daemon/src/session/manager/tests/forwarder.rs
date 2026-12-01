@@ -15,7 +15,7 @@ impl ForwarderCapture {
                 self.0
                     .lock()
                     .unwrap()
-                    .push(ForwardedEvent::Output(seq, bytes));
+                    .push(ForwardedEvent::Output(seq, bytes.to_vec()));
             }
         }
     }
@@ -25,7 +25,13 @@ impl ForwarderCapture {
             .lock()
             .unwrap()
             .subscribers
-            .push((1, Arc::clone(&self.1)));
+            .push(terminal::Subscriber {
+                id: 1,
+                queue: Arc::clone(&self.1),
+                companion: false,
+                visible: true,
+                graphics_skipped: false,
+            });
     }
 }
 

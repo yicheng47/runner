@@ -77,6 +77,31 @@ typedef enum GHOSTTY_ENUM_TYPED {
    * Output type: uint64_t *
    */
   GHOSTTY_KITTY_GRAPHICS_DATA_GENERATION = 2,
+
+  /**
+   * Populate a pre-allocated image iterator with the images stored on
+   * the active screen. Iterator data is only valid as long as the
+   * underlying terminal is not mutated.
+   *
+   * Output type: GhosttyKittyGraphicsImageIterator *
+   */
+  GHOSTTY_KITTY_GRAPHICS_DATA_IMAGE_ITERATOR = 3,
+
+  /**
+   * Total bytes of image and animation frame pixel data currently
+   * accounted against this screen's storage limit.
+   *
+   * Output type: size_t *
+   */
+  GHOSTTY_KITTY_GRAPHICS_DATA_TOTAL_BYTES = 4,
+
+  /**
+   * Whether a chunked image or animation frame load is currently in
+   * progress on this screen.
+   *
+   * Output type: bool *
+   */
+  GHOSTTY_KITTY_GRAPHICS_DATA_HAS_LOADING = 5,
   GHOSTTY_KITTY_GRAPHICS_DATA_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE,
 } GhosttyKittyGraphicsData;
 
@@ -393,6 +418,38 @@ typedef enum GHOSTTY_ENUM_TYPED {
    */
   GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_GENERATION = 9,
 
+  /**
+   * Monotonic stamp identifying the transmission that created or replaced
+   * this image. Unlike GENERATION, animation frame changes leave it
+   * unchanged.
+   *
+   * Output type: uint64_t *
+   */
+  GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_TRANSMISSION = 10,
+
+  /**
+   * Total number of animation frames, including the root frame (1 for a
+   * static image).
+   *
+   * Output type: uint32_t *
+   */
+  GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_FRAME_COUNT = 11,
+
+  /**
+   * 1-based protocol number of the currently displayed frame (1 for a
+   * static image or when displaying the root frame).
+   *
+   * Output type: uint32_t *
+   */
+  GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_CURRENT_FRAME = 12,
+
+  /**
+   * Number of placements currently referencing this image.
+   *
+   * Output type: uint32_t *
+   */
+  GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PLACEMENT_COUNT = 13,
+
   GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE,
 } GhosttyKittyGraphicsImageData;
 
@@ -482,6 +539,29 @@ GHOSTTY_API GhosttyResult ghostty_kitty_graphics_get(
     void* out);
 
 /**
+ * Get the Kitty graphics storage handle for either the primary (`alternate ==
+ * false`) or alternate (`alternate == true`) screen of `terminal` without
+ * switching screens or mutating terminal state.
+ *
+ * Returns GHOSTTY_NO_VALUE if the requested screen is not currently allocated
+ * (for example, an inactive alternate screen that has not been entered or has
+ * been torn down).
+ *
+ * @param terminal The terminal handle (NULL returns GHOSTTY_INVALID_VALUE)
+ * @param alternate False for the primary screen, true for the alternate screen
+ * @param[out] out Pointer to store the Kitty graphics handle
+ * @return GHOSTTY_SUCCESS on success, GHOSTTY_NO_VALUE if the screen is not
+ *         allocated, GHOSTTY_INVALID_VALUE if `terminal` or `out` is NULL, or
+ *         GHOSTTY_UNSUPPORTED if Kitty graphics are disabled at build time
+ *
+ * @ingroup kitty_graphics
+ */
+GHOSTTY_API GhosttyResult ghostty_kitty_graphics_for_screen(
+    GhosttyTerminal terminal,
+    bool alternate,
+    GhosttyKittyGraphics* out);
+
+/**
  * Advance playing animations and get the time of the next frame.
  *
  * Every playing animation moves to the frame that is due at `now_ms`.
@@ -545,6 +625,113 @@ GHOSTTY_API GhosttyResult ghostty_kitty_graphics_animation_tick(
 GHOSTTY_API GhosttyKittyGraphicsImage ghostty_kitty_graphics_image(
     GhosttyKittyGraphics graphics,
     uint32_t image_id);
+
+/**
+ * Look up a Kitty graphics image by image ID (`i=`) or newest by image
+ * number (`I=`), following protocol mutual exclusion.
+ *
+ * Returns NULL if `graphics` is NULL, both `image_id` and `image_number`
+ * are zero or both are non-zero, no matching image exists, or Kitty
+ * graphics are disabled at build time.
+ *
+ * @param graphics The kitty graphics handle
+ * @param image_id The image ID (`i=`), or 0 when looking up by `image_number`
+ * @param image_number The image number (`I=`), or 0 when looking up by `image_id`
+ * @return An opaque image handle, or NULL if not found
+ *
+ * @ingroup kitty_graphics
+ */
+GHOSTTY_API GhosttyKittyGraphicsImage ghostty_kitty_graphics_image_by_id_or_number(
+    GhosttyKittyGraphics graphics,
+    uint32_t image_id,
+    uint32_t image_number);
+
+/**
+ * Read the decoded pixel bytes of a specific 1-based animation frame
+ * (1 is the root image; 2..N are extra animation frames from `a=f`).
+ *
+ * @param image The image handle (NULL returns GHOSTTY_INVALID_VALUE)
+ * @param frame_number 1-based protocol frame number
+ * @param[out] out_pixels Receives borrowed pixel slice valid until next mutation
+ * @return GHOSTTY_SUCCESS on success, GHOSTTY_NO_VALUE if the frame does not
+ *         exist or its pixels are pending, GHOSTTY_INVALID_VALUE if `image` or
+ *         `out_pixels` is NULL, or GHOSTTY_UNSUPPORTED if Kitty graphics are
+ *         disabled at build time
+ *
+ * @ingroup kitty_graphics
+ */
+GHOSTTY_API GhosttyResult ghostty_kitty_graphics_image_frame_pixels(
+    GhosttyKittyGraphicsImage image,
+    uint32_t frame_number,
+    GhosttyString* out_pixels);
+
+/**
+ * Read the gap in milliseconds of a specific 1-based animation frame
+ * (0 means gapless).
+ *
+ * @param image The image handle (NULL returns GHOSTTY_INVALID_VALUE)
+ * @param frame_number 1-based protocol frame number
+ * @param[out] out_gap_ms Receives the frame's gap in milliseconds
+ * @return GHOSTTY_SUCCESS on success, GHOSTTY_NO_VALUE if the frame does not
+ *         exist, GHOSTTY_INVALID_VALUE if `image` or `out_gap_ms` is NULL, or
+ *         GHOSTTY_UNSUPPORTED if Kitty graphics are disabled at build time
+ *
+ * @ingroup kitty_graphics
+ */
+GHOSTTY_API GhosttyResult ghostty_kitty_graphics_image_frame_gap_ms(
+    GhosttyKittyGraphicsImage image,
+    uint32_t frame_number,
+    uint32_t* out_gap_ms);
+
+/**
+ * Create a new image iterator instance.
+ *
+ * Populate it via ghostty_kitty_graphics_get() with
+ * GHOSTTY_KITTY_GRAPHICS_DATA_IMAGE_ITERATOR before advancing.
+ *
+ * @param allocator Pointer to allocator, or NULL to use the default allocator
+ * @param[out] out_iterator On success, receives the created iterator handle
+ * @return GHOSTTY_SUCCESS on success, GHOSTTY_OUT_OF_MEMORY on allocation
+ *         failure, GHOSTTY_INVALID_VALUE if `out_iterator` is NULL, or
+ *         GHOSTTY_UNSUPPORTED if Kitty graphics are disabled at build time
+ *
+ * @ingroup kitty_graphics
+ */
+GHOSTTY_API GhosttyResult ghostty_kitty_graphics_image_iterator_new(
+    const GhosttyAllocator* allocator,
+    GhosttyKittyGraphicsImageIterator* out_iterator);
+
+/**
+ * Free an image iterator.
+ *
+ * @param iterator The iterator handle to free (may be NULL)
+ *
+ * @ingroup kitty_graphics
+ */
+GHOSTTY_API void ghostty_kitty_graphics_image_iterator_free(
+    GhosttyKittyGraphicsImageIterator iterator);
+
+/**
+ * Advance the image iterator to the next stored image.
+ *
+ * @param iterator The iterator handle (may be NULL)
+ * @return true if advanced to an image, false if at the end
+ *
+ * @ingroup kitty_graphics
+ */
+GHOSTTY_API bool ghostty_kitty_graphics_image_next(
+    GhosttyKittyGraphicsImageIterator iterator);
+
+/**
+ * Return the borrowed image handle at the iterator's current position.
+ *
+ * @param iterator The iterator handle (may be NULL)
+ * @return The current image handle, or NULL if not positioned on an image
+ *
+ * @ingroup kitty_graphics
+ */
+GHOSTTY_API GhosttyKittyGraphicsImage ghostty_kitty_graphics_image_iterator_current(
+    GhosttyKittyGraphicsImageIterator iterator);
 
 /**
  * Get data from a Kitty graphics image.

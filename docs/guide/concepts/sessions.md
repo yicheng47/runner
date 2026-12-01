@@ -18,6 +18,12 @@ Hover a URL or file path to highlight it, then ⌘-click or Ctrl-click on macOS,
 
 When a runtime wraps an underlined URL onto indented rows or a hyperlink inside a table cell, hovering any fragment highlights the complete link; modifier-clicking any fragment opens the same destination. Links remain usable after reopening the session.
 
+## Images and pixel mouse
+
+Local terminals display images emitted by programs that use the Kitty graphics protocol, such as `kitten icat` and `chafa`, including Unicode placeholders and animations. Images follow scrollback and stay visible after **Keep running** and reopening Runner.
+
+Terminals also report their pixel dimensions and pixel-accurate mouse coordinates (SGR-Pixels, mode 1016) to programs that request them, including pointer hover under any-event mouse tracking (mode 1003). Hold Shift to bypass program mouse reporting for local text selection and scrolling.
+
 ## Choose the right action
 
 | Action | Effect |

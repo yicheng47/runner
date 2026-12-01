@@ -558,39 +558,41 @@ fn scan_local_uri(text: &str, start: usize, body_start: usize) -> Range<usize> {
     start..cur
 }
 
-fn is_local_uri_terminator(c: char) -> bool {
+pub(super) const NON_ASCII_LINK_BOUNDARY_REGEX_CLASS: &str = concat!(
+    r"\u{2014}\u{2018}\u{2019}\u{201C}\u{201D}\u{2026}",
+    r"\u{2500}-\u{257F}",
+    r"\u{3000}-\u{303F}",
+    r"\u{FF01}-\u{FF0F}",
+    r"\u{FF1A}-\u{FF20}",
+    r"\u{FF3B}-\u{FF40}",
+    r"\u{FF5B}-\u{FF65}",
+);
+
+pub(super) fn is_non_ascii_link_boundary(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2014}'
+            | '\u{2018}'
+            | '\u{2019}'
+            | '\u{201C}'
+            | '\u{201D}'
+            | '\u{2026}'
+            | '\u{2500}'..='\u{257F}'
+            | '\u{3000}'..='\u{303F}'
+            | '\u{FF01}'..='\u{FF0F}'
+            | '\u{FF1A}'..='\u{FF20}'
+            | '\u{FF3B}'..='\u{FF40}'
+            | '\u{FF5B}'..='\u{FF65}'
+    )
+}
+
+pub(super) fn is_local_uri_terminator(c: char) -> bool {
     c.is_whitespace()
         || matches!(
             c,
-            '"' | '\''
-                | '`'
-                | '{'
-                | '}'
-                | '<'
-                | '>'
-                | '|'
-                | '^'
-                | '!'
-                | '*'
-                | '，'
-                | '。'
-                | '、'
-                | '：'
-                | '；'
-                | '（'
-                | '）'
-                | '「'
-                | '」'
-                | '【'
-                | '】'
-                | '—'
-                | '…'
-                | '“'
-                | '”'
-                | '‘'
-                | '’'
+            '"' | '\'' | '`' | '{' | '}' | '<' | '>' | '|' | '^' | '!' | '*'
         )
-        || ('\u{2500}'..='\u{257F}').contains(&c)
+        || is_non_ascii_link_boundary(c)
 }
 
 fn collect_line_range(view: &ScreenView<'_>, start: Line, end: Line) -> (String, Vec<LinkCell>) {
@@ -1224,42 +1226,13 @@ fn build_hard_wrapped_candidates(view: &ScreenView<'_>, point: Point) -> Vec<Har
 
 // ── Spaced path growth (Orca's growth rule) ───────────────────────────────
 
-fn is_spaced_word_delimiter(c: char) -> bool {
+pub(super) fn is_spaced_word_delimiter(c: char) -> bool {
     c.is_whitespace()
         || matches!(
             c,
-            '(' | ')'
-                | '['
-                | ']'
-                | '{'
-                | '}'
-                | '<'
-                | '>'
-                | '\''
-                | '"'
-                | '`'
-                | ','
-                | ';'
-                | '|'
-                | '，'
-                | '。'
-                | '、'
-                | '：'
-                | '；'
-                | '（'
-                | '）'
-                | '「'
-                | '」'
-                | '【'
-                | '】'
-                | '—'
-                | '…'
-                | '“'
-                | '”'
-                | '‘'
-                | '’'
+            '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '\'' | '"' | '`' | ',' | ';' | '|'
         )
-        || ('\u{2500}'..='\u{257F}').contains(&c)
+        || is_non_ascii_link_boundary(c)
 }
 
 fn is_rooted_path_start(text: &str) -> bool {
@@ -2159,9 +2132,14 @@ pub(super) fn percent_decode_bytes(text: &str) -> Vec<u8> {
 fn url_regex() -> &'static Regex {
     static URL_REGEX: OnceLock<Regex> = OnceLock::new();
     URL_REGEX.get_or_init(|| {
-        Regex::new(
-            r#"(?i:https?|file|vscode(?:-insiders)?|cursor|windsurf|zed)://[^\s\"'!*(){}|\\\^<>`]*[^\s\"':,.!?{}|\\\^~\[\]`()<>]"#,
-        )
-        .expect("valid terminal URL regex")
+        let pattern = [
+            r#"(?i:https?|file|vscode(?:-insiders)?|cursor|windsurf|zed)://[^\s\"'!*(){}|\\\^<>`"#,
+            NON_ASCII_LINK_BOUNDARY_REGEX_CLASS,
+            r#"]*[^\s\"':,.!?{}|\\\^~\[\]`()<>"#,
+            NON_ASCII_LINK_BOUNDARY_REGEX_CLASS,
+            "]",
+        ]
+        .concat();
+        Regex::new(&pattern).expect("valid terminal URL regex")
     })
 }

@@ -126,6 +126,9 @@ mod tests {
                     unavailable: false,
                     cols: 10,
                     rows: 2,
+                    cell_width: 0,
+                    cell_height: 0,
+                    title_stack: Vec::new(),
                     controller: self
                         .controller
                         .lock()
@@ -133,6 +136,7 @@ mod tests {
                         .clone()
                         .unwrap_or(TerminalController::Desktop),
                     bytes: b"first\r\nsecond\r\nthird\r\nfourth\x1b[?2004h".to_vec(),
+                    stream: None,
                     unfinished_len: 0,
                     preceding_char: None,
                 },

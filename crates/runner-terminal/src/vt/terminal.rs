@@ -3,9 +3,11 @@
 
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
+use std::io::{self, Read, Write};
 use std::marker::PhantomData;
 use std::mem::size_of;
 use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
 use std::slice;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -128,6 +130,9 @@ pub(crate) struct TerminalConfig {
     pub(crate) scrollback_lines: usize,
     pub(crate) continuation_max_bytes: usize,
     pub(crate) kitty_image_storage_limit: u64,
+    pub(crate) kitty_image_medium_file: bool,
+    pub(crate) kitty_image_medium_temp_dir: Option<PathBuf>,
+    pub(crate) kitty_image_medium_shared_mem: bool,
     pub(crate) clipboard_write_max_bytes: usize,
     pub(crate) color_scheme: ColorScheme,
     pub(crate) cell_size_px: (u32, u32),
@@ -151,6 +156,9 @@ impl Default for TerminalConfig {
             scrollback_lines: DEFAULT_SCROLLBACK_LINES,
             continuation_max_bytes: DEFAULT_CONTINUATION_MAX_BYTES,
             kitty_image_storage_limit: 0,
+            kitty_image_medium_file: false,
+            kitty_image_medium_temp_dir: None,
+            kitty_image_medium_shared_mem: false,
             clipboard_write_max_bytes: MAX_CLIPBOARD_BYTES,
             color_scheme: ColorScheme::Dark,
             cell_size_px: (0, 0),
@@ -159,6 +167,48 @@ impl Default for TerminalConfig {
             enable_render_hold: true,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KittyImageFormat {
+    Rgb,
+    Rgba,
+    GrayAlpha,
+    Gray,
+}
+
+impl KittyImageFormat {
+    fn from_raw(raw: sys::GhosttyKittyImageFormat) -> Option<Self> {
+        match raw {
+            sys::GHOSTTY_KITTY_IMAGE_FORMAT_RGB => Some(Self::Rgb),
+            sys::GHOSTTY_KITTY_IMAGE_FORMAT_RGBA => Some(Self::Rgba),
+            sys::GHOSTTY_KITTY_IMAGE_FORMAT_GRAY_ALPHA => Some(Self::GrayAlpha),
+            sys::GHOSTTY_KITTY_IMAGE_FORMAT_GRAY => Some(Self::Gray),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct KittyImageInfo {
+    pub(crate) id: u32,
+    pub(crate) number: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) format: KittyImageFormat,
+    pub(crate) generation: u64,
+    pub(crate) transmission: u64,
+    pub(crate) frame_count: u32,
+    pub(crate) current_frame: u32,
+    pub(crate) placement_count: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KittyImagePixels {
+    pub width: u32,
+    pub height: u32,
+    pub format: KittyImageFormat,
+    pub data: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -778,17 +828,84 @@ impl Terminal {
         decode_opts: SnapshotDecodeOptions,
         config: &TerminalConfig,
     ) -> Result<Self> {
+        Self::decode_snapshot_with_title_stack(bytes, decode_opts, config, Vec::new())
+    }
+
+    pub(crate) fn decode_snapshot_with_title_stack(
+        bytes: &[u8],
+        decode_opts: SnapshotDecodeOptions,
+        config: &TerminalConfig,
+        title_stack: Vec<Option<String>>,
+    ) -> Result<Self> {
         init_sys();
-        let (ghostty_bytes, title_stack) = strip_title_stack_footer(bytes);
         let mut decoder: sys::GhosttySnapshotDecoder = ptr::null_mut();
         check(unsafe {
             sys::ghostty_snapshot_decoder_new_buf(
                 ptr::null(),
                 &mut decoder,
-                ghostty_bytes.as_ptr(),
-                ghostty_bytes.len(),
+                bytes.as_ptr(),
+                bytes.len(),
             )
         })?;
+        Self::finish_decode(decoder, decode_opts, config, title_stack)
+    }
+
+    pub(crate) fn decode_snapshot_reader<R: Read>(
+        mut reader: R,
+        decode_opts: SnapshotDecodeOptions,
+        config: &TerminalConfig,
+        title_stack: Vec<Option<String>>,
+    ) -> Result<Self> {
+        init_sys();
+        struct ReaderCtx<'a, R: Read> {
+            reader: &'a mut R,
+        }
+        unsafe extern "C" fn read_trampoline<R: Read>(
+            userdata: *mut c_void,
+            buffer: *mut u8,
+            capacity: usize,
+            out_read: *mut usize,
+        ) -> bool {
+            if userdata.is_null() || buffer.is_null() || out_read.is_null() || capacity == 0 {
+                return false;
+            }
+            panic::catch_unwind(AssertUnwindSafe(|| {
+                let ctx = unsafe { &mut *(userdata as *mut ReaderCtx<'_, R>) };
+                let dst = unsafe { slice::from_raw_parts_mut(buffer, capacity) };
+                loop {
+                    match ctx.reader.read(dst) {
+                        Ok(n) => {
+                            unsafe { *out_read = n };
+                            return true;
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => return false,
+                    }
+                }
+            }))
+            .unwrap_or(false)
+        }
+
+        let mut ctx = ReaderCtx {
+            reader: &mut reader,
+        };
+        let ghostty_reader = sys::GhosttyReader {
+            read: Some(read_trampoline::<R>),
+            userdata: (&raw mut ctx).cast(),
+        };
+        let mut decoder: sys::GhosttySnapshotDecoder = ptr::null_mut();
+        check(unsafe {
+            sys::ghostty_snapshot_decoder_new(ptr::null(), &mut decoder, ghostty_reader)
+        })?;
+        Self::finish_decode(decoder, decode_opts, config, title_stack)
+    }
+
+    fn finish_decode(
+        decoder: sys::GhosttySnapshotDecoder,
+        decode_opts: SnapshotDecodeOptions,
+        config: &TerminalConfig,
+        title_stack: Vec<Option<String>>,
+    ) -> Result<Self> {
         struct DecoderGuard(sys::GhosttySnapshotDecoder);
         impl Drop for DecoderGuard {
             fn drop(&mut self) {
@@ -856,7 +973,20 @@ impl Terminal {
         self.set_scrollback_lines(config.scrollback_lines)?;
         self.set_continuation_max_bytes(config.continuation_max_bytes)?;
         self.set_kitty_image_storage_limit(config.kitty_image_storage_limit)?;
+        self.set_kitty_image_media(
+            config.kitty_image_medium_file,
+            config.kitty_image_medium_temp_dir.as_deref(),
+            config.kitty_image_medium_shared_mem,
+        )?;
         self.set_clipboard_write_max_bytes(config.clipboard_write_max_bytes)?;
+        if config.cell_size_px.0 > 0 && config.cell_size_px.1 > 0 {
+            self.resize(
+                config.cols.max(1),
+                config.rows.max(1),
+                config.cell_size_px.0,
+                config.cell_size_px.1,
+            )?;
+        }
         self.install_callbacks(config)?;
         Ok(())
     }
@@ -864,7 +994,26 @@ impl Terminal {
     fn configure_after_decode(&mut self, config: &TerminalConfig) -> Result<()> {
         self.set_scrollback_lines(config.scrollback_lines)?;
         self.set_kitty_image_storage_limit(config.kitty_image_storage_limit)?;
+        self.set_kitty_image_media(
+            config.kitty_image_medium_file,
+            config.kitty_image_medium_temp_dir.as_deref(),
+            config.kitty_image_medium_shared_mem,
+        )?;
         self.set_clipboard_write_max_bytes(config.clipboard_write_max_bytes)?;
+        let (cols, rows) = (self.cols(), self.rows());
+        if config.cell_size_px.0 > 0 && config.cell_size_px.1 > 0 {
+            let expected_w = u32::from(cols).saturating_mul(config.cell_size_px.0);
+            let expected_h = u32::from(rows).saturating_mul(config.cell_size_px.1);
+            if self.width_px() != expected_w || self.height_px() != expected_h {
+                self.resize(cols, rows, config.cell_size_px.0, config.cell_size_px.1)?;
+            }
+        } else if cols > 0 && rows > 0 {
+            let cell_w = self.width_px() / u32::from(cols);
+            let cell_h = self.height_px() / u32::from(rows);
+            if cell_w > 0 && cell_h > 0 {
+                self.set_cell_size_px(cell_w, cell_h);
+            }
+        }
         self.install_callbacks(config)?;
         Ok(())
     }
@@ -1207,6 +1356,48 @@ impl Terminal {
         })
     }
 
+    pub(crate) fn set_kitty_image_media(
+        &mut self,
+        file: bool,
+        temp_dir: Option<&Path>,
+        shared_mem: bool,
+    ) -> Result<()> {
+        unsafe {
+            check(sys::ghostty_terminal_set(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE,
+                (&raw const file).cast(),
+            ))?;
+            match temp_dir {
+                Some(path) => {
+                    let utf8 = path.to_string_lossy();
+                    let raw = sys::GhosttyString {
+                        ptr: utf8.as_ptr(),
+                        len: utf8.len(),
+                    };
+                    check(sys::ghostty_terminal_set(
+                        self.raw,
+                        sys::GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE,
+                        (&raw const raw).cast(),
+                    ))?;
+                }
+                None => {
+                    check(sys::ghostty_terminal_set(
+                        self.raw,
+                        sys::GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE,
+                        ptr::null(),
+                    ))?;
+                }
+            }
+            check(sys::ghostty_terminal_set(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM,
+                (&raw const shared_mem).cast(),
+            ))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_clipboard_write_max_bytes(&mut self, max_bytes: usize) -> Result<()> {
         unsafe {
             (*self.inbox.as_ref().get()).max_clipboard_bytes = max_bytes;
@@ -1234,6 +1425,34 @@ impl Terminal {
         unsafe {
             (*self.inbox.as_ref().get()).cell_size_px = (width, height);
         }
+    }
+
+    pub(crate) fn cell_size_px(&self) -> (u32, u32) {
+        unsafe { (*self.inbox.as_ref().get()).cell_size_px }
+    }
+
+    pub(crate) fn width_px(&self) -> u32 {
+        let mut out: u32 = 0;
+        unsafe {
+            sys::ghostty_terminal_get(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_DATA_WIDTH_PX,
+                (&raw mut out).cast(),
+            );
+        }
+        out
+    }
+
+    pub(crate) fn height_px(&self) -> u32 {
+        let mut out: u32 = 0;
+        unsafe {
+            sys::ghostty_terminal_get(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_DATA_HEIGHT_PX,
+                (&raw mut out).cast(),
+            );
+        }
+        out
     }
 
     pub(crate) fn set_default_colors(
@@ -2422,10 +2641,53 @@ impl Terminal {
     }
 
     /// Read the last printed character (for `CSI b` REP continuation in
-    /// companion snapshots) from Ghostty's binary snapshot TERMINAL header.
+    /// companion snapshots) from Ghostty's binary snapshot TERMINAL header
+    /// without materializing the full image body.
     pub(crate) fn previous_char(&self) -> Option<char> {
-        let blob = self.encode_snapshot().ok()?;
-        parse_snapshot_previous_char(&blob)
+        struct PrefixBuf {
+            bytes: Vec<u8>,
+            target: Option<usize>,
+        }
+        unsafe extern "C" fn prefix_write(
+            userdata: *mut c_void,
+            data: *const u8,
+            len: usize,
+        ) -> bool {
+            if userdata.is_null() || data.is_null() || len == 0 {
+                return false;
+            }
+            let ctx = unsafe { &mut *(userdata as *mut PrefixBuf) };
+            let src = unsafe { slice::from_raw_parts(data, len) };
+            ctx.bytes.extend_from_slice(src);
+            if ctx.target.is_none() && ctx.bytes.len() >= 16 {
+                let payload_len = u32::from_le_bytes([
+                    ctx.bytes[12],
+                    ctx.bytes[13],
+                    ctx.bytes[14],
+                    ctx.bytes[15],
+                ]) as usize;
+                ctx.target = Some(20usize.saturating_add(payload_len));
+            }
+            // Abort encoding as soon as the TERMINAL header record is captured.
+            if let Some(target) = ctx.target {
+                if ctx.bytes.len() >= target {
+                    return false;
+                }
+            }
+            ctx.bytes.len() < 4096
+        }
+        let mut ctx = PrefixBuf {
+            bytes: Vec::with_capacity(256),
+            target: None,
+        };
+        let writer = sys::GhosttyWriter {
+            write: Some(prefix_write),
+            userdata: (&raw mut ctx).cast(),
+        };
+        unsafe {
+            let _ = sys::ghostty_snapshot_encode(self.raw, writer);
+        }
+        parse_snapshot_previous_char(&ctx.bytes)
     }
 
     pub(crate) fn memory_usage(&self) -> Result<sys::GhosttyTerminalMemoryUsage> {
@@ -2452,16 +2714,343 @@ impl Terminal {
     }
 
     pub(crate) fn encode_snapshot(&self) -> Result<Vec<u8>> {
-        let mut bytes = unsafe {
+        unsafe {
             take_ghostty_alloc(|ptr, len| {
                 sys::ghostty_snapshot_encode_alloc(self.raw, ptr::null(), ptr, len)
             })
-        }?;
-        let stack = self.title_stack();
-        if !stack.is_empty() {
-            append_title_stack_footer(&mut bytes, &stack);
         }
-        Ok(bytes)
+    }
+
+    pub(crate) fn encode_snapshot_to_writer<W: Write>(&self, writer: &mut W) -> Result<()> {
+        struct WriterCtx<'a, W: Write> {
+            writer: &'a mut W,
+        }
+        unsafe extern "C" fn write_trampoline<W: Write>(
+            userdata: *mut c_void,
+            data: *const u8,
+            len: usize,
+        ) -> bool {
+            if userdata.is_null() || data.is_null() || len == 0 {
+                return false;
+            }
+            panic::catch_unwind(AssertUnwindSafe(|| {
+                let ctx = unsafe { &mut *(userdata as *mut WriterCtx<'_, W>) };
+                let src = unsafe { slice::from_raw_parts(data, len) };
+                ctx.writer.write_all(src).is_ok()
+            }))
+            .unwrap_or(false)
+        }
+        let mut ctx = WriterCtx { writer };
+        let ghostty_writer = sys::GhosttyWriter {
+            write: Some(write_trampoline::<W>),
+            userdata: (&raw mut ctx).cast(),
+        };
+        check(unsafe { sys::ghostty_snapshot_encode(self.raw, ghostty_writer) })
+    }
+
+    fn kitty_graphics_raw(&self) -> Option<sys::GhosttyKittyGraphics> {
+        let mut gfx: sys::GhosttyKittyGraphics = ptr::null_mut();
+        let rc = unsafe {
+            sys::ghostty_terminal_get(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS,
+                (&raw mut gfx).cast(),
+            )
+        };
+        if rc == sys::GHOSTTY_SUCCESS && !gfx.is_null() {
+            Some(gfx)
+        } else {
+            None
+        }
+    }
+
+    fn kitty_graphics_raw_for_screen(
+        &self,
+        screen: ActiveScreen,
+    ) -> Option<sys::GhosttyKittyGraphics> {
+        let mut gfx: sys::GhosttyKittyGraphics = ptr::null_mut();
+        let rc = unsafe {
+            sys::ghostty_kitty_graphics_for_screen(
+                self.raw,
+                screen == ActiveScreen::Alternate,
+                &mut gfx,
+            )
+        };
+        if rc == sys::GHOSTTY_SUCCESS && !gfx.is_null() {
+            Some(gfx)
+        } else {
+            None
+        }
+    }
+
+    fn read_kitty_image_info(img: sys::GhosttyKittyGraphicsImage) -> Option<KittyImageInfo> {
+        if img.is_null() {
+            return None;
+        }
+        let mut id: u32 = 0;
+        let mut number: u32 = 0;
+        let mut width: u32 = 0;
+        let mut height: u32 = 0;
+        let mut format_raw: sys::GhosttyKittyImageFormat = sys::GHOSTTY_KITTY_IMAGE_FORMAT_RGBA;
+        let mut generation: u64 = 0;
+        let mut transmission: u64 = 0;
+        let mut frame_count: u32 = 1;
+        let mut current_frame: u32 = 1;
+        let mut placement_count: u32 = 0;
+        unsafe {
+            if sys::ghostty_kitty_graphics_image_get(
+                img,
+                sys::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_ID,
+                (&raw mut id).cast(),
+            ) != sys::GHOSTTY_SUCCESS
+            {
+                return None;
+            }
+            sys::ghostty_kitty_graphics_image_get(
+                img,
+                sys::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_NUMBER,
+                (&raw mut number).cast(),
+            );
+            sys::ghostty_kitty_graphics_image_get(
+                img,
+                sys::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_WIDTH,
+                (&raw mut width).cast(),
+            );
+            sys::ghostty_kitty_graphics_image_get(
+                img,
+                sys::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_HEIGHT,
+                (&raw mut height).cast(),
+            );
+            sys::ghostty_kitty_graphics_image_get(
+                img,
+                sys::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_FORMAT,
+                (&raw mut format_raw).cast(),
+            );
+            sys::ghostty_kitty_graphics_image_get(
+                img,
+                sys::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_GENERATION,
+                (&raw mut generation).cast(),
+            );
+            sys::ghostty_kitty_graphics_image_get(
+                img,
+                sys::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_TRANSMISSION,
+                (&raw mut transmission).cast(),
+            );
+            sys::ghostty_kitty_graphics_image_get(
+                img,
+                sys::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_FRAME_COUNT,
+                (&raw mut frame_count).cast(),
+            );
+            sys::ghostty_kitty_graphics_image_get(
+                img,
+                sys::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_CURRENT_FRAME,
+                (&raw mut current_frame).cast(),
+            );
+            sys::ghostty_kitty_graphics_image_get(
+                img,
+                sys::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PLACEMENT_COUNT,
+                (&raw mut placement_count).cast(),
+            );
+        }
+        Some(KittyImageInfo {
+            id,
+            number,
+            width,
+            height,
+            format: KittyImageFormat::from_raw(format_raw)?,
+            generation,
+            transmission,
+            frame_count,
+            current_frame,
+            placement_count,
+        })
+    }
+
+    pub(crate) fn kitty_graphics_generation(&self) -> u64 {
+        let Some(gfx) = self.kitty_graphics_raw() else {
+            return 0;
+        };
+        Self::kitty_graphics_generation_raw(gfx)
+    }
+
+    pub(crate) fn kitty_graphics_generation_for_screen(&self, screen: ActiveScreen) -> Option<u64> {
+        let gfx = self.kitty_graphics_raw_for_screen(screen)?;
+        Some(Self::kitty_graphics_generation_raw(gfx))
+    }
+
+    fn kitty_graphics_generation_raw(gfx: sys::GhosttyKittyGraphics) -> u64 {
+        let mut generation: u64 = 0;
+        unsafe {
+            sys::ghostty_kitty_graphics_get(
+                gfx,
+                sys::GHOSTTY_KITTY_GRAPHICS_DATA_GENERATION,
+                (&raw mut generation).cast(),
+            );
+        }
+        generation
+    }
+
+    pub(crate) fn kitty_graphics_total_bytes(&self) -> usize {
+        let Some(gfx) = self.kitty_graphics_raw() else {
+            return 0;
+        };
+        let mut total: usize = 0;
+        unsafe {
+            sys::ghostty_kitty_graphics_get(
+                gfx,
+                sys::GHOSTTY_KITTY_GRAPHICS_DATA_TOTAL_BYTES,
+                (&raw mut total).cast(),
+            );
+        }
+        total
+    }
+
+    pub(crate) fn kitty_graphics_has_loading(&self) -> bool {
+        let Some(gfx) = self.kitty_graphics_raw() else {
+            return false;
+        };
+        let mut loading = false;
+        unsafe {
+            sys::ghostty_kitty_graphics_get(
+                gfx,
+                sys::GHOSTTY_KITTY_GRAPHICS_DATA_HAS_LOADING,
+                (&raw mut loading).cast(),
+            );
+        }
+        loading
+    }
+
+    pub(crate) fn kitty_graphics_images(&self) -> Vec<KittyImageInfo> {
+        let Some(gfx) = self.kitty_graphics_raw() else {
+            return Vec::new();
+        };
+        Self::kitty_graphics_images_raw(gfx)
+    }
+
+    pub(crate) fn kitty_graphics_images_for_screen(
+        &self,
+        screen: ActiveScreen,
+    ) -> Vec<KittyImageInfo> {
+        let Some(gfx) = self.kitty_graphics_raw_for_screen(screen) else {
+            return Vec::new();
+        };
+        Self::kitty_graphics_images_raw(gfx)
+    }
+
+    fn kitty_graphics_images_raw(gfx: sys::GhosttyKittyGraphics) -> Vec<KittyImageInfo> {
+        let mut iter: sys::GhosttyKittyGraphicsImageIterator = ptr::null_mut();
+        if unsafe { sys::ghostty_kitty_graphics_image_iterator_new(ptr::null(), &mut iter) }
+            != sys::GHOSTTY_SUCCESS
+        {
+            return Vec::new();
+        }
+        struct IterGuard(sys::GhosttyKittyGraphicsImageIterator);
+        impl Drop for IterGuard {
+            fn drop(&mut self) {
+                unsafe { sys::ghostty_kitty_graphics_image_iterator_free(self.0) };
+            }
+        }
+        let _guard = IterGuard(iter);
+        if unsafe {
+            sys::ghostty_kitty_graphics_get(
+                gfx,
+                sys::GHOSTTY_KITTY_GRAPHICS_DATA_IMAGE_ITERATOR,
+                (&raw mut iter).cast(),
+            )
+        } != sys::GHOSTTY_SUCCESS
+        {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        while unsafe { sys::ghostty_kitty_graphics_image_next(iter) } {
+            let img = unsafe { sys::ghostty_kitty_graphics_image_iterator_current(iter) };
+            if let Some(info) = Self::read_kitty_image_info(img) {
+                out.push(info);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn kitty_image_by_id_or_number(
+        &self,
+        image_id: u32,
+        image_number: u32,
+    ) -> Option<KittyImageInfo> {
+        let gfx = self.kitty_graphics_raw()?;
+        let img = unsafe {
+            sys::ghostty_kitty_graphics_image_by_id_or_number(gfx, image_id, image_number)
+        };
+        Self::read_kitty_image_info(img)
+    }
+
+    pub(crate) fn kitty_image_pixels(&self, image_id: u32) -> Option<KittyImagePixels> {
+        let gfx = self.kitty_graphics_raw()?;
+        let img = unsafe { sys::ghostty_kitty_graphics_image(gfx, image_id) };
+        let info = Self::read_kitty_image_info(img)?;
+        let mut pixels = sys::GhosttyString {
+            ptr: ptr::null(),
+            len: 0,
+        };
+        let rc = unsafe {
+            sys::ghostty_kitty_graphics_image_get(
+                img,
+                sys::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS,
+                (&raw mut pixels).cast(),
+            )
+        };
+        if rc != sys::GHOSTTY_SUCCESS || pixels.ptr.is_null() || pixels.len == 0 {
+            return None;
+        }
+        let data = unsafe { slice::from_raw_parts(pixels.ptr, pixels.len) }.to_vec();
+        Some(KittyImagePixels {
+            width: info.width,
+            height: info.height,
+            format: info.format,
+            data,
+        })
+    }
+
+    pub(crate) fn kitty_image_frame_pixels(
+        &self,
+        image_id: u32,
+        frame_number: u32,
+    ) -> Option<Vec<u8>> {
+        let gfx = self.kitty_graphics_raw()?;
+        let img = unsafe { sys::ghostty_kitty_graphics_image(gfx, image_id) };
+        if img.is_null() {
+            return None;
+        }
+        let mut pixels = sys::GhosttyString {
+            ptr: ptr::null(),
+            len: 0,
+        };
+        let rc = unsafe {
+            sys::ghostty_kitty_graphics_image_frame_pixels(img, frame_number, &mut pixels)
+        };
+        if rc != sys::GHOSTTY_SUCCESS || pixels.ptr.is_null() || pixels.len == 0 {
+            return None;
+        }
+        Some(unsafe { slice::from_raw_parts(pixels.ptr, pixels.len) }.to_vec())
+    }
+
+    pub(crate) fn kitty_image_frame_gap_ms(&self, image_id: u32, frame_number: u32) -> Option<u32> {
+        let gfx = self.kitty_graphics_raw()?;
+        let img = unsafe { sys::ghostty_kitty_graphics_image(gfx, image_id) };
+        if img.is_null() {
+            return None;
+        }
+        let mut gap_ms: u32 = 0;
+        let rc = unsafe {
+            sys::ghostty_kitty_graphics_image_frame_gap_ms(img, frame_number, &mut gap_ms)
+        };
+        (rc == sys::GHOSTTY_SUCCESS).then_some(gap_ms)
+    }
+
+    pub(crate) fn kitty_graphics_animation_tick(&mut self, now_ms: u64) -> Option<u64> {
+        let gfx = self.kitty_graphics_raw()?;
+        let mut next_ms: u64 = 0;
+        let rc = unsafe { sys::ghostty_kitty_graphics_animation_tick(gfx, now_ms, &mut next_ms) };
+        (rc == sys::GHOSTTY_SUCCESS).then_some(next_ms)
     }
 
     pub(crate) fn format(&self, opts: FormatOptions) -> Result<Vec<u8>> {
@@ -3179,90 +3768,6 @@ unsafe extern "C" fn on_bell(_terminal: sys::GhosttyTerminal, userdata: *mut c_v
     let _ = panic::catch_unwind(AssertUnwindSafe(|| {
         unsafe { push_effect(userdata, TerminalEffect::Bell) };
     }));
-}
-
-const TITLE_STACK_FOOTER_MAGIC: &[u8; 4] = b"RNTS";
-
-fn append_title_stack_footer(out: &mut Vec<u8>, stack: &[Option<String>]) {
-    let mut payload = Vec::new();
-    payload.extend_from_slice(&(stack.len() as u32).to_le_bytes());
-    for entry in stack {
-        match entry {
-            None => payload.push(0),
-            Some(title) => {
-                payload.push(1);
-                payload.extend_from_slice(&(title.len() as u32).to_le_bytes());
-                payload.extend_from_slice(title.as_bytes());
-            }
-        }
-    }
-    out.extend_from_slice(TITLE_STACK_FOOTER_MAGIC);
-    out.extend_from_slice(&payload);
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    out.extend_from_slice(TITLE_STACK_FOOTER_MAGIC);
-}
-
-fn strip_title_stack_footer(bytes: &[u8]) -> (&[u8], Vec<Option<String>>) {
-    if bytes.len() < 12 || &bytes[bytes.len() - 4..] != TITLE_STACK_FOOTER_MAGIC {
-        return (bytes, Vec::new());
-    }
-    let len_off = bytes.len() - 8;
-    let payload_len = u32::from_le_bytes([
-        bytes[len_off],
-        bytes[len_off + 1],
-        bytes[len_off + 2],
-        bytes[len_off + 3],
-    ]) as usize;
-    let Some(header_off) = len_off.checked_sub(payload_len + 4) else {
-        return (bytes, Vec::new());
-    };
-    if &bytes[header_off..header_off + 4] != TITLE_STACK_FOOTER_MAGIC {
-        return (bytes, Vec::new());
-    }
-    let payload = &bytes[header_off + 4..len_off];
-    if payload.len() < 4 {
-        return (bytes, Vec::new());
-    }
-    let count = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-    if count > TITLE_STACK_MAX_DEPTH {
-        return (bytes, Vec::new());
-    }
-    let mut pos = 4usize;
-    let mut stack = Vec::with_capacity(count);
-    for _ in 0..count {
-        let Some(&tag) = payload.get(pos) else {
-            return (bytes, Vec::new());
-        };
-        pos += 1;
-        match tag {
-            0 => stack.push(None),
-            1 => {
-                if pos + 4 > payload.len() {
-                    return (bytes, Vec::new());
-                }
-                let slen = u32::from_le_bytes([
-                    payload[pos],
-                    payload[pos + 1],
-                    payload[pos + 2],
-                    payload[pos + 3],
-                ]) as usize;
-                pos += 4;
-                let Some(slice) = payload.get(pos..pos + slen) else {
-                    return (bytes, Vec::new());
-                };
-                pos += slen;
-                let Ok(s) = std::str::from_utf8(slice) else {
-                    return (bytes, Vec::new());
-                };
-                stack.push(Some(s.to_owned()));
-            }
-            _ => return (bytes, Vec::new()),
-        }
-    }
-    if pos != payload.len() {
-        return (bytes, Vec::new());
-    }
-    (&bytes[..header_off], stack)
 }
 
 fn append_title_state_vt(out: &mut Vec<u8>, stack: &[Option<String>], current: &str) {

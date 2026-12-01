@@ -72,6 +72,8 @@ fn connection_cleanup_and_desktop_takeback_release_owned_compositions() {
             session_id: "preedit".into(),
             cols: 80,
             rows: 24,
+            cell_width: 0,
+            cell_height: 0,
         })
         .unwrap();
     assert!(
@@ -160,7 +162,18 @@ async fn desktop_transports_reject_stale_input_after_split_tab_takeover() {
         ];
         client_core
             .sessions
-            .browser_resize("left", 1, "Remote", 100, 30, true, false, &client_core.db)
+            .browser_resize(
+                "left",
+                1,
+                "Remote",
+                100,
+                30,
+                0,
+                0,
+                true,
+                false,
+                &client_core.db,
+            )
             .unwrap();
         let mut errors = client_core.events.subscribe();
         for ((id, queued), stale) in ["left", "right"].into_iter().zip(&queued).zip(&stale) {
@@ -192,7 +205,7 @@ async fn desktop_transports_reject_stale_input_after_split_tab_takeover() {
         }
         client_core
             .sessions
-            .take_back_terminal("left", 80, 24, &client_core.db)
+            .take_back_terminal("left", 80, 24, 0, 0, &client_core.db)
             .unwrap();
         for (id, queued) in ["left", "right"].into_iter().zip(&queued) {
             local.input(id, b"local in-process").unwrap();
@@ -1361,4 +1374,703 @@ async fn slow_stage_warnings_fire_past_two_seconds_for_initialize_status_and_dis
         !dispatch_warnings[0].contains("999999"),
         "slow dispatch logs must never include private request payload fields"
     );
+}
+
+#[cfg(unix)]
+struct KittySocketFixture {
+    _root: tempfile::TempDir,
+    core: AppCore,
+    endpoint: IpcEndpoint,
+    shutdown: CancellationToken,
+    server: tokio::task::JoinHandle<()>,
+    pty_writes_rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    session_id: String,
+}
+
+#[cfg(unix)]
+impl KittySocketFixture {
+    async fn start() -> Self {
+        use crate::session::runtime::{
+            OutputStream, RuntimeError, RuntimeOutput, RuntimeResult, RuntimeSession,
+            SessionRuntime, SessionStatus, SpawnSpec,
+        };
+
+        struct KittyTestRuntime {
+            writes_tx: std::sync::mpsc::Sender<Vec<u8>>,
+            streams: Mutex<Vec<std::sync::mpsc::Sender<RuntimeOutput>>>,
+        }
+        impl SessionRuntime for KittyTestRuntime {
+            fn spawn(&self, spec: SpawnSpec) -> RuntimeResult<(RuntimeSession, OutputStream)> {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.streams.lock().unwrap().push(tx);
+                Ok((
+                    RuntimeSession {
+                        runtime: "test".into(),
+                        session_id: spec.session_id,
+                    },
+                    OutputStream::new(rx, Arc::new(std::sync::atomic::AtomicBool::new(false))),
+                ))
+            }
+            fn stop(&self, _: &RuntimeSession) -> RuntimeResult<()> {
+                self.streams.lock().unwrap().clear();
+                Ok(())
+            }
+            fn send_bytes(&self, _: &RuntimeSession, bytes: &[u8]) -> RuntimeResult<()> {
+                let _ = self.writes_tx.send(bytes.to_vec());
+                Ok(())
+            }
+            fn send_key(&self, _: &RuntimeSession, _: &str) -> RuntimeResult<()> {
+                Err(RuntimeError::Msg("unused".into()))
+            }
+            fn resize(
+                &self,
+                _: &RuntimeSession,
+                _: u16,
+                _: u16,
+                _: u16,
+                _: u16,
+            ) -> RuntimeResult<()> {
+                Ok(())
+            }
+            fn status(&self, _: &RuntimeSession) -> RuntimeResult<Option<SessionStatus>> {
+                Ok(Some(SessionStatus {
+                    alive: true,
+                    ..Default::default()
+                }))
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let (writes_tx, pty_writes_rx) = std::sync::mpsc::channel();
+        let runtime = Arc::new(KittyTestRuntime {
+            writes_tx,
+            streams: Mutex::new(Vec::new()),
+        });
+        let core = crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime);
+        core.sessions
+            .init_kitty_relay_store(core.app_data_dir.join("kitty-relay"));
+        let role = {
+            let conn = core.db.get().unwrap();
+            crate::test_support::insert_test_role(&conn, "kitty", "kitty", "shell", "/bin/sh");
+            crate::ops::role::get(&conn, "kitty").unwrap()
+        };
+        let spawned = core
+            .sessions
+            .spawn_direct(
+                &role,
+                crate::session::manager::DirectLaunch {
+                    cwd: Some(root.path().to_str().unwrap().into()),
+                    cols: Some(80),
+                    rows: Some(24),
+                    ..Default::default()
+                },
+                &core.app_data_dir,
+                core.db.clone(),
+                Arc::new(core.session_events()),
+            )
+            .unwrap();
+        let endpoint = IpcEndpoint(root.path().join("kitty-daemon.sock"));
+        let mut listener = IpcListener::bind(&endpoint).unwrap();
+        let shutdown = CancellationToken::new();
+        let server_shutdown = shutdown.clone();
+        let server_core = core.clone();
+        let server = tokio::spawn(async move {
+            let next_conn = std::sync::atomic::AtomicU64::new(1);
+            loop {
+                tokio::select! {
+                    _ = server_shutdown.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok(stream) = accepted else { break };
+                        let id = next_conn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let conn_core = server_core.clone();
+                        let conn_shutdown = server_shutdown.clone();
+                        tokio::spawn(async move {
+                            let windows = Arc::new(ConnectionWindows {
+                                core: conn_core.clone(),
+                                owners: Arc::new(Mutex::default()),
+                                id,
+                                closed: CancellationToken::new(),
+                            });
+                            let (_report, resume_report) = tokio::sync::watch::channel(None);
+                            let _ = connection(
+                                stream,
+                                conn_core,
+                                wire::Welcome {
+                                    exe_sha256: "hash".into(),
+                                    pid: 1,
+                                    started_at: "now".into(),
+                                    app_clients: 0,
+                                },
+                                Default::default(),
+                                conn_shutdown,
+                                true,
+                                windows,
+                                resume_report,
+                            )
+                            .await;
+                        });
+                    }
+                }
+            }
+        });
+        Self {
+            _root: root,
+            core,
+            endpoint,
+            shutdown,
+            server,
+            pty_writes_rx,
+            session_id: spawned.id,
+        }
+    }
+
+    fn connect(&self) -> Arc<runner_core::protocol::socket::SocketTransport> {
+        runner_core::protocol::socket::SocketTransport::connect(
+            &self.endpoint,
+            wire::Hello {
+                exe_sha256: "hash".into(),
+                client: "test".into(),
+            },
+        )
+        .unwrap()
+    }
+
+    fn ingest(&self, bytes: &[u8]) {
+        let events = self.core.session_events();
+        self.core
+            .sessions
+            .ingest_output_chunk(&self.session_id, None, bytes, &events);
+    }
+
+    async fn finish(self) {
+        let _ = self.core.sessions.kill(&self.session_id);
+        self.core.sessions.drain_terminal_workers();
+        self.shutdown.cancel();
+        let _ = self.server.await;
+    }
+}
+
+#[cfg(unix)]
+fn wait_until_cond(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if pred() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    pred()
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kitty_socket_single_reader_single_reply_and_shared_handoff() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use runner_terminal::terminal::TerminalMirror;
+
+    let fixture = KittySocketFixture::start().await;
+    let session_id = fixture.session_id.clone();
+    fixture
+        .core
+        .sessions
+        .resize_with_cell_size(&session_id, 80, 24, 10, 20, &fixture.core.db)
+        .unwrap();
+
+    let model = fixture.core.sessions.terminal_model(&session_id).unwrap();
+    let emit_query_and_temp_file = |id: u32, pixels: &[u8; 16]| {
+        let query = format!("\x1b_Ga=q,i={id},f=32,s=1,v=1;AAAAAA==\x1b\\");
+        fixture.ingest(query.as_bytes());
+        model.flush_events();
+        let reply = fixture
+            .pty_writes_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("query reply");
+        assert_eq!(reply, format!("\x1b_Gi={id};OK\x1b\\").into_bytes());
+        assert!(
+            fixture.pty_writes_rx.try_recv().is_err(),
+            "a=q must produce exactly one reply"
+        );
+
+        let path = std::env::temp_dir().join(format!(
+            "tty-graphics-protocol-single-reader-{}-{id}",
+            ulid::Ulid::new()
+        ));
+        std::fs::write(&path, pixels).unwrap();
+        let b64_path = STANDARD.encode(path.to_str().unwrap().as_bytes());
+        let transmit = format!("\x1b_Ga=T,t=t,f=32,s=2,v=2,i={id};{b64_path}\x1b\\");
+        fixture.ingest(transmit.as_bytes());
+        model.flush_events();
+        let reply = fixture
+            .pty_writes_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("transmit reply");
+        assert_eq!(reply, format!("\x1b_Gi={id};OK\x1b\\").into_bytes());
+        assert!(
+            fixture.pty_writes_rx.try_recv().is_err(),
+            "a=T,t=t must produce exactly one reply"
+        );
+        assert!(
+            !path.exists(),
+            "runnerd must read and unlink the t=t temp file once"
+        );
+    };
+
+    // 0 mirrors attached.
+    let pixels0 = [0x11u8; 16];
+    emit_query_and_temp_file(10, &pixels0);
+
+    // 1 mirror attached over real daemon socket.
+    let sock1 = fixture.connect();
+    let mirror1 = tokio::task::spawn_blocking({
+        let client = sock1.client();
+        let sid = session_id.clone();
+        move || TerminalMirror::attach(client, sid, Arc::new(|| {})).unwrap()
+    })
+    .await
+    .unwrap();
+    let _hold1 = mirror1.view();
+    assert!(wait_until_cond(Duration::from_secs(5), || {
+        let vis = fixture.core.sessions.subscriber_visibilities(&session_id);
+        !vis.is_empty() && vis.iter().all(|&v| v)
+    }));
+    let pixels1 = [0x22u8; 16];
+    emit_query_and_temp_file(11, &pixels1);
+    assert!(wait_until_cond(Duration::from_secs(5), || {
+        mirror1
+            .viewport_snapshot()
+            .image_placements()
+            .iter()
+            .any(|p| p.image_id == 11)
+    }));
+    let placement1 = mirror1
+        .viewport_snapshot()
+        .image_placements()
+        .iter()
+        .find(|p| p.image_id == 11)
+        .copied()
+        .unwrap();
+    assert_eq!(
+        mirror1
+            .kitty_image_pixels(placement1.image_id)
+            .unwrap()
+            .data
+            .as_slice(),
+        &pixels1
+    );
+
+    // 2 mirrors attached over real daemon sockets.
+    let sock2 = fixture.connect();
+    let mirror2 = tokio::task::spawn_blocking({
+        let client = sock2.client();
+        let sid = session_id.clone();
+        move || TerminalMirror::attach(client, sid, Arc::new(|| {})).unwrap()
+    })
+    .await
+    .unwrap();
+    let _hold2 = mirror2.view();
+    assert!(wait_until_cond(Duration::from_secs(5), || {
+        let vis = fixture.core.sessions.subscriber_visibilities(&session_id);
+        vis.len() == 2 && vis.iter().all(|&v| v)
+    }));
+    let pixels2 = [0x33u8; 16];
+    emit_query_and_temp_file(12, &pixels2);
+    for mirror in [&mirror1, &mirror2] {
+        assert!(wait_until_cond(Duration::from_secs(5), || {
+            mirror
+                .viewport_snapshot()
+                .image_placements()
+                .iter()
+                .any(|p| p.image_id == 12)
+        }));
+        let placement = mirror
+            .viewport_snapshot()
+            .image_placements()
+            .iter()
+            .find(|p| p.image_id == 12)
+            .copied()
+            .unwrap();
+        assert_eq!(
+            mirror
+                .kitty_image_pixels(placement.image_id)
+                .unwrap()
+                .data
+                .as_slice(),
+            &pixels2
+        );
+    }
+
+    drop((_hold1, _hold2, mirror1, mirror2, sock1, sock2));
+    fixture.finish().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kitty_streamed_snapshot_over_64mib_preserves_images_cell_size_title_stack_and_does_not_block_output(
+) {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use runner_terminal::kitty::CellSize;
+    use runner_terminal::terminal::TerminalMirror;
+    use std::os::unix::net::UnixStream;
+
+    let fixture = KittySocketFixture::start().await;
+    let session_id = fixture.session_id.clone();
+    fixture
+        .core
+        .sessions
+        .resize_with_cell_size(&session_id, 80, 24, 16, 32, &fixture.core.db)
+        .unwrap();
+
+    // Push xterm title stack (`outer-title` -> `inner-title`).
+    fixture.ingest(b"\x1b]2;outer-title\x07\x1b[22;2t\x1b]2;inner-title\x07");
+
+    // Place 17 distinct 1024x1024 uncompressed RGBA images (68 MiB raw -> binary snapshot > 64 MiB
+    // wire::MAX_FRAME) via `t=t` temp files that runnerd immediately unlinks.
+    let model = fixture.core.sessions.terminal_model(&session_id).unwrap();
+    let mut raw = vec![0u8; 1024 * 1024 * 4];
+    for idx in 1u32..=17 {
+        raw[0] = idx as u8;
+        raw[1] = 0x55;
+        raw[2] = 0xAA;
+        raw[3] = 0xFF;
+        let path = std::env::temp_dir().join(format!(
+            "tty-graphics-protocol-snap64-{}-{idx}",
+            ulid::Ulid::new()
+        ));
+        std::fs::write(&path, &raw).unwrap();
+        let b64 = STANDARD.encode(path.to_str().unwrap().as_bytes());
+        let cmd = format!("\x1b_Ga=T,t=t,f=32,s=1024,v=1024,c=1,r=1,i={idx},q=2;{b64}\x1b\\");
+        fixture.ingest(cmd.as_bytes());
+        assert!(!path.exists(), "t=t temp file must be deleted by runnerd");
+    }
+    model.flush_events();
+
+    // 1. Attach a mirror over a real daemon socket: snapshot > 64 MiB streams cleanly without
+    // hitting wire::MAX_FRAME, carrying all 17 images, cell_size_px, and title_stack.
+    let sock_fast = fixture.connect();
+    let fast_mirror = tokio::task::spawn_blocking({
+        let client = sock_fast.client();
+        let sid = session_id.clone();
+        move || TerminalMirror::attach(client, sid, Arc::new(|| {})).unwrap()
+    })
+    .await
+    .unwrap();
+    let _hold_fast = fast_mirror.view();
+    assert_eq!(
+        fast_mirror.cell_size(),
+        CellSize {
+            width: 16,
+            height: 32
+        }
+    );
+    assert_eq!(fast_mirror.title(), "inner-title");
+    let snap_view = fast_mirror.viewport_snapshot();
+    assert_eq!(
+        snap_view.image_placements().len(),
+        17,
+        "all 17 images must survive the >64 MiB streamed snapshot after temp files are gone"
+    );
+    for p in snap_view.image_placements() {
+        let decoded = fast_mirror
+            .kitty_image_pixels(p.image_id)
+            .expect("image pixels decoded from streamed snapshot");
+        assert_eq!(decoded.width, 1024);
+        assert_eq!(decoded.height, 1024);
+        assert_eq!(decoded.data[0], p.image_id as u8);
+        assert_eq!(decoded.data[1..4], [0x55, 0xAA, 0xFF]);
+    }
+    // Verify title_stack was carried in the SNAPSHOT header: popping restores `outer-title`.
+    fixture.ingest(b"\x1b[23;2t");
+    assert!(wait_until_cond(Duration::from_secs(5), || {
+        fast_mirror.title() == "outer-title"
+    }));
+
+    // 2. Open a raw slow attaching client that reads only the SNAPSHOT header and then stalls
+    // without reading any of the 68 MiB SNAPSHOT_DATA stream. Verify PTY output ingestion and
+    // delivery to `fast_mirror` are NOT blocked by the slow client.
+    let slow_stream = tokio::task::spawn_blocking({
+        let endpoint = fixture.endpoint.0.clone();
+        let sid = session_id.clone();
+        move || {
+            let mut stream = UnixStream::connect(&endpoint).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            wire::Frame::json(
+                wire::HELLO,
+                &wire::Hello {
+                    exe_sha256: "hash".into(),
+                    client: "slow-test".into(),
+                },
+            )
+            .unwrap()
+            .write(&mut stream)
+            .unwrap();
+            let welcome = wire::Frame::read(&mut stream).unwrap();
+            assert_eq!(welcome.kind, wire::WELCOME);
+
+            let mut attach = wire::numbered(wire::ATTACH, 1);
+            attach.payload.extend(wire::session_payload(&sid).unwrap());
+            attach.write(&mut stream).unwrap();
+            // Read the SNAPSHOT header frame so we know the server has started streaming
+            // the >64 MiB SNAPSHOT_DATA body, then stop reading to backpressure the socket.
+            let header = wire::Frame::read(&mut stream).unwrap();
+            assert_eq!(header.kind, wire::SNAPSHOT);
+            stream
+        }
+    })
+    .await
+    .unwrap();
+
+    fixture.ingest(b"\r\nLIVE-UNBLOCKED\r\n");
+    assert!(
+        wait_until_cond(Duration::from_secs(5), || {
+            fast_mirror
+                .visible_lines()
+                .iter()
+                .any(|line| line.contains("LIVE-UNBLOCKED"))
+        }),
+        "slow >64 MiB attaching client must not block PTY output ingestion or other mirrors"
+    );
+
+    drop((slow_stream, _hold_fast, fast_mirror, sock_fast));
+    fixture.finish().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kitty_hidden_subscriber_suppresses_graphics_keeps_text_and_resyncs_only_when_graphics_skipped(
+) {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use runner_core::protocol::terminal::TerminalFrame;
+    use runner_terminal::terminal::TerminalMirror;
+
+    let fixture = KittySocketFixture::start().await;
+    let session_id = fixture.session_id.clone();
+    fixture
+        .core
+        .sessions
+        .resize_with_cell_size(&session_id, 80, 24, 10, 20, &fixture.core.db)
+        .unwrap();
+
+    // Attach a TerminalMirror WITHOUT holding `mirror.view()` (starts hidden: visible = false)
+    // and a raw subscriber attached with visible = false so we can inspect exact wire frames.
+    let sock_mirror = fixture.connect();
+    let mirror = tokio::task::spawn_blocking({
+        let client = sock_mirror.client();
+        let sid = session_id.clone();
+        move || TerminalMirror::attach(client, sid, Arc::new(|| {})).unwrap()
+    })
+    .await
+    .unwrap();
+    let sock_raw = fixture.connect();
+    let mut raw_att = tokio::task::spawn_blocking({
+        let client = sock_raw.client();
+        let sid = session_id.clone();
+        move || client.attach_with_visibility(&sid, false).unwrap()
+    })
+    .await
+    .unwrap();
+    let raw_sub_id = raw_att.subscriber_id;
+
+    // Plain text while hidden flows normally.
+    fixture.ingest(b"PLAIN-1");
+    let frame = tokio::task::spawn_blocking(move || (raw_att.frames.recv().unwrap(), raw_att))
+        .await
+        .unwrap();
+    raw_att = frame.1;
+    assert!(
+        matches!(&frame.0, TerminalFrame::Output { bytes, .. } if bytes.as_slice() == b"PLAIN-1"),
+        "expected plain output while hidden, got {:?}",
+        frame.0
+    );
+    assert!(wait_until_cond(Duration::from_secs(5), || {
+        mirror
+            .visible_lines()
+            .iter()
+            .any(|line| line.contains("PLAIN-1"))
+    }));
+
+    // Becoming visible after text-only output must NOT emit Resync.
+    sock_raw
+        .client()
+        .set_visibility(&session_id, raw_sub_id, true);
+    let hold = mirror.view();
+    assert!(wait_until_cond(Duration::from_secs(5), || {
+        let vis = fixture.core.sessions.subscriber_visibilities(&session_id);
+        vis.len() == 2 && vis.iter().all(|&v| v)
+    }));
+    fixture.ingest(b"-PLAIN-2");
+    let frame = tokio::task::spawn_blocking(move || (raw_att.frames.recv().unwrap(), raw_att))
+        .await
+        .unwrap();
+    raw_att = frame.1;
+    assert!(
+        matches!(&frame.0, TerminalFrame::Output { bytes, .. } if bytes.as_slice() == b"-PLAIN-2"),
+        "text-only period while hidden must not emit Resync, got {:?}",
+        frame.0
+    );
+
+    // Hide both again and wait for runnerd to observe visible = false.
+    sock_raw
+        .client()
+        .set_visibility(&session_id, raw_sub_id, false);
+    drop(hold);
+    assert!(wait_until_cond(Duration::from_secs(5), || {
+        let vis = fixture.core.sessions.subscriber_visibilities(&session_id);
+        vis.len() == 2 && vis.iter().all(|&v| !v)
+    }));
+
+    // Emit mixed text + Kitty graphics while hidden. Hidden subscribers must receive surrounding
+    // text with zero graphics bytes and zero empty frames.
+    let pixels = [0x44u8, 0x55, 0x66, 0xff];
+    let b64 = STANDARD.encode(pixels);
+    let mixed = format!("BEFORE-GFX\x1b_Ga=T,f=32,s=1,v=1,i=77,q=2;{b64}\x1b\\AFTER-GFX");
+    fixture.ingest(mixed.as_bytes());
+    let (collected, raw_att_back) = tokio::task::spawn_blocking(move || {
+        let mut collected = Vec::new();
+        while !collected.windows(9).any(|w| w == b"AFTER-GFX") {
+            match raw_att.frames.recv().unwrap() {
+                TerminalFrame::Output { bytes, .. } => {
+                    assert!(
+                        !bytes.is_empty(),
+                        "hidden subscriber must not get empty frames"
+                    );
+                    assert!(
+                        !bytes.windows(3).any(|w| w == b"\x1b_G"),
+                        "hidden subscriber must not receive Kitty graphics"
+                    );
+                    collected.extend_from_slice(&bytes);
+                }
+                other => panic!("unexpected frame while hidden: {other:?}"),
+            }
+        }
+        (collected, raw_att)
+    })
+    .await
+    .unwrap();
+    raw_att = raw_att_back;
+    assert_eq!(collected, b"BEFORE-GFXAFTER-GFX");
+    assert!(wait_until_cond(Duration::from_secs(5), || {
+        mirror
+            .visible_lines()
+            .iter()
+            .any(|line| line.contains("AFTER-GFX"))
+    }));
+    assert!(
+        mirror.viewport_snapshot().image_placements().is_empty(),
+        "hidden mirror must not store graphics emitted while hidden"
+    );
+
+    // Becoming visible again after skipped graphics emits TerminalFrame::Resync on the raw
+    // subscriber, and causes the TerminalMirror to resync and display image 77.
+    sock_raw
+        .client()
+        .set_visibility(&session_id, raw_sub_id, true);
+    let _hold_again = mirror.view();
+    let resync_frame = tokio::task::spawn_blocking(move || raw_att.frames.recv().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        matches!(resync_frame, TerminalFrame::Resync),
+        "returning to visible after skipped graphics must emit Resync, got {resync_frame:?}"
+    );
+    assert!(
+        wait_until_cond(Duration::from_secs(5), || {
+            mirror
+                .viewport_snapshot()
+                .image_placements()
+                .iter()
+                .any(|p| p.image_id == 77)
+        }),
+        "mirror must catch up to image 77 via Resync snapshot upon becoming visible"
+    );
+    let placement = mirror
+        .viewport_snapshot()
+        .image_placements()
+        .iter()
+        .find(|p| p.image_id == 77)
+        .copied()
+        .unwrap();
+    assert_eq!(
+        mirror
+            .kitty_image_pixels(placement.image_id)
+            .unwrap()
+            .data
+            .as_slice(),
+        &pixels
+    );
+
+    drop((_hold_again, mirror, sock_mirror, sock_raw));
+    fixture.finish().await;
+}
+
+#[test]
+fn forward_terminal_propagates_mid_stream_snapshot_reader_failure_in_wire_order() {
+    struct FailingAfterFirstChunk {
+        sent_first: bool,
+    }
+    impl std::io::Read for FailingAfterFirstChunk {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.sent_first {
+                self.sent_first = true;
+                let payload = b"first-chunk";
+                buf[..payload.len()].copy_from_slice(payload);
+                Ok(payload.len())
+            } else {
+                Err(std::io::Error::other("injected spill read error"))
+            }
+        }
+    }
+    struct ClosedSub;
+    impl runner_core::protocol::terminal::TerminalSubscription for ClosedSub {
+        fn recv(&mut self) -> Result<TerminalFrame, runner_core::protocol::ClientError> {
+            Err(runner_core::protocol::ClientError::msg("closed"))
+        }
+        fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+    }
+
+    let snapshot = runner_core::protocol::terminal::TerminalSnapshot {
+        seq: 7,
+        format: runner_core::protocol::terminal::SnapshotFormat::GhosttyBinary,
+        cols: 80,
+        rows: 24,
+        stream: Some(
+            runner_core::protocol::terminal::SnapshotStream::from_reader(FailingAfterFirstChunk {
+                sent_first: false,
+            }),
+        ),
+        ..Default::default()
+    };
+    let attachment = TerminalAttachment {
+        subscriber_id: 42,
+        snapshot,
+        frames: Box::new(ClosedSub),
+    };
+    let (tx, mut rx) = mpsc::channel::<Frame>(16);
+    let cancel = CancellationToken::new();
+    let err = forward_terminal(99, attachment, &tx, &cancel)
+        .err()
+        .expect("mid-stream reader error must return Err");
+    assert!(err.to_string().contains("injected spill read error"));
+
+    let mut kinds = Vec::new();
+    let mut err_msg = None;
+    while let Ok(frame) = rx.try_recv() {
+        kinds.push(frame.kind);
+        if frame.kind == wire::SNAPSHOT_ERROR {
+            let mut bin = Binary(&frame.payload);
+            assert_eq!(bin.u64().unwrap(), 99);
+            err_msg = Some(String::from_utf8_lossy(bin.0).into_owned());
+        }
+    }
+    assert_eq!(
+        kinds,
+        vec![wire::SNAPSHOT, wire::SNAPSHOT_ERROR],
+        "SNAPSHOT_ERROR must arrive in wire order after SNAPSHOT"
+    );
+    assert!(err_msg
+        .unwrap_or_default()
+        .contains("injected spill read error"));
 }

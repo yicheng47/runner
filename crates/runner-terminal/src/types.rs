@@ -479,6 +479,7 @@ impl TerminalModeFlags {
     pub const REPORT_ALTERNATE_KEYS: Self = Self(1 << 19);
     pub const REPORT_ALL_KEYS_AS_ESC: Self = Self(1 << 20);
     pub const REPORT_ASSOCIATED_TEXT: Self = Self(1 << 21);
+    pub const SGR_PIXELS_MOUSE: Self = Self(1 << 22);
     pub const MOUSE_MODE: Self =
         Self(Self::MOUSE_REPORT_CLICK.0 | Self::MOUSE_MOTION.0 | Self::MOUSE_DRAG.0);
     pub const KITTY_KEYBOARD_PROTOCOL: Self = Self(
@@ -489,7 +490,7 @@ impl TerminalModeFlags {
             | Self::REPORT_ASSOCIATED_TEXT.0,
     );
 
-    const ALL_BITS: u32 = (1 << 22) - 1;
+    const ALL_BITS: u32 = (1 << 23) - 1;
 
     #[inline]
     pub const fn empty() -> Self {
@@ -555,6 +556,9 @@ impl TerminalModeFlags {
         }
         if term.mode(vt::dec_mode(1006)) {
             out |= Self::SGR_MOUSE.0;
+        }
+        if term.mode(vt::dec_mode(1016)) {
+            out |= Self::SGR_PIXELS_MOUSE.0;
         }
         if term.mode(vt::dec_mode(1003)) {
             out |= Self::MOUSE_MOTION.0;
@@ -683,6 +687,7 @@ impl fmt::Debug for TerminalModeFlags {
             (Self::REPORT_ALTERNATE_KEYS, "REPORT_ALTERNATE_KEYS"),
             (Self::REPORT_ALL_KEYS_AS_ESC, "REPORT_ALL_KEYS_AS_ESC"),
             (Self::REPORT_ASSOCIATED_TEXT, "REPORT_ASSOCIATED_TEXT"),
+            (Self::SGR_PIXELS_MOUSE, "SGR_PIXELS_MOUSE"),
         ];
         write!(f, "TerminalModeFlags(")?;
         let mut first = true;

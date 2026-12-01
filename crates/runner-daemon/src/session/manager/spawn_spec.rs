@@ -231,6 +231,7 @@ impl SessionManager {
             bundled_bin_dir,
             shell_path: shell_env.path,
             initial_size,
+            initial_cell_size: self.last_desktop_cell_size(),
         }
     }
 
@@ -264,6 +265,7 @@ impl SessionManager {
             bundled_bin_dir: None,
             shell_path: shell_env.path,
             initial_size: Some(initial_size),
+            initial_cell_size: self.last_desktop_cell_size(),
         }
     }
 
