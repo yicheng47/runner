@@ -390,7 +390,7 @@ mod tests {
             shim_dir: None,
             bundled_bin_dir: None,
             shell_path: None,
-            initial_size: None,
+            ..SpawnSpec::default()
         };
         let env = Hooks.env(&[], &ResumePlan::fresh(), root.path(), &spec);
         if cfg!(windows) {
@@ -421,7 +421,7 @@ mod tests {
             shim_dir: None,
             bundled_bin_dir: None,
             shell_path: None,
-            initial_size: None,
+            ..SpawnSpec::default()
         };
         let env = Hooks.env(&[], &ResumePlan::fresh(), root.path(), &spec);
         assert_eq!(env.get(STATUS_HOOKS_ENV).map(String::as_str), Some("false"));
