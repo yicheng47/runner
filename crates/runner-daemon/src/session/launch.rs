@@ -3,7 +3,288 @@
 //! The current PTY runtime uses the PATH/env composition helpers
 //! directly before spawning the agent with `portable-pty`.
 
+#[cfg(any(windows, test))]
+use std::collections::BTreeMap;
 use std::path::Path;
+
+/// Leave >2,700 UTF-16 code units below `CreateProcessW`'s 32,767-unit limit so wrappers
+/// like `bin/codex.js` can re-spawn their native binary with the same argv.
+#[cfg(any(windows, test))]
+pub(crate) const WINDOWS_CREATE_PROCESS_ARGV_SAFE_LIMIT: usize = 30_000;
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WindowsNodeShim {
+    pub(crate) node: String,
+    pub(crate) prefix_args: Vec<String>,
+    pub(crate) node_path_prefix: Option<String>,
+}
+
+/// Exact `CreateProcessW` UTF-16 command-line length (with NUL), matching `portable-pty` `ArgvQuote`.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_command_line_utf16_len<'a>(
+    program: &'a str,
+    args: impl IntoIterator<Item = &'a str>,
+) -> usize {
+    let mut total = 1usize; // trailing NUL
+    for (i, arg) in std::iter::once(program).chain(args).enumerate() {
+        total += usize::from(i > 0);
+        if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\x0b', '"']) {
+            total += arg.encode_utf16().count();
+            continue;
+        }
+        let (mut len, mut bs) = (2usize, 0usize);
+        for u in arg.encode_utf16() {
+            if u == b'\\' as u16 {
+                bs += 1;
+            } else {
+                len += if u == b'"' as u16 { bs * 2 + 2 } else { bs + 1 };
+                bs = 0;
+            }
+        }
+        total += len + bs * 2;
+    }
+    total
+}
+
+/// Prepend `prefix` ahead of any existing `NODE_PATH` in `env` (case-insensitive) or inherited env.
+#[cfg(any(windows, test))]
+pub(crate) fn merge_windows_node_path(
+    env: &mut BTreeMap<String, String>,
+    prefix: &str,
+    inherited: Option<&str>,
+) {
+    if prefix.is_empty() {
+        return;
+    }
+    let prev = env
+        .iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case("NODE_PATH"))
+        .map_or(inherited, |(_, v)| Some(v.as_str()))
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+    env.retain(|k, _| !k.eq_ignore_ascii_case("NODE_PATH"));
+    let val = prev.map_or_else(|| prefix.into(), |v| format!("{prefix};{v}"));
+    env.insert("NODE_PATH".into(), val);
+}
+
+/// Strictly parse `npm` (`cmd-shim`), `pnpm`, and `yarn` Windows `.cmd` Node shims;
+/// fails closed (`None`) on unrecognized or reordered control flow.
+#[cfg(any(windows, test))]
+pub(crate) fn parse_windows_node_shim(contents: &str, shim_dir: &Path) -> Option<WindowsNodeShim> {
+    const ENDLOCAL: &str = "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & ";
+    const NPM_HDR: &str =
+        "GOTO start\n:find_dp0\nSET dp0=%~dp0\nEXIT /b\n:start\nSETLOCAL\nCALL :find_dp0";
+    let ci = str::eq_ignore_ascii_case;
+    fn strip_np(v: &str) -> Option<&str> {
+        v.rsplit_once(';')
+            .filter(|x| x.1.eq_ignore_ascii_case("%NODE_PATH%"))
+            .map(|x| x.0)
+    }
+    fn set_np(l: &str) -> Option<&str> {
+        let (k, r) = l.split_once(' ')?;
+        let b = k
+            .eq_ignore_ascii_case("SET")
+            .then(|| r.trim_start().strip_prefix('"')?.strip_suffix('"'))??;
+        let (k, v) = (!b.contains('"')).then(|| b.split_once('='))??;
+        k.eq_ignore_ascii_case("NODE_PATH").then_some(v)
+    }
+    fn if_exist<'a>(s: &'a [&'a str], hdr: &str) -> Option<(&'a str, &'a str, &'a [&'a str])> {
+        let [h, a, mid, rest @ ..] = s else {
+            return None;
+        };
+        let end = (h.eq_ignore_ascii_case(hdr) && mid.eq_ignore_ascii_case(") ELSE ("))
+            .then(|| rest.iter().position(|&l| l == ")"))??;
+        let mut b = rest[..end].iter().copied().filter(|&l| {
+            !l.eq_ignore_ascii_case("SETLOCAL")
+                && !l.eq_ignore_ascii_case("SET PATHEXT=%PATHEXT:;.JS;=;%")
+                && !l.eq_ignore_ascii_case(r#"SET "PATHEXT=%PATHEXT:;.JS;=;%""#)
+        });
+        let rhs = b.next()?;
+        b.next().is_none().then_some((a, rhs, &rest[end + 1..]))
+    }
+    let stmts: Vec<&str> = contents
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .filter_map(|raw| {
+            let t = raw.trim();
+            let s = t.strip_prefix('@').unwrap_or(t).trim_start();
+            let rem = s.get(..3).is_some_and(|h| ci(h, "REM"))
+                && s.as_bytes().get(3).is_none_or(u8::is_ascii_whitespace);
+            (!s.is_empty() && !t.starts_with("::") && !rem).then_some(s)
+        })
+        .skip_while(|&s| ci(s, "ECHO off") || ci(s, "SETLOCAL"))
+        .collect();
+    let s = stmts.as_slice();
+    let (node, prefix_args, node_path_prefix) = if s.len() >= 11
+        && s[..7].iter().zip(NPM_HDR.lines()).all(|(a, b)| ci(a, b))
+    {
+        // 1. Canonical npm `cmd-shim` ordered header.
+        let (a, b, [last]) = if_exist(&s[7..], r#"IF EXIST "%dp0%\node.exe" ("#)? else {
+            return None;
+        };
+        let ok = ci(a, r#"SET "_prog=%dp0%\node.exe""#) && ci(b, r#"SET "_prog=node""#);
+        let inv = last
+            .get(..ENDLOCAL.len())
+            .filter(|h| ci(h, ENDLOCAL))
+            .map_or(*last, |_| &last[ENDLOCAL.len()..]);
+        let (_, args) = ok
+            .then(|| parse_shim_invocation(inv, shim_dir, true))
+            .flatten()
+            .filter(|(p, _)| *p == 0)?;
+        ("node", args, None)
+    } else {
+        // 2. Canonical pnpm / yarn / direct Node shim (no GOTO/EXIT/labels allowed).
+        let (np_raw, s) = match s {
+            [h, a, mid, b, ")", rest @ ..]
+                if ci(h, "IF NOT DEFINED NODE_PATH (") && ci(mid, ") ELSE (") =>
+            {
+                let v = set_np(a)?;
+                (Some(v) == set_np(b).and_then(strip_np)).then_some((Some(v), rest))?
+            }
+            [first, rest @ ..] if set_np(first).is_some() => {
+                (Some(strip_np(set_np(first)?)?), rest)
+            }
+            _ => (None, s),
+        };
+        let np = match np_raw {
+            Some(r) => Some(expand_shim_vars(r, shim_dir, false).filter(|v| !v.is_empty())?),
+            None => None,
+        };
+        if let Some((a, b, [])) = if_exist(s, r#"IF EXIST "%~dp0\node.exe" ("#) {
+            let (p1, a1) = parse_shim_invocation(a, shim_dir, false)?;
+            let (p2, a2) = parse_shim_invocation(b, shim_dir, false)?;
+            (p1 == 1 && p2 == 2 && a1 == a2).then_some(("node", a1, np))?
+        } else {
+            let [last] = s else { return None };
+            let (p, args) = parse_shim_invocation(last, shim_dir, false)?;
+            (p == 1 || p == 2).then_some((if p == 1 { "node.exe" } else { "node" }, args, np))?
+        }
+    };
+    Some(WindowsNodeShim {
+        node: node.into(),
+        prefix_args,
+        node_path_prefix,
+    })
+}
+
+// Parse `<prog> [safe -flags...] "<script>" %*`: prog 0=`%_prog%`, 1=sibling, 2=PATH node.
+#[cfg(any(windows, test))]
+fn parse_shim_invocation(line: &str, dir: &Path, allow_dp0: bool) -> Option<(u8, Vec<String>)> {
+    let ws = line
+        .trim()
+        .strip_suffix("%*")?
+        .strip_suffix(|c: char| c.is_ascii_whitespace())?;
+    let (head, script) = ws.trim_end().strip_suffix('"')?.rsplit_once('"')?;
+    let ok = head.ends_with(|c: char| c.is_ascii_whitespace())
+        && !script.is_empty()
+        && !script.contains(['\0', '\r', '\n', '"']);
+    let mut words = ok.then(|| head.split_ascii_whitespace())?;
+    let prog = match words.next()?.to_ascii_lowercase().as_str() {
+        "\"%_prog%\"" => 0,
+        r#""%~dp0\node.exe""# | r#""%~dp0node.exe""# => 1,
+        "node" | "node.exe" => 2,
+        _ => return None,
+    };
+    let mut args: Vec<String> = words.map(str::to_owned).collect();
+    let flags_ok = args.iter().all(|f| {
+        f.starts_with('-')
+            && f.len() > 1
+            && f != "--"
+            && !f.contains(['"', '%', '!', '&', '|', '<', '>', '^', '(', ')'])
+    });
+    let expanded =
+        flags_ok.then(|| expand_shim_vars(script, dir, allow_dp0).filter(|s| !s.is_empty()))??;
+    args.push(expanded);
+    Some((prog, args))
+}
+
+#[cfg(any(windows, test))]
+fn expand_shim_vars(raw: &str, shim_dir: &Path, allow_dp0: bool) -> Option<String> {
+    let dir = shim_dir.to_string_lossy();
+    let base = dir.trim_end_matches(['\\', '/']);
+    let (mut out, mut rest) = (String::with_capacity(raw.len() + dir.len()), raw);
+    while let Some((head, tail)) = rest.split_once('%') {
+        out.push_str(head);
+        if let Some(after) = tail.strip_prefix('%') {
+            out.push('%');
+            rest = after;
+        } else if tail.get(..4).is_some_and(|h| {
+            h.eq_ignore_ascii_case("~dp0") || (allow_dp0 && h.eq_ignore_ascii_case("dp0%"))
+        }) {
+            out.push_str(base);
+            rest = tail[4..].strip_prefix(['\\', '/']).unwrap_or(&tail[4..]);
+            if (!rest.is_empty() && !rest.starts_with(';'))
+                || base.is_empty()
+                || base.ends_with(':')
+            {
+                out.push('\\');
+            }
+        } else {
+            return None;
+        }
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+#[cfg(windows)]
+pub(crate) fn resolve_windows_node_shim(
+    command: &str,
+    cwd: Option<&Path>,
+    path_env: &str,
+) -> Option<WindowsNodeShim> {
+    let p = Path::new(command);
+    // Match cmd.exe lookup precedence: a bare batch name resolves in cwd before PATH.
+    let shim_path = if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Some(hit) = cwd
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .map(|d| d.join(p))
+        .filter(|j| j.is_file() && j.is_absolute())
+    {
+        hit
+    } else if p.components().count() == 1 {
+        crate::runtime_status::find_executable(command, path_env)?
+    } else {
+        return None;
+    };
+    let meta = std::fs::metadata(&shim_path).ok()?;
+    let dir = (meta.is_file() && meta.len() <= 64 * 1024).then(|| shim_path.parent())??;
+    let mut shim = parse_windows_node_shim(&std::fs::read_to_string(&shim_path).ok()?, dir)?;
+    let script = Path::new(shim.prefix_args.last()?);
+    if !script.is_file() || !script.is_absolute() {
+        return None;
+    }
+    let node = Some(dir.join("node.exe"))
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            (shim.node == "node")
+                .then(|| crate::runtime_status::find_executable("node", path_env))
+                .flatten()
+                .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")))
+        })?;
+    shim.node = node.to_string_lossy().into_owned();
+    Some(shim)
+}
+
+#[cfg(windows)]
+pub(crate) fn unwrap_windows_node_shim(
+    spec: &crate::session::runtime::SpawnSpec,
+) -> Option<WindowsNodeShim> {
+    let path_env = is_windows_batch(&spec.command).then(|| {
+        compose_path(
+            spec.shim_dir.as_deref(),
+            spec.bundled_bin_dir.as_deref(),
+            spec.shell_path.as_deref(),
+            runner_core::app_paths::home_dir().as_deref(),
+            std::env::var("PATH").ok().as_deref(),
+        )
+    })?;
+    resolve_windows_node_shim(&spec.command, spec.cwd.as_deref(), &path_env)
+}
 
 #[cfg(windows)]
 pub(super) fn is_windows_batch(command: &str) -> bool {
@@ -666,5 +947,385 @@ mod tests {
         assert!(!is_reserved_env_name("path"));
         assert!(!is_reserved_env_name("FOO"));
         assert!(!is_reserved_env_name(""));
+    }
+
+    #[test]
+    fn parse_windows_node_shim_accepts_npm_pnpm_and_yarn_templates() {
+        let dir = Path::new(r"C:\Users\Alice 测试\AppData\Roaming\npm");
+
+        // Real npm cmd-shim template (matches host pi.cmd) with safe Node flags and spaces/non-ASCII.
+        let npm = "\u{feff}@ECHO off\r\n\
+            GOTO start\r\n\
+            :find_dp0\r\n\
+            SET dp0=%~dp0\r\n\
+            EXIT /b\r\n\
+            :start\r\n\
+            SETLOCAL\r\n\
+            CALL :find_dp0\r\n\
+            \r\n\
+            IF EXIST \"%dp0%\\node.exe\" (\r\n\
+              SET \"_prog=%dp0%\\node.exe\"\r\n\
+            ) ELSE (\r\n\
+              SET \"_prog=node\"\r\n\
+              SET PATHEXT=%PATHEXT:;.JS;=;%\r\n\
+            )\r\n\
+            \r\n\
+            endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\" --no-warnings --max-old-space-size=4096 \"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n";
+        let parsed = parse_windows_node_shim(npm, dir).expect("npm cmd-shim");
+        assert_eq!(
+            parsed,
+            WindowsNodeShim {
+                node: "node".into(),
+                prefix_args: vec![
+                    "--no-warnings".into(),
+                    "--max-old-space-size=4096".into(),
+                    r"C:\Users\Alice 测试\AppData\Roaming\npm\node_modules\@openai\codex\bin\codex.js".into(),
+                ],
+                node_path_prefix: None,
+            }
+        );
+
+        // Real @pnpm/cmd-shim template with NODE_PATH, %~dp0, and %% escape.
+        let pnpm = "@SETLOCAL\r\n\
+            @IF NOT DEFINED NODE_PATH (\r\n\
+              @SET \"NODE_PATH=%~dp0\\50%% off\\.pnpm\\node_modules\"\r\n\
+            ) ELSE (\r\n\
+              @SET \"NODE_PATH=%~dp0\\50%% off\\.pnpm\\node_modules;%NODE_PATH%\"\r\n\
+            )\r\n\
+            @IF EXIST \"%~dp0\\node.exe\" (\r\n\
+              \"%~dp0\\node.exe\" --no-warnings \"%~dp0\\..\\@openai\\codex\\bin\\codex.js\" %*\r\n\
+            ) ELSE (\r\n\
+              @SET PATHEXT=%PATHEXT:;.JS;=;%\r\n\
+              node --no-warnings \"%~dp0\\..\\@openai\\codex\\bin\\codex.js\" %*\r\n\
+            )\r\n";
+        let parsed = parse_windows_node_shim(pnpm, dir).expect("pnpm cmd-shim with NODE_PATH");
+        assert_eq!(
+            parsed,
+            WindowsNodeShim {
+                node: "node".into(),
+                prefix_args: vec![
+                    "--no-warnings".into(),
+                    r"C:\Users\Alice 测试\AppData\Roaming\npm\..\@openai\codex\bin\codex.js".into(),
+                ],
+                node_path_prefix: Some(
+                    r"C:\Users\Alice 测试\AppData\Roaming\npm\50% off\.pnpm\node_modules".into()
+                ),
+            }
+        );
+
+        // Verbatim pnpm v12.25.1 global shim (absolute semicolon-separated NODE_PATH + %~dp0).
+        let pnpm_v12 = "@SETLOCAL\r\n\
+            @IF NOT DEFINED NODE_PATH (\r\n\
+              @SET \"NODE_PATH=C:\\pnpm\\v11\\pkg\\node_modules;C:\\pnpm\\v11\\.pnpm\\node_modules\"\r\n\
+            ) ELSE (\r\n\
+              @SET \"NODE_PATH=C:\\pnpm\\v11\\pkg\\node_modules;C:\\pnpm\\v11\\.pnpm\\node_modules;%NODE_PATH%\"\r\n\
+            )\r\n\
+            @IF EXIST \"%~dp0\\node.exe\" (\r\n\
+              \"%~dp0\\node.exe\"  \"%~dp0\\..\\global\\v11\\node_modules\\sample-cli\\cli.js\" %*\r\n\
+            ) ELSE (\r\n\
+              @SET PATHEXT=%PATHEXT:;.JS;=;%\r\n\
+              node  \"%~dp0\\..\\global\\v11\\node_modules\\sample-cli\\cli.js\" %*\r\n\
+            )\r\n";
+        let parsed = parse_windows_node_shim(pnpm_v12, dir).expect("real pnpm v12.25.1 shim");
+        assert_eq!(
+            parsed,
+            WindowsNodeShim {
+                node: "node".into(),
+                prefix_args: vec![
+                    r"C:\Users\Alice 测试\AppData\Roaming\npm\..\global\v11\node_modules\sample-cli\cli.js".into(),
+                ],
+                node_path_prefix: Some(
+                    r"C:\pnpm\v11\pkg\node_modules;C:\pnpm\v11\.pnpm\node_modules".into()
+                ),
+            }
+        );
+
+        // Classic yarn / corepack / pnpm without NODE_PATH (SETLOCAL inside ELSE).
+        let yarn = ":: generated by yarn\r\n\
+            REM comment line\r\n\
+            @IF EXIST \"%~dp0\\node.exe\" (\r\n\
+              \"%~dp0\\node.exe\"  \"%~dp0node_modules\\pkg\\cli.js\" %*\r\n\
+            ) ELSE (\r\n\
+              @SETLOCAL\r\n\
+              @SET PATHEXT=%PATHEXT:;.JS;=;%\r\n\
+              node  \"%~dp0node_modules\\pkg\\cli.js\" %*\r\n\
+            )\r\n";
+        let parsed = parse_windows_node_shim(yarn, dir).expect("yarn cmd-shim");
+        assert_eq!(
+            parsed.prefix_args,
+            vec![r"C:\Users\Alice 测试\AppData\Roaming\npm\node_modules\pkg\cli.js".to_owned()]
+        );
+        assert_eq!(parsed.node_path_prefix, None);
+        assert_eq!(parsed.node, "node");
+
+        // Standalone SET "NODE_PATH=..." + direct sibling node.exe launch.
+        let direct = "@ECHO off\r\n\
+            SET \"NODE_PATH=%~dp0\\vendor;%NODE_PATH%\"\r\n\
+            \"%~dp0\\node.exe\" \"%~dp0\\cli.js\" %*\r\n";
+        let parsed = parse_windows_node_shim(direct, dir).expect("direct sibling node shim");
+        assert_eq!(
+            parsed.node_path_prefix.as_deref(),
+            Some(r"C:\Users\Alice 测试\AppData\Roaming\npm\vendor")
+        );
+        assert_eq!(parsed.node, "node.exe");
+    }
+
+    #[test]
+    fn parse_windows_node_shim_rejects_unrecognized_and_unsafe_shims() {
+        let dir = Path::new(r"C:\tools\bin");
+        let cases = [
+            // Early exit / reordered control flow that never reaches launch
+            "@ECHO OFF\r\nEXIT /B\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            "@ECHO OFF\r\n:start\r\nGOTO start\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            // Unquoted script or unquoted sibling node.exe (splits in paths with spaces)
+            "@ECHO off\r\nnode %~dp0cli.js %*\r\n",
+            "@ECHO off\r\n\"%~dp0\\node.exe\" %~dp0\\cli.js %*\r\n",
+            "@ECHO off\r\n%~dp0\\node.exe \"%~dp0\\cli.js\" %*\r\n",
+            // %dp0% without the ordered npm SET dp0=%~dp0 header
+            "@ECHO off\r\nnode \"%dp0%\\cli.js\" %*\r\n",
+            "@IF EXIST \"%dp0%\\node.exe\" (\r\n  \"%~dp0\\node.exe\" \"%~dp0\\cli.js\" %*\r\n) ELSE (\r\n  node \"%~dp0\\cli.js\" %*\r\n)\r\n",
+            // Custom batch command
+            "@ECHO off\r\necho hello\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            // Extra unrelated env var
+            "@SETLOCAL\r\n@SET \"FOO=bar\"\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            // pnpm prependToPath mutating PATH
+            "@SETLOCAL\r\n@SET \"PATH=C:\\extra;%PATH%\"\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            // Dynamic npm.cmd with FOR /F
+            "@ECHO OFF\r\nSETLOCAL\r\nFOR /F \"delims=\" %%F IN ('node x.js') DO SET X=%%F\r\nnode \"%X%\" %*\r\n",
+            // Missing %*
+            "@ECHO off\r\nnode \"%~dp0\\cli.js\"\r\n",
+            // Extra args after script before %*
+            "@ECHO off\r\nnode \"%~dp0\\cli.js\" --extra %*\r\n",
+            // Command chained after %*
+            "@ECHO off\r\nnode \"%~dp0\\cli.js\" %* & echo done\r\n",
+            // Trailing line after launch
+            "@ECHO off\r\nnode \"%~dp0\\cli.js\" %*\r\necho after\r\n",
+            // Unknown %VAR% expansion in script
+            "@ECHO off\r\nnode \"%APPDATA%\\cli.js\" %*\r\n",
+            // Unknown %VAR% expansion in NODE_PATH
+            "@SETLOCAL\r\n@SET \"NODE_PATH=%CUSTOM%\\nm\"\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            // Non-Node cmd-shim (python)
+            "@ECHO off\r\nIF EXIST \"%dp0%\\python.exe\" (\r\n  SET \"_prog=%dp0%\\python.exe\"\r\n) ELSE (\r\n  SET \"_prog=python\"\r\n)\r\n\"%_prog%\" \"%dp0%\\cli.py\" %*\r\n",
+            // Non-Node direct binary
+            "@ECHO off\r\npython \"%~dp0\\cli.py\" %*\r\n",
+            // Unsafe Node flags
+            "@ECHO off\r\nnode --flag=%ENV% \"%~dp0\\cli.js\" %*\r\n",
+            "@ECHO off\r\nnode -- \"%~dp0\\cli.js\" %*\r\n",
+            "@ECHO off\r\nnode -r preload.js \"%~dp0\\cli.js\" %*\r\n",
+            // Mismatched IF/ELSE branches
+            "@IF EXIST \"%~dp0\\node.exe\" (\r\n  \"%~dp0\\node.exe\" \"%~dp0\\a.js\" %*\r\n) ELSE (\r\n  node \"%~dp0\\b.js\" %*\r\n)\r\n",
+            // Mismatched NODE_PATH IF/ELSE branches
+            "@IF NOT DEFINED NODE_PATH (\r\n  @SET \"NODE_PATH=C:\\a\"\r\n) ELSE (\r\n  @SET \"NODE_PATH=C:\\b;%NODE_PATH%\"\r\n)\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            // Appending to or overwriting NODE_PATH instead of prepending fails closed
+            "@SETLOCAL\r\n@SET \"NODE_PATH=%NODE_PATH%;C:\\tail\"\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            "@SETLOCAL\r\n@SET \"NODE_PATH=C:\\override\"\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            // Uninitialized %_prog%
+            "@ECHO off\r\n\"%_prog%\" \"%dp0%\\cli.js\" %*\r\n",
+            // Unclosed IF block
+            "@IF EXIST \"%~dp0\\node.exe\" (\r\n  \"%~dp0\\node.exe\" \"%~dp0\\cli.js\" %*\r\n",
+        ];
+        for (idx, shim) in cases.iter().enumerate() {
+            assert!(
+                parse_windows_node_shim(shim, dir).is_none(),
+                "case {idx} should fail closed:\n{shim}"
+            );
+        }
+
+        // Removing only the quotes around %_prog% in a canonical npm cmd-shim must fail closed
+        // because an unquoted %_prog% splits at spaces in shim_dir (e.g. C:\Program Files\Node).
+        let npm_unquoted_prog = "@ECHO off\r\n\
+            GOTO start\r\n\
+            :find_dp0\r\n\
+            SET dp0=%~dp0\r\n\
+            EXIT /b\r\n\
+            :start\r\n\
+            SETLOCAL\r\n\
+            CALL :find_dp0\r\n\
+            \r\n\
+            IF EXIST \"%dp0%\\node.exe\" (\r\n\
+              SET \"_prog=%dp0%\\node.exe\"\r\n\
+            ) ELSE (\r\n\
+              SET \"_prog=node\"\r\n\
+              SET PATHEXT=%PATHEXT:;.JS;=;%\r\n\
+            )\r\n\
+            \r\n\
+            endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & %_prog% \"%dp0%\\node_modules\\pkg\\cli.js\" %*\r\n";
+        assert!(
+            parse_windows_node_shim(npm_unquoted_prog, Path::new(r"C:\Program Files\Node"))
+                .is_none(),
+            "unquoted %_prog% in npm cmd-shim must fail closed"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_windows_node_shim_verifies_script_and_node_existence() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim_path = dir.path().join("codex.cmd");
+        let script_dir = dir.path().join("node_modules").join("codex");
+        std::fs::create_dir_all(&script_dir).unwrap();
+        let script = script_dir.join("cli.js");
+        let content = "@IF EXIST \"%~dp0\\node.exe\" (\r\n  \"%~dp0\\node.exe\" --no-warnings \"%~dp0\\node_modules\\codex\\cli.js\" %*\r\n) ELSE (\r\n  @SET PATHEXT=%PATHEXT:;.JS;=;%\r\n  node --no-warnings \"%~dp0\\node_modules\\codex\\cli.js\" %*\r\n)\r\n";
+        std::fs::write(&shim_path, content).unwrap();
+
+        let path_dir = tempfile::tempdir().unwrap();
+        let path_node = path_dir.path().join("node.exe");
+        std::fs::write(&path_node, b"").unwrap();
+        let composed_path = path_dir.path().to_string_lossy().into_owned();
+
+        // Nonexistent target script fails closed even when node.exe exists.
+        let shim_str = shim_path.to_str().unwrap();
+        assert!(resolve_windows_node_shim(shim_str, None, &composed_path).is_none());
+
+        // Creating the target script resolves via PATH node.exe.
+        std::fs::write(&script, "console.log('ok');\n").unwrap();
+        let resolved =
+            resolve_windows_node_shim(shim_str, None, &composed_path).expect("PATH node");
+        assert!(
+            resolved
+                .node
+                .eq_ignore_ascii_case(&path_node.to_string_lossy()),
+            "got {}, expected {}",
+            resolved.node,
+            path_node.display()
+        );
+        assert_eq!(
+            resolved.prefix_args,
+            vec![
+                "--no-warnings".to_owned(),
+                script.to_string_lossy().into_owned()
+            ]
+        );
+
+        // Missing node.exe everywhere fails closed.
+        assert!(resolve_windows_node_shim(shim_str, None, "").is_none());
+
+        // Sibling node.exe wins over PATH node.exe.
+        let sibling_node = dir.path().join("node.exe");
+        std::fs::write(&sibling_node, b"").unwrap();
+        let resolved =
+            resolve_windows_node_shim(shim_str, None, &composed_path).expect("sibling node");
+        assert_eq!(Path::new(&resolved.node), sibling_node);
+
+        // Windows: PATH directory with only node.cmd (no node.exe) fails closed.
+        #[cfg(windows)]
+        {
+            std::fs::remove_file(&sibling_node).unwrap();
+            let cmd_only = tempfile::tempdir().unwrap();
+            std::fs::write(cmd_only.path().join("node.cmd"), "@echo off\r\n").unwrap();
+            assert!(
+                resolve_windows_node_shim(shim_str, None, &cmd_only.path().to_string_lossy())
+                    .is_none()
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_windows_node_shim_respects_cwd_over_path_collision() {
+        let cwd_dir = tempfile::tempdir().unwrap();
+        let path_dir = tempfile::tempdir().unwrap();
+        std::fs::write(path_dir.path().join("node.exe"), b"").unwrap();
+        let path_script = path_dir.path().join("path-cli.js");
+        std::fs::write(&path_script, "console.log('path');\n").unwrap();
+        let path_shim = "@IF EXIST \"%~dp0\\node.exe\" (\r\n  \"%~dp0\\node.exe\" \"%~dp0\\path-cli.js\" %*\r\n) ELSE (\r\n  node \"%~dp0\\path-cli.js\" %*\r\n)\r\n";
+        std::fs::write(path_dir.path().join("agent.cmd"), path_shim).unwrap();
+        let path_env = path_dir.path().to_string_lossy().into_owned();
+
+        // Custom wrapper in cwd shadows recognized shim on PATH: must fail closed (None).
+        let cwd_shim = cwd_dir.path().join("agent.cmd");
+        std::fs::write(&cwd_shim, "@echo off\r\necho custom\r\n").unwrap();
+        assert!(resolve_windows_node_shim("agent.cmd", Some(cwd_dir.path()), &path_env).is_none());
+
+        // Recognized shim in cwd unwraps to cwd's script rather than PATH's script.
+        let local_script = cwd_dir.path().join("local-cli.js");
+        std::fs::write(&local_script, "console.log('local');\n").unwrap();
+        let local_shim = "@IF EXIST \"%~dp0\\node.exe\" (\r\n  \"%~dp0\\node.exe\" \"%~dp0\\local-cli.js\" %*\r\n) ELSE (\r\n  node \"%~dp0\\local-cli.js\" %*\r\n)\r\n";
+        std::fs::write(&cwd_shim, local_shim).unwrap();
+        let unwrapped = resolve_windows_node_shim("agent.cmd", Some(cwd_dir.path()), &path_env)
+            .expect("cwd shim unwraps");
+        assert_eq!(
+            unwrapped.prefix_args,
+            vec![local_script.to_string_lossy().into_owned()]
+        );
+
+        // Removing cwd shim falls back to PATH shim.
+        std::fs::remove_file(&cwd_shim).unwrap();
+        let unwrapped = resolve_windows_node_shim("agent.cmd", Some(cwd_dir.path()), &path_env)
+            .expect("PATH shim unwraps");
+        assert_eq!(
+            unwrapped.prefix_args,
+            vec![path_script.to_string_lossy().into_owned()]
+        );
+    }
+
+    #[test]
+    fn merge_windows_node_path_prepends_and_folds_case() {
+        let mut env = BTreeMap::new();
+        merge_windows_node_path(&mut env, r"C:\pnpm\nm", None);
+        assert_eq!(
+            env.get("NODE_PATH").map(String::as_str),
+            Some(r"C:\pnpm\nm")
+        );
+
+        let mut env = BTreeMap::new();
+        merge_windows_node_path(&mut env, r"C:\pnpm\nm", Some(r"C:\inherited"));
+        assert_eq!(
+            env.get("NODE_PATH").map(String::as_str),
+            Some(r"C:\pnpm\nm;C:\inherited")
+        );
+
+        let mut env = BTreeMap::from([
+            ("NODE_PATH".into(), r"C:\upper".into()),
+            ("node_path".into(), r"C:\lower".into()),
+        ]);
+        merge_windows_node_path(&mut env, r"C:\pnpm\nm", Some(r"C:\inherited"));
+        assert!(!env.contains_key("node_path"));
+        assert_eq!(
+            env.get("NODE_PATH").map(String::as_str),
+            Some(r"C:\pnpm\nm;C:\lower")
+        );
+
+        // Explicit empty NODE_PATH in env does not inherit process NODE_PATH.
+        let mut env = BTreeMap::from([("NODE_PATH".into(), String::new())]);
+        merge_windows_node_path(&mut env, r"C:\pnpm\nm", Some(r"C:\inherited"));
+        assert_eq!(
+            env.get("NODE_PATH").map(String::as_str),
+            Some(r"C:\pnpm\nm")
+        );
+    }
+
+    #[test]
+    fn windows_argv_quote_utf16_len_matches_portable_pty_rules() {
+        let quoted_len = |arg: &str| windows_command_line_utf16_len(arg, []) - 1;
+        assert_eq!(quoted_len(""), 2); // ""
+        assert_eq!(quoted_len("codex"), 5); // codex
+        assert_eq!(quoted_len(r"C:\a\b"), 6); // unquoted backslashes
+        assert_eq!(quoted_len("hello world"), 13); // "hello world"
+        assert_eq!(quoted_len("line1\nline2"), 13); // "line1\nline2"
+        assert_eq!(quoted_len(r"a b\"), 7); // "a b\\"
+        assert_eq!(quoted_len("a\"b"), 6); // "a\"b"
+        assert_eq!(quoted_len("a\\\"b"), 8); // "a\\\"b"
+        assert_eq!(quoted_len("😀"), 2); // surrogate pair = 2 UTF-16 units
+        assert_eq!(quoted_len("a 😀"), 6); // "a 😀" = 2 + 1 + 1 + 2
+
+        let cmd_len = windows_command_line_utf16_len(
+            r"C:\Program Files\nodejs\node.exe",
+            [r"C:\tools\codex.js", "hello\nworld"],
+        );
+        // `"C:\Program Files\nodejs\node.exe"` (34) + ` ` (1) + `C:\tools\codex.js` (17)
+        // + ` ` (1) + `"hello\nworld"` (13) + NUL (1) = 67
+        assert_eq!(cmd_len, 67);
+
+        let exact = "x".repeat(WINDOWS_CREATE_PROCESS_ARGV_SAFE_LIMIT - 6);
+        assert_eq!(
+            windows_command_line_utf16_len("node", [exact.as_str()]),
+            WINDOWS_CREATE_PROCESS_ARGV_SAFE_LIMIT
+        );
+        let over = "x".repeat(WINDOWS_CREATE_PROCESS_ARGV_SAFE_LIMIT - 5);
+        assert!(
+            windows_command_line_utf16_len("node", [over.as_str()])
+                > WINDOWS_CREATE_PROCESS_ARGV_SAFE_LIMIT
+        );
     }
 }

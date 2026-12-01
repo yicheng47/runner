@@ -46,9 +46,11 @@ impl SessionManager {
         role: &Role,
         plan: &router::runtime::ResumePlan,
         first_turn: Option<&str>,
+        first_turn_delivered_via_argv: bool,
         deadline: Instant,
     ) {
-        if Runtime::parse(role.runtime.as_str()).is_some_and(|runtime| !runtime.is_shell())
+        if !first_turn_delivered_via_argv
+            && Runtime::parse(role.runtime.as_str()).is_some_and(|runtime| !runtime.is_shell())
             && !plan.resuming
             && crate::session::launch::is_windows_batch(&role.command)
         {

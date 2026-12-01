@@ -767,6 +767,7 @@ impl SessionManager {
             &role,
             &plan,
             first_turn.as_deref(),
+            first_turn_delivered_via_argv,
             first_turn_deadline,
         );
 

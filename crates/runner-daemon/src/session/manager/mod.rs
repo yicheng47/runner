@@ -134,6 +134,18 @@ struct SessionHandle {
     input: input_writer::InputQueue,
 }
 
+#[cfg(all(windows, test))]
+pub(super) struct WindowsFirstTurnWorkerGuard(Arc<SessionManager>);
+
+#[cfg(all(windows, test))]
+impl Drop for WindowsFirstTurnWorkerGuard {
+    fn drop(&mut self) {
+        self.0
+            .windows_first_turn_workers
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 #[cfg(windows)]
 struct PendingFirstTurn {
     body: String,
@@ -477,6 +489,12 @@ pub struct SessionManager {
     install_checkout_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     after_install_snapshot_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
+    #[cfg(all(windows, test))]
+    windows_first_turn_timing: Mutex<(Duration, Duration, Duration)>,
+    #[cfg(all(windows, test))]
+    windows_first_turn_timeout_warnings: Mutex<Vec<String>>,
+    #[cfg(all(windows, test))]
+    windows_first_turn_workers: std::sync::atomic::AtomicUsize,
 }
 
 /// RAII guard that releases a session state's `resuming` flag on drop. The
@@ -624,6 +642,16 @@ impl SessionManager {
             install_checkout_hooks: Mutex::default(),
             #[cfg(test)]
             after_install_snapshot_hooks: Mutex::default(),
+            #[cfg(all(windows, test))]
+            windows_first_turn_timing: Mutex::new((
+                Duration::from_millis(300),
+                Duration::from_millis(1500),
+                Duration::from_secs(30),
+            )),
+            #[cfg(all(windows, test))]
+            windows_first_turn_timeout_warnings: Mutex::default(),
+            #[cfg(all(windows, test))]
+            windows_first_turn_workers: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -772,6 +800,37 @@ impl SessionManager {
             guard = next;
         }
         guard.program_turn_confirmed
+    }
+
+    #[cfg(all(windows, test))]
+    pub(crate) fn set_windows_first_turn_timing(
+        &self,
+        submit_delay: Duration,
+        retry_interval: Duration,
+        submit_timeout: Duration,
+    ) {
+        *self.windows_first_turn_timing.lock().unwrap() =
+            (submit_delay, retry_interval, submit_timeout);
+    }
+
+    #[cfg(all(windows, test))]
+    pub(crate) fn windows_first_turn_timeout_warnings(&self) -> Vec<String> {
+        self.windows_first_turn_timeout_warnings
+            .lock()
+            .unwrap()
+            .clone()
+    }
+
+    #[cfg(all(windows, test))]
+    pub(crate) fn windows_first_turn_worker_count(&self) -> usize {
+        self.windows_first_turn_workers.load(Ordering::Acquire)
+    }
+
+    #[cfg(all(windows, test))]
+    pub(super) fn track_windows_first_turn_worker(self: &Arc<Self>) -> WindowsFirstTurnWorkerGuard {
+        self.windows_first_turn_workers
+            .fetch_add(1, Ordering::AcqRel);
+        WindowsFirstTurnWorkerGuard(Arc::clone(self))
     }
 
     #[cfg(test)]

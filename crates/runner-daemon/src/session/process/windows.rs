@@ -237,9 +237,17 @@ impl RawConsoleInput {
     }
 
     pub(crate) fn read_for(&self, timeout: std::time::Duration) -> io::Result<Vec<u8>> {
+        self.read_until(timeout, |_| false)
+    }
+
+    pub(crate) fn read_until(
+        &self,
+        timeout: std::time::Duration,
+        mut done: impl FnMut(&[u8]) -> bool,
+    ) -> io::Result<Vec<u8>> {
         let deadline = Instant::now() + timeout;
         let mut bytes = Vec::new();
-        while Instant::now() < deadline {
+        while !done(&bytes) && Instant::now() < deadline {
             match self
                 .received
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -249,6 +257,10 @@ impl RawConsoleInput {
             }
         }
         Ok(bytes)
+    }
+
+    pub(crate) fn wait_until_closed(&self) {
+        while matches!(self.received.recv(), Ok(Ok(_))) {}
     }
 }
 
