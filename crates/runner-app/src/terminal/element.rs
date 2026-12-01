@@ -1839,6 +1839,16 @@ impl Element for TerminalElement {
             if flags.contains(Flags::ITALIC) {
                 cell_font = cell_font.italic();
             }
+            #[cfg(windows)]
+            if !wide && !text.is_ascii() && base_font.family.as_ref() != super::fonts::BUNDLED_FONT
+            {
+                cell_font = super::fonts::resolve_terminal_cell_font(
+                    window.text_system(),
+                    cell_font,
+                    font_size,
+                    &text,
+                );
+            }
             let link_armed = link_underlined && link_modifier_held;
             let text_color = if in_current {
                 find_text

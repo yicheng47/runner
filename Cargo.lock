@@ -5539,6 +5539,7 @@ dependencies = [
  "tree-sitter-toml-ng",
  "tree-sitter-typescript",
  "tree-sitter-yaml",
+ "ttf-parser",
  "unicode-segmentation",
  "unicode-width",
  "url",
