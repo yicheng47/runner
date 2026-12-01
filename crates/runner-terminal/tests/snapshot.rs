@@ -195,6 +195,7 @@ split_recordings! {
     copilot_first_turn => "copilot-first-turn.ndjson",
     input_claude_control_submit => "input-claude-control-submit.ndjson",
     input_claude_delete => "input-claude-delete.ndjson",
+    input_claude_wrapped_paste_submit => "input-claude-wrapped-paste-submit.ndjson",
     input_codex_active_tool_paste => "input-codex-active-tool-paste.ndjson",
     input_codex_coalesced_typing => "input-codex-coalesced-typing.ndjson",
     input_codex_filled_submit => "input-codex-filled-submit.ndjson",
