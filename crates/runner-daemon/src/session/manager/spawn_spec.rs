@@ -339,11 +339,17 @@ impl SessionManager {
             .is_some_and(|hooks| hooks.tracks_pending_turn())
             .then_some(!plan.resuming && first_turn.is_some_and(|body| !body.trim().is_empty()));
         #[cfg(windows)]
-        let first_turn = if crate::session::launch::is_windows_batch(&role.command) {
-            None
-        } else {
-            first_turn
-        };
+        use crate::session::launch;
+        #[cfg(windows)]
+        let windows_shim = (launch::is_windows_batch(&spec.command)
+            && (plan.resuming
+                || first_turn
+                    .is_none_or(|b| b.len() <= router::runtime::FIRST_TURN_ARGV_MAX_BYTES)))
+        .then(|| launch::unwrap_windows_node_shim(spec))
+        .flatten();
+        #[cfg(windows)]
+        let first_turn = first_turn
+            .filter(|_| windows_shim.is_some() || !launch::is_windows_batch(&spec.command));
         adapter.prepare_capture(app_data_dir, &spec.session_id);
         if let Some(hooks) = adapter.status_hooks().filter(|_| {
             options.status_hooks
@@ -382,31 +388,62 @@ impl SessionManager {
                 first_turn,
             }));
         let custom_flags = crate::runtimes::custom_flags::parse_lossy(&options.custom_flags);
-        let (args, _, delivered_via_argv) = compose_args(
-            adapter,
-            &custom_flags,
-            &spec.args,
-            plan,
-            mission_bus_dir,
-            &crate::runtimes::LaunchContext {
-                default_model: default_model.as_deref(),
-                env: &spec.env,
-                cwd: spec.cwd.as_deref(),
-                role_args: &role.args,
-                app_data_dir,
-                session_id: &spec.session_id,
-                resuming: plan.resuming,
-                model: role.model.as_deref(),
-                effort: role.effort.as_deref(),
-                codex_speed: role.codex_speed,
-                codex_tui_workspace: options.tui_workspace,
-                system_prompt: system_prompt_path
-                    .map(|path| path.to_string_lossy())
-                    .as_deref(),
-                first_turn,
-                mission: spec.mission,
-            },
-        );
+        let system_prompt = system_prompt_path.map(|path| path.to_string_lossy());
+        let launch_ctx = crate::runtimes::LaunchContext {
+            default_model: default_model.as_deref(),
+            env: &spec.env,
+            cwd: spec.cwd.as_deref(),
+            role_args: &role.args,
+            app_data_dir,
+            session_id: &spec.session_id,
+            resuming: plan.resuming,
+            model: role.model.as_deref(),
+            effort: role.effort.as_deref(),
+            codex_speed: role.codex_speed,
+            codex_tui_workspace: options.tui_workspace,
+            system_prompt: system_prompt.as_deref(),
+            first_turn,
+            mission: spec.mission,
+        };
+        let compose = |ctx: &crate::runtimes::LaunchContext<'_>| {
+            compose_args(
+                adapter,
+                &custom_flags,
+                &spec.args,
+                plan,
+                mission_bus_dir,
+                ctx,
+            )
+        };
+        let (args, _, delivered_via_argv) = compose(&launch_ctx);
+        #[cfg(windows)]
+        let (args, delivered_via_argv) = match windows_shim {
+            Some(shim)
+                if launch::windows_command_line_utf16_len(
+                    &shim.node,
+                    shim.prefix_args.iter().chain(&args).map(String::as_str),
+                ) <= launch::WINDOWS_CREATE_PROCESS_ARGV_SAFE_LIMIT =>
+            {
+                spec.command = shim.node;
+                if let Some(p) = shim.node_path_prefix.as_deref() {
+                    launch::merge_windows_node_path(
+                        &mut spec.env,
+                        p,
+                        std::env::var("NODE_PATH").ok().as_deref(),
+                    );
+                }
+                ([shim.prefix_args, args].concat(), delivered_via_argv)
+            }
+            Some(_) if delivered_via_argv => (
+                compose(&crate::runtimes::LaunchContext {
+                    first_turn: None,
+                    ..launch_ctx
+                })
+                .0,
+                false,
+            ),
+            _ => (args, delivered_via_argv),
+        };
         spec.args = args;
         if is_terminal_shell(role) && !spec.mission {
             crate::shell_integration::inject(spec, app_data_dir, |name| std::env::var(name).ok());

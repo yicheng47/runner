@@ -610,18 +610,120 @@ impl SessionManager {
         } else {
             pending.body
         };
-        let manager = Arc::clone(self);
-        let session_id = session_id.to_owned();
-        // The Enter delay must not stall terminal output or hold the session lock.
+        let (mgr, id) = (Arc::clone(self), session_id.to_owned());
+        // The Enter delay and retry loop must not stall terminal output or hold the session lock.
+        #[cfg(test)]
+        let worker_guard = self.track_windows_first_turn_worker();
         thread::spawn(move || {
-            if stop.load(Ordering::Relaxed) {
-                return;
-            }
-            if let Err(error) = manager.inject_paste(&session_id, payload.as_bytes()) {
-                log::warn!("first-turn delivery failed for {session_id}: {error}");
+            #[cfg(test)]
+            let _guard = worker_guard;
+            if let Err(err) =
+                mgr.deliver_windows_batch_first_turn_loop(&id, payload.as_bytes(), &stop)
+            {
+                log::warn!("first-turn delivery failed for {id}: {err}");
             }
         });
         false
+    }
+
+    #[cfg(windows)]
+    fn deliver_windows_batch_first_turn_loop(
+        &self,
+        session_id: &str,
+        payload: &[u8],
+        stop: &Arc<AtomicBool>,
+    ) -> Result<()> {
+        let Some(session) = self.session_state(session_id) else {
+            return Ok(());
+        };
+        let gate = session.lock().unwrap().delivery_gate.clone();
+        let live = |s: &SessionState| {
+            !stop.load(Ordering::Relaxed)
+                && !s.killed
+                && s.handle
+                    .as_ref()
+                    .is_some_and(|h| Arc::ptr_eq(&h.stop, stop))
+        };
+        // Queue the initial paste under the same gate/state snapshot as `start_ticket` so
+        // concurrent human input cannot interleave ahead of it, then wait outside both locks.
+        let (input, paste, start) = {
+            let d = gate.state.lock().unwrap();
+            let s = session.lock().unwrap();
+            let Some(h) = live(&s).then(|| s.handle.as_ref()).flatten() else {
+                return Ok(());
+            };
+            let input = self.input_writer(h);
+            let paste = input.push(payload)?;
+            (input, paste, (d.generation, d.next_ticket, s.turn_started))
+        };
+        self.report_overdue(session_id, paste.wait()?);
+
+        #[cfg(test)]
+        let (delay, retry, timeout) = *self.windows_first_turn_timing.lock().unwrap();
+        #[cfg(not(test))]
+        let (delay, retry, timeout) = (
+            Duration::from_millis(300),
+            Duration::from_millis(1500),
+            Duration::from_secs(30),
+        );
+        let started = Instant::now();
+        let (deadline, mut next_tick, mut armed_once) = (started + timeout, started + delay, false);
+        loop {
+            let mut d = gate.state.lock().unwrap();
+            while !stop.load(Ordering::Relaxed)
+                && (d.generation, d.next_ticket) == (start.0, start.1)
+            {
+                match next_tick.checked_duration_since(Instant::now()) {
+                    Some(rem) if !rem.is_zero() => d = gate.ready.wait_timeout(d, rem).unwrap().0,
+                    _ => break,
+                }
+            }
+            let (write, armed) = {
+                let mut s = session.lock().unwrap();
+                if (d.generation, d.next_ticket, s.turn_started) != start || !live(&s) {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    drop((s, d));
+                    log::warn!(
+                        "first-turn submission for {session_id} not confirmed within {}s",
+                        timeout.as_secs()
+                    );
+                    #[cfg(test)]
+                    self.windows_first_turn_timeout_warnings
+                        .lock()
+                        .unwrap()
+                        .push(session_id.to_owned());
+                    return Ok(());
+                }
+                let write = (!s.model.status().observation.needs_you())
+                    .then(|| input.push(b"\r"))
+                    .transpose()?;
+                let armed = (write.is_some() && !armed_once).then(|| {
+                    let prev = s.model.input_checkpoint();
+                    s.model.apply(
+                        SessionEvent::ArmCompletion,
+                        crate::session::clock::state_now(),
+                    );
+                    (prev, s.model.input_checkpoint())
+                });
+                (write, armed)
+            };
+            drop(d);
+            if let Some(write) = write {
+                let written = write.wait().inspect_err(|_| {
+                    if let Some((prev, after)) = armed {
+                        Self::roll_back_input(&session, prev, after);
+                    }
+                })?;
+                self.report_overdue(session_id, written);
+                if !armed_once {
+                    armed_once = true;
+                    self.capture_codex_session_key(session_id);
+                }
+            }
+            next_tick = (Instant::now() + retry).min(deadline);
+        }
     }
 
     /// Write raw bytes to the session's stdin. Used for keystroke

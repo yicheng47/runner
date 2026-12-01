@@ -877,7 +877,8 @@ fn windows_batch_prompt_probe() {
     let input = crate::session::process::RawConsoleInput::open().unwrap();
     let early = input.read_for(Duration::from_millis(200)).unwrap();
     assert!(early.is_empty(), "input before readiness: {early:?}");
-    let ready = std::env::var("RUNNER_BATCH_PROMPT_MODE").unwrap() == "ready";
+    let mode = std::env::var("RUNNER_BATCH_PROMPT_MODE").unwrap();
+    let ready = mode == "ready" || mode == "swallow_first_enter";
     if ready {
         print!("\x1b[?20");
         std::io::stdout().flush().unwrap();
@@ -889,15 +890,30 @@ fn windows_batch_prompt_probe() {
         print!("04h");
         std::io::stdout().flush().unwrap();
     }
-    let bytes = input.read_for(Duration::from_secs(5)).unwrap();
+    let bytes = input
+        .read_until(Duration::from_secs(5), |buf| buf.contains(&b'\r'))
+        .unwrap();
     let expected = if ready {
         b"\x1b[200~first line\nsecond line\x1b[201~\r".as_slice()
     } else {
         b"first line\nsecond line\r".as_slice()
     };
     assert_eq!(bytes, expected, "PTY first-turn bytes: {bytes:?}");
+    if mode == "swallow_first_enter" {
+        println!("SWALLOWED_FIRST_ENTER");
+        std::io::stdout().flush().unwrap();
+        let retry = input
+            .read_until(Duration::from_secs(5), |buf| buf.contains(&b'\r'))
+            .unwrap();
+        assert!(retry.contains(&b'\r'), "expected retry CR, got {retry:?}");
+        println!("ACK_SECOND_ENTER");
+    }
     println!("BATCH_INPUT_FIRST=first line");
     println!("BATCH_INPUT_SECOND=second line");
+    std::io::stdout().flush().unwrap();
+    if mode == "swallow_first_enter" {
+        input.wait_until_closed();
+    }
 }
 
 fn slot_respawn_fixture(runtime: &str, lead: bool) -> (Arc<DbPool>, tempfile::TempDir, String) {
