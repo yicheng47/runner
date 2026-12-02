@@ -744,14 +744,37 @@ impl RemoteClient {
             let attachment_generation = remote.attachment_generation;
             let wake = remote.wake.clone();
             let wake_id = address.clone();
+            let mirror_slot: Arc<std::sync::OnceLock<std::sync::Weak<TerminalMirror>>> =
+                Arc::new(std::sync::OnceLock::new());
+            let occupied_epoch = Arc::new(AtomicU64::new(0));
+            let wake_mirror = mirror_slot.clone();
+            let wake_occupied = occupied_epoch.clone();
+            let task_occupied = occupied_epoch.clone();
             let task = cx.background_spawn(async move {
-                TerminalMirror::attach_remote(
+                let mirror = TerminalMirror::attach_remote(
                     client,
                     address,
                     Arc::new(move || {
+                        if wake_mirror
+                            .get()
+                            .and_then(std::sync::Weak::upgrade)
+                            .is_some_and(|mirror| {
+                                mirror.control().controller
+                                    != runner_core::protocol::terminal::TerminalController::None
+                            })
+                        {
+                            wake_occupied.fetch_add(1, Ordering::AcqRel);
+                        }
                         let _ = wake.unbounded_send(wake_id.clone());
                     }),
-                )
+                )?;
+                let _ = mirror_slot.set(Arc::downgrade(&mirror));
+                if mirror.control().controller
+                    != runner_core::protocol::terminal::TerminalController::None
+                {
+                    task_occupied.fetch_add(1, Ordering::AcqRel);
+                }
+                Ok(mirror)
             });
             cx.spawn(async move |weak, cx| {
                 let result = task.await;
@@ -767,6 +790,7 @@ impl RemoteClient {
                             &request,
                             lifetime,
                             transport,
+                            occupied_epoch.clone(),
                             result,
                             Some(window),
                             cx,
@@ -808,6 +832,7 @@ impl RemoteClient {
         request: &Arc<()>,
         lifetime: transport::AttachmentLifetime,
         transport: Arc<transport::RemoteTransport>,
+        occupied_epoch: Arc<AtomicU64>,
         result: anyhow::Result<Arc<TerminalMirror>>,
         window: Option<&mut Window>,
         cx: &mut Context<NativeRoot>,
@@ -877,10 +902,14 @@ impl RemoteClient {
                             }
                         }
                     });
+                let last_label = terminal_label(&attachment.terminal);
                 let pane = RemotePane {
                     _lifetime: lifetime,
                     transport,
                     attachment,
+                    last_label,
+                    occupied_epoch,
+                    auto_taken_epoch: 0,
                     control_failed: false,
                     auto_taken: false,
                 };
@@ -898,55 +927,71 @@ impl RemoteClient {
         cx.notify();
     }
 
-    pub(crate) fn reconcile_auto_take(&mut self, cx: &mut Context<NativeRoot>) {
+    pub(crate) fn reconcile_auto_take(&mut self, cx: &mut Context<NativeRoot>) -> bool {
         use runner_core::protocol::terminal::TerminalController;
         let clients = state(&self.app_store, cx);
         let Some(remote) = self.workspace.as_mut() else {
-            return;
+            return false;
         };
+        let mut changed = false;
+        let mut has_unclaimed = false;
         for pane in remote.terminals.values_mut() {
             let control = pane.attachment.terminal.control();
-            if control.controller != TerminalController::None {
+            let occupied_epoch = pane.occupied_epoch.load(Ordering::Acquire);
+            if pane.auto_taken
+                && (control.controller != TerminalController::None
+                    || occupied_epoch != pane.auto_taken_epoch)
+            {
                 pane.auto_taken = false;
+                changed = true;
             }
-            if control.desktop() {
+            if control.desktop() && pane.control_failed {
                 pane.control_failed = false;
+                changed = true;
+            }
+            if control.controller == TerminalController::None && !pane.auto_taken {
+                has_unclaimed = true;
             }
         }
-        if remote.connection != Connection::Connected {
-            return;
+        if !has_unclaimed || remote.connection != Connection::Connected {
+            return changed;
         }
-        let Some(overview) = clients.read(cx).overviews.get(&remote.computer.id).cloned() else {
-            return;
-        };
         let is_tab = matches!(remote.active, Some(Item::Tab(_)));
         if let Some(Item::Tab(tab_id)) = remote.active.as_ref() {
             if remote.tab_held_elsewhere(tab_id) {
-                return;
+                return changed;
             }
         }
-        let to_take = remote
-            .visible_sessions(&overview, cx)
-            .into_iter()
-            .filter(|id| !(is_tab && remote.secondaries.contains(id)))
-            .filter(|id| {
-                overview.sessions.get(id).is_some_and(|session| {
-                    !matches!(
-                        session.status.status.effective(),
-                        Status::Stopped | Status::Error
-                    )
+        let to_take = {
+            let clients = clients.read(cx);
+            let Some(overview) = clients.overviews.get(&remote.computer.id) else {
+                return changed;
+            };
+            remote
+                .visible_sessions(overview, cx)
+                .into_iter()
+                .filter(|id| !(is_tab && remote.secondaries.contains(id)))
+                .filter(|id| {
+                    overview.sessions.get(id).is_some_and(|session| {
+                        !matches!(
+                            session.status.status.effective(),
+                            Status::Stopped | Status::Error
+                        )
+                    })
                 })
-            })
-            .filter(|id| {
-                remote.terminals.get(id).is_some_and(|pane| {
-                    pane.attachment.terminal.control().controller == TerminalController::None
-                        && !pane.auto_taken
+                .filter(|id| {
+                    remote.terminals.get(id).is_some_and(|pane| {
+                        pane.attachment.terminal.control().controller == TerminalController::None
+                            && !pane.auto_taken
+                    })
                 })
-            })
-            .collect::<Vec<_>>();
+                .collect::<Vec<_>>()
+        };
         for id in to_take {
             self.claim_remote_control_if_free(&id, cx);
+            changed = true;
         }
+        changed
     }
 }
 

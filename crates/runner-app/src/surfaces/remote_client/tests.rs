@@ -10412,6 +10412,10 @@ fn free_remote_terminal_auto_takes_once_per_uncontrolled_episode_and_never_steal
         .unwrap();
     for _ in 0..200 {
         visual.run_until_parked();
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(4));
+        visual.run_until_parked();
         let settled = mirror.control().desktop()
             && window
                 .read_with(&visual, |root, _| {
@@ -10452,6 +10456,10 @@ fn free_remote_terminal_auto_takes_once_per_uncontrolled_episode_and_never_steal
             .unwrap();
         for _ in 0..200 {
             visual.run_until_parked();
+            visual
+                .executor()
+                .advance_clock(std::time::Duration::from_millis(4));
+            visual.run_until_parked();
             if fake.claims.lock().unwrap().len() > claims_before
                 && mirror.control().controller == winner
                 && visual.debug_bounds("REMOTE_TAKEN_BACK").is_some()
@@ -10486,10 +10494,17 @@ fn free_remote_terminal_auto_takes_once_per_uncontrolled_episode_and_never_steal
         }))
         .unwrap();
     for _ in 0..200 {
-        if fake.claims.lock().unwrap().len() > claims_before && mirror.control().desktop() {
+        visual.run_until_parked();
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(4));
+        visual.run_until_parked();
+        if fake.claims.lock().unwrap().len() > claims_before
+            && mirror.control().desktop()
+            && visual.debug_bounds("REMOTE_TAKEN_BACK").is_none()
+        {
             break;
         }
-        visual.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     visual.run_until_parked();
@@ -10842,6 +10857,10 @@ fn host_split_after_take_back_attaches_new_panes_with_if_free_and_preserves_host
         .unwrap();
     for _ in 0..200 {
         visual.run_until_parked();
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(4));
+        visual.run_until_parked();
         if mirror.control().controller == host_owner
             && visual.debug_bounds("REMOTE_TAKEN_BACK").is_some()
         {
@@ -10872,6 +10891,10 @@ fn host_split_after_take_back_attaches_new_panes_with_if_free_and_preserves_host
         }))
         .unwrap();
     for _ in 0..200 {
+        visual.run_until_parked();
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(4));
         visual.run_until_parked();
         if mirror.control().desktop() {
             break;
@@ -10969,6 +10992,10 @@ fn host_split_after_take_back_attaches_new_panes_with_if_free_and_preserves_host
     .unwrap();
     fake.set_overview(data);
     for _ in 0..200 {
+        visual.run_until_parked();
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(4));
         visual.run_until_parked();
         let ready = window
             .read_with(&visual, |root, cx| root.session_is_interactive("s5", cx))
@@ -13236,4 +13263,747 @@ fn remote_terminal_file_uris_preserve_chosen_editor_for_html_and_pdf() {
         visual.simulate_mouse_move(gpui::point(px(0.), px(0.)), None, Modifiers::default());
         visual.run_until_parked();
     }
+}
+
+#[test]
+fn remote_terminal_wake_coalesces_bursts_and_only_notifies_root_on_label_or_control_change() {
+    use crate::render_counts::RenderCounts;
+    use std::time::Duration;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    let window = add_window(&mut cx, &store, temp.path(), "remote-wake-coalesce");
+    window.update(&mut cx, choose_host).unwrap();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    wait_until(&mut visual, "remote pane attached and viewed", |visual| {
+        visual.executor().advance_clock(Duration::from_millis(4));
+        visual.run_until_parked();
+        window
+            .read_with(visual, |root, _| {
+                root.remote_client
+                    .workspace()
+                    .and_then(|ws| ws.terminals.get("s"))
+                    .is_some_and(|pane| pane.attachment.terminal.viewer_count() > 0)
+            })
+            .unwrap()
+    });
+    fake.frame_entries.lock().unwrap()[0].recv().unwrap();
+
+    let (mirror, transport, address) = window
+        .read_with(&visual, |root, _| {
+            let pane = &root.remote_client.workspace().unwrap().terminals["s"];
+            (
+                pane.attachment.terminal.clone(),
+                pane.transport.clone(),
+                pane.attachment.terminal.session_id().to_owned(),
+            )
+        })
+        .unwrap();
+    let terminal_key = format!("terminal:{address}");
+
+    let counts = RenderCounts::default();
+    visual.update(|_, cx| cx.set_global(counts.clone()));
+    let root_notifies = Arc::new(AtomicUsize::new(0));
+    let emitted = Arc::new(Mutex::new(Vec::<String>::new()));
+    let root_entity = window.entity(&visual).unwrap();
+    let updates_entity = store.read_with(&visual, |store, _| store.terminal_updates.clone());
+    let _subs = visual.update(|_, cx| {
+        let notifies = root_notifies.clone();
+        let emitted_sink = emitted.clone();
+        let obs = cx.observe(&root_entity, move |_, _| {
+            notifies.fetch_add(1, Ordering::SeqCst);
+        });
+        let sub = cx.subscribe(&updates_entity, move |_, id: &String, _| {
+            emitted_sink.lock().unwrap().push(id.clone());
+        });
+        (obs, sub)
+    });
+
+    // Seed counters with one real frame and settle any pending timers.
+    window.update(&mut visual, |_, _, cx| cx.notify()).unwrap();
+    for _ in 0..5 {
+        visual.run_until_parked();
+        visual.executor().advance_clock(Duration::from_millis(10));
+        visual.run_until_parked();
+    }
+    {
+        let initial = counts.0.borrow();
+        assert!(
+            initial.get("sidebar").copied().unwrap_or_default() > 0,
+            "sidebar counter must be seeded: {initial:?}"
+        );
+        assert!(
+            initial.get(&terminal_key).copied().unwrap_or_default() > 0,
+            "terminal counter must be seeded: {initial:?}"
+        );
+    }
+
+    // 1. Burst remote output with unchanged (title, live_cwd, control) coalesces over 4 ms,
+    // emits one `terminal_updates` notification, paints the terminal once, and never notifies
+    // `NativeRoot` or busts cached regions.
+    counts.0.borrow_mut().clear();
+    root_notifies.store(0, Ordering::SeqCst);
+    emitted.lock().unwrap().clear();
+    for i in 0..20 {
+        let seq = fake.next_seq();
+        mirror.test_feed(seq, format!("\rburst-{i}").as_bytes());
+    }
+    visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_millis(3));
+    visual.run_until_parked();
+    assert!(
+        emitted.lock().unwrap().is_empty(),
+        "wakes should stay buffered before 4 ms elapses"
+    );
+    visual.executor().advance_clock(Duration::from_millis(1));
+    visual.run_until_parked();
+    assert_eq!(
+        emitted.lock().unwrap().as_slice(),
+        std::slice::from_ref(&address)
+    );
+    assert_eq!(root_notifies.load(Ordering::SeqCst), 0);
+    {
+        let rendered = counts.0.borrow();
+        assert_eq!(
+            rendered.get(&terminal_key),
+            Some(&1),
+            "burst should repaint terminal once: {rendered:?}"
+        );
+        assert_eq!(
+            rendered.get("sidebar").copied().unwrap_or_default(),
+            0,
+            "steady burst must not invalidate sidebar cached region: {rendered:?}"
+        );
+    }
+
+    // 2. Title change on wake notifies `NativeRoot`, and subsequent unchanged output stays silent.
+    counts.0.borrow_mut().clear();
+    root_notifies.store(0, Ordering::SeqCst);
+    emitted.lock().unwrap().clear();
+    transport.set_test_metadata("Updated remote title".into(), None);
+    fake.frame_senders.lock().unwrap()[0]
+        .send(Ok(TerminalFrame::Output {
+            seq: fake.next_seq(),
+            bytes: b"\r\ntitle-update".to_vec().into(),
+        }))
+        .unwrap();
+    wait_until(&mut visual, "title wake notifies root", |visual| {
+        visual.executor().advance_clock(Duration::from_millis(4));
+        visual.run_until_parked();
+        mirror.title() == "Updated remote title"
+            && root_notifies.load(Ordering::SeqCst) > 0
+            && emitted.lock().unwrap().contains(&address)
+    });
+
+    counts.0.borrow_mut().clear();
+    root_notifies.store(0, Ordering::SeqCst);
+    emitted.lock().unwrap().clear();
+    mirror.test_feed(fake.next_seq(), b"\r\nunchanged-after-title");
+    visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_millis(4));
+    visual.run_until_parked();
+    assert_eq!(
+        emitted.lock().unwrap().as_slice(),
+        std::slice::from_ref(&address)
+    );
+    assert_eq!(root_notifies.load(Ordering::SeqCst), 0);
+
+    // 3. Live cwd change on wake notifies `NativeRoot`, and unchanged follow-up output stays silent.
+    let live_dir = temp.path().to_path_buf();
+    counts.0.borrow_mut().clear();
+    root_notifies.store(0, Ordering::SeqCst);
+    emitted.lock().unwrap().clear();
+    transport.set_test_metadata("Updated remote title".into(), Some(live_dir.clone()));
+    fake.frame_senders.lock().unwrap()[0]
+        .send(Ok(TerminalFrame::Output {
+            seq: fake.next_seq(),
+            bytes: b"\r\ncwd-update".to_vec().into(),
+        }))
+        .unwrap();
+    wait_until(&mut visual, "live_cwd wake notifies root", |visual| {
+        visual.executor().advance_clock(Duration::from_millis(4));
+        visual.run_until_parked();
+        mirror.live_cwd().as_ref() == Some(&live_dir)
+            && root_notifies.load(Ordering::SeqCst) > 0
+            && emitted.lock().unwrap().contains(&address)
+    });
+
+    counts.0.borrow_mut().clear();
+    root_notifies.store(0, Ordering::SeqCst);
+    emitted.lock().unwrap().clear();
+    mirror.test_feed(fake.next_seq(), b"\r\nunchanged-after-cwd");
+    visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_millis(4));
+    visual.run_until_parked();
+    assert_eq!(
+        emitted.lock().unwrap().as_slice(),
+        std::slice::from_ref(&address)
+    );
+    assert_eq!(root_notifies.load(Ordering::SeqCst), 0);
+
+    // 4. Control change notifies `NativeRoot` and controller release triggers auto-take.
+    let (cols, rows) = mirror.size();
+    let other_controller = TerminalController::Browser {
+        channel: 0,
+        name: "Host desktop".into(),
+    };
+    root_notifies.store(0, Ordering::SeqCst);
+    fake.frame_senders.lock().unwrap()[0]
+        .send(Ok(TerminalFrame::Resized {
+            seq: fake.next_seq(),
+            cols,
+            rows,
+            cell_width: 0,
+            cell_height: 0,
+            controller: other_controller.clone(),
+        }))
+        .unwrap();
+    wait_until(
+        &mut visual,
+        "control loss shows taken-back banner",
+        |visual| {
+            visual.executor().advance_clock(Duration::from_millis(4));
+            visual.run_until_parked();
+            mirror.control().controller == other_controller
+                && root_notifies.load(Ordering::SeqCst) > 0
+                && visual.debug_bounds("REMOTE_TAKEN_BACK").is_some()
+        },
+    );
+
+    let claims_before = fake.claims.lock().unwrap().len();
+    root_notifies.store(0, Ordering::SeqCst);
+    *fake.controller.lock().unwrap() = TerminalController::None;
+    fake.frame_senders.lock().unwrap()[0]
+        .send(Ok(TerminalFrame::Resized {
+            seq: fake.next_seq(),
+            cols,
+            rows,
+            cell_width: 0,
+            cell_height: 0,
+            controller: TerminalController::None,
+        }))
+        .unwrap();
+    wait_until(
+        &mut visual,
+        "controller release auto-takes back",
+        |visual| {
+            visual.executor().advance_clock(Duration::from_millis(4));
+            visual.run_until_parked();
+            fake.claims.lock().unwrap().len() == claims_before + 1
+                && mirror.control().desktop()
+                && visual.debug_bounds("REMOTE_TAKEN_BACK").is_none()
+                && window
+                    .read_with(visual, |root, _| {
+                        !root.remote_client.workspace().unwrap().terminals["s"].auto_taken
+                    })
+                    .unwrap()
+        },
+    );
+    assert!(root_notifies.load(Ordering::SeqCst) > 0);
+}
+
+#[test]
+fn remote_latency_ticks_skip_sync_and_root_notify_unless_slow_flips_or_picker_is_open() {
+    use crate::render_counts::RenderCounts;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    fake.set_features(&["overview", "ping"]);
+    let host_b = Computer {
+        id: "host-b".into(),
+        name: "Office".into(),
+        online: true,
+        paired: true,
+        fingerprint: "host-b-key".into(),
+        ..Default::default()
+    };
+    fake.computers.lock().unwrap().push(host_b.clone());
+    clients.update(&mut cx, |clients, cx| clients.refresh(cx));
+    cx.run_until_parked();
+
+    let host_win = add_window(&mut cx, &store, temp.path(), "latency-host");
+    let other_win = add_window(&mut cx, &store, temp.path(), "latency-other");
+    let local_win = add_window(&mut cx, &store, temp.path(), "latency-local");
+    host_win.update(&mut cx, choose_host).unwrap();
+    other_win
+        .update(&mut cx, |root, window, cx| {
+            root.choose_computer(host_b.clone(), false, window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let mut visual = VisualTestContext::from_window(host_win.into(), &cx);
+    wait_until(&mut visual, "both remote hosts connected", |visual| {
+        clients.read_with(visual, |clients, _| {
+            clients.connection("host") == Connection::Connected
+                && clients.connection("host-b") == Connection::Connected
+        }) && host_win
+            .read_with(visual, |root, _| {
+                root.remote_client
+                    .workspace()
+                    .is_some_and(|ws| ws.connection == Connection::Connected)
+            })
+            .unwrap()
+            && other_win
+                .read_with(visual, |root, _| {
+                    root.remote_client
+                        .workspace()
+                        .is_some_and(|ws| ws.connection == Connection::Connected)
+                })
+                .unwrap()
+    });
+
+    let counts = RenderCounts::default();
+    visual.update(|_, cx| cx.set_global(counts.clone()));
+    let host_root_notifies = Arc::new(AtomicUsize::new(0));
+    let other_root_notifies = Arc::new(AtomicUsize::new(0));
+    let local_root_notifies = Arc::new(AtomicUsize::new(0));
+    let host_sidebar_notifies = Arc::new(AtomicUsize::new(0));
+    let client_state_notifies = Arc::new(AtomicUsize::new(0));
+
+    let host_entity = host_win.entity(&visual).unwrap();
+    let other_entity = other_win.entity(&visual).unwrap();
+    let local_entity = local_win.entity(&visual).unwrap();
+    let host_sidebar = host_win
+        .read_with(&visual, |root, _| {
+            root.remote_client.workspace().unwrap().sidebar.clone()
+        })
+        .unwrap();
+    let _subs = visual.update(|_, cx| {
+        let h = host_root_notifies.clone();
+        let o = other_root_notifies.clone();
+        let l = local_root_notifies.clone();
+        let s = host_sidebar_notifies.clone();
+        let c = client_state_notifies.clone();
+        [
+            cx.observe(&host_entity, move |_, _| {
+                h.fetch_add(1, Ordering::SeqCst);
+            }),
+            cx.observe(&other_entity, move |_, _| {
+                o.fetch_add(1, Ordering::SeqCst);
+            }),
+            cx.observe(&local_entity, move |_, _| {
+                l.fetch_add(1, Ordering::SeqCst);
+            }),
+            cx.observe(&host_sidebar, move |_, _| {
+                s.fetch_add(1, Ordering::SeqCst);
+            }),
+            cx.observe(&clients, move |_, _| {
+                c.fetch_add(1, Ordering::SeqCst);
+            }),
+        ]
+    });
+
+    // Seed a frame and settle counters.
+    host_win
+        .update(&mut visual, |_, _, cx| cx.notify())
+        .unwrap();
+    visual.run_until_parked();
+    assert!(
+        counts
+            .0
+            .borrow()
+            .get("sidebar")
+            .copied()
+            .unwrap_or_default()
+            > 0,
+        "sidebar counter must be seeded"
+    );
+
+    let reset = || {
+        counts.0.borrow_mut().clear();
+        host_root_notifies.store(0, Ordering::SeqCst);
+        other_root_notifies.store(0, Ordering::SeqCst);
+        local_root_notifies.store(0, Ordering::SeqCst);
+        host_sidebar_notifies.store(0, Ordering::SeqCst);
+        client_state_notifies.store(0, Ordering::SeqCst);
+    };
+
+    // 1. Steady-state same-host latency ticks (picker closed) skip sync and root notify.
+    reset();
+    for ms in [42, 48, 199] {
+        fake.emit(
+            "remote/latency",
+            serde_json::json!({"computer": "host", "ms": ms}),
+        );
+    }
+    wait_until(&mut visual, "steady same-host latency stored", |visual| {
+        clients.read_with(visual, |clients, _| clients.latency("host") == Some(199))
+    });
+    assert!(!clients.read_with(&visual, |clients, _| clients.slow("host")));
+    assert_eq!(client_state_notifies.load(Ordering::SeqCst), 0);
+    assert_eq!(host_sidebar_notifies.load(Ordering::SeqCst), 0);
+    assert_eq!(host_root_notifies.load(Ordering::SeqCst), 0);
+    assert_eq!(other_root_notifies.load(Ordering::SeqCst), 0);
+    assert_eq!(local_root_notifies.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        counts
+            .0
+            .borrow()
+            .get("sidebar")
+            .copied()
+            .unwrap_or_default(),
+        0
+    );
+
+    // 2. Other-host latency ticks (even flipping `slow_links`) leave `host` and local unaffected,
+    // while notifying only the window viewing `host-b`.
+    reset();
+    fake.emit(
+        "remote/latency",
+        serde_json::json!({"computer": "host-b", "ms": 250}),
+    );
+    wait_until(
+        &mut visual,
+        "other-host slow flip notifies other window",
+        |visual| {
+            clients.read_with(visual, |clients, _| clients.slow("host-b"))
+                && other_root_notifies.load(Ordering::SeqCst) > 0
+        },
+    );
+    assert_eq!(client_state_notifies.load(Ordering::SeqCst), 0);
+    assert_eq!(host_sidebar_notifies.load(Ordering::SeqCst), 0);
+    assert_eq!(host_root_notifies.load(Ordering::SeqCst), 0);
+    assert_eq!(local_root_notifies.load(Ordering::SeqCst), 0);
+
+    // 3. Same-host `slow_links` transitions (>= 200 and < 180) notify the viewed window without
+    // running `sync_remote_state`, while hysteresis ticks (180..=199) stay silent.
+    reset();
+    fake.emit(
+        "remote/latency",
+        serde_json::json!({"computer": "host", "ms": 200}),
+    );
+    wait_until(
+        &mut visual,
+        "same-host slow flip notifies host window",
+        |visual| {
+            clients.read_with(visual, |clients, _| clients.slow("host"))
+                && host_root_notifies.load(Ordering::SeqCst) > 0
+        },
+    );
+    assert_eq!(client_state_notifies.load(Ordering::SeqCst), 0);
+    assert_eq!(host_sidebar_notifies.load(Ordering::SeqCst), 0);
+    assert_eq!(other_root_notifies.load(Ordering::SeqCst), 0);
+    assert_eq!(local_root_notifies.load(Ordering::SeqCst), 0);
+
+    reset();
+    fake.emit(
+        "remote/latency",
+        serde_json::json!({"computer": "host", "ms": 185}),
+    );
+    wait_until(&mut visual, "hysteresis sample stored", |visual| {
+        clients.read_with(visual, |clients, _| clients.latency("host") == Some(185))
+    });
+    assert!(clients.read_with(&visual, |clients, _| clients.slow("host")));
+    assert_eq!(host_root_notifies.load(Ordering::SeqCst), 0);
+    assert_eq!(host_sidebar_notifies.load(Ordering::SeqCst), 0);
+
+    reset();
+    fake.emit(
+        "remote/latency",
+        serde_json::json!({"computer": "host", "ms": 179}),
+    );
+    wait_until(&mut visual, "slow clear notifies host window", |visual| {
+        clients.read_with(visual, |clients, _| !clients.slow("host"))
+            && host_root_notifies.load(Ordering::SeqCst) > 0
+    });
+    assert_eq!(client_state_notifies.load(Ordering::SeqCst), 0);
+    assert_eq!(host_sidebar_notifies.load(Ordering::SeqCst), 0);
+    assert_eq!(other_root_notifies.load(Ordering::SeqCst), 0);
+    assert_eq!(local_root_notifies.load(Ordering::SeqCst), 0);
+
+    // 4. With the computer picker open, same-host latency changes refresh the picker without
+    // running `sync_remote_state`, while other-host and duplicate ticks stay silent.
+    host_win
+        .update(&mut visual, |root, _, cx| {
+            root.remote_client.ui.picker_open = true;
+            cx.notify();
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(visual
+        .debug_bounds("COMPUTER_PICKER_LATENCY_BARS")
+        .is_some());
+
+    reset();
+    fake.emit(
+        "remote/latency",
+        serde_json::json!({"computer": "host-b", "ms": 240}),
+    );
+    wait_until(
+        &mut visual,
+        "other-host latency ignored by open picker",
+        |visual| clients.read_with(visual, |clients, _| clients.latency("host-b") == Some(240)),
+    );
+    assert_eq!(host_root_notifies.load(Ordering::SeqCst), 0);
+    assert_eq!(other_root_notifies.load(Ordering::SeqCst), 0);
+    assert_eq!(local_root_notifies.load(Ordering::SeqCst), 0);
+    assert_eq!(host_sidebar_notifies.load(Ordering::SeqCst), 0);
+
+    reset();
+    fake.emit(
+        "remote/latency",
+        serde_json::json!({"computer": "host", "ms": 65}),
+    );
+    wait_until(
+        &mut visual,
+        "open picker refreshes on same-host latency",
+        |visual| {
+            clients.read_with(visual, |clients, _| clients.latency("host") == Some(65))
+                && host_root_notifies.load(Ordering::SeqCst) > 0
+        },
+    );
+    assert_eq!(client_state_notifies.load(Ordering::SeqCst), 0);
+    assert_eq!(host_sidebar_notifies.load(Ordering::SeqCst), 0);
+    assert_eq!(other_root_notifies.load(Ordering::SeqCst), 0);
+    assert_eq!(local_root_notifies.load(Ordering::SeqCst), 0);
+    assert!(visual
+        .debug_bounds("COMPUTER_PICKER_LATENCY_BARS")
+        .is_some());
+
+    reset();
+    fake.emit(
+        "remote/latency",
+        serde_json::json!({"computer": "host", "ms": 65}),
+    );
+    visual.run_until_parked();
+    assert_eq!(host_root_notifies.load(Ordering::SeqCst), 0);
+
+    // 5. Non-`apply()` `ClientState` notifications (such as `refresh`) still notify observers
+    // and drive `sync_remote_state`.
+    reset();
+    clients.update(&mut visual, |clients, cx| clients.refresh(cx));
+    wait_until(
+        &mut visual,
+        "non-apply ClientState refresh syncs remote",
+        |visual| {
+            client_state_notifies.load(Ordering::SeqCst) > 0
+                && host_sidebar_notifies.load(Ordering::SeqCst) > 0
+                && host_root_notifies.load(Ordering::SeqCst) > 0
+                && !clients.read_with(visual, |clients, _| clients.loading)
+        },
+    );
+}
+
+#[test]
+fn remote_auto_take_recovers_after_occupied_and_release_frames_coalesced_in_same_wake_window() {
+    use std::time::Duration;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    *fake.controller.lock().unwrap() = TerminalController::None;
+    fake.fail_claim.store(true, Ordering::SeqCst);
+
+    let window = add_window(&mut cx, &store, temp.path(), "coalesced-auto-take-recovery");
+    window.update(&mut cx, choose_host).unwrap();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.update(|window, _| window.activate_window());
+    wait_until(&mut visual, "initial free claim fails once", |visual| {
+        visual.executor().advance_clock(Duration::from_millis(4));
+        visual.run_until_parked();
+        fake.claims.lock().unwrap().len() == 1
+            && visual.debug_bounds("REMOTE_CONTROL_FAILED").is_some()
+            && window
+                .read_with(visual, |root, _| {
+                    root.remote_client
+                        .workspace()
+                        .and_then(|ws| ws.terminals.get("s"))
+                        .is_some_and(|pane| pane.auto_taken)
+                })
+                .unwrap()
+    });
+    fake.frame_entries.lock().unwrap()[0]
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+
+    let mirror = window
+        .read_with(&visual, |root, _| {
+            root.remote_client.workspace().unwrap().terminals["s"]
+                .attachment
+                .terminal
+                .clone()
+        })
+        .unwrap();
+    let (cols, rows) = mirror.size();
+    fn wait_mirror(label: &str, mut pred: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !pred() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {label}"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    // 1. An uninterrupted free episode must not retry `IfFree` across subsequent output wakes.
+    for i in 0..5 {
+        fake.frame_senders.lock().unwrap()[0]
+            .send(Ok(TerminalFrame::Output {
+                seq: fake.next_seq(),
+                bytes: format!("\r\nstill-free-{i}").into_bytes().into(),
+            }))
+            .unwrap();
+        fake.frame_entries.lock().unwrap()[0]
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+    }
+    for _ in 0..2 {
+        visual.run_until_parked();
+        visual.executor().advance_clock(Duration::from_millis(4));
+        visual.run_until_parked();
+    }
+    assert_eq!(fake.claims.lock().unwrap().len(), 1);
+    assert!(fake.takes.lock().unwrap().is_empty());
+    assert_eq!(mirror.control().controller, TerminalController::None);
+    assert!(window
+        .read_with(&visual, |root, _| {
+            root.remote_client.workspace().unwrap().terminals["s"].auto_taken
+        })
+        .unwrap());
+
+    // 2. Deliver occupied (`Desktop`) and then release (`None`) frames BEFORE advancing the 4 ms
+    // test clock: the next `IfFree` fires, returns `Ok` while `Other laptop` wins the race
+    // (leaving `auto_taken=true` and `control_failed=false` with no manual take button).
+    fake.fail_claim.store(false, Ordering::SeqCst);
+    let contender = TerminalController::Browser {
+        channel: 0,
+        name: "Other laptop".into(),
+    };
+    let hook_contender = contender.clone();
+    *fake.on_claim.lock().unwrap() = Some(Box::new(move |fake| {
+        *fake.controller.lock().unwrap() = hook_contender.clone();
+    }));
+
+    fake.frame_senders.lock().unwrap()[0]
+        .send(Ok(TerminalFrame::Resized {
+            seq: fake.next_seq(),
+            cols,
+            rows,
+            cell_width: 0,
+            cell_height: 0,
+            controller: TerminalController::Desktop,
+        }))
+        .unwrap();
+    fake.frame_entries.lock().unwrap()[0]
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    wait_mirror("mirror applies coalesced occupied frame", || {
+        mirror.control().desktop()
+    });
+
+    fake.frame_senders.lock().unwrap()[0]
+        .send(Ok(TerminalFrame::Resized {
+            seq: fake.next_seq(),
+            cols,
+            rows,
+            cell_width: 0,
+            cell_height: 0,
+            controller: TerminalController::None,
+        }))
+        .unwrap();
+    fake.frame_entries.lock().unwrap()[0]
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    wait_mirror("mirror applies coalesced release frame", || {
+        mirror.control().controller == TerminalController::None
+    });
+
+    // Advance the clock once to process the coalesced wake: triggers claim #2 (`Ok`, `contender`
+    // wins and sends `Resized(contender)`), without advancing the clock again.
+    visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_millis(4));
+    visual.run_until_parked();
+    assert_eq!(fake.claims.lock().unwrap().len(), 2);
+    assert!(fake.takes.lock().unwrap().is_empty());
+
+    // 3. Now `auto_taken=true` and `control_failed=false` (prior claim returned `Ok`). Deliver
+    // the occupied `Browser` frame and a subsequent `None` release frame BEFORE advancing the
+    // 4 ms test clock so `reconcile_auto_take` never observes the occupied state.
+    fake.frame_entries.lock().unwrap()[0]
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    wait_mirror("mirror applies contender occupied frame", || {
+        mirror.control().controller == contender
+    });
+
+    *fake.controller.lock().unwrap() = TerminalController::None;
+    fake.frame_senders.lock().unwrap()[0]
+        .send(Ok(TerminalFrame::Resized {
+            seq: fake.next_seq(),
+            cols,
+            rows,
+            cell_width: 0,
+            cell_height: 0,
+            controller: TerminalController::None,
+        }))
+        .unwrap();
+    fake.frame_entries.lock().unwrap()[0]
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    wait_mirror("mirror applies release after contender", || {
+        mirror.control().controller == TerminalController::None
+    });
+
+    // Prove the pre-wake state: `auto_taken` is still true, `control_failed` is false (no manual
+    // take button), and the mirror is already back at `None`.
+    assert_eq!(fake.claims.lock().unwrap().len(), 2);
+    assert!(window
+        .read_with(&visual, |root, _| {
+            root.remote_client.workspace().unwrap().terminals["s"].auto_taken
+        })
+        .unwrap());
+    assert!(visual.debug_bounds("REMOTE_CONTROL_FAILED").is_none());
+    assert!(visual.debug_bounds("REMOTE_TAKEN_BACK").is_none());
+
+    // Advancing the 4 ms wake timer must recognize the intervening occupied episode, issue
+    // exactly one new `IfFree` claim, never force-take, and restore interactive keyboard input.
+    wait_until(
+        &mut visual,
+        "coalesced occupied-then-release recovers via one IfFree claim",
+        |visual| {
+            visual.executor().advance_clock(Duration::from_millis(4));
+            visual.run_until_parked();
+            fake.claims.lock().unwrap().len() == 3
+                && mirror.control().desktop()
+                && visual.debug_bounds("REMOTE_TAKEN_BACK").is_none()
+                && visual.debug_bounds("REMOTE_CONTROL_FAILED").is_none()
+                && window
+                    .read_with(visual, |root, cx| {
+                        !root.remote_client.workspace().unwrap().terminals["s"].auto_taken
+                            && root.session_is_interactive("s", cx)
+                    })
+                    .unwrap()
+        },
+    );
+    fake.frame_entries.lock().unwrap()[0]
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(fake.claims.lock().unwrap().len(), 3);
+    assert!(fake.takes.lock().unwrap().is_empty());
+
+    fake.input.lock().unwrap().clear();
+    window
+        .update(&mut visual, |root, window, cx| {
+            assert!(root.remote_client.focus_remote_terminal("s", window, cx));
+        })
+        .unwrap();
+    visual.simulate_keystrokes("ok");
+    visual.run_until_parked();
+    let typed: Vec<u8> = fake
+        .input
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|(_, bytes)| bytes.iter().copied())
+        .collect();
+    assert_eq!(typed, b"ok");
+    assert_eq!(fake.claims.lock().unwrap().len(), 3);
+    assert!(fake.takes.lock().unwrap().is_empty());
 }

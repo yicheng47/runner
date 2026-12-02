@@ -120,6 +120,20 @@ pub(super) enum Update {
     Forgotten(String, bool),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LatencyUpdate {
+    pub(crate) computer: String,
+    pub(crate) slow_changed: bool,
+}
+
+impl gpui::EventEmitter<LatencyUpdate> for ClientState {}
+
+pub(super) enum ApplyOutcome {
+    StateChanged,
+    LatencyChanged(LatencyUpdate),
+    Unchanged,
+}
+
 pub(crate) struct Follow {
     computer: String,
     commands: mpsc::UnboundedSender<Command>,
@@ -318,10 +332,15 @@ impl ClientState {
         let response_task = cx.spawn(async move |weak, cx| {
             while let Some(update) = responses.next().await {
                 if weak
-                    .update(cx, |state, cx| {
-                        state.apply(update);
-                        state.poll_usage(cx);
-                        cx.notify();
+                    .update(cx, |state, cx| match state.apply(update) {
+                        ApplyOutcome::StateChanged => {
+                            state.poll_usage(cx);
+                            cx.notify();
+                        }
+                        ApplyOutcome::LatencyChanged(update) => {
+                            cx.emit(update);
+                        }
+                        ApplyOutcome::Unchanged => {}
                     })
                     .is_err()
                 {
@@ -446,7 +465,12 @@ impl ClientState {
             .get(computer)
             .is_some_and(|access| access.lacks("ping"))
     }
-    pub(super) fn apply(&mut self, update: Update) {
+    pub(super) fn apply(&mut self, update: Update) -> ApplyOutcome {
+        if let Update::Event(event) = &update {
+            if event.name == "remote/latency" {
+                return self.apply_latency_event(event);
+            }
+        }
         match update {
             Update::UsageWatch(computer, popover, acquire) => {
                 self.update_usage_watch(computer, popover, acquire)
@@ -455,7 +479,7 @@ impl ClientState {
             Update::Computers(result) => {
                 self.loading = false;
                 if self.signed_in == Some(false) {
-                    return;
+                    return ApplyOutcome::StateChanged;
                 }
                 self.directory_error = result.is_err();
                 if let Ok(mut computers) = result {
@@ -504,7 +528,7 @@ impl ClientState {
             }
             Update::Overview(computer, generation, overview) => {
                 if !self.load_data_is_current(&computer, generation) {
-                    return;
+                    return ApplyOutcome::StateChanged;
                 }
                 if self.connection(&computer) != Connection::Forgotten {
                     *self.overview_revisions.entry(computer.clone()).or_default() += 1;
@@ -514,7 +538,7 @@ impl ClientState {
             }
             Update::Connection(computer, generation, connection) => {
                 if !self.load_connection_is_current(&computer, generation) {
-                    return;
+                    return ApplyOutcome::StateChanged;
                 }
                 if connection != Connection::Connected {
                     self.invalidate_capabilities(&computer);
@@ -557,6 +581,40 @@ impl ClientState {
             .retain(|computer, _| connections.get(computer) == Some(&Connection::Connected));
         self.sync_remote_worktrees();
         self.sync_attention_follows();
+        ApplyOutcome::StateChanged
+    }
+
+    fn apply_latency_event(&mut self, event: &ClientEvent) -> ApplyOutcome {
+        let Some(computer) = event
+            .payload
+            .get("computer")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+        else {
+            return ApplyOutcome::Unchanged;
+        };
+        if self.connection(&computer) != Connection::Connected {
+            return ApplyOutcome::Unchanged;
+        }
+        let Some(ms) = event.payload["ms"].as_u64() else {
+            return ApplyOutcome::Unchanged;
+        };
+        let was_slow = self.slow_links.contains(&computer);
+        if ms >= 200 {
+            self.slow_links.insert(computer.clone());
+        } else if ms < 180 {
+            self.slow_links.remove(&computer);
+        }
+        let slow_changed = self.slow_links.contains(&computer) != was_slow;
+        let latency_changed = self.latencies.insert(computer.clone(), ms) != Some(ms);
+        if slow_changed || latency_changed {
+            ApplyOutcome::LatencyChanged(LatencyUpdate {
+                computer,
+                slow_changed,
+            })
+        } else {
+            ApplyOutcome::Unchanged
+        }
     }
 
     pub(crate) fn remote_session_checkout(
@@ -848,16 +906,8 @@ impl ClientState {
                 }
             }
             "remote/latency" => {
-                if let Some(ms) = event.payload["ms"].as_u64() {
-                    if self.connection(&computer) == Connection::Connected {
-                        if ms >= 200 {
-                            self.slow_links.insert(computer.clone());
-                        } else if ms < 180 {
-                            self.slow_links.remove(&computer);
-                        }
-                        self.latencies.insert(computer, ms);
-                    }
-                }
+                let _ = self.apply_latency_event(&event);
+                return;
             }
             _ => {}
         }
