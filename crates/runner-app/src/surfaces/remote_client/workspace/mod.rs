@@ -12,7 +12,7 @@ use runner_core::companion::{Overview, SidebarNode, SidebarNodeKind, Status};
 
 use runner_core::remote::RemoteTerminal;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use std::sync::Mutex;
 
@@ -25,10 +25,23 @@ pub(crate) enum Item {
     Mission(String),
 }
 
+pub(super) type TerminalLabel = (
+    String,
+    Option<std::path::PathBuf>,
+    runner_terminal::terminal::TerminalControl,
+);
+
+pub(super) fn terminal_label(terminal: &TerminalMirror) -> TerminalLabel {
+    (terminal.title(), terminal.live_cwd(), terminal.control())
+}
+
 pub(super) struct RemotePane {
     _lifetime: transport::AttachmentLifetime,
     pub(super) transport: Arc<transport::RemoteTransport>,
     pub(super) attachment: AttachedChat,
+    pub(super) last_label: TerminalLabel,
+    pub(super) occupied_epoch: Arc<AtomicU64>,
+    pub(super) auto_taken_epoch: u64,
     control_failed: bool,
     pub(super) auto_taken: bool,
 }
@@ -101,6 +114,7 @@ pub(crate) struct RemoteWindow {
     pub(super) connection: Connection,
     epoch: u64,
     wake: futures::channel::mpsc::UnboundedSender<String>,
+    _wake_task: gpui::Task<()>,
 }
 
 impl Drop for RemoteWindow {
@@ -374,32 +388,37 @@ impl RemoteClient {
         let follow = clients.read(cx).follow(computer.id.clone());
         let usage = clients.read(cx).watch_usage(computer.id.clone(), false);
         let (wake, mut wakes) = futures::channel::mpsc::unbounded();
-        cx.spawn(async move |weak, cx| {
-            while let Some(id) = wakes.next().await {
+        let wake_task = cx.spawn(async move |weak, cx| {
+            use futures::FutureExt as _;
+            while let Some(address) = wakes.next().await {
+                let mut changed = std::collections::BTreeSet::from([address]);
+                let delay = cx
+                    .background_executor()
+                    .timer(std::time::Duration::from_millis(4))
+                    .fuse();
+                futures::pin_mut!(delay);
+                loop {
+                    futures::select_biased! {
+                        _ = delay => break,
+                        wake = wakes.next().fuse() => {
+                            if let Some(address) = wake {
+                                changed.insert(address);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
                 if weak
                     .update(cx, |root, cx| {
-                        if root
-                            .remote_client
-                            .workspace
-                            .as_ref()
-                            .is_some_and(|remote| remote.epoch == epoch)
-                        {
-                            root.app_store
-                                .read(cx)
-                                .terminal_updates
-                                .clone()
-                                .update(cx, |_, cx| cx.emit(id));
-                            root.remote_client.reconcile_auto_take(cx);
-                            cx.notify();
-                        }
+                        root.remote_client.handle_terminal_wakes(epoch, changed, cx);
                     })
                     .is_err()
                 {
                     break;
                 }
             }
-        })
-        .detach();
+        });
         let pair_epoch = clients
             .read(cx)
             .pair_epochs
@@ -508,6 +527,7 @@ impl RemoteClient {
             connection: Connection::Opening,
             epoch,
             wake,
+            _wake_task: wake_task,
         });
         self.ui.picker_open = false;
         self.root_focus.focus(window, cx);
@@ -671,6 +691,41 @@ impl RemoteClient {
                 pane.attachment.terminal_focus.focus(window, cx);
                 remote.dropped_terminal_focuses.clear();
             }
+        }
+    }
+
+    fn handle_terminal_wakes(
+        &mut self,
+        epoch: u64,
+        changed: std::collections::BTreeSet<String>,
+        cx: &mut Context<NativeRoot>,
+    ) {
+        let Some(remote) = self
+            .workspace
+            .as_mut()
+            .filter(|remote| remote.epoch == epoch)
+        else {
+            return;
+        };
+        let mut labels_changed = false;
+        let updates = self.app_store.read(cx).terminal_updates.clone();
+        for address in changed {
+            if let Some((computer, session)) = runner_core::remote::terminal_target(&address) {
+                if computer == remote.computer.id {
+                    if let Some(pane) = remote.terminals.get_mut(session) {
+                        let label = terminal_label(&pane.attachment.terminal);
+                        if pane.last_label != label {
+                            pane.last_label = label;
+                            labels_changed = true;
+                        }
+                    }
+                }
+            }
+            updates.update(cx, |_, cx| cx.emit(address));
+        }
+        let auto_take_changed = self.reconcile_auto_take(cx);
+        if labels_changed || auto_take_changed {
+            cx.notify();
         }
     }
 }

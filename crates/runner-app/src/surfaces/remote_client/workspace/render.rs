@@ -397,7 +397,13 @@ impl RemoteClient {
                 |size| (size.cols, size.rows, size.cell_width, size.cell_height),
             );
         let epoch = remote.epoch;
-        pane.auto_taken = true;
+        if !force_take
+            || terminal.control().controller
+                == runner_core::protocol::terminal::TerminalController::None
+        {
+            pane.auto_taken = true;
+            pane.auto_taken_epoch = pane.occupied_epoch.load(Ordering::Acquire);
+        }
         pane.control_failed = false;
         let taking = terminal.clone();
         let task = cx.background_spawn(async move {

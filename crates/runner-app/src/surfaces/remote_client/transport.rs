@@ -34,6 +34,8 @@ pub(crate) struct RemoteTransport {
     client: DaemonClient,
     config: Mutex<RemoteTerminal>,
     title: String,
+    #[cfg(test)]
+    test_metadata: Mutex<Option<(String, Option<std::path::PathBuf>)>>,
     first_attach: AtomicBool,
     pub(crate) connected: Arc<AtomicBool>,
 }
@@ -62,6 +64,8 @@ impl RemoteTransport {
             client,
             config: Mutex::new(config),
             title,
+            #[cfg(test)]
+            test_metadata: Mutex::new(None),
             first_attach: AtomicBool::new(take_control),
             connected,
         });
@@ -105,6 +109,11 @@ impl RemoteTransport {
         result
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_metadata(&self, title: String, live_cwd: Option<std::path::PathBuf>) {
+        *self.test_metadata.lock().unwrap() = Some((title, live_cwd));
+    }
+
     fn check(&self, address: &str) -> Result<RemoteTerminal, ClientError> {
         let config = self.config.lock().unwrap().clone();
         if address != config.address() {
@@ -118,8 +127,18 @@ impl Transport for RemoteTransport {
         match request {
             Request::terminal_metadata { session_id } => {
                 let config = self.check(&session_id)?;
+                #[cfg(test)]
+                let (title, live_cwd) = self
+                    .test_metadata
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| (self.title.clone(), None));
+                #[cfg(not(test))]
+                let (title, live_cwd) = (self.title.clone(), None);
                 Ok(Response::terminal_metadata(Ok(TerminalMetadata {
-                    title: self.title.clone(),
+                    title,
+                    live_cwd,
                     cols: config.cols,
                     rows: config.rows,
                     ..Default::default()

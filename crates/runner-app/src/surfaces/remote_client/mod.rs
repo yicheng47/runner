@@ -39,7 +39,7 @@ pub(crate) struct RemoteClient {
     app_store: Entity<AppStore>,
     root_focus: FocusHandle,
     usage_popover: Option<usage::UsageWatch>,
-    _subscription: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 impl RemoteClient {
@@ -59,6 +59,17 @@ impl RemoteClient {
                 root.return_to_this_computer(window, cx);
             }
         });
+        let latency_subscription =
+            cx.subscribe(&clients, |root, _, update: &model::LatencyUpdate, cx| {
+                let viewing = root
+                    .remote_client
+                    .workspace
+                    .as_ref()
+                    .is_some_and(|remote| remote.computer.id == update.computer);
+                if viewing && (update.slow_changed || root.remote_client.ui.picker_open) {
+                    cx.notify();
+                }
+            });
         Self {
             ui: ClientUi::new(cx),
             workspace: None,
@@ -67,7 +78,7 @@ impl RemoteClient {
             usage_popover: None,
             app_store,
             root_focus,
-            _subscription: subscription,
+            _subscriptions: [subscription, latency_subscription],
         }
     }
 
