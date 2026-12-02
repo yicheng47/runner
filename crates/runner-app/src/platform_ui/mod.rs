@@ -44,9 +44,10 @@ pub(crate) use macos::{
 };
 #[cfg(windows)]
 pub(crate) use windows::{
-    finish_window_close, navigation_left, other_shortcut_modifiers_held, primary_modifier_held,
-    sidebar_row_wrapper, sidebar_section, sync_traffic_lights, ISLAND_AREA_TOP, PRIMARY_MODIFIER,
-    SETTINGS_CONTENT_TOP, SETTINGS_DRAG_INSET, SHORTCUT_REQUIREMENTS_KEY,
+    ensure_windows_toast_icon, finish_window_close, navigation_left, other_shortcut_modifiers_held,
+    primary_modifier_held, sidebar_row_wrapper, sidebar_section, sync_traffic_lights,
+    ISLAND_AREA_TOP, PRIMARY_MODIFIER, SETTINGS_CONTENT_TOP, SETTINGS_DRAG_INSET,
+    SHORTCUT_REQUIREMENTS_KEY,
 };
 
 thread_local! {
