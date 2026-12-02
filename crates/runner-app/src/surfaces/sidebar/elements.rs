@@ -466,11 +466,13 @@ pub(super) fn sidebar_row_label(label: String, selected: bool, monospace: bool) 
         .child(label)
 }
 
-/// One cell for the row's status, its "more" button, or its shortcut pill,
-/// all 16 px or less and centred so they swap in place.
+/// One cell for the row's status, its "more" button, or its shortcut pill.
+/// Fixed at 18 px high and at least 16 px wide so narrow glyphs stay centred
+/// in place without shifting row height when bordered shortcut pills appear.
 pub(crate) fn sidebar_row_trailing_slot() -> gpui::Div {
     div()
-        .size(rems(1.))
+        .h(rems(18. / 16.))
+        .min_w(rems(1.))
         .flex_none()
         .flex()
         .items_center()
@@ -576,28 +578,72 @@ pub(super) fn pin_indicator() -> AnyElement {
         .into_any_element()
 }
 
-pub(super) fn tab_shortcut_pill(index: u8, selected: bool) -> AnyElement {
-    div()
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum TabShortcutHint {
+    CommandDigit(u8),
+    Text(String),
+}
+
+pub(super) fn tab_shortcut_hint(
+    index: u8,
+    overrides: &crate::keymap::KeymapOverrides,
+) -> Option<TabShortcutHint> {
+    let combo = crate::keymap::effective_binding(&format!("select-tab-{index}"), overrides)?;
+    if cfg!(target_os = "macos") && combo.meta && !combo.ctrl && !combo.alt && !combo.shift {
+        Some(TabShortcutHint::CommandDigit(index))
+    } else {
+        Some(TabShortcutHint::Text(crate::keymap::format_combo(&combo)))
+    }
+}
+
+pub(super) fn tab_shortcut_pill(index: u8, hint: TabShortcutHint, selected: bool) -> AnyElement {
+    let foreground = if selected {
+        theme::text()
+    } else {
+        theme::muted()
+    };
+    let pill = div()
         .when(cfg!(test), |pill| {
             pill.debug_selector(move || format!("SIDEBAR_SHORTCUT_{index}"))
         })
-        .size(rems(1.))
+        .h(rems(18. / 16.))
+        .min_w(rems(1.))
+        .px(rems(5. / 16.))
+        .gap(rems(2. / 16.))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
+        .whitespace_nowrap()
         .rounded(rems(4. / 16.))
-        .bg(theme::raised())
-        .font_family(theme::UI_MONOSPACE_FONT)
-        .font_weight(FontWeight::MEDIUM)
-        .text_size(theme::text_caption())
-        .text_color(if selected {
-            theme::text()
-        } else {
-            theme::muted()
-        })
-        .child(index.to_string())
-        .into_any_element()
+        .bg(theme::panel())
+        .border_1()
+        .border_color(theme::chrome_selected_border());
+    let text = |content: String| {
+        div()
+            .font_family(theme::UI_MONOSPACE_FONT)
+            .font_weight(FontWeight::MEDIUM)
+            .text_size(theme::text_caption())
+            .line_height(rems(10. / 16.))
+            .text_color(foreground)
+            .child(content)
+    };
+    match hint {
+        TabShortcutHint::CommandDigit(digit) => pill
+            .child(
+                svg()
+                    .when(cfg!(test), |icon| {
+                        icon.debug_selector(move || format!("SIDEBAR_SHORTCUT_ICON_{index}"))
+                    })
+                    .path("command.svg")
+                    .size(rems(9. / 16.))
+                    .flex_none()
+                    .text_color(foreground),
+            )
+            .child(text(digit.to_string()))
+            .into_any_element(),
+        TabShortcutHint::Text(label) => pill.child(text(label)).into_any_element(),
+    }
 }
 
 pub(super) fn other_modifiers_held(modifiers: gpui::Modifiers) -> bool {

@@ -512,7 +512,6 @@ impl Sidebar {
         shape: Option<super::link::MissionShape>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let store = self.app_store.read(cx);
         let shortcut = row.shortcut_row(&self.source_nodes(cx));
         let active = match &shortcut.target {
             SidebarActivationTarget::Tab { tab_id, .. } => self.tab_selected(tab_id, cx),
@@ -537,16 +536,8 @@ impl Sidebar {
         } else {
             sidebar_row_label(label, active, false).into_any_element()
         };
-        let index = index.filter(|index| {
-            keymap::effective_binding(
-                &format!("select-tab-{index}"),
-                &store.settings.keymap_overrides,
-            )
-            .is_some()
-        });
-        let trailing = if self.show_shortcut_pills && index.is_some() {
-            sidebar_row_trailing_slot()
-                .children(index.map(|index| tab_shortcut_pill(index, active)))
+        let trailing = if let Some((index, hint)) = self.visible_tab_shortcut(index, cx) {
+            sidebar_row_trailing_slot().child(tab_shortcut_pill(index, hint, active))
         } else if !renaming && self.hovered_row.as_deref() == Some(shortcut.node_id.as_str()) {
             let owner = cx.entity();
             let menu_row = row.clone();
