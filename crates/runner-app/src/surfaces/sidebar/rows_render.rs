@@ -212,11 +212,10 @@ impl Sidebar {
                 cx,
             )
         } else {
-            let show_shortcut = self.show_shortcut_pills && shortcut_index.is_some();
+            let shortcut = self.visible_tab_shortcut(shortcut_index, cx);
             let hovered = self.hovered_row.as_deref() == Some(node.id.as_str());
-            let trailing = if show_shortcut {
-                sidebar_row_trailing_slot()
-                    .children(shortcut_index.map(|index| tab_shortcut_pill(index, active)))
+            let trailing = if let Some((index, hint)) = shortcut {
+                sidebar_row_trailing_slot().child(tab_shortcut_pill(index, hint, active))
             } else if hovered {
                 sidebar_row_trailing_slot().child(
                     IconButton::new(
@@ -401,11 +400,10 @@ impl Sidebar {
                 cx,
             )
         } else {
-            let show_shortcut = self.show_shortcut_pills && shortcut_index.is_some();
+            let shortcut = self.visible_tab_shortcut(shortcut_index, cx);
             let hovered = self.hovered_row.as_deref() == Some(node.id.as_str());
-            let trailing = if show_shortcut {
-                sidebar_row_trailing_slot()
-                    .children(shortcut_index.map(|index| tab_shortcut_pill(index, active)))
+            let trailing = if let Some((index, hint)) = shortcut {
+                sidebar_row_trailing_slot().child(tab_shortcut_pill(index, hint, active))
             } else if hovered {
                 sidebar_row_trailing_slot().child(
                     IconButton::new(
@@ -1036,11 +1034,13 @@ impl Sidebar {
                 None => attention_indicator(attention).into_any_element(),
             })
             .children(
-                shortcut_index
-                    .filter(|_| self.show_shortcut_pills)
-                    .map(|index| {
-                        sidebar_row_trailing_slot()
-                            .child(tab_shortcut_pill(index, shortcut_selected))
+                self.visible_tab_shortcut(shortcut_index, cx)
+                    .map(|(index, hint)| {
+                        sidebar_row_trailing_slot().child(tab_shortcut_pill(
+                            index,
+                            hint,
+                            shortcut_selected,
+                        ))
                     }),
             )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {

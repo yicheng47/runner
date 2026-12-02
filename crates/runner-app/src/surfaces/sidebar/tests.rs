@@ -7,6 +7,8 @@ use super::elements::other_modifiers_held;
 use super::elements::sidebar_fork_menu_target;
 use super::elements::sidebar_icon_color;
 use super::elements::tab_label_live;
+use super::elements::tab_shortcut_hint;
+use super::elements::TabShortcutHint;
 use super::menus::mission_menu_entries;
 use super::menus::project_menu_entries;
 use super::menus::sidebar_tab_icon;
@@ -856,6 +858,284 @@ fn shortcut_pills_use_the_platform_primary_modifier_alone() {
         platform: cfg!(any(windows, target_os = "linux")),
         ..Default::default()
     }));
+}
+
+#[test]
+fn tab_shortcut_pill_labels_include_platform_primary_modifier() {
+    let defaults = keymap::KeymapOverrides::new();
+    let unbound: keymap::KeymapOverrides = keymap::tab_selection_entries()
+        .map(|entry| (entry.id.to_owned(), None))
+        .collect();
+    for index in 1..=9 {
+        let expected = if cfg!(target_os = "macos") {
+            TabShortcutHint::CommandDigit(index)
+        } else {
+            TabShortcutHint::Text(format!("Ctrl+{index}"))
+        };
+        assert_eq!(tab_shortcut_hint(index, &defaults), Some(expected));
+        assert_eq!(tab_shortcut_hint(index, &unbound), None);
+    }
+}
+
+struct SidebarContentsRenderTest {
+    sidebar: Entity<Sidebar>,
+    show_pills: bool,
+}
+
+impl Render for SidebarContentsRenderTest {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let show_pills = self.show_pills;
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(self.sidebar.update(cx, |sidebar, cx| {
+                let tabs = TabSet::from_rows(&sidebar.app_store.read(cx).nodes);
+                sidebar.show_shortcut_pills = show_pills;
+                sidebar.refresh_shortcut_rows(&tabs, cx);
+                if sidebar.settings(cx).sidebar_active_only {
+                    sidebar
+                        .render_active_groups(sidebar.resolved_active_rows_for_tabs(&tabs, cx), cx)
+                        .into_any_element()
+                } else {
+                    let rows = sidebar.resolved_sidebar_rows_for_tabs(&tabs, cx);
+                    let visible = rows
+                        .iter()
+                        .map(|row| row.node().id.clone())
+                        .collect::<Vec<_>>();
+                    div()
+                        .w_full()
+                        .px_3()
+                        .flex()
+                        .flex_col()
+                        .children(rows.into_iter().map(|row| {
+                            let shortcut_index =
+                                sidebar.tab_index_by_node.get(&row.node().id).copied();
+                            sidebar.render_sidebar_row(
+                                row,
+                                None,
+                                shortcut_index,
+                                DropKind::Leaf,
+                                None,
+                                visible.clone(),
+                                cx,
+                            )
+                        }))
+                        .into_any_element()
+                }
+            }))
+    }
+}
+
+#[test]
+fn tab_shortcut_pills_expand_horizontally_within_sidebar_rows() {
+    use runner_core::protocol::status::{AgentStatus, Lifecycle};
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let long_title =
+        "Very long sidebar row title that must truncate cleanly when the shortcut pill shows";
+    for active_only in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        let (pool, store) = seeded_store(&mut cx, temp.path());
+        let conn = pool.get().unwrap();
+        conn.execute_batch(&format!(
+            "INSERT INTO sessions(id, title, cwd, status, agent_runtime, agent_command)
+             VALUES ('chat', '{long_title}', '/tmp/shortcut-pill', 'stopped', 'codex', 'codex');"
+        ))
+        .unwrap();
+        let layout = PaneLayout::single(Some("chat"), &["chat".into()]);
+        let tab =
+            runner_daemon::repo::node::create_tab(&conn, None, "", 0, &layout.serialize().unwrap())
+                .unwrap();
+        drop(conn);
+        store.update(&mut cx, |store, cx| {
+            store.refresh_sessions(cx);
+            store.refresh_nodes(cx).unwrap();
+            store.settings.sidebar_active_only = active_only;
+            store.session_statuses.insert(
+                "chat".into(),
+                AgentStatus {
+                    lifecycle: Lifecycle::Stopped,
+                    unread_since: Some(1),
+                    ..Default::default()
+                },
+            );
+        });
+        let sidebar = cx.new(|cx| Sidebar::new(WeakEntity::new_invalid(), store.clone(), None, cx));
+        let host = cx.add_window(|_, _| SidebarContentsRenderTest {
+            sidebar: sidebar.clone(),
+            show_pills: false,
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(240.), px(600.)));
+        visual.run_until_parked();
+
+        let row_selector: &'static str = Box::leak(
+            if active_only {
+                format!("SIDEBAR_ROW active-{}", tab.id)
+            } else {
+                format!("SIDEBAR_ROW sidebar-tab-{}", tab.id)
+            }
+            .into_boxed_str(),
+        );
+        let resting_row = visual
+            .debug_bounds(row_selector)
+            .expect("resting sidebar row should render");
+
+        host.update(&mut visual, |view, _, cx| {
+            view.show_pills = true;
+            cx.notify();
+        })
+        .unwrap();
+        visual.run_until_parked();
+
+        let target_index = sidebar
+            .read_with(&visual, |sidebar, _| {
+                sidebar.tab_index_by_node.get(&tab.id).copied()
+            })
+            .expect("target tab should have a shortcut index");
+        let pill_selector: &'static str =
+            Box::leak(format!("SIDEBAR_SHORTCUT_{target_index}").into_boxed_str());
+        let pill = visual
+            .debug_bounds(pill_selector)
+            .expect("shortcut pill should render for target tab");
+        let title_selector: &'static str = Box::leak(
+            if active_only {
+                format!("ACTIVE_TITLE {}", tab.id)
+            } else {
+                format!("SIDEBAR_ITEM_TITLE:{long_title}")
+            }
+            .into_boxed_str(),
+        );
+        let row = visual
+            .debug_bounds(row_selector)
+            .expect("sidebar row should render");
+        let title = visual
+            .debug_bounds(title_selector)
+            .expect("sidebar row title should render");
+        assert!(
+            (row.size.height - resting_row.size.height).abs() <= px(0.5),
+            "active_only={active_only}: revealing pill must not change row height: before={resting_row:?} after={row:?}"
+        );
+        assert!(
+            (pill.size.height - px(18.)).abs() <= px(1.),
+            "active_only={active_only}: pill height should be 18 px: {pill:?}"
+        );
+        assert!(
+            pill.size.width > px(16.),
+            "active_only={active_only}: pill should widen for modifier + digit: {pill:?}"
+        );
+        if cfg!(target_os = "macos") {
+            let icon_selector: &'static str =
+                Box::leak(format!("SIDEBAR_SHORTCUT_ICON_{target_index}").into_boxed_str());
+            let icon = visual
+                .debug_bounds(icon_selector)
+                .expect("macOS shortcut pill should render command icon");
+            assert!(
+                (icon.size.width - px(9.)).abs() <= px(0.5)
+                    && (icon.size.height - px(9.)).abs() <= px(0.5),
+                "active_only={active_only}: command icon should be 9x9 px: {icon:?}"
+            );
+            assert!(
+                icon.left() >= pill.left()
+                    && icon.right() <= pill.right()
+                    && icon.top() >= pill.top()
+                    && icon.bottom() <= pill.bottom(),
+                "active_only={active_only}: command icon must sit inside pill: icon={icon:?} pill={pill:?}"
+            );
+        }
+        assert!(
+            pill.left() >= row.left()
+                && pill.right() <= row.right()
+                && pill.top() >= row.top()
+                && pill.bottom() <= row.bottom(),
+            "active_only={active_only}: pill must sit inside its own row: pill={pill:?} row={row:?}"
+        );
+        assert!(
+            title.right() <= pill.left(),
+            "active_only={active_only}: truncated title must not overlap pill: title={title:?} pill={pill:?}"
+        );
+
+        // Unbinding the tab-selection group suppresses shortcut pills across
+        // tab, mission, and active rows and keeps normal trailing indicators.
+        store.update(&mut visual, |store, cx| {
+            for entry in keymap::tab_selection_entries() {
+                store
+                    .settings
+                    .keymap_overrides
+                    .insert(entry.id.into(), None);
+            }
+            cx.notify();
+        });
+        host.update(&mut visual, |_, _, cx| cx.notify()).unwrap();
+        visual.run_until_parked();
+        for index in 1..=9 {
+            let selector: &'static str =
+                Box::leak(format!("SIDEBAR_SHORTCUT_{index}").into_boxed_str());
+            assert!(
+                visual.debug_bounds(selector).is_none(),
+                "active_only={active_only}: unbound group must hide {selector}"
+            );
+        }
+        let unread_dot = visual
+            .debug_bounds("STATUS_ROLLUP_UNREAD_DOT")
+            .expect("normal trailing status should show when shortcuts are unbound");
+        let row = visual
+            .debug_bounds(row_selector)
+            .expect("sidebar row should still render when shortcuts are unbound");
+        assert!(
+            unread_dot.top() >= row.top() && unread_dot.bottom() <= row.bottom(),
+            "active_only={active_only}: unread dot should belong to target row: dot={unread_dot:?} row={row:?}"
+        );
+
+        // Inline rename rows in Projects must also honor the unbound group.
+        if !active_only {
+            host.update(&mut visual, |_, window, cx| {
+                sidebar.update(cx, |sidebar, cx| {
+                    sidebar.begin_sidebar_rename(
+                        SidebarRenameTarget::Tab {
+                            node_id: tab.id.clone(),
+                            original: long_title.into(),
+                            session_id: Some("chat".into()),
+                        },
+                        long_title.into(),
+                        "Chat name".into(),
+                        window,
+                        cx,
+                    );
+                });
+                cx.notify();
+            })
+            .unwrap();
+            visual.run_until_parked();
+            assert!(
+                visual.debug_bounds(pill_selector).is_none(),
+                "unbound group must hide shortcut pill on inline-rename row"
+            );
+
+            store.update(&mut visual, |store, cx| {
+                store.settings.keymap_overrides.clear();
+                cx.notify();
+            });
+            host.update(&mut visual, |_, _, cx| cx.notify()).unwrap();
+            visual.run_until_parked();
+            let rename_pill = visual
+                .debug_bounds(pill_selector)
+                .expect("re-enabled group should show shortcut pill on inline-rename row");
+            let rename_row_selector: &'static str =
+                Box::leak(format!("SIDEBAR_ROW sidebar-rename-{}", tab.id).into_boxed_str());
+            let rename_row = visual
+                .debug_bounds(rename_row_selector)
+                .expect("inline-rename row should render");
+            assert!(
+                rename_pill.left() >= rename_row.left()
+                    && rename_pill.right() <= rename_row.right()
+                    && rename_pill.top() >= rename_row.top()
+                    && rename_pill.bottom() <= rename_row.bottom(),
+                "inline-rename pill must sit inside its row: pill={rename_pill:?} row={rename_row:?}"
+            );
+        }
+    }
 }
 
 #[test]

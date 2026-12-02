@@ -1,5 +1,7 @@
 use super::elements::command_held_alone;
 use super::elements::other_modifiers_held;
+use super::elements::tab_shortcut_hint;
+use super::elements::TabShortcutHint;
 
 use super::*;
 use crate::surfaces::sidebar::logic::{
@@ -233,6 +235,19 @@ impl Sidebar {
         if std::mem::take(&mut self.show_shortcut_pills) {
             cx.notify();
         }
+    }
+
+    pub(super) fn visible_tab_shortcut(
+        &self,
+        index: Option<u8>,
+        cx: &App,
+    ) -> Option<(u8, TabShortcutHint)> {
+        if !self.show_shortcut_pills {
+            return None;
+        }
+        let index = index?;
+        let hint = tab_shortcut_hint(index, &self.app_store.read(cx).settings.keymap_overrides)?;
+        Some((index, hint))
     }
 
     pub(super) fn activate_sidebar_session(
