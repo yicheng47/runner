@@ -215,10 +215,16 @@ fn mission_resume_keeps_definition_and_restart_rebuilds_from_role_and_roster() {
 #[test]
 fn failed_runtime_changing_restart_keeps_definition_and_conversation_key_consistent() {
     let (pool, home, id) = slot_respawn_fixture("codex", false);
+    let cwd = home.path().join("fixture");
+    std::fs::create_dir(&cwd).unwrap();
+    let cwd_str = cwd.to_string_lossy().into_owned();
     let conn = pool.get().unwrap();
     let original = crate::repo::session::get_row(&conn, &id).unwrap().unwrap();
-    conn.execute("UPDATE sessions SET cwd = '/fixture' WHERE id = ?1", [&id])
-        .unwrap();
+    conn.execute(
+        "UPDATE sessions SET cwd = ?2 WHERE id = ?1",
+        params![&id, &cwd_str],
+    )
+    .unwrap();
     let role_id = original.role_id.as_deref().unwrap();
     let mut edited = crate::ops::role::get(&conn, role_id).unwrap();
     edited.runtime = "claude-code".into();
@@ -246,7 +252,9 @@ fn failed_runtime_changing_restart_keeps_definition_and_conversation_key_consist
     let key = failed.agent_session_key.as_deref().unwrap();
     uuid::Uuid::parse_str(key).unwrap();
 
-    let transcripts = home.path().join(".claude/projects/-fixture");
+    let transcripts = home.path().join(".claude/projects").join(
+        crate::runtimes::claude_code::claude_code_project_dir(&cwd_str),
+    );
     std::fs::create_dir_all(&transcripts).unwrap();
     std::fs::write(transcripts.join(format!("{key}.jsonl")), "{}\n").unwrap();
     *fake.spawn_failure_handle.lock().unwrap() = None;

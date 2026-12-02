@@ -22,7 +22,7 @@ use crate::session::status::{Activity, AgentStatus, ObservationSource, TurnOutco
 use crate::model::Runtime;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::thread;
@@ -475,6 +475,9 @@ pub struct SessionManager {
     control_group_revision: AtomicU64,
     last_desktop_cell_size: Mutex<Option<(u16, u16)>>,
     kitty_relay_store: Mutex<Option<Arc<runner_terminal::kitty::RelayStore>>>,
+    unstopped_late_handles: Mutex<Vec<Arc<RetainedLateHandleEntry>>>,
+    publish_locks: KeyedLockMap,
+    mission_publish_locks: KeyedLockMap,
     #[cfg(test)]
     wake_baseline_read: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     #[cfg(test)]
@@ -489,12 +492,170 @@ pub struct SessionManager {
     install_checkout_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     after_install_snapshot_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    resume_trust_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    before_claim_finish_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    agy_summary_baseline_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    agy_capture_start_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
     #[cfg(all(windows, test))]
     windows_first_turn_timing: Mutex<(Duration, Duration, Duration)>,
     #[cfg(all(windows, test))]
     windows_first_turn_timeout_warnings: Mutex<Vec<String>>,
     #[cfg(all(windows, test))]
     windows_first_turn_workers: std::sync::atomic::AtomicUsize,
+}
+
+struct KeyedLockSlot {
+    locked: bool,
+    waiters: usize,
+}
+
+/// Per-ID mutual exclusion map whose entries reclaim automatically when the
+/// last active holder/waiter drops its guard (including on error or panic).
+#[derive(Default)]
+pub(crate) struct KeyedLockMap {
+    slots: Mutex<HashMap<String, KeyedLockSlot>>,
+    wake: Condvar,
+}
+
+pub(crate) struct KeyedLockGuard<'a> {
+    map: &'a KeyedLockMap,
+    key: String,
+}
+
+impl KeyedLockMap {
+    pub(crate) fn lock<'a>(&'a self, key: &str) -> KeyedLockGuard<'a> {
+        let mut slots = self.slots.lock().unwrap();
+        let entry = slots.entry(key.to_owned()).or_insert(KeyedLockSlot {
+            locked: false,
+            waiters: 0,
+        });
+        entry.waiters += 1;
+        #[cfg(test)]
+        self.wake.notify_all();
+        while slots.get(key).is_some_and(|slot| slot.locked) {
+            slots = self.wake.wait(slots).unwrap();
+        }
+        slots
+            .get_mut(key)
+            .expect("keyed lock slot stays present while waiter count > 0")
+            .locked = true;
+        KeyedLockGuard {
+            map: self,
+            key: key.to_owned(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.slots.lock().unwrap().len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_waiters(
+        &self,
+        key: &str,
+        min_waiters: usize,
+        timeout: Duration,
+    ) -> bool {
+        let slots = self.slots.lock().unwrap();
+        let (slots, _) = self
+            .wake
+            .wait_timeout_while(slots, timeout, |map| {
+                map.get(key).map_or(0, |slot| slot.waiters) < min_waiters
+            })
+            .unwrap();
+        slots.get(key).map_or(0, |slot| slot.waiters) >= min_waiters
+    }
+}
+
+impl Drop for KeyedLockGuard<'_> {
+    fn drop(&mut self) {
+        let mut slots = self.map.slots.lock().unwrap();
+        if let Some(slot) = slots.get_mut(&self.key) {
+            slot.locked = false;
+            slot.waiters = slot.waiters.saturating_sub(1);
+            if slot.waiters == 0 {
+                slots.remove(&self.key);
+            }
+        }
+        self.map.wake.notify_all();
+    }
+}
+
+/// Late-spawned runtime handle whose initial `runtime.stop` failed after
+/// shutdown or launch-resume timeout revocation, retained until termination is
+/// confirmed so surviving children never go untracked.
+pub(super) struct UnstoppedLateHandle {
+    pub(super) session_id: String,
+    pub(super) mission_id: Option<String>,
+    pub(super) role_id: Option<String>,
+    pub(super) runtime_session: RuntimeSession,
+    pub(super) output: super::runtime::OutputStream,
+    pub(super) app_data_dir: PathBuf,
+    pub(super) rollback_pool: Option<Arc<DbPool>>,
+}
+
+pub(super) struct RetainedLateHandleEntry {
+    pub(super) session_id: String,
+    pub(super) mission_id: Option<String>,
+    pub(super) role_id: Option<String>,
+    pub(super) cleared: AtomicBool,
+    pub(super) handle: Mutex<Option<UnstoppedLateHandle>>,
+}
+
+/// Exclusive publish/revoke token shared between the launch-resume dispatcher
+/// and a single worker attempt so a timed-out worker can never publish a late
+/// PTY after its timeout has been reported, and an already-published worker is
+/// never falsely reported as timed out.
+#[derive(Clone)]
+pub(crate) struct LaunchResumePermit {
+    state: Arc<AtomicU8>,
+}
+
+impl LaunchResumePermit {
+    const ACTIVE: u8 = 0;
+    const PUBLISHED: u8 = 1;
+    const REVOKED: u8 = 2;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Arc::new(AtomicU8::new(Self::ACTIVE)),
+        }
+    }
+
+    pub(crate) fn try_publish(&self) -> bool {
+        self.state
+            .compare_exchange(
+                Self::ACTIVE,
+                Self::PUBLISHED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    pub(crate) fn try_revoke(&self) -> bool {
+        self.state
+            .compare_exchange(
+                Self::ACTIVE,
+                Self::REVOKED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    pub(crate) fn is_published(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::PUBLISHED
+    }
+
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::REVOKED
+    }
 }
 
 /// RAII guard that releases a session state's `resuming` flag on drop. The
@@ -628,6 +789,9 @@ impl SessionManager {
             control_group_revision: AtomicU64::new(0),
             last_desktop_cell_size: Mutex::new(None),
             kitty_relay_store: Mutex::new(None),
+            unstopped_late_handles: Mutex::default(),
+            publish_locks: KeyedLockMap::default(),
+            mission_publish_locks: KeyedLockMap::default(),
             #[cfg(test)]
             wake_baseline_read: Mutex::default(),
             #[cfg(test)]
@@ -642,6 +806,14 @@ impl SessionManager {
             install_checkout_hooks: Mutex::default(),
             #[cfg(test)]
             after_install_snapshot_hooks: Mutex::default(),
+            #[cfg(test)]
+            resume_trust_hooks: Mutex::default(),
+            #[cfg(test)]
+            before_claim_finish_hooks: Mutex::default(),
+            #[cfg(test)]
+            agy_summary_baseline_hooks: Mutex::default(),
+            #[cfg(test)]
+            agy_capture_start_hooks: Mutex::default(),
             #[cfg(all(windows, test))]
             windows_first_turn_timing: Mutex::new((
                 Duration::from_millis(300),
@@ -699,6 +871,98 @@ impl SessionManager {
             .unwrap()
             .remove(session_id)
         {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_resume_trust_hook(
+        &self,
+        session_id: &str,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        self.resume_trust_hooks
+            .lock()
+            .unwrap()
+            .insert(session_id.to_owned(), Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(super) fn run_resume_trust_hook(&self, session_id: &str) {
+        let hook = self.resume_trust_hooks.lock().unwrap().remove(session_id);
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_claim_finish_hook(
+        &self,
+        session_id: &str,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        self.before_claim_finish_hooks
+            .lock()
+            .unwrap()
+            .insert(session_id.to_owned(), Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_before_claim_finish_hook(&self, session_id: &str) {
+        let hook = self
+            .before_claim_finish_hooks
+            .lock()
+            .unwrap()
+            .remove(session_id);
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_agy_summary_baseline_hook(
+        &self,
+        session_id: &str,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        self.agy_summary_baseline_hooks
+            .lock()
+            .unwrap()
+            .insert(session_id.to_owned(), Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_agy_summary_baseline_hook(&self, session_id: &str) {
+        let hook = self
+            .agy_summary_baseline_hooks
+            .lock()
+            .unwrap()
+            .remove(session_id);
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_agy_capture_start_hook(
+        &self,
+        session_id: &str,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        self.agy_capture_start_hooks
+            .lock()
+            .unwrap()
+            .insert(session_id.to_owned(), Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_agy_capture_start_hook(&self, session_id: &str) {
+        let hook = self
+            .agy_capture_start_hooks
+            .lock()
+            .unwrap()
+            .remove(session_id);
+        if let Some(hook) = hook {
             hook();
         }
     }

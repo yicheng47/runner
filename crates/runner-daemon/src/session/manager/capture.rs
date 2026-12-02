@@ -9,6 +9,83 @@ impl SessionManager {
         crate::runtimes::for_key(runtime_key).capture_prompt(session_id, first_turn)
     }
 
+    pub(super) fn prepare_runtime_capture_baseline(
+        &self,
+        role: &Role,
+        session_id: &str,
+        cwd: Option<&str>,
+        initial_key: Option<&str>,
+        fresh: bool,
+        pool: &DbPool,
+    ) -> crate::runtimes::PreparedRuntimeCapture {
+        crate::runtimes::for_key(&role.runtime).prepare_capture_baseline(
+            crate::runtimes::PrepareCaptureContext {
+                #[cfg(test)]
+                manager: self,
+                session_id,
+                role_args: &role.args,
+                role_env: &role.env,
+                cwd,
+                initial_key,
+                fresh,
+                pool,
+            },
+        )
+    }
+
+    pub(super) fn bind_prepared_runtime_capture(
+        &self,
+        role: &Role,
+        prepared: &mut crate::runtimes::PreparedRuntimeCapture,
+        session_id: &str,
+        app_data_dir: &Path,
+        row_started_at: &str,
+        initial_key: Option<String>,
+    ) {
+        crate::runtimes::for_key(&role.runtime).bind_prepared_capture(
+            prepared,
+            self,
+            session_id,
+            app_data_dir,
+            row_started_at,
+            initial_key,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_prepared_runtime_capture(
+        self: &Arc<Self>,
+        role: &Role,
+        prepared: crate::runtimes::PreparedRuntimeCapture,
+        session_id: &str,
+        mission_id: Option<String>,
+        cwd: Option<String>,
+        initial_key: Option<String>,
+        app_data_dir: &Path,
+        row_started_at: &str,
+        stop: Arc<AtomicBool>,
+        pool: &Arc<DbPool>,
+        events: &Arc<dyn SessionEvents>,
+    ) {
+        crate::runtimes::for_key(&role.runtime).start_prepared_capture(
+            prepared,
+            crate::runtimes::CaptureContext {
+                manager: Arc::downgrade(self),
+                session_id: session_id.to_owned(),
+                mission_id,
+                role_args: role.args.clone(),
+                role_env: role.env.clone(),
+                cwd,
+                initial_key,
+                app_data_dir: app_data_dir.to_path_buf(),
+                row_started_at: row_started_at.to_owned(),
+                stop,
+                pool: Arc::clone(pool),
+                events: Arc::clone(events),
+            },
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn start_runtime_capture(
         self: &Arc<Self>,

@@ -1258,8 +1258,12 @@ pub async fn mission_rename_impl(state: &AppCore, id: String, title: String) -> 
 /// the workspace UI can guard it behind an explicit confirm.
 pub async fn mission_archive_impl(state: &AppCore, id: String) -> Result<Mission> {
     close_mission_drawer_shells(state, &id)?;
-    state.sessions.kill_all_for_mission(&id)?;
+    // Serialize the final pre-commit kill and archive stamp against mission-slot
+    // publication so a kill failure leaves the mission running and retryable,
+    // and no slot can publish after `stop()` commits.
     let mission = {
+        let _mission_publish = state.sessions.lock_mission_publish(&id);
+        state.sessions.kill_all_for_mission(&id)?;
         let mut conn = state.db.get()?;
         stop(&mut conn, &state.app_data_dir, &id)?
     };

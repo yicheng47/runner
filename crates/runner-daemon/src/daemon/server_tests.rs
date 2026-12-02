@@ -1550,7 +1550,6 @@ impl KittySocketFixture {
     }
 }
 
-#[cfg(unix)]
 fn wait_until_cond(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
@@ -2073,4 +2072,2597 @@ fn forward_terminal_propagates_mid_stream_snapshot_reader_failure_in_wire_order(
     assert!(err_msg
         .unwrap_or_default()
         .contains("injected spill read error"));
+}
+
+type SpawnHook = Box<dyn FnOnce() + Send>;
+
+struct RecordingLaunchRuntime {
+    spawned: Mutex<Vec<String>>,
+    stopped: Mutex<Vec<String>>,
+    streams:
+        Mutex<HashMap<String, std::sync::mpsc::Sender<crate::session::runtime::RuntimeOutput>>>,
+    stop_flags: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
+    stop_flag_observed_on_stop: Mutex<Vec<(String, bool)>>,
+    spawn_hooks: Mutex<HashMap<String, SpawnHook>>,
+    stop_hooks: Mutex<HashMap<String, SpawnHook>>,
+    stop_failures: Mutex<HashMap<String, usize>>,
+}
+
+impl RecordingLaunchRuntime {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            spawned: Mutex::new(Vec::new()),
+            stopped: Mutex::new(Vec::new()),
+            streams: Mutex::new(HashMap::new()),
+            stop_flags: Mutex::new(HashMap::new()),
+            stop_flag_observed_on_stop: Mutex::new(Vec::new()),
+            spawn_hooks: Mutex::new(HashMap::new()),
+            stop_hooks: Mutex::new(HashMap::new()),
+            stop_failures: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn set_spawn_hook(&self, session_id: impl Into<String>, hook: impl FnOnce() + Send + 'static) {
+        self.spawn_hooks
+            .lock()
+            .unwrap()
+            .insert(session_id.into(), Box::new(hook));
+    }
+
+    fn set_stop_hook(&self, session_id: impl Into<String>, hook: impl FnOnce() + Send + 'static) {
+        self.stop_hooks
+            .lock()
+            .unwrap()
+            .insert(session_id.into(), Box::new(hook));
+    }
+
+    fn fail_next_stops(&self, session_id: impl Into<String>, count: usize) {
+        self.stop_failures
+            .lock()
+            .unwrap()
+            .insert(session_id.into(), count);
+    }
+
+    fn stop_flag_set(&self, session_id: &str) -> bool {
+        self.stop_flags
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    fn stream_connected(&self, session_id: &str) -> bool {
+        self.streams
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .is_some_and(|tx| {
+                tx.send(crate::session::runtime::RuntimeOutput::Stream(Vec::new()))
+                    .is_ok()
+            })
+    }
+
+    fn stop_flag_observed_on_stop(&self, session_id: &str) -> Vec<bool> {
+        self.stop_flag_observed_on_stop
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, _)| id == session_id)
+            .map(|(_, flag)| *flag)
+            .collect()
+    }
+
+    fn spawned(&self) -> Vec<String> {
+        self.spawned.lock().unwrap().clone()
+    }
+
+    fn stopped(&self) -> Vec<String> {
+        self.stopped.lock().unwrap().clone()
+    }
+}
+
+impl crate::session::runtime::SessionRuntime for RecordingLaunchRuntime {
+    fn spawn(
+        &self,
+        spec: crate::session::runtime::SpawnSpec,
+    ) -> crate::session::runtime::RuntimeResult<(
+        crate::session::runtime::RuntimeSession,
+        crate::session::runtime::OutputStream,
+    )> {
+        let hook = self.spawn_hooks.lock().unwrap().remove(&spec.session_id);
+        if let Some(hook) = hook {
+            hook();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.spawned.lock().unwrap().push(spec.session_id.clone());
+        self.streams
+            .lock()
+            .unwrap()
+            .insert(spec.session_id.clone(), tx);
+        self.stop_flags
+            .lock()
+            .unwrap()
+            .insert(spec.session_id.clone(), Arc::clone(&stop_flag));
+        Ok((
+            crate::session::runtime::RuntimeSession {
+                runtime: "test".into(),
+                session_id: spec.session_id,
+            },
+            crate::session::runtime::OutputStream::new(rx, stop_flag),
+        ))
+    }
+
+    fn stop(
+        &self,
+        session: &crate::session::runtime::RuntimeSession,
+    ) -> crate::session::runtime::RuntimeResult<()> {
+        let hook = self.stop_hooks.lock().unwrap().remove(&session.session_id);
+        if let Some(hook) = hook {
+            hook();
+        }
+        let flag_now = self.stop_flag_set(&session.session_id);
+        self.stop_flag_observed_on_stop
+            .lock()
+            .unwrap()
+            .push((session.session_id.clone(), flag_now));
+        let mut failures = self.stop_failures.lock().unwrap();
+        if let Some(remaining) = failures.get_mut(&session.session_id) {
+            if *remaining > 0 {
+                *remaining -= 1;
+                return Err(crate::session::runtime::RuntimeError::Msg(
+                    "injected stop failure".into(),
+                ));
+            }
+        }
+        drop(failures);
+        if self
+            .streams
+            .lock()
+            .unwrap()
+            .remove(&session.session_id)
+            .is_some()
+        {
+            self.stopped
+                .lock()
+                .unwrap()
+                .push(session.session_id.clone());
+        }
+        Ok(())
+    }
+
+    fn send_bytes(
+        &self,
+        _: &crate::session::runtime::RuntimeSession,
+        _: &[u8],
+    ) -> crate::session::runtime::RuntimeResult<()> {
+        Ok(())
+    }
+
+    fn send_key(
+        &self,
+        _: &crate::session::runtime::RuntimeSession,
+        _: &str,
+    ) -> crate::session::runtime::RuntimeResult<()> {
+        Err(crate::session::runtime::RuntimeError::Msg("unused".into()))
+    }
+
+    fn resize(
+        &self,
+        _: &crate::session::runtime::RuntimeSession,
+        _: u16,
+        _: u16,
+        _: u16,
+        _: u16,
+    ) -> crate::session::runtime::RuntimeResult<()> {
+        Ok(())
+    }
+
+    fn status(
+        &self,
+        session: &crate::session::runtime::RuntimeSession,
+    ) -> crate::session::runtime::RuntimeResult<Option<crate::session::runtime::SessionStatus>>
+    {
+        let alive = self
+            .streams
+            .lock()
+            .unwrap()
+            .contains_key(&session.session_id);
+        Ok(Some(crate::session::runtime::SessionStatus {
+            alive,
+            ..Default::default()
+        }))
+    }
+}
+
+#[cfg_attr(unix, allow(unused_variables))]
+fn test_daemon_endpoints(root: &std::path::Path, prefix: &str) -> (IpcEndpoint, IpcEndpoint) {
+    #[cfg(unix)]
+    let endpoint = IpcEndpoint(root.join("runnerd.sock"));
+    #[cfg(windows)]
+    let endpoint = IpcEndpoint(std::path::PathBuf::from(format!(
+        r"\\.\pipe\runner-{prefix}-{}",
+        root.file_name().unwrap().to_string_lossy()
+    )));
+    #[cfg(unix)]
+    let mcp_endpoint = IpcEndpoint(root.join("mcp.sock"));
+    #[cfg(windows)]
+    let mcp_endpoint = IpcEndpoint(std::path::PathBuf::from(format!(
+        r"\\.\pipe\runner-{prefix}-mcp-{}",
+        root.file_name().unwrap().to_string_lossy()
+    )));
+    (endpoint, mcp_endpoint)
+}
+
+fn seed_resumable_codex_chat(
+    conn: &rusqlite::Connection,
+    id: &str,
+    role_id: &str,
+    cwd: &std::path::Path,
+    started_at: &str,
+    key: &str,
+) {
+    let mut row = crate::test_support::test_session_row(id, crate::model::SessionStatus::Stopped);
+    row.role_id = Some(role_id.into());
+    row.cwd = Some(cwd.to_string_lossy().into_owned());
+    row.started_at = Some(started_at.parse().unwrap());
+    row.agent_runtime = Some("codex".into());
+    row.agent_command = Some("codex".into());
+    row.launch_definition = Some(crate::test_support::session_definition("codex", "codex"));
+    row.agent_session_key = Some(key.into());
+    row.resume_on_launch = true;
+    crate::test_support::insert_session_row(conn, &row).unwrap();
+}
+
+fn raw_resume_on_launch(conn: &rusqlite::Connection, id: &str) -> i64 {
+    conn.query_row(
+        "SELECT resume_on_launch FROM sessions WHERE id = ?1",
+        [id],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_launch_resume_does_not_block_healthy_session_or_clean_shutdown_1512() {
+    let root = tempfile::tempdir().unwrap();
+    let stalled_cwd = root.path().join("stalled-cwd");
+    let healthy_cwd = root.path().join("healthy-cwd");
+    std::fs::create_dir(&stalled_cwd).unwrap();
+    std::fs::create_dir(&healthy_cwd).unwrap();
+
+    let runtime = RecordingLaunchRuntime::new();
+    let core =
+        crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
+    {
+        let conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "r-codex", "codex", "codex", "codex");
+        seed_resumable_codex_chat(
+            &conn,
+            "stalled-trust",
+            "r-codex",
+            &stalled_cwd,
+            "2026-01-01T00:00:00Z",
+            "00000000-0000-0000-0000-000000000101",
+        );
+        seed_resumable_codex_chat(
+            &conn,
+            "healthy",
+            "r-codex",
+            &healthy_cwd,
+            "2026-01-01T00:00:01Z",
+            "00000000-0000-0000-0000-000000000102",
+        );
+    }
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    core.sessions
+        .set_resume_trust_hook("stalled-trust", move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+
+    let consumer = Arc::new(crate::daemon::resume::ResumeConsumer::default());
+    let (endpoint, mcp_endpoint) = test_daemon_endpoints(root.path(), "stall-trust-1512");
+    let config = Config {
+        paths: NativePaths::new(root.path().to_owned(), root.path().join("logs")),
+        endpoint: endpoint.clone(),
+        mcp_endpoint,
+        isolated: true,
+    };
+    let server = tokio::spawn(serve_with_listener_and_resume(
+        config,
+        core.clone(),
+        "hash".into(),
+        Settings {
+            resume_on_launch: true,
+            ..Settings::default()
+        },
+        IpcListener::bind(&endpoint).unwrap(),
+        Arc::clone(&consumer),
+        crate::daemon::resume::LaunchResumeConfig::default(),
+        SHUTDOWN_TIMEOUT,
+        #[cfg(windows)]
+        Err(std::io::Error::other("no shutdown window in tests")),
+    ));
+
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(5)).unwrap())
+        .await
+        .unwrap();
+
+    // While "stalled-trust" is wedged in project-trust seeding, "healthy" still resumes.
+    assert!(
+        wait_until_cond(Duration::from_secs(5), || {
+            core.sessions
+                .live_session_ids()
+                .iter()
+                .any(|id| id == "healthy")
+        }),
+        "healthy session must resume while sibling is stalled"
+    );
+
+    let client = tokio::task::spawn_blocking(move || {
+        runner_core::protocol::socket::SocketTransport::connect(
+            &endpoint,
+            wire::Hello {
+                exe_sha256: "hash".into(),
+                client: "test".into(),
+            },
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+
+    let shutdown_started = std::time::Instant::now();
+    client.shutdown(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), server)
+        .await
+        .expect("teardown must finish promptly while a launch-resume worker is blocked")
+        .unwrap()
+        .unwrap();
+    assert!(
+        shutdown_started.elapsed() < SHUTDOWN_TIMEOUT,
+        "shutdown took {:?}, expected well under SHUTDOWN_TIMEOUT",
+        shutdown_started.elapsed()
+    );
+
+    assert!(core.sessions.live_session_ids().is_empty());
+    assert_eq!(runtime.spawned(), vec!["healthy"]);
+    assert_eq!(runtime.stopped(), vec!["healthy"]);
+    {
+        let conn = core.db.get().unwrap();
+        assert_eq!(raw_resume_on_launch(&conn, "healthy"), 1);
+        assert_eq!(raw_resume_on_launch(&conn, "stalled-trust"), 1);
+    }
+
+    // Unblocking the stalled worker after shutdown must not spawn a stray PTY or clear its stamp.
+    release_tx.send(()).unwrap();
+    assert!(
+        tokio::task::spawn_blocking(move || consumer.wait_for_workers(Duration::from_secs(5)))
+            .await
+            .unwrap(),
+        "stalled launch-resume worker must exit cleanly after release"
+    );
+    assert_eq!(
+        runtime.spawned(),
+        vec!["healthy"],
+        "late-unblocking worker must never spawn a stray PTY"
+    );
+    assert!(core.sessions.live_session_ids().is_empty());
+    {
+        let conn = core.db.get().unwrap();
+        let row = crate::repo::session::get_row(&conn, "stalled-trust")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.status, crate::model::SessionStatus::Stopped);
+        assert_eq!(raw_resume_on_launch(&conn, "stalled-trust"), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_missing_worktree_check_does_not_starve_healthy_resume_or_shutdown_1512() {
+    let root = tempfile::tempdir().unwrap();
+    let stalled_cwd = root.path().join("stalled-wt-cwd");
+    let healthy_cwd = root.path().join("healthy-wt-cwd");
+    std::fs::create_dir(&stalled_cwd).unwrap();
+    std::fs::create_dir(&healthy_cwd).unwrap();
+
+    let runtime = RecordingLaunchRuntime::new();
+    let core =
+        crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
+    {
+        let conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "r-codex", "codex", "codex", "codex");
+        seed_resumable_codex_chat(
+            &conn,
+            "stalled-wt",
+            "r-codex",
+            &stalled_cwd,
+            "2026-01-01T00:00:00Z",
+            "00000000-0000-0000-0000-000000000201",
+        );
+        seed_resumable_codex_chat(
+            &conn,
+            "healthy-wt",
+            "r-codex",
+            &healthy_cwd,
+            "2026-01-01T00:00:01Z",
+            "00000000-0000-0000-0000-000000000202",
+        );
+    }
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    core.files
+        .set_missing_worktree_hook(stalled_cwd.clone(), move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+
+    let consumer = Arc::new(crate::daemon::resume::ResumeConsumer::default());
+    let (endpoint, mcp_endpoint) = test_daemon_endpoints(root.path(), "stall-wt-1512");
+    let config = Config {
+        paths: NativePaths::new(root.path().to_owned(), root.path().join("logs")),
+        endpoint: endpoint.clone(),
+        mcp_endpoint,
+        isolated: true,
+    };
+    let server = tokio::spawn(serve_with_listener_and_resume(
+        config,
+        core.clone(),
+        "hash".into(),
+        Settings {
+            resume_on_launch: true,
+            ..Settings::default()
+        },
+        IpcListener::bind(&endpoint).unwrap(),
+        Arc::clone(&consumer),
+        crate::daemon::resume::LaunchResumeConfig::default(),
+        SHUTDOWN_TIMEOUT,
+        #[cfg(windows)]
+        Err(std::io::Error::other("no shutdown window in tests")),
+    ));
+
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(5)).unwrap())
+        .await
+        .unwrap();
+
+    assert!(
+        wait_until_cond(Duration::from_secs(5), || {
+            core.sessions
+                .live_session_ids()
+                .iter()
+                .any(|id| id == "healthy-wt")
+        }),
+        "healthy session must resume while sibling is blocked in is_missing_worktree_path"
+    );
+
+    let client = tokio::task::spawn_blocking(move || {
+        runner_core::protocol::socket::SocketTransport::connect(
+            &endpoint,
+            wire::Hello {
+                exe_sha256: "hash".into(),
+                client: "test".into(),
+            },
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+
+    client.shutdown(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), server)
+        .await
+        .expect("teardown must finish promptly while is_missing_worktree_path is blocked")
+        .unwrap()
+        .unwrap();
+
+    assert!(core.sessions.live_session_ids().is_empty());
+    assert_eq!(runtime.spawned(), vec!["healthy-wt"]);
+    assert_eq!(runtime.stopped(), vec!["healthy-wt"]);
+    {
+        let conn = core.db.get().unwrap();
+        assert_eq!(raw_resume_on_launch(&conn, "healthy-wt"), 1);
+        assert_eq!(raw_resume_on_launch(&conn, "stalled-wt"), 1);
+    }
+
+    release_tx.send(()).unwrap();
+    assert!(
+        tokio::task::spawn_blocking(move || consumer.wait_for_workers(Duration::from_secs(5)))
+            .await
+            .unwrap(),
+        "worker blocked in is_missing_worktree_path must exit cleanly after release"
+    );
+    assert_eq!(runtime.spawned(), vec!["healthy-wt"]);
+    assert_eq!(
+        raw_resume_on_launch(&core.db.get().unwrap(), "stalled-wt"),
+        1
+    );
+}
+
+#[test]
+fn late_unblocking_resume_between_begin_shutdown_and_stamp_preserves_claim_1512() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("racing-cwd");
+    std::fs::create_dir(&cwd).unwrap();
+
+    let runtime = RecordingLaunchRuntime::new();
+    let core =
+        crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
+    {
+        let mut conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "r-codex", "codex", "codex", "codex");
+        seed_resumable_codex_chat(
+            &conn,
+            "racing",
+            "r-codex",
+            &cwd,
+            "2026-01-01T00:00:00Z",
+            "00000000-0000-0000-0000-000000000301",
+        );
+        let claim = crate::repo::session::take_resume_on_launch_excluding(
+            &mut conn,
+            &std::collections::HashSet::new(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(claim.session_id, "racing");
+        assert_eq!(raw_resume_on_launch(&conn, "racing"), 2);
+    }
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    core.sessions.set_resume_trust_hook("racing", move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    });
+
+    let worker_core = core.clone();
+    let worker = std::thread::spawn(move || {
+        crate::ops::session::session_resume_on_launch(&worker_core, "racing", Some(80), Some(24))
+    });
+
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    core.sessions.begin_shutdown();
+    release_tx.send(()).unwrap();
+
+    let err = worker.join().unwrap().unwrap_err();
+    assert!(err.to_string().contains("runnerd is stopping"), "{err}");
+    assert!(runtime.spawned().is_empty());
+    {
+        let conn = core.db.get().unwrap();
+        let row = crate::repo::session::get_row(&conn, "racing")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.status, crate::model::SessionStatus::Stopped);
+        assert_eq!(
+            raw_resume_on_launch(&conn, "racing"),
+            2,
+            "shutdown-aborted launch resume must not clear CLAIMED before stamp_shutdown_sessions"
+        );
+    }
+
+    let stamped = stamp_shutdown_sessions(&core).unwrap();
+    assert!(stamped.is_empty());
+    assert_eq!(raw_resume_on_launch(&core.db.get().unwrap(), "racing"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn launch_resume_emits_report_and_skips_missing_mission_cwd_1512() {
+    use runner_core::protocol::Transport;
+
+    let root = tempfile::tempdir().unwrap();
+    let healthy_cwd = root.path().join("healthy-chat-cwd");
+    let missing_mission_cwd = root.path().join("missing-mission-cwd");
+    std::fs::create_dir(&healthy_cwd).unwrap();
+
+    let runtime = RecordingLaunchRuntime::new();
+    let core =
+        crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
+    {
+        let conn = core.db.get().unwrap();
+        let now = "2026-01-01T00:00:00Z";
+        crate::test_support::insert_test_role(&conn, "r-codex", "codex", "codex", "codex");
+        conn.execute(
+            "INSERT INTO crews (id, name, created_at, updated_at) VALUES ('c-1512', 'c', ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        crate::test_support::insert_test_slot(
+            &conn,
+            "slot-1512",
+            "c-1512",
+            "r-codex",
+            "coder",
+            0,
+            true,
+        );
+        conn.execute(
+            "INSERT INTO missions (id, crew_id, title, status, started_at, cwd)
+             VALUES ('m-1512', 'c-1512', 't', 'running', ?1, ?2)",
+            rusqlite::params![now, missing_mission_cwd.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+
+        let mut mission_row = crate::test_support::test_session_row(
+            "mission-bad-cwd",
+            crate::model::SessionStatus::Stopped,
+        );
+        mission_row.mission_id = Some("m-1512".into());
+        mission_row.role_id = Some("r-codex".into());
+        mission_row.slot_id = Some("slot-1512".into());
+        mission_row.cwd = Some(missing_mission_cwd.to_string_lossy().into_owned());
+        mission_row.started_at = Some("2026-01-01T00:00:00Z".parse().unwrap());
+        mission_row.agent_runtime = Some("codex".into());
+        mission_row.agent_command = Some("codex".into());
+        mission_row.launch_definition =
+            Some(crate::test_support::session_definition("codex", "codex"));
+        mission_row.agent_session_key = Some("00000000-0000-0000-0000-000000000401".into());
+        mission_row.resume_on_launch = true;
+        crate::test_support::insert_session_row(&conn, &mission_row).unwrap();
+
+        seed_resumable_codex_chat(
+            &conn,
+            "healthy-chat",
+            "r-codex",
+            &healthy_cwd,
+            "2026-01-01T00:00:01Z",
+            "00000000-0000-0000-0000-000000000402",
+        );
+
+        let mut shell_row = crate::test_support::test_session_row(
+            "healthy-shell",
+            crate::model::SessionStatus::Stopped,
+        );
+        shell_row.cwd = Some(healthy_cwd.to_string_lossy().into_owned());
+        shell_row.started_at = Some("2026-01-01T00:00:02Z".parse().unwrap());
+        shell_row.agent_runtime = Some("shell".into());
+        shell_row.agent_command = Some("/bin/sh".into());
+        shell_row.launch_definition =
+            Some(crate::test_support::session_definition("shell", "/bin/sh"));
+        shell_row.resume_on_launch = true;
+        crate::test_support::insert_session_row(&conn, &shell_row).unwrap();
+    }
+
+    let (endpoint, mcp_endpoint) = test_daemon_endpoints(root.path(), "report-1512");
+    let config = Config {
+        paths: NativePaths::new(root.path().to_owned(), root.path().join("logs")),
+        endpoint: endpoint.clone(),
+        mcp_endpoint,
+        isolated: true,
+    };
+    let server = tokio::spawn(serve_with_listener(
+        config,
+        core.clone(),
+        "hash".into(),
+        Settings {
+            resume_on_launch: true,
+            ..Settings::default()
+        },
+        IpcListener::bind(&endpoint).unwrap(),
+        #[cfg(windows)]
+        Err(std::io::Error::other("no shutdown window in tests")),
+    ));
+
+    let client = tokio::task::spawn_blocking(move || {
+        runner_core::protocol::socket::SocketTransport::connect(
+            &endpoint,
+            wire::Hello {
+                exe_sha256: "hash".into(),
+                client: "test".into(),
+            },
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+
+    let mut sub = client.subscribe();
+    let report: runner_core::protocol::AutoResumeReport =
+        tokio::time::timeout(Duration::from_secs(5), async {
+            if let Some(report) = client.launch_resume_report() {
+                return report;
+            }
+            loop {
+                let event = sub.recv().await.unwrap();
+                if event.name == "daemon/launch-resumed" {
+                    return serde_json::from_value(event.payload).unwrap();
+                }
+            }
+        })
+        .await
+        .expect("daemon/launch-resumed must arrive cleanly");
+
+    assert_eq!(report.resumed, vec!["healthy-chat", "healthy-shell"]);
+    assert_eq!(report.errors.len(), 1);
+    assert!(report.errors[0].contains("mission-bad-cwd"));
+    assert!(report.errors[0].contains("working directory does not exist"));
+
+    let mut spawned = runtime.spawned();
+    spawned.sort();
+    assert_eq!(spawned, vec!["healthy-chat", "healthy-shell"]);
+
+    drop(sub);
+    client.shutdown(true).unwrap();
+    tokio::time::timeout(SHUTDOWN_TIMEOUT * 2, server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_runtime_spawn_does_not_block_shutdown_and_late_handle_is_stopped_1512() {
+    let root = tempfile::tempdir().unwrap();
+    let stalled_cwd = root.path().join("stalled-spawn-cwd");
+    let healthy_cwd = root.path().join("healthy-spawn-cwd");
+    std::fs::create_dir(&stalled_cwd).unwrap();
+    std::fs::create_dir(&healthy_cwd).unwrap();
+
+    let runtime = RecordingLaunchRuntime::new();
+    let core =
+        crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
+    {
+        let conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "r-codex", "codex", "codex", "codex");
+        seed_resumable_codex_chat(
+            &conn,
+            "stalled-spawn",
+            "r-codex",
+            &stalled_cwd,
+            "2026-01-01T00:00:00Z",
+            "00000000-0000-0000-0000-000000000401",
+        );
+        seed_resumable_codex_chat(
+            &conn,
+            "healthy",
+            "r-codex",
+            &healthy_cwd,
+            "2026-01-01T00:00:01Z",
+            "00000000-0000-0000-0000-000000000402",
+        );
+    }
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    runtime.set_spawn_hook("stalled-spawn", move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    });
+
+    let consumer = Arc::new(crate::daemon::resume::ResumeConsumer::default());
+    let (endpoint, mcp_endpoint) = test_daemon_endpoints(root.path(), "stall-spawn-1512");
+    let config = Config {
+        paths: NativePaths::new(root.path().to_owned(), root.path().join("logs")),
+        endpoint: endpoint.clone(),
+        mcp_endpoint,
+        isolated: true,
+    };
+    let server = tokio::spawn(serve_with_listener_and_resume(
+        config,
+        core.clone(),
+        "hash".into(),
+        Settings {
+            resume_on_launch: true,
+            ..Settings::default()
+        },
+        IpcListener::bind(&endpoint).unwrap(),
+        Arc::clone(&consumer),
+        crate::daemon::resume::LaunchResumeConfig::default(),
+        SHUTDOWN_TIMEOUT,
+        #[cfg(windows)]
+        Err(std::io::Error::other("no shutdown window in tests")),
+    ));
+
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(5)).unwrap())
+        .await
+        .unwrap();
+
+    assert!(
+        wait_until_cond(Duration::from_secs(5), || {
+            core.sessions
+                .live_session_ids()
+                .iter()
+                .any(|id| id == "healthy")
+        }),
+        "healthy session must resume while sibling is blocked inside runtime::spawn"
+    );
+
+    let client = tokio::task::spawn_blocking(move || {
+        runner_core::protocol::socket::SocketTransport::connect(
+            &endpoint,
+            wire::Hello {
+                exe_sha256: "hash".into(),
+                client: "test".into(),
+            },
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+
+    let shutdown_started = std::time::Instant::now();
+    client.shutdown(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), server)
+        .await
+        .expect("teardown must finish promptly while runtime::spawn is blocked")
+        .unwrap()
+        .unwrap();
+    assert!(
+        shutdown_started.elapsed() < SHUTDOWN_TIMEOUT,
+        "shutdown took {:?}, expected well under SHUTDOWN_TIMEOUT",
+        shutdown_started.elapsed()
+    );
+
+    assert!(core.sessions.live_session_ids().is_empty());
+    assert_eq!(runtime.spawned(), vec!["healthy"]);
+    assert_eq!(runtime.stopped(), vec!["healthy"]);
+    {
+        let conn = core.db.get().unwrap();
+        assert_eq!(raw_resume_on_launch(&conn, "healthy"), 1);
+        assert_eq!(raw_resume_on_launch(&conn, "stalled-spawn"), 1);
+    }
+
+    // Release the blocked runtime::spawn: it returns a RuntimeSession after
+    // shutdown, and the publication gate must stop it immediately without
+    // publishing it or clearing the quit stamp.
+    release_tx.send(()).unwrap();
+    assert!(
+        tokio::task::spawn_blocking(move || consumer.wait_for_workers(Duration::from_secs(5)))
+            .await
+            .unwrap(),
+        "blocked spawn worker must finish cleanly after release"
+    );
+
+    let mut spawned = runtime.spawned();
+    spawned.sort();
+    assert_eq!(spawned, vec!["healthy", "stalled-spawn"]);
+    let mut stopped = runtime.stopped();
+    stopped.sort();
+    assert_eq!(
+        stopped,
+        vec!["healthy", "stalled-spawn"],
+        "late RuntimeSession returned after shutdown must be stopped immediately"
+    );
+    assert!(core.sessions.live_session_ids().is_empty());
+    {
+        let conn = core.db.get().unwrap();
+        let row = crate::repo::session::get_row(&conn, "stalled-spawn")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.status, crate::model::SessionStatus::Stopped);
+        assert_eq!(raw_resume_on_launch(&conn, "stalled-spawn"), 1);
+    }
+}
+
+#[test]
+fn claim_settlement_serializes_with_begin_shutdown_for_failed_and_missing_worktree_resumes_1512() {
+    // Case A: an in-flight failed resume holds the shutdown read lock across
+    // its claim-finish DB write so `begin_shutdown()` cannot overtake it.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let missing_cwd = root.path().join("missing-cwd-serialize");
+        let runtime = RecordingLaunchRuntime::new();
+        let core = crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime);
+        {
+            let mut conn = core.db.get().unwrap();
+            crate::test_support::insert_test_role(&conn, "r-codex", "codex", "codex", "codex");
+            seed_resumable_codex_chat(
+                &conn,
+                "failing-cwd",
+                "r-codex",
+                &missing_cwd,
+                "2026-01-01T00:00:00Z",
+                "00000000-0000-0000-0000-000000000501",
+            );
+            let claim = crate::repo::session::take_resume_on_launch_excluding(
+                &mut conn,
+                &std::collections::HashSet::new(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(claim.session_id, "failing-cwd");
+            assert_eq!(raw_resume_on_launch(&conn, "failing-cwd"), 2);
+        }
+
+        let (hook_entered_tx, hook_entered_rx) = std::sync::mpsc::channel();
+        let (hook_release_tx, hook_release_rx) = std::sync::mpsc::channel();
+        core.sessions
+            .set_before_claim_finish_hook("failing-cwd", move || {
+                let _ = hook_entered_tx.send(());
+                let _ = hook_release_rx.recv();
+            });
+
+        let worker_core = core.clone();
+        let worker = std::thread::spawn(move || {
+            crate::ops::session::session_resume_on_launch(&worker_core, "failing-cwd", None, None)
+        });
+
+        hook_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            raw_resume_on_launch(&core.db.get().unwrap(), "failing-cwd"),
+            2
+        );
+
+        let (shutdown_started_tx, shutdown_started_rx) = std::sync::mpsc::channel();
+        let (shutdown_done_tx, shutdown_done_rx) = std::sync::mpsc::channel();
+        let shutdown_core = core.clone();
+        let shutdown_thread = std::thread::spawn(move || {
+            let _ = shutdown_started_tx.send(());
+            shutdown_core.sessions.begin_shutdown();
+            let _ = shutdown_done_tx.send(());
+        });
+
+        shutdown_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            shutdown_done_rx.try_recv().is_err(),
+            "begin_shutdown() must wait while claim settlement holds shutdown read lock"
+        );
+
+        hook_release_tx.send(()).unwrap();
+        let err = worker.join().unwrap().unwrap_err();
+        assert!(
+            err.to_string().contains("working directory does not exist"),
+            "{err}"
+        );
+        shutdown_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("begin_shutdown() must proceed once claim settlement completes");
+        shutdown_thread.join().unwrap();
+        assert_eq!(
+            raw_resume_on_launch(&core.db.get().unwrap(), "failing-cwd"),
+            0
+        );
+    }
+
+    // Case B & C: missing-worktree early return preserves CLAIMED after
+    // `begin_shutdown()`, and settles CLAIMED -> 0 inside the shutdown lock
+    // when shutdown has not started.
+    let repo = crate::files::fixture::repo();
+    let deleted_wt = repo.path().join(".worktrees").join("deleted-1512");
+    crate::files::fixture::git(
+        repo.path(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            &deleted_wt.to_string_lossy(),
+            "-b",
+            "wt-1512",
+        ],
+    );
+    std::fs::remove_dir_all(&deleted_wt).unwrap();
+    assert!(!deleted_wt.exists());
+
+    // Case B: shutdown wins while `is_missing_worktree_path` is in flight.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = RecordingLaunchRuntime::new();
+        let core = crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime);
+        assert!(
+            core.files
+                .is_missing_worktree_path(&deleted_wt, Some(repo.path())),
+            "fixture must register as a missing worktree path"
+        );
+        {
+            let mut conn = core.db.get().unwrap();
+            let now = "2026-01-01T00:00:00Z";
+            crate::test_support::insert_test_role(&conn, "r-codex", "codex", "codex", "codex");
+            conn.execute(
+                "INSERT INTO projects (id, name, cwd, position, created_at) VALUES ('p-wt', 'wt', ?1, 0, ?2)",
+                rusqlite::params![repo.path().to_string_lossy().as_ref(), now],
+            )
+            .unwrap();
+            let mut row = crate::test_support::test_session_row(
+                "missing-wt-shutdown",
+                crate::model::SessionStatus::Stopped,
+            );
+            row.role_id = Some("r-codex".into());
+            row.project_id = Some("p-wt".into());
+            row.cwd = Some(deleted_wt.to_string_lossy().into_owned());
+            row.agent_runtime = Some("codex".into());
+            row.agent_command = Some("codex".into());
+            row.launch_definition = Some(crate::test_support::session_definition("codex", "codex"));
+            row.agent_session_key = Some("00000000-0000-0000-0000-000000000502".into());
+            row.resume_on_launch = true;
+            crate::test_support::insert_session_row(&conn, &row).unwrap();
+            let claim = crate::repo::session::take_resume_on_launch_excluding(
+                &mut conn,
+                &std::collections::HashSet::new(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(claim.session_id, "missing-wt-shutdown");
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        core.files
+            .set_missing_worktree_hook(deleted_wt.clone(), move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            });
+        core.sessions
+            .set_before_claim_finish_hook("missing-wt-shutdown", || {
+                panic!("claim settlement must not run after begin_shutdown()")
+            });
+
+        let worker_core = core.clone();
+        let worker = std::thread::spawn(move || {
+            crate::ops::session::session_resume_on_launch(
+                &worker_core,
+                "missing-wt-shutdown",
+                None,
+                None,
+            )
+        });
+
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        core.sessions.begin_shutdown();
+        release_tx.send(()).unwrap();
+        let err = worker.join().unwrap().unwrap_err();
+        assert!(err.to_string().contains("runnerd is stopping"), "{err}");
+        assert_eq!(
+            raw_resume_on_launch(&core.db.get().unwrap(), "missing-wt-shutdown"),
+            2
+        );
+        stamp_shutdown_sessions(&core).unwrap();
+        assert_eq!(
+            raw_resume_on_launch(&core.db.get().unwrap(), "missing-wt-shutdown"),
+            1
+        );
+    }
+
+    // Case C: normal missing-worktree early return settles CLAIMED -> 0 inside
+    // the shutdown read lock while keeping the session row intact.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = RecordingLaunchRuntime::new();
+        let core = crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime);
+        {
+            let mut conn = core.db.get().unwrap();
+            let now = "2026-01-01T00:00:00Z";
+            conn.execute(
+                "INSERT INTO projects (id, name, cwd, position, created_at) VALUES ('p-wt', 'wt', ?1, 0, ?2)",
+                rusqlite::params![repo.path().to_string_lossy().as_ref(), now],
+            )
+            .unwrap();
+            let mut row = crate::test_support::test_session_row(
+                "missing-wt-shell",
+                crate::model::SessionStatus::Stopped,
+            );
+            row.project_id = Some("p-wt".into());
+            row.cwd = Some(deleted_wt.to_string_lossy().into_owned());
+            row.agent_runtime = Some("shell".into());
+            row.agent_command = Some("/bin/sh".into());
+            row.launch_definition =
+                Some(crate::test_support::session_definition("shell", "/bin/sh"));
+            row.resume_on_launch = true;
+            crate::test_support::insert_session_row(&conn, &row).unwrap();
+            let claim = crate::repo::session::take_resume_on_launch_excluding(
+                &mut conn,
+                &std::collections::HashSet::new(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(claim.session_id, "missing-wt-shell");
+        }
+
+        let hook_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_ran_clone = Arc::clone(&hook_ran);
+        core.sessions
+            .set_before_claim_finish_hook("missing-wt-shell", move || {
+                hook_ran_clone.store(true, std::sync::atomic::Ordering::Release);
+            });
+
+        let err =
+            crate::ops::session::session_resume_on_launch(&core, "missing-wt-shell", None, None)
+                .unwrap_err();
+        assert!(
+            err.to_string().contains("working directory does not exist"),
+            "{err}"
+        );
+        assert!(hook_ran.load(std::sync::atomic::Ordering::Acquire));
+        let conn = core.db.get().unwrap();
+        let row = crate::repo::session::get_row(&conn, "missing-wt-shell")
+            .unwrap()
+            .expect("missing-worktree shell row must remain stopped, not deleted");
+        assert_eq!(row.status, crate::model::SessionStatus::Stopped);
+        assert_eq!(raw_resume_on_launch(&conn, "missing-wt-shell"), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timed_out_launch_resume_revokes_late_spawn_and_settles_claim_1512() {
+    use runner_core::protocol::Transport;
+
+    let root = tempfile::tempdir().unwrap();
+    let slow_cwd = root.path().join("slow-spawn-cwd");
+    let healthy_cwd = root.path().join("healthy-timeout-cwd");
+    std::fs::create_dir(&slow_cwd).unwrap();
+    std::fs::create_dir(&healthy_cwd).unwrap();
+
+    let runtime = RecordingLaunchRuntime::new();
+    let core =
+        crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
+    {
+        let conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "r-codex", "codex", "codex", "codex");
+        seed_resumable_codex_chat(
+            &conn,
+            "slow-spawn",
+            "r-codex",
+            &slow_cwd,
+            "2026-01-01T00:00:00Z",
+            "00000000-0000-0000-0000-000000000601",
+        );
+        seed_resumable_codex_chat(
+            &conn,
+            "healthy",
+            "r-codex",
+            &healthy_cwd,
+            "2026-01-01T00:00:01Z",
+            "00000000-0000-0000-0000-000000000602",
+        );
+    }
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    runtime.set_spawn_hook("slow-spawn", move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    });
+
+    let consumer = Arc::new(crate::daemon::resume::ResumeConsumer::with_manual_expiry());
+    let (endpoint, mcp_endpoint) = test_daemon_endpoints(root.path(), "timeout-revoke-1512");
+    let config = Config {
+        paths: NativePaths::new(root.path().to_owned(), root.path().join("logs")),
+        endpoint: endpoint.clone(),
+        mcp_endpoint,
+        isolated: true,
+    };
+    let server = tokio::spawn(serve_with_listener_and_resume(
+        config,
+        core.clone(),
+        "hash".into(),
+        Settings {
+            resume_on_launch: true,
+            ..Settings::default()
+        },
+        IpcListener::bind(&endpoint).unwrap(),
+        Arc::clone(&consumer),
+        crate::daemon::resume::LaunchResumeConfig {
+            max_concurrency: 4,
+            max_detached: 4,
+            stagger: Duration::ZERO,
+            stall_timeout: Duration::from_secs(30),
+        },
+        SHUTDOWN_TIMEOUT,
+        #[cfg(windows)]
+        Err(std::io::Error::other("no shutdown window in tests")),
+    ));
+
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(5)).unwrap())
+        .await
+        .unwrap();
+    assert!(
+        wait_until_cond(Duration::from_secs(5), || {
+            core.sessions
+                .live_session_ids()
+                .iter()
+                .any(|id| id == "healthy")
+        }),
+        "healthy session must publish before test triggers expiry"
+    );
+
+    let client = tokio::task::spawn_blocking(move || {
+        runner_core::protocol::socket::SocketTransport::connect(
+            &endpoint,
+            wire::Hello {
+                exe_sha256: "hash".into(),
+                client: "test".into(),
+            },
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+
+    let mut sub = client.subscribe();
+    consumer.expire_session("slow-spawn");
+    let report: runner_core::protocol::AutoResumeReport =
+        tokio::time::timeout(Duration::from_secs(5), async {
+            if let Some(report) = client.launch_resume_report() {
+                return report;
+            }
+            loop {
+                let event = sub.recv().await.unwrap();
+                if event.name == "daemon/launch-resumed" {
+                    return serde_json::from_value(event.payload).unwrap();
+                }
+            }
+        })
+        .await
+        .expect("daemon/launch-resumed must arrive after manual expiry");
+
+    assert_eq!(report.resumed, vec!["healthy"]);
+    assert_eq!(report.errors.len(), 1);
+    assert!(report.errors[0].contains("slow-spawn"));
+    assert!(report.errors[0].contains("timed out"));
+
+    // Both claim AND status must already be settled (`resume_on_launch = 0` and
+    // `Stopped`) while the timed-out worker is still gated inside `spawn`, so a
+    // subsequent shutdown never re-stamps the failed session.
+    {
+        let conn = core.db.get().unwrap();
+        let row = crate::repo::session::get_row(&conn, "slow-spawn")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.status, crate::model::SessionStatus::Stopped);
+        assert_eq!(raw_resume_on_launch(&conn, "slow-spawn"), 0);
+    }
+
+    // Unblocking the timed-out worker must stop its late RuntimeSession instead
+    // of publishing a live PTY for a session already reported as failed.
+    release_tx.send(()).unwrap();
+    assert!(
+        tokio::task::spawn_blocking(move || consumer.wait_for_workers(Duration::from_secs(5)))
+            .await
+            .unwrap(),
+        "timed-out worker must exit cleanly after release"
+    );
+
+    let mut spawned = runtime.spawned();
+    spawned.sort();
+    assert_eq!(spawned, vec!["healthy", "slow-spawn"]);
+    assert_eq!(
+        runtime.stopped(),
+        vec!["slow-spawn"],
+        "revoked timed-out worker must immediately stop its late RuntimeSession"
+    );
+    assert_eq!(core.sessions.live_session_ids(), vec!["healthy"]);
+    {
+        let conn = core.db.get().unwrap();
+        let row = crate::repo::session::get_row(&conn, "slow-spawn")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.status, crate::model::SessionStatus::Stopped);
+        assert_eq!(raw_resume_on_launch(&conn, "slow-spawn"), 0);
+    }
+
+    drop(sub);
+    client.shutdown(true).unwrap();
+    tokio::time::timeout(SHUTDOWN_TIMEOUT * 2, server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_late_stop_retains_handle_for_retry_and_teardown_1512() {
+    use runner_core::protocol::Transport;
+
+    let root = tempfile::tempdir().unwrap();
+    let slow_cwd = root.path().join("retry-stop-cwd");
+    let healthy_cwd = root.path().join("retry-healthy-cwd");
+    std::fs::create_dir(&slow_cwd).unwrap();
+    std::fs::create_dir(&healthy_cwd).unwrap();
+
+    let runtime = RecordingLaunchRuntime::new();
+    // First stop fails during late-spawn rejection, second fails during
+    // explicit kill retry, third fails during manual resume retry (preventing
+    // a duplicate child), and fourth succeeds on daemon teardown.
+    runtime.fail_next_stops("slow-spawn", 3);
+    let core =
+        crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
+    {
+        let conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "r-codex", "codex", "codex", "codex");
+        seed_resumable_codex_chat(
+            &conn,
+            "slow-spawn",
+            "r-codex",
+            &slow_cwd,
+            "2026-01-01T00:00:00Z",
+            "00000000-0000-0000-0000-000000000701",
+        );
+        seed_resumable_codex_chat(
+            &conn,
+            "healthy",
+            "r-codex",
+            &healthy_cwd,
+            "2026-01-01T00:00:01Z",
+            "00000000-0000-0000-0000-000000000702",
+        );
+    }
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    runtime.set_spawn_hook("slow-spawn", move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    });
+
+    let consumer = Arc::new(crate::daemon::resume::ResumeConsumer::with_manual_expiry());
+    let (endpoint, mcp_endpoint) = test_daemon_endpoints(root.path(), "retry-stop-1512");
+    let config = Config {
+        paths: NativePaths::new(root.path().to_owned(), root.path().join("logs")),
+        endpoint: endpoint.clone(),
+        mcp_endpoint,
+        isolated: true,
+    };
+    let server = tokio::spawn(serve_with_listener_and_resume(
+        config,
+        core.clone(),
+        "hash".into(),
+        Settings {
+            resume_on_launch: true,
+            ..Settings::default()
+        },
+        IpcListener::bind(&endpoint).unwrap(),
+        Arc::clone(&consumer),
+        crate::daemon::resume::LaunchResumeConfig {
+            max_concurrency: 4,
+            max_detached: 4,
+            stagger: Duration::ZERO,
+            stall_timeout: Duration::from_secs(30),
+        },
+        SHUTDOWN_TIMEOUT,
+        #[cfg(windows)]
+        Err(std::io::Error::other("no shutdown window in tests")),
+    ));
+
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(5)).unwrap())
+        .await
+        .unwrap();
+    assert!(wait_until_cond(Duration::from_secs(5), || {
+        core.sessions
+            .live_session_ids()
+            .iter()
+            .any(|id| id == "healthy")
+    }));
+
+    let client = tokio::task::spawn_blocking(move || {
+        runner_core::protocol::socket::SocketTransport::connect(
+            &endpoint,
+            wire::Hello {
+                exe_sha256: "hash".into(),
+                client: "test".into(),
+            },
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+
+    let mut sub = client.subscribe();
+    consumer.expire_session("slow-spawn");
+    let report: runner_core::protocol::AutoResumeReport =
+        tokio::time::timeout(Duration::from_secs(5), async {
+            if let Some(report) = client.launch_resume_report() {
+                return report;
+            }
+            loop {
+                let event = sub.recv().await.unwrap();
+                if event.name == "daemon/launch-resumed" {
+                    return serde_json::from_value(event.payload).unwrap();
+                }
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.resumed, vec!["healthy"]);
+    assert_eq!(report.errors.len(), 1);
+
+    release_tx.send(()).unwrap();
+    assert!(
+        tokio::task::spawn_blocking(move || consumer.wait_for_workers(Duration::from_secs(5)))
+            .await
+            .unwrap()
+    );
+
+    // First stop failed: handle ownership, OutputStream, and clear stop_flag
+    // must all stay alive until `runtime.stop` confirms exit.
+    assert_eq!(core.sessions.retained_late_handle_ids(), vec!["slow-spawn"]);
+    assert!(runtime.stopped().is_empty());
+    assert!(!runtime.stop_flag_set("slow-spawn"));
+    assert!(runtime.stream_connected("slow-spawn"));
+
+    // Second stop failure on explicit retry still preserves ownership and clear stop_flag.
+    let retry_err = core.sessions.kill("slow-spawn").unwrap_err();
+    assert!(
+        retry_err.to_string().contains("injected stop failure"),
+        "{retry_err}"
+    );
+    assert_eq!(core.sessions.retained_late_handle_ids(), vec!["slow-spawn"]);
+    assert!(!runtime.stop_flag_set("slow-spawn"));
+    assert!(runtime.stream_connected("slow-spawn"));
+
+    // Third stop failure during a manual resume attempt prevents spawning a
+    // second agent over the unstopped child and preserves ownership.
+    let spawns_before_retry = runtime.spawned().len();
+    let resume_err =
+        crate::ops::session::session_resume(&core, "slow-spawn", None, None, false).unwrap_err();
+    assert!(
+        resume_err.to_string().contains("injected stop failure"),
+        "{resume_err}"
+    );
+    assert_eq!(runtime.spawned().len(), spawns_before_retry);
+    assert_eq!(core.sessions.retained_late_handle_ids(), vec!["slow-spawn"]);
+    assert!(!runtime.stop_flag_set("slow-spawn"));
+    assert!(runtime.stream_connected("slow-spawn"));
+
+    // Fourth stop succeeds during daemon teardown, clears ownership, and sets
+    // the stop flag only after `runtime.stop` returned Ok.
+    drop(sub);
+    client.shutdown(true).unwrap();
+    tokio::time::timeout(SHUTDOWN_TIMEOUT * 2, server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(core.sessions.retained_late_handle_ids().is_empty());
+    assert!(runtime.stop_flag_set("slow-spawn"));
+    assert_eq!(
+        runtime.stop_flag_observed_on_stop("slow-spawn"),
+        vec![false, false, false, false],
+        "reader stop flag must remain clear before and during every runtime.stop attempt"
+    );
+    let mut stopped = runtime.stopped();
+    stopped.sort();
+    assert_eq!(stopped, vec!["healthy", "slow-spawn"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_capture_setup_barrier_allows_report_and_teardown_and_stalled_summary_db_does_not_block_1512(
+) {
+    use runner_core::protocol::Transport;
+
+    fn seed_titled_antigravity_chat(
+        conn: &rusqlite::Connection,
+        id: &str,
+        role_id: &str,
+        cwd: &std::path::Path,
+        agy_home: &std::path::Path,
+        started_at: &str,
+        key: &str,
+    ) {
+        let agy_cli_dir = agy_home.join(".gemini/antigravity-cli");
+        let conv_dir = agy_cli_dir.join("conversations");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        std::fs::write(conv_dir.join(format!("{key}.db")), "").unwrap();
+        let summaries_db = agy_cli_dir.join("conversation_summaries.db");
+        let writer = rusqlite::Connection::open(&summaries_db).unwrap();
+        writer
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT ''
+                );",
+            )
+            .unwrap();
+        writer
+            .execute(
+                "INSERT OR REPLACE INTO conversation_summaries (conversation_id, title) VALUES (?1, ?2)",
+                [key, "Old Summary"],
+            )
+            .unwrap();
+
+        let mut def = crate::test_support::session_definition("antigravity", "agy");
+        def.env.insert(
+            if cfg!(windows) { "USERPROFILE" } else { "HOME" }.into(),
+            agy_home.to_string_lossy().into_owned(),
+        );
+        let mut row =
+            crate::test_support::test_session_row(id, crate::model::SessionStatus::Stopped);
+        row.role_id = Some(role_id.into());
+        row.cwd = Some(cwd.to_string_lossy().into_owned());
+        row.started_at = Some(started_at.parse().unwrap());
+        row.agent_runtime = Some("antigravity".into());
+        row.agent_command = Some("agy".into());
+        row.launch_definition = Some(def);
+        row.agent_session_key = Some(key.into());
+        row.live_title = Some("Custom Title".into());
+        row.resume_on_launch = true;
+        crate::test_support::insert_session_row(conn, &row).unwrap();
+    }
+
+    // Sub-case A: barrier after `spawn_runtime` returns and before Antigravity
+    // capture polling completes must NOT block `daemon/launch-resumed` or
+    // clean teardown of the accepted PTY.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("agy-cwd");
+        let agy_home = root.path().join("agy-home");
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::create_dir(&agy_home).unwrap();
+
+        let runtime = RecordingLaunchRuntime::new();
+        let core =
+            crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
+        {
+            let conn = core.db.get().unwrap();
+            crate::test_support::insert_test_role(&conn, "r-agy", "agy", "antigravity", "agy");
+            seed_titled_antigravity_chat(
+                &conn,
+                "agy-capture",
+                "r-agy",
+                &cwd,
+                &agy_home,
+                "2026-01-01T00:00:00Z",
+                "00000000-0000-0000-0000-000000000801",
+            );
+        }
+
+        let (capture_entered_tx, capture_entered_rx) = std::sync::mpsc::channel();
+        let (capture_release_tx, capture_release_rx) = std::sync::mpsc::channel();
+        core.sessions
+            .set_agy_capture_start_hook("agy-capture", move || {
+                let _ = capture_entered_tx.send(());
+                let _ = capture_release_rx.recv();
+            });
+
+        let (endpoint, mcp_endpoint) = test_daemon_endpoints(root.path(), "agy-capture-1512");
+        let config = Config {
+            paths: NativePaths::new(root.path().to_owned(), root.path().join("logs")),
+            endpoint: endpoint.clone(),
+            mcp_endpoint,
+            isolated: true,
+        };
+        let server = tokio::spawn(serve_with_listener(
+            config,
+            core.clone(),
+            "hash".into(),
+            Settings {
+                resume_on_launch: true,
+                ..Settings::default()
+            },
+            IpcListener::bind(&endpoint).unwrap(),
+            #[cfg(windows)]
+            Err(std::io::Error::other("no shutdown window in tests")),
+        ));
+
+        tokio::task::spawn_blocking(move || {
+            capture_entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+        })
+        .await
+        .unwrap();
+
+        let client = tokio::task::spawn_blocking(move || {
+            runner_core::protocol::socket::SocketTransport::connect(
+                &endpoint,
+                wire::Hello {
+                    exe_sha256: "hash".into(),
+                    client: "test".into(),
+                },
+            )
+            .unwrap()
+        })
+        .await
+        .unwrap();
+
+        let mut sub = client.subscribe();
+        let report: runner_core::protocol::AutoResumeReport =
+            tokio::time::timeout(Duration::from_secs(5), async {
+                if let Some(report) = client.launch_resume_report() {
+                    return report;
+                }
+                loop {
+                    let event = sub.recv().await.unwrap();
+                    if event.name == "daemon/launch-resumed" {
+                        return serde_json::from_value(event.payload).unwrap();
+                    }
+                }
+            })
+            .await
+            .expect("daemon/launch-resumed must report progress while capture setup is gated");
+        assert_eq!(report.resumed, vec!["agy-capture"]);
+        assert!(report.errors.is_empty());
+
+        drop(sub);
+        client.shutdown(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(4), server)
+            .await
+            .expect("teardown must stop accepted PTY and complete while capture setup is gated")
+            .unwrap()
+            .unwrap();
+        assert_eq!(runtime.stopped(), vec!["agy-capture"]);
+        assert_eq!(
+            raw_resume_on_launch(&core.db.get().unwrap(), "agy-capture"),
+            1
+        );
+
+        let exits_before = core.sessions.agy_capture_exit_count();
+        capture_release_tx.send(()).unwrap();
+        assert!(wait_until_cond(Duration::from_secs(5), || {
+            core.sessions.agy_capture_exit_count() > exits_before
+        }));
+    }
+
+    // Sub-case B: a stalled summaries DB baseline read on a titled Antigravity
+    // session happens outside the publication gate and before `spawn_runtime`,
+    // so healthy siblings resume, timeout reports cleanly, and shutdown finishes.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let agy_cwd = root.path().join("agy-stalled-cwd");
+        let agy_home = root.path().join("agy-stalled-home");
+        let healthy_cwd = root.path().join("agy-healthy-cwd");
+        std::fs::create_dir(&agy_cwd).unwrap();
+        std::fs::create_dir(&agy_home).unwrap();
+        std::fs::create_dir(&healthy_cwd).unwrap();
+
+        let runtime = RecordingLaunchRuntime::new();
+        let core =
+            crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
+        {
+            let conn = core.db.get().unwrap();
+            crate::test_support::insert_test_role(&conn, "r-agy", "agy", "antigravity", "agy");
+            crate::test_support::insert_test_role(&conn, "r-codex", "codex", "codex", "codex");
+            seed_titled_antigravity_chat(
+                &conn,
+                "agy-stalled-summary",
+                "r-agy",
+                &agy_cwd,
+                &agy_home,
+                "2026-01-01T00:00:00Z",
+                "00000000-0000-0000-0000-000000000802",
+            );
+            seed_resumable_codex_chat(
+                &conn,
+                "healthy",
+                "r-codex",
+                &healthy_cwd,
+                "2026-01-01T00:00:01Z",
+                "00000000-0000-0000-0000-000000000803",
+            );
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        core.sessions
+            .set_agy_summary_baseline_hook("agy-stalled-summary", move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            });
+
+        let consumer = Arc::new(crate::daemon::resume::ResumeConsumer::with_manual_expiry());
+        let (endpoint, mcp_endpoint) = test_daemon_endpoints(root.path(), "agy-summary-1512");
+        let config = Config {
+            paths: NativePaths::new(root.path().to_owned(), root.path().join("logs")),
+            endpoint: endpoint.clone(),
+            mcp_endpoint,
+            isolated: true,
+        };
+        let server = tokio::spawn(serve_with_listener_and_resume(
+            config,
+            core.clone(),
+            "hash".into(),
+            Settings {
+                resume_on_launch: true,
+                ..Settings::default()
+            },
+            IpcListener::bind(&endpoint).unwrap(),
+            Arc::clone(&consumer),
+            crate::daemon::resume::LaunchResumeConfig {
+                max_concurrency: 4,
+                max_detached: 4,
+                stagger: Duration::ZERO,
+                stall_timeout: Duration::from_secs(30),
+            },
+            SHUTDOWN_TIMEOUT,
+            #[cfg(windows)]
+            Err(std::io::Error::other("no shutdown window in tests")),
+        ));
+
+        tokio::task::spawn_blocking(move || {
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(wait_until_cond(Duration::from_secs(5), || {
+            core.sessions
+                .live_session_ids()
+                .iter()
+                .any(|id| id == "healthy")
+        }));
+
+        let client = tokio::task::spawn_blocking(move || {
+            runner_core::protocol::socket::SocketTransport::connect(
+                &endpoint,
+                wire::Hello {
+                    exe_sha256: "hash".into(),
+                    client: "test".into(),
+                },
+            )
+            .unwrap()
+        })
+        .await
+        .unwrap();
+
+        let mut sub = client.subscribe();
+        consumer.expire_session("agy-stalled-summary");
+        let report: runner_core::protocol::AutoResumeReport =
+            tokio::time::timeout(Duration::from_secs(5), async {
+                if let Some(report) = client.launch_resume_report() {
+                    return report;
+                }
+                loop {
+                    let event = sub.recv().await.unwrap();
+                    if event.name == "daemon/launch-resumed" {
+                        return serde_json::from_value(event.payload).unwrap();
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(report.resumed, vec!["healthy"]);
+        assert_eq!(report.errors.len(), 1);
+        assert!(report.errors[0].contains("agy-stalled-summary"));
+        {
+            let conn = core.db.get().unwrap();
+            let row = crate::repo::session::get_row(&conn, "agy-stalled-summary")
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.status, crate::model::SessionStatus::Stopped);
+            assert_eq!(raw_resume_on_launch(&conn, "agy-stalled-summary"), 0);
+        }
+
+        drop(sub);
+        client.shutdown(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(4), server)
+            .await
+            .expect("teardown must finish promptly while summary baseline read is stalled")
+            .unwrap()
+            .unwrap();
+
+        release_tx.send(()).unwrap();
+        assert!(tokio::task::spawn_blocking(
+            move || consumer.wait_for_workers(Duration::from_secs(5))
+        )
+        .await
+        .unwrap());
+        assert_eq!(runtime.spawned(), vec!["healthy"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corrupt_launch_definition_settles_claim_and_does_not_block_healthy_session_1512() {
+    use runner_core::protocol::Transport;
+
+    let root = tempfile::tempdir().unwrap();
+    let bad_cwd = root.path().join("bad-def-cwd");
+    let healthy_cwd = root.path().join("healthy-def-cwd");
+    std::fs::create_dir(&bad_cwd).unwrap();
+    std::fs::create_dir(&healthy_cwd).unwrap();
+
+    let runtime = RecordingLaunchRuntime::new();
+    let core =
+        crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
+    {
+        let conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "r-codex", "codex", "codex", "codex");
+        seed_resumable_codex_chat(
+            &conn,
+            "bad-def",
+            "r-codex",
+            &bad_cwd,
+            "2026-01-01T00:00:00Z",
+            "00000000-0000-0000-0000-000000000901",
+        );
+        seed_resumable_codex_chat(
+            &conn,
+            "healthy",
+            "r-codex",
+            &healthy_cwd,
+            "2026-01-01T00:00:01Z",
+            "00000000-0000-0000-0000-000000000902",
+        );
+        let raw_json: String = conn
+            .query_row(
+                "SELECT launch_definition_json FROM sessions WHERE id = 'bad-def'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+        json["version"] = serde_json::json!(99);
+        conn.execute(
+            "UPDATE sessions SET launch_definition_json = ?1 WHERE id = 'bad-def'",
+            [json.to_string()],
+        )
+        .unwrap();
+    }
+
+    let (endpoint, mcp_endpoint) = test_daemon_endpoints(root.path(), "bad-def-1512");
+    let config = Config {
+        paths: NativePaths::new(root.path().to_owned(), root.path().join("logs")),
+        endpoint: endpoint.clone(),
+        mcp_endpoint,
+        isolated: true,
+    };
+    let server = tokio::spawn(serve_with_listener(
+        config,
+        core.clone(),
+        "hash".into(),
+        Settings {
+            resume_on_launch: true,
+            ..Settings::default()
+        },
+        IpcListener::bind(&endpoint).unwrap(),
+        #[cfg(windows)]
+        Err(std::io::Error::other("no shutdown window in tests")),
+    ));
+
+    let client = tokio::task::spawn_blocking(move || {
+        runner_core::protocol::socket::SocketTransport::connect(
+            &endpoint,
+            wire::Hello {
+                exe_sha256: "hash".into(),
+                client: "test".into(),
+            },
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+
+    let mut sub = client.subscribe();
+    let report: runner_core::protocol::AutoResumeReport =
+        tokio::time::timeout(Duration::from_secs(5), async {
+            if let Some(report) = client.launch_resume_report() {
+                return report;
+            }
+            loop {
+                let event = sub.recv().await.unwrap();
+                if event.name == "daemon/launch-resumed" {
+                    return serde_json::from_value(event.payload).unwrap();
+                }
+            }
+        })
+        .await
+        .expect("daemon/launch-resumed must arrive cleanly");
+
+    assert_eq!(report.resumed, vec!["healthy"]);
+    assert_eq!(report.errors.len(), 1);
+    assert!(report.errors[0].contains("bad-def"));
+    assert!(
+        report.errors[0].contains("unsupported launch definition version: 99"),
+        "{:?}",
+        report.errors
+    );
+    assert_eq!(
+        raw_resume_on_launch(&core.db.get().unwrap(), "bad-def"),
+        0,
+        "get_row error must settle the taken CLAIMED row back to 0"
+    );
+    assert_eq!(runtime.spawned(), vec!["healthy"]);
+
+    drop(sub);
+    client.shutdown(true).unwrap();
+    tokio::time::timeout(SHUTDOWN_TIMEOUT * 2, server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wedged_retained_handle_stop_allows_unrelated_resume_and_bounded_shutdown_1512() {
+    use runner_core::protocol::Transport;
+
+    // Part A: a blocked retained-handle retry on session A must not block
+    // resuming or killing unrelated healthy session B.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let cwd_a = root.path().join("retained-a-cwd");
+        let cwd_b = root.path().join("healthy-b-cwd");
+        std::fs::create_dir(&cwd_a).unwrap();
+        std::fs::create_dir(&cwd_b).unwrap();
+
+        let runtime = RecordingLaunchRuntime::new();
+        runtime.fail_next_stops("retained-a", 1);
+        let core =
+            crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
+        {
+            let conn = core.db.get().unwrap();
+            crate::test_support::insert_test_role(&conn, "r-codex", "codex", "codex", "codex");
+            seed_resumable_codex_chat(
+                &conn,
+                "retained-a",
+                "r-codex",
+                &cwd_a,
+                "2026-01-01T00:00:00Z",
+                "00000000-0000-0000-0000-000000001001",
+            );
+            seed_resumable_codex_chat(
+                &conn,
+                "healthy-b",
+                "r-codex",
+                &cwd_b,
+                "2026-01-01T00:00:01Z",
+                "00000000-0000-0000-0000-000000001002",
+            );
+            conn.execute(
+                "UPDATE sessions SET resume_on_launch = 0 WHERE id = 'healthy-b'",
+                [],
+            )
+            .unwrap();
+        }
+
+        let (spawn_entered_tx, spawn_entered_rx) = std::sync::mpsc::channel();
+        let (spawn_release_tx, spawn_release_rx) = std::sync::mpsc::channel();
+        runtime.set_spawn_hook("retained-a", move || {
+            let _ = spawn_entered_tx.send(());
+            let _ = spawn_release_rx.recv();
+        });
+
+        let consumer = Arc::new(crate::daemon::resume::ResumeConsumer::with_manual_expiry());
+        let consume_core = core.clone();
+        let consume_consumer = Arc::clone(&consumer);
+        let consume_thread = std::thread::spawn(move || {
+            crate::daemon::resume::consume_resume_on_launch_with_config(
+                &consume_core,
+                true,
+                |_| Some((80, 24)),
+                &consume_consumer,
+                crate::daemon::resume::LaunchResumeConfig {
+                    max_concurrency: 2,
+                    max_detached: 2,
+                    stagger: Duration::ZERO,
+                    stall_timeout: Duration::from_secs(30),
+                },
+            )
+            .unwrap()
+        });
+
+        spawn_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        consumer.expire_session("retained-a");
+        let report = consume_thread.join().unwrap();
+        assert_eq!(report.errors.len(), 1);
+        spawn_release_tx.send(()).unwrap();
+        assert!(consumer.wait_for_workers(Duration::from_secs(5)));
+        assert_eq!(core.sessions.retained_late_handle_ids(), vec!["retained-a"]);
+
+        // Gate retry on A so A's per-entry handle mutex is held inside runtime.stop.
+        let (stop_entered_tx, stop_entered_rx) = std::sync::mpsc::channel();
+        let (stop_release_tx, stop_release_rx) = std::sync::mpsc::channel();
+        runtime.set_stop_hook("retained-a", move || {
+            let _ = stop_entered_tx.send(());
+            let _ = stop_release_rx.recv();
+        });
+        let kill_core = core.clone();
+        let kill_a = std::thread::spawn(move || kill_core.sessions.kill("retained-a"));
+        stop_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+
+        // While A's retained stop is wedged, B must resume and stop immediately.
+        crate::ops::session::session_resume(&core, "healthy-b", None, None, false).unwrap();
+        assert_eq!(core.sessions.live_session_ids(), vec!["healthy-b"]);
+        core.sessions.kill("healthy-b").unwrap();
+        assert!(core.sessions.live_session_ids().is_empty());
+
+        stop_release_tx.send(()).unwrap();
+        kill_a.join().unwrap().unwrap();
+        assert!(core.sessions.retained_late_handle_ids().is_empty());
+    }
+
+    // Part B: when daemon teardown hits a gated retained-handle stop that
+    // exceeds `shutdown_timeout`, `serve_with_listener` must still return
+    // promptly and clean up its endpoints without deadlocking on a second stop.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("wedged-shutdown-cwd");
+        std::fs::create_dir(&cwd).unwrap();
+
+        let runtime = RecordingLaunchRuntime::new();
+        runtime.fail_next_stops("wedged-shutdown", 1);
+        let core =
+            crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
+        {
+            let conn = core.db.get().unwrap();
+            crate::test_support::insert_test_role(&conn, "r-codex", "codex", "codex", "codex");
+            seed_resumable_codex_chat(
+                &conn,
+                "wedged-shutdown",
+                "r-codex",
+                &cwd,
+                "2026-01-01T00:00:00Z",
+                "00000000-0000-0000-0000-000000001003",
+            );
+        }
+
+        let (spawn_entered_tx, spawn_entered_rx) = std::sync::mpsc::channel();
+        let (spawn_release_tx, spawn_release_rx) = std::sync::mpsc::channel();
+        runtime.set_spawn_hook("wedged-shutdown", move || {
+            let _ = spawn_entered_tx.send(());
+            let _ = spawn_release_rx.recv();
+        });
+
+        let consumer = Arc::new(crate::daemon::resume::ResumeConsumer::with_manual_expiry());
+        let (endpoint, mcp_endpoint) = test_daemon_endpoints(root.path(), "wedged-teardown-1512");
+        let endpoint_check = endpoint.clone();
+        let mcp_endpoint_check = mcp_endpoint.clone();
+        let config = Config {
+            paths: NativePaths::new(root.path().to_owned(), root.path().join("logs")),
+            endpoint: endpoint.clone(),
+            mcp_endpoint,
+            isolated: true,
+        };
+        let server = tokio::spawn(serve_with_listener_and_resume(
+            config,
+            core.clone(),
+            "hash".into(),
+            Settings {
+                resume_on_launch: true,
+                ..Settings::default()
+            },
+            IpcListener::bind(&endpoint).unwrap(),
+            Arc::clone(&consumer),
+            crate::daemon::resume::LaunchResumeConfig {
+                max_concurrency: 2,
+                max_detached: 2,
+                stagger: Duration::ZERO,
+                stall_timeout: Duration::from_secs(30),
+            },
+            Duration::from_millis(80),
+            #[cfg(windows)]
+            Err(std::io::Error::other("no shutdown window in tests")),
+        ));
+
+        tokio::task::spawn_blocking(move || {
+            spawn_entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+        })
+        .await
+        .unwrap();
+
+        let client = tokio::task::spawn_blocking(move || {
+            runner_core::protocol::socket::SocketTransport::connect(
+                &endpoint,
+                wire::Hello {
+                    exe_sha256: "hash".into(),
+                    client: "test".into(),
+                },
+            )
+            .unwrap()
+        })
+        .await
+        .unwrap();
+
+        let mut sub = client.subscribe();
+        consumer.expire_session("wedged-shutdown");
+        let report: runner_core::protocol::AutoResumeReport =
+            tokio::time::timeout(Duration::from_secs(5), async {
+                if let Some(report) = client.launch_resume_report() {
+                    return report;
+                }
+                loop {
+                    let event = sub.recv().await.unwrap();
+                    if event.name == "daemon/launch-resumed" {
+                        return serde_json::from_value(event.payload).unwrap();
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(report.errors.len(), 1);
+        drop(sub);
+
+        spawn_release_tx.send(()).unwrap();
+        let worker_consumer = Arc::clone(&consumer);
+        assert!(tokio::task::spawn_blocking(move || {
+            worker_consumer.wait_for_workers(Duration::from_secs(5))
+        })
+        .await
+        .unwrap());
+        assert_eq!(
+            core.sessions.retained_late_handle_ids(),
+            vec!["wedged-shutdown"]
+        );
+
+        let (td_entered_tx, td_entered_rx) = std::sync::mpsc::channel();
+        let (td_release_tx, td_release_rx) = std::sync::mpsc::channel();
+        let (td_done_tx, td_done_rx) = std::sync::mpsc::channel();
+        runtime.set_stop_hook("wedged-shutdown", move || {
+            let _ = td_entered_tx.send(());
+            let _ = td_release_rx.recv();
+            let _ = td_done_tx.send(());
+        });
+
+        #[cfg(unix)]
+        {
+            assert!(
+                endpoint_check.0.exists(),
+                "daemon socket must exist before shutdown"
+            );
+            assert!(
+                mcp_endpoint_check.0.exists(),
+                "mcp socket must exist before shutdown"
+            );
+        }
+
+        client.shutdown(true).unwrap();
+
+        tokio::task::spawn_blocking(move || {
+            td_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        })
+        .await
+        .unwrap();
+
+        // Server must return promptly and clean up its actual endpoints while
+        // the gated retained-handle stop is still blocked inside teardown.
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("shutdown must return within teardown budget when retained-handle stop wedges")
+            .unwrap()
+            .unwrap();
+        #[cfg(unix)]
+        {
+            assert!(
+                !endpoint_check.0.exists(),
+                "daemon socket must be removed on shutdown"
+            );
+            assert!(
+                !mcp_endpoint_check.0.exists(),
+                "mcp socket must be removed on shutdown"
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert!(
+                IpcListener::bind(&endpoint_check).is_ok(),
+                "daemon endpoint must be released on shutdown"
+            );
+            assert!(
+                IpcListener::bind(&mcp_endpoint_check).is_ok(),
+                "mcp endpoint must be released on shutdown"
+            );
+        }
+
+        td_release_tx.send(()).unwrap();
+        tokio::task::spawn_blocking(move || {
+            td_done_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[test]
+fn archive_and_close_during_blocked_spawn_and_retained_shell_close_1512() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("lifecycle-cwd");
+    std::fs::create_dir(&cwd).unwrap();
+
+    let runtime = RecordingLaunchRuntime::new();
+    let core =
+        crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
+    {
+        let conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "r-codex", "codex", "codex", "codex");
+        seed_resumable_codex_chat(
+            &conn,
+            "chat-arch",
+            "r-codex",
+            &cwd,
+            "2026-01-01T00:00:00Z",
+            "00000000-0000-0000-0000-000000001101",
+        );
+
+        for shell_id in ["shell-close", "shell-retained"] {
+            let mut row = crate::test_support::test_session_row(
+                shell_id,
+                crate::model::SessionStatus::Stopped,
+            );
+            row.cwd = Some(cwd.to_string_lossy().into_owned());
+            row.agent_runtime = Some("shell".into());
+            row.agent_command = Some("/bin/sh".into());
+            row.launch_definition =
+                Some(crate::test_support::session_definition("shell", "/bin/sh"));
+            row.resume_on_launch = shell_id == "shell-retained";
+            crate::test_support::insert_session_row(&conn, &row).unwrap();
+        }
+    }
+
+    // Sub-case A: archiving a direct chat while its resume is blocked in
+    // `spawn_runtime` succeeds, and releasing spawn stops the late PTY instead
+    // of publishing an invisible live agent.
+    {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        runtime.set_spawn_hook("chat-arch", move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        let worker_core = core.clone();
+        let worker = std::thread::spawn(move || {
+            crate::ops::session::session_resume(&worker_core, "chat-arch", None, None, false)
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        crate::ops::session::session_archive(&core, "chat-arch").unwrap();
+        release_tx.send(()).unwrap();
+        let err = worker.join().unwrap().unwrap_err();
+        assert!(err.to_string().contains("no longer resumable"), "{err}");
+        assert!(core.sessions.live_session_ids().is_empty());
+        assert_eq!(runtime.stopped(), vec!["chat-arch"]);
+        let row = crate::repo::session::get_row(&core.db.get().unwrap(), "chat-arch")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.status, crate::model::SessionStatus::Stopped);
+        assert!(row.archived_at.is_some());
+    }
+
+    // Sub-case B: closing a shell pane while its resume is blocked in
+    // `spawn_runtime` deletes the stopped row, and releasing spawn stops the
+    // late PTY instead of publishing a rowless live shell.
+    {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        runtime.set_spawn_hook("shell-close", move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        let worker_core = core.clone();
+        let worker = std::thread::spawn(move || {
+            crate::ops::session::session_resume(&worker_core, "shell-close", None, None, false)
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        crate::ops::session::session_close(&core, "shell-close").unwrap();
+        release_tx.send(()).unwrap();
+        let err = worker.join().unwrap().unwrap_err();
+        assert!(err.to_string().contains("no longer resumable"), "{err}");
+        assert!(core.sessions.live_session_ids().is_empty());
+        assert!(runtime.stopped().contains(&"shell-close".to_string()));
+        assert!(
+            crate::repo::session::get_row(&core.db.get().unwrap(), "shell-close")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // Sub-case C: closing a stopped shell with a retained late handle stops
+    // that child before deleting the row, refusing deletion if stop fails.
+    {
+        runtime.fail_next_stops("shell-retained", 2);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        runtime.set_spawn_hook("shell-retained", move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+
+        let consumer = Arc::new(crate::daemon::resume::ResumeConsumer::with_manual_expiry());
+        let consume_core = core.clone();
+        let consume_consumer = Arc::clone(&consumer);
+        let consume_thread = std::thread::spawn(move || {
+            crate::daemon::resume::consume_resume_on_launch_with_config(
+                &consume_core,
+                true,
+                |_| Some((80, 24)),
+                &consume_consumer,
+                crate::daemon::resume::LaunchResumeConfig {
+                    max_concurrency: 2,
+                    max_detached: 2,
+                    stagger: Duration::ZERO,
+                    stall_timeout: Duration::from_secs(30),
+                },
+            )
+            .unwrap()
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        consumer.expire_session("shell-retained");
+        let _ = consume_thread.join().unwrap();
+        release_tx.send(()).unwrap();
+        assert!(consumer.wait_for_workers(Duration::from_secs(5)));
+        assert_eq!(
+            core.sessions.retained_late_handle_ids(),
+            vec!["shell-retained"]
+        );
+
+        let err = crate::ops::session::session_close(&core, "shell-retained").unwrap_err();
+        assert!(err.to_string().contains("injected stop failure"), "{err}");
+        assert!(
+            crate::repo::session::get_row(&core.db.get().unwrap(), "shell-retained")
+                .unwrap()
+                .is_some(),
+            "shell row must not be deleted while its retained child failed to stop"
+        );
+
+        // Retry succeeds: retained child is confirmed stopped and row is removed.
+        crate::ops::session::session_close(&core, "shell-retained").unwrap();
+        assert!(core.sessions.retained_late_handle_ids().is_empty());
+        assert!(runtime.stopped().contains(&"shell-retained".to_string()));
+        assert!(
+            crate::repo::session::get_row(&core.db.get().unwrap(), "shell-retained")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // Sub-case D: archiving a mission while a slot's resume is blocked in
+    // `spawn_runtime` prevents the late PTY from publishing after unmount.
+    {
+        let now = "2026-01-01T00:00:00Z";
+        {
+            let conn = core.db.get().unwrap();
+            conn.execute(
+                "INSERT INTO crews (id, name, created_at, updated_at) VALUES ('c-arch-1512', 'c', ?1, ?1)",
+                [now],
+            )
+            .unwrap();
+            crate::test_support::insert_test_slot(
+                &conn,
+                "slot-arch-1512",
+                "c-arch-1512",
+                "r-codex",
+                "coder",
+                0,
+                true,
+            );
+            conn.execute(
+                "INSERT INTO missions (id, crew_id, title, status, started_at, cwd)
+                     VALUES ('m-arch-1512', 'c-arch-1512', 't', 'running', ?1, ?2)",
+                rusqlite::params![now, cwd.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+            let mut slot_row = crate::test_support::test_session_row(
+                "mission-slot-arch",
+                crate::model::SessionStatus::Stopped,
+            );
+            slot_row.mission_id = Some("m-arch-1512".into());
+            slot_row.role_id = Some("r-codex".into());
+            slot_row.slot_id = Some("slot-arch-1512".into());
+            slot_row.cwd = Some(cwd.to_string_lossy().into_owned());
+            slot_row.agent_session_key = Some("00000000-0000-0000-0000-000000001102".into());
+            crate::test_support::insert_session_row(&conn, &slot_row).unwrap();
+        }
+        let mission_dir = runner_core::event_log::path::mission_dir(
+            root.path(),
+            Some("c-arch-1512"),
+            "m-arch-1512",
+        );
+        std::fs::create_dir_all(&mission_dir).unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        runtime.set_spawn_hook("mission-slot-arch", move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        let worker_core = core.clone();
+        let worker = std::thread::spawn(move || {
+            crate::ops::session::session_resume(
+                &worker_core,
+                "mission-slot-arch",
+                None,
+                None,
+                false,
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let archived = crate::daemon::block_on(crate::ops::mission::mission_archive_impl(
+            &core,
+            "m-arch-1512".into(),
+        ))
+        .unwrap();
+        assert!(archived.archived_at.is_some());
+
+        release_tx.send(()).unwrap();
+        let err = worker.join().unwrap().unwrap_err();
+        assert!(err.to_string().contains("no longer resumable"), "{err}");
+        assert!(core.sessions.live_session_ids().is_empty());
+        assert!(runtime.stopped().contains(&"mission-slot-arch".to_string()));
+        let row = crate::repo::session::get_row(&core.db.get().unwrap(), "mission-slot-arch")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.status, crate::model::SessionStatus::Stopped);
+    }
+
+    // Sub-case E: when `mission_archive_impl` hits a PTY stop failure under
+    // the mission publish lock, the mission stays running and unarchived with
+    // the live handle preserved so a subsequent retry stops it and cleans up.
+    {
+        let now = "2026-01-01T00:00:00Z";
+        {
+            let conn = core.db.get().unwrap();
+            conn.execute(
+                "INSERT INTO missions (id, crew_id, title, status, started_at, cwd)
+                     VALUES ('m-retry-1512', 'c-arch-1512', 't', 'running', ?1, ?2)",
+                rusqlite::params![now, cwd.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+            let mut slot_row = crate::test_support::test_session_row(
+                "mission-slot-retry",
+                crate::model::SessionStatus::Stopped,
+            );
+            slot_row.mission_id = Some("m-retry-1512".into());
+            slot_row.role_id = Some("r-codex".into());
+            slot_row.slot_id = Some("slot-arch-1512".into());
+            slot_row.cwd = Some(cwd.to_string_lossy().into_owned());
+            slot_row.agent_session_key = Some("00000000-0000-0000-0000-000000001103".into());
+            crate::test_support::insert_session_row(&conn, &slot_row).unwrap();
+        }
+        let mission_dir = runner_core::event_log::path::mission_dir(
+            root.path(),
+            Some("c-arch-1512"),
+            "m-retry-1512",
+        );
+        std::fs::create_dir_all(&mission_dir).unwrap();
+
+        crate::ops::session::session_resume(&core, "mission-slot-retry", None, None, false)
+            .unwrap();
+        assert_eq!(core.sessions.live_session_ids(), vec!["mission-slot-retry"]);
+        runtime.fail_next_stops("mission-slot-retry", 1);
+
+        let err = crate::daemon::block_on(crate::ops::mission::mission_archive_impl(
+            &core,
+            "m-retry-1512".into(),
+        ))
+        .unwrap_err();
+        assert!(err.to_string().contains("injected stop failure"), "{err}");
+        {
+            let conn = core.db.get().unwrap();
+            let mission = crate::repo::mission::get(&conn, "m-retry-1512")
+                .unwrap()
+                .unwrap();
+            assert_eq!(mission.status, crate::model::MissionStatus::Running);
+            assert!(
+                mission.archived_at.is_none(),
+                "failed kill must leave mission running and unarchived for retry"
+            );
+        }
+        assert_eq!(core.sessions.live_session_ids(), vec!["mission-slot-retry"]);
+        assert_eq!(core.sessions.mission_publish_lock_count(), 0);
+
+        let archived = crate::daemon::block_on(crate::ops::mission::mission_archive_impl(
+            &core,
+            "m-retry-1512".into(),
+        ))
+        .unwrap();
+        assert!(archived.archived_at.is_some());
+        assert_eq!(archived.status, crate::model::MissionStatus::Completed);
+        assert!(core.sessions.live_session_ids().is_empty());
+        assert!(runtime
+            .stopped()
+            .contains(&"mission-slot-retry".to_string()));
+        assert!(core.routers.get("m-retry-1512").is_none());
+    }
+
+    // Per-ID publish locks must be reclaimed on every outcome (successful
+    // archive/close, unknown-ID errors, and concurrent waiter handoff).
+    assert_eq!(core.sessions.publish_lock_count(), 0);
+    assert_eq!(core.sessions.mission_publish_lock_count(), 0);
+    assert!(crate::ops::session::session_archive(&core, "unknown-chat-1512").is_err());
+    assert!(crate::ops::session::session_close(&core, "unknown-shell-1512").is_err());
+    assert!(
+        crate::daemon::block_on(crate::ops::mission::mission_archive_impl(
+            &core,
+            "unknown-mission-1512".into(),
+        ))
+        .is_err()
+    );
+    assert_eq!(core.sessions.publish_lock_count(), 0);
+    assert_eq!(core.sessions.mission_publish_lock_count(), 0);
+
+    // Verify mutual exclusion among concurrent waiters synchronized on actual
+    // lock contention, plus full reclamation once both release.
+    let guard1 = core.sessions.lock_publish("contended-key-1512");
+    let (waiter_acquired_tx, waiter_acquired_rx) = std::sync::mpsc::channel();
+    let waiter_sessions = Arc::clone(&core.sessions);
+    let waiter = std::thread::spawn(move || {
+        let _guard2 = waiter_sessions.lock_publish("contended-key-1512");
+        let _ = waiter_acquired_tx.send(());
+    });
+    assert!(
+        core.sessions
+            .wait_for_publish_waiters("contended-key-1512", 2, Duration::from_secs(5)),
+        "second waiter must enter contention on publish lock"
+    );
+    assert!(
+        waiter_acquired_rx.try_recv().is_err(),
+        "second waiter must stay blocked while first holds publish lock"
+    );
+    drop(guard1);
+    waiter_acquired_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("second waiter must acquire publish lock once first drops");
+    waiter.join().unwrap();
+    assert_eq!(core.sessions.publish_lock_count(), 0);
+}
+
+#[test]
+fn mission_publish_lock_wait_does_not_block_begin_shutdown_1512() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("mission-lock-order-cwd");
+    std::fs::create_dir(&cwd).unwrap();
+
+    let runtime = RecordingLaunchRuntime::new();
+    let core =
+        crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
+    let now = "2026-01-01T00:00:00Z";
+    {
+        let conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "r-codex", "codex", "codex", "codex");
+        conn.execute(
+            "INSERT INTO crews (id, name, created_at, updated_at) VALUES ('c-order-1512', 'c', ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        crate::test_support::insert_test_slot(
+            &conn,
+            "slot-order-1512",
+            "c-order-1512",
+            "r-codex",
+            "coder",
+            0,
+            true,
+        );
+        conn.execute(
+            "INSERT INTO missions (id, crew_id, title, status, started_at, cwd)
+                 VALUES ('m-order-1512', 'c-order-1512', 't', 'running', ?1, ?2)",
+            rusqlite::params![now, cwd.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        let mut slot_row = crate::test_support::test_session_row(
+            "slot-order-session",
+            crate::model::SessionStatus::Stopped,
+        );
+        slot_row.mission_id = Some("m-order-1512".into());
+        slot_row.role_id = Some("r-codex".into());
+        slot_row.slot_id = Some("slot-order-1512".into());
+        slot_row.cwd = Some(cwd.to_string_lossy().into_owned());
+        slot_row.agent_session_key = Some("00000000-0000-0000-0000-000000001201".into());
+        crate::test_support::insert_session_row(&conn, &slot_row).unwrap();
+    }
+
+    // Hold the mission publish lock, advance a resuming mission slot right up
+    // to that lock (after `spawn_runtime` returns), and prove `begin_shutdown()`
+    // still completes immediately before the mission lock is released.
+    let mission_guard = core.sessions.lock_mission_publish("m-order-1512");
+    let worker_core = core.clone();
+    let worker = std::thread::spawn(move || {
+        crate::ops::session::session_resume(&worker_core, "slot-order-session", None, None, false)
+    });
+    assert!(
+        core.sessions
+            .wait_for_mission_publish_waiters("m-order-1512", 2, Duration::from_secs(5)),
+        "resuming slot must reach mission publish lock contention after spawn_runtime"
+    );
+
+    let (shutdown_done_tx, shutdown_done_rx) = std::sync::mpsc::channel();
+    let shutdown_core = core.clone();
+    let shutdown_thread = std::thread::spawn(move || {
+        shutdown_core.sessions.begin_shutdown();
+        let _ = shutdown_done_tx.send(());
+    });
+    shutdown_done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("begin_shutdown() must not wait behind a mission publish lock waiter");
+    shutdown_thread.join().unwrap();
+
+    drop(mission_guard);
+    let err = worker.join().unwrap().unwrap_err();
+    assert!(err.to_string().contains("runnerd is stopping"), "{err}");
+    assert!(core.sessions.live_session_ids().is_empty());
+    assert_eq!(runtime.stopped(), vec!["slot-order-session"]);
+    let row = crate::repo::session::get_row(&core.db.get().unwrap(), "slot-order-session")
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, crate::model::SessionStatus::Stopped);
+    assert_eq!(core.sessions.publish_lock_count(), 0);
+    assert_eq!(core.sessions.mission_publish_lock_count(), 0);
 }
