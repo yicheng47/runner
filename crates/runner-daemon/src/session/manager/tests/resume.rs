@@ -893,8 +893,9 @@ fn resume_mission_session_stamps_slot_handle_env() {
 #[test]
 fn codex_mission_resume_grants_event_log_dir_to_sandbox() {
     let pool = pool_with_schema();
-    let missing_cwd_root = tempfile::tempdir().unwrap();
-    let missing_cwd = missing_cwd_root.path().join("deleted-mission-cwd");
+    let cwd_root = tempfile::tempdir().unwrap();
+    let mission_cwd = cwd_root.path().join("mission-cwd");
+    std::fs::create_dir(&mission_cwd).unwrap();
     let now = Utc::now().to_rfc3339();
     let role_id = ulid::Ulid::new().to_string();
     let mission_id = ulid::Ulid::new().to_string();
@@ -944,7 +945,7 @@ fn codex_mission_resume_grants_event_log_dir_to_sandbox() {
         row.mission_id = Some(mission_id.clone());
         row.role_id = Some(role_id.clone());
         row.slot_id = Some(slot_id.clone());
-        row.cwd = Some(missing_cwd.to_string_lossy().into_owned());
+        row.cwd = Some(mission_cwd.to_string_lossy().into_owned());
         crate::test_support::insert_session_row(&conn, &row).unwrap();
     }
 
@@ -970,7 +971,7 @@ fn codex_mission_resume_grants_event_log_dir_to_sandbox() {
     let spec = fake
         .last_spawn_spec()
         .expect("resume should have called spawn");
-    assert_eq!(spec.cwd.as_deref(), Some(missing_cwd.as_path()));
+    assert_eq!(spec.cwd.as_deref(), Some(mission_cwd.as_path()));
     let mission_dir_arg = mission_dir.to_string_lossy().to_string();
     assert!(
         has_arg_pair(&spec.args, "--add-dir", &mission_dir_arg),
@@ -979,6 +980,219 @@ fn codex_mission_resume_grants_event_log_dir_to_sandbox() {
     );
 
     mgr.kill(&spawned.id).unwrap();
+}
+
+#[test]
+fn mission_resume_rejects_missing_cwd_on_manual_and_launch_resume_while_shell_falls_back() {
+    let pool = pool_with_schema();
+    let root = tempfile::tempdir().unwrap();
+    let missing_cwd = root.path().join("deleted-mission-cwd");
+    let now = Utc::now().to_rfc3339();
+    let role_id = ulid::Ulid::new().to_string();
+    let mission_id = ulid::Ulid::new().to_string();
+    let slot_id = ulid::Ulid::new().to_string();
+    {
+        let conn = pool.get().unwrap();
+        conn.execute(
+            "INSERT INTO crews (id, name, created_at, updated_at)
+                 VALUES ('c-missing-cwd', 'c', ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        let mut persisted_role = role("codex", &[]);
+        persisted_role.id = role_id.clone();
+        persisted_role.handle = "codex-slot-template".into();
+        persisted_role.runtime = "codex".into();
+        crate::repo::role::insert(&conn, &crate::repo::role::RoleRow::from(&persisted_role))
+            .unwrap();
+        crate::test_support::insert_test_slot(
+            &conn,
+            &slot_id,
+            "c-missing-cwd",
+            &role_id,
+            "coder",
+            0,
+            true,
+        );
+        conn.execute(
+            "INSERT INTO missions
+                    (id, crew_id, title, status, started_at, cwd)
+                 VALUES (?1, 'c-missing-cwd', 't', 'running', ?2, ?3)",
+            params![mission_id, now, missing_cwd.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        let mut mission_row = crate::test_support::test_session_row(
+            "mission-missing-cwd",
+            crate::model::SessionStatus::Stopped,
+        );
+        mission_row.mission_id = Some(mission_id.clone());
+        mission_row.role_id = Some(role_id.clone());
+        mission_row.slot_id = Some(slot_id.clone());
+        mission_row.cwd = Some(missing_cwd.to_string_lossy().into_owned());
+        mission_row.agent_session_key = Some("00000000-0000-0000-0000-000000000015".into());
+        crate::test_support::insert_session_row(&conn, &mission_row).unwrap();
+
+        let mut shell_row = crate::test_support::test_session_row(
+            "shell-missing-cwd",
+            crate::model::SessionStatus::Stopped,
+        );
+        shell_row.agent_runtime = Some("shell".into());
+        shell_row.agent_command = Some("/bin/sh".into());
+        shell_row.launch_definition =
+            Some(crate::test_support::session_definition("shell", "/bin/sh"));
+        shell_row.cwd = Some(missing_cwd.to_string_lossy().into_owned());
+        crate::test_support::insert_session_row(&conn, &shell_row).unwrap();
+    }
+
+    let app_data = tempfile::tempdir().unwrap();
+    let fake = fake_runtime();
+    let mgr = mgr_with_fake(None, Arc::clone(&fake));
+    let expected = format!(
+        "working directory does not exist: {}",
+        missing_cwd.to_string_lossy()
+    );
+
+    let launch_err = mgr
+        .resume_on_launch(
+            "mission-missing-cwd",
+            None,
+            None,
+            app_data.path(),
+            Arc::clone(&pool),
+            capture(),
+        )
+        .unwrap_err();
+    assert_eq!(launch_err.to_string(), expected);
+
+    let manual_err = mgr
+        .resume(
+            "mission-missing-cwd",
+            None,
+            None,
+            app_data.path(),
+            Arc::clone(&pool),
+            capture(),
+        )
+        .unwrap_err();
+    assert_eq!(manual_err.to_string(), expected);
+    assert_eq!(fake.spawn_count(), 0);
+    assert_eq!(
+        crate::repo::session::get_row(&pool.get().unwrap(), "mission-missing-cwd")
+            .unwrap()
+            .unwrap()
+            .status,
+        crate::model::SessionStatus::Stopped
+    );
+
+    // Shells still fall back to the nearest existing ancestor directory.
+    let shell = mgr
+        .resume_on_launch(
+            "shell-missing-cwd",
+            None,
+            None,
+            app_data.path(),
+            Arc::clone(&pool),
+            capture(),
+        )
+        .unwrap();
+    assert_eq!(fake.spawn_count(), 1);
+    assert_eq!(
+        fake.last_spawn_spec().unwrap().cwd.as_deref(),
+        Some(root.path())
+    );
+    mgr.kill(&shell.id).unwrap();
+}
+
+#[test]
+fn claude_missing_cwd_without_transcript_reports_missing_cwd_before_conversation_check() {
+    let pool = pool_with_schema();
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let missing_cwd = root.path().join("deleted-claude-cwd");
+    let now = Utc::now().to_rfc3339();
+    let role_id = ulid::Ulid::new().to_string();
+    let mission_id = ulid::Ulid::new().to_string();
+    let slot_id = ulid::Ulid::new().to_string();
+    {
+        let conn = pool.get().unwrap();
+        conn.execute(
+            "INSERT INTO crews (id, name, created_at, updated_at)
+                 VALUES ('c-claude-missing', 'c', ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        let mut persisted_role = role("claude", &[]);
+        persisted_role.id = role_id.clone();
+        persisted_role.handle = "claude-slot-template".into();
+        persisted_role.runtime = "claude-code".into();
+        crate::repo::role::insert(&conn, &crate::repo::role::RoleRow::from(&persisted_role))
+            .unwrap();
+        crate::test_support::insert_test_slot(
+            &conn,
+            &slot_id,
+            "c-claude-missing",
+            &role_id,
+            "coder",
+            0,
+            true,
+        );
+        conn.execute(
+            "INSERT INTO missions
+                    (id, crew_id, title, status, started_at, cwd)
+                 VALUES (?1, 'c-claude-missing', 't', 'running', ?2, ?3)",
+            params![mission_id, now, missing_cwd.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        let mut mission_row = crate::test_support::test_session_row(
+            "claude-mission-missing-cwd",
+            crate::model::SessionStatus::Stopped,
+        );
+        mission_row.mission_id = Some(mission_id.clone());
+        mission_row.role_id = Some(role_id.clone());
+        mission_row.slot_id = Some(slot_id.clone());
+        mission_row.cwd = Some(missing_cwd.to_string_lossy().into_owned());
+        mission_row.agent_session_key = Some("00000000-0000-0000-0000-000000000016".into());
+        crate::test_support::insert_session_row(&conn, &mission_row).unwrap();
+    }
+
+    let app_data = tempfile::tempdir().unwrap();
+    let fake = fake_runtime();
+    let mgr = mgr_with_fake(None, Arc::clone(&fake));
+    let expected = format!(
+        "working directory does not exist: {}",
+        missing_cwd.to_string_lossy()
+    );
+
+    // No Claude transcript exists under `home` for this session key, yet
+    // both launch and manual resume must report the missing cwd rather than
+    // "conversation is unavailable".
+    let launch_err = crate::runtimes::with_conversation_home(&home, || {
+        mgr.resume_on_launch(
+            "claude-mission-missing-cwd",
+            None,
+            None,
+            app_data.path(),
+            Arc::clone(&pool),
+            capture(),
+        )
+    })
+    .unwrap_err();
+    assert_eq!(launch_err.to_string(), expected);
+
+    let manual_err = crate::runtimes::with_conversation_home(&home, || {
+        mgr.resume(
+            "claude-mission-missing-cwd",
+            None,
+            None,
+            app_data.path(),
+            Arc::clone(&pool),
+            capture(),
+        )
+    })
+    .unwrap_err();
+    assert_eq!(manual_err.to_string(), expected);
+    assert_eq!(fake.spawn_count(), 0);
 }
 
 // The verify-and-retry first-prompt readback tests

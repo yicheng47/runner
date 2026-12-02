@@ -1165,6 +1165,8 @@ impl FilesService {
         cwd: &Path,
         project_cwd_hint: Option<&Path>,
     ) -> bool {
+        #[cfg(test)]
+        self.run_missing_worktree_hook(cwd);
         if is_existing_dir(cwd) {
             return false;
         }

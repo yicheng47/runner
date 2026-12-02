@@ -179,6 +179,71 @@ impl RuntimeAdapter for Antigravity {
     fn prepare_capture(&self, app_data_dir: &Path, session_id: &str) {
         agy_capture::prepare_log(app_data_dir, session_id);
     }
+    fn prepare_capture_baseline(
+        &self,
+        ctx: crate::runtimes::PrepareCaptureContext<'_>,
+    ) -> crate::runtimes::PreparedRuntimeCapture {
+        let summaries_db_path = antigravity_summaries_db_path(ctx.role_args, ctx.role_env);
+        crate::runtimes::PreparedRuntimeCapture {
+            antigravity: Some(agy_capture::PreparedCapture::prepare(
+                #[cfg(test)]
+                ctx.manager,
+                ctx.pool,
+                ctx.session_id,
+                ctx.cwd,
+                ctx.initial_key,
+                summaries_db_path,
+                ctx.fresh,
+            )),
+        }
+    }
+    fn bind_prepared_capture(
+        &self,
+        prepared: &mut crate::runtimes::PreparedRuntimeCapture,
+        manager: &crate::session::manager::SessionManager,
+        session_id: &str,
+        app_data_dir: &Path,
+        row_started_at: &str,
+        initial_key: Option<String>,
+    ) {
+        if let Some(capture) = prepared.antigravity.as_mut() {
+            capture.bind_osc_tracker(
+                manager,
+                session_id,
+                row_started_at,
+                initial_key,
+                agy_capture::log_path(app_data_dir, session_id),
+            );
+        }
+    }
+    fn start_prepared_capture(
+        &self,
+        prepared: crate::runtimes::PreparedRuntimeCapture,
+        ctx: CaptureContext,
+    ) {
+        let request = agy_capture::CaptureRequest {
+            log_path: agy_capture::log_path(&ctx.app_data_dir, &ctx.session_id),
+            summaries_db_path: None,
+            cwd: ctx.cwd,
+            initial_key: ctx.initial_key,
+            manager: ctx.manager,
+            session_id: ctx.session_id,
+            mission_id: ctx.mission_id,
+            expected_row_started_at: ctx.row_started_at,
+            stop: ctx.stop,
+            pool: ctx.pool,
+            events: ctx.events,
+        };
+        if let Some(capture) = prepared.antigravity {
+            capture.spawn(request);
+        } else {
+            let summaries_db_path = antigravity_summaries_db_path(&ctx.role_args, &ctx.role_env);
+            agy_capture::spawn_capture(agy_capture::CaptureRequest {
+                summaries_db_path,
+                ..request
+            });
+        }
+    }
     fn start_capture(&self, ctx: CaptureContext) {
         let summaries_db_path = antigravity_summaries_db_path(&ctx.role_args, &ctx.role_env);
         agy_capture::spawn_capture(agy_capture::CaptureRequest {

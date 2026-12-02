@@ -172,10 +172,37 @@ async fn serve(config: Config, core: AppCore, hash: String, settings: Settings) 
 
 async fn serve_with_listener(
     config: Config,
+    core: AppCore,
+    hash: String,
+    settings: Settings,
+    listener: IpcListener,
+    #[cfg(windows)] shutdown_window: std::io::Result<super::windows_shutdown::ShutdownWindow>,
+) -> Result<()> {
+    serve_with_listener_and_resume(
+        config,
+        core,
+        hash,
+        settings,
+        listener,
+        Arc::new(super::resume::ResumeConsumer::default()),
+        super::resume::LaunchResumeConfig::default(),
+        SHUTDOWN_TIMEOUT,
+        #[cfg(windows)]
+        shutdown_window,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_with_listener_and_resume(
+    config: Config,
     mut core: AppCore,
     hash: String,
     settings: Settings,
     mut listener: IpcListener,
+    resume_consumer: Arc<super::resume::ResumeConsumer>,
+    resume_config: super::resume::LaunchResumeConfig,
+    shutdown_timeout: Duration,
     #[cfg(windows)] shutdown_window: std::io::Result<super::windows_shutdown::ShutdownWindow>,
 ) -> Result<()> {
     #[cfg(windows)]
@@ -216,11 +243,10 @@ async fn serve_with_listener(
     }
     crate::ops::mission::report::Reports::start(core.clone());
     let (resume_tx, resume_rx) = tokio::sync::watch::channel(None);
-    let resume_consumer = Arc::new(super::resume::ResumeConsumer::default());
     let consumer = resume_consumer.clone();
     let resume_core = core.clone();
     let resume = tokio::task::spawn_blocking(move || {
-        let result = super::resume::consume_resume_on_launch_until(
+        let result = super::resume::consume_resume_on_launch_with_config(
             &resume_core,
             settings.resume_on_launch,
             |id| {
@@ -232,8 +258,11 @@ async fn serve_with_listener(
                 ))
             },
             &consumer,
+            resume_config,
         );
-        let _ = resume_tx.send(Some(result.as_ref().ok().cloned().unwrap_or_default()));
+        if !consumer.is_stopped() {
+            let _ = resume_tx.send(Some(result.as_ref().ok().cloned().unwrap_or_default()));
+        }
         result
     });
     let cancel = CancellationToken::new();
@@ -292,11 +321,14 @@ async fn serve_with_listener(
             }
         }
         shutdown_core.sessions.cancel_all_pending_spawns();
-        shutdown_core.sessions.kill_many(&ids)?;
+        let kill_result = shutdown_core.sessions.kill_many(&ids);
+        let late_result = shutdown_core.sessions.stop_retained_late_handles();
+        kill_result?;
+        late_result?;
         shutdown_core.sessions.drain_terminal_workers();
         Ok(())
     });
-    match tokio::time::timeout(SHUTDOWN_TIMEOUT, teardown).await {
+    match tokio::time::timeout(shutdown_timeout, teardown).await {
         Ok(result) => {
             if let Err(error) = result
                 .context("join runnerd teardown")
@@ -307,7 +339,7 @@ async fn serve_with_listener(
         }
         Err(_) => log::error!(
             "runnerd teardown exceeded {}s; process exit closes remaining PTYs and job handles",
-            SHUTDOWN_TIMEOUT.as_secs()
+            shutdown_timeout.as_secs()
         ),
     }
     let _ = tokio::time::timeout(RESUME_SHUTDOWN_TIMEOUT, resume).await;

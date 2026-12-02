@@ -40,6 +40,7 @@ impl SessionManager {
             events,
             true,
             false,
+            None,
         )
     }
 
@@ -55,6 +56,20 @@ impl SessionManager {
         pool: Arc<DbPool>,
         events: Arc<dyn SessionEvents>,
     ) -> Result<SpawnedSession> {
+        self.resume_on_launch_with_permit(session_id, cols, rows, app_data_dir, pool, events, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resume_on_launch_with_permit(
+        self: &Arc<Self>,
+        session_id: &str,
+        cols: Option<u16>,
+        rows: Option<u16>,
+        app_data_dir: &Path,
+        pool: Arc<DbPool>,
+        events: Arc<dyn SessionEvents>,
+        permit: Option<&LaunchResumePermit>,
+    ) -> Result<SpawnedSession> {
         self.resume_with_fresh_fallback(
             session_id,
             cols,
@@ -64,6 +79,7 @@ impl SessionManager {
             events,
             false,
             false,
+            permit,
         )
     }
 
@@ -86,6 +102,7 @@ impl SessionManager {
             events,
             true,
             true,
+            None,
         )
     }
 
@@ -100,11 +117,12 @@ impl SessionManager {
         events: Arc<dyn SessionEvents>,
         allow_fresh_fallback: bool,
         fresh: bool,
+        permit: Option<&LaunchResumePermit>,
     ) -> Result<SpawnedSession> {
         let claim = self
             .try_claim_resume(session_id)
             .ok_or_else(|| Error::msg(format!("session {session_id} is already being resumed")))?;
-        self.resume_claimed(
+        self.resume_claimed_with_permit(
             claim,
             session_id,
             cols,
@@ -114,11 +132,39 @@ impl SessionManager {
             events,
             allow_fresh_fallback,
             fresh,
+            permit,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn resume_claimed(
+        self: &Arc<Self>,
+        claim: ResumeClaim,
+        session_id: &str,
+        cols: Option<u16>,
+        rows: Option<u16>,
+        app_data_dir: &Path,
+        pool: Arc<DbPool>,
+        events: Arc<dyn SessionEvents>,
+        allow_fresh_fallback: bool,
+        fresh: bool,
+    ) -> Result<SpawnedSession> {
+        self.resume_claimed_with_permit(
+            claim,
+            session_id,
+            cols,
+            rows,
+            app_data_dir,
+            pool,
+            events,
+            allow_fresh_fallback,
+            fresh,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resume_claimed_with_permit(
         self: &Arc<Self>,
         _claim: ResumeClaim,
         session_id: &str,
@@ -129,7 +175,18 @@ impl SessionManager {
         events: Arc<dyn SessionEvents>,
         allow_fresh_fallback: bool,
         fresh: bool,
+        permit: Option<&LaunchResumePermit>,
     ) -> Result<SpawnedSession> {
+        let check_aborted = || -> Result<()> {
+            if self.is_shutting_down() {
+                return Err(Error::msg("runnerd is stopping"));
+            }
+            if permit.is_some_and(LaunchResumePermit::is_revoked) {
+                return Err(Error::msg("launch resume timed out"));
+            }
+            Ok(())
+        };
+        check_aborted()?;
         // Validate the row + collect everything we need under a single
         // short-lived connection. We deliberately don't hold the conn
         // across the spawn (which itself grabs a pool slot for the
@@ -153,6 +210,8 @@ impl SessionManager {
             }
             row
         };
+
+        self.stop_retained_late_handles_for_session(session_id)?;
 
         // Mission resume: pull the slot + mission so we can stamp the
         // in-mission env (RUNNER_HANDLE = slot_handle, RUNNER_CREW_ID,
@@ -273,6 +332,19 @@ impl SessionManager {
             snap.cwd.as_deref(),
             snap.role_id.as_ref().and(role.working_dir.as_deref()),
         );
+        // Reject a missing working directory for non-shell chats and mission
+        // slots before probing runtime transcripts so missing-dir errors are
+        // never masked by missing-conversation errors.
+        if !shell {
+            if let Some(missing_cwd) = resolved_cwd_for_check
+                .as_deref()
+                .filter(|cwd| !cwd.is_empty() && !Path::new(cwd).is_dir())
+            {
+                return Err(Error::msg(format!(
+                    "working directory does not exist: {missing_cwd}"
+                )));
+            }
+        }
         let adapter = crate::runtimes::for_key(&role.runtime);
         let missing = adapter.missing_conversation();
         let probe_env = self.probe_env(adapter, &role.env);
@@ -387,41 +459,28 @@ impl SessionManager {
             role.args = adapter.permissions().strip(&role.args);
         }
 
-        // Direct chats keep `spawn_direct`'s hard error for an explicitly
-        // missing cwd; mission slots retain their existing resume behavior.
         // Shells are safe to relaunch at a fallback directory because a human
         // remains at the prompt, so resolve that fallback before portable-pty
-        // can silently substitute HOME.
-        let (resolved_cwd, shell_cwd_notice) =
-            if Runtime::parse(&role.runtime).is_some_and(Runtime::is_shell) {
-                let project_cwd = match snap.project_id.as_deref() {
-                    Some(project_id) => {
-                        let conn = pool.get()?;
-                        crate::repo::project::get(&conn, project_id)?.map(|project| project.cwd)
-                    }
-                    None => None,
-                };
-                let home = runner_core::app_paths::home_dir();
-                let (cwd, notice) = resolve_shell_resume_cwd(
-                    snap.cwd.as_deref(),
-                    project_cwd.as_deref(),
-                    home.as_deref(),
-                )?;
-                (Some(cwd), notice)
-            } else {
-                let cwd = resolved_cwd_for_check;
-                if mission_ctx.is_none() {
-                    if let Some(missing_cwd) = cwd
-                        .as_deref()
-                        .filter(|cwd| !cwd.is_empty() && !Path::new(cwd).is_dir())
-                    {
-                        return Err(Error::msg(format!(
-                            "working directory does not exist: {missing_cwd}"
-                        )));
-                    }
+        // can silently substitute HOME. Non-shell working directories were
+        // already validated above.
+        let (resolved_cwd, shell_cwd_notice) = if shell {
+            let project_cwd = match snap.project_id.as_deref() {
+                Some(project_id) => {
+                    let conn = pool.get()?;
+                    crate::repo::project::get(&conn, project_id)?.map(|project| project.cwd)
                 }
-                (cwd, None)
+                None => None,
             };
+            let home = runner_core::app_paths::home_dir();
+            let (cwd, notice) = resolve_shell_resume_cwd(
+                snap.cwd.as_deref(),
+                project_cwd.as_deref(),
+                home.as_deref(),
+            )?;
+            (Some(cwd), notice)
+        } else {
+            (resolved_cwd_for_check, None)
+        };
 
         // Refresh the per-slot role shim before composing PATH —
         // mission cwd may have been edited since the last spawn.
@@ -562,44 +621,16 @@ impl SessionManager {
             accounts.apply_spawn_spec(&pool, definition, &role, &mut spec)?;
         }
 
-        let started_at_dt = Utc::now();
-        let started_at = started_at_dt.to_rfc3339();
-
-        // UPDATE in place: same id, same conversation thread.
-        let resume_result = self.report_key(
-            session_id,
-            PersistKey {
-                key: plan.assigned_key.clone(),
-                generation: started_at.clone(),
-                origin: KeyOrigin::Assigned,
-            },
-            |effect| {
-                let conn = pool.get()?;
-                crate::repo::session::resume_in_place(
-                    &conn,
-                    session_id,
-                    started_at_dt,
-                    effect.key.as_deref(),
-                    !plan.resuming,
-                    initial_size,
-                    new_definition
-                        .as_ref()
-                        .map(|definition| (role.runtime.as_str(), definition)),
-                )?;
-                Ok(true)
-            },
-        );
-        if let Err(error) = resume_result {
+        if let Err(error) = check_aborted() {
             crate::session::system_prompt::remove(app_data_dir, session_id);
             return Err(error);
         }
 
-        if !plan.resuming {
-            self.enter_launch_gate(session_id, &role.runtime);
-        }
-        let spawn_started_at_dt = Utc::now();
-        #[cfg(windows)]
-        let first_turn_deadline = Instant::now() + WINDOWS_FIRST_TURN_TIMEOUT;
+        // Seed project trust and capture any external summary baseline before
+        // spawning or acquiring the publication gate so a stalled workspace or
+        // HOME volume never blocks shutdown or leaves a phantom `running` row.
+        #[cfg(test)]
+        self.run_resume_trust_hook(session_id);
         self.seed_runtime_project_trust(
             session_id,
             &role.runtime,
@@ -618,9 +649,105 @@ impl SessionManager {
                 crate::runtimes::KeyCapture::RolloutScan { sessions_root } => sessions_root,
                 _ => None,
             };
-        let spawning = self.shutdown.read().unwrap();
-        if *spawning {
-            return Err(Error::msg("runnerd is stopping"));
+        let mut prepared_capture = self.prepare_runtime_capture_baseline(
+            &role,
+            session_id,
+            resolved_cwd.as_deref(),
+            plan.assigned_key.as_deref(),
+            fresh,
+            &pool,
+        );
+        let resume_emit_ctx = mission_ctx.as_ref().and_then(|ctx| {
+            open_mission_event_log(app_data_dir, ctx.crew_id.as_deref(), &ctx.mission_id).map(
+                |event_log| ForwarderEmitCtx {
+                    crew_id: ctx.crew_id.clone(),
+                    mission_id: ctx.mission_id.clone(),
+                    handle: ctx.slot_handle.clone(),
+                    event_log,
+                },
+            )
+        });
+
+        let started_at_dt = Utc::now();
+        let started_at = started_at_dt.to_rfc3339();
+        let persist_running = || {
+            self.report_key(
+                session_id,
+                PersistKey {
+                    key: plan.assigned_key.clone(),
+                    generation: started_at.clone(),
+                    origin: KeyOrigin::Assigned,
+                },
+                |effect| {
+                    let conn = pool.get()?;
+                    let updated = crate::repo::session::resume_in_place(
+                        &conn,
+                        session_id,
+                        started_at_dt,
+                        effect.key.as_deref(),
+                        !plan.resuming,
+                        initial_size,
+                        new_definition
+                            .as_ref()
+                            .map(|definition| (role.runtime.as_str(), definition)),
+                    )?;
+                    if updated == 0 {
+                        return Err(Error::msg(format!(
+                            "session {session_id} is no longer resumable"
+                        )));
+                    }
+                    Ok(true)
+                },
+            )
+            .map(drop)
+        };
+        // Defer the DB `running` transition until a spawned PTY is accepted for
+        // resume/launch-resume so a blocked `spawn_runtime` that times out never
+        // leaves a phantom `running` row. Fresh restarts still commit their new
+        // launch definition and conversation key before spawning so a spawn
+        // failure keeps the row consistent for retry.
+        let defer_running_until_publish = !fresh;
+        if !defer_running_until_publish {
+            let resume_result = match self.run_unless_shutting_down(|| {
+                if permit.is_some_and(LaunchResumePermit::is_revoked) {
+                    return Err(Error::msg("launch resume timed out"));
+                }
+                persist_running()
+            }) {
+                Some(result) => result,
+                None => Err(Error::msg("runnerd is stopping")),
+            };
+            if let Err(error) = resume_result {
+                crate::session::system_prompt::remove(app_data_dir, session_id);
+                return Err(error);
+            }
+        }
+
+        if !plan.resuming {
+            self.enter_launch_gate(session_id, &role.runtime);
+        }
+        let spawn_started_at_dt = Utc::now();
+        #[cfg(windows)]
+        let first_turn_deadline = Instant::now() + WINDOWS_FIRST_TURN_TIMEOUT;
+        let rollback_stopped = || {
+            if !defer_running_until_publish {
+                if let Ok(conn) = pool.get() {
+                    let _ = crate::repo::session::set_exit_status(
+                        &conn,
+                        session_id,
+                        crate::model::SessionStatus::Stopped,
+                        Utc::now(),
+                    );
+                }
+            }
+            crate::session::system_prompt::remove(app_data_dir, session_id);
+        };
+        // Re-check cancellation right before `spawn_runtime` so shutdown or
+        // timeout revocation that completed during trust/capture setup or the
+        // launch gate never forks a new child merely to kill it.
+        if let Err(error) = check_aborted() {
+            rollback_stopped();
+            return Err(error);
         }
         let status_hooks_enabled = crate::runtimes::status_hooks_enabled(&spec.env);
         if let Some(cell) = self
@@ -634,18 +761,98 @@ impl SessionManager {
             Ok(p) => p,
             Err(e) => {
                 // Roll the row back to stopped so the user can retry.
-                if let Ok(conn) = pool.get() {
-                    let _ = crate::repo::session::set_exit_status(
-                        &conn,
-                        session_id,
-                        crate::model::SessionStatus::Stopped,
-                        Utc::now(),
-                    );
-                }
-                crate::session::system_prompt::remove(app_data_dir, session_id);
+                rollback_stopped();
                 return Err(Error::msg(format!("spawn {}: {e}", role.command)));
             }
         };
+
+        // Short publication gate: acquire per-mission/session locks BEFORE the
+        // global shutdown read lock so waiting on a slow mission archive never
+        // holds off `begin_shutdown()`. Inside the gate only pure in-memory and
+        // local Runner SQLite work runs (no external workspace or HOME I/O).
+        let mission_publish_guard = snap
+            .mission_id
+            .as_deref()
+            .map(|mid| self.lock_mission_publish(mid));
+        let session_publish_guard = self.lock_publish(session_id);
+        let publishing = self.shutdown.read().unwrap();
+        if *publishing {
+            drop(publishing);
+            drop(session_publish_guard);
+            drop(mission_publish_guard);
+            self.reject_late_spawn(
+                session_id,
+                snap.mission_id.clone(),
+                snap.role_id.clone(),
+                rt_session,
+                output,
+                app_data_dir,
+                (!defer_running_until_publish).then_some(Arc::clone(&pool)),
+                "shutdown",
+            );
+            return Err(Error::msg("runnerd is stopping"));
+        }
+        if let Some(permit) = permit {
+            if !permit.try_publish() {
+                drop(publishing);
+                drop(session_publish_guard);
+                drop(mission_publish_guard);
+                self.reject_late_spawn(
+                    session_id,
+                    snap.mission_id.clone(),
+                    snap.role_id.clone(),
+                    rt_session,
+                    output,
+                    app_data_dir,
+                    (!defer_running_until_publish).then_some(Arc::clone(&pool)),
+                    "timed-out",
+                );
+                return Err(Error::msg("launch resume timed out"));
+            }
+        }
+        if defer_running_until_publish {
+            if let Err(error) = persist_running() {
+                drop(publishing);
+                drop(session_publish_guard);
+                drop(mission_publish_guard);
+                self.reject_late_spawn(
+                    session_id,
+                    snap.mission_id.clone(),
+                    snap.role_id.clone(),
+                    rt_session,
+                    output,
+                    app_data_dir,
+                    None,
+                    "ineligible",
+                );
+                return Err(error);
+            }
+        } else if let Some(mid) = snap.mission_id.as_deref() {
+            let mission_active = pool
+                .get()
+                .ok()
+                .and_then(|conn| crate::repo::mission::get(&conn, mid).ok().flatten())
+                .is_some_and(|mission| {
+                    mission.archived_at.is_none()
+                        && mission.status == crate::model::MissionStatus::Running
+                });
+            if !mission_active {
+                drop(publishing);
+                drop(session_publish_guard);
+                drop(mission_publish_guard);
+                self.reject_late_spawn(
+                    session_id,
+                    snap.mission_id.clone(),
+                    snap.role_id.clone(),
+                    rt_session,
+                    output,
+                    app_data_dir,
+                    Some(Arc::clone(&pool)),
+                    "mission-archived",
+                );
+                return Err(Error::msg("mission is not running"));
+            }
+        }
 
         // The PTY exists — this line reports a fork that actually
         // happened, not an attempt. One per resume so a production log
@@ -690,27 +897,14 @@ impl SessionManager {
             None
         };
 
-        let resume_emit_ctx = mission_ctx.as_ref().and_then(|ctx| {
-            open_mission_event_log(app_data_dir, ctx.crew_id.as_deref(), &ctx.mission_id).map(
-                |event_log| ForwarderEmitCtx {
-                    crew_id: ctx.crew_id.clone(),
-                    mission_id: ctx.mission_id.clone(),
-                    handle: ctx.slot_handle.clone(),
-                    event_log,
-                },
-            )
-        });
-        self.start_runtime_capture(
+        let capture_stop = output.stop_flag();
+        self.bind_prepared_runtime_capture(
             &role,
+            &mut prepared_capture,
             session_id,
-            snap.mission_id.clone(),
-            resolved_cwd.clone(),
-            plan.assigned_key.clone(),
             app_data_dir,
             &started_at,
-            output.stop_flag(),
-            &pool,
-            &events,
+            plan.assigned_key.clone(),
         );
         self.install_handle(
             session_id,
@@ -794,7 +988,7 @@ impl SessionManager {
         });
         let forwarder = self.start_forwarder_thread(
             session_id.to_string(),
-            started_at,
+            started_at.clone(),
             snap.mission_id.clone(),
             rt_session,
             output,
@@ -807,6 +1001,23 @@ impl SessionManager {
             app_data_dir.to_path_buf(),
         );
         self.install_forwarder(session_id, forwarder);
+        drop(publishing);
+        drop(session_publish_guard);
+        drop(mission_publish_guard);
+
+        self.start_prepared_runtime_capture(
+            &role,
+            prepared_capture,
+            session_id,
+            snap.mission_id.clone(),
+            resolved_cwd.clone(),
+            plan.assigned_key.clone(),
+            app_data_dir,
+            &started_at,
+            capture_stop,
+            &pool,
+            &events,
+        );
 
         if let Some(ctx) = rollout_capture.as_ref() {
             self.spawn_rollout_capture_if_unkeyed(session_id, ctx);
@@ -830,5 +1041,53 @@ impl SessionManager {
             handle: resumed_handle,
             pid: None,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reject_late_spawn(
+        &self,
+        session_id: &str,
+        mission_id: Option<String>,
+        role_id: Option<String>,
+        rt_session: RuntimeSession,
+        output: super::super::runtime::OutputStream,
+        app_data_dir: &Path,
+        rollback_pool: Option<Arc<DbPool>>,
+        reason: &str,
+    ) {
+        // Keep `output` alive with its stop flag clear until `runtime.stop`
+        // confirms exit so the Unix PTY reader cannot observe early stop/EOF
+        // and block on `child.wait()` while holding `handle.child`.
+        match self.runtime.stop(&rt_session) {
+            Ok(()) => {
+                output.stop_flag().store(true, Ordering::SeqCst);
+                drop(output);
+                if let Some(pool) = rollback_pool {
+                    if let Ok(conn) = pool.get() {
+                        let _ = crate::repo::session::set_exit_status(
+                            &conn,
+                            session_id,
+                            crate::model::SessionStatus::Stopped,
+                            Utc::now(),
+                        );
+                    }
+                }
+                crate::session::system_prompt::remove(app_data_dir, session_id);
+            }
+            Err(error) => {
+                log::warn!(
+                    "failed to stop {reason} PTY for {session_id}: {error}; retaining handle for retry/teardown"
+                );
+                self.retain_unstopped_late_handle(UnstoppedLateHandle {
+                    session_id: session_id.to_owned(),
+                    mission_id,
+                    role_id,
+                    runtime_session: rt_session,
+                    output,
+                    app_data_dir: app_data_dir.to_path_buf(),
+                    rollback_pool,
+                });
+            }
+        }
     }
 }

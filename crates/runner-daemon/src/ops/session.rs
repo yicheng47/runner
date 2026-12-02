@@ -506,6 +506,10 @@ fn ensure_archivable_session(conn: &rusqlite::Connection, session_id: &str) -> R
 /// row but leave the sidebar stale until something else triggered a
 /// refresh.
 pub fn session_archive(state: &AppCore, session_id: &str) -> Result<()> {
+    state
+        .sessions
+        .stop_retained_late_handles_for_session(session_id)?;
+    let _publish_guard = state.sessions.lock_publish(session_id);
     let mut conn = state.db.get()?;
     ensure_archivable_session(&conn, session_id)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -518,6 +522,7 @@ pub fn session_archive(state: &AppCore, session_id: &str) -> Result<()> {
     repo::node::remove_session(&tx, session_id)?;
     tx.commit()?;
     drop(conn);
+    drop(_publish_guard);
     state.sessions.forget_session_state(session_id);
     state.session_events().archived(&SessionUpdatedEvent {
         session_id: session_id.to_owned(),
@@ -868,26 +873,48 @@ pub(crate) fn close_exited_shells(conn: &mut rusqlite::Connection) -> Result<()>
 /// one transaction. Chat sessions are rejected because closing their panes
 /// must preserve the conversation for the sidebar.
 pub fn session_close(state: &AppCore, session_id: &str) -> Result<()> {
-    let status = {
-        let conn = state.db.get()?;
-        match repo::session::effective_runtime(&conn, session_id)?.as_deref() {
-            Some(runtime) if Runtime::parse(runtime).is_some_and(Runtime::is_shell) => {}
-            Some(_) => {
-                return Err(Error::msg(format!(
-                    "session {session_id} is not a shell session"
-                )))
+    loop {
+        let status = {
+            let conn = state.db.get()?;
+            match repo::session::effective_runtime(&conn, session_id)?.as_deref() {
+                Some(runtime) if Runtime::parse(runtime).is_some_and(Runtime::is_shell) => {}
+                Some(_) => {
+                    return Err(Error::msg(format!(
+                        "session {session_id} is not a shell session"
+                    )))
+                }
+                None => return Err(Error::msg(format!("session not found: {session_id}"))),
             }
-            None => return Err(Error::msg(format!("session not found: {session_id}"))),
+            repo::session::get_row(&conn, session_id)?
+                .ok_or_else(|| Error::msg(format!("session not found: {session_id}")))?
+                .status
+        };
+        if status == SessionStatus::Running {
+            state.sessions.kill(session_id)?;
+        } else {
+            state
+                .sessions
+                .stop_retained_late_handles_for_session(session_id)?;
         }
-        repo::session::get_row(&conn, session_id)?
-            .ok_or_else(|| Error::msg(format!("session not found: {session_id}")))?
-            .status
-    };
-    if status == SessionStatus::Running {
-        state.sessions.kill(session_id)?;
+        let _publish_guard = state.sessions.lock_publish(session_id);
+        let mut conn = state.db.get()?;
+        // If a concurrent resume published a live PTY between the stop step
+        // above and acquiring `publish_lock`, loop to kill it before deleting
+        // the row. Checking `live_session_ids` avoids spinning on a stale
+        // DB-only `running` row that has no live handle.
+        if state
+            .sessions
+            .live_session_ids()
+            .iter()
+            .any(|id| id == session_id)
+        {
+            drop(conn);
+            drop(_publish_guard);
+            continue;
+        }
+        close_shell_row(&mut conn, session_id)?;
+        break;
     }
-    let mut conn = state.db.get()?;
-    close_shell_row(&mut conn, session_id)?;
     state.sessions.forget_session_state(session_id);
     state.events.emit(
         "session/updated",
@@ -1276,58 +1303,112 @@ fn finish_launch_resume(conn: &mut rusqlite::Connection, session_id: &str) -> Re
     Ok(())
 }
 
+/// Settle an in-flight `RESUME_ON_LAUNCH_CLAIMED` row only if daemon shutdown
+/// has not started, holding the shutdown read lock across the DB update so
+/// `begin_shutdown()` cannot overtake the check before `stamp_shutdown_sessions`.
+pub(crate) fn settle_launch_resume_claim(
+    state: &AppCore,
+    session_id: &str,
+    close_exited_shell: bool,
+) {
+    let _ = state.sessions.run_unless_shutting_down(|| {
+        #[cfg(test)]
+        state.sessions.run_before_claim_finish_hook(session_id);
+        match state.db.get() {
+            Ok(mut conn) => {
+                let result = if close_exited_shell {
+                    finish_launch_resume(&mut conn, session_id)
+                } else {
+                    repo::session::finish_resume_on_launch(&conn, session_id)
+                        .map(drop)
+                        .map_err(Into::into)
+                };
+                if let Err(error) = result {
+                    log::warn!(
+                        "session_resume: launch claim update failed for {session_id}: {error}"
+                    );
+                }
+            }
+            Err(error) => {
+                log::warn!(
+                    "session_resume: launch claim connection failed for {session_id}: {error}"
+                );
+            }
+        }
+    });
+}
+
 pub fn session_resume_on_launch(
     state: &AppCore,
     session_id: &str,
     cols: Option<u16>,
     rows: Option<u16>,
 ) -> Result<SpawnedSession> {
+    session_resume_on_launch_with_permit(state, session_id, cols, rows, None)
+}
+
+pub(crate) fn session_resume_on_launch_with_permit(
+    state: &AppCore,
+    session_id: &str,
+    cols: Option<u16>,
+    rows: Option<u16>,
+    permit: Option<&crate::session::manager::LaunchResumePermit>,
+) -> Result<SpawnedSession> {
     log::info!("session_resume: session={session_id} cols={cols:?} rows={rows:?} automatic=true");
-    let missing_worktree_cwd = {
-        let conn = state.db.get()?;
-        if let Some(row) = repo::session::get_row(&conn, session_id)? {
-            let (cwd, project_id, _) = effective_session_cwd_and_project(&conn, &row)?;
-            let project_cwd = match project_id.as_deref() {
-                Some(id) => repo::project::get(&conn, id)?.map(|p| std::path::PathBuf::from(p.cwd)),
-                None => None,
-            };
-            cwd.filter(|cwd| {
-                !cwd.trim().is_empty()
-                    && state
-                        .files
-                        .is_missing_worktree_path(std::path::Path::new(cwd), project_cwd.as_deref())
-            })
-        } else {
-            None
-        }
-    };
-    if let Some(missing_cwd) = missing_worktree_cwd {
-        if let Ok(conn) = state.db.get() {
-            let _ = repo::session::finish_resume_on_launch(&conn, session_id);
-        }
-        let error = Error::msg(format!("working directory does not exist: {missing_cwd}"));
-        log::warn!("session_resume: automatic resume of {session_id} failed: {error}");
-        return Err(error.context("session_resume"));
+    if state.sessions.is_shutting_down() {
+        return Err(Error::msg("runnerd is stopping").context("session_resume"));
     }
-    let emitter: Arc<dyn SessionEvents> = Arc::new(state.session_events());
-    let result = state.sessions.resume_on_launch(
-        session_id,
-        cols,
-        rows,
-        &state.app_data_dir,
-        state.db.clone(),
-        emitter,
-    );
-    match state.db.get() {
-        Ok(mut conn) => {
-            if let Err(error) = finish_launch_resume(&mut conn, session_id) {
-                log::warn!("session_resume: launch claim update failed for {session_id}: {error}");
+    let result: Result<SpawnedSession> = (|| {
+        if permit.is_some_and(crate::session::manager::LaunchResumePermit::is_revoked) {
+            return Err(Error::msg("launch resume timed out"));
+        }
+        // Release the SQLite connection before touching the workspace filesystem so
+        // a stalled volume cannot starve other resumes or shutdown stamping.
+        let worktree_check = {
+            let conn = state.db.get()?;
+            if let Some(row) = repo::session::get_row(&conn, session_id)? {
+                let (cwd, project_id, _) = effective_session_cwd_and_project(&conn, &row)?;
+                let project_cwd = match project_id.as_deref() {
+                    Some(id) => {
+                        repo::project::get(&conn, id)?.map(|p| std::path::PathBuf::from(p.cwd))
+                    }
+                    None => None,
+                };
+                cwd.filter(|cwd| !cwd.trim().is_empty())
+                    .map(|cwd| (cwd, project_cwd))
+            } else {
+                None
             }
+        };
+        let missing_worktree_cwd = worktree_check.and_then(|(cwd, project_cwd)| {
+            state
+                .files
+                .is_missing_worktree_path(std::path::Path::new(&cwd), project_cwd.as_deref())
+                .then_some(cwd)
+        });
+        if state.sessions.is_shutting_down() {
+            return Err(Error::msg("runnerd is stopping"));
         }
-        Err(error) => {
-            log::warn!("session_resume: launch claim connection failed for {session_id}: {error}");
+        if permit.is_some_and(crate::session::manager::LaunchResumePermit::is_revoked) {
+            return Err(Error::msg("launch resume timed out"));
         }
-    }
+        if let Some(missing_cwd) = missing_worktree_cwd {
+            return Err(Error::msg(format!(
+                "working directory does not exist: {missing_cwd}"
+            )));
+        }
+        let emitter: Arc<dyn SessionEvents> = Arc::new(state.session_events());
+        state.sessions.resume_on_launch_with_permit(
+            session_id,
+            cols,
+            rows,
+            &state.app_data_dir,
+            state.db.clone(),
+            emitter,
+            permit,
+        )
+    })();
+    settle_launch_resume_claim(state, session_id, result.is_ok());
     let spawned = result.map_err(|error| {
         log::warn!("session_resume: automatic resume of {session_id} failed: {error}");
         error.context("session_resume")

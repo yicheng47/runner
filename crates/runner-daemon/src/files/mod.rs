@@ -185,6 +185,8 @@ pub struct FilesService {
     /// waits on the second.
     #[cfg(test)]
     watch_gate: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    #[cfg(test)]
+    missing_worktree_hooks: Mutex<HashMap<PathBuf, Box<dyn FnOnce() + Send>>>,
 }
 
 /// A service on its own shell environment and event channel, for cores
@@ -209,6 +211,8 @@ impl FilesService {
             changes_viewed: Default::default(),
             #[cfg(test)]
             watch_gate: Default::default(),
+            #[cfg(test)]
+            missing_worktree_hooks: Default::default(),
         }
     }
 
@@ -376,6 +380,26 @@ impl FilesService {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         *self.watch_gate.lock().unwrap() = Some((entered_tx, release_rx));
         (entered_rx, release_tx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_missing_worktree_hook(
+        &self,
+        cwd: PathBuf,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        self.missing_worktree_hooks
+            .lock()
+            .unwrap()
+            .insert(cwd, Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(super) fn run_missing_worktree_hook(&self, cwd: &Path) {
+        let hook = self.missing_worktree_hooks.lock().unwrap().remove(cwd);
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     #[cfg(test)]

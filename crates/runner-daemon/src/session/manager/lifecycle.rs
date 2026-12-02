@@ -4,6 +4,186 @@ impl SessionManager {
     pub fn begin_shutdown(&self) {
         *self.shutdown.write().unwrap() = true;
     }
+    pub fn is_shutting_down(&self) -> bool {
+        *self.shutdown.read().unwrap()
+    }
+    /// Run a short local operation while holding the shutdown read lock so
+    /// `begin_shutdown()` cannot interleave between checking shutdown and
+    /// committing a DB claim write before `stamp_shutdown_sessions`.
+    pub fn run_unless_shutting_down<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        let shutdown = self.shutdown.read().unwrap();
+        if *shutdown {
+            return None;
+        }
+        Some(f())
+    }
+    /// Per-session lock serializing the fast post-spawn publication gate with
+    /// archive/close DB transitions without ever blocking across `spawn_runtime`.
+    /// Entries reclaim automatically when the last holder/waiter drops its guard.
+    pub(crate) fn lock_publish(&self, session_id: &str) -> KeyedLockGuard<'_> {
+        self.publish_locks.lock(session_id)
+    }
+
+    /// Per-mission lock serializing mission-slot publication with mission archive
+    /// so an archived mission can never retain an unmounted live agent.
+    pub(crate) fn lock_mission_publish(&self, mission_id: &str) -> KeyedLockGuard<'_> {
+        self.mission_publish_locks.lock(mission_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_lock_count(&self) -> usize {
+        self.publish_locks.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mission_publish_lock_count(&self) -> usize {
+        self.mission_publish_locks.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_publish_waiters(
+        &self,
+        session_id: &str,
+        min_waiters: usize,
+        timeout: Duration,
+    ) -> bool {
+        self.publish_locks
+            .wait_for_waiters(session_id, min_waiters, timeout)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_mission_publish_waiters(
+        &self,
+        mission_id: &str,
+        min_waiters: usize,
+        timeout: Duration,
+    ) -> bool {
+        self.mission_publish_locks
+            .wait_for_waiters(mission_id, min_waiters, timeout)
+    }
+
+    pub(super) fn retain_unstopped_late_handle(&self, handle: UnstoppedLateHandle) {
+        let entry = Arc::new(RetainedLateHandleEntry {
+            session_id: handle.session_id.clone(),
+            mission_id: handle.mission_id.clone(),
+            role_id: handle.role_id.clone(),
+            cleared: AtomicBool::new(false),
+            handle: Mutex::new(Some(handle)),
+        });
+        self.unstopped_late_handles.lock().unwrap().push(entry);
+    }
+
+    fn try_stop_retained_entry(&self, entry: &RetainedLateHandleEntry) -> Result<bool> {
+        let mut guard = entry.handle.lock().unwrap();
+        let Some(handle) = guard.as_ref() else {
+            entry.cleared.store(true, Ordering::Release);
+            return Ok(true);
+        };
+        match self.runtime.stop(&handle.runtime_session) {
+            Ok(()) => {
+                let handle = guard.take().unwrap();
+                // Signal the reader stop flag and drop the OutputStream only
+                // AFTER `runtime.stop` confirms the child has exited and been
+                // reaped, matching normal `kill` ordering.
+                handle.output.stop_flag().store(true, Ordering::SeqCst);
+                drop(handle.output);
+                if let Some(pool) = handle.rollback_pool {
+                    if let Ok(conn) = pool.get() {
+                        let _ = crate::repo::session::set_exit_status(
+                            &conn,
+                            &handle.session_id,
+                            crate::model::SessionStatus::Stopped,
+                            Utc::now(),
+                        );
+                    }
+                }
+                crate::session::system_prompt::remove(&handle.app_data_dir, &handle.session_id);
+                entry.cleared.store(true, Ordering::Release);
+                Ok(true)
+            }
+            Err(error) => Err(Error::msg(format!("{}: {error}", handle.session_id))),
+        }
+    }
+
+    fn stop_retained_late_handles_matching(
+        &self,
+        predicate: impl Fn(&RetainedLateHandleEntry) -> bool,
+    ) -> Result<()> {
+        // Filter solely on immutable identity fields so an unrelated wedged
+        // retained stop never blocks healthy sessions or global list sweeps.
+        let matching: Vec<Arc<RetainedLateHandleEntry>> = self
+            .unstopped_late_handles
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| !entry.cleared.load(Ordering::Acquire) && predicate(entry))
+            .cloned()
+            .collect();
+        if matching.is_empty() {
+            return Ok(());
+        }
+        let mut failures = Vec::new();
+        let mut cleared_any = false;
+        if matching.len() == 1 {
+            match self.try_stop_retained_entry(&matching[0]) {
+                Ok(cleared) => cleared_any |= cleared,
+                Err(error) => failures.push(error.to_string()),
+            }
+        } else {
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = matching
+                    .iter()
+                    .map(|entry| scope.spawn(move || self.try_stop_retained_entry(entry)))
+                    .collect();
+                for worker in workers {
+                    match worker.join().unwrap() {
+                        Ok(cleared) => cleared_any |= cleared,
+                        Err(error) => failures.push(error.to_string()),
+                    }
+                }
+            });
+        }
+        if cleared_any {
+            self.unstopped_late_handles
+                .lock()
+                .unwrap()
+                .retain(|entry| !entry.cleared.load(Ordering::Acquire));
+        }
+        if !failures.is_empty() {
+            return Err(Error::msg(failures.join("; ")));
+        }
+        Ok(())
+    }
+
+    pub fn stop_retained_late_handles(&self) -> Result<()> {
+        self.stop_retained_late_handles_matching(|_| true)
+    }
+
+    pub fn stop_retained_late_handles_for_session(&self, session_id: &str) -> Result<()> {
+        self.stop_retained_late_handles_matching(|entry| entry.session_id == session_id)
+    }
+
+    fn stop_retained_late_handles_for_mission(&self, mission_id: &str) -> Result<()> {
+        self.stop_retained_late_handles_matching(|entry| {
+            entry.mission_id.as_deref() == Some(mission_id)
+        })
+    }
+
+    fn stop_retained_late_handles_for_role(&self, role_id: &str) -> Result<()> {
+        self.stop_retained_late_handles_matching(|entry| entry.role_id.as_deref() == Some(role_id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_late_handle_ids(&self) -> Vec<String> {
+        self.unstopped_late_handles
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| !entry.cleared.load(Ordering::Acquire))
+            .map(|entry| entry.session_id.clone())
+            .collect()
+    }
+
     pub fn cancel_all_pending_spawns(&self) {
         for flag in self.pending_mission_cancels.lock().unwrap().values() {
             flag.store(true, Ordering::Release);
@@ -54,7 +234,7 @@ impl SessionManager {
         // thread would reconcile the DB row to `stopped` even
         // though the child is still alive.
         let Some(state) = self.session_state(session_id) else {
-            return Ok(());
+            return self.stop_retained_late_handles_for_session(session_id);
         };
         let rt_session = {
             let mut state = state.lock().unwrap();
@@ -64,8 +244,9 @@ impl SessionManager {
                     rt_session
                 }
                 None => {
-                    // Already gone.
-                    return Ok(());
+                    // Already gone from live map; still retry any retained late handle.
+                    drop(state);
+                    return self.stop_retained_late_handles_for_session(session_id);
                 }
             }
         };
@@ -125,7 +306,7 @@ impl SessionManager {
             let _ = h.join();
         }
         self.clear_killed(session_id);
-        Ok(())
+        self.stop_retained_late_handles_for_session(session_id)
     }
 
     pub fn kill_many(&self, ids: &[String]) -> Result<()> {
@@ -222,7 +403,10 @@ impl SessionManager {
                 })
                 .collect()
         };
-        self.kill_many(&ids)
+        let live_res = self.kill_many(&ids);
+        let late_res = self.stop_retained_late_handles_for_mission(mission_id);
+        live_res
+            .and(late_res)
             .map_err(|error| Error::msg(format!("failed to kill mission sessions: {error}")))
     }
 
@@ -242,7 +426,10 @@ impl SessionManager {
                 })
                 .collect()
         };
-        self.kill_many(&ids)
+        let live_res = self.kill_many(&ids);
+        let late_res = self.stop_retained_late_handles_for_role(role_id);
+        live_res
+            .and(late_res)
             .map_err(|error| Error::msg(format!("failed to kill runner sessions: {error}")))
     }
 

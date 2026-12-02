@@ -424,7 +424,18 @@ pub fn resume_in_place(
                 live_title = CASE WHEN ?6 THEN NULL ELSE live_title END,
                 last_cols = ?4,
                 last_rows = ?5
-          WHERE id = ?1",
+          WHERE id = ?1
+            AND archived_at IS NULL
+            AND (
+                mission_id IS NULL
+                OR EXISTS (
+                    SELECT 1
+                      FROM missions
+                     WHERE missions.id = sessions.mission_id
+                       AND missions.status = 'running'
+                       AND missions.archived_at IS NULL
+                )
+            )",
         rusqlite::params![
             id,
             started_at.to_rfc3339(),
@@ -434,8 +445,10 @@ pub fn resume_in_place(
             fresh
         ],
     )?;
-    if let Some((runtime, definition)) = launch {
-        set_launch(&tx, id, runtime, definition)?;
+    if updated > 0 {
+        if let Some((runtime, definition)) = launch {
+            set_launch(&tx, id, runtime, definition)?;
+        }
     }
     tx.commit()?;
     Ok(updated)

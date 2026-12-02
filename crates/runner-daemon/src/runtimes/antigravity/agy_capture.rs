@@ -106,6 +106,70 @@ pub(crate) struct CaptureRequest {
     pub(crate) events: Arc<dyn SessionEvents>,
 }
 
+pub(crate) struct PreparedCapture {
+    summaries_db_path: Option<PathBuf>,
+    title_sync: SummaryTitleSync,
+}
+
+impl PreparedCapture {
+    pub(crate) fn prepare(
+        #[cfg(test)] manager: &crate::session::manager::SessionManager,
+        pool: &DbPool,
+        session_id: &str,
+        cwd: Option<&str>,
+        initial_key: Option<&str>,
+        summaries_db_path: Option<PathBuf>,
+        fresh: bool,
+    ) -> Self {
+        let title_sync = SummaryTitleSync::read_launch_baseline(
+            #[cfg(test)]
+            Some(manager),
+            pool,
+            session_id,
+            cwd,
+            initial_key,
+            summaries_db_path.as_deref(),
+            fresh,
+            None,
+        );
+        Self {
+            summaries_db_path,
+            title_sync,
+        }
+    }
+
+    pub(crate) fn bind_osc_tracker(
+        &mut self,
+        manager: &crate::session::manager::SessionManager,
+        session_id: &str,
+        expected_row_started_at: &str,
+        initial_key: Option<String>,
+        log_path: PathBuf,
+    ) {
+        self.title_sync.osc_tracker = Some(manager.osc_title_tracker_for_generation(
+            session_id,
+            expected_row_started_at,
+            initial_key,
+            Some(log_path),
+        ));
+    }
+
+    pub(crate) fn spawn(self, mut request: CaptureRequest) {
+        request.summaries_db_path = self.summaries_db_path;
+        let name = format!("agy-capture-{}", request.session_id);
+        let title_sync = self.title_sync;
+        if let Err(error) = std::thread::Builder::new().name(name).spawn(move || {
+            #[cfg(test)]
+            if let Some(manager) = request.manager.upgrade() {
+                manager.run_agy_capture_start_hook(&request.session_id);
+            }
+            run(request, title_sync);
+        }) {
+            log::warn!("spawn Antigravity key capture: {error}");
+        }
+    }
+}
+
 pub(crate) fn spawn_capture(request: CaptureRequest) {
     let name = format!("agy-capture-{}", request.session_id);
     let title_sync = SummaryTitleSync::for_launch(&request);
@@ -209,7 +273,8 @@ impl SummaryTitleSync {
     /// A resumed conversation's summary can predate a `/rename` Runner already holds, so the
     /// summary at launch is treated as seen and only a later change counts as a new title.
     fn for_launch(request: &CaptureRequest) -> Self {
-        let osc_tracker = request.manager.upgrade().map(|manager| {
+        let manager = request.manager.upgrade();
+        let osc_tracker = manager.as_ref().map(|manager| {
             manager.osc_title_tracker_for_generation(
                 &request.session_id,
                 &request.expected_row_started_at,
@@ -217,25 +282,55 @@ impl SummaryTitleSync {
                 Some(request.log_path.clone()),
             )
         });
+        Self::read_launch_baseline(
+            #[cfg(test)]
+            manager.as_deref(),
+            &request.pool,
+            &request.session_id,
+            request.cwd.as_deref(),
+            request.initial_key.as_deref(),
+            request.summaries_db_path.as_deref(),
+            false,
+            osc_tracker,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_launch_baseline(
+        #[cfg(test)] manager: Option<&crate::session::manager::SessionManager>,
+        pool: &DbPool,
+        session_id: &str,
+        cwd: Option<&str>,
+        initial_key: Option<&str>,
+        summaries_db_path: Option<&Path>,
+        fresh: bool,
+        osc_tracker: Option<SharedOscTracker>,
+    ) -> Self {
         // An unreadable row counts as titled: skipping the baseline could erase the person's name.
-        let (titled, existing_live_title, row_unreadable) = match request.pool.get() {
-            Ok(conn) => match crate::repo::session::get_row(&conn, &request.session_id) {
-                Ok(Some(row)) => {
-                    let live = row.live_title.as_deref().and_then(|t| {
-                        crate::session::title::provider_title(t, request.cwd.as_deref())
-                    });
-                    (row.live_title.is_some(), live, false)
-                }
-                Ok(None) => (false, None, false),
+        // A fresh restart clears `live_title`, so it starts untitled.
+        let (titled, existing_live_title, row_unreadable) = if fresh {
+            (false, None, false)
+        } else {
+            match pool.get() {
+                Ok(conn) => match crate::repo::session::get_row(&conn, session_id) {
+                    Ok(Some(row)) => {
+                        let live = row
+                            .live_title
+                            .as_deref()
+                            .and_then(|t| crate::session::title::provider_title(t, cwd));
+                        (row.live_title.is_some(), live, false)
+                    }
+                    Ok(None) => (false, None, false),
+                    Err(_) => (true, None, true),
+                },
                 Err(_) => (true, None, true),
-            },
-            Err(_) => (true, None, true),
+            }
         };
         let mut conversations = HashMap::new();
         let pending_launch_trusted_from_row = row_unreadable
-            .then(|| request.initial_key.clone())
+            .then(|| initial_key.map(str::to_owned))
             .flatten();
-        if let (Some(key), Some(title)) = (request.initial_key.as_deref(), existing_live_title) {
+        if let (Some(key), Some(title)) = (initial_key, existing_live_title) {
             conversations.insert(
                 key.to_owned(),
                 ConversationSummaryState {
@@ -248,18 +343,20 @@ impl SummaryTitleSync {
                 },
             );
         }
-        let (Some(key), Some(summaries_db)) = (
-            request.initial_key.as_deref().filter(|_| titled),
-            request.summaries_db_path.as_deref(),
-        ) else {
+        let (Some(key), Some(summaries_db)) = (initial_key.filter(|_| titled), summaries_db_path)
+        else {
             return Self {
                 conversations,
-                active_conversation_id: request.initial_key.clone(),
+                active_conversation_id: initial_key.map(str::to_owned),
                 pending_launch_trusted_from_row,
                 osc_tracker,
                 ..Self::default()
             };
         };
+        #[cfg(test)]
+        if let Some(manager) = manager {
+            manager.run_agy_summary_baseline_hook(session_id);
+        }
         match read_summary_title(summaries_db, key) {
             Ok(Some(row)) => {
                 let state = conversations.entry(key.to_owned()).or_default();
@@ -269,8 +366,7 @@ impl SummaryTitleSync {
                         trusted.modified_at = Some(ts);
                     }
                 }
-                let cleaned =
-                    crate::session::title::provider_title(&row.title, request.cwd.as_deref());
+                let cleaned = crate::session::title::provider_title(&row.title, cwd);
                 state.observed_db_title = cleaned.clone();
                 if !row_unreadable {
                     if let Some(title) = cleaned {
