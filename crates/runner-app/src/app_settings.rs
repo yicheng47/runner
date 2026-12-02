@@ -37,6 +37,7 @@ pub const FILE_VIEWER_DEFAULT: f32 = 460.;
 pub const FILE_TREE_MIN: f32 = 160.;
 pub const FILE_TREE_MAX: f32 = 480.;
 pub const FILE_TREE_DEFAULT: f32 = 240.;
+pub const PALETTE_RECENTS_LIMIT: usize = 20;
 
 /// The terminal palette for the resolved app variant.
 pub fn terminal_palette(_settings: &AppSettings, variant: ThemeVariant) -> TerminalPalette {
@@ -451,6 +452,10 @@ pub struct AppSettings {
     pub runner_skill_enabled: bool,
     #[serde(default, deserialize_with = "keymap::deserialize_overrides")]
     pub keymap_overrides: KeymapOverrides,
+    pub palette_recent_commands: Vec<String>,
+    pub palette_recent_places: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub palette_recent_remote_places: BTreeMap<String, Vec<String>>,
     #[cfg(any(windows, target_os = "linux"))]
     pub terminal_ctrl_keys: keymap::TerminalCtrlKeys,
 }
@@ -520,6 +525,9 @@ impl Default for AppSettings {
             initialized_command_install: false,
             runner_skill_enabled: true,
             keymap_overrides: KeymapOverrides::new(),
+            palette_recent_commands: Vec::new(),
+            palette_recent_places: Vec::new(),
+            palette_recent_remote_places: BTreeMap::new(),
             #[cfg(any(windows, target_os = "linux"))]
             terminal_ctrl_keys: Default::default(),
         }
@@ -598,6 +606,29 @@ impl AppSettings {
         self.disabled_agents = normalize_agent_set(std::mem::take(&mut self.disabled_agents));
         self.enabled_agents = normalize_agent_set(std::mem::take(&mut self.enabled_agents));
         keymap::normalize_overrides(&mut self.keymap_overrides);
+        self.palette_recent_commands =
+            normalize_palette_recents(std::mem::take(&mut self.palette_recent_commands));
+        self.palette_recent_places =
+            normalize_palette_recents(std::mem::take(&mut self.palette_recent_places));
+        self.palette_recent_remote_places = std::mem::take(&mut self.palette_recent_remote_places)
+            .into_iter()
+            .filter_map(|(host, list)| {
+                let host = host.trim().to_owned();
+                let list = normalize_palette_recents(list);
+                (!host.is_empty() && !list.is_empty()).then_some((host, list))
+            })
+            .collect();
+    }
+
+    pub fn palette_recent_places_for(&self, remote_computer: Option<&str>) -> &[String] {
+        match remote_computer {
+            Some(computer) => self
+                .palette_recent_remote_places
+                .get(computer)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            None => &self.palette_recent_places,
+        }
     }
 
     /// The file viewer's code font: its own pick, or the terminal's; a font
@@ -690,6 +721,36 @@ fn normalize_agent_set(values: BTreeSet<String>) -> BTreeSet<String> {
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
         .collect()
+}
+
+pub fn normalize_palette_recents(values: Vec<String>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut normalized = Vec::with_capacity(values.len().min(PALETTE_RECENTS_LIMIT));
+    for value in values {
+        let trimmed = value.trim();
+        if trimmed.is_empty() || !seen.insert(trimmed.to_owned()) {
+            continue;
+        }
+        normalized.push(trimmed.to_owned());
+        if normalized.len() >= PALETTE_RECENTS_LIMIT {
+            break;
+        }
+    }
+    normalized
+}
+
+pub fn record_palette_recent(list: &mut Vec<String>, id: &str) -> bool {
+    let id = id.trim();
+    if id.is_empty() {
+        return false;
+    }
+    if list.first().map(String::as_str) == Some(id) && list.len() <= PALETTE_RECENTS_LIMIT {
+        return false;
+    }
+    list.retain(|entry| entry != id);
+    list.insert(0, id.to_owned());
+    list.truncate(PALETTE_RECENTS_LIMIT);
+    true
 }
 
 pub fn settings_path(app_data_dir: &Path) -> PathBuf {

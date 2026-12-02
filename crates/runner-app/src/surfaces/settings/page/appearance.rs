@@ -184,7 +184,7 @@ impl NativeRoot {
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) fn set_window_material(
+    pub(crate) fn set_window_material(
         &self,
         material: runner_app::appearance::WindowMaterial,
         cx: &mut Context<Self>,

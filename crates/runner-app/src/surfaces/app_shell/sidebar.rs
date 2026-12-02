@@ -230,17 +230,17 @@ impl NativeRoot {
                     .text_color(theme::text())
             })
             .on_click(cx.listener(|this, _, window, cx| {
-                this.show_command_palette(window, cx);
+                this.show_command_palette_search(window, cx);
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if matches!(event.keystroke.key.as_str(), "enter" | "space") {
                     cx.stop_propagation();
-                    this.show_command_palette(window, cx);
+                    this.show_command_palette_search(window, cx);
                 }
             }))
             .child(
                 svg()
-                    .path("search.svg")
+                    .path("command-search.svg")
                     .size(px(14. * self.settings(cx).app_zoom))
                     .text_color(theme::muted())
                     .group_hover("sidebar-search", |icon| icon.text_color(theme::text())),
@@ -301,10 +301,10 @@ impl NativeRoot {
                             &self.settings(cx).keymap_overrides,
                         )
                         .map_or_else(
-                            || crate::i18n::text("ui.search").to_owned(),
+                            || crate::i18n::text("keymap.command-palette.title").to_owned(),
                             |combo| {
                                 crate::i18n::tf(
-                                    "format.search",
+                                    "format.command_palette",
                                     &[("shortcut", (keymap::format_combo(&combo)).to_string())],
                                 )
                             },

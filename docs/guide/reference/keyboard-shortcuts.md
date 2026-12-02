@@ -16,7 +16,8 @@ In macOS terminal panes, **Settings → Terminal → Option as Meta key** defaul
 | New tab: show the launcher page; the tab is created when something starts | ⌘N | Ctrl+N |
 | New terminal: use the open launcher or focused empty pane's folder, or open a new tab in home | ⌘T | Ctrl+Shift+T |
 | New mission: show the launcher page's crew step without creating a tab | ⇧⌘M | Ctrl+Shift+M |
-| Command palette | ⌘K | Ctrl+Shift+P |
+| Command palette (Search pill on macOS, root commands on Windows / Linux) | ⌘K | Ctrl+Shift+P |
+| Commands (open root command palette directly) | ⇧⌘P | — |
 | Search files by name in the side panel's folder | ⇧⌘O | Ctrl+Shift+O |
 | Toggle session or mission info popover | ⌘I | Ctrl+Shift+I |
 | Toggle sidebar | ⌘S | Ctrl+B |
@@ -28,6 +29,8 @@ In macOS terminal panes, **Settings → Terminal → Option as Meta key** defaul
 | Select visible sidebar row 1–9 | ⌘1–9 | Ctrl+1–9 |
 
 In Projects, number shortcuts follow the visible tabs and missions, with a linked group's missions right after their chat. In Active, they follow tabs and missions from top to bottom across Agents and Terminals, skipping collapsed headings and the missions of a collapsed group; a split tab opens on the pane that needs attention. Hold the primary modifier to reveal each row's shortcut hint (⌘1–⌘9 or Ctrl+1–Ctrl+9) when the selection binding is enabled.
+
+Inside the command palette, **Backspace** on an empty query (or clicking **×** on the active pill) pops back to root commands. **Esc** dismisses the palette immediately when opened directly into **Search** via **⌘K** or the sidebar button; from a pill opened out of root commands, **Esc** reverts any live theme preview and returns to root commands, and a second **Esc** closes the palette.
 
 ## Panes and sessions
 

@@ -209,11 +209,19 @@ impl Fake {
     }
 
     pub(crate) fn set_overview(&self, data: Overview) {
+        self.set_computer_overview("host", data);
+    }
+
+    pub(crate) fn set_computer_overview(&self, computer: &str, data: Overview) {
         *self.overview.lock().unwrap() = data.clone();
         self.emit(
             "remote/overview",
-            serde_json::json!({"computer":"host", "overview":data}),
+            serde_json::json!({"computer":computer, "overview":data}),
         );
+    }
+
+    pub(crate) fn add_computer(&self, computer: Computer) {
+        self.computers.lock().unwrap().push(computer);
     }
     fn client(self: &Arc<Self>) -> DaemonClient {
         DaemonClient::new(self.clone())
@@ -519,6 +527,14 @@ pub(crate) fn choose_host(
     cx: &mut Context<NativeRoot>,
 ) {
     root.choose_computer(computers()[1].clone(), false, window, cx);
+}
+pub(crate) fn choose_computer_for_test(
+    computer: Computer,
+    root: &mut NativeRoot,
+    window: &mut Window,
+    cx: &mut Context<NativeRoot>,
+) {
+    root.choose_computer(computer, false, window, cx);
 }
 pub(crate) fn choose_unpaired_host(
     fake: &Fake,
