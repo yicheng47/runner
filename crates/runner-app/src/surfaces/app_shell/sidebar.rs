@@ -160,45 +160,118 @@ impl NativeRoot {
         (Some(sidebar.into_any_element()), divider)
     }
 
-    pub(super) fn toggle_sidebar_view(&mut self, cx: &mut Context<Self>) {
-        self.front_page_sidebar().update(cx, |sidebar, cx| {
-            sidebar.clear_sidebar_drag("change-view", cx);
-            sidebar.toggle_active_only(cx);
-        });
-        self.sync_sidebar_shortcut_rows(cx);
-        cx.notify();
-    }
-
-    pub(super) fn render_sidebar_brand(
+    pub(super) fn render_sidebar_header(
         &self,
         update: Option<runner_app::updater::UpdateState>,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
+        let zoom = self.settings(cx).app_zoom;
+        let selection = self.front_page_sidebar().read(cx).sidebar_selection(cx);
+        let switcher_open = self.sidebar_switcher.open;
         let update_hint = update
             .filter(|_| self.remote_client.is_local())
             .and_then(|update| self.render_update_hint(&update, window, cx));
-        let active_only = self.front_page_sidebar().read(cx).active_only(cx);
-        let active_toggle = IconButton::new("sidebar-active-toggle", "list-filter.svg")
-            .size(IconButtonSize::Md)
-            .variant(if active_only {
-                runner_app::ui::ButtonVariant::Secondary
+        let switcher_tooltip =
+            keymap::effective_binding("switch-sidebar-view", &self.settings(cx).keymap_overrides)
+                .map_or_else(
+                    || crate::i18n::text("ui.switch_view").to_owned(),
+                    |combo| {
+                        crate::i18n::tf(
+                            "format.switch_view",
+                            &[("shortcut", keymap::format_combo(&combo))],
+                        )
+                    },
+                );
+        let anchor_owner = cx.entity();
+        let switcher_button = div()
+            .id("sidebar-view-switcher")
+            .debug_selector(|| "SIDEBAR_VIEW_SWITCHER".into())
+            .tab_index(0)
+            .relative()
+            .flex_none()
+            .h(px(26. * zoom))
+            .px(px(4. * zoom))
+            .flex()
+            .items_center()
+            .gap(px(4. * zoom))
+            .rounded_md()
+            .border_1()
+            .border_color(if switcher_open {
+                theme::chrome_selected_border()
             } else {
-                runner_app::ui::ButtonVariant::Ghost
+                gpui::transparent_black()
             })
-            .tooltip(crate::i18n::text(if active_only {
-                "ui.show_all_items"
-            } else {
-                "ui.show_active_only"
+            .when(switcher_open, |button| button.bg(theme::chrome_selected()))
+            .cursor_pointer()
+            .hover(|button| {
+                button
+                    .border_color(theme::chrome_selected_border())
+                    .bg(theme::chrome_hover())
+            })
+            .focus_visible(|button| {
+                button
+                    .border_color(theme::chrome_selected_border())
+                    .bg(theme::chrome_hover())
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_sidebar_switcher(window, cx);
             }))
-            .on_press({
-                let owner = cx.entity();
-                move |_, cx| {
-                    owner.update(cx, |this, cx| {
-                        this.toggle_sidebar_view(cx);
-                    });
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    this.toggle_sidebar_switcher(window, cx);
                 }
-            });
+            }))
+            .child(
+                svg()
+                    .path(selection.icon())
+                    .flex_none()
+                    .size(px(14. * zoom))
+                    .text_color(theme::accent()),
+            )
+            .child(
+                div()
+                    .when(cfg!(test), |name| {
+                        name.debug_selector(|| "SIDEBAR_VIEW_NAME".into())
+                    })
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_size(theme::text_body())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text())
+                    .child(selection.label()),
+            )
+            .child(
+                svg()
+                    .path("chevron-down.svg")
+                    .flex_none()
+                    .size(px(10. * zoom))
+                    .text_color(theme::faint()),
+            )
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, _, cx| {
+                        anchor_owner.update(cx, |this, _| {
+                            this.sidebar_switcher.anchor = Some(bounds);
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+        let switcher = if switcher_open {
+            switcher_button.into_any_element()
+        } else {
+            Tooltip::new(
+                "sidebar-view-switcher-tooltip",
+                switcher_tooltip,
+                switcher_button,
+            )
+            .into_any_element()
+        };
         let search_button = div()
             .id("sidebar-search")
             .debug_selector(|| "SIDEBAR_SEARCH".into())
@@ -208,7 +281,7 @@ impl NativeRoot {
             // there instead of to this button.
             .capture_any_mouse_down(|_, window, _| window.prevent_default())
             .flex_none()
-            .size(px(24. * self.settings(cx).app_zoom))
+            .size(px(24. * zoom))
             .flex()
             .items_center()
             .justify_center()
@@ -241,50 +314,122 @@ impl NativeRoot {
             .child(
                 svg()
                     .path("command-search.svg")
-                    .size(px(14. * self.settings(cx).app_zoom))
+                    .size(px(14. * zoom))
                     .text_color(theme::muted())
                     .group_hover("sidebar-search", |icon| icon.text_color(theme::text())),
             );
+        let show_new_tab = !self.remote_client.is_active()
+            || self
+                .front_page_client(cx)
+                .supports(&["catalog", "startChat"]);
+        let new_tab = show_new_tab.then(|| {
+            let launcher_row = self
+                .front_page_sidebar()
+                .read(cx)
+                .launcher_row_scope_for(self, cx);
+            let selected = self.launcher_page_visible() && launcher_row.is_none();
+            let new_tab_tooltip =
+                keymap::effective_binding("new-chat", &self.settings(cx).keymap_overrides)
+                    .map_or_else(
+                        || crate::i18n::text("ui.new_tab").to_owned(),
+                        |combo| {
+                            crate::i18n::tf(
+                                "format.new_tab_shortcut",
+                                &[("shortcut", keymap::format_combo(&combo))],
+                            )
+                        },
+                    );
+            let button = div()
+                .id("sidebar-new-tab")
+                .debug_selector(|| "SIDEBAR_NEW_TAB".into())
+                .group("sidebar-new-tab")
+                .tab_index(0)
+                .flex_none()
+                .size(px(24. * zoom))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_sm()
+                .border_1()
+                .border_color(if selected {
+                    theme::chrome_selected_border()
+                } else {
+                    gpui::transparent_black()
+                })
+                .when(selected, |button| button.bg(theme::chrome_selected()))
+                .cursor_pointer()
+                .hover(|button| {
+                    button
+                        .border_color(theme::chrome_selected_border())
+                        .bg(theme::chrome_hover())
+                })
+                .focus_visible(|button| {
+                    button
+                        .border_color(theme::chrome_selected_border())
+                        .bg(theme::chrome_hover())
+                })
+                .map(|button| {
+                    #[cfg(test)]
+                    let button =
+                        crate::theme_snapshot::note_border("SIDEBAR_NEW_TAB_BORDER", button);
+                    button
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_new_tab_modal(&NewTab, window, cx);
+                }))
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        cx.stop_propagation();
+                        this.open_new_tab_modal(&NewTab, window, cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .relative()
+                        .size(px(14. * zoom))
+                        .child(
+                            svg()
+                                .path("new-tab-box.svg")
+                                .size(px(14. * zoom))
+                                .text_color(if selected {
+                                    theme::text()
+                                } else {
+                                    theme::muted()
+                                })
+                                .group_hover("sidebar-new-tab", |icon| {
+                                    icon.text_color(theme::text())
+                                }),
+                        )
+                        .child(
+                            svg()
+                                .path("new-tab-plus.svg")
+                                .absolute()
+                                .inset_0()
+                                .size(px(14. * zoom))
+                                .text_color(theme::accent()),
+                        ),
+                );
+            Tooltip::new("sidebar-new-tab-tooltip", new_tab_tooltip, button)
+        });
         div()
-            .when(cfg!(test), |brand| {
-                brand.debug_selector(|| "SIDEBAR_HEADER".into())
+            .when(cfg!(test), |header| {
+                header.debug_selector(|| "SIDEBAR_HEADER".into())
             })
             .flex_none()
-            .px_5()
-            .pb_5()
-            .pt_1()
+            .h(px(30. * zoom))
+            .px(px(6. * zoom))
+            .mb(px(8. * zoom))
             .flex()
             .items_center()
-            .gap_2()
-            .child(
-                svg()
-                    .when(cfg!(test), |mark| {
-                        mark.debug_selector(|| "SIDEBAR_BRAND_MARK".into())
-                    })
-                    .flex_none()
-                    .path("brand-mark.svg")
-                    .size(px(20. * self.settings(cx).app_zoom))
-                    .text_color(theme::accent()),
-            )
+            .justify_between()
+            .gap(px(2. * zoom))
             .child(
                 div()
-                    .min_w(px(0.))
-                    .flex_1()
+                    .flex_none()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .when(cfg!(test), |name| {
-                                name.debug_selector(|| "SIDEBAR_NAME".into())
-                            })
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_size(theme::text_heading())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text())
-                            .child("Runner"),
-                    )
+                    .gap(px(2. * zoom))
+                    .child(switcher)
                     .children(update_hint),
             )
             .child(
@@ -292,8 +437,7 @@ impl NativeRoot {
                     .flex_none()
                     .flex()
                     .items_center()
-                    .gap(rems(4. / 16.))
-                    .child(active_toggle)
+                    .gap(px(2. * zoom))
                     .child(Tooltip::new(
                         "sidebar-search-tooltip",
                         keymap::effective_binding(
@@ -310,7 +454,8 @@ impl NativeRoot {
                             },
                         ),
                         search_button,
-                    )),
+                    ))
+                    .children(new_tab),
             )
     }
 
@@ -323,8 +468,16 @@ impl NativeRoot {
         self.sync_sidebar_shortcut_rows(cx);
         let titlebar = self.render_sidebar_titlebar(window, cx);
         let zoom = self.settings(cx).app_zoom;
+        if self.front_page_sidebar_collapsed() && !self.sidebar_preview.is_peeking() {
+            self.sidebar_switcher.close_without_focus();
+            self.sidebar_team_add_menu.close_without_focus();
+        }
+        let selection = self.front_page_sidebar().read(cx).sidebar_selection(cx);
+        let team_kind = TeamSidebarKind::from_selection(selection).filter(|_| {
+            !self.remote_client.is_active() || self.front_page_client(cx).supports(&["catalog"])
+        });
         let update = crate::surfaces::update_ui::visible_update_state(global_updater(cx).read(cx));
-        let brand = self.render_sidebar_brand(update, window, cx);
+        let header = self.render_sidebar_header(update, window, cx);
         let (snapshot, visible_usage_runtimes, dimmed) = self.sidebar_usage(cx);
         let older_host = self.remote_client.older_host(cx).is_some();
         let show_usage = (older_host || !visible_usage_runtimes.is_empty())
@@ -404,6 +557,10 @@ impl NativeRoot {
         // The content keeps its full width while the wrapper animates, so the
         // transition clips instead of squashing every row; a squashed row
         // shrinks its icons to zero and gpui refuses to paint them (#512).
+        let body = match team_kind {
+            Some(kind) => self.render_sidebar_team_view(kind, window, cx),
+            None => self.front_page_sidebar().into_any_element(),
+        };
         let content = div()
             .w(px(full_width))
             .h_full()
@@ -412,8 +569,8 @@ impl NativeRoot {
             .flex_col()
             .pb_3()
             .children(titlebar)
-            .child(brand)
-            .child(self.front_page_sidebar())
+            .child(header)
+            .child(body)
             .child(footer)
             .children(
                 (self.usage.open && show_usage)
@@ -436,6 +593,8 @@ impl NativeRoot {
                     })
                     .flatten(),
             )
+            .children(self.render_sidebar_switcher_menu(window, cx))
+            .children(self.render_sidebar_team_add_menu(team_kind, window, cx))
             .children(self.render_update_popover(window, cx));
         content.into_any_element()
     }

@@ -129,60 +129,17 @@ impl std::ops::DerefMut for RoleEditForm {
 
 #[derive(Clone)]
 pub(crate) enum RoleListRow {
-    Local(RoleWithActivity),
+    Local(Box<RoleWithActivity>),
     Remote {
         role: runner_core::companion::CatalogRole,
-        crew_count: usize,
-        target: crate::surfaces::front_page::FrontPageTarget,
-        epoch: u64,
     },
 }
 
-struct RoleListDisplay<'a> {
-    id: &'a str,
-    handle: &'a str,
-    display_name: &'a str,
-    runtime: &'a str,
-    model: Option<&'a str>,
-    effort: Option<&'a str>,
-}
-
-impl RoleListRow {
-    fn display(&self) -> RoleListDisplay<'_> {
-        match self {
-            Self::Local(item) => RoleListDisplay {
-                id: &item.role.id,
-                handle: &item.role.handle,
-                display_name: &item.role.display_name,
-                runtime: &item.role.runtime,
-                model: item.role.model.as_deref(),
-                effort: item.role.effort.as_deref(),
-            },
-            Self::Remote { role, .. } => RoleListDisplay {
-                id: &role.id,
-                handle: &role.handle,
-                display_name: &role.name,
-                runtime: &role.runtime,
-                model: role.model.as_deref(),
-                effort: role.effort.as_deref(),
-            },
-        }
-    }
-
-    fn local(&self) -> Option<&RoleWithActivity> {
-        match self {
-            Self::Local(item) => Some(item),
-            Self::Remote { .. } => None,
-        }
-    }
-}
-
 pub(crate) struct RoleSurfaces {
-    list: ListControls<RoleListRow>,
-    search: Entity<SearchInput>,
-    page_size: Entity<StyledSelect>,
-    scroll: ScrollHandle,
-    scrollbar: Entity<Scrollbar>,
+    pub(crate) list: ListControls<RoleListRow>,
+    pub(crate) search: Entity<SearchInput>,
+    pub(crate) scroll: ScrollHandle,
+    pub(crate) scrollbar: Entity<Scrollbar>,
     detail: RoleDetailState,
     create: Option<CreateRoleForm>,
     edit: Option<RoleEditForm>,
@@ -194,8 +151,6 @@ pub(crate) struct RoleSurfaces {
     prompt_expanded: bool,
     /// The in-place editor's prompt card shows the rendered draft.
     prompt_preview: bool,
-    /// The list row under the pointer, which trades its Chat icon for a button.
-    hovered_row: Option<String>,
 }
 
 impl RoleSurfaces {
@@ -228,30 +183,12 @@ impl RoleSurfaces {
         remote_epoch: Option<u64>,
         cx: &mut Context<NativeRoot>,
     ) -> Self {
-        let size_root = root.clone();
-        let size_select = runner_app::ui::list::page_size_select(
-            "role-page-size",
-            page_size,
-            Rc::new(move |size, _, cx| {
-                size_root.update(cx, |this, cx| match remote_epoch {
-                    None => this.set_local_role_page_size(size, cx),
-                    Some(epoch)
-                        if this.remote_client.is_active()
-                            && this.remote_client.ui.epoch == epoch =>
-                    {
-                        this.set_role_page_size(size, cx)
-                    }
-                    Some(_) => {}
-                });
-            }),
-            cx,
-        );
         let search_root = root;
         let search = cx.new(move |search_cx| {
             SearchInput::new(
                 "",
                 crate::i18n::message("ui.roles_search_label"),
-                crate::i18n::message("ui.roles_search_placeholder"),
+                crate::i18n::message("sidebar_team.filter_roles"),
                 Rc::new(move |query, cx| {
                     search_root.update(cx, |this, cx| match remote_epoch {
                         None => this.set_local_role_query(query, cx),
@@ -275,7 +212,6 @@ impl RoleSurfaces {
         Self {
             list,
             search,
-            page_size: size_select,
             scroll,
             scrollbar,
             detail: RoleDetailState::default(),
@@ -287,7 +223,6 @@ impl RoleSurfaces {
             chat_pending: None,
             prompt_expanded: false,
             prompt_preview: false,
-            hovered_row: None,
         }
     }
 }

@@ -19,8 +19,8 @@ use std::sync::Mutex;
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Item {
     Launcher,
-    Roles,
-    Crews,
+    RoleDetail(String),
+    CrewDetail(String),
     Tab(String),
     Mission(String),
 }
@@ -157,7 +157,7 @@ impl RemoteWindow {
                     ids
                 })
                 .unwrap_or_default(),
-            None | Some(Item::Launcher | Item::Roles | Item::Crews) => Vec::new(),
+            None | Some(Item::Launcher | Item::RoleDetail(_) | Item::CrewDetail(_)) => Vec::new(),
         }
     }
 
@@ -560,6 +560,17 @@ impl RemoteClient {
         self.workspace
             .as_ref()
             .map(|remote| remote.computer.id.as_str())
+    }
+
+    pub(crate) fn active_host_name(&self) -> Option<&str> {
+        self.workspace
+            .as_ref()
+            .map(|remote| remote.computer.name.as_str())
+    }
+
+    pub(crate) fn remote_catalog(&self) -> Option<&runner_core::companion::Catalog> {
+        let remote = self.workspace.as_ref()?;
+        remote.library_catalog.as_ref().or(remote.catalog.as_ref())
     }
 
     pub(crate) fn active_tab_layout(&self) -> Option<&PaneLayout> {

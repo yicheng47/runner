@@ -60,7 +60,7 @@ impl Sidebar {
         }
     }
 
-    pub(super) fn settings<'a>(&'a self, cx: &'a App) -> &'a AppSettings {
+    pub(crate) fn settings<'a>(&'a self, cx: &'a App) -> &'a AppSettings {
         self.remote_settings
             .as_ref()
             .unwrap_or(&self.app_store.read(cx).settings)
@@ -117,6 +117,13 @@ impl Sidebar {
 
     fn handle_store_update(&mut self, cx: &mut Context<Self>) {
         if self.front_page.is_remote() {
+            let views = self.app_store.read(cx).settings.sidebar.views.clone();
+            if let Some(remote) = self.remote_settings.as_mut() {
+                if remote.sidebar.views != views {
+                    remote.sidebar.views = views;
+                    remote.sidebar.normalize();
+                }
+            }
             cx.notify();
             return;
         }

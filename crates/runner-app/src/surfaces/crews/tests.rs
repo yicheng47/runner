@@ -1233,217 +1233,147 @@ fn the_missions_card_shows_four_expands_in_place_and_collapses_for_another_crew(
 }
 
 #[test]
-fn crew_list_table_fits_the_minimum_window_and_counts_its_rows() {
+fn crews_sidebar_view_filters_pages_shows_menus_and_breadcrumb_switches_back() {
+    use crate::app_settings::{PresetKind, SidebarSelection};
     use crate::surfaces::AppRoute;
     use gpui::{px, size};
 
-    let mut page = crew_page_harness("crew-list-layout");
-    for index in 0..11 {
-        page.crew(&format!("Crew {index}"), None, &[&format!("role-{index}")]);
+    let mut page = crew_page_harness("crews-sidebar-view");
+    let mut created_ids = Vec::new();
+    for index in 0..12 {
+        created_ids.push(page.crew(
+            &format!("Crew {index:02}"),
+            None,
+            &[&format!("coder-{index}"), &format!("reviewer-{index}")],
+        ));
     }
-    page.update(|root, window, cx| root.open_crews(window, cx));
-    assert_eq!(page.read(|root| root.route.clone()), AppRoute::Crews);
-    for width in [640., 1100., 1440.] {
-        page.visual.simulate_resize(size(px(width), px(700.)));
-        page.visual.run_until_parked();
-        let rows = page.visual.debug_bounds("CREW_TABLE_ROWS").unwrap();
-        let header = page.visual.debug_bounds("CREW_TABLE_HEADER").unwrap();
-        let actions = page.visual.debug_bounds("CREW_ROW_ACTIONS").unwrap();
-        let new_crew = page.visual.debug_bounds("PAGINATED_LIST_ACTION").unwrap();
-        assert!(
-            new_crew.right() <= rows.right() + px(1.) && new_crew.size.width > px(40.),
-            "{width}: + New crew {new_crew:?} is pushed off the page {rows:?}"
-        );
-        assert!(
-            actions.right() <= rows.right() + px(1.),
-            "{width}: row actions {actions:?} overflow the table {rows:?}"
-        );
-        assert!(
-            (header.right() - rows.right()).abs() <= px(1.),
-            "{width}: header {header:?} and rows {rows:?} end apart"
-        );
-    }
-    let crews = runner_daemon::ops::crew::crew_list(&page.core, 1, 100, "")
-        .unwrap()
-        .total_count as usize;
-    assert!(crews >= 9);
-    let (filtered, total, searching) = page.read(|root| {
-        let list = &root.crew_surfaces.list;
-        (list.filtered_count, list.total_count, list.searching())
+    page.visual.simulate_resize(size(px(1100.), px(900.)));
+    let initial_route = page.read(|root| root.route.clone());
+    page.update(|root, window, cx| {
+        root.set_sidebar_collapsed(false, false, cx);
+        root.select_sidebar_view(SidebarSelection::Crews, window, cx);
     });
-    assert_eq!((filtered, total, searching), (crews, crews, false));
-    assert_eq!(
-        runner_app::ui::count_label(filtered, total, "crews", searching),
-        format!("{crews} crews")
-    );
+    page.visual.run_until_parked();
+
+    // Switching sidebar to Crews does not change the open main route.
+    assert_eq!(page.read(|root| root.route.clone()), initial_route);
+    assert!(page.visual.debug_bounds("SIDEBAR_CREWS_VIEW").is_some());
+    assert!(page.visual.debug_bounds("SIDEBAR_TEAM_ADD").is_some());
+    let total = page.read(|root| root.crew_surfaces.list.total_count);
+    assert!(total >= 12);
     assert_eq!(
         page.read(|root| root.crew_surfaces.list.items.len()),
-        runner_app::ui::list::DEFAULT_PAGE_SIZE,
-        "the table defaults to ten rows"
+        runner_app::ui::list::DEFAULT_PAGE_SIZE
     );
-}
+    assert!(page.visual.debug_bounds("SIDEBAR_TEAM_LOAD_MORE").is_some());
 
-#[test]
-fn crew_list_pager_fits_narrow_zoomed_footers_and_navigates() {
-    use gpui::{px, size};
+    // Loading more appends the second page.
+    page.click("SIDEBAR_TEAM_LOAD_MORE");
+    assert_eq!(page.read(|root| root.crew_surfaces.list.items.len()), total);
+    assert!(page.visual.debug_bounds("SIDEBAR_TEAM_LOAD_MORE").is_none());
 
-    let mut page = crew_page_harness("crew-pager-zoom");
-    for index in 0..85 {
-        page.crew(&format!("Pager Crew {index:02}"), None, &[]);
-    }
+    // + menu offers New crew, Import template…, and Browse sample crews.
+    page.click("SIDEBAR_TEAM_ADD");
+    assert!(page.visual.debug_bounds("SIDEBAR_TEAM_ADD_MENU").is_some());
+    assert!(page.visual.debug_bounds("SIDEBAR_TEAM_ADD_NEW").is_some());
+    assert!(page
+        .visual
+        .debug_bounds("SIDEBAR_TEAM_ADD_IMPORT")
+        .is_some());
+    assert!(page
+        .visual
+        .debug_bounds("SIDEBAR_TEAM_ADD_SAMPLES")
+        .is_some());
+    page.visual.simulate_keystrokes("escape");
+    page.visual.run_until_parked();
+    assert!(page.visual.debug_bounds("SIDEBAR_TEAM_ADD_MENU").is_none());
+
+    // Debounced filtering narrows to matching crews, and zero-match offers Clear search.
+    page.update(|root, _, cx| {
+        root.crew_surfaces
+            .search
+            .update(cx, |search, cx| search.set_value("Crew 05", cx));
+    });
+    page._cx
+        .background_executor
+        .advance_clock(std::time::Duration::from_millis(
+            crate::list_controls::LIST_QUERY_DEBOUNCE_MS,
+        ));
+    page.visual.run_until_parked();
+    assert_eq!(page.read(|root| root.crew_surfaces.list.items.len()), 1);
+
+    page.update(|root, _, cx| {
+        root.crew_surfaces
+            .search
+            .update(cx, |search, cx| search.set_value("no-such-crew-xyz", cx));
+    });
+    page._cx
+        .background_executor
+        .advance_clock(std::time::Duration::from_millis(
+            crate::list_controls::LIST_QUERY_DEBOUNCE_MS,
+        ));
+    page.visual.run_until_parked();
+    assert!(page
+        .visual
+        .debug_bounds("SIDEBAR_TEAM_NO_MATCHES")
+        .is_some());
+    page.click("SIDEBAR_TEAM_CLEAR_SEARCH");
+    page._cx
+        .background_executor
+        .advance_clock(std::time::Duration::from_millis(
+            crate::list_controls::LIST_QUERY_DEBOUNCE_MS,
+        ));
+    page.visual.run_until_parked();
+    assert!(page
+        .visual
+        .debug_bounds("SIDEBAR_TEAM_NO_MATCHES")
+        .is_none());
+
+    // Right-clicking a crew row opens its context menu (Start mission, Export template…, Delete crew).
+    let target_id = page.read(|root| root.crew_surfaces.list.items[0].id().to_owned());
+    let row_sel: &'static str = Box::leak(format!("SIDEBAR_CREW_ROW:{target_id}").into_boxed_str());
+    let row_bounds = page.visual.debug_bounds(row_sel).unwrap();
+    page.visual.simulate_mouse_down(
+        row_bounds.center(),
+        gpui::MouseButton::Right,
+        gpui::Modifiers::default(),
+    );
+    page.visual.run_until_parked();
+    assert!(page.read(|root| root.crew_surfaces.context_menu.is_some()));
+    page.visual.simulate_keystrokes("escape");
+    page.visual.run_until_parked();
+    assert!(page.read(|root| root.crew_surfaces.context_menu.is_none()));
+
+    // Selecting a crew row opens CrewEditor unchanged; switching sidebar away and clicking the
+    // Crews breadcrumb switches the sidebar back to Crews (and expands if collapsed).
+    page.click(row_sel);
+    assert_eq!(
+        page.read(|root| root.route.clone()),
+        AppRoute::CrewEditor(target_id)
+    );
+    page.update(|root, window, cx| {
+        root.select_sidebar_view(SidebarSelection::View(PresetKind::Projects), window, cx);
+        root.set_sidebar_collapsed(true, false, cx);
+    });
+    page.visual.run_until_parked();
+    let crumb_click = page.read(|root| root.front_page_sidebar_collapsed());
+    assert!(crumb_click);
     page.host
         .update(&mut page.visual, |root, window, cx| {
-            root.app_store.update(cx, |store, _| {
-                store.settings.sidebar_width = 230.17729;
-            });
-            root.set_sidebar_collapsed(false, false, cx);
-            root.open_crews(window, cx);
+            root.switch_to_sidebar_team_view(SidebarSelection::Crews, window, cx);
         })
         .unwrap();
     page.visual.run_until_parked();
-    for zoom in [1., 1.3] {
-        for width in [640., 1100.] {
-            page.visual.simulate_resize(size(px(width), px(1100.)));
-            page.host
-                .update(&mut page.visual, |root, window, cx| {
-                    root.set_zoom(zoom, window, cx);
-                    root.set_crew_page(4, cx);
-                })
-                .unwrap();
-            page.visual.run_until_parked();
-            let footer = page.visual.debug_bounds("PAGINATED_LIST_FOOTER").unwrap();
-            for selector in [
-                "PAGINATED_LIST_COUNT",
-                "PAGINATED_LIST_PAGE_SIZE",
-                "PAGINATED_LIST_PAGER",
-                "pager-previous",
-                "PAGER_PAGE_3",
-                "PAGER_PAGE_4",
-                "PAGER_PAGE_5",
-                "pager-next",
-            ] {
-                let bounds = page.visual.debug_bounds(selector).unwrap();
-                assert!(
-                    bounds.left() >= footer.left() - px(1.)
-                        && bounds.right() <= footer.right() + px(1.),
-                    "{width}, {zoom}: {selector} {bounds:?} leaves {footer:?}"
-                );
-            }
-            for (selector, expected) in [
-                ("pager-previous", 3),
-                ("pager-next", 4),
-                ("PAGER_PAGE_5", 5),
-            ] {
-                page.click(selector);
-                assert_eq!(
-                    page.read(|root| root.crew_surfaces.list.page),
-                    expected,
-                    "{width}, {zoom}: {selector}"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn crew_list_page_size_select_preserves_search_and_independent_preference() {
-    use gpui::{px, size};
-
-    let mut page = crew_page_harness("crew-page-size");
-    for index in 0..27 {
-        page.crew(&format!("Size crew {index:02}"), None, &[]);
-    }
-    page.update(|root, window, cx| root.open_crews(window, cx));
-    page.update(|root, _, cx| {
-        let update = root.crew_surfaces.list.set_query("Size crew".into());
-        root.crew_surfaces
-            .list
-            .apply_debounced_query(update.generation);
-        root.load_crew_page(cx);
-    });
-    assert_eq!(page.read(|root| root.crew_surfaces.list.items.len()), 10);
-    page.update(|root, _, cx| root.set_crew_page(3, cx));
-    assert_eq!(page.read(|root| root.crew_surfaces.list.items.len()), 7);
-    page.click("PAGINATED_LIST_PAGE_SIZE");
-    page.click("STYLED_SELECT_OPTION_1");
+    assert!(!page.read(|root| root.front_page_sidebar_collapsed()));
     assert_eq!(
-        page.read(|root| (
-            root.crew_surfaces.list.page,
-            root.crew_surfaces.list.items.len()
-        )),
-        (1, 25)
+        page.host
+            .read_with(&page.visual, |root, cx| root
+                .front_page_sidebar()
+                .read(cx)
+                .sidebar_selection(cx))
+            .unwrap(),
+        SidebarSelection::Crews
     );
-    assert_eq!(
-        page.read(|root| (
-            root.crew_surfaces.list.debounced_query.clone(),
-            root.crew_surfaces.list.filtered_count
-        )),
-        ("Size crew".into(), 27)
-    );
-    let saved =
-        crate::app_settings::AppSettings::load(&page._temp.path().join("settings.json")).unwrap();
-    assert_eq!((saved.roles_page_size, saved.crews_page_size), (10, 25));
-    page.visual.simulate_resize(size(px(640.), px(700.)));
-    page.visual.run_until_parked();
-    let footer = page.visual.debug_bounds("PAGINATED_LIST_FOOTER").unwrap();
-    let selector = page
-        .visual
-        .debug_bounds("PAGINATED_LIST_PAGE_SIZE")
-        .unwrap();
-    assert!(selector.right() <= footer.right());
-    assert!(page.read(|root| root.crew_surfaces.scroll.max_offset().y) > px(0.));
-    page.update(|root, _, cx| root.set_crew_page(2, cx));
-    assert_eq!(page.read(|root| root.crew_surfaces.list.items.len()), 2);
-    assert_eq!(
-        page.read(|root| root.crew_surfaces.scroll.offset().y),
-        px(0.)
-    );
-    page.click("PAGINATED_LIST_PAGE_SIZE");
-    page.click("STYLED_SELECT_OPTION_2");
-    assert_eq!(
-        page.read(|root| (
-            root.crew_surfaces.list.page,
-            root.crew_surfaces.list.items.len()
-        )),
-        (1, 27)
-    );
-    let peer = page._cx.add_window(|window, cx| {
-        crate::NativeRoot::new(
-            "crew-size-peer".into(),
-            page._temp.path().join("logs"),
-            None,
-            None,
-            page.store.clone(),
-            window,
-            cx,
-        )
-    });
-    peer.update(&mut page.visual, |root, window, cx| {
-        root.open_crews(window, cx);
-        assert_eq!(root.crew_surfaces.page_size.read(cx).value(), "50");
-        root.app_store.update(cx, |store, cx| {
-            store.update_settings(
-                |settings| {
-                    settings.crews_page_size = 10;
-                    true
-                },
-                true,
-                cx,
-            );
-        });
-    })
-    .unwrap();
-    page.visual.run_until_parked();
-    for window in [page.host, peer] {
-        window
-            .read_with(&page.visual, |root, cx| {
-                assert_eq!(root.crew_surfaces.page_size.read(cx).value(), "10");
-                assert_eq!(root.crew_surfaces.list.page_size, 10);
-                assert_eq!(root.crew_surfaces.list.items.len(), 10);
-                assert_eq!(root.settings(cx).roles_page_size, 10);
-            })
-            .unwrap();
-    }
 }
 
 #[test]
@@ -1638,15 +1568,19 @@ fn a_lowercased_handle_undoes_to_before_the_keystroke_and_redoes() {
 }
 
 #[test]
-fn new_crew_entry_points_use_a_page_and_cancel_returns_to_the_list() {
+fn new_crew_entry_points_use_a_page_and_cancel_returns_to_previous_route() {
+    use crate::app_settings::SidebarSelection;
     use crate::surfaces::AppRoute;
-    for entry in ["NEW_CREW", "EMPTY_NEW_CREW"] {
+    for via_empty in [false, true] {
         let mut page = crew_page_harness("new-crew-entry");
-        page.update(|root, window, cx| root.open_crews(window, cx));
+        let initial_route = page.read(|root| root.route.clone());
+        page.update(|root, window, cx| {
+            root.select_sidebar_view(SidebarSelection::Crews, window, cx)
+        });
         let count = runner_daemon::ops::crew::crew_list(&page.core, 1, 20, "")
             .unwrap()
             .total_count;
-        if entry == "EMPTY_NEW_CREW" {
+        if via_empty {
             page.update(|root, _, cx| {
                 let list = &mut root.crew_surfaces.list;
                 list.items.clear();
@@ -1654,8 +1588,11 @@ fn new_crew_entry_points_use_a_page_and_cancel_returns_to_the_list() {
                 list.filtered_count = 0;
                 cx.notify();
             });
+            page.click("SIDEBAR_TEAM_EMPTY_NEW");
+        } else {
+            page.click("SIDEBAR_TEAM_ADD");
+            page.click("SIDEBAR_TEAM_ADD_NEW");
         }
-        page.click(entry);
         assert_eq!(page.read(|root| root.route.clone()), AppRoute::NewCrew);
         for selector in [
             "CREW_NEW_TAG",
@@ -1684,7 +1621,7 @@ fn new_crew_entry_points_use_a_page_and_cancel_returns_to_the_list() {
             count
         );
         page.click("CREW_EDIT_CANCEL");
-        assert_eq!(page.read(|root| root.route.clone()), AppRoute::Crews);
+        assert_eq!(page.read(|root| root.route.clone()), initial_route);
     }
 }
 
@@ -1775,7 +1712,6 @@ fn crew_edit_tabs_through_actions_slots_and_conventions() {
 
 #[test]
 fn new_crew_tabs_skip_disabled_create_and_reach_the_breadcrumb() {
-    use crate::surfaces::AppRoute;
     let mut page = crew_page_harness("new-crew-breadcrumb-keyboard");
     page.update(|root, window, cx| root.open_create_crew(window, cx));
     page.visual.simulate_keystrokes("tab");
@@ -1784,7 +1720,15 @@ fn new_crew_tabs_skip_disabled_create_and_reach_the_breadcrumb() {
     });
     page.visual.simulate_keystrokes("shift-tab shift-tab enter");
     page.visual.run_until_parked();
-    assert_eq!(page.read(|root| root.route.clone()), AppRoute::Crews);
+    assert_eq!(
+        page.host
+            .read_with(&page.visual, |root, cx| root
+                .front_page_sidebar()
+                .read(cx)
+                .sidebar_selection(cx))
+            .unwrap(),
+        crate::app_settings::SidebarSelection::Crews
+    );
 }
 
 #[test]
@@ -1923,7 +1867,8 @@ fn existing_crew_validation_follows_language_changes_without_resetting_drafts() 
 }
 
 #[test]
-fn remote_libraries_preserve_local_crew_query_page_size_and_pending_search() {
+fn remote_libraries_preserve_local_crew_query_and_pending_search() {
+    use crate::app_settings::SidebarSelection;
     use crate::surfaces::remote_client::tests as remote;
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     let temp = tempfile::tempdir().unwrap();
@@ -1933,8 +1878,7 @@ fn remote_libraries_preserve_local_crew_query_page_size_and_pending_search() {
     let window = remote::add_window(&mut cx, &store, temp.path(), "saved-local-crew-list");
     window
         .update(&mut cx, |root, window, cx| {
-            root.open_crews(window, cx);
-            root.set_crew_page_size(10, cx);
+            root.select_sidebar_view(SidebarSelection::Crews, window, cx);
             root.crew_surfaces
                 .search
                 .update(cx, |search, cx| search.set_value("local-only-filter", cx));
@@ -1949,7 +1893,9 @@ fn remote_libraries_preserve_local_crew_query_page_size_and_pending_search() {
     cx.run_until_parked();
     fake.queue_result("catalog", Ok(remote::library_catalog(2)));
     window
-        .update(&mut cx, |root, window, cx| root.open_crews(window, cx))
+        .update(&mut cx, |root, window, cx| {
+            root.select_sidebar_view(SidebarSelection::Crews, window, cx)
+        })
         .unwrap();
     cx.run_until_parked();
     let old_search = window
@@ -1964,7 +1910,6 @@ fn remote_libraries_preserve_local_crew_query_page_size_and_pending_search() {
         .unwrap();
     window
         .update(&mut cx, |root, _, cx| {
-            root.set_crew_page_size(50, cx);
             root.set_crew_query("host-coder-1".into(), cx);
             root.load_local_crew_page(cx);
         })
@@ -1978,18 +1923,22 @@ fn remote_libraries_preserve_local_crew_query_page_size_and_pending_search() {
         .unwrap();
     cx.run_until_parked();
     window
-        .read_with(&cx, |root, _| {
-            assert_eq!(root.route, AppRoute::Crews);
+        .read_with(&cx, |root, cx| {
+            assert_eq!(
+                root.front_page_sidebar().read(cx).sidebar_selection(cx),
+                SidebarSelection::Crews
+            );
             assert_eq!(root.crew_surfaces.list.query, "local-only-filter");
             assert_eq!(root.crew_surfaces.list.debounced_query, "local-only-filter");
-            assert_eq!(root.crew_surfaces.list.page_size, 10);
         })
         .unwrap();
     window.update(&mut cx, remote::choose_host).unwrap();
     cx.run_until_parked();
     fake.queue_result("catalog", Ok(remote::library_catalog(2)));
     window
-        .update(&mut cx, |root, window, cx| root.open_crews(window, cx))
+        .update(&mut cx, |root, window, cx| {
+            root.select_sidebar_view(SidebarSelection::Crews, window, cx)
+        })
         .unwrap();
     cx.run_until_parked();
     old_search.update(&mut cx, |search, cx| {

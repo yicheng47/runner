@@ -77,7 +77,7 @@ impl NativeRoot {
             .create
             .take()
             .map(|form| form.return_route)
-            .unwrap_or(AppRoute::Crews);
+            .unwrap_or(AppRoute::Chat);
         self.open_page_route(route, window, cx);
         cx.notify();
     }

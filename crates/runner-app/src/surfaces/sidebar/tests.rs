@@ -326,7 +326,11 @@ fn sidebar_archive_leaves_the_mission_for_the_tab_only_after_success() {
             "mission",
             AppRoute::Mission("other".into()),
         ),
-        (AppRoute::Roles, "mission", AppRoute::Roles),
+        (
+            AppRoute::RoleDetail("role".into()),
+            "mission",
+            AppRoute::RoleDetail("role".into()),
+        ),
         (
             AppRoute::Mission("missing".into()),
             "missing",
@@ -617,11 +621,12 @@ fn remote_role_labels_stay_consistent_in_pinned_project_active_rows_and_headers(
                     .unwrap();
                 window
                     .update(&mut visual, |root, _, cx| {
-                        root.remote_client
-                            .workspace()
-                            .unwrap()
-                            .sidebar
-                            .update(cx, |sidebar, cx| sidebar.toggle_active_only(cx));
+                        root.remote_client.workspace().unwrap().sidebar.update(
+                            cx,
+                            |sidebar, cx| {
+                                sidebar.cycle_sidebar_view(cx);
+                            },
+                        );
                     })
                     .unwrap();
                 visual.run_until_parked();
@@ -632,11 +637,12 @@ fn remote_role_labels_stay_consistent_in_pinned_project_active_rows_and_headers(
                 }
                 window
                     .update(&mut visual, |root, _, cx| {
-                        root.remote_client
-                            .workspace()
-                            .unwrap()
-                            .sidebar
-                            .update(cx, |sidebar, cx| sidebar.toggle_active_only(cx));
+                        root.remote_client.workspace().unwrap().sidebar.update(
+                            cx,
+                            |sidebar, cx| {
+                                sidebar.cycle_sidebar_view(cx);
+                            },
+                        );
                     })
                     .unwrap();
                 visual.run_until_parked();
@@ -826,22 +832,6 @@ fn menu_labels(entries: &[(UiMenuItem, SidebarMenuAction)]) -> Vec<&str> {
 }
 
 #[test]
-fn workspace_new_tab_is_selected_on_the_launcher_page() {
-    assert_eq!(
-        WORKSPACE_ENTRIES,
-        [
-            WorkspaceEntry::NewTab,
-            WorkspaceEntry::Role,
-            WorkspaceEntry::Crew,
-        ]
-    );
-    assert!(WorkspaceEntry::NewTab.selected(&AppRoute::Launcher));
-    assert!(!WorkspaceEntry::NewTab.selected(&AppRoute::Roles));
-    assert!(!WorkspaceEntry::NewTab.selected(&AppRoute::Crews));
-    assert!(!WorkspaceEntry::NewTab.selected(&AppRoute::Settings));
-}
-
-#[test]
 fn shortcut_pills_use_the_platform_primary_modifier_alone() {
     let mut modifiers = gpui::Modifiers {
         control: cfg!(any(windows, target_os = "linux")),
@@ -893,9 +883,13 @@ impl Render for SidebarContentsRenderTest {
                 let tabs = TabSet::from_rows(&sidebar.app_store.read(cx).nodes);
                 sidebar.show_shortcut_pills = show_pills;
                 sidebar.refresh_shortcut_rows(&tabs, cx);
-                if sidebar.settings(cx).sidebar_active_only {
+                let view = sidebar.active_session_view(cx);
+                if view.preset == crate::app_settings::PresetKind::Active {
                     sidebar
-                        .render_active_groups(sidebar.resolved_active_rows_for_tabs(&tabs, cx), cx)
+                        .render_active_groups(
+                            sidebar.resolved_active_projection_for_tabs(&tabs, &view, cx),
+                            cx,
+                        )
                         .into_any_element()
                 } else {
                     let rows = sidebar.resolved_sidebar_rows_for_tabs(&tabs, cx);
@@ -951,7 +945,16 @@ fn tab_shortcut_pills_expand_horizontally_within_sidebar_rows() {
         store.update(&mut cx, |store, cx| {
             store.refresh_sessions(cx);
             store.refresh_nodes(cx).unwrap();
-            store.settings.sidebar_active_only = active_only;
+            store
+                .settings
+                .sidebar
+                .select(crate::app_settings::SidebarSelection::View(
+                    if active_only {
+                        crate::app_settings::PresetKind::Active
+                    } else {
+                        crate::app_settings::PresetKind::Projects
+                    },
+                ));
             store.session_statuses.insert(
                 "chat".into(),
                 AgentStatus {
@@ -1823,14 +1826,6 @@ fn sidebar_scroll_layout_reports_overflow_and_fills_short_lists() {
     assert_eq!(short_chats_height, 100.);
 }
 
-#[test]
-fn creating_routes_highlight_their_workspace_entry() {
-    assert!(WorkspaceEntry::Role.selected(&AppRoute::NewRole));
-    assert!(!WorkspaceEntry::Crew.selected(&AppRoute::NewRole));
-    assert!(WorkspaceEntry::Crew.selected(&AppRoute::NewCrew));
-    assert!(!WorkspaceEntry::Role.selected(&AppRoute::NewCrew));
-}
-
 #[cfg(debug_assertions)]
 #[test]
 fn empty_tab_rename_source_changes_language_while_named_tabs_stay_literal() {
@@ -1920,7 +1915,12 @@ fn active_projection_orders_tabs_and_rolls_up_missions_without_drawers() {
     drop(conn);
     store.update(&mut cx, |store, cx| {
         store.refresh_nodes(cx).unwrap();
-        store.settings.sidebar_active_only = true;
+        store
+            .settings
+            .sidebar
+            .select(crate::app_settings::SidebarSelection::View(
+                crate::app_settings::PresetKind::Active,
+            ));
         let working = AgentStatus {
             lifecycle: Lifecycle::Running,
             observation: runner_core::protocol::status::AgentObservation {
@@ -2207,7 +2207,12 @@ fn active_includes_live_idle_chats_and_missions_and_removes_stopped_selection() 
     store.update(&mut cx, |store, cx| {
         store.refresh_nodes(cx).unwrap();
         store.missions = store.client.mission_list_summary_impl(None).unwrap();
-        store.settings.sidebar_active_only = true;
+        store
+            .settings
+            .sidebar
+            .select(crate::app_settings::SidebarSelection::View(
+                crate::app_settings::PresetKind::Active,
+            ));
         store.sessions = ["idle", "unknown", "stopped", "unread", "member"]
             .into_iter()
             .map(|id| {
@@ -2683,7 +2688,12 @@ fn active_shortcut_and_row_click_focus_the_split_pane_needing_attention() {
     store.update(&mut cx, |store, cx| {
         store.refresh_sessions(cx);
         store.refresh_nodes(cx).unwrap();
-        store.settings.sidebar_active_only = true;
+        store
+            .settings
+            .sidebar
+            .select(crate::app_settings::SidebarSelection::View(
+                crate::app_settings::PresetKind::Active,
+            ));
         for (id, unread_since) in [("first", None), ("second", Some(1))] {
             store.session_statuses.insert(
                 id.into(),
@@ -2710,7 +2720,7 @@ fn active_shortcut_and_row_click_focus_the_split_pane_needing_attention() {
             cx,
         );
         root.closing = true;
-        root.route = AppRoute::Roles;
+        root.route = AppRoute::RoleDetail("role".into());
         root.root_focus.focus(window, cx);
         root
     });
@@ -2737,7 +2747,7 @@ fn active_shortcut_and_row_click_focus_the_split_pane_needing_attention() {
     })
     .unwrap();
     host.update(&mut visual, |root, _, _| {
-        root.route = AppRoute::Roles;
+        root.route = AppRoute::RoleDetail("role".into());
         root.tabs.active_mut().unwrap().focus_session("first");
     })
     .unwrap();
@@ -2774,7 +2784,14 @@ impl Render for ActiveListRenderTest {
                 let tabs = TabSet::from_rows(&sidebar.app_store.read(cx).nodes);
                 sidebar.show_shortcut_pills = true;
                 sidebar.refresh_shortcut_rows(&tabs, cx);
-                sidebar.render_active_groups(sidebar.resolved_active_rows_for_tabs(&tabs, cx), cx)
+                let view = sidebar
+                    .settings(cx)
+                    .sidebar
+                    .view(crate::app_settings::PresetKind::Active);
+                sidebar.render_active_groups(
+                    sidebar.resolved_active_projection_for_tabs(&tabs, &view, cx),
+                    cx,
+                )
             }))
             .child(
                 div()
@@ -2818,7 +2835,12 @@ fn active_rename_edits_only_the_title_and_preserves_enter_escape_and_blur() {
         store.update(&mut cx, |store, cx| {
             store.refresh_sessions(cx);
             store.refresh_nodes(cx).unwrap();
-            store.settings.sidebar_active_only = true;
+            store
+                .settings
+                .sidebar
+                .select(crate::app_settings::SidebarSelection::View(
+                    crate::app_settings::PresetKind::Active,
+                ));
             store.session_statuses.insert(
                 "chat".into(),
                 AgentStatus {
@@ -2945,7 +2967,12 @@ fn active_split_rename_stays_on_its_tab_row_across_status_changes() {
     store.update(&mut cx, |store, cx| {
         store.refresh_sessions(cx);
         store.refresh_nodes(cx).unwrap();
-        store.settings.sidebar_active_only = true;
+        store
+            .settings
+            .sidebar
+            .select(crate::app_settings::SidebarSelection::View(
+                crate::app_settings::PresetKind::Active,
+            ));
         for (id, since) in [("chat", 1), ("terminal", 1), ("other-chat", 2)] {
             store.session_statuses.insert(
                 id.into(),
@@ -3065,7 +3092,12 @@ fn active_render_handles_256_eligible_rows_and_numbers_only_the_first_nine() {
     drop(conn);
     store.update(&mut cx, |store, cx| {
         store.refresh_nodes(cx).unwrap();
-        store.settings.sidebar_active_only = true;
+        store
+            .settings
+            .sidebar
+            .select(crate::app_settings::SidebarSelection::View(
+                crate::app_settings::PresetKind::Active,
+            ));
         store.sessions = (0..256)
             .map(|index| {
                 direct_session(&format!("chat-{index:03}"), "codex", SessionStatus::Stopped)
@@ -3142,7 +3174,12 @@ fn active_group_collapse_hides_rows_and_skips_their_shortcuts() {
     drop(conn);
     store.update(&mut cx, |store, cx| {
         store.refresh_nodes(cx).unwrap();
-        store.settings.sidebar_active_only = true;
+        store
+            .settings
+            .sidebar
+            .select(crate::app_settings::SidebarSelection::View(
+                crate::app_settings::PresetKind::Active,
+            ));
         store.sessions = vec![
             direct_session("chat", "codex", SessionStatus::Stopped),
             direct_session("terminal", "shell", SessionStatus::Running),
@@ -3239,7 +3276,12 @@ fn active_lists_unselected_idle_shells_until_they_exit() {
     drop(conn);
     store.update(&mut cx, |store, cx| {
         store.refresh_nodes(cx).unwrap();
-        store.settings.sidebar_active_only = true;
+        store
+            .settings
+            .sidebar
+            .select(crate::app_settings::SidebarSelection::View(
+                crate::app_settings::PresetKind::Active,
+            ));
         store.sessions = vec![
             direct_session("chat", "codex", SessionStatus::Stopped),
             direct_session("terminal", "shell", SessionStatus::Running),
@@ -3639,7 +3681,12 @@ fn switch_sidebar_view_expands_persists_and_refreshes_local_number_rows() {
             assert!(!root.front_page_sidebar_collapsed());
             assert!(!root.sidebar_preview.open && !root.sidebar_preview.peeking);
             let sidebar = root.front_page_sidebar().read(cx);
-            assert_eq!(sidebar.active_only(cx), active);
+            let expected_selection = crate::app_settings::SidebarSelection::View(if active {
+                crate::app_settings::PresetKind::Active
+            } else {
+                crate::app_settings::PresetKind::Projects
+            });
+            assert_eq!(sidebar.sidebar_selection(cx), expected_selection);
             assert!(sidebar.dragged_id.is_none());
             let expected = if active {
                 [&rows[1].id, &rows[0].id]
@@ -3657,7 +3704,14 @@ fn switch_sidebar_view_expands_persists_and_refreshes_local_number_rows() {
         })
         .unwrap();
         let saved = AppSettings::load(&temp.path().join("settings.json")).unwrap();
-        assert_eq!(saved.sidebar_active_only, active);
+        assert_eq!(
+            saved.sidebar.current,
+            crate::app_settings::SidebarSelection::View(if active {
+                crate::app_settings::PresetKind::Active
+            } else {
+                crate::app_settings::PresetKind::Projects
+            })
+        );
         assert!(!saved.sidebar_collapsed);
     }
 }
@@ -3690,11 +3744,16 @@ fn switch_sidebar_view_expands_only_the_remote_computer_and_syncs_number_rows() 
     cx.run_until_parked();
     let local = store.read_with(&cx, |store, _| {
         (
-            store.settings.sidebar_active_only,
+            store.settings.sidebar.current,
             store.settings.sidebar_collapsed,
         )
     });
     for active in [true, false] {
+        let expected_selection = crate::app_settings::SidebarSelection::View(if active {
+            crate::app_settings::PresetKind::Active
+        } else {
+            crate::app_settings::PresetKind::Projects
+        });
         host.update(&mut cx, |root, window, cx| {
             root.set_sidebar_collapsed(true, true, cx);
             root.front_page_sidebar().update(cx, |sidebar, _| {
@@ -3703,7 +3762,7 @@ fn switch_sidebar_view_expands_only_the_remote_computer_and_syncs_number_rows() 
             root.switch_sidebar_view(&crate::SwitchSidebarView, window, cx);
             assert!(!root.front_page_sidebar_collapsed());
             let sidebar = root.front_page_sidebar().read(cx);
-            assert_eq!(sidebar.active_only(cx), active);
+            assert_eq!(sidebar.sidebar_selection(cx), expected_selection);
             assert!(sidebar.dragged_id.is_none());
             assert_eq!(
                 sidebar.tab_index_by_node.contains_key("stopped-tab"),
@@ -3714,7 +3773,7 @@ fn switch_sidebar_view_expands_only_the_remote_computer_and_syncs_number_rows() 
         .unwrap();
         assert_eq!(
             store.read_with(&cx, |store, _| (
-                store.settings.sidebar_active_only,
+                store.settings.sidebar.current,
                 store.settings.sidebar_collapsed
             )),
             local
@@ -3723,8 +3782,8 @@ fn switch_sidebar_view_expands_only_the_remote_computer_and_syncs_number_rows() 
             AppSettings::load(&temp.path().join("settings.json"))
                 .unwrap()
                 .remote_sidebars["host"]
-                .active_only,
-            active
+                .current,
+            expected_selection
         );
     }
 }
@@ -4312,4 +4371,1636 @@ fn remote_project_drag_shows_header_drop_indicator_and_reorders_projects() {
             ]
         }))
     );
+}
+
+#[test]
+fn views_first_projection_enforces_pinned_section_status_guardrail_links_and_shortcuts() {
+    use crate::app_settings::{PresetKind, SidebarSelection, StatusFlags};
+    use runner_core::protocol::status::{
+        AgentObservation, AgentStatus, HumanInteraction, Lifecycle, WaitReason,
+    };
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (pool, store) = seeded_store(&mut cx, temp.path());
+    let project = store
+        .read_with(&cx, |store, _| {
+            store
+                .client
+                .project_create("Alpha".into(), "/tmp/1330-alpha".into())
+        })
+        .unwrap();
+    let conn = pool.get().unwrap();
+    let project_node = runner_daemon::repo::node::list(&conn)
+        .unwrap()
+        .into_iter()
+        .find(|node| node.ref_id.as_deref() == Some(project.id.as_str()))
+        .unwrap();
+    conn.execute_batch(&format!(
+        "INSERT INTO sessions(id, title, cwd, status, agent_runtime, agent_command, project_id) VALUES
+         ('pin-live', 'Pinned Live', '/tmp/1330-alpha', 'running', 'codex', 'codex', '{pid}'),
+         ('pin-stop', 'Pinned Stop', '/tmp/1330-alpha', 'stopped', 'codex', 'codex', '{pid}'),
+         ('run-idle', 'Running Idle', '/tmp/1330-alpha', 'running', 'codex', 'codex', '{pid}'),
+         ('stop-unread', 'Stopped Unread', '/tmp/1330-alpha', 'stopped', 'codex', 'codex', NULL),
+         ('stop-err', 'Stopped Error', '/tmp/1330-alpha', 'stopped', 'codex', 'codex', NULL),
+         ('run-approve', 'Needs Approval', '/tmp/1330-alpha', 'running', 'codex', 'codex', NULL),
+         ('stop-plain', 'Stopped Plain', '/tmp/1330-alpha', 'stopped', 'codex', 'codex', NULL),
+         ('term-live', 'Live Term', '/tmp/1330-alpha', 'running', 'shell', 'shell', NULL);",
+        pid = project.id
+    ))
+    .unwrap();
+    let make_tab = |sid: &str, parent: Option<&str>, pos: i64| {
+        let layout = PaneLayout::single(Some(sid), &[sid.into()]);
+        runner_daemon::repo::node::create_tab(&conn, parent, sid, pos, &layout.serialize().unwrap())
+            .unwrap()
+    };
+    let pin_live = make_tab("pin-live", Some(&project_node.id), 0);
+    let pin_stop = make_tab("pin-stop", Some(&project_node.id), 1);
+    let run_idle = make_tab("run-idle", Some(&project_node.id), 2);
+    let stop_unread = make_tab("stop-unread", None, 0);
+    let stop_err = make_tab("stop-err", None, 1);
+    let run_approve = make_tab("run-approve", None, 2);
+    let stop_plain = make_tab("stop-plain", None, 3);
+    let term_live = make_tab("term-live", None, 4);
+    runner_daemon::repo::node::set_pinned(&conn, &pin_live.id, true).unwrap();
+    runner_daemon::repo::node::set_pinned(&conn, &pin_stop.id, true).unwrap();
+
+    // Link a stopped mission to the pinned live chat so #748 grouping is tested under PINNED.
+    conn.execute_batch(&format!(
+        "INSERT INTO crews (id, name, created_at, updated_at)
+         VALUES ('crew-1330', 'Crew', '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z');
+         INSERT INTO missions (id, crew_id, project_id, title, status, started_at)
+         VALUES ('mission-1330', 'crew-1330', '{}', 'Linked Mission', 'completed', '2026-12-02T00:00:00Z');",
+        project.id
+    ))
+    .unwrap();
+    let mission_node = runner_daemon::repo::node::ensure_mission_node(
+        &conn,
+        "mission-1330",
+        Some(&project_node.id),
+    )
+    .unwrap();
+    drop(conn);
+
+    store.update(&mut cx, |store, cx| {
+        store
+            .client
+            .mission_link(runner_core::protocol::MissionLinkInput {
+                mission_id: "mission-1330".into(),
+                session_id: "pin-live".into(),
+                no_report: false,
+                caller_session_id: None,
+            })
+            .unwrap();
+        store.projects = store.client.project_list().unwrap();
+        store.refresh_sessions(cx);
+        store.refresh_nodes(cx).unwrap();
+        store.missions = store.client.mission_list_summary_impl(None).unwrap();
+        store.session_statuses.insert(
+            "pin-live".into(),
+            AgentStatus {
+                lifecycle: Lifecycle::Running,
+                ..Default::default()
+            },
+        );
+        store.session_statuses.insert(
+            "run-idle".into(),
+            AgentStatus {
+                lifecycle: Lifecycle::Running,
+                ..Default::default()
+            },
+        );
+        store.session_statuses.insert(
+            "stop-unread".into(),
+            AgentStatus {
+                lifecycle: Lifecycle::Stopped,
+                unread_since: Some(1),
+                ..Default::default()
+            },
+        );
+        store.session_statuses.insert(
+            "stop-err".into(),
+            AgentStatus {
+                lifecycle: Lifecycle::Error,
+                error_since: Some(1),
+                ..Default::default()
+            },
+        );
+        store.session_statuses.insert(
+            "run-approve".into(),
+            AgentStatus {
+                lifecycle: Lifecycle::Running,
+                observation: AgentObservation {
+                    interactions: vec![HumanInteraction {
+                        id: "ask".into(),
+                        reason: WaitReason::Approval,
+                        owners: Vec::new(),
+                        since: 1,
+                    }],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+    });
+
+    let sidebar = cx.new(|cx| Sidebar::new(WeakEntity::new_invalid(), store.clone(), None, cx));
+    let tabs = store.read_with(&cx, |store, _| TabSet::from_rows(&store.nodes));
+
+    // 1. Active with Pinned section ON (default): pinned rows (running + stopped + linked mission)
+    // live only under PINNED with zero duplication below.
+    let active_on = store.read_with(&cx, |store, _| {
+        store.settings.sidebar.view(PresetKind::Active)
+    });
+    let proj = sidebar.read_with(&cx, |s, cx| {
+        s.resolved_active_projection_for_tabs(&tabs, &active_on, cx)
+    });
+    let pinned_ids: Vec<&str> = proj
+        .pinned
+        .iter()
+        .map(|row| row.source.node().id.as_str())
+        .collect();
+    let active_ids: Vec<&str> = proj
+        .rows
+        .iter()
+        .map(|row| row.source.node().id.as_str())
+        .collect();
+    assert!(pinned_ids.contains(&pin_live.id.as_str()));
+    assert!(pinned_ids.contains(&pin_stop.id.as_str()));
+    assert!(
+        pinned_ids.contains(&mission_node.id.as_str()),
+        "linked mission stays with its pinned chat under PINNED"
+    );
+    for id in &pinned_ids {
+        assert!(
+            !active_ids.contains(id),
+            "pinned row {id} must not repeat in AGENTS/TERMINALS"
+        );
+    }
+    assert!(active_ids.contains(&run_idle.id.as_str()));
+    assert!(active_ids.contains(&stop_unread.id.as_str()));
+    assert!(active_ids.contains(&stop_err.id.as_str()));
+    assert!(active_ids.contains(&run_approve.id.as_str()));
+    assert!(active_ids.contains(&term_live.id.as_str()));
+    assert!(!active_ids.contains(&stop_plain.id.as_str()));
+
+    // 2. Active with Pinned section OFF: no pinned section, running pinned chat + linked mission
+    // move into AGENTS, stopped pinned chat is hidden when Stopped is off.
+    let mut active_off = active_on.clone();
+    active_off.pinned_section = false;
+    let proj_off = sidebar.read_with(&cx, |s, cx| {
+        s.resolved_active_projection_for_tabs(&tabs, &active_off, cx)
+    });
+    assert!(proj_off.pinned.is_empty());
+    let off_ids: Vec<&str> = proj_off
+        .rows
+        .iter()
+        .map(|row| row.source.node().id.as_str())
+        .collect();
+    assert!(off_ids.contains(&pin_live.id.as_str()));
+    assert!(off_ids.contains(&mission_node.id.as_str()));
+    assert!(!off_ids.contains(&pin_stop.id.as_str()));
+
+    // 3. Attention guardrail: errors and pending approvals stay visible under EVERY Status setting,
+    // including all-unchecked, in both Projects and Active.
+    for running in [false, true] {
+        for attention in [false, true] {
+            for stopped in [false, true] {
+                let mut view = active_off.clone();
+                view.statuses = StatusFlags {
+                    running,
+                    attention,
+                    stopped,
+                };
+                let active_res = sidebar.read_with(&cx, |s, cx| {
+                    s.resolved_active_projection_for_tabs(&tabs, &view, cx)
+                });
+                let ids: Vec<&str> = active_res
+                    .rows
+                    .iter()
+                    .map(|r| r.source.node().id.as_str())
+                    .collect();
+                assert!(
+                    ids.contains(&stop_err.id.as_str()),
+                    "Active must keep error under {:?}",
+                    view.statuses
+                );
+                assert!(
+                    ids.contains(&run_approve.id.as_str()),
+                    "Active must keep pending approval under {:?}",
+                    view.statuses
+                );
+
+                let mut proj_view = store.read_with(&cx, |store, _| {
+                    store.settings.sidebar.view(PresetKind::Projects)
+                });
+                proj_view.pinned_section = false;
+                proj_view.statuses = view.statuses;
+                let proj_rows = sidebar.read_with(&cx, |s, cx| {
+                    s.projected_projects_rows_for_tabs(&tabs, &proj_view, cx)
+                });
+                let proj_ids: Vec<&str> = proj_rows.iter().map(|r| r.node().id.as_str()).collect();
+                assert!(
+                    proj_ids.contains(&stop_err.id.as_str()),
+                    "Projects must keep error under {:?}",
+                    view.statuses
+                );
+                assert!(
+                    proj_ids.contains(&run_approve.id.as_str()),
+                    "Projects must keep pending approval under {:?}",
+                    view.statuses
+                );
+            }
+        }
+    }
+
+    // 4. Stopped pinned rows dim in Active's PINNED section, and ⌘1–⌘9 follow visible order
+    // (including keeping last_view's order with no pills while in Crews or Roles).
+    store.update(&mut cx, |store, _| {
+        store
+            .settings
+            .sidebar
+            .select(SidebarSelection::View(PresetKind::Active));
+    });
+    let host = cx.add_window(|_, _| SidebarContentsRenderTest {
+        sidebar: sidebar.clone(),
+        show_pills: true,
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(240.), px(720.)));
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("ACTIVE_GROUP_TOGGLE pinned").is_some());
+    assert!(visual.debug_bounds("ACTIVE_GROUP_TOGGLE agents").is_some());
+    assert!(visual
+        .debug_bounds("ACTIVE_GROUP_TOGGLE terminals")
+        .is_some());
+    // Stopped pinned row rendered with theme::faint() text color.
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    visual.refresh().unwrap();
+    let pin_stop_selector: &'static str =
+        Box::leak(format!("SIDEBAR_ROW active-{}", pin_stop.id).into_boxed_str());
+    assert!(visual.debug_bounds(pin_stop_selector).is_some());
+    assert_eq!(
+        crate::theme_snapshot::recorded_text("SIDEBAR_STOPPED_PINNED_ROW"),
+        Some(theme::faint())
+    );
+    let active_order: Vec<String> = sidebar.read_with(&visual, |s, _| {
+        s.numbered_shortcut_rows
+            .iter()
+            .map(|r| r.node_id.clone())
+            .collect()
+    });
+    assert_eq!(active_order[0], pin_live.id);
+    assert_eq!(active_order[1], mission_node.id);
+    assert_eq!(active_order[2], pin_stop.id);
+
+    // Switching to Crews keeps Active's shortcut numbering and hides pills.
+    store.update(&mut visual, |store, _| {
+        store.settings.sidebar.select(SidebarSelection::Crews);
+    });
+    sidebar.update(&mut visual, |s, cx| {
+        s.refresh_shortcut_rows(&tabs, cx);
+        let order: Vec<String> = s
+            .numbered_shortcut_rows
+            .iter()
+            .map(|r| r.node_id.clone())
+            .collect();
+        assert_eq!(order, active_order);
+        assert!(s.visible_tab_shortcut(Some(1), cx).is_none());
+    });
+}
+
+#[test]
+fn cmd_period_cycles_enabled_views_in_configured_order_and_returns_from_team_views() {
+    use crate::app_settings::{PresetKind, SidebarSelection};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    store.update(&mut cx, |store, _| {
+        store.settings.sidebar.move_view(PresetKind::Active, 0);
+        store
+            .settings
+            .sidebar
+            .select(SidebarSelection::View(PresetKind::Active));
+    });
+    let host = crate::surfaces::remote_client::tests::add_window(
+        &mut cx,
+        &store,
+        temp.path(),
+        "cycle-order",
+    );
+    host.update(&mut cx, |root, window, cx| {
+        // Configured order is [Active, Projects].
+        root.switch_sidebar_view(&crate::SwitchSidebarView, window, cx);
+        assert_eq!(
+            root.front_page_sidebar().read(cx).sidebar_selection(cx),
+            SidebarSelection::View(PresetKind::Projects)
+        );
+        root.switch_sidebar_view(&crate::SwitchSidebarView, window, cx);
+        assert_eq!(
+            root.front_page_sidebar().read(cx).sidebar_selection(cx),
+            SidebarSelection::View(PresetKind::Active)
+        );
+        // Enter Crews; ⌘. returns to last_view (Active).
+        root.select_sidebar_view(SidebarSelection::Crews, window, cx);
+        assert_eq!(
+            root.front_page_sidebar().read(cx).sidebar_selection(cx),
+            SidebarSelection::Crews
+        );
+        root.switch_sidebar_view(&crate::SwitchSidebarView, window, cx);
+        assert_eq!(
+            root.front_page_sidebar().read(cx).sidebar_selection(cx),
+            SidebarSelection::View(PresetKind::Active)
+        );
+        // Disable Projects: ⌘. stays on Active (the only enabled view).
+        root.update_app_settings(cx, true, |settings| {
+            settings.sidebar.set_enabled(PresetKind::Projects, false)
+        });
+        root.switch_sidebar_view(&crate::SwitchSidebarView, window, cx);
+        assert_eq!(
+            root.front_page_sidebar().read(cx).sidebar_selection(cx),
+            SidebarSelection::View(PresetKind::Active)
+        );
+    })
+    .unwrap();
+}
+
+#[test]
+fn crashed_plain_terminal_and_mixed_tab_shell_respect_guardrail_and_dismissal() {
+    use crate::app_settings::{PresetKind, SidebarView, StatusFlags};
+    use crate::surfaces::sidebar::logic::{AttentionState, SidebarActivationTarget};
+    use runner_core::protocol::status::{AgentStatus, HumanInteraction, Lifecycle, WaitReason};
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (pool, store) = seeded_store(&mut cx, temp.path());
+    let conn = pool.get().unwrap();
+    conn.execute_batch(
+        "INSERT INTO sessions (id, status, agent_runtime, agent_command, title, started_at)
+         VALUES ('plain-shell', 'crashed', 'shell', 'zsh', 'Plain shell', '2026-10-15T00:00:00Z'),
+                ('mixed-chat', 'running', 'codex', 'codex', 'Mixed chat', '2026-10-15T00:01:00Z'),
+                ('mixed-shell', 'crashed', 'shell', 'zsh', 'Mixed shell', '2026-10-15T00:01:00Z');",
+    )
+    .unwrap();
+    let plain_tab = runner_daemon::repo::node::create_tab(
+        &conn,
+        None,
+        "Plain shell",
+        0,
+        &PaneLayout::single(Some("plain-shell"), &["plain-shell".into()])
+            .serialize()
+            .unwrap(),
+    )
+    .unwrap();
+    let mut mixed_layout = PaneLayout::single(Some("mixed-chat"), &["mixed-chat".into()]);
+    let right = mixed_layout
+        .split("p1", runner_app::pane_layout::SplitOrientation::Row)
+        .unwrap();
+    mixed_layout.assign_session(&right, "mixed-shell").unwrap();
+    let mixed_tab = runner_daemon::repo::node::create_tab(
+        &conn,
+        None,
+        "Mixed tab",
+        1,
+        &mixed_layout.serialize().unwrap(),
+    )
+    .unwrap();
+    drop(conn);
+
+    store.update(&mut cx, |store, cx| {
+        store.refresh(StoreRefreshKind::All, cx);
+    });
+    cx.run_until_parked();
+    store.update(&mut cx, |store, _| {
+        for id in ["plain-shell", "mixed-shell"] {
+            store.session_statuses.insert(
+                id.into(),
+                AgentStatus {
+                    lifecycle: Lifecycle::Error,
+                    error_since: Some(10),
+                    ..Default::default()
+                },
+            );
+        }
+        // Give the sibling agent pane an active approval wait (lower priority than Error)
+        // so we prove the crashed baseline shell wins both priority and activation target.
+        let mut chat_status = AgentStatus {
+            lifecycle: Lifecycle::Running,
+            ..Default::default()
+        };
+        chat_status.observation.interactions.push(HumanInteraction {
+            id: "wait-1".into(),
+            reason: WaitReason::Approval,
+            owners: vec![],
+            since: 5,
+        });
+        store
+            .session_statuses
+            .insert("mixed-chat".into(), chat_status);
+    });
+
+    let tabs = store.read_with(&cx, |store, _| TabSet::from_rows(&store.nodes));
+    let nodes = store.read_with(&cx, |store, _| store.nodes.clone());
+    let sidebar =
+        cx.new(|cx| Sidebar::new(gpui::WeakEntity::new_invalid(), store.clone(), None, cx));
+
+    let projects_none = SidebarView {
+        preset: PresetKind::Projects,
+        enabled: true,
+        pinned_section: false,
+        statuses: StatusFlags {
+            running: false,
+            attention: false,
+            stopped: false,
+        },
+        hosts: Default::default(),
+    };
+    let active_none = SidebarView {
+        preset: PresetKind::Active,
+        enabled: true,
+        pinned_section: false,
+        statuses: StatusFlags {
+            running: false,
+            attention: false,
+            stopped: false,
+        },
+        hosts: Default::default(),
+    };
+
+    // Unacknowledged baseline shell crash stays visible in Projects and Active,
+    // yields Error priority over a sibling NeedsYou pane, and targets the crashed shell.
+    sidebar.read_with(&cx, |sidebar, cx| {
+        let proj_rows = sidebar.projected_projects_rows_for_tabs(&tabs, &projects_none, cx);
+        let plain_row = proj_rows
+            .iter()
+            .find(|row| row.node().id == plain_tab.id)
+            .expect("crashed plain terminal must stay visible under empty Status in Projects");
+        let mixed_row = proj_rows
+            .iter()
+            .find(|row| row.node().id == mixed_tab.id)
+            .expect(
+                "mixed tab with crashed shell must stay visible under empty Status in Projects",
+            );
+        if let SidebarRow::Tab {
+            members, attention, ..
+        } = plain_row
+        {
+            assert_eq!(*attention, AttentionState::Error);
+            let rollup = sidebar.tab_status_rollup(members, cx);
+            assert_eq!(rollup.priority_value(), 5);
+            assert_eq!(rollup.target(), Some("plain-shell"));
+        } else {
+            panic!("expected plain tab row");
+        }
+        if let SidebarRow::Tab {
+            members, attention, ..
+        } = mixed_row
+        {
+            assert_eq!(
+                *attention,
+                AttentionState::Error,
+                "crashed baseline shell must outrank sibling approval wait in Projects"
+            );
+            let rollup = sidebar.tab_status_rollup(members, cx);
+            assert_eq!(rollup.priority_value(), 5);
+            assert_eq!(rollup.target(), Some("mixed-shell"));
+        } else {
+            panic!("expected mixed tab row");
+        }
+
+        let active_proj = sidebar.resolved_active_projection_for_tabs(&tabs, &active_none, cx);
+        let active_plain = active_proj
+            .rows
+            .iter()
+            .find(|row| row.source.node().id == plain_tab.id)
+            .expect("crashed plain terminal must stay visible under empty Status in Active");
+        assert_eq!(
+            active_plain.shortcut_row(&nodes).target,
+            SidebarActivationTarget::Tab {
+                tab_id: plain_tab.id.clone(),
+                session_id: "plain-shell".into(),
+            }
+        );
+        let active_mixed = active_proj
+            .rows
+            .iter()
+            .find(|row| row.source.node().id == mixed_tab.id)
+            .expect("mixed tab with crashed shell must stay visible under empty Status in Active");
+        assert_eq!(
+            active_mixed.shortcut_row(&nodes).target,
+            SidebarActivationTarget::Tab {
+                tab_id: mixed_tab.id.clone(),
+                session_id: "mixed-shell".into(),
+            },
+            "Active activation target must pick the higher-priority crashed shell pane"
+        );
+    });
+
+    // Dismissing the shell errors hides the plain terminal and hands the mixed tab back to
+    // the sibling approval wait; clearing that approval hides the mixed tab too.
+    store.update(&mut cx, |store, _| {
+        store
+            .session_statuses
+            .get_mut("plain-shell")
+            .unwrap()
+            .error_since = None;
+        store
+            .session_statuses
+            .get_mut("mixed-shell")
+            .unwrap()
+            .error_since = None;
+    });
+    sidebar.read_with(&cx, |sidebar, cx| {
+        let proj_rows = sidebar.projected_projects_rows_for_tabs(&tabs, &projects_none, cx);
+        assert!(
+            !proj_rows.iter().any(|row| row.node().id == plain_tab.id),
+            "dismissed plain terminal error must hide when Stopped is off"
+        );
+        let mixed_row = proj_rows
+            .iter()
+            .find(|row| row.node().id == mixed_tab.id)
+            .expect("mixed tab still awaits approval on sibling agent pane");
+        if let SidebarRow::Tab {
+            members, attention, ..
+        } = mixed_row
+        {
+            assert_eq!(*attention, AttentionState::NeedsYou);
+            assert_eq!(
+                sidebar.tab_status_rollup(members, cx).target(),
+                Some("mixed-chat")
+            );
+        }
+        let active_proj = sidebar.resolved_active_projection_for_tabs(&tabs, &active_none, cx);
+        assert!(!active_proj
+            .rows
+            .iter()
+            .any(|row| row.source.node().id == plain_tab.id));
+        let active_mixed = active_proj
+            .rows
+            .iter()
+            .find(|row| row.source.node().id == mixed_tab.id)
+            .unwrap();
+        assert_eq!(
+            active_mixed.shortcut_row(&nodes).target,
+            SidebarActivationTarget::Tab {
+                tab_id: mixed_tab.id.clone(),
+                session_id: "mixed-chat".into(),
+            }
+        );
+    });
+
+    // Clearing the remaining approval and stopping the chat hides both rows cleanly.
+    store.update(&mut cx, |store, _| {
+        store
+            .session_statuses
+            .get_mut("mixed-chat")
+            .unwrap()
+            .observation
+            .interactions
+            .clear();
+        store
+            .sessions
+            .iter_mut()
+            .find(|s| s.session_id == "mixed-chat")
+            .unwrap()
+            .status = SessionStatus::Stopped;
+    });
+    sidebar.read_with(&cx, |sidebar, cx| {
+        assert!(sidebar
+            .projected_projects_rows_for_tabs(&tabs, &projects_none, cx)
+            .is_empty());
+        assert!(sidebar
+            .resolved_active_projection_for_tabs(&tabs, &active_none, cx)
+            .rows
+            .is_empty());
+    });
+}
+
+#[test]
+fn projects_drag_with_pinned_section_off_and_status_filter_preserves_pins_and_hidden_slots() {
+    use crate::app_settings::{PresetKind, StatusFlags};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+
+    let proj_dir = temp.path().join("proj-b");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let proj = runner_daemon::ops::project::project_create(
+        &core,
+        "Proj B".into(),
+        proj_dir.to_string_lossy().into_owned(),
+    )
+    .unwrap();
+
+    let conn = core.db.get().unwrap();
+    let proj_node = runner_daemon::repo::node::list(&conn)
+        .unwrap()
+        .into_iter()
+        .find(|n| n.ref_id.as_deref() == Some(proj.id.as_str()))
+        .unwrap();
+    let p1_pinned_at = "2026-10-01T00:00:01Z";
+    let p2_pinned_at = "2026-10-01T00:00:02Z";
+    conn.execute_batch(&format!(
+        "INSERT INTO sessions (id, status, agent_runtime, agent_command, title, started_at, pinned_at)
+         VALUES ('s-a', 'running', 'codex', 'codex', 'A', '2026-10-15T00:00:00Z', NULL),
+                ('s-b', 'stopped', 'codex', 'codex', 'B', '2026-10-15T00:01:00Z', NULL),
+                ('s-c', 'running', 'codex', 'codex', 'C', '2026-10-15T00:02:00Z', NULL),
+                ('s-d', 'running', 'codex', 'codex', 'D', '2026-10-15T00:03:00Z', NULL),
+                ('s-p1', 'running', 'codex', 'codex', 'P1', '2026-10-15T00:04:00Z', '{p1_pinned_at}'),
+                ('s-p2', 'running', 'codex', 'codex', 'P2', '2026-10-15T00:05:00Z', '{p2_pinned_at}'),
+                ('s-in-proj', 'running', 'codex', 'codex', 'InProj', '2026-10-15T00:06:00Z', NULL);"
+    ))
+    .unwrap();
+    let mk_tab = |id: &str, name: &str, parent: Option<&str>, pos: i64| {
+        runner_daemon::repo::node::create_tab(
+            &conn,
+            parent,
+            name,
+            pos,
+            &PaneLayout::single(Some(id), &[id.into()])
+                .serialize()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let a = mk_tab("s-a", "A", None, 0);
+    let b = mk_tab("s-b", "B", None, 1);
+    let c = mk_tab("s-c", "C", None, 2);
+    let d = mk_tab("s-d", "D", None, 3);
+    let p1 = mk_tab("s-p1", "P1", None, 4);
+    let p2 = mk_tab("s-p2", "P2", None, 5);
+    let in_proj = mk_tab("s-in-proj", "InProj", Some(&proj_node.id), 0);
+    runner_daemon::repo::node::set_pinned(&conn, &p1.id, true).unwrap();
+    runner_daemon::repo::node::set_pinned(&conn, &p2.id, true).unwrap();
+    drop(conn);
+
+    let read_pinned_at = |session_id: &str| -> Option<String> {
+        let conn = core.db.get().unwrap();
+        conn.query_row(
+            "SELECT pinned_at FROM sessions WHERE id = ?1",
+            [session_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+
+    store.update(&mut cx, |store, cx| {
+        store.refresh(StoreRefreshKind::All, cx);
+        // Hide Stopped so B is hidden, and turn Pinned section off so P1/P2 sit in RECENTS.
+        store.update_settings(
+            |settings| {
+                let projects = settings.sidebar.view_mut(PresetKind::Projects).unwrap();
+                projects.pinned_section = false;
+                projects.statuses = StatusFlags {
+                    running: true,
+                    attention: true,
+                    stopped: false,
+                };
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    let host = crate::surfaces::remote_client::tests::add_window(
+        &mut cx,
+        &store,
+        temp.path(),
+        "drag-filtered-unpinned-section",
+    );
+    let sidebar = host.read_with(&cx, |root, _| root.sidebar.clone()).unwrap();
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+
+    // Visible RECENTS order with Pinned section off: pinned first [p1, p2], then unpinned [a, c, d].
+    let visible = vec![
+        p1.id.clone(),
+        p2.id.clone(),
+        a.id.clone(),
+        c.id.clone(),
+        d.id.clone(),
+    ];
+
+    // 1. Visible no-op drop across a hidden sibling: dropping A immediately before C must NOT
+    //    shift hidden B out of slot 1 and must NOT touch any pin metadata.
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.start_sidebar_drag(a.id.clone(), cx);
+            sidebar.update_row_drop_target(
+                &a.id,
+                DropKind::Leaf,
+                None,
+                &visible,
+                &c.id,
+                false,
+                format!("leaf:{}:false", c.id),
+                None,
+                cx,
+            );
+            assert!(sidebar.drop_target.is_some());
+            sidebar.commit_sidebar_drop(&a.id, window, cx);
+        });
+    });
+    visual.run_until_parked();
+
+    let unpinned_root_ids = || -> Vec<String> {
+        let mut leaves: Vec<_> = runner_daemon::repo::node::list(&core.db.get().unwrap())
+            .unwrap()
+            .into_iter()
+            .filter(|n| {
+                n.node_type == NodeType::Tab && n.parent_id.is_none() && n.pinned_position.is_none()
+            })
+            .collect();
+        leaves.sort_by_key(|n| n.position);
+        leaves.into_iter().map(|n| n.id).collect()
+    };
+    assert_eq!(
+        unpinned_root_ids(),
+        vec![a.id.clone(), b.id.clone(), c.id.clone(), d.id.clone()],
+        "visible no-op drop before C must preserve [A, hidden B, C, D]"
+    );
+
+    // 2. Filtered unpinned reorder: drag D ahead of C while B is hidden -> [A, B, D, C].
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.start_sidebar_drag(d.id.clone(), cx);
+            sidebar.update_row_drop_target(
+                &d.id,
+                DropKind::Leaf,
+                None,
+                &visible,
+                &c.id,
+                false,
+                format!("leaf:{}:false", c.id),
+                None,
+                cx,
+            );
+            assert!(sidebar.drop_target.is_some());
+            sidebar.commit_sidebar_drop(&d.id, window, cx);
+        });
+    });
+    visual.run_until_parked();
+    assert_eq!(
+        unpinned_root_ids(),
+        vec![a.id.clone(), b.id.clone(), d.id.clone(), c.id.clone()]
+    );
+    assert_eq!(read_pinned_at("s-p1").as_deref(), Some(p1_pinned_at));
+    assert_eq!(read_pinned_at("s-p2").as_deref(), Some(p2_pinned_at));
+
+    // 3. Pinned sibling reorder within the same scope (Pinned section off): drag P2 before P1
+    //    via reorder_pinned without toggling pins or rewriting pinned_at.
+    let visible_after_d = vec![
+        p1.id.clone(),
+        p2.id.clone(),
+        a.id.clone(),
+        d.id.clone(),
+        c.id.clone(),
+    ];
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.start_sidebar_drag(p2.id.clone(), cx);
+            sidebar.update_row_drop_target(
+                &p2.id,
+                DropKind::Leaf,
+                None,
+                &visible_after_d,
+                &p1.id,
+                false,
+                format!("leaf:{}:false", p1.id),
+                None,
+                cx,
+            );
+            assert!(sidebar.drop_target.is_some());
+            sidebar.commit_sidebar_drop(&p2.id, window, cx);
+        });
+    });
+    visual.run_until_parked();
+    let pinned_ids = || -> Vec<String> {
+        let mut rows: Vec<_> = runner_daemon::repo::node::list(&core.db.get().unwrap())
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.pinned_position.is_some())
+            .collect();
+        rows.sort_by_key(|n| n.pinned_position);
+        rows.into_iter().map(|n| n.id).collect()
+    };
+    assert_eq!(pinned_ids(), vec![p2.id.clone(), p1.id.clone()]);
+    assert_eq!(read_pinned_at("s-p1").as_deref(), Some(p1_pinned_at));
+    assert_eq!(read_pinned_at("s-p2").as_deref(), Some(p2_pinned_at));
+
+    // 4. Cross-folder reparent of a pinned row with stale global pin set: insert a third pin
+    //    into another project behind store's back so the global pin snapshot is stale. Hovering
+    //    another project's row is rejected (no misleading cross-folder pin-slot line); dropping
+    //    onto Proj B's folder header commits a single atomic move_item without touching pins.
+    let proj_c_dir = temp.path().join("proj-c");
+    std::fs::create_dir_all(&proj_c_dir).unwrap();
+    let proj_c = runner_daemon::ops::project::project_create(
+        &core,
+        "Proj C".into(),
+        proj_c_dir.to_string_lossy().into_owned(),
+    )
+    .unwrap();
+    let p3_pinned_at = "2026-10-01T00:00:03Z";
+    let p3 = {
+        let conn = core.db.get().unwrap();
+        let proj_c_node = runner_daemon::repo::node::list(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|n| n.ref_id.as_deref() == Some(proj_c.id.as_str()))
+            .unwrap();
+        conn.execute_batch(&format!(
+            "INSERT INTO sessions (id, status, agent_runtime, agent_command, title, started_at, pinned_at)
+             VALUES ('s-p3', 'running', 'codex', 'codex', 'P3', '2026-10-15T00:06:30Z', '{p3_pinned_at}');"
+        ))
+        .unwrap();
+        let node = runner_daemon::repo::node::create_tab(
+            &conn,
+            Some(&proj_c_node.id),
+            "P3",
+            0,
+            &PaneLayout::single(Some("s-p3"), &["s-p3".into()])
+                .serialize()
+                .unwrap(),
+        )
+        .unwrap();
+        runner_daemon::repo::node::set_pinned(&conn, &node.id, true).unwrap();
+        node
+    };
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.start_sidebar_drag(p1.id.clone(), cx);
+            // Hovering an unpinned row in another folder must NOT offer an inline pin slot.
+            sidebar.update_row_drop_target(
+                &p1.id,
+                DropKind::Leaf,
+                Some(&proj_node.id),
+                std::slice::from_ref(&in_proj.id),
+                &in_proj.id,
+                false,
+                format!("leaf:{}:false", in_proj.id),
+                None,
+                cx,
+            );
+            assert!(sidebar.drop_target.is_none());
+            // Hovering Proj B's folder header offers a single-write container move.
+            sidebar.update_project_container_drop_target(
+                &p1.id,
+                &proj_node.id,
+                std::slice::from_ref(&in_proj.id),
+                cx,
+            );
+            assert!(
+                sidebar.drop_target.is_some(),
+                "pinned row must reparent onto another project container when Pinned section is off"
+            );
+            assert_eq!(
+                sidebar.drop_marker.as_deref(),
+                Some(format!("container:{}", proj_node.id).as_str())
+            );
+            sidebar.commit_sidebar_drop(&p1.id, window, cx);
+        });
+    });
+    visual.run_until_parked();
+    let persisted = runner_daemon::repo::node::list(&core.db.get().unwrap()).unwrap();
+    let p1_after = persisted.iter().find(|n| n.id == p1.id).unwrap();
+    assert_eq!(p1_after.parent_id.as_deref(), Some(proj_node.id.as_str()));
+    assert_eq!(
+        pinned_ids(),
+        vec![p2.id.clone(), p1.id.clone(), p3.id.clone()]
+    );
+    assert_eq!(read_pinned_at("s-p1").as_deref(), Some(p1_pinned_at));
+    assert_eq!(read_pinned_at("s-p2").as_deref(), Some(p2_pinned_at));
+    assert_eq!(read_pinned_at("s-p3").as_deref(), Some(p3_pinned_at));
+
+    // Also verify moving a pinned row back out of a project onto the rendered RECENTS header
+    // via real mouse drag works atomically without layout shift, and crossing a project header
+    // does not leave a stale project drop target.
+    let p1_selector: &'static str =
+        Box::leak(format!("SIDEBAR_ROW sidebar-tab-{}", p1.id).into_boxed_str());
+    let p1_bounds = visual
+        .debug_bounds(p1_selector)
+        .expect("P1 row rendered inside Proj B");
+    let p2_selector: &'static str =
+        Box::leak(format!("SIDEBAR_ROW sidebar-tab-{}", p2.id).into_boxed_str());
+    let p2_before_drag = visual
+        .debug_bounds(p2_selector)
+        .expect("P2 row rendered inside populated RECENTS");
+    let recents_before = visual
+        .debug_bounds("SIDEBAR_SECTION:Recents")
+        .or_else(|| visual.debug_bounds("SIDEBAR_SECTION:RECENTS"))
+        .expect("RECENTS header bounds rendered");
+    let drag_start = p1_bounds.center();
+    let drag_mid = gpui::point(drag_start.x, drag_start.y + px(8.));
+    let drag_end = recents_before.center();
+    visual.simulate_mouse_move(drag_start, None, Default::default());
+    visual.simulate_mouse_down(drag_start, gpui::MouseButton::Left, Default::default());
+    visual.run_until_parked();
+    visual.simulate_mouse_move(drag_mid, Some(gpui::MouseButton::Left), Default::default());
+    visual.run_until_parked();
+    let recents_during = visual
+        .debug_bounds("SIDEBAR_SECTION:Recents")
+        .or_else(|| visual.debug_bounds("SIDEBAR_SECTION:RECENTS"))
+        .expect("RECENTS header bounds during drag");
+    assert_eq!(
+        recents_during.top(),
+        recents_before.top(),
+        "starting a sidebar drag must not shift RECENTS vertically"
+    );
+    visual.simulate_mouse_move(drag_end, Some(gpui::MouseButton::Left), Default::default());
+    visual.run_until_parked();
+    let recents_marker = visual.read(|cx| sidebar.read(cx).drop_marker.clone());
+    assert_eq!(recents_marker.as_deref(), Some("container:root"));
+    let recents_highlighted = visual
+        .debug_bounds("SIDEBAR_SECTION:Recents")
+        .or_else(|| visual.debug_bounds("SIDEBAR_SECTION:RECENTS"))
+        .expect("RECENTS header bounds while highlighted");
+    let p2_while_highlighted = visual
+        .debug_bounds(p2_selector)
+        .expect("P2 bounds while RECENTS is highlighted");
+    assert_eq!(
+        recents_highlighted.top(),
+        recents_before.top(),
+        "highlighting RECENTS header must not shift RECENTS header vertically"
+    );
+    assert_eq!(
+        p2_while_highlighted.top(),
+        p2_before_drag.top(),
+        "highlighting RECENTS header must not shift populated RECENTS rows vertically"
+    );
+    visual.simulate_mouse_up(drag_end, gpui::MouseButton::Left, Default::default());
+    visual.run_until_parked();
+    let p1_back = runner_daemon::repo::node::list(&core.db.get().unwrap())
+        .unwrap()
+        .into_iter()
+        .find(|n| n.id == p1.id)
+        .unwrap();
+    assert_eq!(p1_back.parent_id, None);
+    assert_eq!(
+        pinned_ids(),
+        vec![p2.id.clone(), p1.id.clone(), p3.id.clone()]
+    );
+    assert_eq!(read_pinned_at("s-p1").as_deref(), Some(p1_pinned_at));
+
+    // Refresh store so Proj C is visible, move P1 into Proj B, then drag P1 over Proj C's
+    // header and out into the margin gap above RECENTS: leaving Proj C must clear container:Proj C
+    // so releasing in the gap does NOT wrongly reparent P1 into Proj C.
+    store.update(&mut visual, |store, cx| {
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.start_sidebar_drag(p1.id.clone(), cx);
+            sidebar.update_project_container_drop_target(
+                &p1.id,
+                &proj_node.id,
+                std::slice::from_ref(&in_proj.id),
+                cx,
+            );
+            sidebar.commit_sidebar_drop(&p1.id, window, cx);
+        });
+    });
+    visual.run_until_parked();
+    let proj_c_node_id = runner_daemon::repo::node::list(&core.db.get().unwrap())
+        .unwrap()
+        .into_iter()
+        .find(|n| n.ref_id.as_deref() == Some(proj_c.id.as_str()))
+        .unwrap()
+        .id;
+    let p1_in_b = visual
+        .debug_bounds(p1_selector)
+        .expect("P1 rendered in Proj B");
+    let proj_c_selector: &'static str =
+        Box::leak(format!("SIDEBAR_ROW sidebar-project-{}", proj_c.id).into_boxed_str());
+    let proj_c_bounds = visual
+        .debug_bounds(proj_c_selector)
+        .expect("Proj C header rendered");
+    let recents_now = visual
+        .debug_bounds("SIDEBAR_SECTION:Recents")
+        .or_else(|| visual.debug_bounds("SIDEBAR_SECTION:RECENTS"))
+        .expect("RECENTS header bounds");
+    let p2_before_cross = visual
+        .debug_bounds(p2_selector)
+        .expect("P2 row bounds before cross-project drag");
+    let gap_above_recents = gpui::point(recents_now.center().x, recents_now.top() - px(8.));
+    let cross_mid = gpui::point(p1_in_b.center().x, p1_in_b.center().y + px(8.));
+    visual.simulate_mouse_down(
+        p1_in_b.center(),
+        gpui::MouseButton::Left,
+        Default::default(),
+    );
+    visual.run_until_parked();
+    visual.simulate_mouse_move(cross_mid, Some(gpui::MouseButton::Left), Default::default());
+    visual.run_until_parked();
+    visual.simulate_mouse_move(
+        proj_c_bounds.center(),
+        Some(gpui::MouseButton::Left),
+        Default::default(),
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        visual
+            .read(|cx| sidebar.read(cx).drop_marker.clone())
+            .as_deref(),
+        Some(format!("container:{proj_c_node_id}").as_str())
+    );
+    assert_eq!(
+        visual
+            .debug_bounds("SIDEBAR_SECTION:Recents")
+            .or_else(|| visual.debug_bounds("SIDEBAR_SECTION:RECENTS"))
+            .unwrap()
+            .top(),
+        recents_now.top(),
+        "highlighting Proj C header must not shift RECENTS vertically"
+    );
+    assert_eq!(
+        visual.debug_bounds(p2_selector).unwrap().top(),
+        p2_before_cross.top(),
+        "highlighting Proj C header must not shift RECENTS rows vertically"
+    );
+    visual.simulate_mouse_move(
+        gap_above_recents,
+        Some(gpui::MouseButton::Left),
+        Default::default(),
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        visual.read(|cx| sidebar.read(cx).drop_marker.clone()),
+        None,
+        "leaving Proj C into the gap above RECENTS must clear stale container:Proj C"
+    );
+    visual.simulate_mouse_move(
+        recents_now.center(),
+        Some(gpui::MouseButton::Left),
+        Default::default(),
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        visual
+            .read(|cx| sidebar.read(cx).drop_marker.clone())
+            .as_deref(),
+        Some("container:root"),
+        "continuing onto RECENTS after crossing Proj C must target RECENTS, not Proj C"
+    );
+    visual.simulate_mouse_up(
+        recents_now.center(),
+        gpui::MouseButton::Left,
+        Default::default(),
+    );
+    visual.run_until_parked();
+    let p1_after_cross = runner_daemon::repo::node::list(&core.db.get().unwrap())
+        .unwrap()
+        .into_iter()
+        .find(|n| n.id == p1.id)
+        .unwrap();
+    assert_eq!(
+        p1_after_cross.parent_id, None,
+        "dropping onto RECENTS after crossing Proj C must move P1 to RECENTS, not Proj C"
+    );
+    assert_eq!(read_pinned_at("s-p1").as_deref(), Some(p1_pinned_at));
+
+    // Move P1 back into Proj B for the failed stale-unpinned-order check below.
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.start_sidebar_drag(p1.id.clone(), cx);
+            sidebar.update_project_container_drop_target(
+                &p1.id,
+                &proj_node.id,
+                std::slice::from_ref(&in_proj.id),
+                cx,
+            );
+            sidebar.commit_sidebar_drop(&p1.id, window, cx);
+        });
+    });
+    visual.run_until_parked();
+
+    // 5. Failed drop (stale destination order): insert an extra unpinned tab into Proj B behind
+    //    store's back, then try reparenting P2 onto Proj B. Failure must leave all pins,
+    //    pinned_at timestamps, and parent positions untouched.
+    {
+        let conn = core.db.get().unwrap();
+        conn.execute_batch(
+            "INSERT INTO sessions (id, status, agent_runtime, agent_command, title, started_at)
+             VALUES ('s-stale', 'running', 'codex', 'codex', 'Stale', '2026-10-15T00:07:00Z');",
+        )
+        .unwrap();
+        let _ = runner_daemon::repo::node::create_tab(
+            &conn,
+            Some(&proj_node.id),
+            "Stale",
+            1,
+            &PaneLayout::single(Some("s-stale"), &["s-stale".into()])
+                .serialize()
+                .unwrap(),
+        )
+        .unwrap();
+    }
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.start_sidebar_drag(p2.id.clone(), cx);
+            sidebar.update_project_container_drop_target(
+                &p2.id,
+                &proj_node.id,
+                &[p1.id.clone(), in_proj.id.clone()],
+                cx,
+            );
+            assert!(sidebar.drop_target.is_some());
+            sidebar.commit_sidebar_drop(&p2.id, window, cx);
+        });
+    });
+    visual.run_until_parked();
+
+    let after_fail = runner_daemon::repo::node::list(&core.db.get().unwrap()).unwrap();
+    let p2_after_fail = after_fail.iter().find(|n| n.id == p2.id).unwrap();
+    assert_eq!(
+        p2_after_fail.parent_id, None,
+        "failed drop must leave P2 in its original parent"
+    );
+    assert_eq!(
+        pinned_ids(),
+        vec![p2.id.clone(), p1.id.clone(), p3.id.clone()]
+    );
+    assert_eq!(read_pinned_at("s-p1").as_deref(), Some(p1_pinned_at));
+    assert_eq!(read_pinned_at("s-p2").as_deref(), Some(p2_pinned_at));
+    assert_eq!(read_pinned_at("s-p3").as_deref(), Some(p3_pinned_at));
+    assert_eq!(
+        unpinned_root_ids(),
+        vec![a.id.clone(), b.id.clone(), d.id.clone(), c.id.clone()],
+        "failed drop must not disturb existing parent positions"
+    );
+}
+
+#[test]
+fn projects_shortcuts_and_pills_follow_pinned_first_order_with_pinned_section_off() {
+    use crate::app_settings::{PresetKind, SidebarSelection};
+    use gpui::{px, size};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+
+    let proj_dir = temp.path().join("proj-shortcuts");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let proj = runner_daemon::ops::project::project_create(
+        &core,
+        "Proj Shortcuts".into(),
+        proj_dir.to_string_lossy().into_owned(),
+    )
+    .unwrap();
+
+    let conn = core.db.get().unwrap();
+    let proj_node = runner_daemon::repo::node::list(&conn)
+        .unwrap()
+        .into_iter()
+        .find(|n| n.ref_id.as_deref() == Some(proj.id.as_str()))
+        .unwrap();
+    conn.execute_batch(&format!(
+        "INSERT INTO sessions (id, status, agent_runtime, agent_command, title, project_id, started_at)
+         VALUES ('s-proj-a', 'running', 'codex', 'codex', 'Folder A', '{}', '2026-10-15T00:00:00Z'),
+                ('s-proj-pin', 'running', 'codex', 'codex', 'Folder Pin', '{}', '2026-10-15T00:01:00Z'),
+                ('s-rec-r', 'running', 'codex', 'codex', 'Recent R', NULL, '2026-10-15T00:02:00Z'),
+                ('s-rec-pin', 'running', 'codex', 'codex', 'Recent Pin', NULL, '2026-10-15T00:03:00Z');",
+        proj.id, proj.id
+    ))
+    .unwrap();
+    let mk_tab = |sid: &str, title: &str, parent: Option<&str>, pos: i64| {
+        runner_daemon::repo::node::create_tab(
+            &conn,
+            parent,
+            title,
+            pos,
+            &PaneLayout::single(Some(sid), &[sid.into()])
+                .serialize()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    // Deliberately disagree between parent `position` and pin order:
+    // unpinned rows have position 0 while pinned rows have higher positions (4 and 3).
+    let folder_a = mk_tab("s-proj-a", "Folder A", Some(&proj_node.id), 0);
+    let folder_pin = mk_tab("s-proj-pin", "Folder Pin", Some(&proj_node.id), 4);
+    let recent_r = mk_tab("s-rec-r", "Recent R", None, 0);
+    let recent_pin = mk_tab("s-rec-pin", "Recent Pin", None, 3);
+    runner_daemon::repo::node::set_pinned(&conn, &folder_pin.id, true).unwrap();
+    runner_daemon::repo::node::set_pinned(&conn, &recent_pin.id, true).unwrap();
+    drop(conn);
+
+    store.update(&mut cx, |store, cx| {
+        store.refresh(StoreRefreshKind::All, cx);
+        store.update_settings(
+            |settings| {
+                settings
+                    .sidebar
+                    .select(SidebarSelection::View(PresetKind::Projects));
+                settings
+                    .sidebar
+                    .view_mut(PresetKind::Projects)
+                    .unwrap()
+                    .pinned_section = false;
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    let host = crate::surfaces::remote_client::tests::add_window(
+        &mut cx,
+        &store,
+        temp.path(),
+        "projects-pinned-first-shortcuts",
+    );
+    let sidebar = host.read_with(&cx, |root, _| root.sidebar.clone()).unwrap();
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1200.), px(900.)));
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.show_shortcut_pills = true;
+            cx.notify();
+        });
+        window.activate_window();
+    });
+    visual.run_until_parked();
+
+    let expected_order = vec![
+        folder_pin.id.clone(),
+        folder_a.id.clone(),
+        recent_pin.id.clone(),
+        recent_r.id.clone(),
+    ];
+    sidebar.read_with(&visual, |sidebar, _| {
+        let numbered: Vec<String> = sidebar
+            .numbered_shortcut_rows
+            .iter()
+            .map(|r| r.node_id.clone())
+            .collect();
+        assert_eq!(
+            numbered, expected_order,
+            "shortcut walk must match pinned-first draw order when Pinned section is off"
+        );
+        for (idx, id) in expected_order.iter().enumerate() {
+            assert_eq!(
+                sidebar.tab_index_by_node.get(id).copied(),
+                Some((idx + 1) as u8)
+            );
+        }
+    });
+
+    // Drawn pills 1..=4 must sit top-to-bottom in exact pinned-first order.
+    let pill_1 = visual.debug_bounds("SIDEBAR_SHORTCUT_1").unwrap();
+    let pill_2 = visual.debug_bounds("SIDEBAR_SHORTCUT_2").unwrap();
+    let pill_3 = visual.debug_bounds("SIDEBAR_SHORTCUT_3").unwrap();
+    let pill_4 = visual.debug_bounds("SIDEBAR_SHORTCUT_4").unwrap();
+    assert!(pill_1.top() < pill_2.top());
+    assert!(pill_2.top() < pill_3.top());
+    assert!(pill_3.top() < pill_4.top());
+
+    // Number-key selection opens the pinned row first (1 -> folder_pin, 2 -> folder_a, 3 -> recent_pin).
+    visual.dispatch_action(crate::SelectTab1);
+    visual.run_until_parked();
+    host.read_with(&visual, |root, _| {
+        assert_eq!(root.tabs.active_tab_id(), Some(folder_pin.id.as_str()));
+    })
+    .unwrap();
+    visual.dispatch_action(crate::SelectTab2);
+    visual.run_until_parked();
+    host.read_with(&visual, |root, _| {
+        assert_eq!(root.tabs.active_tab_id(), Some(folder_a.id.as_str()));
+    })
+    .unwrap();
+    visual.dispatch_action(crate::SelectTab3);
+    visual.run_until_parked();
+    host.read_with(&visual, |root, _| {
+        assert_eq!(root.tabs.active_tab_id(), Some(recent_pin.id.as_str()));
+    })
+    .unwrap();
+
+    // Switching to Crews hides shortcut pills while keeping the exact pinned-first ⌘1..⌘4 mapping.
+    host.update(&mut visual, |root, window, cx| {
+        root.select_sidebar_view(SidebarSelection::Crews, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("SIDEBAR_SHORTCUT_1").is_none(),
+        "no shortcut pills may render while Crews view is active"
+    );
+    visual.dispatch_action(crate::SelectTab1);
+    visual.run_until_parked();
+    host.read_with(&visual, |root, _| {
+        assert_eq!(
+            root.tabs.active_tab_id(),
+            Some(folder_pin.id.as_str()),
+            "Crews must retain the pinned-first Projects mapping for ⌘1"
+        );
+    })
+    .unwrap();
+    visual.dispatch_action(crate::SelectTab2);
+    visual.run_until_parked();
+    host.read_with(&visual, |root, _| {
+        assert_eq!(
+            root.tabs.active_tab_id(),
+            Some(folder_a.id.as_str()),
+            "Crews must retain the pinned-first Projects mapping for ⌘2"
+        );
+    })
+    .unwrap();
+}
+
+#[test]
+fn capability_rejection_clears_cached_drop_target_without_mutation() {
+    use crate::app_settings::{PresetKind, SidebarSelection};
+    use crate::surfaces::remote_client::tests::{
+        action_trace, add_window, choose_host, enable_front_page, fixture, overview,
+    };
+    use runner_core::companion::{Project, SidebarNode, SidebarNodeKind};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    // Host supports `move` but does NOT support `reorderPinned`.
+    enable_front_page(&fake);
+    fake.without_features(&["reorderPinned"]);
+
+    let mut ov = overview();
+    ov.projects = vec![
+        Project {
+            id: "proj-a".into(),
+            name: "Project A".into(),
+        },
+        Project {
+            id: "proj-b".into(),
+            name: "Project B".into(),
+        },
+    ];
+    let mut second_tab = ov.tabs[0].clone();
+    second_tab.id = "pin-2".into();
+    second_tab.name = "Pin 2".into();
+    second_tab.project = Some("proj-a".into());
+    second_tab.pinned = true;
+    ov.tabs[0].id = "pin-1".into();
+    ov.tabs[0].name = "Pin 1".into();
+    ov.tabs[0].project = Some("proj-a".into());
+    ov.tabs[0].pinned = true;
+    ov.tabs.push(second_tab);
+    ov.sidebar = Some(vec![
+        SidebarNode {
+            kind: SidebarNodeKind::Project,
+            id: "proj-a".into(),
+            parent: None,
+            position: 0,
+            pinned_position: None,
+        },
+        SidebarNode {
+            kind: SidebarNodeKind::Project,
+            id: "proj-b".into(),
+            parent: None,
+            position: 1,
+            pinned_position: None,
+        },
+        SidebarNode {
+            kind: SidebarNodeKind::Tab,
+            id: "pin-1".into(),
+            parent: Some("proj-a".into()),
+            position: 0,
+            pinned_position: Some(0),
+        },
+        SidebarNode {
+            kind: SidebarNodeKind::Tab,
+            id: "pin-2".into(),
+            parent: Some("proj-a".into()),
+            position: 1,
+            pinned_position: Some(1),
+        },
+    ]);
+    fake.set_overview(ov);
+
+    let window = add_window(&mut cx, &store, temp.path(), "cap-reject-clears-drop");
+    window.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+
+    let sidebar = window
+        .read_with(&cx, |root, _| root.front_page_sidebar())
+        .unwrap();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.update(|_, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.update_app_settings(cx, false, |s| {
+                s.sidebar
+                    .select(SidebarSelection::View(PresetKind::Projects));
+                s.sidebar
+                    .view_mut(PresetKind::Projects)
+                    .unwrap()
+                    .pinned_section = false;
+                true
+            });
+        });
+    });
+    visual.run_until_parked();
+
+    // 1. Hover Project B's header (valid: `move` is supported) -> caches container drop target.
+    // 2. Hover sibling `pin-2` inside Project A (ineligible: `reorderPinned` unsupported) ->
+    //    must clear the cached target and marker rather than leaving Project B cached.
+    // 3. Release (`commit_sidebar_drop`) -> zero `move` or `reorderPinned` requests sent.
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.start_sidebar_drag("pin-1".into(), cx);
+            sidebar.update_project_container_drop_target("pin-1", "proj-b", &[], cx);
+            assert!(sidebar.drop_target.is_some());
+            assert_eq!(sidebar.drop_marker.as_deref(), Some("container:proj-b"));
+
+            sidebar.update_row_drop_target(
+                "pin-1",
+                DropKind::Leaf,
+                Some("proj-a"),
+                &["pin-1".into(), "pin-2".into()],
+                "pin-2",
+                true,
+                "leaf:pin-2:true".into(),
+                None,
+                cx,
+            );
+            assert!(
+                sidebar.drop_target.is_none(),
+                "unsupported hover must clear previously cached drop_target"
+            );
+            assert!(
+                sidebar.drop_marker.is_none(),
+                "unsupported hover must clear previously cached drop_marker"
+            );
+
+            sidebar.commit_sidebar_drop("pin-1", window, cx);
+        });
+    });
+    visual.run_until_parked();
+
+    assert!(
+        action_trace(&fake, "move").is_empty(),
+        "releasing over an unsupported hover must not execute the previously cached move"
+    );
+    assert!(action_trace(&fake, "reorderPinned").is_empty());
+}
+
+#[test]
+fn empty_recents_container_highlight_causes_zero_vertical_shift() {
+    use crate::app_settings::PresetKind;
+    use crate::theme_snapshot::ThemeGuard;
+    use gpui::{px, size, TestAppContext, VisualTestContext};
+    use runner_app::pane_layout::PaneLayout;
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+
+    let proj_dir = temp.path().join("proj-a");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let proj = runner_daemon::ops::project::project_create(
+        &core,
+        "Proj A".into(),
+        proj_dir.to_string_lossy().into_owned(),
+    )
+    .unwrap();
+    let pin = {
+        let conn = core.db.get().unwrap();
+        let proj_node = runner_daemon::repo::node::list(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|n| n.ref_id.as_deref() == Some(proj.id.as_str()))
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO sessions (id, status, agent_runtime, agent_command, title, started_at)
+             VALUES ('s-pin', 'running', 'codex', 'codex', 'Direct pin', '2026-10-15T00:01:00Z');",
+        )
+        .unwrap();
+        let node = runner_daemon::repo::node::create_tab(
+            &conn,
+            Some(&proj_node.id),
+            "Direct pin",
+            0,
+            &PaneLayout::single(Some("s-pin"), &["s-pin".into()])
+                .serialize()
+                .unwrap(),
+        )
+        .unwrap();
+        runner_daemon::repo::node::set_pinned(&conn, &node.id, true).unwrap();
+        node
+    };
+
+    store.update(&mut cx, |store, cx| {
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        store.update_settings(
+            |settings| {
+                settings
+                    .sidebar
+                    .view_mut(PresetKind::Projects)
+                    .unwrap()
+                    .pinned_section = false;
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    let host = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "empty-recents-zero-shift".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1440.), px(900.)));
+    visual.run_until_parked();
+
+    let sidebar = host
+        .read_with(&visual, |root, _| root.front_page_sidebar())
+        .unwrap();
+    let pin_selector: &'static str =
+        Box::leak(format!("SIDEBAR_ROW sidebar-tab-{}", pin.id).into_boxed_str());
+    let pin_initial = visual
+        .debug_bounds(pin_selector)
+        .expect("pinned project row rendered");
+    visual.simulate_click(pin_initial.center(), Default::default());
+    visual.run_until_parked();
+    let pin_bounds = visual
+        .debug_bounds(pin_selector)
+        .expect("pinned project row rendered after select");
+    let recents_before = visual
+        .debug_bounds("SIDEBAR_SECTION:Recents")
+        .or_else(|| visual.debug_bounds("SIDEBAR_SECTION:RECENTS"))
+        .expect("RECENTS header bounds");
+    let empty_before = visual
+        .debug_bounds("SIDEBAR_EMPTY_ROOT_LABEL")
+        .expect("empty RECENTS label rendered");
+
+    let start = pin_bounds.center();
+    let mid = gpui::point(start.x, start.y + px(8.));
+    visual.simulate_mouse_move(start, None, Default::default());
+    visual.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
+    visual.run_until_parked();
+    visual.simulate_mouse_move(mid, Some(gpui::MouseButton::Left), Default::default());
+    visual.run_until_parked();
+    visual.simulate_mouse_move(
+        recents_before.center(),
+        Some(gpui::MouseButton::Left),
+        Default::default(),
+    );
+    visual.run_until_parked();
+
+    assert_eq!(
+        visual
+            .read(|cx| sidebar.read(cx).drop_marker.clone())
+            .as_deref(),
+        Some("container:root")
+    );
+    let recents_held = visual
+        .debug_bounds("SIDEBAR_SECTION:Recents")
+        .or_else(|| visual.debug_bounds("SIDEBAR_SECTION:RECENTS"))
+        .expect("RECENTS header bounds while held");
+    let empty_held = visual
+        .debug_bounds("SIDEBAR_EMPTY_ROOT_LABEL")
+        .expect("empty RECENTS label bounds while held");
+    assert_eq!(
+        recents_held.top(),
+        recents_before.top(),
+        "holding container:root highlight must not shift RECENTS header"
+    );
+    assert_eq!(
+        empty_held.top(),
+        empty_before.top(),
+        "holding container:root highlight must not shift empty 'No chats yet.' label"
+    );
+
+    visual.simulate_mouse_up(
+        recents_before.center(),
+        gpui::MouseButton::Left,
+        Default::default(),
+    );
+    visual.run_until_parked();
+    let persisted = runner_daemon::repo::node::list(&core.db.get().unwrap())
+        .unwrap()
+        .into_iter()
+        .find(|n| n.id == pin.id)
+        .unwrap();
+    assert_eq!(persisted.parent_id, None);
+    assert!(persisted.pinned_position.is_some());
 }

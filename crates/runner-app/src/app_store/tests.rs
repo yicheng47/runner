@@ -539,12 +539,20 @@ fn shell_settings_snapshot_ignores_mission_preferences() {
         ShellSettingsSnapshot::from(&after)
     );
 
-    after.sidebar_active_only = true;
+    after
+        .sidebar
+        .select(crate::app_settings::SidebarSelection::View(
+            crate::app_settings::PresetKind::Active,
+        ));
     assert_ne!(
         ShellSettingsSnapshot::from(&before),
         ShellSettingsSnapshot::from(&after)
     );
-    after.sidebar_active_only = false;
+    after
+        .sidebar
+        .select(crate::app_settings::SidebarSelection::View(
+            crate::app_settings::PresetKind::Projects,
+        ));
     after.sidebar_width += 1.;
     assert_ne!(
         ShellSettingsSnapshot::from(&before),

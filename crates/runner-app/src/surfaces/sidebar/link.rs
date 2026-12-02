@@ -1084,8 +1084,9 @@ pub(super) fn active_link_group(
     toggle: AnyElement,
     missions: Vec<AnyElement>,
     selected: bool,
+    pinned: bool,
 ) -> AnyElement {
-    let mark = ACTIVE_HEAD_SHIFT + mark_x(false);
+    let mark = ACTIVE_HEAD_SHIFT + mark_x(pinned);
     let last = missions.len().saturating_sub(1);
     let collapsed = missions.is_empty();
     group_fill(gpui::div(), selected)
@@ -1188,9 +1189,9 @@ impl MissionShape {
     }
 
     /// The same in Active, whose rows lie under the outline itself.
-    pub(super) fn active(last: bool) -> Self {
+    pub(super) fn active(pinned: bool, last: bool) -> Self {
         Self {
-            pad: ACTIVE_HEAD_SHIFT + mark_x(false) + MISSION_INDENT_FROM_MARK + 10.,
+            pad: ACTIVE_HEAD_SHIFT + mark_x(pinned) + MISSION_INDENT_FROM_MARK + 10.,
             radius: HEAD_RADIUS + 1.,
             last,
         }

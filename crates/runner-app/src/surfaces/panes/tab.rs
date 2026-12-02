@@ -141,7 +141,12 @@ impl NativeRoot {
                             if let Some(handle) = handle {
                                 this.open_role_detail(handle, window, root_cx);
                             } else {
-                                this.open_roles(window, root_cx);
+                                this.set_route(AppRoute::Chat, root_cx);
+                                this.switch_to_sidebar_team_view(
+                                    crate::app_settings::SidebarSelection::Roles,
+                                    window,
+                                    root_cx,
+                                );
                             }
                         });
                     }),

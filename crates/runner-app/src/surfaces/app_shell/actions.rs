@@ -108,6 +108,7 @@ impl NativeRoot {
         self.sidebar_collapsed = collapsed;
         if collapsed {
             self.usage.close();
+            self.sidebar_switcher.close_without_focus();
             self.update_popover.close_without_focus();
         }
         self.mission_workspace
@@ -223,10 +224,8 @@ impl NativeRoot {
                 self.focus_visible_launcher(window, cx);
                 cx.notify();
             }
-            AppRoute::Roles => self.open_roles(window, cx),
             AppRoute::NewRole => self.open_create_role(window, cx),
             AppRoute::RoleDetail(handle) => self.open_role_detail(handle, window, cx),
-            AppRoute::Crews => self.open_crews(window, cx),
             AppRoute::NewCrew => self.open_create_crew(window, cx),
             AppRoute::CrewEditor(crew_id) => self.open_crew_editor(crew_id, window, cx),
             AppRoute::Mission(mission_id) => self.open_mission(mission_id, window, cx),
@@ -311,13 +310,13 @@ impl NativeRoot {
     pub(crate) fn switch_sidebar_view(
         &mut self,
         _: &SwitchSidebarView,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.route == AppRoute::Settings {
             return;
         }
-        self.toggle_sidebar_view(cx);
+        self.cycle_sidebar_view(window, cx);
         self.set_sidebar_collapsed(false, true, cx);
         self.sidebar_preview.dismiss();
         cx.notify();

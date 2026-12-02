@@ -1277,7 +1277,7 @@ fn sidebar_archiving_shows_the_pill_instead_of_paused_actions() {
     }
     host.update(&mut visual, |root, window, cx| {
         root.set_sidebar_mission_archiving("test-mission".into(), true, cx);
-        root.set_route(AppRoute::Roles, cx);
+        root.set_route(AppRoute::RoleDetail("role".into()), cx);
         root.open_mission("test-mission".into(), window, cx);
         assert!(root.mission_workspace.read(cx).archiving);
     })
@@ -4985,7 +4985,9 @@ fn leaving_the_mission_closes_find_in_its_slot_and_follows_late_output() {
     drop(find);
     armed.store(true, Ordering::SeqCst);
     window
-        .update(&mut cx, |root, _, cx| root.set_route(AppRoute::Roles, cx))
+        .update(&mut cx, |root, _, cx| {
+            root.set_route(AppRoute::RoleDetail("role".into()), cx)
+        })
         .unwrap();
     visual.run_until_parked();
     window
@@ -7840,7 +7842,7 @@ fn sessions_dirty_dot_watches_main_checkout_clean_dirty_clean_and_releases_watch
                 .any(|p| runner_core::app_paths::same_checkout_path(p, &canonical))
     });
     host.update(&mut visual, |root, _, cx| {
-        root.set_route(crate::AppRoute::Roles, cx);
+        root.set_route(crate::AppRoute::RoleDetail("role".into()), cx);
         cx.notify();
     })
     .unwrap();

@@ -1286,20 +1286,34 @@ fn switch_sidebar_view_dispatches_defaults_rebinds_and_unbinding() {
             TerminalCtrlKeys::RunnerFirst,
             false,
         );
-        for stack in [TERMINAL, MISSION_TERMINAL, SIDEBAR] {
+        const TEAM_FILTER: &[&str] = &["Root", "SidebarTeamFilter", "TextInput"];
+        const LAUNCHER_SEARCH: &[&str] = &["Root", "LauncherSearch", "TextInput"];
+        for stack in [
+            TERMINAL,
+            MISSION_TERMINAL,
+            SIDEBAR,
+            TEAM_FILTER,
+            LAUNCHER_SEARCH,
+        ] {
             assert_fires(cx, &default_key, stack, Some(&SwitchSidebarView));
         }
         for stack in [&["Root", "TextInput"][..], &["Root", "Settings"]] {
             assert_fires(cx, &default_key, stack, None);
         }
         install_bindings(cx, &overrides, TerminalCtrlKeys::RunnerFirst, false);
-        assert_fires(cx, &default_key, SIDEBAR, None);
-        assert_fires(cx, "ctrl-j", TERMINAL, Some(&SwitchSidebarView));
+        for stack in [SIDEBAR, TEAM_FILTER, LAUNCHER_SEARCH] {
+            assert_fires(cx, &default_key, stack, None);
+        }
+        for stack in [TERMINAL, TEAM_FILTER, LAUNCHER_SEARCH] {
+            assert_fires(cx, "ctrl-j", stack, Some(&SwitchSidebarView));
+        }
         install_bindings(cx, &overrides, TerminalCtrlKeys::TerminalFirst, false);
         for stack in [TERMINAL, MISSION_TERMINAL] {
             assert_fires(cx, "ctrl-j", stack, None);
         }
-        assert_fires(cx, "ctrl-j", SIDEBAR, Some(&SwitchSidebarView));
+        for stack in [SIDEBAR, TEAM_FILTER, LAUNCHER_SEARCH] {
+            assert_fires(cx, "ctrl-j", stack, Some(&SwitchSidebarView));
+        }
         let unbound = KeymapOverrides::from([(entry.id.into(), None)]);
         install_bindings(cx, &unbound, TerminalCtrlKeys::RunnerFirst, false);
         assert_fires(cx, &default_key, SIDEBAR, None);

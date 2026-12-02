@@ -222,7 +222,7 @@ impl RemoteClient {
                 Some(Item::Mission(id)) => {
                     overview.missions.iter().any(|mission| &mission.id == id)
                 }
-                Some(Item::Launcher | Item::Roles | Item::Crews) | None => true,
+                Some(Item::Launcher | Item::RoleDetail(_) | Item::CrewDetail(_)) | None => true,
             };
             if !valid {
                 remote.active = None;

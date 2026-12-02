@@ -1648,6 +1648,7 @@ fn settings_context_key(pane: SettingsPane) -> &'static str {
     match pane {
         SettingsPane::General => "palette.settings.general",
         SettingsPane::Appearance => "palette.settings.appearance",
+        SettingsPane::Sidebar => "palette.settings.sidebar",
         SettingsPane::Notifications => "palette.settings.notifications",
         SettingsPane::Missions => "palette.settings.missions",
         SettingsPane::Terminal => "palette.settings.terminal",

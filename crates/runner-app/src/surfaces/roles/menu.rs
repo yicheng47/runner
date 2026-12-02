@@ -11,7 +11,7 @@ use crate::surfaces::*;
 use crate::*;
 
 impl NativeRoot {
-    pub(super) fn open_role_menu(
+    pub(crate) fn open_role_menu(
         &mut self,
         item: RoleWithActivity,
         position: gpui::Point<gpui::Pixels>,
@@ -30,7 +30,8 @@ impl NativeRoot {
         ];
         let items = vec![
             UiMenuItem::new(crate::i18n::message("ui.edit_details")).icon("pencil.svg"),
-            UiMenuItem::new(crate::i18n::message("template.export_action")).icon("upload.svg"),
+            UiMenuItem::new(crate::i18n::message("sidebar_team.export_template"))
+                .icon("upload.svg"),
             UiMenuItem::new(crate::i18n::message("ui.delete_role"))
                 .icon("trash.svg")
                 .separator_before(true)

@@ -82,8 +82,8 @@ fn work_card_insets_every_route_and_contains_chat_and_mission_columns() {
     for path in [
         "/chats/direct-agent",
         "/missions/test-mission",
-        "/roles",
-        "/crews",
+        "/roles/coder",
+        "/crews/test-crew",
         "/settings",
     ] {
         let host = cx.add_window(|window, cx| {
@@ -240,8 +240,8 @@ fn window_navigation_stays_fixed_when_sidebar_animates() {
     for path in [
         "/chats/direct-agent",
         "/missions/test-mission",
-        "/roles",
-        "/crews",
+        "/roles/coder",
+        "/crews/test-crew",
         "/settings",
     ] {
         let host = cx.add_window(|window, cx| {
@@ -588,107 +588,112 @@ fn capped_service_has_one_notice_on_cached_and_unloaded_entity_lists() {
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let _theme = ThemeGuard::new();
-    let temp = tempfile::tempdir().unwrap();
-    let mut cx = TestAppContext::single();
-    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
-    let events = store.read_with(&cx, |store, _| store.test_core.events.clone());
-    let mut windows = Vec::new();
-    let attempts = Arc::new(AtomicUsize::new(0));
-    for cached in [true, false] {
-        if !cached {
-            store.update(&mut cx, |store, _| {
-                store.client = runner_core::protocol::DaemonClient::new(Arc::new(RetryService {
-                    core: runner_daemon::daemon::InProcessTransport(store.test_core.clone()),
-                    down: AtomicBool::new(true),
-                    error: runner_core::protocol::managed::RESTART_LIMIT_NOTICE,
-                    fail_once: AtomicBool::new(true),
-                    attempts: attempts.clone(),
-                }));
-            });
-            events.emit(
-                "daemon/disconnected",
-                &serde_json::json!({"restart_limit":true}),
-            );
-            cx.run_until_parked();
-        }
-        for path in ["/roles", "/crews"] {
-            windows.push(cx.add_window(|window, cx| {
+    for selection in [
+        crate::app_settings::SidebarSelection::Roles,
+        crate::app_settings::SidebarSelection::Crews,
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+        let events = store.read_with(&cx, |store, _| store.test_core.events.clone());
+        let mut windows = Vec::new();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        for cached in [true, false] {
+            if !cached {
+                store.update(&mut cx, |store, _| {
+                    store.client =
+                        runner_core::protocol::DaemonClient::new(Arc::new(RetryService {
+                            core: runner_daemon::daemon::InProcessTransport(
+                                store.test_core.clone(),
+                            ),
+                            down: AtomicBool::new(true),
+                            error: runner_core::protocol::managed::RESTART_LIMIT_NOTICE,
+                            fail_once: AtomicBool::new(true),
+                            attempts: attempts.clone(),
+                        }));
+                });
+                events.emit(
+                    "daemon/disconnected",
+                    &serde_json::json!({"restart_limit":true}),
+                );
+                cx.run_until_parked();
+            }
+            let window = cx.add_window(|window, cx| {
                 NativeRoot::new(
-                    format!("list-notice-{cached}-{path}").replace('/', ""),
+                    format!("list-notice-{cached}-{selection:?}"),
                     temp.path().join("logs"),
-                    Some(path.into()),
+                    None,
                     None,
                     store.clone(),
                     window,
                     cx,
                 )
-            }));
+            });
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.select_sidebar_view(selection, window, cx);
+                })
+                .unwrap();
+            windows.push(window);
+            cx.run_until_parked();
+        }
+        for window in &windows {
+            window
+                .update(&mut cx, |root, _, cx| {
+                    if selection == crate::app_settings::SidebarSelection::Roles {
+                        root.load_role_page(cx);
+                    } else {
+                        root.load_crew_page(cx);
+                    }
+                })
+                .unwrap();
         }
         cx.run_until_parked();
-    }
-    for window in &windows {
-        window
-            .update(&mut cx, |root, _, cx| {
-                if root.route == AppRoute::Roles {
-                    root.load_role_page(cx);
-                } else {
-                    root.load_crew_page(cx);
-                }
-            })
-            .unwrap();
-    }
-    cx.run_until_parked();
-    let mut visuals = windows
-        .iter()
-        .map(|window| VisualTestContext::from_window((*window).into(), &cx))
-        .collect::<Vec<_>>();
-    for attempt in 1..=2 {
+        let mut visuals = windows
+            .iter()
+            .map(|window| VisualTestContext::from_window((*window).into(), &cx))
+            .collect::<Vec<_>>();
+        for attempt in 1..=2 {
+            for visual in &mut visuals {
+                assert!(visual.debug_bounds("DAEMON_CRASH_BANNER").is_some());
+                assert!(visual.debug_bounds("DAEMON_OPEN_LOG").is_some());
+                assert!(visual.debug_bounds("SIDEBAR_TEAM_ERROR").is_none());
+                assert!(visual.debug_bounds("GLOBAL_TOAST").is_none());
+            }
+            let retry = visuals[0].debug_bounds("DAEMON_TRY_AGAIN").unwrap();
+            visuals[0].simulate_click(retry.center(), Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(attempts.load(Ordering::Acquire), attempt);
+        }
         for visual in &mut visuals {
-            assert!(visual.debug_bounds("DAEMON_CRASH_BANNER").is_some());
-            assert!(visual.debug_bounds("DAEMON_OPEN_LOG").is_some());
-            assert!(visual.debug_bounds("PAGINATED_LIST_ERROR").is_none());
-            assert!(visual.debug_bounds("PAGINATED_LIST_LOAD_ERROR").is_none());
-            assert!(visual.debug_bounds("GLOBAL_TOAST").is_none());
+            assert!(visual.debug_bounds("DAEMON_CRASH_BANNER").is_none());
+            assert!(visual.debug_bounds("SIDEBAR_TEAM_ERROR").is_none());
         }
-        let retry = visuals[0].debug_bounds("DAEMON_TRY_AGAIN").unwrap();
-        visuals[0].simulate_click(retry.center(), Modifiers::default());
+        store.update(&mut cx, |store, _| {
+            store.client = runner_core::protocol::DaemonClient::new(Arc::new(RetryService {
+                core: runner_daemon::daemon::InProcessTransport(store.test_core.clone()),
+                down: AtomicBool::new(true),
+                error: "Example page error",
+                fail_once: AtomicBool::new(false),
+                attempts,
+            }));
+        });
+        for window in &windows {
+            window
+                .update(&mut cx, |root, _, cx| {
+                    if selection == crate::app_settings::SidebarSelection::Roles {
+                        root.load_role_page(cx);
+                    } else {
+                        root.load_crew_page(cx);
+                    }
+                })
+                .unwrap();
+        }
         cx.run_until_parked();
-        assert_eq!(attempts.load(Ordering::Acquire), attempt);
-    }
-    for visual in &mut visuals {
-        assert!(visual.debug_bounds("DAEMON_CRASH_BANNER").is_none());
-        assert!(visual.debug_bounds("PAGINATED_LIST_ERROR").is_none());
-        assert!(visual.debug_bounds("PAGINATED_LIST_LOAD_ERROR").is_none());
-    }
-    store.update(&mut cx, |store, _| {
-        store.client = runner_core::protocol::DaemonClient::new(Arc::new(RetryService {
-            core: runner_daemon::daemon::InProcessTransport(store.test_core.clone()),
-            down: AtomicBool::new(true),
-            error: "Example page error",
-            fail_once: AtomicBool::new(false),
-            attempts,
-        }));
-    });
-    for window in &windows {
-        window
-            .update(&mut cx, |root, _, cx| {
-                if root.route == AppRoute::Roles {
-                    root.load_role_page(cx);
-                } else {
-                    root.load_crew_page(cx);
-                }
-            })
-            .unwrap();
-    }
-    cx.run_until_parked();
-    for visual in &mut visuals {
-        let banner = visual.debug_bounds("PAGINATED_LIST_ERROR").unwrap();
-        let content = visual.debug_bounds("APP_CONTENT_COLUMN").unwrap();
-        assert_eq!(banner.size.height, px(41.));
-        assert_eq!(banner.left(), content.left() + px(1.));
-        assert_eq!(banner.right(), content.right() - px(1.));
-        assert_eq!(banner.top(), content.top() + px(45.));
-        assert!(visual.debug_bounds("DAEMON_CRASH_BANNER").is_none());
+        for visual in &mut visuals {
+            assert!(visual.debug_bounds("SIDEBAR_TEAM_ERROR").is_some());
+            assert!(visual.debug_bounds("DAEMON_CRASH_BANNER").is_none());
+        }
     }
 }
 
@@ -748,7 +753,7 @@ fn capped_banner_stays_in_each_windows_main_content() {
             window,
             cx,
         );
-        root.route = AppRoute::Roles;
+        root.route = AppRoute::RoleDetail("role".into());
         root
     });
     let mut chat_visual = VisualTestContext::from_window(chat.into(), &cx);
@@ -1081,7 +1086,7 @@ fn sidebar_footer_opens_usage_and_settings_and_hides_usage_in_collapsed_preview(
         AppRoute::Settings
     );
     host.update(&mut visual, |root, _, cx| {
-        root.route = AppRoute::Roles;
+        root.route = AppRoute::RoleDetail("role".into());
         root.sidebar_collapsed = true;
         root.sidebar_preview.open = true;
         cx.notify();
@@ -1122,7 +1127,7 @@ impl Render for SidebarHeaderProbe {
                         size: 0,
                         manual_only: false,
                     });
-                root.render_sidebar_brand(update, window, cx)
+                root.render_sidebar_header(update, window, cx)
             }))
     }
 }
@@ -1163,52 +1168,99 @@ fn remote_sidebar_hides_an_available_local_update() {
     .unwrap();
     visual.run_until_parked();
     assert!(visual.debug_bounds("SIDEBAR_UPDATE").is_none());
-    assert!(visual.debug_bounds("SIDEBAR_BRAND_MARK").is_some());
+    assert!(visual.debug_bounds("SIDEBAR_VIEW_SWITCHER").is_some());
+    assert!(visual.debug_bounds("SIDEBAR_BRAND_MARK").is_none());
+    assert!(visual.debug_bounds("SIDEBAR_NAME").is_none());
 }
 
 #[test]
-fn available_app_update_sits_right_after_runner_in_the_sidebar_header() {
+fn compact_header_fits_all_views_at_sidebar_min_with_update_hint_after_switcher() {
+    use crate::app_settings::{PresetKind, SidebarSelection};
     use crate::theme_snapshot::ThemeGuard;
     use gpui::{size, TestAppContext, VisualTestContext};
 
     let _theme = ThemeGuard::new();
+    let selections = [
+        SidebarSelection::View(PresetKind::Projects),
+        SidebarSelection::View(PresetKind::Active),
+        SidebarSelection::Crews,
+        SidebarSelection::Roles,
+    ];
     for width in [app_settings::SIDEBAR_MIN, app_settings::SIDEBAR_DEFAULT] {
         for zoom in [1., 1.5] {
-            for available in [false, true] {
-                let temp = tempfile::tempdir().unwrap();
-                let mut cx = TestAppContext::single();
-                let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
-                store.update(&mut cx, |store, _| store.settings.app_zoom = zoom);
-                let host = cx.add_window(|window, cx| SidebarHeaderProbe {
-                    root: cx.new(|cx| {
-                        NativeRoot::new(
-                            "sidebar-update".into(),
-                            temp.path().join("logs"),
-                            None,
-                            None,
-                            store.clone(),
-                            window,
-                            cx,
-                        )
-                    }),
-                    width,
-                    zoom,
-                    available,
-                });
-                let mut visual = VisualTestContext::from_window(host.into(), &cx);
-                visual.simulate_resize(size(px(800.), px(300.)));
-                visual.run_until_parked();
-                let mark = visual.debug_bounds("SIDEBAR_BRAND_MARK").unwrap();
-                assert_eq!(mark.size, size(px(20. * zoom), px(20. * zoom)));
-                let update = visual.debug_bounds("SIDEBAR_UPDATE");
-                assert_eq!(update.is_some(), available);
-                if let Some(update) = update {
+            for selection in selections {
+                let mut right_edge_without_update = None;
+                for available in [false, true] {
+                    let temp = tempfile::tempdir().unwrap();
+                    let mut cx = TestAppContext::single();
+                    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+                    store.update(&mut cx, |store, _| {
+                        store.settings.app_zoom = zoom;
+                        store.settings.sidebar.current = selection;
+                    });
+                    let host = cx.add_window(|window, cx| SidebarHeaderProbe {
+                        root: cx.new(|cx| {
+                            NativeRoot::new(
+                                "sidebar-update".into(),
+                                temp.path().join("logs"),
+                                None,
+                                None,
+                                store.clone(),
+                                window,
+                                cx,
+                            )
+                        }),
+                        width,
+                        zoom,
+                        available,
+                    });
+                    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+                    visual.simulate_resize(size(px(800.), px(300.)));
+                    visual.run_until_parked();
+                    assert!(visual.debug_bounds("SIDEBAR_BRAND_MARK").is_none());
+                    assert!(visual.debug_bounds("SIDEBAR_NAME").is_none());
                     let header = visual.debug_bounds("SIDEBAR_HEADER").unwrap();
-                    let name = visual.debug_bounds("SIDEBAR_NAME").unwrap();
-                    assert_eq!(update.left() - name.right(), px(8. * zoom));
-                    assert!(update.top() >= header.top());
-                    assert!(update.bottom() <= header.bottom());
-                    assert!(update.right() <= header.right());
+                    let switcher = visual.debug_bounds("SIDEBAR_VIEW_SWITCHER").unwrap();
+                    let name = visual.debug_bounds("SIDEBAR_VIEW_NAME").unwrap();
+                    let search = visual.debug_bounds("SIDEBAR_SEARCH").unwrap();
+                    let new_tab = visual.debug_bounds("SIDEBAR_NEW_TAB").unwrap();
+                    assert!(
+                        name.right() <= switcher.right(),
+                        "width={width} zoom={zoom} selection={selection:?}: name must fit inside switcher"
+                    );
+                    assert!(
+                        switcher.right() <= search.left(),
+                        "width={width} zoom={zoom} selection={selection:?}: switcher overlaps search ({switcher:?} {search:?})"
+                    );
+                    assert!(
+                        search.right() <= new_tab.left(),
+                        "width={width} zoom={zoom} selection={selection:?}: search overlaps new tab"
+                    );
+                    assert!(
+                        new_tab.right() <= header.right(),
+                        "width={width} zoom={zoom} selection={selection:?}: new tab overflows header ({new_tab:?} {header:?})"
+                    );
+                    let update = visual.debug_bounds("SIDEBAR_UPDATE");
+                    assert_eq!(update.is_some(), available);
+                    if let Some(update) = update {
+                        assert!(
+                            update.left() >= switcher.right(),
+                            "width={width} zoom={zoom} selection={selection:?}: update hint must follow switcher"
+                        );
+                        assert!(
+                            update.right() <= search.left(),
+                            "width={width} zoom={zoom} selection={selection:?}: update hint overlaps search ({update:?} {search:?})"
+                        );
+                        assert!(update.top() >= header.top());
+                        assert!(update.bottom() <= header.bottom());
+                        assert_eq!(
+                            right_edge_without_update,
+                            Some((search.left(), new_tab.left())),
+                            "width={width} zoom={zoom} selection={selection:?}: Search and New tab must not shift when update hint appears"
+                        );
+                    } else {
+                        right_edge_without_update = Some((search.left(), new_tab.left()));
+                    }
                 }
             }
         }
@@ -1695,7 +1747,7 @@ fn archived_mission_only_leaves_its_open_route() {
     );
     for route in [
         AppRoute::Mission("mission-2".into()),
-        AppRoute::Roles,
+        AppRoute::RoleDetail("role".into()),
         AppRoute::Settings,
         AppRoute::Chat,
     ] {
@@ -2188,4 +2240,478 @@ fn estimated_terminal_rows_fill_the_island_area_to_its_margins() {
             .unwrap();
         assert_eq!(estimated, expected, "window height {window_height}");
     }
+}
+
+#[test]
+fn switcher_menu_lists_enabled_views_team_counts_and_opens_settings_sidebar() {
+    use crate::app_settings::{PresetKind, SidebarSelection};
+    use crate::surfaces::settings::page::SettingsPane;
+    use crate::theme_snapshot::ThemeGuard;
+    use gpui::{size, TestAppContext, VisualTestContext};
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    store.update(&mut cx, |store, cx| {
+        let conn = store.test_core.db.get().unwrap();
+        conn.execute_batch(
+            "INSERT INTO crews (id, name, created_at, updated_at)
+             VALUES ('alpha-crew', 'Alpha Crew', '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z')",
+        )
+        .unwrap();
+        drop(conn);
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+    });
+    cx.run_until_parked();
+    let host = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "switcher-menu".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1200.), px(800.)));
+    visual.run_until_parked();
+
+    let switcher = visual.debug_bounds("SIDEBAR_VIEW_SWITCHER").unwrap();
+    visual.simulate_click(switcher.center(), Default::default());
+    visual.run_until_parked();
+
+    assert!(visual.debug_bounds("SIDEBAR_VIEW_SWITCHER_MENU").is_some());
+    assert!(visual
+        .debug_bounds("SIDEBAR_SWITCHER_VIEW:projects")
+        .is_some());
+    assert!(visual
+        .debug_bounds("SIDEBAR_SWITCHER_VIEW:active")
+        .is_some());
+    assert!(visual.debug_bounds("SIDEBAR_SWITCHER_TEAM:crews").is_some());
+    assert!(visual.debug_bounds("SIDEBAR_SWITCHER_TEAM:roles").is_some());
+    let (crews, roles) = store.read_with(&visual, |s, _| (s.crews.len(), s.roles.len()));
+    assert!(visual
+        .debug_bounds(Box::leak(
+            format!("SIDEBAR_SWITCHER_COUNT:crews:{crews}").into_boxed_str()
+        ))
+        .is_some());
+    assert!(visual
+        .debug_bounds(Box::leak(
+            format!("SIDEBAR_SWITCHER_COUNT:roles:{roles}").into_boxed_str()
+        ))
+        .is_some());
+
+    // Picking Active switches view and closes the menu.
+    let active_item = visual.debug_bounds("SIDEBAR_SWITCHER_VIEW:active").unwrap();
+    visual.simulate_click(active_item.center(), Default::default());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("SIDEBAR_VIEW_SWITCHER_MENU").is_none());
+    host.read_with(&visual, |root, cx| {
+        assert_eq!(
+            root.front_page_sidebar().read(cx).sidebar_selection(cx),
+            SidebarSelection::View(PresetKind::Active)
+        );
+    })
+    .unwrap();
+
+    // Customize views… opens Settings → Sidebar.
+    let switcher = visual.debug_bounds("SIDEBAR_VIEW_SWITCHER").unwrap();
+    visual.simulate_click(switcher.center(), Default::default());
+    visual.run_until_parked();
+    let customize = visual.debug_bounds("SIDEBAR_SWITCHER_CUSTOMIZE").unwrap();
+    visual.simulate_click(customize.center(), Default::default());
+    visual.run_until_parked();
+    host.read_with(&visual, |root, _| {
+        assert_eq!(root.route, AppRoute::Settings);
+        assert_eq!(root.settings_page.pane, SettingsPane::Sidebar);
+    })
+    .unwrap();
+}
+
+#[test]
+fn switching_sidebar_to_team_view_loads_in_other_windows_without_reloading_on_unrelated_settings() {
+    use crate::app_settings::{PresetKind, SidebarSelection};
+    use crate::theme_snapshot::ThemeGuard;
+    use gpui::{px, size, TestAppContext, VisualTestContext};
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+    let seeded = runner_daemon::ops::role::role_create(
+        &core,
+        runner_core::protocol::role::CreateRoleInput {
+            handle: "shared-window-role".into(),
+            display_name: "Shared Role".into(),
+            runtime: runner_core::protocol::model::Runtime::Codex,
+            command: "codex".into(),
+            args: Vec::new(),
+            env: Default::default(),
+            working_dir: None,
+            system_prompt: None,
+            model: None,
+            effort: None,
+            codex_speed: None,
+            permission_mode: runner_core::protocol::permissions::PermissionMode::Default,
+        },
+    )
+    .unwrap();
+
+    let win_a = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "shared-team-a".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let win_b = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "shared-team-b".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let mut visual_b = VisualTestContext::from_window(win_b.into(), &cx);
+    visual_b.simulate_resize(size(px(1200.), px(800.)));
+    visual_b.run_until_parked();
+
+    // Both windows start on Projects; Window B has not loaded roles yet.
+    win_b
+        .read_with(&visual_b, |root, cx| {
+            assert_eq!(
+                root.front_page_sidebar().read(cx).sidebar_selection(cx),
+                SidebarSelection::View(PresetKind::Projects)
+            );
+            assert!(!root.role_surfaces.list.loaded);
+        })
+        .unwrap();
+
+    // Window A selects Roles: Window B must load Roles too instead of getting stuck on Loading.
+    win_a
+        .update(&mut visual_b, |root, window, cx| {
+            root.select_sidebar_view(SidebarSelection::Roles, window, cx);
+        })
+        .unwrap();
+    visual_b.run_until_parked();
+
+    win_b
+        .read_with(&visual_b, |root, cx| {
+            assert_eq!(
+                root.front_page_sidebar().read(cx).sidebar_selection(cx),
+                SidebarSelection::Roles
+            );
+            assert!(root.role_surfaces.list.loaded);
+            assert!(!root.role_surfaces.list.loading);
+        })
+        .unwrap();
+    let row_selector: &'static str =
+        Box::leak(format!("SIDEBAR_ROLE_ROW:{}", seeded.id).into_boxed_str());
+    assert!(
+        visual_b.debug_bounds(row_selector).is_some(),
+        "second window must render loaded role row after first window selects Roles"
+    );
+
+    // Changing an unrelated setting must NOT reload Window B's list.
+    let items_before = win_b
+        .read_with(&visual_b, |root, _| root.role_surfaces.list.items.len())
+        .unwrap();
+    win_b
+        .update(&mut visual_b, |root, _, _| {
+            root.role_surfaces.list.items.clear();
+        })
+        .unwrap();
+    store.update(&mut visual_b, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings.sidebar_width = 260.;
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    visual_b.run_until_parked();
+    win_b
+        .read_with(&visual_b, |root, _| {
+            assert_eq!(
+                root.role_surfaces.list.items.len(),
+                0,
+                "unrelated setting change must not trigger a redundant Roles reload (had {items_before})"
+            );
+        })
+        .unwrap();
+}
+
+#[test]
+fn switcher_keyboard_selection_and_cycling_preserve_visible_focus() {
+    use crate::app_settings::{PresetKind, SidebarSelection};
+    use crate::theme_snapshot::ThemeGuard;
+    use gpui::{px, size, TestAppContext, VisualTestContext};
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    cx.update(|cx| {
+        crate::keymap::install_bindings(
+            cx,
+            &crate::keymap::KeymapOverrides::new(),
+            crate::keymap::TerminalCtrlKeys::RunnerFirst,
+            false,
+        );
+    });
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+    runner_daemon::db::mark_onboarding_completed(&core.db).unwrap();
+    store.update(&mut cx, |store, cx| {
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+    });
+    cx.run_until_parked();
+    let host = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "switcher-kb-focus".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1200.), px(800.)));
+    visual.update(|window, _| window.activate_window());
+    visual.run_until_parked();
+
+    // Open switcher, press Down then Enter to select Active.
+    let switcher = visual.debug_bounds("SIDEBAR_VIEW_SWITCHER").unwrap();
+    visual.simulate_click(switcher.center(), Default::default());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("SIDEBAR_VIEW_SWITCHER_MENU").is_some());
+    visual.simulate_keystrokes("down enter");
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("SIDEBAR_VIEW_SWITCHER_MENU").is_none());
+
+    host.update(&mut visual, |root, window, cx| {
+        assert_eq!(
+            root.front_page_sidebar().read(cx).sidebar_selection(cx),
+            SidebarSelection::View(PresetKind::Active)
+        );
+        let focused = window
+            .focused(cx)
+            .expect("visible focus must be restored after keyboard selection");
+        assert_ne!(
+            focused, root.sidebar_switcher.focus,
+            "focus must not stay on the closed switcher menu"
+        );
+    })
+    .unwrap();
+
+    // Subsequent keyboard shortcut (⌘. / Ctrl+.) works immediately after selection.
+    visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-."));
+    visual.run_until_parked();
+    host.read_with(&visual, |root, cx| {
+        assert_eq!(
+            root.front_page_sidebar().read(cx).sidebar_selection(cx),
+            SidebarSelection::View(PresetKind::Projects)
+        );
+    })
+    .unwrap();
+
+    // Opening the switcher (giving focus to the menu) and pressing ⌘. / Ctrl+. closes the menu,
+    // cycles the view, and restores a visible focus target.
+    let switcher = visual.debug_bounds("SIDEBAR_VIEW_SWITCHER").unwrap();
+    visual.simulate_click(switcher.center(), Default::default());
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, _| {
+        assert!(root.sidebar_switcher.open);
+        assert!(root.sidebar_switcher.focus.is_focused(window));
+    })
+    .unwrap();
+    visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-."));
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        assert!(!root.sidebar_switcher.open);
+        assert_eq!(
+            root.front_page_sidebar().read(cx).sidebar_selection(cx),
+            SidebarSelection::View(PresetKind::Active)
+        );
+        let focused = window
+            .focused(cx)
+            .expect("cycling while switcher owns focus must restore visible focus");
+        assert_ne!(focused, root.sidebar_switcher.focus);
+    })
+    .unwrap();
+
+    // Switch to Crews, focus the team filter TextInput, type text, then press ⌘. / Ctrl+.
+    // twice: first returns to Active (last session view) and restores mounted focus,
+    // second cycles Active -> Projects.
+    host.update(&mut visual, |root, window, cx| {
+        root.select_sidebar_view(SidebarSelection::Crews, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let filter_bounds = visual
+        .debug_bounds("SIDEBAR_TEAM_FILTER")
+        .expect("Crews filter input shown");
+    visual.simulate_click(filter_bounds.center(), Default::default());
+    visual.simulate_keystrokes("f o o");
+    visual.run_until_parked();
+    host.read_with(&visual, |root, cx| {
+        let input = root.crew_surfaces.search.read(cx).input();
+        assert_eq!(input.read(cx).text(), "foo");
+    })
+    .unwrap();
+
+    let cycle_key = crate::keymap::platform_default("cmd-.");
+    visual.simulate_keystrokes(&cycle_key);
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        assert_eq!(
+            root.front_page_sidebar().read(cx).sidebar_selection(cx),
+            SidebarSelection::View(PresetKind::Active),
+            "⌘. / Ctrl+. inside team filter TextInput must return to last session view"
+        );
+        let filter_focus = root
+            .crew_surfaces
+            .search
+            .read(cx)
+            .input()
+            .read(cx)
+            .focus_handle();
+        let focused = window
+            .focused(cx)
+            .expect("leaving team filter must restore a mounted focus target");
+        assert_ne!(focused, filter_focus);
+    })
+    .unwrap();
+
+    visual.simulate_keystrokes(&cycle_key);
+    visual.run_until_parked();
+    host.read_with(&visual, |root, cx| {
+        assert_eq!(
+            root.front_page_sidebar().read(cx).sidebar_selection(cx),
+            SidebarSelection::View(PresetKind::Projects),
+            "second successive ⌘. / Ctrl+. after leaving team filter must continue cycling"
+        );
+    })
+    .unwrap();
+
+    // Switch to Crews again, open the team + menu (giving it focus), then press ⌘. / Ctrl+.
+    // twice: first closes the + menu, returns to Projects, and restores mounted focus;
+    // second cycles Projects -> Active.
+    host.update(&mut visual, |root, window, cx| {
+        root.select_sidebar_view(SidebarSelection::Crews, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let add_btn = visual
+        .debug_bounds("SIDEBAR_TEAM_ADD")
+        .expect("Crews + button shown");
+    visual.simulate_click(add_btn.center(), Default::default());
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, _| {
+        assert!(root.sidebar_team_add_menu.open);
+        assert!(root.sidebar_team_add_menu.focus.is_focused(window));
+    })
+    .unwrap();
+
+    visual.simulate_keystrokes(&cycle_key);
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        assert!(!root.sidebar_team_add_menu.open);
+        assert_eq!(
+            root.front_page_sidebar().read(cx).sidebar_selection(cx),
+            SidebarSelection::View(PresetKind::Projects),
+            "⌘. / Ctrl+. while team + menu owns focus must return to last session view"
+        );
+        let focused = window
+            .focused(cx)
+            .expect("closing team + menu on cycle must restore a mounted focus target");
+        assert_ne!(focused, root.sidebar_team_add_menu.focus);
+    })
+    .unwrap();
+
+    visual.simulate_keystrokes(&cycle_key);
+    visual.run_until_parked();
+    host.read_with(&visual, |root, cx| {
+        assert_eq!(
+            root.front_page_sidebar().read(cx).sidebar_selection(cx),
+            SidebarSelection::View(PresetKind::Active),
+            "second successive ⌘. / Ctrl+. after closing team + menu must continue cycling"
+        );
+    })
+    .unwrap();
+
+    // Open New tab (Launcher search is focused): pressing ⌘. / Ctrl+. must cycle the sidebar
+    // view while keeping the Launcher open, and returning from Crews + menu over the Launcher
+    // followed by a second ⌘. / Ctrl+. must also keep the Launcher open and continue cycling.
+    let new_tab = visual
+        .debug_bounds("SIDEBAR_NEW_TAB")
+        .expect("New tab button shown");
+    visual.simulate_click(new_tab.center(), Default::default());
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("LAUNCHER_SEARCH").is_some(),
+        "New tab must mount the Launcher search input"
+    );
+    host.read_with(&visual, |root, _| {
+        assert_eq!(root.route, AppRoute::Launcher);
+    })
+    .unwrap();
+
+    visual.simulate_keystrokes(&cycle_key);
+    visual.run_until_parked();
+    host.read_with(&visual, |root, cx| {
+        assert_eq!(
+            root.route,
+            AppRoute::Launcher,
+            "⌘. / Ctrl+. while Launcher search is focused must preserve the Launcher"
+        );
+        assert_eq!(
+            root.front_page_sidebar().read(cx).sidebar_selection(cx),
+            SidebarSelection::View(PresetKind::Projects),
+            "⌘. / Ctrl+. while Launcher search is focused must cycle Active -> Projects"
+        );
+    })
+    .unwrap();
+
+    host.update(&mut visual, |root, window, cx| {
+        root.select_sidebar_view(SidebarSelection::Crews, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let add_btn = visual
+        .debug_bounds("SIDEBAR_TEAM_ADD")
+        .expect("Crews + button shown");
+    visual.simulate_click(add_btn.center(), Default::default());
+    visual.run_until_parked();
+
+    visual.simulate_keystrokes(&cycle_key);
+    visual.run_until_parked();
+    visual.simulate_keystrokes(&cycle_key);
+    visual.run_until_parked();
+    host.read_with(&visual, |root, cx| {
+        assert_eq!(
+            root.route,
+            AppRoute::Launcher,
+            "returning and cycling from Crews + menu over Launcher must preserve the Launcher"
+        );
+        assert_eq!(
+            root.front_page_sidebar().read(cx).sidebar_selection(cx),
+            SidebarSelection::View(PresetKind::Active)
+        );
+    })
+    .unwrap();
 }

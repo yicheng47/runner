@@ -65,6 +65,10 @@ pub(crate) fn note_text<T: Styled>(id: &'static str, mut element: T) -> T {
     element
 }
 
+pub(crate) fn recorded_text(id: &'static str) -> Option<gpui::Hsla> {
+    TEXTS.with_borrow(|texts| texts.get(id).copied().flatten())
+}
+
 pub(crate) fn assert_text(window: &mut VisualTestContext, id: &'static str, color: gpui::Hsla) {
     assert!(window.debug_bounds(id).is_some(), "missing surface {id}");
     TEXTS.with_borrow(|texts| assert_eq!(texts.get(id), Some(&Some(color)), "{id}"));

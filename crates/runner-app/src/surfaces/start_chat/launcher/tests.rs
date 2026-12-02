@@ -1119,20 +1119,30 @@ fn launcher_page_row_stays_where_the_page_opened_and_plus_reveals_it() {
     assert_row_in_recents(&mut harness);
     assert_eq!(page_picker(&mut harness), (ProjectScope::Root, false));
 
-    // With nowhere to draw it, New tab keeps the selection.
+    // With nowhere to draw it, the header New tab button keeps the selection.
     update_settings(&mut harness, |settings| {
-        settings.sidebar_active_only = true;
-        true
+        settings
+            .sidebar
+            .select(crate::app_settings::SidebarSelection::View(
+                crate::app_settings::PresetKind::Active,
+            ))
     });
     assert_eq!(row_scope(&harness), None);
     assert!(harness.bounds("SIDEBAR_LAUNCHER_TAB").is_none());
+    assert_eq!(
+        crate::theme_snapshot::recorded_border("SIDEBAR_NEW_TAB_BORDER"),
+        Some(theme::chrome_selected_border())
+    );
     update_settings(&mut harness, |settings| {
-        settings.sidebar_active_only = false;
-        true
+        settings
+            .sidebar
+            .select(crate::app_settings::SidebarSelection::View(
+                crate::app_settings::PresetKind::Projects,
+            ))
     });
 
     // Leaving the page removes it.
-    harness.act(|root, window, cx| root.open_roles(window, cx));
+    harness.act(|root, window, cx| root.open_role_detail("role".into(), window, cx));
     assert_eq!(row_scope(&harness), None);
     assert!(harness.bounds("SIDEBAR_LAUNCHER_TAB").is_none());
 }
@@ -1156,10 +1166,10 @@ fn new_tab_entries_use_the_recent_tabs_project_and_mission_entries_keep_the_acti
                 harness.act(|root, window, cx| root.open_new_tab_modal(&NewTab, window, cx));
             }
             "sidebar row" => {
-                let row = harness.bounds("SIDEBAR_WORKSPACE_NEW_TAB").unwrap();
+                let button = harness.bounds("SIDEBAR_NEW_TAB").unwrap();
                 harness
                     .visual
-                    .simulate_click(row.center(), gpui::Modifiers::default());
+                    .simulate_click(button.center(), gpui::Modifiers::default());
                 harness.visual.run_until_parked();
             }
             "recents plus" => open_plus(&mut harness, ProjectScope::Root),
@@ -1307,7 +1317,15 @@ fn a_preselected_project_keeps_sidebar_selection_in_recents_when_the_row_is_hidd
         let collapsed = alpha.clone();
         update_settings(&mut harness, move |settings| {
             settings.sidebar_chats_open = active_only;
-            settings.sidebar_active_only = active_only;
+            settings
+                .sidebar
+                .select(crate::app_settings::SidebarSelection::View(
+                    if active_only {
+                        crate::app_settings::PresetKind::Active
+                    } else {
+                        crate::app_settings::PresetKind::Projects
+                    },
+                ));
             settings.sidebar_collapsed_projects.insert(collapsed);
             true
         });
@@ -1429,11 +1447,11 @@ fn page_close_row_close_and_close_tab_return_to_where_the_launcher_page_opened()
 
     // ⌘W from the goal step closes the page too, and returns to a page.
     harness.act(|root, window, cx| {
-        root.open_crews(window, cx);
+        root.open_crew_editor("crew".into(), window, cx);
         root.open_launcher_page(ProjectScope::Root, Step::Goal(None), false, window, cx);
     });
     harness.act(close_tab);
-    harness.read_root(|root, _| assert_eq!(root.route, AppRoute::Crews));
+    harness.read_root(|root, _| assert_eq!(root.route, AppRoute::CrewEditor("crew".into())));
 }
 
 #[test]

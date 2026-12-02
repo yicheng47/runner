@@ -85,14 +85,28 @@ impl Sidebar {
         self.remote_selection = selection;
         cx.notify();
     }
-    pub(crate) fn active_only(&self, cx: &App) -> bool {
-        self.settings(cx).sidebar_active_only
+    pub(crate) fn sidebar_selection(&self, cx: &App) -> crate::app_settings::SidebarSelection {
+        self.settings(cx).sidebar.current
     }
-    pub(crate) fn toggle_active_only(&mut self, cx: &mut Context<Self>) {
-        self.update_app_settings(cx, true, |settings| {
-            settings.sidebar_active_only = !settings.sidebar_active_only;
-            true
-        });
+
+    pub(crate) fn active_session_preset(&self, cx: &App) -> crate::app_settings::PresetKind {
+        self.settings(cx).sidebar.active_session_preset()
+    }
+
+    pub(crate) fn active_session_view(&self, cx: &App) -> crate::app_settings::SidebarView {
+        self.settings(cx).sidebar.active_session_view()
+    }
+
+    pub(crate) fn select_sidebar_view(
+        &mut self,
+        selection: crate::app_settings::SidebarSelection,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.update_app_settings(cx, true, |settings| settings.sidebar.select(selection))
+    }
+
+    pub(crate) fn cycle_sidebar_view(&mut self, cx: &mut Context<Self>) -> bool {
+        self.update_app_settings(cx, true, |settings| settings.sidebar.cycle_session_view())
     }
     pub(super) fn remote_computer_id(&self) -> Option<&str> {
         match &self.front_page.target {

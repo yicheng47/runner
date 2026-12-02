@@ -185,7 +185,13 @@ impl NativeRoot {
         .filter(|_| !self.app_store.read(cx).daemon_disconnected);
         let back_root = cx.entity();
         let on_back: ClickHandler = Rc::new(move |window, cx| {
-            back_root.update(cx, |this, cx| this.open_crews(window, cx));
+            back_root.update(cx, |this, cx| {
+                this.switch_to_sidebar_team_view(
+                    crate::app_settings::SidebarSelection::Crews,
+                    window,
+                    cx,
+                )
+            });
         });
         let current = if creating {
             crate::i18n::text("ui.new_crew").into()

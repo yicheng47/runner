@@ -331,10 +331,470 @@ impl UsageSettings {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PresetKind {
+    #[default]
+    Projects,
+    Active,
+    AllHosts,
+}
+
+impl PresetKind {
+    pub const PHASE_1A: [Self; 2] = [Self::Projects, Self::Active];
+
+    pub fn is_phase_1a(self) -> bool {
+        matches!(self, Self::Projects | Self::Active)
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Projects => "projects",
+            Self::Active => "active",
+            Self::AllHosts => "all-hosts",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Projects => "folder.svg",
+            Self::Active => "activity.svg",
+            Self::AllHosts => "monitor.svg",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Projects => crate::i18n::text("ui.projects"),
+            Self::Active => crate::i18n::text("ui.active"),
+            Self::AllHosts => crate::i18n::text("ui.all_hosts"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SidebarSelection {
+    View(PresetKind),
+    Crews,
+    Roles,
+}
+
+impl Default for SidebarSelection {
+    fn default() -> Self {
+        Self::View(PresetKind::Projects)
+    }
+}
+
+impl SidebarSelection {
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::View(preset) => preset.icon(),
+            Self::Crews => "users.svg",
+            Self::Roles => "user.svg",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::View(preset) => preset.label(),
+            Self::Crews => crate::i18n::text("ui.crews"),
+            Self::Roles => crate::i18n::text("ui.roles"),
+        }
+    }
+
+    pub fn is_team(self) -> bool {
+        matches!(self, Self::Crews | Self::Roles)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
+pub struct StatusFlags {
+    pub running: bool,
+    pub attention: bool,
+    pub stopped: bool,
+}
+
+impl Default for StatusFlags {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+impl StatusFlags {
+    pub const fn all() -> Self {
+        Self {
+            running: true,
+            attention: true,
+            stopped: true,
+        }
+    }
+
+    pub const fn active() -> Self {
+        Self {
+            running: true,
+            attention: true,
+            stopped: false,
+        }
+    }
+
+    pub const fn is_all(self) -> bool {
+        self.running && self.attention && self.stopped
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostScope {
+    #[default]
+    AllConnected,
+    Specific(Vec<String>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SidebarView {
+    pub preset: PresetKind,
+    pub enabled: bool,
+    pub pinned_section: bool,
+    pub statuses: StatusFlags,
+    pub hosts: HostScope,
+}
+
+impl Default for SidebarView {
+    fn default() -> Self {
+        Self::default_for(PresetKind::Projects)
+    }
+}
+
+impl SidebarView {
+    pub fn default_for(preset: PresetKind) -> Self {
+        match preset {
+            PresetKind::Projects => Self {
+                preset,
+                enabled: true,
+                pinned_section: true,
+                statuses: StatusFlags::all(),
+                hosts: HostScope::AllConnected,
+            },
+            PresetKind::Active => Self {
+                preset,
+                enabled: true,
+                pinned_section: true,
+                statuses: StatusFlags::active(),
+                hosts: HostScope::AllConnected,
+            },
+            PresetKind::AllHosts => Self {
+                preset,
+                enabled: true,
+                pinned_section: false,
+                statuses: StatusFlags::active(),
+                hosts: HostScope::AllConnected,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SidebarSettings {
+    pub current: SidebarSelection,
+    pub last_view: PresetKind,
+    pub views: Vec<SidebarView>,
+}
+
+impl Default for SidebarSettings {
+    fn default() -> Self {
+        Self {
+            current: SidebarSelection::View(PresetKind::Projects),
+            last_view: PresetKind::Projects,
+            views: vec![
+                SidebarView::default_for(PresetKind::Projects),
+                SidebarView::default_for(PresetKind::Active),
+            ],
+        }
+    }
+}
+
+impl SidebarSettings {
+    pub fn migrate_active_only(&mut self, active_only: bool) {
+        let preset = if active_only {
+            PresetKind::Active
+        } else {
+            PresetKind::Projects
+        };
+        self.current = SidebarSelection::View(preset);
+        self.last_view = preset;
+        self.normalize();
+    }
+
+    pub fn normalize(&mut self) {
+        let mut seen = Vec::new();
+        self.views.retain(|view| {
+            if seen.contains(&view.preset) {
+                false
+            } else {
+                seen.push(view.preset);
+                true
+            }
+        });
+        for preset in PresetKind::PHASE_1A {
+            if !self.views.iter().any(|view| view.preset == preset) {
+                self.views.push(SidebarView::default_for(preset));
+            }
+        }
+        if !self
+            .views
+            .iter()
+            .any(|view| view.preset.is_phase_1a() && view.enabled)
+        {
+            if let Some(first) = self.views.iter_mut().find(|view| view.preset.is_phase_1a()) {
+                first.enabled = true;
+            }
+        }
+        let first_enabled = self
+            .enabled_views()
+            .next()
+            .map(|view| view.preset)
+            .unwrap_or(PresetKind::Projects);
+        if !self.is_preset_enabled(self.last_view) {
+            self.last_view = first_enabled;
+        }
+        if let SidebarSelection::View(preset) = self.current {
+            if !self.is_preset_enabled(preset) {
+                self.current = SidebarSelection::View(self.last_view);
+            }
+        }
+    }
+
+    pub fn phase_1a_views(&self) -> impl Iterator<Item = &SidebarView> {
+        self.views.iter().filter(|view| view.preset.is_phase_1a())
+    }
+
+    pub fn enabled_views(&self) -> impl Iterator<Item = &SidebarView> {
+        self.phase_1a_views().filter(|view| view.enabled)
+    }
+
+    pub fn enabled_count(&self) -> usize {
+        self.enabled_views().count()
+    }
+
+    pub fn is_preset_enabled(&self, preset: PresetKind) -> bool {
+        preset.is_phase_1a()
+            && self
+                .views
+                .iter()
+                .any(|view| view.preset == preset && view.enabled)
+    }
+
+    pub fn view(&self, preset: PresetKind) -> SidebarView {
+        self.views
+            .iter()
+            .find(|view| view.preset == preset)
+            .cloned()
+            .unwrap_or_else(|| SidebarView::default_for(preset))
+    }
+
+    pub fn view_mut(&mut self, preset: PresetKind) -> Option<&mut SidebarView> {
+        self.views.iter_mut().find(|view| view.preset == preset)
+    }
+
+    pub fn active_session_preset(&self) -> PresetKind {
+        match self.current {
+            SidebarSelection::View(preset) if self.is_preset_enabled(preset) => preset,
+            _ => {
+                if self.is_preset_enabled(self.last_view) {
+                    self.last_view
+                } else {
+                    self.enabled_views()
+                        .next()
+                        .map(|view| view.preset)
+                        .unwrap_or(PresetKind::Projects)
+                }
+            }
+        }
+    }
+
+    pub fn active_session_view(&self) -> SidebarView {
+        self.view(self.active_session_preset())
+    }
+
+    pub fn select(&mut self, selection: SidebarSelection) -> bool {
+        if let SidebarSelection::View(preset) = selection {
+            if !self.is_preset_enabled(preset) {
+                return false;
+            }
+        }
+        if self.current == selection {
+            return false;
+        }
+        self.current = selection;
+        if let SidebarSelection::View(preset) = selection {
+            self.last_view = preset;
+        }
+        true
+    }
+
+    pub fn cycle_session_view(&mut self) -> bool {
+        let enabled = self
+            .enabled_views()
+            .map(|view| view.preset)
+            .collect::<Vec<_>>();
+        if enabled.is_empty() {
+            return false;
+        }
+        match self.current {
+            SidebarSelection::Crews | SidebarSelection::Roles => {
+                let target = if enabled.contains(&self.last_view) {
+                    self.last_view
+                } else {
+                    enabled[0]
+                };
+                self.current = SidebarSelection::View(target);
+                self.last_view = target;
+                true
+            }
+            SidebarSelection::View(current) => {
+                let next = enabled
+                    .iter()
+                    .position(|preset| *preset == current)
+                    .map(|index| enabled[(index + 1) % enabled.len()])
+                    .unwrap_or(enabled[0]);
+                if next == current {
+                    return false;
+                }
+                self.current = SidebarSelection::View(next);
+                self.last_view = next;
+                true
+            }
+        }
+    }
+
+    pub fn set_enabled(&mut self, preset: PresetKind, enabled: bool) -> bool {
+        if !preset.is_phase_1a() {
+            return false;
+        }
+        if !enabled && self.is_preset_enabled(preset) && self.enabled_count() <= 1 {
+            return false;
+        }
+        let Some(view) = self.view_mut(preset) else {
+            return false;
+        };
+        if view.enabled == enabled {
+            return false;
+        }
+        view.enabled = enabled;
+        self.normalize();
+        true
+    }
+
+    pub fn move_view(&mut self, preset: PresetKind, to_index: usize) -> bool {
+        if !preset.is_phase_1a() {
+            return false;
+        }
+        let phase_1a_positions = self
+            .views
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, view)| view.preset.is_phase_1a().then_some(idx))
+            .collect::<Vec<_>>();
+        let Some(from_rank) = phase_1a_positions
+            .iter()
+            .position(|&idx| self.views[idx].preset == preset)
+        else {
+            return false;
+        };
+        let to_rank = to_index.min(phase_1a_positions.len().saturating_sub(1));
+        if from_rank == to_rank {
+            return false;
+        }
+        let mut reordered = phase_1a_positions
+            .iter()
+            .map(|&idx| self.views[idx].clone())
+            .collect::<Vec<_>>();
+        let moved = reordered.remove(from_rank);
+        reordered.insert(to_rank, moved);
+        for (slot, view) in phase_1a_positions.into_iter().zip(reordered) {
+            self.views[slot] = view;
+        }
+        true
+    }
+
+    pub fn reset_view_defaults(&mut self, preset: PresetKind) -> bool {
+        let Some(view) = self.view_mut(preset) else {
+            return false;
+        };
+        let mut defaults = SidebarView::default_for(preset);
+        defaults.enabled = view.enabled;
+        if *view == defaults {
+            return false;
+        }
+        *view = defaults;
+        true
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RemoteSidebarSettingsSerde {
+    current: Option<SidebarSelection>,
+    last_view: Option<PresetKind>,
+    #[serde(alias = "active_only")]
+    active_only: Option<bool>,
+    projects_open: bool,
+    chats_open: bool,
+    collapsed_projects: BTreeSet<String>,
+    collapsed_active_groups: BTreeSet<String>,
+    collapsed_link_groups: BTreeSet<String>,
+}
+
+impl Default for RemoteSidebarSettingsSerde {
+    fn default() -> Self {
+        Self {
+            current: None,
+            last_view: None,
+            active_only: None,
+            projects_open: true,
+            chats_open: true,
+            collapsed_projects: BTreeSet::new(),
+            collapsed_active_groups: BTreeSet::new(),
+            collapsed_link_groups: BTreeSet::new(),
+        }
+    }
+}
+
+impl From<RemoteSidebarSettingsSerde> for RemoteSidebarSettings {
+    fn from(wire: RemoteSidebarSettingsSerde) -> Self {
+        let legacy_preset = if wire.active_only.unwrap_or(false) {
+            PresetKind::Active
+        } else {
+            PresetKind::Projects
+        };
+        let current = wire
+            .current
+            .unwrap_or(SidebarSelection::View(legacy_preset));
+        let last_view = wire.last_view.unwrap_or(match current {
+            SidebarSelection::View(preset) => preset,
+            SidebarSelection::Crews | SidebarSelection::Roles => legacy_preset,
+        });
+        Self {
+            current,
+            last_view,
+            projects_open: wire.projects_open,
+            chats_open: wire.chats_open,
+            collapsed_projects: wire.collapsed_projects,
+            collapsed_active_groups: wire.collapsed_active_groups,
+            collapsed_link_groups: wire.collapsed_link_groups,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "RemoteSidebarSettingsSerde", rename_all = "camelCase")]
 pub struct RemoteSidebarSettings {
-    pub active_only: bool,
+    pub current: SidebarSelection,
+    pub last_view: PresetKind,
     pub projects_open: bool,
     pub chats_open: bool,
     pub collapsed_projects: BTreeSet<String>,
@@ -345,7 +805,8 @@ pub struct RemoteSidebarSettings {
 impl Default for RemoteSidebarSettings {
     fn default() -> Self {
         Self {
-            active_only: false,
+            current: SidebarSelection::View(PresetKind::Projects),
+            last_view: PresetKind::Projects,
             projects_open: true,
             chats_open: true,
             collapsed_projects: BTreeSet::new(),
@@ -358,7 +819,8 @@ impl Default for RemoteSidebarSettings {
 impl RemoteSidebarSettings {
     pub(crate) fn from_settings(settings: &AppSettings) -> Self {
         Self {
-            active_only: settings.sidebar_active_only,
+            current: settings.sidebar.current,
+            last_view: settings.sidebar.last_view,
             projects_open: settings.sidebar_projects_open,
             chats_open: settings.sidebar_chats_open,
             collapsed_projects: settings.sidebar_collapsed_projects.clone(),
@@ -368,7 +830,9 @@ impl RemoteSidebarSettings {
     }
 
     pub(crate) fn apply_to(self, settings: &mut AppSettings) {
-        settings.sidebar_active_only = self.active_only;
+        settings.sidebar.current = self.current;
+        settings.sidebar.last_view = self.last_view;
+        settings.sidebar.normalize();
         settings.sidebar_projects_open = self.projects_open;
         settings.sidebar_chats_open = self.chats_open;
         settings.sidebar_collapsed_projects = self.collapsed_projects;
@@ -400,7 +864,7 @@ pub struct AppSettings {
     pub roles_page_size: usize,
     pub crews_page_size: usize,
     pub sidebar_collapsed: bool,
-    pub sidebar_active_only: bool,
+    pub sidebar: SidebarSettings,
     pub sidebar_projects_open: bool,
     pub sidebar_chats_open: bool,
     pub sidebar_collapsed_projects: BTreeSet<String>,
@@ -483,7 +947,7 @@ impl Default for AppSettings {
             roles_page_size: runner_app::ui::DEFAULT_PAGE_SIZE,
             crews_page_size: runner_app::ui::DEFAULT_PAGE_SIZE,
             sidebar_collapsed: false,
-            sidebar_active_only: false,
+            sidebar: SidebarSettings::default(),
             sidebar_projects_open: true,
             sidebar_chats_open: true,
             sidebar_collapsed_projects: BTreeSet::new(),
@@ -554,8 +1018,20 @@ impl AppSettings {
             }
             Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
         };
-        let mut settings: Self =
+        let raw: serde_json::Value =
             serde_json::from_str(&contents).with_context(|| format!("parse {}", path.display()))?;
+        let has_sidebar = raw.get("sidebar").is_some();
+        let legacy_active_only = raw
+            .get("sidebarActiveOnly")
+            .or_else(|| raw.get("sidebar_active_only"))
+            .and_then(serde_json::Value::as_bool);
+        let mut settings: Self =
+            serde_json::from_value(raw).with_context(|| format!("parse {}", path.display()))?;
+        if !has_sidebar {
+            if let Some(active_only) = legacy_active_only {
+                settings.sidebar.migrate_active_only(active_only);
+            }
+        }
         settings.normalize();
         Ok(settings)
     }
@@ -601,6 +1077,23 @@ impl AppSettings {
         self.default_crew_id = self.default_crew_id.trim().to_owned();
         self.default_working_dir = self.default_working_dir.trim().to_owned();
         self.default_runtime = self.default_runtime.trim().to_owned();
+        self.sidebar.normalize();
+        let first_enabled = self
+            .sidebar
+            .enabled_views()
+            .next()
+            .map(|view| view.preset)
+            .unwrap_or(PresetKind::Projects);
+        for remote in self.remote_sidebars.values_mut() {
+            if !self.sidebar.is_preset_enabled(remote.last_view) {
+                remote.last_view = first_enabled;
+            }
+            if let SidebarSelection::View(preset) = remote.current {
+                if !self.sidebar.is_preset_enabled(preset) {
+                    remote.current = SidebarSelection::View(remote.last_view);
+                }
+            }
+        }
         self.sidebar_collapsed_projects =
             normalize_agent_set(std::mem::take(&mut self.sidebar_collapsed_projects));
         self.disabled_agents = normalize_agent_set(std::mem::take(&mut self.disabled_agents));

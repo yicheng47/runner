@@ -4,6 +4,7 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{div, rems, AnyElement, Context, FocusHandle, KeyDownEvent, SharedString, Window};
 use runner_app::ui::{RoleAvatar, SelectOption};
+#[cfg(test)]
 use runner_core::protocol::crew::CrewMemberPreview;
 use runner_core::protocol::mission::MissionSummary;
 use runner_core::protocol::model::{Mission, MissionStatus, SlotWithRole, Timestamp};
@@ -585,6 +586,7 @@ where
 }
 
 /// Each runtime a crew's slots run, with its slot count, in slot order.
+#[cfg(test)]
 pub(super) fn runtime_counts(members: &[CrewMemberPreview]) -> Vec<(String, usize)> {
     let mut counts: Vec<(String, usize)> = Vec::new();
     for member in members {
@@ -601,6 +603,7 @@ pub(super) fn runtime_counts(members: &[CrewMemberPreview]) -> Vec<(String, usiz
 
 /// The list's Last mission cell and whether it is live: the running count,
 /// the latest start, or a dash for a crew that never ran.
+#[cfg(test)]
 pub(super) fn last_mission_label<Tz: chrono::TimeZone>(
     missions: &[&MissionSummary],
     now: &chrono::DateTime<Tz>,
@@ -637,6 +640,7 @@ where
     (label, false)
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum CrewColumn {
     Runtimes,
@@ -644,10 +648,14 @@ pub(super) enum CrewColumn {
     LastMission,
 }
 
+#[cfg(test)]
 pub(super) const CREW_ROW_PADDING_X: f32 = 12.;
+#[cfg(test)]
 pub(super) const CREW_CELL_MIN_WIDTH: f32 = 176.;
+#[cfg(test)]
 pub(super) const CREW_ROW_ACTIONS_WIDTH: f32 = 148.;
 
+#[cfg(test)]
 impl CrewColumn {
     const ORDER: [Self; 3] = [Self::Runtimes, Self::Missions, Self::LastMission];
 
@@ -658,22 +666,14 @@ impl CrewColumn {
             Self::LastMission => 176.,
         }
     }
-
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::Runtimes => crate::i18n::text("ui.runtimes"),
-            Self::Missions => crate::i18n::text("ui.missions"),
-            Self::LastMission => crate::i18n::text("ui.last_mission"),
-        }
-    }
 }
 
-/// The columns a table this wide shows beside Crew: a narrow table drops
-/// Missions first, then Runtimes, then Last mission.
+#[cfg(test)]
 pub(super) fn crew_table_columns(table_width: f32) -> Vec<CrewColumn> {
     crew_table_columns_with_history(table_width, true)
 }
 
+#[cfg(test)]
 pub(super) fn crew_table_columns_with_history(table_width: f32, history: bool) -> Vec<CrewColumn> {
     const PRIORITY: [CrewColumn; 3] = [
         CrewColumn::LastMission,

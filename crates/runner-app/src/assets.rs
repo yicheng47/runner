@@ -232,6 +232,9 @@ const SUN_MOON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0
 const TYPE_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v16"/><path d="M4 7V5a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v2"/><path d="M9 20h6"/></svg>"#;
 const ARROW_RIGHT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>"#;
 const ROWS_2: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 12h18"/></svg>"#;
+const ACTIVITY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></svg>"#;
+const NEW_TAB_BOX: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/></svg>"#;
+const NEW_TAB_PLUS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 3v6"/><path d="M15 6h6"/></svg>"#;
 
 const ASSETS: &[(&str, &[u8])] = &[
     ("list-tree.svg", LIST_TREE),
@@ -402,6 +405,9 @@ const ASSETS: &[(&str, &[u8])] = &[
     ("type.svg", TYPE_ICON),
     ("arrow-right.svg", ARROW_RIGHT),
     ("rows-2.svg", ROWS_2),
+    ("activity.svg", ACTIVITY),
+    ("new-tab-box.svg", NEW_TAB_BOX),
+    ("new-tab-plus.svg", NEW_TAB_PLUS),
     ("LICENSE.themes", crate::theme::SHIPPED_NOTICES.as_bytes()),
 ];
 
@@ -736,6 +742,13 @@ mod tests {
             "arrow-right.svg",
             "rows-2.svg",
         ] {
+            assert!(Assets.load(icon).unwrap().is_some(), "{icon}");
+        }
+    }
+
+    #[test]
+    fn sidebar_views_icons_are_registered() {
+        for icon in ["activity.svg", "new-tab-box.svg", "new-tab-plus.svg"] {
             assert!(Assets.load(icon).unwrap().is_some(), "{icon}");
         }
     }

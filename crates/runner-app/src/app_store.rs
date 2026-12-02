@@ -254,7 +254,7 @@ impl From<&AppSettings> for ShellSettingsSnapshot {
         settings.terminal_font_size.hash(&mut hasher);
         std::mem::discriminant(&settings.terminal_cursor_style).hash(&mut hasher);
         settings.sidebar_width.to_bits().hash(&mut hasher);
-        settings.sidebar_active_only.hash(&mut hasher);
+        settings.sidebar.hash(&mut hasher);
         settings.sidebar_projects_open.hash(&mut hasher);
         settings.sidebar_chats_open.hash(&mut hasher);
         settings.sidebar_collapsed_projects.hash(&mut hasher);

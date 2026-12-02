@@ -1,10 +1,9 @@
 use super::elements::empty_sidebar_label;
 use super::elements::launcher_tab_row;
 use super::elements::section_title;
-use super::elements::workspace_new_tab_row;
-use super::elements::workspace_row;
 
 use super::*;
+use crate::app_settings::{PresetKind, SidebarSelection};
 use crate::surfaces::sidebar::logic::{
     attention_rollups, indicator_visible, take_drag_state, DropKind, SidebarTree,
 };
@@ -31,10 +30,7 @@ pub(crate) fn sidebar_scroll_container(
         .track_scroll(scroll)
 }
 
-pub(crate) fn sidebar_contents(
-    workspace_rows: impl IntoIterator<Item = AnyElement>,
-    scroll: AnyElement,
-) -> gpui::Div {
+pub(crate) fn sidebar_contents(scroll: AnyElement) -> gpui::Div {
     div()
         .min_h(px(0.))
         .flex_1()
@@ -42,43 +38,31 @@ pub(crate) fn sidebar_contents(
         .flex_col()
         .overflow_hidden()
         .pb_3()
-        .child(
-            crate::platform_ui::sidebar_section().child(
-                div()
-                    .px_3()
-                    .pb_1()
-                    .flex()
-                    .flex_col()
-                    .gap(rems(2. / 16.))
-                    .children(workspace_rows),
-            ),
-        )
-        .child(
-            div()
-                .mx_4()
-                .mb_4()
-                .mt(rems(10. / 16.))
-                .h(px(1.))
-                .flex_none()
-                .bg(theme::chrome_selected_border()),
-        )
         .child(scroll)
 }
 
 impl Sidebar {
     /// Where the launcher page's row is drawn: where the page opened, whatever
-    /// its picker or folder then do. With nowhere visible to draw it, the Active
-    /// view or a collapsed section, New tab keeps the selection.
+    /// its picker or folder then do. With nowhere visible to draw it, in Active
+    /// or a team view or under a collapsed section, the header New tab button
+    /// keeps the selection.
     pub(crate) fn launcher_row_scope(&self, cx: &App) -> Option<ProjectScope> {
         let shell = self.shell.upgrade()?;
-        let shell = shell.read(cx);
+        self.launcher_row_scope_for(shell.read(cx), cx)
+    }
+
+    pub(crate) fn launcher_row_scope_for(
+        &self,
+        shell: &NativeRoot,
+        cx: &App,
+    ) -> Option<ProjectScope> {
         if !shell.launcher_page_visible() {
             return None;
         }
         let target = shell.front_page_client(cx).target;
         let scope = ProjectScope::or_root(shell.launchers.page_project(&target, cx));
         let settings = self.settings(cx);
-        let drawn = !settings.sidebar_active_only
+        let drawn = settings.sidebar.current == SidebarSelection::View(PresetKind::Projects)
             && match &scope {
                 ProjectScope::Project(id) => {
                     settings.sidebar_projects_open
@@ -119,26 +103,25 @@ impl Sidebar {
                 &mut self.drop_marker,
             );
         }
-        let route = self
-            .shell
-            .upgrade()
-            .map(|shell| shell.read(cx).route.clone())
-            .unwrap_or_default();
-        let active_only = self.settings(cx).sidebar_active_only;
+        let session_view = self.active_session_view(cx);
+        let is_projects = session_view.preset == PresetKind::Projects;
         let launcher_row = self.launcher_row_scope(cx);
         let mut scroll = sidebar_scroll_container("sidebar-node-scroll", &self.scroll).when(
-            !active_only,
+            is_projects,
             |scroll| {
                 scroll.on_drop(cx.listener(|this, drag: &SidebarNodeDrag, window, cx| {
                     this.commit_sidebar_drop(&drag.node_id, window, cx);
                 }))
             },
         );
-        if !active_only {
-            let rows = self.resolved_sidebar_rows(cx);
+        if is_projects {
+            let rows = self.projected_projects_rows(&session_view, cx);
             let groups = super::link::LinkGroups::of(&rows);
             self.drop_hint = self.drop_hint(&rows, &groups, cx);
-            let tree = SidebarTree::from_local(&self.source_nodes(cx));
+            let tree = SidebarTree::from_local_with_pinned(
+                &self.source_nodes(cx),
+                session_view.pinned_section,
+            );
             let resolve = |id: &str| rows.iter().find(|row| row.node().id == id).cloned();
             let pinned = tree
                 .pinned
@@ -163,7 +146,9 @@ impl Sidebar {
             let tab_index_by_node = self.tab_index_by_node.clone();
             let rollups = attention_rollups(
                 rows.iter()
-                    .filter(|row| row.node().pinned_position.is_none())
+                    .filter(|row| {
+                        !session_view.pinned_section || row.node().pinned_position.is_none()
+                    })
                     .map(|row| (row.node().parent_id.clone(), row.attention())),
             );
             let pinned = pinned
@@ -182,6 +167,7 @@ impl Sidebar {
                         .child(section_title(crate::i18n::text("heading.pinned")))
                         .child(
                             div()
+                                .relative()
                                 .px_3()
                                 .pt_1()
                                 .flex()
@@ -228,6 +214,8 @@ impl Sidebar {
                                         DropKind::Pinned,
                                         None,
                                         visible,
+                                        rems(12. / 16.).into(),
+                                        rems(12. / 16.).into(),
                                         cx,
                                     )
                                 })),
@@ -252,7 +240,11 @@ impl Sidebar {
                         projects_open,
                         (!projects_open).then(|| {
                             self.render_status_attention(
-                                rows.iter().filter(|row| row.node().parent_id.is_some()),
+                                rows.iter().filter(|row| {
+                                    row.node().parent_id.is_some()
+                                        && (!session_view.pinned_section
+                                            || row.node().pinned_position.is_none())
+                                }),
                                 "project-section-attention".into(),
                                 cx,
                             )
@@ -278,7 +270,13 @@ impl Sidebar {
                             .map(|node| node.id.clone())
                             .collect::<Vec<_>>();
                         let has_projects = !project_nodes.is_empty();
+                        let dragging_project = self.dragged_id.as_deref().is_some_and(|id| {
+                            self.source_nodes(cx)
+                                .iter()
+                                .any(|node| node.id == id && node.node_type == NodeType::Project)
+                        });
                         div()
+                            .relative()
                             .px_3()
                             .pt_1()
                             .flex()
@@ -320,11 +318,13 @@ impl Sidebar {
                                     })
                                     .collect()
                             })
-                            .children((has_projects && self.dragged_id.is_some()).then(|| {
+                            .children((has_projects && dragging_project).then(|| {
                                 self.render_end_drop_divider(
                                     DropKind::Project,
                                     None,
                                     visible_projects,
+                                    rems(12. / 16.).into(),
+                                    rems(12. / 16.).into(),
                                     cx,
                                 )
                             }))
@@ -340,44 +340,91 @@ impl Sidebar {
                         this.open_launcher_in(ProjectScope::Root, window, cx)
                     });
                 });
+            let root_visible = root_rows
+                .iter()
+                .map(|row| row.node().id.clone())
+                .filter(|id| groups.head(id).is_none())
+                .collect::<Vec<_>>();
+            let recents_header_visible = root_visible.clone();
+            let has_empty_root_drop =
+                chats_open && root_rows.is_empty() && launcher_row != Some(ProjectScope::Root);
+            let mut recents_header = div()
+                .id("sidebar-recents-drop-header")
+                .relative()
+                .on_drag_move(cx.listener(
+                    move |this, event: &gpui::DragMoveEvent<SidebarNodeDrag>, _, cx| {
+                        let dragged = event.drag(cx).node_id.clone();
+                        if event.bounds.contains(&event.event.position) {
+                            this.update_root_container_drop_target(
+                                &dragged,
+                                &recents_header_visible,
+                                cx,
+                            );
+                        } else if !has_empty_root_drop
+                            && this.drop_marker.as_deref() == Some("container:root")
+                        {
+                            this.clear_drop_target(&dragged, cx);
+                        }
+                    },
+                ))
+                .on_drop(cx.listener(|this, drag: &SidebarNodeDrag, window, cx| {
+                    this.commit_sidebar_drop(&drag.node_id, window, cx);
+                }))
+                .child(sidebar_section_header(
+                    "toggle-chats-section".into(),
+                    crate::i18n::text("heading.recents"),
+                    chats_open,
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(rems(6. / 16.))
+                        .children((!chats_open).then(|| {
+                            self.render_status_attention(
+                                &root_rows,
+                                "recent-section-attention".into(),
+                                cx,
+                            )
+                        }))
+                        .child(create)
+                        .into_any_element(),
+                    cx.listener(|this, _, _, cx| {
+                        let open = !this.settings(cx).sidebar_chats_open;
+                        this.update_app_settings(cx, true, |settings| {
+                            settings.sidebar_chats_open = open;
+                            true
+                        });
+                        cx.notify();
+                    }),
+                ));
+            if self.drop_marker.as_deref() == Some("container:root") {
+                recents_header = recents_header.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(theme::accent()),
+                );
+            }
             scroll = scroll.child(
                 div()
                     .mt_5()
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .child(sidebar_section_header(
-                        "toggle-chats-section".into(),
-                        crate::i18n::text("heading.recents"),
-                        chats_open,
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(rems(6. / 16.))
-                            .children((!chats_open).then(|| {
-                                self.render_status_attention(
-                                    &root_rows,
-                                    "recent-section-attention".into(),
-                                    cx,
-                                )
-                            }))
-                            .child(create)
-                            .into_any_element(),
-                        cx.listener(|this, _, _, cx| {
-                            let open = !this.settings(cx).sidebar_chats_open;
-                            this.update_app_settings(cx, true, |settings| {
-                                settings.sidebar_chats_open = open;
-                                true
-                            });
-                            cx.notify();
-                        }),
+                    .on_drag_move(cx.listener(
+                        |this, event: &gpui::DragMoveEvent<SidebarNodeDrag>, _, cx| {
+                            if !event.bounds.contains(&event.event.position)
+                                && this.drop_marker.as_deref() == Some("container:root")
+                            {
+                                let dragged = event.drag(cx).node_id.clone();
+                                this.clear_drop_target(&dragged, cx);
+                            }
+                        },
                     ))
+                    .child(recents_header)
                     .children(chats_open.then(|| {
-                        let visible = root_rows
-                            .iter()
-                            .map(|row| row.node().id.clone())
-                            .filter(|id| groups.head(id).is_none())
-                            .collect::<Vec<_>>();
+                        let visible = root_visible;
                         let has_rows = !visible.is_empty();
                         let launcher_here = launcher_row == Some(ProjectScope::Root);
                         div()
@@ -389,25 +436,39 @@ impl Sidebar {
                             .flex_col()
                             .gap(rems(2. / 16.))
                             .children(launcher_here.then(|| self.launcher_row(cx)))
-                            .children(if launcher_here && root_rows.is_empty() {
-                                Vec::new()
-                            } else if root_rows.is_empty() {
-                                vec![empty_sidebar_label(crate::i18n::text("ui.no_chats_yet"))]
-                            } else {
-                                self.render_scope(
-                                    root_rows,
-                                    &rows,
-                                    &groups,
-                                    None,
-                                    DropKind::Leaf,
-                                    None,
-                                    &tab_index_by_node,
-                                    cx,
-                                )
-                            })
-                            .children((has_rows && self.dragged_id.is_some()).then(|| {
-                                self.render_end_drop_divider(DropKind::Leaf, None, visible, cx)
-                            }))
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(rems(2. / 16.))
+                                    .children(if launcher_here && root_rows.is_empty() {
+                                        Vec::new()
+                                    } else if root_rows.is_empty() {
+                                        vec![self.render_empty_root_drop_area(cx)]
+                                    } else {
+                                        self.render_scope(
+                                            root_rows,
+                                            &rows,
+                                            &groups,
+                                            None,
+                                            DropKind::Leaf,
+                                            None,
+                                            &tab_index_by_node,
+                                            cx,
+                                        )
+                                    })
+                                    .children((has_rows && self.dragged_id.is_some()).then(|| {
+                                        self.render_end_drop_divider(
+                                            DropKind::Leaf,
+                                            None,
+                                            visible,
+                                            px(0.).into(),
+                                            px(0.).into(),
+                                            cx,
+                                        )
+                                    })),
+                            )
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(
@@ -429,104 +490,10 @@ impl Sidebar {
                     })),
             );
         } else {
-            let active_rows = self.resolved_active_rows(cx);
-            scroll = scroll.child(self.render_active_groups(active_rows, cx));
+            let projection = self.resolved_active_projection(&session_view, cx);
+            scroll = scroll.child(self.render_active_groups(projection, cx));
         }
-        let workspace_rows = WORKSPACE_ENTRIES
-            .into_iter()
-            .filter(|entry| {
-                !self.front_page.is_remote()
-                    || match entry {
-                        WorkspaceEntry::NewTab => {
-                            self.front_page.supports(&["catalog", "startChat"])
-                        }
-                        WorkspaceEntry::Role | WorkspaceEntry::Crew => {
-                            self.front_page.supports(&["catalog"])
-                        }
-                    }
-            })
-            .map(|entry| {
-                let active = if self.front_page.is_remote() {
-                    matches!(
-                        (entry, &self.remote_selection),
-                        (
-                            WorkspaceEntry::NewTab,
-                            Some(crate::surfaces::remote_client::RemoteItem::Launcher)
-                        ) | (
-                            WorkspaceEntry::Role,
-                            Some(crate::surfaces::remote_client::RemoteItem::Roles)
-                        ) | (
-                            WorkspaceEntry::Crew,
-                            Some(crate::surfaces::remote_client::RemoteItem::Crews)
-                        )
-                    )
-                } else {
-                    entry.selected(&route)
-                };
-                let active = if entry == WorkspaceEntry::NewTab {
-                    (active
-                        || self
-                            .shell
-                            .upgrade()
-                            .is_some_and(|shell| shell.read(cx).launcher_page_visible()))
-                        && launcher_row.is_none()
-                } else {
-                    active
-                };
-                match entry {
-                    WorkspaceEntry::NewTab => {
-                        let shell = self.shell.clone();
-                        let shortcut = keymap::effective_binding(
-                            "new-chat",
-                            &self.app_store.read(cx).settings.keymap_overrides,
-                        )
-                        .map(|combo| keymap::format_combo(&combo));
-                        workspace_new_tab_row(shortcut, true, active, move |window, cx| {
-                            if let Some(shell) = shell.upgrade() {
-                                shell.update(cx, |shell, shell_cx| {
-                                    shell.open_new_tab_modal(&NewTab, window, shell_cx);
-                                });
-                            }
-                        })
-                    }
-                    WorkspaceEntry::Role => workspace_row(
-                        "workspace-role",
-                        "user.svg",
-                        crate::i18n::text("noun.role"),
-                        active,
-                        true,
-                        {
-                            let shell = self.shell.clone();
-                            move |window, cx| {
-                                if let Some(shell) = shell.upgrade() {
-                                    shell.update(cx, |shell, shell_cx| {
-                                        shell.open_roles(window, shell_cx)
-                                    });
-                                }
-                            }
-                        },
-                    ),
-                    WorkspaceEntry::Crew => workspace_row(
-                        "workspace-crew",
-                        "users.svg",
-                        crate::i18n::text("noun.crew"),
-                        active,
-                        true,
-                        {
-                            let shell = self.shell.clone();
-                            move |window, cx| {
-                                if let Some(shell) = shell.upgrade() {
-                                    shell.update(cx, |shell, shell_cx| {
-                                        shell.open_crews(window, shell_cx)
-                                    });
-                                }
-                            }
-                        },
-                    ),
-                }
-            });
         sidebar_contents(
-            workspace_rows,
             sidebar_scroll_frame()
                 .child(scroll)
                 .child(self.scrollbar.clone())

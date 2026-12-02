@@ -82,10 +82,8 @@ impl NativeRoot {
         let location = match &self.route {
             AppRoute::Chat => self.active_focused_session_id().map(RuntimeLocation::Chat),
             AppRoute::Mission(mission_id) => Some(RuntimeLocation::Mission(mission_id.clone())),
-            AppRoute::Roles
-            | AppRoute::NewRole
+            AppRoute::NewRole
             | AppRoute::RoleDetail(_)
-            | AppRoute::Crews
             | AppRoute::NewCrew
             | AppRoute::CrewEditor(_) => Some(RuntimeLocation::Entity(self.route.clone())),
             _ => None,
@@ -175,10 +173,8 @@ impl NativeRoot {
         cx: &mut Context<Self>,
     ) {
         match route {
-            AppRoute::Roles => self.open_roles(window, cx),
             AppRoute::NewRole => self.open_create_role(window, cx),
             AppRoute::RoleDetail(handle) => self.open_role_detail(handle, window, cx),
-            AppRoute::Crews => self.open_crews(window, cx),
             AppRoute::NewCrew => self.open_create_crew(window, cx),
             AppRoute::CrewEditor(id) => self.open_crew_editor(id, window, cx),
             AppRoute::Mission(id) => self.open_mission(id, window, cx),

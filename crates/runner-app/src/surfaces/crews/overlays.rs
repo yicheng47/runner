@@ -79,7 +79,7 @@ impl NativeRoot {
                 match result {
                     Ok(()) => {
                         if matches!(&this.route, AppRoute::CrewEditor(active) if active == &deleted_id) {
-                            this.set_route(AppRoute::Crews, cx);
+                            this.set_route(AppRoute::Chat, cx);
                         }
                         this.load_crew_page(cx);
                         this.show_toast(

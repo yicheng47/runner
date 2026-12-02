@@ -83,8 +83,8 @@ impl crate::NativeRoot {
             !matches!(
                 self.remote_client.active_item(),
                 Some(
-                    crate::surfaces::remote_client::RemoteItem::Roles
-                        | crate::surfaces::remote_client::RemoteItem::Crews
+                    crate::surfaces::remote_client::RemoteItem::RoleDetail(_)
+                        | crate::surfaces::remote_client::RemoteItem::CrewDetail(_)
                 )
             )
         } else {
@@ -104,7 +104,11 @@ impl crate::NativeRoot {
         if self.remote_client.is_active() {
             !matches!(
                 self.remote_client.active_item(),
-                Some(crate::surfaces::remote_client::RemoteItem::Mission(_))
+                Some(
+                    crate::surfaces::remote_client::RemoteItem::Mission(_)
+                        | crate::surfaces::remote_client::RemoteItem::RoleDetail(_)
+                        | crate::surfaces::remote_client::RemoteItem::CrewDetail(_)
+                )
             )
         } else {
             matches!(

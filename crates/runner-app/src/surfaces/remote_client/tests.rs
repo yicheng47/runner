@@ -1400,6 +1400,7 @@ fn shared_remote_sidebar_controls_do_not_open_local_creation_or_change_local_sta
         .unwrap();
     let mut visual = VisualTestContext::from_window(window.into(), &cx);
     for selector in [
+        "SIDEBAR_NEW_TAB",
         "SIDEBAR_WORKSPACE_NEW_TAB",
         "SIDEBAR_WORKSPACE:workspace-role",
         "SIDEBAR_WORKSPACE:workspace-crew",
@@ -4442,7 +4443,9 @@ fn remote_windows_do_not_suppress_local_notifications_and_clicks_open_local_wind
                 .workspace()
                 .unwrap()
                 .sidebar
-                .update(cx, |sidebar, cx| sidebar.toggle_active_only(cx));
+                .update(cx, |sidebar, cx| {
+                    sidebar.cycle_sidebar_view(cx);
+                });
         })
         .unwrap();
     visual.run_until_parked();
@@ -4534,13 +4537,17 @@ fn remote_windows_do_not_suppress_local_notifications_and_clicks_open_local_wind
                 .unwrap()
                 .terminals
                 .contains_key("s"));
-            assert!(root
-                .remote_client
-                .workspace()
-                .unwrap()
-                .sidebar
-                .read(cx)
-                .active_only(cx));
+            assert_eq!(
+                root.remote_client
+                    .workspace()
+                    .unwrap()
+                    .sidebar
+                    .read(cx)
+                    .sidebar_selection(cx),
+                crate::app_settings::SidebarSelection::View(
+                    crate::app_settings::PresetKind::Active
+                )
+            );
         })
         .unwrap();
     assert_eq!(fake.cancels.load(Ordering::SeqCst), cancels_before);
@@ -4591,13 +4598,17 @@ fn remote_windows_do_not_suppress_local_notifications_and_clicks_open_local_wind
                 .unwrap()
                 .terminals
                 .contains_key("s"));
-            assert!(root
-                .remote_client
-                .workspace()
-                .unwrap()
-                .sidebar
-                .read(cx)
-                .active_only(cx));
+            assert_eq!(
+                root.remote_client
+                    .workspace()
+                    .unwrap()
+                    .sidebar
+                    .read(cx)
+                    .sidebar_selection(cx),
+                crate::app_settings::SidebarSelection::View(
+                    crate::app_settings::PresetKind::Active
+                )
+            );
         })
         .unwrap();
     assert_eq!(fake.cancels.load(Ordering::SeqCst), cancels_before);
@@ -5674,7 +5685,11 @@ fn switching_computers_restores_each_hosts_saved_sidebar_view() {
     clients.update(&mut cx, |clients, cx| clients.refresh(cx));
     store.update(&mut cx, |store, _| {
         let settings = &mut store.settings;
-        settings.sidebar_active_only = true;
+        settings
+            .sidebar
+            .select(crate::app_settings::SidebarSelection::View(
+                crate::app_settings::PresetKind::Active,
+            ));
         settings
             .sidebar_collapsed_projects
             .insert("local-project".into());
@@ -5690,7 +5705,10 @@ fn switching_computers_restores_each_hosts_saved_sidebar_view() {
     cx.run_until_parked();
     let view = |settings: &AppSettings| {
         (
-            settings.sidebar_active_only,
+            settings.sidebar.current
+                == crate::app_settings::SidebarSelection::View(
+                    crate::app_settings::PresetKind::Active,
+                ),
             settings.sidebar_collapsed_projects.clone(),
             settings.sidebar_collapsed_active_groups.clone(),
             settings.sidebar_projects_open,
@@ -5749,7 +5767,7 @@ fn switching_computers_restores_each_hosts_saved_sidebar_view() {
             .unwrap()
             .sidebar_collapsed_link_groups
             .insert("remote-tab".into());
-        sidebar.toggle_active_only(cx);
+        sidebar.cycle_sidebar_view(cx);
     });
     visual.run_until_parked();
     let group = visual.debug_bounds("ACTIVE_GROUP_TOGGLE agents").unwrap();
@@ -5793,10 +5811,15 @@ fn switching_computers_restores_each_hosts_saved_sidebar_view() {
         cx.notify();
     });
     cx.run_until_parked();
-    sidebar(&cx).update(&mut cx, |sidebar, cx| sidebar.toggle_active_only(cx));
+    sidebar(&cx).update(&mut cx, |sidebar, cx| {
+        sidebar.cycle_sidebar_view(cx);
+    });
     let other_view = remote_view(&cx);
     let saved = store.read_with(&cx, |store, _| store.settings.remote_sidebars.clone());
-    assert!(saved["other"].active_only);
+    assert_eq!(
+        saved["other"].current,
+        crate::app_settings::SidebarSelection::View(crate::app_settings::PresetKind::Active)
+    );
     assert_eq!(saved["host"].collapsed_projects, remembered.1);
     assert_eq!(saved["other"].collapsed_projects, other_view.1);
     assert_ne!(saved["host"], saved["other"]);
@@ -5805,7 +5828,9 @@ fn switching_computers_restores_each_hosts_saved_sidebar_view() {
     visit(&mut cx, other);
     assert_eq!(remote_view(&cx), other_view);
     visit(&mut cx, computers()[1].clone());
-    sidebar(&cx).update(&mut cx, |sidebar, cx| sidebar.toggle_active_only(cx));
+    sidebar(&cx).update(&mut cx, |sidebar, cx| {
+        sidebar.cycle_sidebar_view(cx);
+    });
     visit(&mut cx, computers()[0].clone());
     visit(&mut cx, computers()[1].clone());
     let mut show_all = remembered.clone();
@@ -5831,7 +5856,9 @@ fn switching_computers_restores_each_hosts_saved_sidebar_view() {
                 .workspace()
                 .unwrap()
                 .sidebar
-                .update(cx, |sidebar, cx| sidebar.toggle_active_only(cx));
+                .update(cx, |sidebar, cx| {
+                    sidebar.cycle_sidebar_view(cx);
+                });
         })
         .unwrap();
     cx.run_until_parked();
@@ -5916,7 +5943,10 @@ fn first_remote_overview_seeds_only_empty_projects_once() {
             ["empty".into(), "pinned-only".into()].into()
         );
         assert!(saved.projects_open && saved.chats_open);
-        assert!(!saved.active_only);
+        assert_eq!(
+            saved.current,
+            crate::app_settings::SidebarSelection::View(crate::app_settings::PresetKind::Projects)
+        );
         assert!(saved.collapsed_active_groups.is_empty() && saved.collapsed_link_groups.is_empty());
 
         let mut visual = VisualTestContext::from_window(window.into(), &cx);
@@ -5991,7 +6021,7 @@ fn remote_sidebar_waits_for_the_seed_before_persisting_initial_window_views() {
                                     let settings = sidebar.remote_settings.as_mut().unwrap();
                                     settings.sidebar_projects_open = false;
                                     settings.sidebar_chats_open = false;
-                                    sidebar.toggle_active_only(cx);
+                                    sidebar.cycle_sidebar_view(cx);
                                 },
                             );
                         }
@@ -6028,7 +6058,13 @@ fn remote_sidebar_waits_for_the_seed_before_persisting_initial_window_views() {
                     let remote = root.remote_client.workspace().unwrap();
                     assert_ne!(remote.front_page.target, target);
                     let settings = remote.sidebar.read(cx).remote_settings.as_ref().unwrap();
-                    assert_eq!(settings.sidebar_active_only, window_count == 1);
+                    let expected =
+                        crate::app_settings::SidebarSelection::View(if window_count == 1 {
+                            crate::app_settings::PresetKind::Active
+                        } else {
+                            crate::app_settings::PresetKind::Projects
+                        });
+                    assert_eq!(settings.sidebar.current, expected);
                     assert_eq!(settings.sidebar_projects_open, window_count != 1);
                     assert_eq!(settings.sidebar_chats_open, window_count != 1);
                 })
@@ -6041,7 +6077,14 @@ fn remote_sidebar_waits_for_the_seed_before_persisting_initial_window_views() {
             store.settings.remote_sidebars["host"].clone()
         });
         assert_eq!(saved.collapsed_projects, ["p".into()].into());
-        assert_eq!(saved.active_only, window_count == 1);
+        assert_eq!(
+            saved.current,
+            crate::app_settings::SidebarSelection::View(if window_count == 1 {
+                crate::app_settings::PresetKind::Active
+            } else {
+                crate::app_settings::PresetKind::Projects
+            })
+        );
         assert_eq!(saved.projects_open, window_count != 1);
         assert_eq!(saved.chats_open, window_count != 1);
         for window in &windows {
@@ -6065,14 +6108,16 @@ fn remote_sidebar_waits_for_the_seed_before_persisting_initial_window_views() {
                     .workspace()
                     .unwrap()
                     .sidebar
-                    .update(cx, |sidebar, cx| sidebar.toggle_active_only(cx));
+                    .update(cx, |sidebar, cx| {
+                        sidebar.cycle_sidebar_view(cx);
+                    });
             })
             .unwrap();
         let changed = store.read_with(&cx, |store, _| {
             store.settings.remote_sidebars["host"].clone()
         });
         assert_eq!(changed.collapsed_projects, saved.collapsed_projects);
-        assert_eq!(changed.active_only, !saved.active_only);
+        assert_ne!(changed.current, saved.current);
     }
 }
 
@@ -6110,7 +6155,7 @@ fn remote_sidebar_view_survives_a_fresh_store_loading_the_settings_file() {
                         .insert("remote-tab".into());
                     settings.sidebar_projects_open = false;
                     settings.sidebar_chats_open = false;
-                    sidebar.toggle_active_only(cx);
+                    sidebar.cycle_sidebar_view(cx);
                 });
         })
         .unwrap();
@@ -6850,7 +6895,11 @@ fn remote_resume_and_pane_shortcuts_use_the_remote_layout_with_local_start_saved
             local.focused_pane_id = "local-a".into();
             let row = serde_json::from_value(serde_json::json!({"id":"local-tab","parent_id":null,"position":0,"type":"tab","name":"Local tab","ref_id":null,"layout":local.serialize().unwrap(),"pinned_position":null,"last_completed_at":null,"last_viewed_at":null,"created_at":"2026-10-23T00:00:00Z"})).unwrap();
             root.tabs = TabSet::from_rows(&[row]);
-            root.route = if saved_start { AppRoute::Chat } else { AppRoute::Roles };
+            root.route = if saved_start {
+                AppRoute::Chat
+            } else {
+                AppRoute::RoleDetail("role".into())
+            };
             if saved_start { root.tabs.clear_active(); }
             root.choose_computer(computers()[1].clone(), false, window, cx);
         })
@@ -6893,7 +6942,7 @@ fn remote_resume_and_pane_shortcuts_use_the_remote_layout_with_local_start_saved
                     if saved_start {
                         AppRoute::Chat
                     } else {
-                        AppRoute::Roles
+                        AppRoute::RoleDetail("role".into())
                     }
                 );
                 assert_eq!(root.tabs.active().is_none(), saved_start);
@@ -6934,7 +6983,11 @@ fn remote_split_shortcuts_use_target_focus_with_no_or_disjoint_local_tabs() {
                     local.focused_pane_id = "local-only-pane".into();
                     let row = serde_json::from_value(serde_json::json!({"id":"local-tab","parent_id":null,"position":0,"type":"tab","name":"Local tab","ref_id":null,"layout":local.serialize().unwrap(),"pinned_position":null,"last_completed_at":null,"last_viewed_at":null,"created_at":"2026-10-23T00:00:00Z"})).unwrap();
                     root.tabs = TabSet::from_rows(&[row]);
-                    root.route = if saved_start { AppRoute::Chat } else { AppRoute::Roles };
+                    root.route = if saved_start {
+                AppRoute::Chat
+            } else {
+                AppRoute::RoleDetail("role".into())
+            };
                     if saved_start { root.tabs.clear_active(); }
                     choose_host(root, window, cx);
                 }).unwrap();
@@ -6986,7 +7039,7 @@ fn remote_split_shortcuts_use_target_focus_with_no_or_disjoint_local_tabs() {
                             if saved_start {
                                 AppRoute::Chat
                             } else {
-                                AppRoute::Roles
+                                AppRoute::RoleDetail("role".into())
                             }
                         );
                     })
@@ -7378,6 +7431,7 @@ pub(crate) fn library_catalog(count: usize) -> serde_json::Value {
 
 #[test]
 fn remote_libraries_show_host_rows_without_management_or_local_requests() {
+    use crate::app_settings::SidebarSelection;
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     let temp = tempfile::tempdir().unwrap();
     let mut cx = TestAppContext::single();
@@ -7386,7 +7440,7 @@ fn remote_libraries_show_host_rows_without_management_or_local_requests() {
     let window = add_window(&mut cx, &store, temp.path(), "remote-libraries");
     window
         .update(&mut cx, |root, window, cx| {
-            root.open_roles(window, cx);
+            root.select_sidebar_view(SidebarSelection::Roles, window, cx);
         })
         .unwrap();
     cx.run_until_parked();
@@ -7403,45 +7457,62 @@ fn remote_libraries_show_host_rows_without_management_or_local_requests() {
     fake.local_requests.lock().unwrap().clear();
     fake.action_requests.lock().unwrap().clear();
     fake.queue_result("catalog", Ok(library_catalog(2)));
-    let role_entry = visual
-        .debug_bounds("SIDEBAR_WORKSPACE:workspace-role")
-        .unwrap();
+    let switcher = visual.debug_bounds("SIDEBAR_VIEW_SWITCHER").unwrap();
+    visual.simulate_click(switcher.center(), Default::default());
+    visual.run_until_parked();
+    let role_entry = visual.debug_bounds("SIDEBAR_SWITCHER_TEAM:roles").unwrap();
     visual.simulate_click(role_entry.center(), Default::default());
     visual.run_until_parked();
-    assert!(visual.debug_bounds("ROLE_ROW:host-role-0").is_some());
-    assert!(visual.debug_bounds("ROLE_ROW:host-role-1").is_some());
+    assert!(visual.debug_bounds("SIDEBAR_TEAM_REMOTE_STRIP").is_some());
     assert!(visual
-        .debug_bounds("ROLE_TABLE_CELL Model host-model")
+        .debug_bounds("SIDEBAR_ROLE_ROW:host-role-0")
         .is_some());
-    for selector in ["NEW_ROLE", "EMPTY_NEW_ROLE", "NEW_CREW", "EMPTY_NEW_CREW"] {
+    assert!(visual
+        .debug_bounds("SIDEBAR_ROLE_ROW:host-role-1")
+        .is_some());
+    for selector in [
+        "SIDEBAR_TEAM_ADD",
+        "SIDEBAR_TEAM_EMPTY_NEW",
+        "SIDEBAR_TEAM_EMPTY_IMPORT",
+    ] {
         assert!(visual.debug_bounds(selector).is_none(), "{selector}");
     }
-    let row = visual.debug_bounds("ROLE_ROW:host-role-0").unwrap();
+    let row = visual.debug_bounds("SIDEBAR_ROLE_ROW:host-role-0").unwrap();
     visual.simulate_click(row.center(), Default::default());
     visual.run_until_parked();
+    assert!(visual.debug_bounds("REMOTE_ROLE_DETAIL").is_some());
     window
         .read_with(&visual, |root, _| {
             assert!(root.start_chat_modal.is_none());
             assert_eq!(root.route, original_route);
-            assert!(root.remote_client.workspace().unwrap().active == Some(Item::Roles));
+            assert!(
+                root.remote_client.workspace().unwrap().active
+                    == Some(Item::RoleDetail("host-role-0".into()))
+            );
         })
         .unwrap();
     fake.queue_result("catalog", Ok(library_catalog(2)));
-    let crew_entry = visual
-        .debug_bounds("SIDEBAR_WORKSPACE:workspace-crew")
-        .unwrap();
+    let switcher = visual.debug_bounds("SIDEBAR_VIEW_SWITCHER").unwrap();
+    visual.simulate_click(switcher.center(), Default::default());
+    visual.run_until_parked();
+    let crew_entry = visual.debug_bounds("SIDEBAR_SWITCHER_TEAM:crews").unwrap();
     visual.simulate_click(crew_entry.center(), Default::default());
     visual.run_until_parked();
-    assert!(visual.debug_bounds("CREW_ROW:host-crew").is_some());
-    assert!(visual.debug_bounds("NEW_CREW").is_none());
-    let row = visual.debug_bounds("CREW_ROW:host-crew").unwrap();
+    assert!(visual.debug_bounds("SIDEBAR_TEAM_REMOTE_STRIP").is_some());
+    assert!(visual.debug_bounds("SIDEBAR_CREW_ROW:host-crew").is_some());
+    assert!(visual.debug_bounds("SIDEBAR_TEAM_ADD").is_none());
+    let row = visual.debug_bounds("SIDEBAR_CREW_ROW:host-crew").unwrap();
     visual.simulate_click(row.center(), Default::default());
     visual.run_until_parked();
+    assert!(visual.debug_bounds("REMOTE_CREW_DETAIL").is_some());
     window
         .read_with(&visual, |root, _| {
             assert!(!root.launcher_page_visible());
             assert_eq!(root.route, original_route);
-            assert!(root.remote_client.workspace().unwrap().active == Some(Item::Crews));
+            assert!(
+                root.remote_client.workspace().unwrap().active
+                    == Some(Item::CrewDetail("host-crew".into()))
+            );
         })
         .unwrap();
     assert!(fake.local_requests.lock().unwrap().is_empty());
@@ -7463,11 +7534,13 @@ fn remote_libraries_show_host_rows_without_management_or_local_requests() {
             assert_eq!(root.route, original_route);
         })
         .unwrap();
-    assert!(visual.debug_bounds("NEW_ROLE").is_some());
+    assert!(visual.debug_bounds("SIDEBAR_TEAM_REMOTE_STRIP").is_none());
+    assert!(visual.debug_bounds("SIDEBAR_TEAM_ADD").is_some());
 }
 
 #[test]
 fn remote_libraries_require_catalog_and_gate_launch_actions_separately() {
+    use crate::app_settings::SidebarSelection;
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     for catalog in [false, true] {
         let temp = tempfile::tempdir().unwrap();
@@ -7482,35 +7555,46 @@ fn remote_libraries_require_catalog_and_gate_launch_actions_separately() {
             .unwrap();
         cx.run_until_parked();
         let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        let switcher = visual.debug_bounds("SIDEBAR_VIEW_SWITCHER").unwrap();
+        visual.simulate_click(switcher.center(), Default::default());
+        visual.run_until_parked();
         assert_eq!(
-            visual
-                .debug_bounds("SIDEBAR_WORKSPACE:workspace-role")
-                .is_some(),
+            visual.debug_bounds("SIDEBAR_SWITCHER_TEAM:roles").is_some(),
             catalog
         );
         assert_eq!(
-            visual
-                .debug_bounds("SIDEBAR_WORKSPACE:workspace-crew")
-                .is_some(),
+            visual.debug_bounds("SIDEBAR_SWITCHER_TEAM:crews").is_some(),
             catalog
         );
-        assert!(visual.debug_bounds("SIDEBAR_WORKSPACE_NEW_TAB").is_none());
+        assert!(visual.debug_bounds("SIDEBAR_NEW_TAB").is_none());
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
         fake.queue_result("catalog", Ok(library_catalog(2)));
         window
-            .update(&mut visual, |root, window, cx| root.open_roles(window, cx))
+            .update(&mut visual, |root, window, cx| {
+                root.select_sidebar_view(SidebarSelection::Roles, window, cx);
+                root.open_remote_role_detail("host-role-0".into(), window, cx);
+            })
             .unwrap();
         visual.run_until_parked();
         assert_eq!(
-            visual.debug_bounds("ROLE_ROW:host-role-0").is_some(),
+            visual
+                .debug_bounds("SIDEBAR_ROLE_ROW:host-role-0")
+                .is_some(),
             catalog
         );
-        assert!(visual.debug_bounds("ROLE_ROW_CHAT:host-role-0").is_none());
+        assert_eq!(visual.debug_bounds("REMOTE_ROLE_DETAIL").is_some(), catalog);
+        assert!(visual.debug_bounds("REMOTE_ROLE_CHAT").is_none());
         fake.queue_result("catalog", Ok(library_catalog(2)));
         window
-            .update(&mut visual, |root, window, cx| root.open_crews(window, cx))
+            .update(&mut visual, |root, window, cx| {
+                root.select_sidebar_view(SidebarSelection::Crews, window, cx);
+                root.open_remote_crew_detail("host-crew".into(), window, cx);
+            })
             .unwrap();
         visual.run_until_parked();
-        assert!(visual.debug_bounds("CREW_ROW_START:host-crew").is_none());
+        assert_eq!(visual.debug_bounds("REMOTE_CREW_DETAIL").is_some(), catalog);
+        assert!(visual.debug_bounds("REMOTE_CREW_START").is_none());
         assert!(action_trace(&fake, "startChat").is_empty());
         assert!(action_trace(&fake, "startMission").is_empty());
     }
@@ -7534,20 +7618,24 @@ fn remote_libraries_render_on_the_work_card_not_the_island_area() {
     crate::theme_snapshot::assert_fill_color(&mut visual, "APP_CONTENT_COLUMN", None);
     fake.queue_result("catalog", Ok(library_catalog(2)));
     window
-        .update(&mut visual, |root, window, cx| root.open_roles(window, cx))
+        .update(&mut visual, |root, window, cx| {
+            root.open_remote_role_detail("host-role-0".into(), window, cx)
+        })
         .unwrap();
     visual.run_until_parked();
-    assert!(visual.debug_bounds("ROLE_ROW:host-role-0").is_some());
+    assert!(visual.debug_bounds("REMOTE_ROLE_DETAIL").is_some());
     crate::theme_snapshot::assert_fill_color(
         &mut visual,
         "APP_CONTENT_COLUMN",
         Some(crate::theme::bg()),
     );
-    fake.queue_result("catalog", Ok(library_catalog(2)));
     window
-        .update(&mut visual, |root, window, cx| root.open_crews(window, cx))
+        .update(&mut visual, |root, window, cx| {
+            root.open_remote_crew_detail("host-crew".into(), window, cx)
+        })
         .unwrap();
     visual.run_until_parked();
+    assert!(visual.debug_bounds("REMOTE_CREW_DETAIL").is_some());
     crate::theme_snapshot::assert_fill_color(
         &mut visual,
         "APP_CONTENT_COLUMN",
@@ -7557,6 +7645,7 @@ fn remote_libraries_render_on_the_work_card_not_the_island_area() {
 
 #[test]
 fn remote_libraries_filter_page_and_refresh_errors_without_local_preferences() {
+    use crate::app_settings::SidebarSelection;
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     let temp = tempfile::tempdir().unwrap();
     let mut cx = TestAppContext::single();
@@ -7578,27 +7667,46 @@ fn remote_libraries_filter_page_and_refresh_errors_without_local_preferences() {
     let mut visual = VisualTestContext::from_window(window.into(), &cx);
     fake.queue_result("catalog", Err(ClientError::msg("host catalog unavailable")));
     window
-        .update(&mut visual, |root, window, cx| root.open_roles(window, cx))
+        .update(&mut visual, |root, window, cx| {
+            root.select_sidebar_view(SidebarSelection::Roles, window, cx)
+        })
         .unwrap();
     visual.run_until_parked();
-    assert!(visual.debug_bounds("PAGINATED_LIST_ERROR").is_some());
+    assert!(visual.debug_bounds("SIDEBAR_TEAM_ERROR").is_some());
     fake.queue_result("catalog", Ok(library_catalog(25)));
-    let refresh = visual.debug_bounds("REMOTE_LIBRARY_REFRESH").unwrap();
-    visual.simulate_click(refresh.center(), Default::default());
+    let retry = visual.debug_bounds("SIDEBAR_TEAM_RETRY").unwrap();
+    visual.simulate_click(retry.center(), Default::default());
     visual.run_until_parked();
-    assert!(visual.debug_bounds("PAGINATED_LIST_ERROR").is_none());
+    assert!(visual.debug_bounds("SIDEBAR_TEAM_ERROR").is_none());
+    assert!(visual
+        .debug_bounds("SIDEBAR_ROLE_ROW:host-role-0")
+        .is_some());
+    assert!(visual
+        .debug_bounds("SIDEBAR_ROLE_ROW:host-role-10")
+        .is_none());
+    assert!(visual.debug_bounds("SIDEBAR_TEAM_LOAD_MORE").is_some());
     window
-        .update(&mut visual, |root, _, cx| root.set_role_page_size(10, cx))
+        .update(&mut visual, |root, _, cx| root.load_more_roles(cx))
         .unwrap();
     visual.run_until_parked();
-    assert!(visual.debug_bounds("ROLE_ROW:host-role-0").is_some());
-    assert!(visual.debug_bounds("ROLE_ROW:host-role-10").is_none());
+    assert!(visual
+        .debug_bounds("SIDEBAR_ROLE_ROW:host-role-0")
+        .is_some());
+    assert!(visual
+        .debug_bounds("SIDEBAR_ROLE_ROW:host-role-10")
+        .is_some());
+    assert!(visual
+        .debug_bounds("SIDEBAR_ROLE_ROW:host-role-20")
+        .is_none());
+    assert!(visual.debug_bounds("SIDEBAR_TEAM_LOAD_MORE").is_some());
     window
-        .update(&mut visual, |root, _, cx| root.set_role_page(2, cx))
+        .update(&mut visual, |root, _, cx| root.load_more_roles(cx))
         .unwrap();
     visual.run_until_parked();
-    assert!(visual.debug_bounds("ROLE_ROW:host-role-0").is_none());
-    assert!(visual.debug_bounds("ROLE_ROW:host-role-10").is_some());
+    assert!(visual
+        .debug_bounds("SIDEBAR_ROLE_ROW:host-role-20")
+        .is_some());
+    assert!(visual.debug_bounds("SIDEBAR_TEAM_LOAD_MORE").is_none());
     let reads = action_trace(&fake, "catalog").len();
     window
         .update(&mut visual, |root, _, cx| {
@@ -7606,8 +7714,12 @@ fn remote_libraries_filter_page_and_refresh_errors_without_local_preferences() {
         })
         .unwrap();
     visual.run_until_parked();
-    assert!(visual.debug_bounds("ROLE_ROW:host-role-24").is_some());
-    assert!(visual.debug_bounds("ROLE_ROW:host-role-10").is_none());
+    assert!(visual
+        .debug_bounds("SIDEBAR_ROLE_ROW:host-role-24")
+        .is_some());
+    assert!(visual
+        .debug_bounds("SIDEBAR_ROLE_ROW:host-role-20")
+        .is_none());
     assert_eq!(action_trace(&fake, "catalog").len(), reads);
     assert_eq!(
         store.read_with(&visual, |store, _| (
@@ -7618,7 +7730,9 @@ fn remote_libraries_filter_page_and_refresh_errors_without_local_preferences() {
     );
     fake.queue_result("catalog", Ok(library_catalog(2)));
     window
-        .update(&mut visual, |root, window, cx| root.open_crews(window, cx))
+        .update(&mut visual, |root, window, cx| {
+            root.select_sidebar_view(SidebarSelection::Crews, window, cx)
+        })
         .unwrap();
     visual.run_until_parked();
     window
@@ -7627,20 +7741,87 @@ fn remote_libraries_filter_page_and_refresh_errors_without_local_preferences() {
         })
         .unwrap();
     visual.run_until_parked();
-    assert!(visual.debug_bounds("CREW_ROW:host-crew").is_some());
+    assert!(visual.debug_bounds("SIDEBAR_CREW_ROW:host-crew").is_some());
     fake.queue_result("catalog", Ok(library_catalog(0)));
     window
         .update(&mut visual, |root, _, cx| {
-            root.remote_client.refresh_remote_library(cx)
+            root.set_crew_query(String::new(), cx);
+            root.remote_client.refresh_remote_library(cx);
         })
         .unwrap();
     visual.run_until_parked();
-    assert!(visual.debug_bounds("CREW_ROW:host-crew").is_none());
-    assert!(visual.debug_bounds("EMPTY_NEW_CREW").is_none());
+    assert!(visual.debug_bounds("SIDEBAR_CREW_ROW:host-crew").is_none());
+    assert!(visual.debug_bounds("SIDEBAR_TEAM_EMPTY").is_some());
+    assert!(visual.debug_bounds("SIDEBAR_TEAM_EMPTY_NEW").is_none());
+    assert!(visual.debug_bounds("SIDEBAR_TEAM_ADD").is_none());
+}
+
+#[test]
+fn remote_team_view_revalidates_on_reentry_and_empty_refresh_on_same_connection() {
+    use crate::app_settings::{PresetKind, SidebarSelection};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+    let window = add_window(&mut cx, &store, temp.path(), "remote-empty-refresh");
+    window
+        .update(&mut cx, |root, window, cx| {
+            root.choose_computer(computers()[1].clone(), false, window, cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+
+    // 1. Host initially returns an empty catalog -> empty card shows Refresh and no +.
+    fake.queue_result("catalog", Ok(library_catalog(0)));
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.select_sidebar_view(SidebarSelection::Roles, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("SIDEBAR_TEAM_EMPTY").is_some());
+    assert!(visual.debug_bounds("SIDEBAR_TEAM_ADD").is_none());
+    let refresh = visual
+        .debug_bounds("SIDEBAR_TEAM_RETRY")
+        .expect("empty remote team list must expose a refresh action");
+
+    // 2. Host adds roles on the same connection -> clicking Refresh loads them.
+    fake.queue_result("catalog", Ok(library_catalog(2)));
+    visual.simulate_click(refresh.center(), Default::default());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("SIDEBAR_TEAM_EMPTY").is_none());
+    assert!(visual
+        .debug_bounds("SIDEBAR_ROLE_ROW:host-role-0")
+        .is_some());
+
+    // 3. Leaving and re-entering Roles on the same connection revalidates and picks up new roles.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.select_sidebar_view(SidebarSelection::View(PresetKind::Projects), window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    fake.queue_result("catalog", Ok(library_catalog(3)));
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.select_sidebar_view(SidebarSelection::Roles, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(
+        visual
+            .debug_bounds("SIDEBAR_ROLE_ROW:host-role-2")
+            .is_some(),
+        "re-entering remote Roles on the same connection must revalidate the host catalog"
+    );
 }
 
 #[test]
 fn remote_role_library_chat_starts_the_clicked_host_role_directly() {
+    use crate::app_settings::SidebarSelection;
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     let temp = tempfile::tempdir().unwrap();
     let mut cx = TestAppContext::single();
@@ -7656,11 +7837,16 @@ fn remote_role_library_chat_starts_the_clicked_host_role_directly() {
     let mut visual = VisualTestContext::from_window(window.into(), &cx);
     fake.queue_result("catalog", Ok(library_catalog(2)));
     window
-        .update(&mut visual, |root, window, cx| root.open_roles(window, cx))
+        .update(&mut visual, |root, window, cx| {
+            root.select_sidebar_view(SidebarSelection::Roles, window, cx)
+        })
         .unwrap();
     visual.run_until_parked();
+    let row = visual.debug_bounds("SIDEBAR_ROLE_ROW:host-role-1").unwrap();
+    visual.simulate_click(row.center(), Default::default());
+    visual.run_until_parked();
     fake.queue_result("catalog", Ok(library_catalog(2)));
-    let chat = visual.debug_bounds("ROLE_ROW_CHAT:host-role-1").unwrap();
+    let chat = visual.debug_bounds("REMOTE_ROLE_CHAT").unwrap();
     visual.simulate_click(chat.center(), Default::default());
     visual.run_until_parked();
     assert!(visual.debug_bounds("START_CHAT_FORM").is_none());
@@ -7675,6 +7861,7 @@ fn remote_role_library_chat_starts_the_clicked_host_role_directly() {
 
 #[test]
 fn remote_library_catalog_replies_cannot_override_a_refresh_or_local_return() {
+    use crate::app_settings::SidebarSelection;
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     for return_local in [false, true] {
         let temp = tempfile::tempdir().unwrap();
@@ -7692,7 +7879,9 @@ fn remote_library_catalog_replies_cannot_override_a_refresh_or_local_return() {
         let reads = action_trace(&fake, "catalog").len();
         fake.queue_result("catalog", Ok(library_catalog(2)));
         window
-            .update(&mut visual, |root, window, cx| root.open_roles(window, cx))
+            .update(&mut visual, |root, window, cx| {
+                root.select_sidebar_view(SidebarSelection::Roles, window, cx)
+            })
             .unwrap();
         for _ in 0..1000 {
             if action_trace(&fake, "catalog").len() > reads {
@@ -7730,9 +7919,13 @@ fn remote_library_catalog_replies_cannot_override_a_refresh_or_local_return() {
             window
                 .read_with(&visual, |root, _| assert!(root.remote_client.is_local()))
                 .unwrap();
-            assert!(visual.debug_bounds("ROLE_ROW:host-role-0").is_none());
+            assert!(visual
+                .debug_bounds("SIDEBAR_ROLE_ROW:host-role-0")
+                .is_none());
         } else {
-            assert!(visual.debug_bounds("ROLE_ROW:host-role-2").is_some());
+            assert!(visual
+                .debug_bounds("SIDEBAR_ROLE_ROW:host-role-2")
+                .is_some());
             window
                 .read_with(&visual, |root, _| {
                     assert_eq!(
@@ -7754,6 +7947,7 @@ fn remote_library_catalog_replies_cannot_override_a_refresh_or_local_return() {
 
 #[test]
 fn remote_role_library_does_not_replace_a_removed_role_with_another() {
+    use crate::app_settings::SidebarSelection;
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     let temp = tempfile::tempdir().unwrap();
     let mut cx = TestAppContext::single();
@@ -7768,7 +7962,10 @@ fn remote_role_library_does_not_replace_a_removed_role_with_another() {
     cx.run_until_parked();
     fake.queue_result("catalog", Ok(library_catalog(2)));
     window
-        .update(&mut cx, |root, window, cx| root.open_roles(window, cx))
+        .update(&mut cx, |root, window, cx| {
+            root.select_sidebar_view(SidebarSelection::Roles, window, cx);
+            root.open_remote_role_detail("host-role-1".into(), window, cx);
+        })
         .unwrap();
     cx.run_until_parked();
     let mut visual = VisualTestContext::from_window(window.into(), &cx);
@@ -7776,7 +7973,7 @@ fn remote_role_library_does_not_replace_a_removed_role_with_another() {
         "startChat",
         Err(runner_core::protocol::ClientError::msg("Role unavailable")),
     );
-    let chat = visual.debug_bounds("ROLE_ROW_CHAT:host-role-1").unwrap();
+    let chat = visual.debug_bounds("REMOTE_ROLE_CHAT").unwrap();
     visual.simulate_click(chat.center(), Default::default());
     visual.run_until_parked();
     window
@@ -7789,6 +7986,7 @@ fn remote_role_library_does_not_replace_a_removed_role_with_another() {
 
 #[test]
 fn remote_library_catalog_replies_are_scoped_to_host_and_connection_generation() {
+    use crate::app_settings::SidebarSelection;
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     for change_host in [false, true] {
         let temp = tempfile::tempdir().unwrap();
@@ -7811,7 +8009,9 @@ fn remote_library_catalog_replies_are_scoped_to_host_and_connection_generation()
         let reads = action_trace(&fake, "catalog").len();
         fake.queue_result("catalog", Ok(library_catalog(2)));
         window
-            .update(&mut cx, |root, window, cx| root.open_roles(window, cx))
+            .update(&mut cx, |root, window, cx| {
+                root.select_sidebar_view(SidebarSelection::Roles, window, cx)
+            })
             .unwrap();
         for _ in 0..1000 {
             if action_trace(&fake, "catalog").len() > reads {
@@ -7845,12 +8045,16 @@ fn remote_library_catalog_replies_are_scoped_to_host_and_connection_generation()
         cx.run_until_parked();
         if change_host {
             window
-                .update(&mut cx, |root, window, cx| root.open_roles(window, cx))
+                .update(&mut cx, |root, window, cx| {
+                    root.select_sidebar_view(SidebarSelection::Roles, window, cx)
+                })
                 .unwrap();
             cx.run_until_parked();
         }
         let mut visual = VisualTestContext::from_window(window.into(), &cx);
-        assert!(visual.debug_bounds("ROLE_ROW:host-role-2").is_some());
+        assert!(visual
+            .debug_bounds("SIDEBAR_ROLE_ROW:host-role-2")
+            .is_some());
         window
             .read_with(&visual, |root, _| {
                 let remote = root.remote_client.workspace().unwrap();
@@ -7867,6 +8071,7 @@ fn remote_library_catalog_replies_are_scoped_to_host_and_connection_generation()
 
 #[test]
 fn remote_libraries_fit_narrow_zoomed_windows_in_both_languages() {
+    use crate::app_settings::SidebarSelection;
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     for locale in [Locale::English, Locale::SimplifiedChinese] {
         with_locale(locale, || {
@@ -7883,9 +8088,11 @@ fn remote_libraries_fit_narrow_zoomed_windows_in_both_languages() {
                 window
                     .update(&mut visual, |root, window, cx| {
                         if crews {
-                            root.open_crews(window, cx);
+                            root.select_sidebar_view(SidebarSelection::Crews, window, cx);
+                            root.open_remote_crew_detail("host-crew".into(), window, cx);
                         } else {
-                            root.open_roles(window, cx);
+                            root.select_sidebar_view(SidebarSelection::Roles, window, cx);
+                            root.open_remote_role_detail("host-role-0".into(), window, cx);
                         }
                     })
                     .unwrap();
@@ -7900,12 +8107,14 @@ fn remote_libraries_fit_narrow_zoomed_windows_in_both_languages() {
                             .unwrap();
                         visual.run_until_parked();
                         for selector in [
+                            "SIDEBAR_TEAM_REMOTE_STRIP",
+                            "SIDEBAR_TEAM_FILTER",
+                            "SIDEBAR_TEAM_SCROLL",
                             "REMOTE_LIBRARY_REFRESH",
-                            "PAGINATED_LIST_FOOTER",
                             if crews {
-                                "CREW_TABLE_ROWS"
+                                "REMOTE_CREW_DETAIL"
                             } else {
-                                "ROLE_TABLE_ROWS"
+                                "REMOTE_ROLE_DETAIL"
                             },
                         ] {
                             let bounds = visual.debug_bounds(selector).unwrap();
@@ -7914,8 +8123,7 @@ fn remote_libraries_fit_narrow_zoomed_windows_in_both_languages() {
                                 "{locale:?} {crews} {width} {zoom}: {selector} {bounds:?}"
                             );
                         }
-                        assert!(visual.debug_bounds("NEW_ROLE").is_none());
-                        assert!(visual.debug_bounds("NEW_CREW").is_none());
+                        assert!(visual.debug_bounds("SIDEBAR_TEAM_ADD").is_none());
                     }
                 }
             }
@@ -8182,7 +8390,10 @@ fn remote_library_pages_keep_the_lower_titlebar_band_draggable() {
     window.update(&mut cx, choose_host).unwrap();
     cx.run_until_parked();
     let mut visual = VisualTestContext::from_window(window.into(), &cx);
-    for item in [Item::Roles, Item::Crews] {
+    for item in [
+        Item::RoleDetail("host-role-0".into()),
+        Item::CrewDetail("host-crew".into()),
+    ] {
         window
             .update(&mut visual, |root, _, cx| {
                 root.select_remote_item(item.clone(), cx)
@@ -11142,7 +11353,7 @@ fn settings_visit_keeps_remote_control_unread_and_restores_focus() {
                 remote.terminals["s"].attachment.terminal.clone(),
                 remote.terminals["s2"].attachment.terminal.clone(),
                 remote.sidebar_collapsed,
-                sidebar.active_only(cx),
+                sidebar.sidebar_selection(cx),
             )
         })
         .unwrap();
@@ -11217,7 +11428,10 @@ fn settings_visit_keeps_remote_control_unread_and_restores_focus() {
             let leaves = remote.layouts["remote-tab"].root.leaves();
             assert_eq!(leaves.len(), 2);
             assert_eq!(remote.sidebar_collapsed, sidebar_collapsed_before);
-            assert_eq!(remote.sidebar.read(cx).active_only(cx), sidebar_view_before);
+            assert_eq!(
+                remote.sidebar.read(cx).sidebar_selection(cx),
+                sidebar_view_before
+            );
         })
         .unwrap();
 
@@ -11405,8 +11619,8 @@ fn settings_visit_from_remote_mission_keeps_attachments_and_restores_focus() {
     window
         .update(&mut cx, |root, window, cx| {
             // Preserve a non-Chat local route in the background across the remote Settings visit.
-            root.open_roles(window, cx);
-            assert_eq!(root.route, crate::AppRoute::Roles);
+            root.open_role_detail("role".into(), window, cx);
+            assert_eq!(root.route, crate::AppRoute::RoleDetail("role".into()));
             choose_host(root, window, cx);
         })
         .unwrap();
@@ -11512,7 +11726,7 @@ fn settings_visit_from_remote_mission_keeps_attachments_and_restores_focus() {
     window
         .read_with(&visual, |root, cx| {
             assert!(root.remote_client.is_active());
-            assert_eq!(root.route, crate::AppRoute::Roles);
+            assert_eq!(root.route, crate::AppRoute::RoleDetail("role".into()));
             assert!(matches!(
                 root.remote_client.workspace().unwrap().active,
                 Some(Item::Mission(ref id)) if id == "remote-mission"
@@ -11746,7 +11960,7 @@ fn settings_visit_from_remote_mission_keeps_attachments_and_restores_focus() {
     window
         .read_with(&visual, |root, _| {
             assert!(root.remote_client.is_local());
-            assert_eq!(root.route, crate::AppRoute::Roles);
+            assert_eq!(root.route, crate::AppRoute::RoleDetail("role".into()));
         })
         .unwrap();
 }
@@ -12667,12 +12881,14 @@ fn mission_notifications_skip_active_remote_window_and_use_most_recently_focused
     let local_newer = add_window(&mut cx, &store, temp.path(), "local-newer");
     for window in [local_older, local_newer] {
         window
-            .update(&mut cx, |root, _, _| root.route = AppRoute::Roles)
+            .update(&mut cx, |root, _, _| {
+                root.route = AppRoute::RoleDetail("role".into())
+            })
             .unwrap();
     }
     remote_active
         .update(&mut cx, |root, window, cx| {
-            root.route = AppRoute::Roles;
+            root.route = AppRoute::RoleDetail("role".into());
             choose_host(root, window, cx);
         })
         .unwrap();
@@ -12733,7 +12949,9 @@ fn mission_notifications_skip_active_remote_window_and_use_most_recently_focused
         local_newer.window_id()
     );
     local_older
-        .read_with(&cx, |root, _| assert_eq!(root.route, AppRoute::Roles))
+        .read_with(&cx, |root, _| {
+            assert_eq!(root.route, AppRoute::RoleDetail("role".into()))
+        })
         .unwrap();
     remote_active
         .read_with(&cx, |root, _| {
@@ -12892,7 +13110,7 @@ fn usage_pairing_and_missing_notifications_never_disconnect_a_remote_window() {
     remote
         .update(&mut cx, |root, window, cx| {
             window.activate_window();
-            root.route = AppRoute::Roles;
+            root.route = AppRoute::RoleDetail("role".into());
             choose_host(root, window, cx);
         })
         .unwrap();
@@ -12925,7 +13143,7 @@ fn usage_pairing_and_missing_notifications_never_disconnect_a_remote_window() {
     remote
         .read_with(&cx, |root, _| {
             assert!(root.remote_client.is_active());
-            assert_eq!(root.route, AppRoute::Roles);
+            assert_eq!(root.route, AppRoute::RoleDetail("role".into()));
             assert!(root
                 .remote_client
                 .workspace()
@@ -12985,7 +13203,7 @@ fn usage_pairing_and_missing_notifications_never_disconnect_a_remote_window() {
     remote
         .read_with(&cx, |root, _| {
             assert!(root.remote_client.is_active());
-            assert_eq!(root.route, AppRoute::Roles);
+            assert_eq!(root.route, AppRoute::RoleDetail("role".into()));
             assert!(root
                 .remote_client
                 .workspace()
@@ -13039,7 +13257,7 @@ fn usage_pairing_and_missing_notifications_never_disconnect_a_remote_window() {
     remote
         .read_with(&cx, |root, _| {
             assert!(root.remote_client.is_active());
-            assert_eq!(root.route, AppRoute::Roles);
+            assert_eq!(root.route, AppRoute::RoleDetail("role".into()));
             assert!(root
                 .remote_client
                 .workspace()
@@ -13115,7 +13333,7 @@ fn usage_pairing_and_missing_notifications_never_disconnect_a_remote_window() {
     remote
         .read_with(&cx, |root, _| {
             assert!(root.remote_client.is_active());
-            assert_eq!(root.route, AppRoute::Roles);
+            assert_eq!(root.route, AppRoute::RoleDetail("role".into()));
             assert!(root
                 .remote_client
                 .workspace()
