@@ -455,7 +455,7 @@ impl ClientState {
         let slow_before = matches!(&update, Update::Event(event) if event.name == "remote/latency")
             .then(|| self.slow_links.clone());
         self.apply_inner(update);
-        if slow_before.as_ref().map_or(true, |prev| prev != &self.slow_links) {
+        if slow_before.as_ref() != Some(&self.slow_links) {
             self.state_revision = self.state_revision.wrapping_add(1);
         }
     }

@@ -31,7 +31,11 @@ pub(super) struct RemotePane {
     pub(super) attachment: AttachedChat,
     control_failed: bool,
     pub(super) auto_taken: bool,
-    last_wake_label: Option<(String, Option<std::path::PathBuf>, runner_terminal::terminal::TerminalControl)>,
+    last_wake_label: Option<(
+        String,
+        Option<std::path::PathBuf>,
+        runner_terminal::terminal::TerminalControl,
+    )>,
 }
 
 pub(crate) struct RemoteWindow {
