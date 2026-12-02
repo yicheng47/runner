@@ -13951,6 +13951,11 @@ fn remote_auto_take_recovers_after_occupied_and_release_frames_coalesced_in_same
         mirror.control().controller == TerminalController::None
     });
 
+    // Repaint without advancing the 4 ms wake timer so debug bounds reflect the
+    // settled `None` controller rather than a transient render from claim #2's `cx.notify()`.
+    window.update(&mut visual, |_, _, cx| cx.notify()).unwrap();
+    visual.run_until_parked();
+
     // Prove the pre-wake state: `auto_taken` is still true, `control_failed` is false (no manual
     // take button), and the mirror is already back at `None`.
     assert_eq!(fake.claims.lock().unwrap().len(), 2);
