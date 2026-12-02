@@ -1243,45 +1243,39 @@ fn chat_lifecycle_entry_points_dispatch_once_for_local_and_remote_targets() {
 fn new_terminal_entry_points_inherit_remote_sibling_cwd_when_focused_pane_is_empty() {
     use crate::surfaces::remote_client::tests as remote_test;
     let _theme = crate::theme_snapshot::ThemeGuard::new();
-    for shortcut in [false, true] {
-        let temp = tempfile::tempdir().unwrap();
-        let mut cx = gpui::TestAppContext::single();
-        let (store, fake, _) = remote_test::fixture(&mut cx, temp.path());
-        remote_test::enable_front_page(&fake);
-        fake.set_overview(
-            serde_json::from_value(json!({
-                "projects":[{"id":"p", "name":"Project", "path":"/project/default"}],
-                "tabs":[{"id":"remote-tab", "project":"p", "name":"Shell tab", "pinned":false,
-                    "panes":{"split":"column", "sizes":[0.5,0.5],
-                        "a":{"session":"s"}, "b":{"session":null}}, "shells":[]}],
-                "missions":[],
-                "sessions":{"s":{"kind":"shell", "title":"Sibling", "runtime":"shell",
-                    "status":"stopped", "unread":false, "cwd":"/custom/sibling-folder"}}
-            }))
-            .unwrap(),
-        );
-        let window = remote_test::add_window(&mut cx, &store, temp.path(), "empty-shell-cwd");
-        window.update(&mut cx, remote_test::choose_host).unwrap();
-        cx.run_until_parked();
-        window
-            .update(&mut cx, |root, window, cx| {
-                let layout = root.front_page_layout_mut().unwrap();
-                let empty = layout.root.leaves()[1].id.clone();
-                layout.focus_pane(&empty);
-                assert!(layout.focused_session_id().is_none());
-                if shortcut {
-                    root.new_terminal_action(&crate::NewTerminal, window, cx);
-                } else {
-                    root.new_terminal(window, cx);
-                }
-            })
-            .unwrap();
-        cx.run_until_parked();
-        let calls = remote_test::action_trace(&fake, "startShell");
-        assert_eq!(calls.len(), 1, "shortcut={shortcut}");
-        assert_eq!(calls[0]["cwd"], "/custom/sibling-folder");
-        assert_eq!(calls[0]["project"], "p");
-    }
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = gpui::TestAppContext::single();
+    let (store, fake, _) = remote_test::fixture(&mut cx, temp.path());
+    remote_test::enable_front_page(&fake);
+    fake.set_overview(
+        serde_json::from_value(json!({
+            "projects":[{"id":"p", "name":"Project", "path":"/project/default"}],
+            "tabs":[{"id":"remote-tab", "project":"p", "name":"Shell tab", "pinned":false,
+                "panes":{"split":"column", "sizes":[0.5,0.5],
+                    "a":{"session":"s"}, "b":{"session":null}}, "shells":[]}],
+            "missions":[],
+            "sessions":{"s":{"kind":"shell", "title":"Sibling", "runtime":"shell",
+                "status":"stopped", "unread":false, "cwd":"/custom/sibling-folder"}}
+        }))
+        .unwrap(),
+    );
+    let window = remote_test::add_window(&mut cx, &store, temp.path(), "empty-shell-cwd");
+    window.update(&mut cx, remote_test::choose_host).unwrap();
+    cx.run_until_parked();
+    window
+        .update(&mut cx, |root, window, cx| {
+            let layout = root.front_page_layout_mut().unwrap();
+            let empty = layout.root.leaves()[1].id.clone();
+            layout.focus_pane(&empty);
+            assert!(layout.focused_session_id().is_none());
+            root.new_terminal_action(&crate::NewTerminal, window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let calls = remote_test::action_trace(&fake, "startShell");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["cwd"], "/custom/sibling-folder");
+    assert_eq!(calls[0]["project"], "p");
 }
 
 #[test]

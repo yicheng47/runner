@@ -43,17 +43,25 @@ impl NativeRoot {
         }
     }
 
-    pub(crate) fn sync_theme(&self, window: &Window, cx: &mut Context<Self>) {
+    pub(crate) fn resolved_theme_variant(&self, window: &Window, cx: &App) -> theme::ThemeVariant {
         let system_is_light = matches!(
             window.appearance(),
             WindowAppearance::Light | WindowAppearance::VibrantLight
         );
-        let variant = theme::resolve_variant(
+        theme::resolve_variant(
             self.settings(cx).app_theme,
             system_is_light,
             self.settings(cx).light_app_theme,
             self.settings(cx).dark_app_theme,
-        );
+        )
+    }
+
+    pub(crate) fn sync_theme(&self, window: &Window, cx: &mut Context<Self>) {
+        let variant = self
+            .app_store
+            .read(cx)
+            .theme_preview()
+            .unwrap_or_else(|| self.resolved_theme_variant(window, cx));
         let previous = theme::active_variant();
         if previous != variant {
             theme::set_active_variant(variant);
@@ -420,7 +428,26 @@ impl NativeRoot {
         self.select_sidebar_shortcut(9, window, cx);
     }
 
-    pub(super) fn show_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn show_command_palette_search(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.route == AppRoute::Settings {
+            return;
+        }
+        self.remote_client
+            .refresh_remote_palette(&self.command_palette, cx);
+        self.command_palette.update(cx, |palette, palette_cx| {
+            palette.open_search_direct(window, palette_cx)
+        });
+    }
+
+    pub(crate) fn show_command_palette_root(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.route == AppRoute::Settings {
             return;
         }
@@ -436,7 +463,19 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.show_command_palette(window, cx);
+        #[cfg(target_os = "macos")]
+        self.show_command_palette_search(window, cx);
+        #[cfg(not(target_os = "macos"))]
+        self.show_command_palette_root(window, cx);
+    }
+
+    pub(super) fn open_commands_palette(
+        &mut self,
+        _: &OpenCommands,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_command_palette_root(window, cx);
     }
 
     pub(super) fn search_files(

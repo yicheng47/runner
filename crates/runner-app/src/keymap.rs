@@ -4,7 +4,7 @@ use gpui::{App, KeyBinding, Keystroke};
 use serde::{Deserialize, Deserializer, Serialize};
 
 #[cfg(target_os = "macos")]
-use crate::{Hide, HideOthers, Minimize, Quit, QuitAndStopSessions};
+use crate::{Hide, HideOthers, Minimize, OpenCommands, Quit, QuitAndStopSessions};
 
 use crate::{CloseFileTab, FindInFile, NextFileTab, PreviousFileTab};
 use crate::{
@@ -252,6 +252,15 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 description_key: "keymap.command-palette.description",
                 scope: KeymapScope::Global,
                 default: default_combo("cmd-k", None, false),
+                fixed: false,
+            },
+            #[cfg(target_os = "macos")]
+            KeymapEntry {
+                id: "commands",
+                title_key: "keymap.commands.title",
+                description_key: "keymap.commands.description",
+                scope: KeymapScope::Global,
+                default: default_combo("shift-cmd-p", None, false),
                 fixed: false,
             },
             KeymapEntry {
@@ -1112,11 +1121,11 @@ fn binding_context(entry: &KeymapEntry, combo: &KeyCombo) -> Option<&'static str
     let modified = combo.meta || (cfg!(any(windows, target_os = "linux")) && combo.ctrl);
     match entry.id {
         // The launcher's search is focused on every Start page.
-        "new-chat" | "command-palette" if modified => {
+        "new-chat" | "command-palette" | "commands" if modified => {
             Some("!(TextInput && !LauncherSearch) && !Settings")
         }
         "page-previous" | "page-next" if modified => Some("!TextInput && !Settings"),
-        "new-chat" | "command-palette" | "page-previous" | "page-next" => {
+        "new-chat" | "command-palette" | "commands" | "page-previous" | "page-next" => {
             Some("!TextInput && !Settings && !Terminal")
         }
         "toggle-sidebar" | "switch-sidebar-view" | "toggle-session-info" => {
@@ -1248,6 +1257,8 @@ pub(crate) fn install_bindings(
                 "new-terminal" => load_binding(&binding, NewTerminal, context, cx),
                 "new-mission" => load_binding(&binding, NewMission, context, cx),
                 "command-palette" => load_binding(&binding, CommandPalette, context, cx),
+                #[cfg(target_os = "macos")]
+                "commands" => load_binding(&binding, OpenCommands, context, cx),
                 "search-files" => load_binding(&binding, SearchFiles, context, cx),
                 "toggle-session-info" => load_binding(&binding, ToggleSessionInfo, context, cx),
                 "toggle-sidebar" => load_binding(&binding, ToggleSidebar, context, cx),

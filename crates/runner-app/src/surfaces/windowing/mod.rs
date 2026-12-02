@@ -434,6 +434,9 @@ impl NativeRoot {
         self.save_main_window_state(window, cx);
         self.save_settings(cx);
         self.attached.clear();
+        self.command_palette.update(cx, |palette, palette_cx| {
+            palette.dismiss_without_focus(palette_cx)
+        });
         self.remote_client.disconnect();
         self.side_panel.files.release(cx);
         self.mission_workspace

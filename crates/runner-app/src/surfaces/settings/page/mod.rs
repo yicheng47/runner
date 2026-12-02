@@ -114,7 +114,7 @@ impl SettingsPane {
         }
     }
 
-    fn key(self) -> &'static str {
+    pub(crate) fn key(self) -> &'static str {
         match self {
             Self::Account => "account",
             Self::General => "general",
@@ -137,32 +137,40 @@ impl SettingsPane {
         }
     }
 
-    fn label(self) -> &'static str {
-        match self {
-            Self::Account => crate::i18n::text("account.title"),
-            Self::General => crate::i18n::text("ui.general"),
-            Self::Missions => crate::i18n::text("ui.missions"),
-            Self::Appearance => crate::i18n::text("ui.appearance"),
-            Self::Remote => crate::i18n::text("ui.remote_access"),
-            Self::Notifications => crate::i18n::text("ui.notifications"),
-            Self::Terminal => crate::i18n::text("ui.terminal"),
-            Self::Shortcuts => crate::i18n::text("ui.keyboard_shortcuts"),
-            Self::SidePanel => crate::i18n::text("side_panel.panel"),
-            Self::Files => crate::i18n::text("ui.files"),
-            Self::Agents => crate::i18n::text("ui.agents"),
-            Self::Usage => crate::i18n::text("ui.usage"),
-            Self::Skills => crate::i18n::text("ui.skills"),
-            Self::Mcp => "MCP",
-            Self::Privacy => crate::i18n::text("privacy.title"),
-            Self::Updates => crate::i18n::text("ui.updates"),
-            Self::About => crate::i18n::text("ui.about"),
-            Self::Archived => crate::i18n::text("ui.archived"),
-        }
+    pub(crate) fn label_key(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Account => "account.title",
+            Self::General => "ui.general",
+            Self::Missions => "ui.missions",
+            Self::Appearance => "ui.appearance",
+            Self::Remote => "ui.remote_access",
+            Self::Notifications => "ui.notifications",
+            Self::Terminal => "ui.terminal",
+            Self::Shortcuts => "ui.keyboard_shortcuts",
+            Self::SidePanel => "side_panel.panel",
+            Self::Files => "ui.files",
+            Self::Agents => "ui.agents",
+            Self::Usage => "ui.usage",
+            Self::Skills => "ui.skills",
+            Self::Mcp => return None,
+            Self::Privacy => "privacy.title",
+            Self::Updates => "ui.updates",
+            Self::About => "ui.about",
+            Self::Archived => "ui.archived",
+        })
     }
 
-    /// Row labels the Settings search matches besides the pane's own label.
-    fn search_terms(self) -> Vec<&'static str> {
-        let keys: &[&'static str] = match self {
+    pub(crate) fn label(self) -> &'static str {
+        self.label_key().map_or("MCP", crate::i18n::text)
+    }
+
+    pub(crate) fn label_for(self, locale: crate::i18n::Locale) -> &'static str {
+        self.label_key()
+            .map_or("MCP", |key| crate::i18n::text_for(locale, key))
+    }
+
+    pub(crate) fn search_term_keys(self) -> &'static [&'static str] {
+        match self {
             Self::General => &[
                 "settings.file_links",
                 "settings.file_link_open_in",
@@ -195,6 +203,12 @@ impl SettingsPane {
                 "ui.changes",
                 "ui.sessions",
             ],
+            Self::Files => &[
+                "side_panel.file_icons",
+                "side_panel.font",
+                "side_panel.font_size",
+                "side_panel.markdown_open_as",
+            ],
             Self::Privacy => &[
                 "privacy.telemetry_section",
                 "privacy.heartbeat_label",
@@ -204,11 +218,18 @@ impl SettingsPane {
             ],
             Self::About => &["ui.application_logs"],
             _ => &[],
-        };
-        keys.iter().map(|key| crate::i18n::text(key)).collect()
+        }
     }
 
-    fn icon(self) -> &'static str {
+    /// Row labels the Settings search matches besides the pane's own label.
+    fn search_terms(self) -> Vec<&'static str> {
+        self.search_term_keys()
+            .iter()
+            .map(|key| crate::i18n::text(key))
+            .collect()
+    }
+
+    pub(crate) fn icon(self) -> &'static str {
         match self {
             Self::Account => "user-round.svg",
             Self::General => "settings.svg",
@@ -254,7 +275,7 @@ const SYSTEM_PANES: &[SettingsPane] = &[
     SettingsPane::About,
 ];
 
-const NAV_GROUPS: &[(&str, &[SettingsPane])] = &[
+pub(crate) const NAV_GROUPS: &[(&str, &[SettingsPane])] = &[
     ("ui.app", APP_PANES),
     ("side_panel.group", SIDE_PANEL_PANES),
     ("ui.integrations", INTEGRATION_PANES),
@@ -1190,7 +1211,7 @@ impl NativeRoot {
             });
     }
 
-    fn set_theme_intent(&mut self, intent: ThemeIntent, cx: &mut Context<Self>) {
+    pub(crate) fn set_theme_intent(&mut self, intent: ThemeIntent, cx: &mut Context<Self>) {
         if self.update_app_settings(cx, true, |settings| {
             update_if_changed(&mut settings.app_theme, intent)
         }) {
@@ -1198,7 +1219,7 @@ impl NativeRoot {
         }
     }
 
-    pub(super) fn set_light_theme(&mut self, theme: LightTheme, cx: &mut Context<Self>) {
+    pub(crate) fn set_light_theme(&mut self, theme: LightTheme, cx: &mut Context<Self>) {
         if self.update_app_settings(cx, true, |settings| {
             update_if_changed(&mut settings.light_app_theme, theme)
         }) {
@@ -1206,7 +1227,7 @@ impl NativeRoot {
         }
     }
 
-    pub(super) fn set_dark_theme(&mut self, theme: DarkTheme, cx: &mut Context<Self>) {
+    pub(crate) fn set_dark_theme(&mut self, theme: DarkTheme, cx: &mut Context<Self>) {
         if self.update_app_settings(cx, true, |settings| {
             update_if_changed(&mut settings.dark_app_theme, theme)
         }) {
@@ -1214,7 +1235,7 @@ impl NativeRoot {
         }
     }
 
-    fn set_terminal_font_size(&mut self, size: u16, cx: &mut Context<Self>) {
+    pub(crate) fn set_terminal_font_size(&mut self, size: u16, cx: &mut Context<Self>) {
         let size = size.clamp(TERMINAL_FONT_SIZE_MIN, TERMINAL_FONT_SIZE_MAX);
         if self.update_app_settings(cx, true, |settings| {
             update_if_changed(&mut settings.terminal_font_size, size)

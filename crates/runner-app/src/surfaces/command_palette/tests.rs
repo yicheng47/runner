@@ -1,0 +1,2493 @@
+use super::catalog::*;
+use super::*;
+use crate::app_settings::{
+    AppSettings, TERMINAL_FONT_SIZE_DEFAULT, TERMINAL_FONT_SIZE_MAX, TERMINAL_FONT_SIZE_MIN,
+};
+use crate::surfaces::settings::page::NAV_GROUPS;
+use crate::theme::{DarkTheme, LightTheme, ThemeIntent, ThemeVariant};
+use runner_core::protocol::command::{RunnerCommandState, RunnerCommandStatus};
+use runner_core::protocol::crew::CrewListItem;
+use runner_core::protocol::mission::MissionSummary;
+use runner_core::protocol::model::{Crew, Mission, MissionStatus, Role, SessionStatus};
+use runner_core::protocol::project::ProjectRow;
+use runner_core::protocol::session::DirectSessionEntry;
+
+fn sample_item(
+    group: PaletteGroup,
+    id: &str,
+    label: &str,
+    search_text: &str,
+    order: usize,
+) -> PaletteItem {
+    PaletteItem {
+        group,
+        leading: PaletteLeading::Icon(ChatIcon::generic("search.svg")),
+        live: false,
+        id: id.into(),
+        recent_key: id.into(),
+        label: label.into(),
+        context: None,
+        shortcut: None,
+        is_pill: false,
+        is_checked: false,
+        destination: PaletteDestination::SettingsPage(SettingsPane::General),
+        search_text: search_text.to_lowercase(),
+        order,
+    }
+}
+
+fn sample_chat(id: &str, runtime: &str, title: Option<&str>) -> DirectSessionEntry {
+    DirectSessionEntry {
+        claude_account: None,
+        session_id: id.into(),
+        project_id: None,
+        role_id: Some("role".into()),
+        handle: Some("coder".into()),
+        agent_runtime: runtime.into(),
+        agent_command: runtime.into(),
+        agent_model: None,
+        agent_effort: None,
+        display_name: "Codex".into(),
+        status: SessionStatus::Running,
+        title: title.map(str::to_owned),
+        live_title: None,
+        cwd: Some("/Users/jason/repos/runner".into()),
+        started_at: None,
+        stopped_at: None,
+        resumable: true,
+        native_fork: true,
+        forkable: false,
+        agent_session_key: None,
+        pinned: false,
+        archived_at: None,
+    }
+}
+
+fn sample_mission(id: &str, title: &str, crew_name: Option<&str>) -> MissionSummary {
+    let now = chrono::Utc::now();
+    MissionSummary {
+        session_statuses: Vec::new(),
+        mission: Mission {
+            id: id.into(),
+            crew_id: Some("crew-1".into()),
+            project_id: None,
+            title: title.into(),
+            status: MissionStatus::Running,
+            goal_override: None,
+            cwd: None,
+            started_at: now,
+            stopped_at: None,
+            pinned_at: None,
+            archived_at: None,
+            linked_chat: None,
+        },
+        crew_name: crew_name.map(str::to_owned),
+        pending_ask_count: 0,
+        any_session_live: true,
+        all_sessions_live: true,
+        activity: None,
+        phase: None,
+    }
+}
+
+fn sample_role(id: &str, handle: &str, display_name: &str) -> Role {
+    let now = chrono::Utc::now();
+    Role {
+        id: id.into(),
+        handle: handle.into(),
+        display_name: display_name.into(),
+        runtime: "codex".into(),
+        command: "codex".into(),
+        args: Vec::new(),
+        working_dir: None,
+        system_prompt: None,
+        env: std::collections::HashMap::new(),
+        model: None,
+        effort: None,
+        codex_speed: None,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+fn sample_crew(id: &str, name: &str) -> CrewListItem {
+    let now = chrono::Utc::now();
+    CrewListItem {
+        crew: Crew {
+            id: id.into(),
+            name: name.into(),
+            system_prompt_addendum: None,
+            created_at: now,
+            updated_at: now,
+        },
+        role_count: 2,
+        members: Vec::new(),
+    }
+}
+
+fn root_items_for(
+    settings: &AppSettings,
+    active_scopes: ActiveScopes,
+    active_variant: ThemeVariant,
+    command_status: Option<&RunnerCommandStatus>,
+    update_visible: bool,
+    update_version: Option<&str>,
+) -> Vec<PaletteItem> {
+    root_command_items(&RootCatalogContext {
+        settings,
+        active_scopes,
+        active_variant,
+        command_status,
+        update_visible,
+        update_version: update_version.map(str::to_owned),
+        remote_client: None,
+    })
+}
+
+fn flat_ids(visible: &VisiblePalette) -> Vec<&str> {
+    visible
+        .groups
+        .iter()
+        .flat_map(|group| group.items.iter().map(|item| item.id.as_str()))
+        .collect()
+}
+
+#[test]
+fn empty_query_groups_kinds_preserves_order_and_deduplicates_recents() {
+    let items = vec![
+        sample_item(PaletteGroup::Crews, "crew-1", "Crew 1", "crew 1", 0),
+        sample_item(
+            PaletteGroup::Missions,
+            "mission-2",
+            "Mission 2",
+            "mission 2",
+            1,
+        ),
+        sample_item(PaletteGroup::Chats, "chat-1", "Chat 1", "chat 1", 0),
+        sample_item(
+            PaletteGroup::Missions,
+            "mission-1",
+            "Mission 1",
+            "mission 1",
+            0,
+        ),
+        sample_item(PaletteGroup::Roles, "role-1", "@coder", "coder", 0),
+    ];
+
+    let visible = build_visible_palette(&items, "", &[]);
+    assert_eq!(
+        visible
+            .groups
+            .iter()
+            .map(|group| group.group)
+            .collect::<Vec<_>>(),
+        [
+            PaletteGroup::Missions,
+            PaletteGroup::Chats,
+            PaletteGroup::Roles,
+            PaletteGroup::Crews
+        ]
+    );
+    assert_eq!(
+        flat_ids(&visible),
+        ["mission-1", "mission-2", "chat-1", "role-1", "crew-1"]
+    );
+
+    // Recents appear first (up to 5), silently drop unresolved entries, and are not duplicated.
+    let recents = vec![
+        "missing-id".to_owned(),
+        "chat-1".to_owned(),
+        "mission-2".to_owned(),
+    ];
+    let with_recents = build_visible_palette(&items, "", &recents);
+    assert_eq!(with_recents.groups[0].group, PaletteGroup::Recents);
+    assert_eq!(
+        with_recents.groups[0]
+            .items
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        ["chat-1", "mission-2"]
+    );
+    assert_eq!(
+        flat_ids(&with_recents),
+        ["chat-1", "mission-2", "mission-1", "role-1", "crew-1"]
+    );
+}
+
+#[test]
+fn recents_list_displays_at_most_five_resolved_items() {
+    let items: Vec<_> = (0..8)
+        .map(|i| {
+            sample_item(
+                PaletteGroup::Commands,
+                &format!("cmd-{i}"),
+                &format!("Command {i}"),
+                &format!("command {i}"),
+                i,
+            )
+        })
+        .collect();
+    let recents = vec![
+        "gone-1".to_owned(),
+        "cmd-7".to_owned(),
+        "cmd-5".to_owned(),
+        "gone-2".to_owned(),
+        "cmd-3".to_owned(),
+        "cmd-2".to_owned(),
+        "cmd-1".to_owned(),
+        "cmd-0".to_owned(),
+    ];
+    let visible = build_visible_palette(&items, "", &recents);
+    assert_eq!(visible.groups[0].group, PaletteGroup::Recents);
+    assert_eq!(visible.groups[0].items.len(), 5);
+    assert_eq!(
+        visible.groups[0]
+            .items
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        ["cmd-7", "cmd-5", "cmd-3", "cmd-2", "cmd-1"]
+    );
+    // The 6th recent ("cmd-0") stays in COMMANDS since it wasn't promoted into RECENTS.
+    assert!(visible.groups[1]
+        .items
+        .iter()
+        .any(|item| item.id == "cmd-0"));
+}
+
+#[test]
+fn word_substring_matching_and_group_match_tier_ordering() {
+    let items = vec![
+        // Missions comes before Chats by default, but matches only in other text (crew/context).
+        sample_item(
+            PaletteGroup::Missions,
+            "m-context",
+            "Release prep",
+            "release prep split-team",
+            0,
+        ),
+        // Roles matches inside a title word (TitleContains).
+        sample_item(
+            PaletteGroup::Roles,
+            "r-contains",
+            "Unsplitter",
+            "unsplitter",
+            0,
+        ),
+        // Chats matches a title word prefix (TitleWordPrefix).
+        sample_item(
+            PaletteGroup::Chats,
+            "c-prefix",
+            "Split view drag fix",
+            "split view drag fix runner",
+            0,
+        ),
+    ];
+
+    let visible = build_visible_palette(&items, "  SPLIT ", &[]);
+    assert_eq!(
+        visible
+            .groups
+            .iter()
+            .map(|group| group.group)
+            .collect::<Vec<_>>(),
+        [
+            PaletteGroup::Chats,
+            PaletteGroup::Roles,
+            PaletteGroup::Missions
+        ]
+    );
+    assert_eq!(flat_ids(&visible), ["c-prefix", "r-contains", "m-context"]);
+
+    // Every whitespace-separated word must match (no fuzzy subsequence matching).
+    let multi = build_visible_palette(&items, "split runner", &[]);
+    assert_eq!(flat_ids(&multi), ["c-prefix"]);
+    assert!(build_visible_palette(&items, "splt", &[]).is_empty());
+}
+
+#[test]
+fn root_catalog_lists_every_non_system_keymap_entry_with_live_rebound_shortcuts() {
+    let mut settings = AppSettings::default();
+    let custom_combo = keymap::KeyCombo {
+        meta: true,
+        ctrl: false,
+        alt: true,
+        shift: false,
+        code: "KeyZ".into(),
+        label: None,
+        shift_optional: false,
+    };
+    settings
+        .keymap_overrides
+        .insert("split-pane-right".into(), Some(custom_combo.clone()));
+    settings.keymap_overrides.insert("zoom-in".into(), None);
+
+    let all_scopes = ActiveScopes {
+        chat_split: true,
+        mission: true,
+        terminal: true,
+    };
+    let not_installed = RunnerCommandStatus::not_installed();
+    let items = root_items_for(
+        &settings,
+        all_scopes,
+        ThemeVariant::Carbon,
+        Some(&not_installed),
+        true,
+        Some("0.21.1"),
+    );
+
+    // Every non-system, non-tab, non-palette keymap entry must be present at Root.
+    for entry in keymap::entries() {
+        let excluded = keymap::is_tab_selection_entry(entry)
+            || matches!(
+                entry.id,
+                "command-palette" | "commands" | "system-close-window"
+            );
+        let found = items.iter().find(|item| item.id == entry.id);
+        if excluded {
+            assert!(
+                found.is_none(),
+                "excluded keymap entry leaked: {}",
+                entry.id
+            );
+        } else {
+            let item = found.unwrap_or_else(|| panic!("missing keymap entry: {}", entry.id));
+            let expected_shortcut = keymap::effective_binding(entry.id, &settings.keymap_overrides)
+                .map(|combo| keymap::format_combo(&combo));
+            assert_eq!(item.shortcut, expected_shortcut, "{}", entry.id);
+        }
+    }
+
+    // Rebound shortcut updates live and unbound shortcut clears the pill.
+    let split_right = items
+        .iter()
+        .find(|item| item.id == "split-pane-right")
+        .unwrap();
+    assert_eq!(
+        split_right.shortcut.as_deref(),
+        Some(keymap::format_combo(&custom_combo).as_str())
+    );
+    let zoom_in = items.iter().find(|item| item.id == "zoom-in").unwrap();
+    assert_eq!(zoom_in.shortcut, None);
+    assert_eq!(zoom_in.context.as_deref(), Some("100%"));
+
+    // Verify all 40 max-visible entries on macOS (39 on Windows/Linux without window material).
+    let expected_count = if cfg!(target_os = "macos") { 40 } else { 39 };
+    assert_eq!(items.len(), expected_count);
+
+    // Show update carries its version context.
+    let show_update = items.iter().find(|item| item.id == "show-update").unwrap();
+    assert_eq!(show_update.context.as_deref(), Some("0.21.1"));
+
+    // Pill commands carry is_pill=true; Search carries live command-palette shortcut on macOS only.
+    for pill_id in ["search", "switch-theme", "settings"] {
+        let pill = items.iter().find(|item| item.id == pill_id).unwrap();
+        assert!(pill.is_pill, "{pill_id}");
+    }
+    let search_pill = items.iter().find(|item| item.id == "search").unwrap();
+    if cfg!(target_os = "macos") {
+        assert_eq!(
+            search_pill.shortcut,
+            keymap::effective_binding("command-palette", &settings.keymap_overrides)
+                .map(|combo| keymap::format_combo(&combo))
+        );
+    } else {
+        assert_eq!(search_pill.shortcut, None);
+    }
+}
+
+#[test]
+fn root_catalog_gates_scoped_commands_by_captured_focus_context() {
+    let settings = AppSettings::default();
+
+    let none = root_items_for(
+        &settings,
+        ActiveScopes::default(),
+        ThemeVariant::Carbon,
+        None,
+        false,
+        None,
+    );
+    for scoped in [
+        "pane-previous",
+        "pane-next",
+        "toggle-terminal-drawer",
+        "mission-tab-previous",
+        "mission-tab-next",
+        "find-in-terminal",
+    ] {
+        assert!(!none.iter().any(|item| item.id == scoped), "{scoped}");
+    }
+
+    let split = root_items_for(
+        &settings,
+        ActiveScopes {
+            chat_split: true,
+            mission: false,
+            terminal: false,
+        },
+        ThemeVariant::Carbon,
+        None,
+        false,
+        None,
+    );
+    assert!(split.iter().any(|item| item.id == "pane-previous"));
+    assert!(split.iter().any(|item| item.id == "pane-next"));
+    assert!(!split.iter().any(|item| item.id == "toggle-terminal-drawer"));
+    assert!(!split.iter().any(|item| item.id == "find-in-terminal"));
+
+    let mission = root_items_for(
+        &settings,
+        ActiveScopes {
+            chat_split: false,
+            mission: true,
+            terminal: false,
+        },
+        ThemeVariant::Carbon,
+        None,
+        false,
+        None,
+    );
+    assert!(mission
+        .iter()
+        .any(|item| item.id == "toggle-terminal-drawer"));
+    assert!(mission.iter().any(|item| item.id == "mission-tab-previous"));
+    assert!(mission.iter().any(|item| item.id == "mission-tab-next"));
+    assert!(!mission.iter().any(|item| item.id == "pane-previous"));
+
+    let terminal = root_items_for(
+        &settings,
+        ActiveScopes {
+            chat_split: false,
+            mission: false,
+            terminal: true,
+        },
+        ThemeVariant::Carbon,
+        None,
+        false,
+        None,
+    );
+    assert!(terminal.iter().any(|item| item.id == "find-in-terminal"));
+    assert!(!terminal.iter().any(|item| item.id == "pane-previous"));
+    assert!(!terminal.iter().any(|item| item.id == "mission-tab-next"));
+}
+
+#[test]
+fn palette_offers_exactly_one_command_install_action_by_state() {
+    let settings = AppSettings::default();
+    let not_installed = RunnerCommandStatus::not_installed();
+    let items = root_items_for(
+        &settings,
+        ActiveScopes::default(),
+        ThemeVariant::Carbon,
+        Some(&not_installed),
+        false,
+        None,
+    );
+    assert!(items.iter().any(|item| {
+        item.label == "Install runner CLI"
+            && item.destination == PaletteDestination::InstallRunnerCommand
+    }));
+    assert!(!items
+        .iter()
+        .any(|item| item.destination == PaletteDestination::UninstallRunnerCommand));
+
+    let installed = RunnerCommandStatus {
+        state: RunnerCommandState::Installed,
+        path: Some("/tmp/runner".into()),
+        shadowed_by: None,
+    };
+    let items = root_items_for(
+        &settings,
+        ActiveScopes::default(),
+        ThemeVariant::Carbon,
+        Some(&installed),
+        false,
+        None,
+    );
+    assert!(items.iter().any(|item| {
+        item.label == "Uninstall runner CLI"
+            && item.destination == PaletteDestination::UninstallRunnerCommand
+    }));
+    assert!(!items
+        .iter()
+        .any(|item| item.destination == PaletteDestination::InstallRunnerCommand));
+
+    let foreign = RunnerCommandStatus {
+        state: RunnerCommandState::Foreign,
+        path: Some("/tmp/runner".into()),
+        shadowed_by: None,
+    };
+    let items = root_items_for(
+        &settings,
+        ActiveScopes::default(),
+        ThemeVariant::Carbon,
+        Some(&foreign),
+        false,
+        None,
+    );
+    assert!(!items.iter().any(|item| matches!(
+        item.destination,
+        PaletteDestination::InstallRunnerCommand | PaletteDestination::UninstallRunnerCommand
+    )));
+}
+
+#[test]
+fn search_pill_is_strictly_places_only_and_preserves_runtime_icons_and_context() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let project = ProjectRow {
+        id: "proj-1".into(),
+        name: "runner".into(),
+        cwd: "/Users/jason/repos/runner".into(),
+        position: 0,
+        created_at: "2026-12-02T00:00:00Z".into(),
+    };
+    let mission = sample_mission("m-1", "Ship 0.21", Some("codex duo"));
+    let role = sample_role("r-1", "coder", "Implementer");
+    let crew = sample_crew("c-1", "neon trio");
+    let mut chat = sample_chat("s-1", "codex", Some("Renamed chat"));
+    chat.project_id = Some("proj-1".into());
+
+    let items = local_search_items(
+        std::slice::from_ref(&mission),
+        std::slice::from_ref(&chat),
+        std::slice::from_ref(&role),
+        std::slice::from_ref(&crew),
+        std::slice::from_ref(&project),
+    );
+    assert_eq!(items.len(), 4);
+    assert!(items.iter().all(|item| matches!(
+        item.group,
+        PaletteGroup::Missions
+            | PaletteGroup::Chats
+            | PaletteGroup::Terminals
+            | PaletteGroup::Roles
+            | PaletteGroup::Crews
+    )));
+    assert_eq!(
+        items
+            .iter()
+            .find(|i| i.id == "m-1")
+            .unwrap()
+            .context
+            .as_deref(),
+        Some("codex duo")
+    );
+    assert_eq!(
+        items
+            .iter()
+            .find(|i| i.id == "s-1")
+            .unwrap()
+            .context
+            .as_deref(),
+        Some("runner")
+    );
+    assert_eq!(
+        items
+            .iter()
+            .find(|i| i.id == "r-1")
+            .unwrap()
+            .context
+            .as_deref(),
+        Some("Implementer")
+    );
+
+    // Zero command matches inside [Search].
+    assert!(build_visible_palette(&items, "zoom", &[]).is_empty());
+
+    // Provider marks and liveness match session state.
+    for (runtime, path) in [
+        ("claude-code", "claude.svg"),
+        ("codex", "openai.svg"),
+        ("trae", "trae.svg"),
+        ("copilot", "copilot.svg"),
+        ("pi", "pi.svg"),
+        ("antigravity", "antigravity-icon.png"),
+        ("shell", "square-terminal.svg"),
+        ("unknown", "message-square.svg"),
+    ] {
+        chat.agent_runtime = runtime.into();
+        for status in [
+            SessionStatus::Running,
+            SessionStatus::Stopped,
+            SessionStatus::Crashed,
+        ] {
+            chat.status = status;
+            let items = local_search_items(&[], std::slice::from_ref(&chat), &[], &[], &[]);
+            let result = &items[0];
+            assert_eq!(
+                result.group,
+                if runtime == "shell" {
+                    PaletteGroup::Terminals
+                } else {
+                    PaletteGroup::Chats
+                }
+            );
+            let PaletteLeading::Icon(icon) = &result.leading else {
+                panic!("expected icon");
+            };
+            assert_eq!(icon.asset_path(), path);
+            assert_eq!(result.live, status == SessionStatus::Running);
+        }
+    }
+}
+
+#[test]
+fn switch_theme_catalog_lists_all_twelve_themes_grouped_dark_then_light() {
+    let settings = AppSettings::default();
+    let items = switch_theme_items(
+        &settings,
+        ThemeVariant::Carbon,
+        Some(ThemeVariant::CatppuccinMocha),
+    );
+    assert_eq!(items.len(), 12);
+    let visible = build_visible_palette(&items, "", &[]);
+    assert_eq!(
+        visible
+            .groups
+            .iter()
+            .map(|group| (group.group, group.items.len()))
+            .collect::<Vec<_>>(),
+        [
+            (PaletteGroup::DarkThemes, 6),
+            (PaletteGroup::LightThemes, 6)
+        ]
+    );
+    assert!(visible.groups[0].items[0].is_checked);
+    assert_eq!(
+        visible.groups[0].items[0].context.as_deref(),
+        Some("Active")
+    );
+    assert_eq!(
+        visible.groups[0].items[1].context.as_deref(),
+        Some("Previewing · Enter to apply, Esc to revert")
+    );
+    assert_eq!(
+        visible.groups[1].items[0].context.as_deref(),
+        Some("Saved light theme")
+    );
+}
+
+#[test]
+fn settings_catalog_lists_all_sixteen_pages_in_nav_groups_order() {
+    let items = settings_items(Some("0.21.1"));
+    let expected_panes: Vec<SettingsPane> = NAV_GROUPS
+        .iter()
+        .flat_map(|(_, panes)| panes.iter().copied())
+        .collect();
+    assert_eq!(expected_panes.len(), 16);
+    assert_eq!(items.len(), 16);
+    let actual_panes: Vec<SettingsPane> = items
+        .iter()
+        .map(|item| match item.destination {
+            PaletteDestination::SettingsPage(pane) => pane,
+            _ => panic!("expected SettingsPage"),
+        })
+        .collect();
+    assert_eq!(actual_panes, expected_panes);
+    let updates = items
+        .iter()
+        .find(|item| item.destination == PaletteDestination::SettingsPage(SettingsPane::Updates))
+        .unwrap();
+    assert!(updates.context.as_deref().unwrap().contains("0.21.1"));
+
+    // English Panel and Files descriptions/search terms match the implemented settings controls.
+    let side_panel_matches = build_visible_palette(&items, "changes", &[]);
+    assert!(side_panel_matches
+        .groups
+        .iter()
+        .flat_map(|group| &group.items)
+        .any(|item| item.destination == PaletteDestination::SettingsPage(SettingsPane::SidePanel)));
+    let files_matches = build_visible_palette(&items, "markdown", &[]);
+    assert!(files_matches
+        .groups
+        .iter()
+        .flat_map(|group| &group.items)
+        .any(|item| item.destination == PaletteDestination::SettingsPage(SettingsPane::Files)));
+    let icon_matches = build_visible_palette(&items, "file icons", &[]);
+    assert!(icon_matches
+        .groups
+        .iter()
+        .flat_map(|group| &group.items)
+        .any(|item| item.destination == PaletteDestination::SettingsPage(SettingsPane::Files)));
+    assert!(build_visible_palette(&items, "hidden files", &[]).is_empty());
+    assert!(build_visible_palette(&items, "wrap", &[]).is_empty());
+}
+
+#[test]
+fn search_matches_literal_at_handles_and_theme_status_contexts_stably_during_preview() {
+    // Roles and untitled handled chats both match literal "@handle" as well as bare "handle".
+    let mut untitled_role_chat = sample_chat("chat-role", "codex", None);
+    untitled_role_chat.handle = Some("coder".into());
+    untitled_role_chat.cwd = Some("/tmp/runner".into());
+    let role = sample_role("role-1", "coder", "Principal Engineer");
+    let places = local_search_items(&[], &[untitled_role_chat], &[role], &[], &[]);
+    for query in ["@coder", "coder"] {
+        let visible = build_visible_palette(&places, query, &[]);
+        assert_eq!(flat_ids(&visible), ["chat-role", "role-1"], "{query}");
+    }
+
+    // Switch theme searches static Active / Saved dark / Saved light status in English & zh-hans.
+    let settings = AppSettings::default();
+    for locale in [i18n::Locale::English, i18n::Locale::SimplifiedChinese] {
+        i18n::testing::with_locale(locale, || {
+            let items = switch_theme_items(
+                &settings,
+                ThemeVariant::Carbon,
+                Some(ThemeVariant::RunnerLight),
+            );
+            for active_query in ["active", i18n::text("palette.theme.active")] {
+                let matched = build_visible_palette(&items, active_query, &[]);
+                assert_eq!(flat_ids(&matched), ["theme-carbon"], "{active_query}");
+            }
+            for saved_query in [
+                "saved",
+                "saved light",
+                i18n::text("palette.theme.saved_light"),
+            ] {
+                let matched = build_visible_palette(&items, saved_query, &[]);
+                assert_eq!(flat_ids(&matched), ["theme-runner-light"], "{saved_query}");
+            }
+            // Transient preview label does not destabilize filtering when arrowing across themes.
+            assert!(build_visible_palette(&items, "previewing", &[]).is_empty());
+        });
+    }
+
+    // End-to-end live preview stability: typing "saved" inside [Switch theme] matches Runner Light,
+    // previews it live (changing displayed context to Previewing), and keeps it matched & selected.
+    use crate::surfaces::start_chat::tests::modal_harness;
+    use crate::surfaces::start_chat::ChatMode;
+    let mut harness = modal_harness(1200., 1000., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let palette = harness.read_root(|root, _| root.command_palette.clone());
+    harness.act(|root, window, cx| {
+        root.start_chat_modal = None;
+        root.set_theme_intent(ThemeIntent::Dark, cx);
+        root.set_dark_theme(DarkTheme::Runner, cx);
+        root.set_light_theme(LightTheme::RunnerLight, cx);
+        root.sync_theme(window, cx);
+    });
+    harness.visual.run_until_parked();
+    harness.visual.update(|window, cx| {
+        palette.update(cx, |palette, cx| {
+            palette.open(window, cx);
+            palette.push_scope(PaletteScope::SwitchTheme, window, cx);
+        });
+    });
+    harness.visual.run_until_parked();
+    harness.visual.simulate_input("saved");
+    harness.visual.run_until_parked();
+    assert_eq!(theme::active_variant(), ThemeVariant::RunnerLight);
+    palette.read_with(&harness.visual, |palette, cx| {
+        let visible = palette.visible_palette(cx);
+        assert_eq!(flat_ids(&visible), ["theme-runner-light"]);
+        assert_eq!(palette.active_index, 0);
+        assert_eq!(
+            visible.get(0).unwrap().context.as_deref(),
+            Some(i18n::text("palette.theme.previewing"))
+        );
+    });
+    harness.visual.simulate_keystrokes("escape");
+    harness.visual.run_until_parked();
+    assert_eq!(theme::active_variant(), ThemeVariant::Carbon);
+}
+
+#[test]
+fn chat_label_and_search_match_the_shipped_composition() {
+    assert_eq!(chat_label(Some("coder"), "Codex", None), "@coder");
+    assert_eq!(
+        chat_label(Some("coder"), "Codex", Some("Release prep")),
+        "Release prep"
+    );
+    assert_eq!(chat_label(None, "Shell", None), "Shell");
+    assert_eq!(
+        chat_search_text(
+            Some("Coder"),
+            "Codex",
+            Some("Release Prep"),
+            Some("/Users/Jason/Runner"),
+            Some("runner"),
+        ),
+        "coder release prep /users/jason/runner runner"
+    );
+}
+
+#[test]
+fn shell_sessions_are_terminal_palette_items_not_chats() {
+    assert_eq!(session_palette_group("shell"), PaletteGroup::Terminals);
+    assert_eq!(session_palette_group("codex"), PaletteGroup::Chats);
+}
+
+#[test]
+fn palette_switch_sidebar_view_is_translated_searchable_and_executes() {
+    let settings = AppSettings::default();
+    for locale in [i18n::Locale::English, i18n::Locale::SimplifiedChinese] {
+        i18n::testing::with_locale(locale, || {
+            let items = root_items_for(
+                &settings,
+                ActiveScopes::default(),
+                ThemeVariant::Carbon,
+                None,
+                false,
+                None,
+            );
+            for query in [
+                "switch sidebar view",
+                i18n::text("keymap.switch-sidebar-view.title"),
+            ] {
+                let visible = build_visible_palette(&items, query, &[]);
+                assert_eq!(visible.len(), 1);
+                let matched = visible.get(0).unwrap();
+                assert_eq!(
+                    matched.destination,
+                    PaletteDestination::KeymapAction(KeymapCommand::SwitchSidebarView)
+                );
+                assert_eq!(
+                    matched.label,
+                    i18n::text("keymap.switch-sidebar-view.title")
+                );
+            }
+        });
+    }
+
+    use crate::surfaces::start_chat::tests::modal_harness;
+    use crate::surfaces::start_chat::ChatMode;
+    let mut harness = modal_harness(1200., 1000., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let palette = harness.read_root(|root, _| root.command_palette.clone());
+    harness.act(|root, window, cx| {
+        root.start_chat_modal = None;
+        root.set_sidebar_collapsed(true, true, cx);
+        root.root_focus.focus(window, cx);
+    });
+    harness.visual.update(|window, cx| {
+        palette.update(cx, |palette, cx| {
+            palette.open(window, cx);
+            palette.query = "switch sidebar view".into();
+            palette.select(0, window, cx);
+        });
+    });
+    harness.visual.run_until_parked();
+    harness.read_root(|root, cx| {
+        assert!(!root.front_page_sidebar_collapsed());
+        assert!(root.front_page_sidebar().read(cx).active_only(cx));
+    });
+}
+
+#[test]
+fn palette_new_chat_starts_in_recents_with_no_project() {
+    use crate::surfaces::start_chat::tests::{modal_harness, project_fixture};
+    use crate::surfaces::start_chat::ChatMode;
+    use runner_core::protocol::project::ProjectScope;
+
+    let mut harness = modal_harness(1200., 1000., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let projects = project_fixture(&mut harness);
+    let project = projects[0].id.clone();
+    harness.act(|root, window, cx| {
+        root.start_chat_modal = None;
+        root.open_sidebar_chat_modal(ProjectScope::Project(project.clone()), window, cx);
+    });
+    let palette = harness.read_root(|root, cx| {
+        let target = root.front_page_client(cx).target;
+        assert_eq!(
+            root.launchers.page_project(&target, cx),
+            Some(project.clone())
+        );
+        root.command_palette.clone()
+    });
+    harness.visual.update(|window, cx| {
+        palette.update(cx, |palette, cx| {
+            palette.open(window, cx);
+            palette.query = "New chat".into();
+            assert_eq!(
+                palette.visible_palette(cx).get(0).unwrap().destination,
+                PaletteDestination::KeymapAction(KeymapCommand::NewTab)
+            );
+            palette.select(0, window, cx);
+        });
+    });
+    harness.visual.run_until_parked();
+    harness.act(|root, _, cx| {
+        assert_eq!(root.route, crate::surfaces::AppRoute::Launcher);
+        let target = root.front_page_client(cx).target;
+        assert_eq!(root.launchers.page_project(&target, cx), None);
+        assert_eq!(root.active_project_id(cx), None);
+    });
+}
+
+#[test]
+fn palette_entry_points_esc_backspace_pill_dismiss_and_focus_restore() {
+    use crate::surfaces::start_chat::tests::modal_harness;
+    use crate::surfaces::start_chat::ChatMode;
+
+    let mut harness = modal_harness(1200., 1000., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let palette = harness.read_root(|root, _| root.command_palette.clone());
+    harness.act(|root, window, cx| {
+        root.start_chat_modal = None;
+        root.set_route(AppRoute::Roles, cx);
+        window.activate_window();
+        root.root_focus.focus(window, cx);
+    });
+    harness.visual.run_until_parked();
+    harness.act(|root, window, _| {
+        assert!(root.root_focus.is_focused(window));
+    });
+
+    // 1. Clicking the sidebar button opens [Search] directly; one Esc dismisses and restores focus.
+    let sidebar_btn = harness.visual.debug_bounds("SIDEBAR_SEARCH").unwrap();
+    harness
+        .visual
+        .simulate_click(sidebar_btn.center(), gpui::Modifiers::default());
+    harness.visual.run_until_parked();
+    palette.read_with(&harness.visual, |palette, _| {
+        assert!(palette.is_open());
+        assert_eq!(palette.scope(), PaletteScope::Search);
+        assert!(palette.direct_entry);
+    });
+    assert!(harness
+        .visual
+        .debug_bounds("COMMAND_PALETTE_PILL")
+        .is_some());
+    harness.visual.simulate_keystrokes("escape");
+    harness.visual.run_until_parked();
+    assert!(!palette.read_with(&harness.visual, |palette, _| palette.is_open()));
+    harness.act(|root, window, _| {
+        assert!(root.root_focus.is_focused(window));
+    });
+
+    // 2. Typing a command inside [Search] renders the Backspace empty-state hint; Backspace on
+    // non-empty input deletes a character without popping; Backspace on empty input pops to Root.
+    harness
+        .visual
+        .simulate_click(sidebar_btn.center(), gpui::Modifiers::default());
+    harness.visual.run_until_parked();
+    harness.visual.simulate_input("zoom");
+    harness.visual.run_until_parked();
+    assert!(harness
+        .visual
+        .debug_bounds("PALETTE_SEARCH_EMPTY_HINT")
+        .is_some());
+    harness.visual.simulate_keystrokes("backspace");
+    harness.visual.run_until_parked();
+    palette.read_with(&harness.visual, |palette, _| {
+        assert_eq!(palette.scope(), PaletteScope::Search);
+        assert_eq!(palette.query, "zoo");
+    });
+    harness
+        .visual
+        .simulate_keystrokes("backspace backspace backspace");
+    harness.visual.run_until_parked();
+    palette.read_with(&harness.visual, |palette, _| {
+        assert_eq!(palette.scope(), PaletteScope::Search);
+        assert_eq!(palette.query, "");
+    });
+    harness.visual.simulate_keystrokes("backspace");
+    harness.visual.run_until_parked();
+    palette.read_with(&harness.visual, |palette, _| {
+        assert!(palette.is_open());
+        assert_eq!(palette.scope(), PaletteScope::Root);
+        assert!(!palette.direct_entry);
+    });
+    assert!(harness
+        .visual
+        .debug_bounds("COMMAND_PALETTE_ROOT_GLYPH")
+        .is_some());
+
+    // 3. Pushing [Search] from Root makes Esc step back to Root, and second Esc dismiss.
+    harness.visual.simulate_input("Search");
+    harness.visual.run_until_parked();
+    harness.visual.simulate_keystrokes("enter");
+    harness.visual.run_until_parked();
+    palette.read_with(&harness.visual, |palette, _| {
+        assert_eq!(palette.scope(), PaletteScope::Search);
+        assert!(!palette.direct_entry);
+    });
+    // Clicking × on the pill pops back to Root while keeping focus inside the input.
+    let pill_dismiss = harness
+        .visual
+        .debug_bounds("COMMAND_PALETTE_PILL_DISMISS")
+        .unwrap();
+    harness
+        .visual
+        .simulate_click(pill_dismiss.center(), gpui::Modifiers::default());
+    harness.visual.run_until_parked();
+    palette.read_with(&harness.visual, |palette, _| {
+        assert!(palette.is_open());
+        assert_eq!(palette.scope(), PaletteScope::Root);
+    });
+    // Push [Search] again, verify first Esc returns to Root, second Esc closes.
+    harness.visual.simulate_input("Search");
+    harness.visual.run_until_parked();
+    harness.visual.simulate_keystrokes("enter");
+    harness.visual.run_until_parked();
+    assert_eq!(
+        palette.read_with(&harness.visual, |palette, _| palette.scope()),
+        PaletteScope::Search
+    );
+    harness.visual.simulate_keystrokes("escape");
+    harness.visual.run_until_parked();
+    palette.read_with(&harness.visual, |palette, _| {
+        assert!(palette.is_open());
+        assert_eq!(palette.scope(), PaletteScope::Root);
+    });
+    harness.visual.simulate_keystrokes("escape");
+    harness.visual.run_until_parked();
+    assert!(!palette.read_with(&harness.visual, |palette, _| palette.is_open()));
+
+    // 4. Platform shortcut opens the expected initial scope.
+    harness.visual.update(|_, cx| {
+        crate::keymap::install_bindings(
+            cx,
+            &crate::keymap::KeymapOverrides::new(),
+            crate::keymap::TerminalCtrlKeys::RunnerFirst,
+            false,
+        );
+    });
+    harness.act(|root, window, cx| root.root_focus.focus(window, cx));
+    harness.visual.run_until_parked();
+    harness
+        .visual
+        .simulate_keystrokes(&crate::keymap::platform_default("cmd-k"));
+    harness.visual.run_until_parked();
+    palette.read_with(&harness.visual, |palette, _| {
+        assert!(palette.is_open());
+        if cfg!(target_os = "macos") {
+            assert_eq!(palette.scope(), PaletteScope::Search);
+            assert!(palette.direct_entry);
+        } else {
+            assert_eq!(palette.scope(), PaletteScope::Root);
+        }
+    });
+    harness.visual.simulate_keystrokes("escape");
+    harness.visual.run_until_parked();
+    assert!(!palette.read_with(&harness.visual, |palette, _| palette.is_open()));
+
+    // 5. On macOS, Shift+Cmd+P opens Root directly.
+    #[cfg(target_os = "macos")]
+    {
+        harness.act(|root, window, cx| root.root_focus.focus(window, cx));
+        harness.visual.run_until_parked();
+        harness.visual.simulate_keystrokes("shift-cmd-p");
+        harness.visual.run_until_parked();
+        palette.read_with(&harness.visual, |palette, _| {
+            assert!(palette.is_open());
+            assert_eq!(palette.scope(), PaletteScope::Root);
+        });
+        harness.visual.simulate_keystrokes("escape");
+        harness.visual.run_until_parked();
+        assert!(!palette.read_with(&harness.visual, |palette, _| palette.is_open()));
+    }
+}
+
+#[test]
+fn switch_theme_pill_previews_live_reverts_on_esc_and_backspace_and_persists_on_enter() {
+    use crate::surfaces::start_chat::tests::modal_harness;
+    use crate::surfaces::start_chat::ChatMode;
+
+    let mut harness = modal_harness(1200., 1000., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let palette = harness.read_root(|root, _| root.command_palette.clone());
+    harness.act(|root, window, cx| {
+        root.start_chat_modal = None;
+        root.set_theme_intent(ThemeIntent::Dark, cx);
+        root.set_dark_theme(DarkTheme::Runner, cx);
+        root.sync_theme(window, cx);
+    });
+    harness.visual.run_until_parked();
+    assert_eq!(theme::active_variant(), ThemeVariant::Carbon);
+
+    // Open Root -> push [Switch theme]. Active theme (Runner) is selected with no preview flash.
+    harness.visual.update(|window, cx| {
+        palette.update(cx, |palette, cx| palette.open(window, cx));
+    });
+    harness.visual.run_until_parked();
+    harness.visual.simulate_input("Switch theme");
+    harness.visual.run_until_parked();
+    harness.visual.simulate_keystrokes("enter");
+    harness.visual.run_until_parked();
+    palette.read_with(&harness.visual, |palette, _| {
+        assert_eq!(palette.scope(), PaletteScope::SwitchTheme);
+        assert_eq!(palette.active_index, 0);
+    });
+    assert_eq!(theme::active_variant(), ThemeVariant::Carbon);
+
+    // Arrow down -> live preview Catppuccin Mocha without mutating saved AppSettings.
+    harness.visual.simulate_keystrokes("down");
+    harness.visual.run_until_parked();
+    assert_eq!(theme::active_variant(), ThemeVariant::CatppuccinMocha);
+    harness.read_root(|root, cx| {
+        assert_eq!(root.settings(cx).dark_app_theme, DarkTheme::Runner);
+        assert_eq!(
+            root.app_store.read(cx).theme_preview(),
+            Some(ThemeVariant::CatppuccinMocha)
+        );
+    });
+
+    // Escape reverts preview and steps back to Root.
+    harness.visual.simulate_keystrokes("escape");
+    harness.visual.run_until_parked();
+    assert_eq!(theme::active_variant(), ThemeVariant::Carbon);
+    palette.read_with(&harness.visual, |palette, _| {
+        assert!(palette.is_open());
+        assert_eq!(palette.scope(), PaletteScope::Root);
+    });
+
+    // Re-enter [Switch theme], arrow down, then Backspace on empty input -> reverts to Root.
+    harness.visual.simulate_input("Switch theme");
+    harness.visual.run_until_parked();
+    harness.visual.simulate_keystrokes("enter");
+    harness.visual.run_until_parked();
+    harness.visual.simulate_keystrokes("down down");
+    harness.visual.run_until_parked();
+    assert_eq!(theme::active_variant(), ThemeVariant::RosePineMoon);
+    harness.visual.simulate_keystrokes("backspace");
+    harness.visual.run_until_parked();
+    assert_eq!(theme::active_variant(), ThemeVariant::Carbon);
+    assert_eq!(
+        palette.read_with(&harness.visual, |palette, _| palette.scope()),
+        PaletteScope::Root
+    );
+
+    // Re-enter [Switch theme], arrow down, then click pill × -> reverts preview and pops to Root.
+    harness.visual.simulate_input("Switch theme");
+    harness.visual.run_until_parked();
+    harness.visual.simulate_keystrokes("enter");
+    harness.visual.run_until_parked();
+    harness.visual.simulate_keystrokes("down");
+    harness.visual.run_until_parked();
+    assert_eq!(theme::active_variant(), ThemeVariant::CatppuccinMocha);
+    let pill_dismiss = harness
+        .visual
+        .debug_bounds("COMMAND_PALETTE_PILL_DISMISS")
+        .unwrap();
+    harness
+        .visual
+        .simulate_click(pill_dismiss.center(), gpui::Modifiers::default());
+    harness.visual.run_until_parked();
+    assert_eq!(theme::active_variant(), ThemeVariant::Carbon);
+    palette.read_with(&harness.visual, |palette, _| {
+        assert!(palette.is_open());
+        assert_eq!(palette.scope(), PaletteScope::Root);
+    });
+
+    // Re-enter [Switch theme], filter to a Light theme ("Catppuccin Latte"), Enter persists both
+    // light_app_theme AND switches ThemeIntent to Light!
+    harness.visual.simulate_input("Switch theme");
+    harness.visual.run_until_parked();
+    harness.visual.simulate_keystrokes("enter");
+    harness.visual.run_until_parked();
+    harness.visual.simulate_input("Catppuccin Latte");
+    harness.visual.run_until_parked();
+    assert_eq!(theme::active_variant(), ThemeVariant::CatppuccinLatte);
+    harness.visual.simulate_keystrokes("enter");
+    harness.visual.run_until_parked();
+    assert!(!palette.read_with(&harness.visual, |palette, _| palette.is_open()));
+    assert_eq!(theme::active_variant(), ThemeVariant::CatppuccinLatte);
+    harness.read_root(|root, cx| {
+        assert_eq!(root.settings(cx).app_theme, ThemeIntent::Light);
+        assert_eq!(
+            root.settings(cx).light_app_theme,
+            LightTheme::CatppuccinLatte
+        );
+        assert_eq!(root.app_store.read(cx).theme_preview(), None);
+        assert_eq!(
+            root.settings(cx)
+                .palette_recent_commands
+                .first()
+                .map(String::as_str),
+            Some("switch-theme")
+        );
+    });
+}
+
+#[test]
+fn settings_pill_opens_every_one_of_the_sixteen_settings_pages() {
+    use crate::surfaces::start_chat::tests::modal_harness;
+    use crate::surfaces::start_chat::ChatMode;
+
+    let mut harness = modal_harness(1200., 1000., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let palette = harness.read_root(|root, _| root.command_palette.clone());
+    harness.act(|root, _, _| root.start_chat_modal = None);
+
+    let all_panes: Vec<SettingsPane> = NAV_GROUPS
+        .iter()
+        .flat_map(|(_, panes)| panes.iter().copied())
+        .collect();
+    assert_eq!(all_panes.len(), 16);
+
+    for (index, expected_pane) in all_panes.into_iter().enumerate() {
+        harness.act(|root, window, cx| {
+            if root.route == AppRoute::Settings {
+                root.leave_settings(window, cx);
+            }
+        });
+        harness.visual.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                palette.open(window, cx);
+                palette.push_scope(PaletteScope::Settings, window, cx);
+                palette.select(index, window, cx);
+            });
+        });
+        harness.visual.run_until_parked();
+        harness.read_root(|root, _| {
+            assert_eq!(root.route, AppRoute::Settings, "{expected_pane:?}");
+            assert_eq!(root.settings_page.pane, expected_pane);
+        });
+    }
+}
+
+#[test]
+fn root_commands_update_zoom_terminal_font_size_and_appearance_settings() {
+    use crate::surfaces::start_chat::tests::modal_harness;
+    use crate::surfaces::start_chat::ChatMode;
+
+    let mut harness = modal_harness(1200., 1000., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let palette = harness.read_root(|root, _| root.command_palette.clone());
+    harness.act(|root, window, cx| {
+        root.start_chat_modal = None;
+        root.root_focus.focus(window, cx);
+    });
+    harness.visual.run_until_parked();
+
+    let run_root_cmd = |harness: &mut crate::surfaces::start_chat::tests::ModalHarness,
+                        query: &str| {
+        harness.visual.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                palette.open(window, cx);
+                palette.query = query.into();
+                palette.select(0, window, cx);
+            });
+        });
+        harness.visual.run_until_parked();
+    };
+
+    // Zoom in / Zoom out / Reset zoom via captured-focus GPUI action dispatch.
+    run_root_cmd(&mut harness, "Zoom in");
+    harness.read_root(|root, cx| assert!(root.settings(cx).app_zoom > 1.0));
+    run_root_cmd(&mut harness, "Zoom out");
+    harness.read_root(|root, cx| assert_eq!(root.settings(cx).app_zoom, 1.0));
+    run_root_cmd(&mut harness, "Zoom in");
+    run_root_cmd(&mut harness, "Reset zoom");
+    harness.read_root(|root, cx| assert_eq!(root.settings(cx).app_zoom, 1.0));
+
+    // Terminal font size steppers + bounds clamping + reset.
+    run_root_cmd(&mut harness, "Increase terminal font size");
+    harness.read_root(|root, cx| {
+        assert_eq!(
+            root.settings(cx).terminal_font_size,
+            TERMINAL_FONT_SIZE_DEFAULT + 1
+        )
+    });
+    run_root_cmd(&mut harness, "Decrease terminal font size");
+    harness.read_root(|root, cx| {
+        assert_eq!(
+            root.settings(cx).terminal_font_size,
+            TERMINAL_FONT_SIZE_DEFAULT
+        )
+    });
+    harness.act(|root, _, cx| root.set_terminal_font_size(TERMINAL_FONT_SIZE_MAX, cx));
+    run_root_cmd(&mut harness, "Increase terminal font size");
+    harness.read_root(|root, cx| {
+        assert_eq!(root.settings(cx).terminal_font_size, TERMINAL_FONT_SIZE_MAX)
+    });
+    harness.act(|root, _, cx| root.set_terminal_font_size(TERMINAL_FONT_SIZE_MIN, cx));
+    run_root_cmd(&mut harness, "Decrease terminal font size");
+    harness.read_root(|root, cx| {
+        assert_eq!(root.settings(cx).terminal_font_size, TERMINAL_FONT_SIZE_MIN)
+    });
+    run_root_cmd(&mut harness, "Reset terminal font size");
+    harness.read_root(|root, cx| {
+        assert_eq!(
+            root.settings(cx).terminal_font_size,
+            TERMINAL_FONT_SIZE_DEFAULT
+        )
+    });
+
+    // Appearance mode toggles & macOS window material.
+    run_root_cmd(&mut harness, "Switch to light mode");
+    harness.read_root(|root, cx| assert_eq!(root.settings(cx).app_theme, ThemeIntent::Light));
+    run_root_cmd(&mut harness, "Toggle light / dark mode");
+    harness.read_root(|root, cx| assert_eq!(root.settings(cx).app_theme, ThemeIntent::Dark));
+    run_root_cmd(&mut harness, "Use system mode");
+    harness.read_root(|root, cx| assert_eq!(root.settings(cx).app_theme, ThemeIntent::Auto));
+
+    #[cfg(target_os = "macos")]
+    {
+        let before = harness.read_root(|root, cx| root.settings(cx).window_material);
+        run_root_cmd(&mut harness, "Toggle window material");
+        let after = harness.read_root(|root, cx| root.settings(cx).window_material);
+        assert_ne!(before, after);
+    }
+}
+
+#[test]
+fn palette_dispatches_scoped_split_pane_actions_to_captured_focus() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = gpui::TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    store.update(&mut cx, |store, _| {
+        crate::app_store::seed_mixed_working_sessions(store);
+        let conn = store.test_core.db.get().unwrap();
+        let layout = crate::PaneLayout::single(Some("direct-agent"), &[]);
+        runner_daemon::repo::node::create_tab(&conn, None, "", 0, &layout.serialize().unwrap())
+            .unwrap();
+        let nodes = runner_daemon::repo::node::list(&conn).unwrap();
+        drop(conn);
+        store.nodes = nodes;
+    });
+    let window = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "palette-split-dispatch".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.apply_tab_rows(cx);
+        assert!(root.tabs.activate_session("direct-agent"));
+        root.route = AppRoute::Chat;
+        root.sync_active_chat_detail(cx);
+        root
+    });
+    let palette = window
+        .read_with(&cx, |root, _| root.command_palette.clone())
+        .unwrap();
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(900.)));
+    window
+        .update(&mut visual, |root, window, cx| {
+            window.activate_window();
+            root.root_focus.focus(window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    // Before splitting, ChatSplit commands are gated out; run "Split right" via Root palette.
+    visual.update(|window, cx| {
+        palette.update(cx, |palette, cx| {
+            palette.open(window, cx);
+            assert!(!palette.contains_item("pane-previous"));
+            assert!(!palette.contains_item("pane-next"));
+            palette.query = "Split right".into();
+            assert_eq!(
+                palette.visible_palette(cx).get(0).unwrap().id,
+                "split-pane-right"
+            );
+            palette.select(0, window, cx);
+        });
+    });
+    visual.run_until_parked();
+
+    let (first_pane, second_pane) = window
+        .read_with(&visual, |root, _| {
+            let layout = root.tabs.active().unwrap();
+            let leaves = layout.root.leaves();
+            assert_eq!(leaves.len(), 2);
+            (leaves[0].id.clone(), leaves[1].id.clone())
+        })
+        .unwrap();
+
+    // Focus the second pane inside the split tab (ChatSplit context is now active) and run
+    // "Previous chat pane" via the palette.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.focus_pane(&second_pane, cx);
+            root.chat_focus.focus(window, cx);
+            cx.notify();
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    visual.update(|window, cx| {
+        palette.update(cx, |palette, cx| {
+            palette.open(window, cx);
+            assert!(palette.contains_item("pane-previous"));
+            assert!(palette.contains_item("pane-next"));
+            palette.query = "Previous chat pane".into();
+            assert_eq!(
+                palette.visible_palette(cx).get(0).unwrap().id,
+                "pane-previous"
+            );
+            palette.select(0, window, cx);
+        });
+    });
+    visual.run_until_parked();
+
+    window
+        .read_with(&visual, |root, _| {
+            assert_eq!(root.tabs.active().unwrap().focused_pane_id, first_pane);
+        })
+        .unwrap();
+}
+
+#[test]
+fn theme_preview_is_owned_per_palette_and_clears_when_previewing_window_closes() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = gpui::TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    store.update(&mut cx, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings.app_theme = ThemeIntent::Dark;
+                settings.dark_app_theme = DarkTheme::Runner;
+                true
+            },
+            false,
+            cx,
+        );
+    });
+
+    let window_a = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "palette-preview-a".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let window_b = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "palette-preview-b".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let palette_a = window_a
+        .read_with(&cx, |root, _| root.command_palette.clone())
+        .unwrap();
+    let palette_b = window_b
+        .read_with(&cx, |root, _| root.command_palette.clone())
+        .unwrap();
+    let mut visual_a = gpui::VisualTestContext::from_window(window_a.into(), &cx);
+    let mut visual_b = gpui::VisualTestContext::from_window(window_b.into(), &cx);
+    visual_a.run_until_parked();
+    visual_b.run_until_parked();
+    assert_eq!(theme::active_variant(), ThemeVariant::Carbon);
+
+    // Window A previews Catppuccin Mocha inside [Switch theme].
+    visual_a.update(|window, cx| {
+        palette_a.update(cx, |palette, cx| {
+            palette.open(window, cx);
+            palette.push_scope(PaletteScope::SwitchTheme, window, cx);
+        });
+    });
+    visual_a.run_until_parked();
+    visual_a.simulate_keystrokes("down");
+    visual_a.run_until_parked();
+    assert_eq!(theme::active_variant(), ThemeVariant::CatppuccinMocha);
+    assert_eq!(
+        store.read_with(&cx, |store, _| store.theme_preview()),
+        Some(ThemeVariant::CatppuccinMocha)
+    );
+
+    // Window B opens an ordinary [Search] palette and dismisses with Esc; Window A's preview stays.
+    visual_b.update(|window, cx| {
+        palette_b.update(cx, |palette, cx| palette.open_search_direct(window, cx));
+    });
+    visual_b.run_until_parked();
+    visual_b.simulate_keystrokes("escape");
+    visual_b.run_until_parked();
+    assert!(!palette_b.read_with(&visual_b, |palette, _| palette.is_open()));
+    assert_eq!(
+        store.read_with(&cx, |store, _| store.theme_preview()),
+        Some(ThemeVariant::CatppuccinMocha)
+    );
+    assert_eq!(theme::active_variant(), ThemeVariant::CatppuccinMocha);
+
+    // Closing Window A via native close teardown clears its preview and restores persisted theme.
+    window_a
+        .update(&mut visual_a, |root, window, cx| {
+            root.prepare_window_close(window, cx);
+        })
+        .unwrap();
+    visual_a.run_until_parked();
+    assert_eq!(store.read_with(&cx, |store, _| store.theme_preview()), None);
+    assert_eq!(theme::active_variant(), ThemeVariant::Carbon);
+
+    // Surviving Window B re-syncs to the persisted Carbon theme.
+    window_b
+        .update(&mut visual_b, |root, window, cx| {
+            root.sync_theme(window, cx);
+        })
+        .unwrap();
+    assert_eq!(theme::active_variant(), ThemeVariant::Carbon);
+}
+
+#[test]
+fn switch_theme_apply_resolves_live_persisted_mode_after_interleaved_window_edit() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = gpui::TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    store.update(&mut cx, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings.app_theme = ThemeIntent::Dark;
+                settings.dark_app_theme = DarkTheme::Runner;
+                settings.light_app_theme = LightTheme::RunnerLight;
+                true
+            },
+            false,
+            cx,
+        );
+    });
+
+    let window_a = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "palette-apply-a".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let window_b = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "palette-apply-b".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let palette_a = window_a
+        .read_with(&cx, |root, _| root.command_palette.clone())
+        .unwrap();
+    let palette_b = window_b
+        .read_with(&cx, |root, _| root.command_palette.clone())
+        .unwrap();
+    let mut visual_a = gpui::VisualTestContext::from_window(window_a.into(), &cx);
+    let mut visual_b = gpui::VisualTestContext::from_window(window_b.into(), &cx);
+    visual_a.run_until_parked();
+    visual_b.run_until_parked();
+    assert_eq!(theme::active_variant(), ThemeVariant::Carbon);
+
+    // 1. Window A opens [Switch theme] while persisted mode is Dark.
+    visual_a.update(|window, cx| {
+        palette_a.update(cx, |palette, cx| {
+            palette.open(window, cx);
+            palette.push_scope(PaletteScope::SwitchTheme, window, cx);
+        });
+    });
+    visual_a.run_until_parked();
+
+    // 2. While A's picker stays open, Window B switches persisted mode to Light via Root.
+    visual_b.update(|window, cx| {
+        palette_b.update(cx, |palette, cx| {
+            palette.open(window, cx);
+            palette.query = "Switch to light mode".into();
+            palette.select(0, window, cx);
+        });
+    });
+    visual_b.run_until_parked();
+    assert_eq!(
+        store.read_with(&cx, |store, _| store.settings.app_theme),
+        ThemeIntent::Light
+    );
+
+    // 3. Return to Window A, highlight Catppuccin Mocha (a dark theme), and press Enter.
+    // Apply time must inspect the live persisted mode (Light) and flip ThemeIntent to Dark.
+    visual_a.simulate_keystrokes("down");
+    visual_a.run_until_parked();
+    assert_eq!(theme::active_variant(), ThemeVariant::CatppuccinMocha);
+    visual_a.simulate_keystrokes("enter");
+    visual_a.run_until_parked();
+
+    assert!(!palette_a.read_with(&visual_a, |palette, _| palette.is_open()));
+    assert_eq!(theme::active_variant(), ThemeVariant::CatppuccinMocha);
+    store.read_with(&cx, |store, _| {
+        assert_eq!(store.settings.app_theme, ThemeIntent::Dark);
+        assert_eq!(store.settings.dark_app_theme, DarkTheme::CatppuccinMocha);
+        assert_eq!(store.theme_preview(), None);
+    });
+
+    // 4. Same-mode Auto keeps ThemeIntent::Auto while updating the matching polarity's saved theme.
+    let system_is_light = window_a
+        .update(&mut visual_a, |_, window, _| {
+            matches!(
+                window.appearance(),
+                gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight
+            )
+        })
+        .unwrap();
+    store.update(&mut visual_a, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings.app_theme = ThemeIntent::Auto;
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    visual_a.update(|window, cx| {
+        palette_a.update(cx, |palette, cx| {
+            palette.open(window, cx);
+            palette.push_scope(PaletteScope::SwitchTheme, window, cx);
+        });
+    });
+    visual_a.run_until_parked();
+    let same_mode_query = if system_is_light {
+        "Tokyo Night Day"
+    } else {
+        "Tokyo Night"
+    };
+    visual_a.simulate_input(same_mode_query);
+    visual_a.run_until_parked();
+    visual_a.simulate_keystrokes("enter");
+    visual_a.run_until_parked();
+
+    store.read_with(&cx, |store, _| {
+        assert_eq!(store.settings.app_theme, ThemeIntent::Auto);
+        if system_is_light {
+            assert_eq!(store.settings.light_app_theme, LightTheme::TokyoNightDay);
+            assert_eq!(theme::active_variant(), ThemeVariant::TokyoNightDay);
+        } else {
+            assert_eq!(store.settings.dark_app_theme, DarkTheme::TokyoNight);
+            assert_eq!(theme::active_variant(), ThemeVariant::TokyoNight);
+        }
+    });
+}
+
+#[cfg(all(test, debug_assertions))]
+mod localization_tests {
+    use super::*;
+
+    #[test]
+    fn palette_refresh_preserves_drafts_and_destination_and_clamps_a_query_with_no_matches() {
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        i18n::testing::with_locale(i18n::Locale::English, || {
+            let temp = tempfile::tempdir().unwrap();
+            let mut cx = gpui::TestAppContext::single();
+            let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+            let window = cx.add_window(|window, cx| {
+                NativeRoot::new(
+                    "palette-locale".into(),
+                    temp.path().join("logs"),
+                    None,
+                    None,
+                    store,
+                    window,
+                    cx,
+                )
+            });
+            let palette = window
+                .read_with(&cx, |root, _| root.command_palette.clone())
+                .unwrap();
+            palette.update(&mut cx, |palette, cx| {
+                palette.locale_changed(cx);
+                assert_eq!(
+                    palette
+                        .visible_palette(cx)
+                        .get(0)
+                        .map(|item| item.id.as_str()),
+                    Some("search")
+                );
+                palette.query = "preferences".into();
+                assert_eq!(palette.visible_palette(cx).get(0).unwrap().id, "settings");
+                palette.query.clear();
+            });
+            i18n::set_active_locale(i18n::Locale::SimplifiedChinese);
+            palette.update(&mut cx, |palette, cx| {
+                palette.locale_changed(cx);
+                palette.query = "preferences".into();
+                assert_eq!(palette.visible_palette(cx).get(0).unwrap().id, "settings");
+                palette.query = "新建".into();
+                palette.active_index = 2;
+                palette
+                    .input
+                    .update(cx, |field, cx| field.set_text("新建", cx));
+                assert_eq!(
+                    palette.visible_palette(cx).get(2).unwrap().id,
+                    "new-mission"
+                );
+            });
+            i18n::set_active_locale(i18n::Locale::English);
+            palette.update(&mut cx, |palette, cx| {
+                palette.locale_changed(cx);
+                assert_eq!(palette.query, "新建");
+                assert_eq!(palette.input.read(cx).text(), "新建");
+                assert!(palette.visible_palette(cx).is_empty());
+                assert_eq!(palette.active_index, 0);
+                palette.query.clear();
+                palette.input.update(cx, |field, cx| field.reset("", cx));
+                palette.active_index = palette
+                    .visible_palette(cx)
+                    .position(|item| item.id == "new-mission")
+                    .unwrap();
+            });
+            i18n::set_active_locale(i18n::Locale::SimplifiedChinese);
+            palette.update(&mut cx, |palette, cx| {
+                palette.locale_changed(cx);
+                assert_eq!(
+                    palette
+                        .visible_palette(cx)
+                        .get(palette.active_index)
+                        .unwrap()
+                        .id,
+                    "new-mission"
+                );
+                assert_eq!(palette.input.read(cx).text(), "");
+            });
+        });
+    }
+
+    #[test]
+    fn translated_commands_search_by_label_description_and_original_aliases() {
+        let settings = AppSettings::default();
+        i18n::testing::with_locale(i18n::Locale::SimplifiedChinese, || {
+            let items = root_items_for(
+                &settings,
+                ActiveScopes::default(),
+                ThemeVariant::Carbon,
+                None,
+                false,
+                None,
+            );
+            assert_eq!(
+                build_visible_palette(&items, "新建标签页", &[])
+                    .get(0)
+                    .unwrap()
+                    .id,
+                "new-chat"
+            );
+            assert_eq!(
+                build_visible_palette(&items, "新建对话", &[])
+                    .get(0)
+                    .unwrap()
+                    .id,
+                "new-chat"
+            );
+            assert_eq!(
+                build_visible_palette(&items, "new tab", &[])
+                    .get(0)
+                    .unwrap()
+                    .id,
+                "new-chat"
+            );
+            assert_eq!(
+                build_visible_palette(&items, "当前空窗格", &[])
+                    .get(0)
+                    .unwrap()
+                    .id,
+                "new-terminal"
+            );
+            assert_eq!(
+                build_visible_palette(&items, "new chat", &[])
+                    .get(0)
+                    .unwrap()
+                    .id,
+                "new-chat"
+            );
+            assert_eq!(
+                build_visible_palette(&items, "shell", &[])
+                    .get(0)
+                    .unwrap()
+                    .id,
+                "new-terminal"
+            );
+            assert_eq!(
+                items
+                    .iter()
+                    .find(|item| item.id == "open-settings")
+                    .unwrap()
+                    .label,
+                "打开设置"
+            );
+            // Localized Settings pill still matches English page names.
+            let pages = settings_items(None);
+            assert_eq!(
+                build_visible_palette(&pages, "updates", &[])
+                    .get(0)
+                    .unwrap()
+                    .destination,
+                PaletteDestination::SettingsPage(SettingsPane::Updates)
+            );
+            assert_eq!(PaletteGroup::Missions.heading(), "任务");
+        });
+    }
+}
+
+#[cfg(test)]
+mod remote_isolation_tests {
+    use super::*;
+    use crate::surfaces::remote_client::tests::{
+        add_window, choose_host, enable_front_page, fixture,
+    };
+    use gpui::TestAppContext;
+
+    #[test]
+    fn palette_new_terminal_uses_a_shell_pane_or_tab_and_never_a_chat_drawer() {
+        use crate::surfaces::remote_client::tests::{action_trace, overview};
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        for empty_pane in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut cx = TestAppContext::single();
+            let (store, fake, _) = fixture(&mut cx, temp.path());
+            enable_front_page(&fake);
+            let mut data = overview();
+            if empty_pane {
+                data.tabs[0].panes = runner_core::companion::Pane::Split {
+                    split: runner_core::companion::SplitDirection::Row,
+                    sizes: [0.5, 0.5],
+                    a: Box::new(runner_core::companion::Pane::Leaf {
+                        session: Some("s".into()),
+                    }),
+                    b: Box::new(runner_core::companion::Pane::Leaf { session: None }),
+                };
+            }
+            fake.set_overview(data);
+            let window = add_window(&mut cx, &store, temp.path(), "palette-shell-pane");
+            window.update(&mut cx, choose_host).unwrap();
+            cx.run_until_parked();
+            if empty_pane {
+                window
+                    .update(&mut cx, |root, _, _| {
+                        let layout = root.front_page_layout_mut().unwrap();
+                        let empty = layout.root.leaves()[1].id.clone();
+                        layout.focus_pane(&empty);
+                    })
+                    .unwrap();
+            }
+            let palette = window
+                .read_with(&cx, |root, _| root.command_palette.clone())
+                .unwrap();
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), &cx);
+            visual.update(|window, cx| {
+                palette.update(cx, |palette, cx| {
+                    palette.open(window, cx);
+                    palette.query = "New terminal".into();
+                    assert_eq!(
+                        palette.visible_palette(cx).get(0).unwrap().id,
+                        "new-terminal"
+                    );
+                    palette.select(0, window, cx);
+                });
+            });
+            visual.run_until_parked();
+            assert_eq!(action_trace(&fake, "startShell").len(), 1);
+            let layouts = action_trace(&fake, "layout");
+            assert_eq!(layouts.len(), 1);
+            assert_eq!(layouts[0]["shells"], serde_json::json!([]));
+            assert_eq!(layouts[0]["target"]["kind"], "tab");
+            if empty_pane {
+                assert_eq!(layouts[0]["target"]["id"], "remote-tab");
+                assert_eq!(layouts[0]["panes"]["b"]["session"], "started-session");
+                assert_eq!(layouts[0]["panes"]["a"]["session"], "s");
+            } else {
+                assert_ne!(layouts[0]["target"]["id"], "remote-tab");
+                assert_eq!(layouts[0]["panes"]["session"], "started-session");
+            }
+        }
+    }
+
+    #[test]
+    fn remote_palette_return_navigates_mission_and_chat_without_reentering_the_palette() {
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        cx.update(|cx| {
+            crate::keymap::install_bindings(
+                cx,
+                &crate::keymap::KeymapOverrides::new(),
+                crate::keymap::TerminalCtrlKeys::RunnerFirst,
+                false,
+            )
+        });
+        let (store, fake, _) = fixture(&mut cx, temp.path());
+        crate::surfaces::remote_client::tests::enable_missions(&fake);
+        let window = add_window(&mut cx, &store, temp.path(), "palette-remote-navigation");
+        window.update(&mut cx, choose_host).unwrap();
+        cx.run_until_parked();
+        let palette = window
+            .read_with(&cx, |root, _| root.command_palette.clone())
+            .unwrap();
+        let saved_route = window.read_with(&cx, |root, _| root.route.clone()).unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), &cx);
+        window
+            .update(&mut visual, |root, window, cx| {
+                window.activate_window();
+                root.root_focus.focus(window, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        let local_calls = fake.local_call_count();
+        for (query, expected) in [
+            (
+                "Remote mission",
+                crate::surfaces::remote_client::RemoteItem::Mission("remote-mission".into()),
+            ),
+            (
+                "Remote session",
+                crate::surfaces::remote_client::RemoteItem::Tab("remote-tab".into()),
+            ),
+        ] {
+            window
+                .update(&mut visual, |root, window, cx| {
+                    root.root_focus.focus(window, cx);
+                })
+                .unwrap();
+            let search_btn = visual.debug_bounds("SIDEBAR_SEARCH").unwrap();
+            visual.simulate_click(search_btn.center(), Default::default());
+            visual.run_until_parked();
+            palette.update(&mut visual, |palette, cx| {
+                assert!(palette.open);
+                assert_eq!(palette.scope, PaletteScope::Search);
+                palette
+                    .input
+                    .update(cx, |input, cx| input.set_text(query, cx));
+            });
+            visual.run_until_parked();
+            palette.read_with(&visual, |palette, cx| {
+                assert_eq!(palette.visible_palette(cx).len(), 1);
+            });
+            visual.simulate_keystrokes("enter");
+            visual.run_until_parked();
+            window
+                .read_with(&visual, |root, _| {
+                    assert_eq!(root.remote_client.workspace().unwrap().computer.id, "host");
+                    assert!(
+                        root.remote_client.workspace().unwrap().active.as_ref() == Some(&expected),
+                        "{query}"
+                    );
+                    assert_eq!(root.route, saved_route);
+                })
+                .unwrap();
+            assert!(!palette.read_with(&visual, |palette, _| palette.open));
+        }
+        assert_eq!(fake.local_call_count(), local_calls);
+    }
+
+    #[test]
+    fn queued_remote_palette_navigation_is_cancelled_by_target_change_or_reopen() {
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        for cancel in ["target", "reopen", "generation"] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut cx = TestAppContext::single();
+            let (store, fake, clients) = fixture(&mut cx, temp.path());
+            crate::surfaces::remote_client::tests::enable_missions(&fake);
+            let window = add_window(&mut cx, &store, temp.path(), "palette-stale-navigation");
+            window.update(&mut cx, choose_host).unwrap();
+            cx.run_until_parked();
+            let (shell, palette, saved_route) = window
+                .update(&mut cx, |root, _, cx| {
+                    (
+                        cx.entity(),
+                        root.command_palette.clone(),
+                        root.route.clone(),
+                    )
+                })
+                .unwrap();
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), &cx);
+            visual.update(|window, cx| {
+                palette.update(cx, |palette, cx| {
+                    palette.open_search_direct(window, cx);
+                    palette.query = "Remote mission".into();
+                    assert_eq!(palette.visible_palette(cx).len(), 1);
+                    palette.select(0, window, cx);
+                });
+                match cancel {
+                    "target" => {
+                        shell.update(cx, |root, cx| root.return_to_this_computer(window, cx))
+                    }
+                    "reopen" => palette.update(cx, |palette, cx| palette.open(window, cx)),
+                    _ => clients.update(cx, |clients, _| clients.invalidate_capabilities("host")),
+                }
+            });
+            visual.run_until_parked();
+            window
+                .read_with(&visual, |root, cx| {
+                    assert_eq!(root.route, saved_route);
+                    assert!(root.mission_workspace.read(cx).mission_id.is_none());
+                    if cancel == "target" {
+                        assert!(root.remote_client.is_local());
+                    } else {
+                        assert!(
+                            root.remote_client.workspace().unwrap().active
+                                == Some(crate::surfaces::remote_client::RemoteItem::Tab(
+                                    "remote-tab".into()
+                                ))
+                        );
+                    }
+                })
+                .unwrap();
+            assert_eq!(
+                palette.read_with(&visual, |palette, _| palette.open),
+                cancel == "reopen"
+            );
+        }
+    }
+
+    #[test]
+    fn local_palette_destination_keeps_its_synchronous_dispatch() {
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        let (store, _, _) = fixture(&mut cx, temp.path());
+        let window = add_window(&mut cx, &store, temp.path(), "palette-local-dispatch");
+        let (shell, palette) = window
+            .update(&mut cx, |root, _, cx| {
+                (cx.entity(), root.command_palette.clone())
+            })
+            .unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), &cx);
+        visual.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                palette.open(window, cx);
+                palette.push_scope(PaletteScope::Settings, window, cx);
+                palette.query = "Updates".into();
+                assert_eq!(palette.visible_palette(cx).len(), 1);
+                palette.select(0, window, cx);
+            });
+            assert_eq!(shell.read(cx).route, AppRoute::Settings);
+            assert_eq!(shell.read(cx).settings_page.pane, SettingsPane::Updates);
+        });
+        visual.run_until_parked();
+        assert!(!palette.read_with(&visual, |palette, _| palette.open));
+    }
+
+    #[test]
+    fn disappeared_remote_chat_keeps_the_palette_query_and_focus_for_retry() {
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        let (store, fake, clients) = fixture(&mut cx, temp.path());
+        crate::surfaces::remote_client::tests::enable_missions(&fake);
+        let window = add_window(&mut cx, &store, temp.path(), "palette-missing-chat");
+        window.update(&mut cx, choose_host).unwrap();
+        cx.run_until_parked();
+        let (shell, palette) = window
+            .update(&mut cx, |root, _, cx| {
+                (cx.entity(), root.command_palette.clone())
+            })
+            .unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), &cx);
+        visual.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                palette.open_search_direct(window, cx);
+                palette.query = "Remote session".into();
+                palette
+                    .input
+                    .update(cx, |input, cx| input.set_text("Remote session", cx));
+                assert_eq!(palette.visible_palette(cx).len(), 1);
+                palette.select(0, window, cx);
+            });
+            clients.update(cx, |clients, cx| {
+                let overview = clients.overviews.get_mut("host").unwrap();
+                overview.sessions.remove("s");
+                overview.tabs.clear();
+                cx.notify();
+            });
+            shell.update(cx, |shell, cx| shell.sync_remote_state(cx));
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let palette = palette.read(cx);
+            assert!(palette.open);
+            assert_eq!(palette.query, "Remote session");
+            assert_eq!(palette.input.read(cx).text(), "Remote session");
+            assert!(palette.input.read(cx).focus_handle().is_focused(window));
+        });
+        window
+            .read_with(&visual, |root, _| assert!(root.remote_client.is_active()))
+            .unwrap();
+    }
+
+    #[test]
+    fn missing_remote_overview_never_exposes_local_items_or_installs_the_cli() {
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        let (store, fake, clients) = fixture(&mut cx, temp.path());
+        enable_front_page(&fake);
+        let window = add_window(&mut cx, &store, temp.path(), "palette-isolation");
+        window.update(&mut cx, choose_host).unwrap();
+        cx.run_until_parked();
+        let palette = window
+            .read_with(&cx, |root, _| root.command_palette.clone())
+            .unwrap();
+        window
+            .update(&mut cx, |root, window, cx| {
+                root.remote_client
+                    .refresh_remote_palette(&root.command_palette, cx);
+                palette.update(cx, |palette, cx| palette.open_search_direct(window, cx));
+            })
+            .unwrap();
+        assert!(palette.read_with(&cx, |palette, _| !palette.items.is_empty()));
+        clients.update(&mut cx, |clients, _| {
+            clients.overviews.remove("host");
+        });
+        window
+            .update(&mut cx, |root, window, cx| {
+                root.remote_client
+                    .refresh_remote_palette(&root.command_palette, cx);
+                palette.update(cx, |palette, cx| {
+                    assert!(palette.remote_data.is_some());
+                    assert!(palette.items.is_empty());
+                    palette.dismiss(window, cx);
+                    palette.open_search_direct(window, cx);
+                    assert!(palette.items.is_empty());
+                });
+            })
+            .unwrap();
+        let local_calls = fake.local_call_count();
+        window
+            .update(&mut cx, |root, _, cx| {
+                root.install_runner_command(cx);
+                root.uninstall_runner_command(cx);
+            })
+            .unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), &cx);
+        visual.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                // A callback retained from the local target must also be refused.
+                palette.remote_data = None;
+                palette.scope = PaletteScope::Root;
+                let not_installed = RunnerCommandStatus::not_installed();
+                palette.items = root_items_for(
+                    &AppSettings::default(),
+                    ActiveScopes::default(),
+                    ThemeVariant::Carbon,
+                    Some(&not_installed),
+                    false,
+                    None,
+                );
+                let index = palette
+                    .visible_palette(cx)
+                    .position(|item| item.destination == PaletteDestination::InstallRunnerCommand)
+                    .unwrap();
+                palette.select(index, window, cx);
+            });
+        });
+        visual.run_until_parked();
+        assert_eq!(fake.local_call_count(), local_calls);
+        window
+            .read_with(&visual, |root, _| {
+                assert!(root.remote_client.is_active());
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn remote_recents_isolate_colliding_ids_across_hosts_and_local_and_resolve_remote_root_commands(
+    ) {
+        use runner_core::remote::Computer;
+
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        let (store, fake, clients) = fixture(&mut cx, temp.path());
+        enable_front_page(&fake);
+        crate::surfaces::remote_client::tests::enable_missions(&fake);
+
+        let host_b = Computer {
+            id: "host-b".into(),
+            name: "Workstation".into(),
+            online: true,
+            paired: true,
+            fingerprint: "host-b-key".into(),
+            ..Default::default()
+        };
+        fake.add_computer(host_b.clone());
+        clients.update(&mut cx, |state, _| {
+            state.computers.push(host_b.clone());
+        });
+
+        let overview_for =
+            |chat_title: &str, mission_title: &str| -> runner_core::companion::Overview {
+                serde_json::from_value(serde_json::json!({
+                    "projects": [{"id": "p", "name": "Shared Project"}],
+                    "tabs": [{
+                        "id": "shared-tab",
+                        "project": "p",
+                        "name": chat_title,
+                        "pinned": false,
+                        "panes": {"session": "shared-chat"},
+                        "shells": []
+                    }],
+                    "missions": [{
+                        "id": "shared-mission",
+                        "title": mission_title,
+                        "project": null,
+                        "crew": "Duo",
+                        "state": "running",
+                        "pinned": false,
+                        "members": [],
+                        "asks": [],
+                        "shells": []
+                    }],
+                    "sessions": {
+                        "shared-chat": {
+                            "kind": "chat",
+                            "title": chat_title,
+                            "runtime": "codex",
+                            "status": "idle",
+                            "unread": false
+                        }
+                    }
+                }))
+                .unwrap()
+            };
+        let host_a_overview = overview_for("Host A Chat", "Host A Mission");
+        let host_b_overview = overview_for("Host B Chat", "Host B Mission");
+
+        // Seed colliding local place IDs in store.sessions and store.missions.
+        store.update(&mut cx, |store, _| {
+            let mut local_chat = sample_chat("shared-chat", "codex", Some("Local Chat"));
+            local_chat.cwd = Some("/tmp/local".into());
+            store.sessions = vec![local_chat];
+            store.missions = vec![sample_mission(
+                "shared-mission",
+                "Local Mission",
+                Some("Local Duo"),
+            )];
+        });
+
+        let window = add_window(&mut cx, &store, temp.path(), "palette-remote-recents");
+        let palette = window
+            .read_with(&cx, |root, _| root.command_palette.clone())
+            .unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), &cx);
+
+        let wait_host_overview =
+            |visual: &mut gpui::VisualTestContext, host_id: &str, expected_chat_title: &str| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    visual.run_until_parked();
+                    let ready =
+                        window
+                            .read_with(visual, |root, cx| {
+                                let on_host = root
+                                    .remote_client
+                                    .workspace()
+                                    .is_some_and(|ws| ws.computer.id == host_id);
+                                let has_overview =
+                                    clients.read(cx).overviews.get(host_id).is_some_and(
+                                        |overview| {
+                                            overview.sessions.get("shared-chat").is_some_and(
+                                                |session| session.title == expected_chat_title,
+                                            )
+                                        },
+                                    );
+                                on_host && has_overview
+                            })
+                            .unwrap();
+                    if ready {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out waiting for {host_id} overview"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            };
+
+        // 1. Switch to host A ("host"), select "Host A Chat" ("shared-chat") from [Search].
+        fake.set_overview(host_a_overview.clone());
+        window.update(&mut visual, choose_host).unwrap();
+        wait_host_overview(&mut visual, "host", "Host A Chat");
+        window
+            .update(&mut visual, |root, window, cx| {
+                root.show_command_palette_search(window, cx);
+            })
+            .unwrap();
+        visual.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                palette.query = "Host A Chat".into();
+                assert_eq!(palette.visible_palette(cx).len(), 1);
+                palette.select(0, window, cx);
+            });
+        });
+        visual.run_until_parked();
+
+        // Reopen [Search] on host A -> RECENTS contains Host A Chat only.
+        window
+            .update(&mut visual, |root, window, cx| {
+                root.show_command_palette_search(window, cx);
+            })
+            .unwrap();
+        visual.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                let visible = palette.visible_palette(cx);
+                assert_eq!(visible.groups[0].group, PaletteGroup::Recents);
+                assert_eq!(visible.groups[0].items.len(), 1);
+                assert_eq!(visible.groups[0].items[0].id, "shared-chat");
+                assert_eq!(visible.groups[0].items[0].label, "Host A Chat");
+                palette.dismiss(window, cx);
+            });
+        });
+
+        // 2. Switch to host B ("host-b") with colliding IDs -> NO RECENTS yet!
+        fake.set_computer_overview("host-b", host_b_overview.clone());
+        window
+            .update(&mut visual, |root, window, cx| {
+                crate::surfaces::remote_client::tests::choose_computer_for_test(
+                    host_b.clone(),
+                    root,
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        wait_host_overview(&mut visual, "host-b", "Host B Chat");
+        window
+            .update(&mut visual, |root, window, cx| {
+                root.show_command_palette_search(window, cx);
+            })
+            .unwrap();
+        visual.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                let visible = palette.visible_palette(cx);
+                assert_ne!(visible.groups[0].group, PaletteGroup::Recents);
+                palette.query = "Host B Mission".into();
+                assert_eq!(palette.visible_palette(cx).len(), 1);
+                palette.select(0, window, cx);
+            });
+        });
+        visual.run_until_parked();
+
+        // Host B [Search] now shows only Host B Mission in RECENTS.
+        window
+            .update(&mut visual, |root, window, cx| {
+                root.show_command_palette_search(window, cx);
+            })
+            .unwrap();
+        visual.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                let visible = palette.visible_palette(cx);
+                assert_eq!(visible.groups[0].group, PaletteGroup::Recents);
+                assert_eq!(visible.groups[0].items.len(), 1);
+                assert_eq!(visible.groups[0].items[0].id, "shared-mission");
+                assert_eq!(visible.groups[0].items[0].label, "Host B Mission");
+                palette.dismiss(window, cx);
+            });
+        });
+
+        // 3. Run a Root command on host B ("Toggle sidebar") and seed a local-only recent command
+        // ("open-settings"): remote Root resolves "toggle-sidebar" in RECENTS and skips "open-settings".
+        store.update(&mut visual, |store, cx| {
+            store.update_settings(
+                |settings| {
+                    crate::app_settings::record_palette_recent(
+                        &mut settings.palette_recent_commands,
+                        "open-settings",
+                    )
+                },
+                false,
+                cx,
+            );
+        });
+        window
+            .update(&mut visual, |root, window, cx| {
+                root.show_command_palette_root(window, cx);
+            })
+            .unwrap();
+        visual.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                palette.query = "Toggle sidebar".into();
+                assert_eq!(
+                    palette.visible_palette(cx).get(0).unwrap().id,
+                    "toggle-sidebar"
+                );
+                palette.select(0, window, cx);
+            });
+        });
+        visual.run_until_parked();
+        window
+            .update(&mut visual, |root, window, cx| {
+                root.show_command_palette_root(window, cx);
+            })
+            .unwrap();
+        visual.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                let visible = palette.visible_palette(cx);
+                assert_eq!(visible.groups[0].group, PaletteGroup::Recents);
+                assert_eq!(
+                    visible.groups[0]
+                        .items
+                        .iter()
+                        .map(|item| item.id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["toggle-sidebar"]
+                );
+                palette.dismiss(window, cx);
+            });
+        });
+
+        // 4. Return to local: local [Search] still has NO RECENTS (isolated from host A & host B),
+        // while local Root resolves BOTH "toggle-sidebar" and "open-settings" in RECENTS.
+        window
+            .update(&mut visual, |root, window, cx| {
+                root.return_to_this_computer(window, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(&mut visual, |root, window, cx| {
+                root.show_command_palette_search(window, cx);
+            })
+            .unwrap();
+        visual.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                let visible = palette.visible_palette(cx);
+                assert_ne!(visible.groups[0].group, PaletteGroup::Recents);
+                palette.dismiss(window, cx);
+            });
+        });
+        window
+            .update(&mut visual, |root, window, cx| {
+                root.show_command_palette_root(window, cx);
+            })
+            .unwrap();
+        visual.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                let visible = palette.visible_palette(cx);
+                assert_eq!(visible.groups[0].group, PaletteGroup::Recents);
+                assert_eq!(
+                    visible.groups[0]
+                        .items
+                        .iter()
+                        .map(|item| item.id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["toggle-sidebar", "open-settings"]
+                );
+                palette.dismiss(window, cx);
+            });
+        });
+
+        // 5. Switch back to host A -> host A's RECENTS still has only Host A Chat (not Host B Mission).
+        fake.set_overview(host_a_overview);
+        window.update(&mut visual, choose_host).unwrap();
+        wait_host_overview(&mut visual, "host", "Host A Chat");
+        window
+            .update(&mut visual, |root, window, cx| {
+                root.show_command_palette_search(window, cx);
+            })
+            .unwrap();
+        visual.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                let visible = palette.visible_palette(cx);
+                assert_eq!(visible.groups[0].group, PaletteGroup::Recents);
+                assert_eq!(visible.groups[0].items.len(), 1);
+                assert_eq!(visible.groups[0].items[0].id, "shared-chat");
+                assert_eq!(visible.groups[0].items[0].label, "Host A Chat");
+                palette.dismiss(window, cx);
+            });
+        });
+    }
+}

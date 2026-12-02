@@ -313,11 +313,6 @@ impl MissionWorkspace {
         self.layout.drawer.open() && self.drawer_focus.contains_focused(window, cx)
     }
 
-    pub(crate) fn drawer_available(&self, cx: &App) -> bool {
-        self.mission_view().is_some()
-            && mission_drawer_available(self.archived(), self.secondary_state(cx).secondary)
-    }
-
     pub(crate) fn current_mission_terminal_size(&self, window: &Window, cx: &App) -> (u16, u16) {
         if let Some(size) = self.presentation.terminal_size(&self.active_tab) {
             return size;

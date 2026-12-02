@@ -55,26 +55,6 @@ pub(super) enum ChatMode {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum NewTerminalTarget {
-    MissionDrawer,
-    Tab,
-}
-fn new_terminal_target(route: &AppRoute, mission_drawer_available: bool) -> NewTerminalTarget {
-    if matches!(route, AppRoute::Mission(_)) && mission_drawer_available {
-        NewTerminalTarget::MissionDrawer
-    } else {
-        NewTerminalTarget::Tab
-    }
-}
-fn new_terminal_empty_pane(layout: &PaneLayout) -> Option<String> {
-    let leaves = layout.root.leaves();
-    leaves
-        .iter()
-        .find(|leaf| leaf.id == layout.focused_pane_id && leaf.session_id.is_none())
-        .or_else(|| leaves.iter().find(|leaf| leaf.session_id.is_none()))
-        .map(|leaf| leaf.id.clone())
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum StartChatSelection {
     Role,
     RoleRuntime,

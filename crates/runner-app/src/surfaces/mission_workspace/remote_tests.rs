@@ -655,7 +655,11 @@ fn remote_mission_shell_retry_keeps_successful_start_and_waits_for_drawer_push()
         Err(runner_core::protocol::ClientError::msg("Placement refused")),
     );
     window
-        .update(&mut cx, |root, window, cx| root.new_terminal(window, cx))
+        .update(&mut cx, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.add_terminal_drawer_shell(window, cx)
+            })
+        })
         .unwrap();
     cx.run_until_parked();
     workspace.read_with(&cx, |workspace, _| {
@@ -679,7 +683,11 @@ fn remote_mission_shell_retry_keeps_successful_start_and_waits_for_drawer_push()
     assert!(start["cols"].as_u64().unwrap() >= 20);
     assert!(start["rows"].as_u64().unwrap() >= 8);
     window
-        .update(&mut cx, |root, window, cx| root.new_terminal(window, cx))
+        .update(&mut cx, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.add_terminal_drawer_shell(window, cx)
+            })
+        })
         .unwrap();
     cx.run_until_parked();
     assert_eq!(fake.request_count("startShell"), 1);

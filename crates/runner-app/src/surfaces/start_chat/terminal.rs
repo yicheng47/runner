@@ -180,62 +180,6 @@ impl NativeRoot {
         });
     }
 
-    pub(crate) fn new_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(workspace) = self.remote_client.remote_mission_workspace() {
-            workspace.update(cx, |workspace, cx| {
-                workspace.add_terminal_drawer_shell(window, cx)
-            });
-            return;
-        }
-        let remote = self.front_page_client(cx).is_remote();
-        if remote && !self.front_page_is_chat() {
-            return;
-        }
-        let mission_drawer_available = matches!(self.route, AppRoute::Mission(_))
-            && self.mission_workspace.read(cx).drawer_available(cx);
-        let target = new_terminal_target(&self.route, mission_drawer_available && !remote);
-        if target == NewTerminalTarget::MissionDrawer {
-            self.mission_workspace
-                .update(cx, |workspace, workspace_cx| {
-                    workspace.add_terminal_drawer_shell(window, workspace_cx)
-                });
-            return;
-        }
-        let Some(original) = self.front_page_layout().cloned() else {
-            if !remote {
-                self.chat_error = Some(crate::i18n::message(
-                    "ui.open_a_tab_before_creating_a_terminal",
-                ));
-                cx.notify();
-            }
-            return;
-        };
-        if !remote && self.route != AppRoute::Chat {
-            self.set_route(AppRoute::Chat, cx);
-            self.activate_tab(&original.id, window, cx);
-        }
-        if let Some(pane_id) = new_terminal_empty_pane(&original) {
-            let (scope, cwd) = if remote {
-                (
-                    ProjectScope::or_root(original.parent_id.clone()),
-                    original
-                        .focused_session_id()
-                        .map(str::to_owned)
-                        .or_else(|| original.session_ids().first().cloned())
-                        .and_then(|id| self.front_page_session(&id, cx))
-                        .and_then(|session| session.cwd),
-                )
-            } else {
-                self.terminal_start_location(cx)
-            };
-            self.spawn_terminal_in_pane(pane_id, original, scope, cwd, window, cx);
-        } else if self.active_tab_is_terminal(cx) {
-            self.split_pane(&original.focused_pane_id, SplitOrientation::Row, window, cx);
-        } else {
-            self.new_terminal_action(&NewTerminal, window, cx);
-        }
-    }
-
     pub(crate) fn toggle_terminal_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.route == crate::surfaces::AppRoute::Settings {
             return;

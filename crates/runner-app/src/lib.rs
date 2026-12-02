@@ -125,6 +125,7 @@ actions!(
         CloseWindow,
         CheckForUpdates,
         CommandPalette,
+        OpenCommands,
         FindInFile,
         FindInTerminal,
         FocusNextPane,

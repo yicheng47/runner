@@ -48,8 +48,10 @@ fn terminal_drawer_binding_is_only_available_in_missions() {
 #[test]
 #[cfg(target_os = "macos")]
 fn registry_matches_the_shipped_defaults_and_fixed_entries() {
-    assert_eq!(entries().len(), 37);
+    assert_eq!(entries().len(), 38);
     assert_eq!(entries().iter().filter(|entry| entry.fixed).count(), 12);
+    assert_eq!(format_combo(&entry("commands").unwrap().default), "⇧⌘P");
+    assert!(!entry("commands").unwrap().fixed);
     assert_eq!(
         format_combo(&entry("toggle-session-info").unwrap().default),
         "⌘I"
@@ -472,7 +474,7 @@ fn shift_optional_matches_both_zoom_in_forms_only() {
 fn registry_defaults_compile_to_gpui_runtime_keystrokes() {
     type ExpectedBinding<'a> = (&'a str, &'a str, bool, bool, bool, bool);
     type ExpectedEntry<'a> = (&'a str, &'a [ExpectedBinding<'a>]);
-    let expected: [ExpectedEntry<'_>; 33] = [
+    let expected: [ExpectedEntry<'_>; 34] = [
         (
             "new-window",
             &[("shift-cmd-n", "n", true, false, false, true)],
@@ -481,6 +483,10 @@ fn registry_defaults_compile_to_gpui_runtime_keystrokes() {
         (
             "command-palette",
             &[("cmd-k", "k", true, false, false, false)],
+        ),
+        (
+            "commands",
+            &[("shift-cmd-p", "p", true, false, false, true)],
         ),
         (
             "search-files",
@@ -639,6 +645,10 @@ fn macos_registry_defaults_match_expected_combos() {
         (
             "command-palette",
             key_combo("KeyK", true, false, false, false, None, false),
+        ),
+        (
+            "commands",
+            key_combo("KeyP", true, false, false, true, None, false),
         ),
         (
             "search-files",
@@ -894,7 +904,8 @@ fn windows_defaults_have_no_unexpected_scope_collisions() {
         .filter(|entry| {
             !matches!(
                 entry.id,
-                "system-quit"
+                "commands"
+                    | "system-quit"
                     | "system-quit-stop"
                     | "system-hide"
                     | "system-hide-others"
@@ -933,15 +944,25 @@ fn windows_defaults_have_no_unexpected_scope_collisions() {
 
 #[test]
 fn default_navigation_reaches_terminals_and_user_overrides_keep_their_modifiers() {
-    for id in ["new-chat", "command-palette", "page-previous", "page-next"] {
+    let ids = [
+        "new-chat",
+        "command-palette",
+        #[cfg(target_os = "macos")]
+        "commands",
+        "page-previous",
+        "page-next",
+    ];
+    for id in ids {
         let entry = entry(id).unwrap();
         assert_eq!(
             binding_context(entry, &entry.default),
-            Some(if matches!(id, "new-chat" | "command-palette") {
-                "!(TextInput && !LauncherSearch) && !Settings"
-            } else {
-                "!TextInput && !Settings"
-            })
+            Some(
+                if matches!(id, "new-chat" | "command-palette" | "commands") {
+                    "!(TextInput && !LauncherSearch) && !Settings"
+                } else {
+                    "!TextInput && !Settings"
+                }
+            )
         );
         let user_combo = key_combo("KeyP", false, true, false, false, None, false);
         let overrides = KeymapOverrides::from([(id.into(), Some(user_combo.clone()))]);

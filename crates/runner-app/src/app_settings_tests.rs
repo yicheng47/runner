@@ -846,3 +846,68 @@ fn automatic_downloads_default_on_and_persist_independently_of_checks() {
     assert!(!loaded.automatically_download_updates);
     assert!(!loaded.automatically_check_for_updates);
 }
+
+#[test]
+fn palette_recents_default_empty_normalize_and_round_trip() {
+    let old: AppSettings = serde_json::from_str(r#"{"appZoom":1.0}"#).unwrap();
+    assert!(old.palette_recent_commands.is_empty());
+    assert!(old.palette_recent_places.is_empty());
+    assert!(old.palette_recent_remote_places.is_empty());
+
+    let mut commands = Vec::new();
+    for index in 0..25 {
+        assert!(record_palette_recent(
+            &mut commands,
+            &format!("cmd-{index}")
+        ));
+    }
+    assert_eq!(commands.len(), PALETTE_RECENTS_LIMIT);
+    assert_eq!(commands[0], "cmd-24");
+    assert!(!record_palette_recent(&mut commands, "cmd-24"));
+    assert!(record_palette_recent(&mut commands, "cmd-10"));
+    assert_eq!(commands[0], "cmd-10");
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|key| key.as_str() == "cmd-10")
+            .count(),
+        1
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ui-settings.json");
+    let raw = serde_json::json!({
+        "paletteRecentCommands": [" ", "zoom-in", "zoom-in", "switch-theme"],
+        "paletteRecentPlaces": ["chat:1", "", "chat:1", "mission:2"],
+        "paletteRecentRemotePlaces": {
+            "  ": ["chat:ignored"],
+            "host-a": ["chat:1", "", "chat:1", "mission:2"],
+            "host-empty": ["  "]
+        }
+    });
+    fs::write(&path, raw.to_string()).unwrap();
+    let loaded = AppSettings::load(&path).unwrap();
+    assert_eq!(loaded.palette_recent_commands, ["zoom-in", "switch-theme"]);
+    assert_eq!(loaded.palette_recent_places, ["chat:1", "mission:2"]);
+    assert_eq!(
+        loaded.palette_recent_places_for(Some("host-a")),
+        ["chat:1", "mission:2"]
+    );
+    assert!(loaded.palette_recent_places_for(Some("host-b")).is_empty());
+    assert_eq!(loaded.palette_recent_remote_places.len(), 1);
+
+    loaded.save(&path).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        saved["paletteRecentCommands"],
+        serde_json::json!(["zoom-in", "switch-theme"])
+    );
+    assert_eq!(
+        saved["paletteRecentPlaces"],
+        serde_json::json!(["chat:1", "mission:2"])
+    );
+    assert_eq!(
+        saved["paletteRecentRemotePlaces"],
+        serde_json::json!({"host-a": ["chat:1", "mission:2"]})
+    );
+}

@@ -348,6 +348,7 @@ pub(crate) struct AppStore {
     mission_agent_ids: std::collections::BTreeSet<String>,
     pub(crate) live_session_count: usize,
     pub(crate) settings: AppSettings,
+    theme_preview: Option<(gpui::EntityId, crate::theme::ThemeVariant)>,
     pub(crate) resolved_locale: runner_app::i18n::Locale,
     settings_path: PathBuf,
     pub(crate) home_dir: Option<PathBuf>,
@@ -939,6 +940,7 @@ impl AppStore {
             live_session_count: 0,
             resolved_locale: runner_app::i18n::active_locale(),
             settings,
+            theme_preview: None,
             settings_path,
             home_dir,
             usage: Default::default(),
@@ -1549,6 +1551,46 @@ impl AppStore {
         cx.set_menus(crate::app_menus());
         cx.refresh_windows();
         cx.notify();
+    }
+
+    pub(crate) fn theme_preview(&self) -> Option<crate::theme::ThemeVariant> {
+        self.theme_preview.map(|(_, variant)| variant)
+    }
+
+    pub(crate) fn theme_preview_for(
+        &self,
+        owner: gpui::EntityId,
+    ) -> Option<crate::theme::ThemeVariant> {
+        self.theme_preview
+            .and_then(|(current_owner, variant)| (current_owner == owner).then_some(variant))
+    }
+
+    pub(crate) fn set_theme_preview(
+        &mut self,
+        owner: gpui::EntityId,
+        preview: Option<crate::theme::ThemeVariant>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let next = match preview {
+            Some(variant) => Some((owner, variant)),
+            None => {
+                if self
+                    .theme_preview
+                    .is_some_and(|(current_owner, _)| current_owner == owner)
+                {
+                    None
+                } else {
+                    return false;
+                }
+            }
+        };
+        if self.theme_preview == next {
+            return false;
+        }
+        self.theme_preview = next;
+        self.revisions.shell_settings = self.revisions.shell_settings.wrapping_add(1);
+        cx.notify();
+        true
     }
 
     pub(crate) fn theme_changed(

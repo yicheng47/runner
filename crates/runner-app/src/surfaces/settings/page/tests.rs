@@ -6,13 +6,14 @@ fn shortcut_rows_keep_registry_order_with_one_tab_row_and_display_only_system_ke
     let overrides = keymap::KeymapOverrides::new();
     let rows = shortcut_rows("", &overrides);
     let titles = rows.iter().map(|row| row.title()).collect::<Vec<_>>();
-    assert_eq!(titles.len(), 32);
+    assert_eq!(titles.len(), 33);
     assert_eq!(titles[0], "New window");
     assert_eq!(
-        titles[29..],
+        titles[30..],
         ["Copy selection", "Paste", "Toggle fullscreen"]
     );
     let after = |title: &str| titles[titles.iter().position(|t| *t == title).unwrap() + 1];
+    assert_eq!(after("Command palette"), "Commands");
     assert_eq!(after("Reset zoom"), "Go to tab 1–9");
     assert_eq!(after("Toggle mission terminal drawer"), "Find in terminal");
     assert_eq!(after("Split pane down"), "Maximize pane");
@@ -34,7 +35,7 @@ fn shortcut_rows_keep_registry_order_with_one_tab_row_and_display_only_system_ke
     );
     assert_eq!(ShortcutRow::TabSelection.binding_label(&overrides), "⌘1–⌘9");
     assert_eq!(
-        rows[29..]
+        rows[30..]
             .iter()
             .map(|row| row.binding_label(&overrides))
             .collect::<Vec<_>>(),
@@ -73,6 +74,8 @@ fn shortcut_sections_follow_the_guide_and_hide_sections_without_a_match() {
                     "new-terminal",
                     "new-mission",
                     "command-palette",
+                    #[cfg(target_os = "macos")]
+                    "commands",
                     "search-files",
                     "toggle-session-info",
                     "toggle-sidebar",
