@@ -62,6 +62,19 @@ pub enum Error {
     #[error("direct input timed out after {timeout_ms} ms waiting for session {session_id}")]
     DirectInputTimeout { session_id: String, timeout_ms: u64 },
 
+    #[error("path unavailable ({reason}): {}", path.display())]
+    PathUnavailable {
+        path: std::path::PathBuf,
+        reason: &'static str,
+    },
+
+    #[error("git {subcommand} timed out after {timeout_ms} ms in {}", dir.display())]
+    GitTimeout {
+        subcommand: String,
+        dir: std::path::PathBuf,
+        timeout_ms: u64,
+    },
+
     #[error(transparent)]
     RuntimeVersionGate(#[from] runner_core::protocol::runtime::RuntimeVersionGate),
 
@@ -85,7 +98,9 @@ impl Error {
 
     pub fn context(self, context: &str) -> Self {
         match self {
-            Self::RuntimeVersionGate(_) => self,
+            Self::RuntimeVersionGate(_)
+            | Self::PathUnavailable { .. }
+            | Self::GitTimeout { .. } => self,
             error => Self::msg(format!("{context}: {error}")),
         }
     }
@@ -104,6 +119,19 @@ impl Error {
 
     pub fn msg(s: impl Into<String>) -> Self {
         Error::Msg(s.into())
+    }
+
+    pub fn is_path_unavailable(&self) -> bool {
+        matches!(self, Self::PathUnavailable { .. })
+    }
+
+    pub fn is_timeout(&self) -> bool {
+        matches!(
+            self,
+            Self::PathUnavailable { .. }
+                | Self::GitTimeout { .. }
+                | Self::DirectInputTimeout { .. }
+        )
     }
 }
 

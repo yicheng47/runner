@@ -195,6 +195,32 @@ pub(crate) fn prepare_headless_fork(command: &mut std::process::Command) {
     }
 }
 
+pub(crate) struct BoundedProcessTree {
+    pid: i32,
+}
+
+impl BoundedProcessTree {
+    pub(crate) fn terminate(&self) -> io::Result<()> {
+        // Kill only the pinned root process group (our unreaped `Child` keeps
+        // `self.pid` and its PGID valid). Helpers that detach via `setsid` or
+        // `setpgid` (e.g. git credential-cache or fsmonitor daemons) are
+        // intentionally left alone.
+        signal_process_group(self.pid, libc::SIGKILL)
+    }
+}
+
+pub(crate) fn spawn_in_process_tree(
+    command: &mut std::process::Command,
+    _kill_on_close: bool,
+) -> io::Result<(std::process::Child, BoundedProcessTree)> {
+    // Callers isolate the child's process group before spawning via either
+    // `prepare_headless_fork` (`process_group(0)`) or `setsid()` (which cannot
+    // be combined with `process_group(0)`). The unreaped `Child` pins `pid`.
+    let child = command.spawn()?;
+    let pid = child.id() as i32;
+    Ok((child, BoundedProcessTree { pid }))
+}
+
 #[cfg(unix)]
 pub(crate) fn distinct_foreground_process(
     shell_pid: Option<i32>,

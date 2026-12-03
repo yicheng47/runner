@@ -62,27 +62,116 @@ pub use runner_core::protocol::project::ProjectDeleteOutcome;
 pub use runner_core::protocol::project::ProjectScope;
 
 /// Decide the project and working directory of a new session or mission.
-/// `Root` never consults the directory.
-#[cfg(test)]
+/// `Root` never consults the directory. Snapshots project rows from SQLite and
+/// drops the connection before any filesystem work runs.
 pub(crate) fn resolve_scope(
-    conn: &rusqlite::Connection,
+    db: &crate::db::DbPool,
+    files: &crate::files::FilesService,
     scope: &ProjectScope,
     cwd: Option<String>,
 ) -> Result<(Option<String>, Option<String>)> {
-    resolve_scope_with_git(conn, None, scope, cwd)
+    let projects = match scope {
+        ProjectScope::Root => return Ok((None, cwd)),
+        ProjectScope::Project(id) => vec![get(&*db.get()?, id)?],
+        ProjectScope::Infer => repo::project::list(&*db.get()?)?,
+    };
+    resolve_scope_from_projects(&projects, Some(files), scope, cwd)
 }
 
-pub(crate) fn resolve_scope_with_git(
-    conn: &rusqlite::Connection,
-    git: Option<&crate::files::git::Git>,
+pub(crate) fn resolve_scope_from_projects(
+    projects: &[ProjectRow],
+    files: Option<&crate::files::FilesService>,
     scope: &ProjectScope,
     cwd: Option<String>,
 ) -> Result<(Option<String>, Option<String>)> {
     match scope {
-        ProjectScope::Infer => resolve_cwd_with_git(conn, git, None, cwd),
         ProjectScope::Root => Ok((None, cwd)),
-        ProjectScope::Project(project_id) => resolve_cwd_with_git(conn, git, Some(project_id), cwd),
+        ProjectScope::Project(id) => {
+            let p = projects
+                .iter()
+                .find(|p| p.id == *id)
+                .ok_or_else(|| Error::msg(format!("project not found: {id}")))?;
+            Ok((Some(p.id.clone()), cwd.or_else(|| Some(p.cwd.clone()))))
+        }
+        ProjectScope::Infer => {
+            let Some(cwd_str) = cwd.as_deref() else {
+                return Ok((None, None));
+            };
+            let mut id = find_project_in_snapshot(projects, files, cwd_str)?;
+            if id.is_none() {
+                if let Some(main) = files
+                    .map(|f| f.linked_main_checkout(std::path::Path::new(cwd_str)))
+                    .transpose()?
+                    .flatten()
+                {
+                    id = find_project_in_snapshot(projects, files, &main.to_string_lossy())?;
+                }
+            }
+            Ok((id, cwd))
+        }
     }
+}
+
+fn find_project_in_snapshot(
+    projects: &[ProjectRow],
+    files: Option<&crate::files::FilesService>,
+    cwd: &str,
+) -> Result<Option<String>> {
+    if projects.is_empty() {
+        return Ok(None);
+    }
+    let Some(files) = files else {
+        return Ok(runner_core::protocol::project::deepest_folder_of(
+            projects.iter().map(|p| p.cwd.as_str()),
+            cwd,
+            true,
+        )
+        .map(|i| projects[i].id.clone()));
+    };
+    let target = std::path::Path::new(cwd);
+    let owned = target.to_path_buf();
+    let resolved_target = files
+        .path_lookup
+        .run(target, move |_| Ok(owned.canonicalize().ok()))?;
+    let deadline = std::time::Instant::now()
+        + files
+            .path_lookup
+            .timeout()
+            .saturating_mul(2)
+            .min(std::time::Duration::from_secs(6));
+    Ok(projects
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, project)| {
+            let folder = std::path::Path::new(&project.cwd);
+            let probe = folder.to_path_buf();
+            let resolved_folder = files
+                .path_lookup
+                .run_with_deadline(folder, Some(deadline), move |_| {
+                    Ok(probe.canonicalize().ok())
+                })
+                .ok()
+                .flatten();
+            let depth = match (resolved_target.as_deref(), resolved_folder.as_deref()) {
+                (Some(t), Some(f)) => t.starts_with(f).then(|| f.components().count()),
+                _ => target
+                    .starts_with(folder)
+                    .then(|| folder.components().count()),
+            }?;
+            Some((depth, idx))
+        })
+        .max_by_key(|(depth, _)| *depth)
+        .map(|(_, idx)| projects[idx].id.clone()))
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_scope_in_conn(
+    conn: &rusqlite::Connection,
+    scope: &ProjectScope,
+    cwd: Option<String>,
+) -> Result<(Option<String>, Option<String>)> {
+    let projects = repo::project::list(conn)?;
+    resolve_scope_from_projects(&projects, None, scope, cwd)
 }
 
 #[cfg(test)]
@@ -91,34 +180,11 @@ pub(crate) fn resolve_cwd(
     project_id: Option<&str>,
     cwd: Option<String>,
 ) -> Result<(Option<String>, Option<String>)> {
-    resolve_cwd_with_git(conn, None, project_id, cwd)
-}
-
-pub(crate) fn resolve_cwd_with_git(
-    conn: &rusqlite::Connection,
-    git: Option<&crate::files::git::Git>,
-    project_id: Option<&str>,
-    cwd: Option<String>,
-) -> Result<(Option<String>, Option<String>)> {
-    if let Some(project_id) = project_id {
-        let project = get(conn, project_id)?;
-        return Ok((Some(project.id), cwd.or(Some(project.cwd))));
-    }
-    let mut project = cwd
-        .as_deref()
-        .map(|cwd| repo::project::find_for_path(conn, cwd))
-        .transpose()?
-        .flatten();
-    if project.is_none() {
-        if let (Some(git), Some(cwd_str)) = (git, cwd.as_deref()) {
-            if let Some(main_checkout) =
-                crate::files::worktree::linked_main_checkout(git, std::path::Path::new(cwd_str))
-            {
-                project = repo::project::find_for_path(conn, &main_checkout.to_string_lossy())?;
-            }
-        }
-    }
-    Ok((project.map(|project| project.id), cwd))
+    let scope = match project_id {
+        Some(id) => ProjectScope::Project(id.to_owned()),
+        None => ProjectScope::Infer,
+    };
+    resolve_scope_in_conn(conn, &scope, cwd)
 }
 
 pub fn project_list(state: &AppCore) -> Result<Vec<ProjectRow>> {
@@ -233,9 +299,17 @@ pub async fn project_delete(state: &AppCore, id: String) -> Result<ProjectDelete
 
 pub fn project_create_checked(state: &AppCore, name: String, cwd: String) -> Result<ProjectRow> {
     let cwd = cwd.trim();
-    if !std::path::Path::new(cwd).is_absolute()
-        || !std::fs::metadata(cwd).is_ok_and(|metadata| metadata.is_dir())
-    {
+    let cwd_path = std::path::Path::new(cwd);
+    if !cwd_path.is_absolute() {
+        return Err(Error::msg(
+            "cwd must be an absolute path to an existing directory",
+        ));
+    }
+    let check_path = cwd_path.to_path_buf();
+    let is_dir = state.files.path_lookup().run(cwd_path, move |_| {
+        Ok(std::fs::metadata(&check_path).is_ok_and(|metadata| metadata.is_dir()))
+    })?;
+    if !is_dir {
         return Err(Error::msg(
             "cwd must be an absolute path to an existing directory",
         ));
@@ -260,8 +334,7 @@ pub async fn project_delete_checked(
 
 #[cfg(test)]
 mod tests {
-    use super::{clean_value, resolve_cwd};
-    use super::{resolve_scope, ProjectScope};
+    use super::{clean_value, resolve_cwd, resolve_scope_in_conn as resolve_scope, ProjectScope};
     use crate::{db, repo};
 
     fn create_dir(root: &std::path::Path, relative: &str) -> String {

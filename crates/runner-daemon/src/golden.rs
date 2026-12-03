@@ -162,6 +162,11 @@ pub(crate) fn with_config_env<T>(
     result
 }
 
+pub(crate) fn config_env_snapshot(
+) -> Option<std::collections::BTreeMap<&'static str, std::ffi::OsString>> {
+    CONFIG_ENV.with_borrow(Clone::clone)
+}
+
 pub(crate) fn config_var_os(name: &str) -> Option<std::ffi::OsString> {
     CONFIG_ENV.with_borrow(|env| match env {
         Some(env) => env.get(name).cloned(),

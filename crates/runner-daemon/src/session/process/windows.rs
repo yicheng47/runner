@@ -4,7 +4,12 @@ use std::os::windows::process::CommandExt;
 use std::time::Instant;
 
 use portable_pty::MasterPty;
-use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::Foundation::{
+    ERROR_INVALID_PARAMETER, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
     JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
@@ -12,9 +17,10 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
-    CREATE_NO_WINDOW, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
-    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    OpenProcess, OpenThread, QueryFullProcessImageNameW, ResumeThread, TerminateProcess,
+    WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_ACCESS_RIGHTS,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    THREAD_SUSPEND_RESUME,
 };
 
 pub(crate) struct ProcessTree {
@@ -24,8 +30,14 @@ pub(crate) struct ProcessTree {
 
 impl ProcessTree {
     pub(crate) fn adopt(pid: u32) -> io::Result<Self> {
+        Self::adopt_with_options(pid, true)
+    }
+
+    pub(crate) fn adopt_with_options(pid: u32, kill_on_close: bool) -> io::Result<Self> {
         let job = create_job()?;
-        set_job_limits(&job)?;
+        if kill_on_close {
+            set_job_limits(&job)?;
+        }
         let process = open_process(
             pid,
             PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
@@ -180,9 +192,102 @@ pub(crate) fn prepare_headless_fork(command: &mut std::process::Command) {
     command.creation_flags(CREATE_NO_WINDOW);
 }
 
+pub(crate) struct BoundedProcessTree(ProcessTree);
+
+impl BoundedProcessTree {
+    pub(crate) fn terminate(&self) -> io::Result<()> {
+        self.0.terminate()
+    }
+
+    pub(crate) fn root_has_exited(&self) -> io::Result<bool> {
+        self.0.root_has_exited()
+    }
+}
+
+pub(crate) fn spawn_in_process_tree(
+    command: &mut std::process::Command,
+    kill_on_close: bool,
+) -> io::Result<(std::process::Child, BoundedProcessTree)> {
+    command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+    let mut child = command.spawn()?;
+    let tree = match ProcessTree::adopt_with_options(child.id(), kill_on_close) {
+        Ok(tree) => tree,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+    };
+    if let Err(error) = resume_process_threads(child.id()) {
+        let _ = tree.terminate();
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    Ok((child, BoundedProcessTree(tree)))
+}
+
+fn resume_process_threads(pid: u32) -> io::Result<()> {
+    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if raw == INVALID_HANDLE_VALUE || raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut entry = THREADENTRY32 {
+        dwSize: size_of::<THREADENTRY32>() as u32,
+        ..Default::default()
+    };
+    let mut resumed = 0usize;
+    let mut ok = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) };
+    while ok != 0 {
+        if entry.th32OwnerProcessID == pid {
+            let raw_thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+            if raw_thread.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let thread = unsafe { OwnedHandle::from_raw_handle(raw_thread) };
+            if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+                return Err(io::Error::last_os_error());
+            }
+            resumed += 1;
+        }
+        entry.dwSize = size_of::<THREADENTRY32>() as u32;
+        ok = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) };
+    }
+    if resumed == 0 {
+        return Err(io::Error::other(format!(
+            "no threads found for suspended pid {pid}"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn kill_headless_fork(child: &mut std::process::Child, process_tree: &ProcessTree) {
     let _ = process_tree.terminate();
     let _ = child.wait();
+}
+
+#[cfg(test)]
+pub(crate) struct RetainedProcessHandle(OwnedHandle);
+
+#[cfg(test)]
+impl RetainedProcessHandle {
+    pub(crate) fn open(pid: u32) -> io::Result<Self> {
+        open_process(pid, PROCESS_SYNCHRONIZE | PROCESS_TERMINATE).map(Self)
+    }
+
+    pub(crate) fn wait_exit(&self, timeout: std::time::Duration) -> io::Result<bool> {
+        let millis = timeout.as_millis().min((u32::MAX - 1) as u128) as u32;
+        match unsafe { WaitForSingleObject(self.0.as_raw_handle(), millis) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    pub(crate) fn terminate(&self) -> io::Result<()> {
+        check_bool(unsafe { TerminateProcess(self.0.as_raw_handle(), 1) })
+    }
 }
 
 #[cfg(test)]

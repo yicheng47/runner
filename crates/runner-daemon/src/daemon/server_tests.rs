@@ -1075,6 +1075,7 @@ async fn connection_bounds_pending_requests_and_rejects_overflow_1377() {
             ConnectionRequestLimits {
                 max_in_flight: 1,
                 max_queued: 2,
+                ..Default::default()
             },
         )
         .await
@@ -4665,4 +4666,1008 @@ fn mission_publish_lock_wait_does_not_block_begin_shutdown_1512() {
     assert_eq!(row.status, crate::model::SessionStatus::Stopped);
     assert_eq!(core.sessions.publish_lock_count(), 0);
     assert_eq!(core.sessions.mission_publish_lock_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eight_stalled_requests_time_out_free_slots_and_discard_late_replies_1511() {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    let endpoint = IpcEndpoint(dir.path().join("slot-deadline-1511.sock"));
+    #[cfg(windows)]
+    let endpoint = IpcEndpoint(std::path::PathBuf::from(format!(
+        r"\\.\pipe\runner-slot-deadline-1511-{}",
+        dir.path().file_name().unwrap().to_string_lossy()
+    )));
+    let mut listener = IpcListener::bind(&endpoint).unwrap();
+    let core = crate::test_support::test_core();
+    let shutdown = CancellationToken::new();
+    let owners = Arc::new(Mutex::default());
+    let deadline_overrides = Arc::new(Mutex::new(HashMap::new()));
+    let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (finished_tx, mut finished_rx) = tokio::sync::mpsc::unbounded_channel();
+    let dispatched_ids = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let observer_dispatched = dispatched_ids.clone();
+    let observer: DispatchObserver = Arc::new(move |id, stage| match stage {
+        DispatchStage::Submitted => {}
+        DispatchStage::Entered => {
+            observer_dispatched.lock().unwrap().push(id);
+            let _ = entered_tx.send(id);
+        }
+        DispatchStage::Finished => {
+            let _ = finished_tx.send(id);
+        }
+    });
+
+    let server_owners = owners.clone();
+    let server_shutdown = shutdown.clone();
+    let server_core = core.clone();
+    let server_deadlines = deadline_overrides.clone();
+    let server_observer = observer.clone();
+    let server = tokio::spawn(async move {
+        let stream = listener.accept().await.unwrap();
+        let windows = Arc::new(ConnectionWindows {
+            core: server_core.clone(),
+            owners: server_owners,
+            id: 1,
+            closed: CancellationToken::new(),
+        });
+        let (_report, resume_report) = tokio::sync::watch::channel(None);
+        connection_with_limits(
+            stream,
+            server_core,
+            wire::Welcome {
+                exe_sha256: "hash".into(),
+                pid: 1,
+                started_at: "now".into(),
+                app_clients: 0,
+            },
+            Default::default(),
+            server_shutdown,
+            true,
+            windows,
+            resume_report,
+            ConnectionRequestLimits {
+                max_in_flight: 8,
+                max_queued: 64,
+                request_timeout: Duration::from_secs(5),
+                deadline_overrides: Some(server_deadlines),
+                dispatch_observer: Some(server_observer),
+            },
+        )
+        .await
+    });
+
+    #[cfg(unix)]
+    let mut client = tokio::net::UnixStream::connect(&endpoint.0).await.unwrap();
+    #[cfg(windows)]
+    let mut client = tokio::net::windows::named_pipe::ClientOptions::new()
+        .open(&endpoint.0)
+        .unwrap();
+    write_frame(
+        &mut client,
+        Frame::json(
+            wire::HELLO,
+            &wire::Hello {
+                exe_sha256: "hash".into(),
+                client: "test".into(),
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let welcome = read_frame(&mut client).await.unwrap();
+    assert_eq!(welcome.kind, wire::WELCOME);
+
+    // Hold `owners` so 8 in-flight `window_register` calls occupy all 8 slots.
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+    let (unlock_tx, unlock_rx) = std::sync::mpsc::channel();
+    let hold_owners = owners.clone();
+    let holder = std::thread::spawn(move || {
+        let _guard = hold_owners.lock().unwrap();
+        let _ = locked_tx.send(());
+        let _ = unlock_rx.recv();
+    });
+    locked_rx.await.unwrap();
+
+    // Give occupied slots 1..=8 a shared absolute deadline, wait for all 8 to
+    // enter dispatch (occupying all 8 permits), then send request 9 with a
+    // strictly earlier absolute deadline so it MUST expire while queued before
+    // any slot can free a permit.
+    let slot_deadline = tokio::time::Instant::now() + Duration::from_millis(600);
+    {
+        let mut overrides = deadline_overrides.lock().unwrap();
+        for id in 1..=8u64 {
+            overrides.insert(id, slot_deadline);
+        }
+    }
+    for id in 1..=8u64 {
+        write_frame(
+            &mut client,
+            Frame::json(
+                wire::REQUEST,
+                &wire::Call {
+                    id,
+                    request: Request::window_register {
+                        label: format!("stalled-{id}"),
+                    },
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+    let mut entered = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while entered.len() < 8 {
+            if let Some(id) = entered_rx.recv().await {
+                entered.push(id);
+            }
+        }
+    })
+    .await
+    .expect("all 8 stalled requests must enter dispatch before sending request 9");
+    entered.sort_unstable();
+    assert_eq!(entered, (1..=8).collect::<Vec<_>>());
+
+    let queued_deadline = (tokio::time::Instant::now() + Duration::from_millis(40))
+        .min(slot_deadline - Duration::from_millis(200));
+    assert!(queued_deadline < slot_deadline);
+    deadline_overrides
+        .lock()
+        .unwrap()
+        .insert(9, queued_deadline);
+    write_frame(
+        &mut client,
+        Frame::json(
+            wire::REQUEST,
+            &wire::Call {
+                id: 9,
+                request: Request::window_register {
+                    label: "stalled-9".into(),
+                },
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let mut reply_counts = HashMap::<u64, usize>::new();
+    let mut first_error_id = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while reply_counts.len() < 9 {
+            let frame = read_frame(&mut client).await.unwrap();
+            if frame.kind == wire::EVENT {
+                continue;
+            }
+            assert_eq!(
+                frame.kind,
+                wire::REQUEST_ERROR,
+                "stalled requests must fail with REQUEST_ERROR"
+            );
+            let error: wire::RequestError = frame.decode().unwrap();
+            assert!(error.message.contains("timed out"), "{}", error.message);
+            if first_error_id.is_none() {
+                first_error_id = Some(error.id);
+            }
+            *reply_counts.entry(error.id).or_default() += 1;
+        }
+    })
+    .await
+    .expect("queued request 9 and all 8 occupied slots must time out");
+    assert_eq!(
+        first_error_id,
+        Some(9),
+        "queued request 9 with earlier absolute deadline must expire before occupied slots"
+    );
+    for id in 1..=9u64 {
+        assert_eq!(reply_counts.get(&id), Some(&1), "expected 1 error for {id}");
+    }
+
+    // While all 8 blocking workers are STILL stuck on `owners`, a fast request
+    // succeeds immediately because the timed-out slots released their permits.
+    write_frame(
+        &mut client,
+        Frame::json(
+            wire::REQUEST,
+            &wire::Call {
+                id: 10,
+                request: Request::app_version {},
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let fast_reply = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = read_frame(&mut client).await.unwrap();
+            if frame.kind == wire::EVENT {
+                continue;
+            }
+            assert_eq!(frame.kind, wire::RESPONSE);
+            return frame.decode::<wire::Reply>().unwrap();
+        }
+    })
+    .await
+    .expect("fast request succeeds while stalled workers are still held");
+    assert_eq!(fast_reply.id, 10);
+    assert!(matches!(fast_reply.response, Response::app_version(Ok(_))));
+    *reply_counts.entry(10).or_default() += 1;
+
+    // Release the 8 stalled blocking workers and wait deterministically on the
+    // completion gate until EVERY worker has exited `spawn_blocking`.
+    let _ = unlock_tx.send(());
+    holder.join().unwrap();
+    let mut finished = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while finished.len() < 9 {
+            if let Some(id) = finished_rx.recv().await {
+                finished.push(id);
+            }
+        }
+    })
+    .await
+    .expect("all 8 late workers + fast request 10 must finish dispatch");
+    finished.sort_unstable();
+    assert_eq!(finished, vec![1, 2, 3, 4, 5, 6, 7, 8, 10]);
+
+    let mut all_dispatched = dispatched_ids.lock().unwrap().clone();
+    all_dispatched.sort_unstable();
+    assert_eq!(
+        all_dispatched,
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 10],
+        "expired queued request 9 must never enter dispatch"
+    );
+    let snapshot = core.windows.snapshot();
+    assert_eq!(
+        snapshot.len(),
+        8,
+        "only the 8 already-dispatched windows may register: {snapshot:?}"
+    );
+    assert!(
+        snapshot.iter().all(|w| w.label != "stalled-9"),
+        "expired queued mutation (stalled-9) must never execute: {snapshot:?}"
+    );
+
+    // Send follow-up request 11 after every late worker has completed and verify
+    // zero duplicate replies arrived for IDs 1..=10.
+    write_frame(
+        &mut client,
+        Frame::json(
+            wire::REQUEST,
+            &wire::Call {
+                id: 11,
+                request: Request::app_version {},
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let final_reply = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = read_frame(&mut client).await.unwrap();
+            if frame.kind == wire::EVENT {
+                continue;
+            }
+            assert_eq!(
+                frame.kind,
+                wire::RESPONSE,
+                "unexpected error frame after late completion"
+            );
+            return frame.decode::<wire::Reply>().unwrap();
+        }
+    })
+    .await
+    .expect("follow-up request completes");
+    assert_eq!(
+        final_reply.id, 11,
+        "late completions must never send a second reply"
+    );
+    *reply_counts.entry(11).or_default() += 1;
+    for id in 1..=11u64 {
+        assert_eq!(
+            reply_counts.get(&id),
+            Some(&1),
+            "each request ID must receive exactly one reply"
+        );
+    }
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drop(client);
+}
+
+#[test]
+fn blocking_worker_starting_after_expiry_emits_timeout_error_1511() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let core = crate::test_support::test_core();
+    let windows = Arc::new(ConnectionWindows {
+        core: core.clone(),
+        owners: Arc::new(Mutex::default()),
+        id: 77,
+        closed: CancellationToken::new(),
+    });
+
+    rt.block_on(async move {
+        // Occupy the sole blocking thread so the request sits queued on the
+        // blocking executor until after its deadline passes.
+        let (blocker_entered_tx, blocker_entered_rx) = tokio::sync::oneshot::channel();
+        let (blocker_release_tx, blocker_release_rx) = std::sync::mpsc::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _ = blocker_entered_tx.send(());
+            let _ = blocker_release_rx.recv();
+        });
+        blocker_entered_rx.await.unwrap();
+
+        let sem = Arc::new(Semaphore::new(1));
+        let permit = sem.clone().acquire_owned().await.unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        let cancel = CancellationToken::new();
+        let timeout = Duration::from_millis(120);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let queued = QueuedCall {
+            call: wire::Call {
+                id: 42,
+                request: Request::window_register {
+                    label: "never-dispatched".into(),
+                },
+            },
+            timeout: Some(timeout),
+            deadline: Some(deadline),
+        };
+
+        // Acknowledge actual submission to `spawn_blocking` before the deadline
+        // expires so the outer already-expired branch cannot satisfy this test.
+        let (submitted_tx, submitted_rx) = tokio::sync::oneshot::channel();
+        let submitted_tx = Mutex::new(Some(submitted_tx));
+        let observer: DispatchObserver = Arc::new(move |_id, stage| {
+            if stage == DispatchStage::Submitted {
+                if let Some(tx) = submitted_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+        });
+
+        // Keep the async timer arm pending so `work` wins `select!` with
+        // `DispatchOutcome::TimedOut` once the blocking executor runs it.
+        let (_timer_tx, timer_rx) = tokio::sync::oneshot::channel::<()>();
+        spawn_connection_request_with_timer(
+            queued,
+            permit,
+            windows,
+            tx,
+            cancel,
+            Some(observer),
+            async move {
+                let _ = timer_rx.await;
+            },
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), submitted_rx)
+            .await
+            .expect("request submitted to blocking executor before deadline")
+            .unwrap();
+        tokio::time::sleep_until(deadline + Duration::from_millis(10)).await;
+        blocker_release_tx.send(()).unwrap();
+        blocker.await.unwrap();
+
+        let frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("expired blocking worker must emit timeout error frame")
+            .expect("channel still open");
+        assert_eq!(frame.kind, wire::REQUEST_ERROR);
+        let err: wire::RequestError = frame.decode().unwrap();
+        assert_eq!(err.id, 42);
+        assert!(err.message.contains("timed out"), "{}", err.message);
+        assert_eq!(
+            sem.available_permits(),
+            1,
+            "permit must be released before sending timeout frame"
+        );
+        assert!(
+            core.windows.snapshot().is_empty(),
+            "expired request must never execute dispatch"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "expired request must receive only one reply"
+        );
+    });
+}
+
+#[test]
+fn late_completed_reply_after_deadline_emits_timeout_error_1511() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let core = crate::test_support::test_core();
+    let owners = Arc::new(Mutex::default());
+    let windows = Arc::new(ConnectionWindows {
+        core: core.clone(),
+        owners: owners.clone(),
+        id: 78,
+        closed: CancellationToken::new(),
+    });
+
+    rt.block_on(async move {
+        // Hold `owners` so dispatch starts in time but completes after the
+        // deadline while the injected timer arm remains pending.
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (unlock_tx, unlock_rx) = std::sync::mpsc::channel();
+        let hold_owners = owners.clone();
+        let holder = std::thread::spawn(move || {
+            let _guard = hold_owners.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = unlock_rx.recv();
+        });
+        locked_rx.await.unwrap();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let observer: DispatchObserver = Arc::new(move |_id, stage| {
+            if stage == DispatchStage::Entered {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+        });
+
+        let sem = Arc::new(Semaphore::new(1));
+        let permit = sem.clone().acquire_owned().await.unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        let cancel = CancellationToken::new();
+        let timeout = Duration::from_millis(120);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let queued = QueuedCall {
+            call: wire::Call {
+                id: 43,
+                request: Request::window_register {
+                    label: "late-reply".into(),
+                },
+            },
+            timeout: Some(timeout),
+            deadline: Some(deadline),
+        };
+        let (_timer_tx, timer_rx) = tokio::sync::oneshot::channel::<()>();
+        spawn_connection_request_with_timer(
+            queued,
+            permit,
+            windows,
+            tx,
+            cancel,
+            Some(observer),
+            async move {
+                let _ = timer_rx.await;
+            },
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("dispatch entered before deadline")
+            .unwrap();
+        tokio::time::sleep_until(deadline + Duration::from_millis(10)).await;
+        unlock_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        let frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("late completed reply after deadline must emit timeout error")
+            .expect("channel still open");
+        assert_eq!(
+            frame.kind,
+            wire::REQUEST_ERROR,
+            "late completed reply past deadline must not send wire::RESPONSE"
+        );
+        let err: wire::RequestError = frame.decode().unwrap();
+        assert_eq!(err.id, 43);
+        assert!(err.message.contains("timed out"), "{}", err.message);
+        assert_eq!(sem.available_permits(), 1);
+        assert!(rx.try_recv().is_err(), "only one reply may be sent");
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slot_timeout_error_names_stalled_request_path_1511() {
+    let dir = tempfile::tempdir().unwrap();
+    let stalled_path = dir.path().join("stalled-volume");
+    std::fs::create_dir(&stalled_path).unwrap();
+    #[cfg(unix)]
+    let endpoint = IpcEndpoint(dir.path().join("slot-path-name-1511.sock"));
+    #[cfg(windows)]
+    let endpoint = IpcEndpoint(std::path::PathBuf::from(format!(
+        r"\\.\pipe\runner-slot-path-name-1511-{}",
+        dir.path().file_name().unwrap().to_string_lossy()
+    )));
+    let mut listener = IpcListener::bind(&endpoint).unwrap();
+    let core = crate::test_support::test_core();
+    // Make the path lookup deadline longer than the slot deadline so the equal
+    // client/daemon slot deadline fires and names the stalled path through
+    // SocketTransport regardless of which side expires first.
+    core.files.path_lookup.set_timeout(Duration::from_secs(30));
+    let (entered, release) = core.files.path_lookup.hold_path(&stalled_path);
+
+    let shutdown = CancellationToken::new();
+    let server_shutdown = shutdown.clone();
+    let server_core = core.clone();
+    let server = tokio::spawn(async move {
+        let stream = listener.accept().await.unwrap();
+        let windows = Arc::new(ConnectionWindows {
+            core: server_core.clone(),
+            owners: Arc::new(Mutex::default()),
+            id: 1,
+            closed: CancellationToken::new(),
+        });
+        let (_report, resume_report) = tokio::sync::watch::channel(None);
+        connection_with_limits(
+            stream,
+            server_core,
+            wire::Welcome {
+                exe_sha256: "hash".into(),
+                pid: 1,
+                started_at: "now".into(),
+                app_clients: 0,
+            },
+            Default::default(),
+            server_shutdown,
+            true,
+            windows,
+            resume_report,
+            ConnectionRequestLimits {
+                max_in_flight: 1,
+                max_queued: 4,
+                request_timeout: Duration::from_millis(200),
+                ..Default::default()
+            },
+        )
+        .await
+    });
+
+    let ep = endpoint.clone();
+    let transport = tokio::task::spawn_blocking(move || {
+        runner_core::protocol::socket::SocketTransport::connect_with_timeout(
+            &ep,
+            wire::Hello {
+                exe_sha256: "hash".into(),
+                client: "test".into(),
+            },
+            Duration::from_millis(200),
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+
+    let client = transport.client();
+    let path_for_call = stalled_path.clone();
+    let err = tokio::task::spawn_blocking(move || client.worktree_checkout(&path_for_call, None))
+        .await
+        .unwrap()
+        .expect_err("stalled request must time out");
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(err.message.contains("timed out"), "{}", err.message);
+    assert!(
+        err.message.contains(&stalled_path.display().to_string()),
+        "timeout error through SocketTransport must name the path: {}",
+        err.message
+    );
+
+    // Follow-up fast call succeeds on the same SocketTransport once the slot frees.
+    let client = transport.client();
+    let version = tokio::task::spawn_blocking(move || client.app_version())
+        .await
+        .unwrap()
+        .expect("follow-up fast call must succeed after slot timeout");
+    assert!(!version.is_empty());
+
+    release.send(()).unwrap();
+    assert!(core
+        .files
+        .path_lookup
+        .wait_until_clear(&stalled_path, Duration::from_secs(5)));
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drop(transport);
+}
+
+#[test]
+fn launch_working_dir_and_trust_seeding_respect_path_lookup_deadline_1511() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("stalled-chat-cwd");
+    std::fs::create_dir(&cwd).unwrap();
+
+    let runtime = RecordingLaunchRuntime::new();
+    let core =
+        crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
+    core.files
+        .path_lookup
+        .set_timeout(Duration::from_millis(80));
+    {
+        let conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "r-pi", "pi", "pi", "pi");
+    }
+
+    // 1. Direct chat start: working-folder check stalled -> fails with PathUnavailable
+    //    and spawns no PTY or session row.
+    let (entered, release) = core.files.path_lookup.hold_path(&cwd);
+    let err = crate::ops::session::session_start_direct(
+        &core,
+        crate::ops::session::DirectLaunch {
+            role_id: Some("r-pi".into()),
+            scope: runner_core::protocol::ProjectScope::Root,
+            cwd: Some(cwd.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    )
+    .expect_err("stalled working-dir check must fail direct chat launch");
+    assert!(err.is_path_unavailable(), "{err}");
+    assert!(
+        err.to_string().contains(&cwd.display().to_string()),
+        "{err}"
+    );
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(core.sessions.live_session_ids().is_empty());
+    release.send(()).unwrap();
+    assert!(core
+        .files
+        .path_lookup
+        .wait_until_clear(&cwd, Duration::from_secs(5)));
+
+    // 2. Direct chat start: working-folder check passes (1st lookup), trust seeding
+    //    stalls (2nd lookup) -> fails with PathUnavailable, cleans up row, no PTY.
+    core.files.path_lookup.add_hook(&cwd, || {});
+    let (trust_entered, trust_release) = core.files.path_lookup.hold_path(&cwd);
+    let err = crate::ops::session::session_start_direct(
+        &core,
+        crate::ops::session::DirectLaunch {
+            role_id: Some("r-pi".into()),
+            scope: runner_core::protocol::ProjectScope::Root,
+            cwd: Some(cwd.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    )
+    .expect_err("stalled trust seeding must fail direct chat launch");
+    assert!(err.is_path_unavailable(), "{err}");
+    trust_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(core.sessions.live_session_ids().is_empty());
+    assert!(
+        crate::ops::session::session_list_recent_direct(&core)
+            .unwrap()
+            .is_empty(),
+        "failed direct launch must roll back its session row"
+    );
+    trust_release.send(()).unwrap();
+    assert!(core
+        .files
+        .path_lookup
+        .wait_until_clear(&cwd, Duration::from_secs(5)));
+
+    // 3. Resume: working-folder check stalled -> fails with PathUnavailable, leaves stopped.
+    {
+        let conn = core.db.get().unwrap();
+        let mut row = crate::test_support::test_session_row(
+            "resume-stalled-1511",
+            crate::model::SessionStatus::Stopped,
+        );
+        row.role_id = Some("r-pi".into());
+        row.cwd = Some(cwd.to_string_lossy().into_owned());
+        crate::test_support::insert_session_row(&conn, &row).unwrap();
+    }
+    let (resume_entered, resume_release) = core.files.path_lookup.hold_path(&cwd);
+    let err = crate::ops::session::session_resume(&core, "resume-stalled-1511", None, None, false)
+        .expect_err("stalled working-dir check must fail resume");
+    assert!(err.is_path_unavailable(), "{err}");
+    resume_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(core.sessions.live_session_ids().is_empty());
+    resume_release.send(()).unwrap();
+    assert!(core
+        .files
+        .path_lookup
+        .wait_until_clear(&cwd, Duration::from_secs(5)));
+
+    // 4. Fork: working-folder check stalled -> fails with PathUnavailable.
+    {
+        let conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "r-claude", "claude", "claude-code", "claude");
+        let mut row = crate::test_support::test_session_row(
+            "fork-source-1511",
+            crate::model::SessionStatus::Stopped,
+        );
+        row.role_id = Some("r-claude".into());
+        row.cwd = Some(cwd.to_string_lossy().into_owned());
+        row.agent_session_key = Some("00000000-0000-0000-0000-000000001511".into());
+        crate::test_support::insert_session_row(&conn, &row).unwrap();
+    }
+    let (fork_entered, fork_release) = core.files.path_lookup.hold_path(&cwd);
+    let err = crate::ops::session::session_fork(&core, "fork-source-1511", None, None, None)
+        .expect_err("stalled working-dir check must fail fork");
+    assert!(err.is_path_unavailable(), "{err}");
+    fork_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(core.sessions.live_session_ids().is_empty());
+    fork_release.send(()).unwrap();
+    assert!(core
+        .files
+        .path_lookup
+        .wait_until_clear(&cwd, Duration::from_secs(5)));
+
+    // 5. After release, launching in the same path succeeds without restart.
+    core.files
+        .path_lookup
+        .set_timeout(crate::files::path_lookup::PATH_LOOKUP_DEADLINE);
+    let started = crate::ops::session::session_start_direct(
+        &core,
+        crate::ops::session::DirectLaunch {
+            role_id: Some("r-pi".into()),
+            scope: runner_core::protocol::ProjectScope::Root,
+            cwd: Some(cwd.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("direct launch recovers after stall clears");
+    core.sessions.kill(&started.session.id).unwrap();
+    assert_eq!(core.files.path_lookup.active_entries(), 0);
+}
+
+#[test]
+fn inferred_launch_snapshots_projects_and_ignores_unrelated_stalled_root_1511() {
+    let root = tempfile::tempdir().unwrap();
+    let stalled_root = root.path().join("stalled-unrelated-project");
+    let healthy_real = root.path().join("healthy-real-project");
+    let healthy_sub = healthy_real.join("nested");
+    std::fs::create_dir_all(&stalled_root).unwrap();
+    std::fs::create_dir_all(&healthy_sub).unwrap();
+
+    #[cfg(unix)]
+    let healthy_project_path = {
+        let link = root.path().join("healthy-link-project");
+        std::os::unix::fs::symlink(&healthy_real, &link).unwrap();
+        link
+    };
+    #[cfg(not(unix))]
+    let healthy_project_path = healthy_real.clone();
+
+    let runtime = RecordingLaunchRuntime::new();
+    let core =
+        crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
+    core.files
+        .path_lookup
+        .set_timeout(Duration::from_millis(120));
+    let healthy_project_id = {
+        let conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "r-pi-infer", "pi", "pi", "pi");
+        // Register the stalled project FIRST so inference must skip it without
+        // blocking or holding a SQLite connection and still match the healthy symlink.
+        crate::repo::project::create(&conn, "Stalled", stalled_root.to_string_lossy().as_ref())
+            .unwrap();
+        crate::repo::project::create(
+            &conn,
+            "Healthy",
+            healthy_project_path.to_string_lossy().as_ref(),
+        )
+        .unwrap()
+        .id
+    };
+
+    let db_check = core.db.clone();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    core.files.path_lookup.add_hook(&stalled_root, move || {
+        let state = db_check.state();
+        let _ = entered_tx.send(state.connections == state.idle_connections);
+        let _ = release_rx.recv();
+    });
+
+    let started = crate::ops::session::session_start_direct(
+        &core,
+        crate::ops::session::DirectLaunch {
+            role_id: Some("r-pi-infer".into()),
+            scope: runner_core::protocol::ProjectScope::Infer,
+            cwd: Some(healthy_sub.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("healthy ProjectScope::Infer launch must succeed despite unrelated stalled project");
+    let row = crate::repo::session::get_row(&core.db.get().unwrap(), &started.session.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.project_id.as_deref(),
+        Some(healthy_project_id.as_str()),
+        "symlinked healthy project must still match during ProjectScope::Infer"
+    );
+    let no_db_conn_held = entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("stalled root hook entered");
+    assert!(
+        no_db_conn_held,
+        "SQLite connection must not be held while probing project roots on disk"
+    );
+
+    core.sessions.kill(&started.session.id).unwrap();
+    release_tx.send(()).unwrap();
+    assert!(core
+        .files
+        .path_lookup
+        .wait_until_clear(&stalled_root, Duration::from_secs(5)));
+}
+
+#[tokio::test]
+async fn mission_start_with_worktree_releases_db_conn_during_fs_and_inference_1511() {
+    let root = tempfile::tempdir().unwrap();
+    let stalled_root = root.path().join("stalled-unrelated-mission-project");
+    let repo = root.path().join("healthy-mission-repo");
+    std::fs::create_dir_all(&stalled_root).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "test@example.com"],
+        &["config", "user.name", "Test"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+    }
+    std::fs::write(repo.join("README.md"), "mission\n").unwrap();
+    for args in [&["add", "-A"][..], &["commit", "-q", "-m", "init"]] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    let core = crate::test_support::test_core_in(root.path().to_owned());
+    core.files
+        .path_lookup
+        .set_timeout(Duration::from_millis(120));
+    let healthy_project_id = {
+        let conn = core.db.get().unwrap();
+        crate::repo::project::create(&conn, "Stalled", stalled_root.to_string_lossy().as_ref())
+            .unwrap();
+        crate::repo::project::create(&conn, "Healthy", repo.to_string_lossy().as_ref())
+            .unwrap()
+            .id
+    };
+
+    let (wt_db_tx, wt_db_rx) = std::sync::mpsc::channel();
+    let db_during_wt = core.db.clone();
+    crate::session::process::bounded::test_hooks::on_next_before_deadline(&repo, move |_| {
+        let state = db_during_wt.state();
+        let _ = wt_db_tx.send(state.connections == state.idle_connections);
+    });
+
+    let (infer_db_tx, infer_db_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let db_during_infer = core.db.clone();
+    core.files.path_lookup.add_hook(&stalled_root, move || {
+        let state = db_during_infer.state();
+        let _ = infer_db_tx.send(state.connections == state.idle_connections);
+        let _ = release_rx.recv();
+    });
+
+    let started = crate::ops::mission::mission_start_impl_with_size(
+        &core,
+        runner_core::protocol::mission::MissionStart {
+            crew_id: None,
+            scope: runner_core::protocol::ProjectScope::Infer,
+            title: "Worktree mission".into(),
+            goal_override: None,
+            cwd: Some(repo.to_string_lossy().into_owned()),
+            worktree: Some(runner_core::protocol::worktree::WorktreeSpec {
+                branch: "feat/mission-wt-1511".into(),
+                base: None,
+            }),
+            started_by_session_id: None,
+            no_report: true,
+        },
+        None,
+    )
+    .await
+    .expect("mission start with worktree must succeed despite unrelated stalled project");
+
+    assert_eq!(
+        started.mission.project_id.as_deref(),
+        Some(healthy_project_id.as_str()),
+        "worktree mission must resolve to the healthy project"
+    );
+    assert!(
+        started
+            .mission
+            .cwd
+            .as_deref()
+            .is_some_and(|cwd| cwd.contains("feat-mission-wt-1511")),
+        "mission cwd should point at the created worktree: {:?}",
+        started.mission.cwd
+    );
+    assert!(
+        wt_db_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worktree_create hook entered"),
+        "SQLite connection must not be held during worktree_create"
+    );
+    assert!(
+        infer_db_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stalled project inference hook entered"),
+        "SQLite connection must not be held during post-worktree project inference"
+    );
+
+    release_tx.send(()).unwrap();
+    assert!(core
+        .files
+        .path_lookup
+        .wait_until_clear(&stalled_root, Duration::from_secs(5)));
+}
+
+#[test]
+fn changes_viewed_event_routing_performs_no_fs_syscalls_1511() {
+    let root = tempfile::tempdir().unwrap();
+    let watched_repo = root.path().join("watched-repo");
+    let other_repo = root.path().join("other-repo");
+    std::fs::create_dir_all(&watched_repo).unwrap();
+    std::fs::create_dir_all(&other_repo).unwrap();
+    for repo in [&watched_repo, &other_repo] {
+        let ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git init failed in {}", repo.display());
+    }
+
+    let core = crate::test_support::test_core_in(root.path().to_owned());
+    core.files.watch(7, watched_repo.clone()).unwrap();
+    let windows = ConnectionWindows {
+        core: core.clone(),
+        owners: Arc::new(Mutex::default()),
+        id: 7,
+        closed: CancellationToken::new(),
+    };
+    let watched_top = runner_core::app_paths::normalize_checkout_path(&watched_repo);
+    let other_top = runner_core::app_paths::normalize_checkout_path(&other_repo);
+    let watched_event = crate::events::AppEvent {
+        name: runner_core::protocol::changes::CHANGES_VIEWED_EVENT,
+        payload: serde_json::json!({
+            "checkout_top": watched_top,
+            "path": "a.txt",
+            "viewed": true,
+        }),
+    };
+    let other_event = crate::events::AppEvent {
+        name: runner_core::protocol::changes::CHANGES_VIEWED_EVENT,
+        payload: serde_json::json!({
+            "checkout_top": other_top,
+            "path": "a.txt",
+            "viewed": true,
+        }),
+    };
+
+    runner_core::app_paths::test_hooks::assert_no_fs_syscalls_under(root.path(), || {
+        assert!(windows.delivers_event(&watched_event));
+        assert!(!windows.delivers_event(&other_event));
+    });
+    core.files.client_gone(7);
 }

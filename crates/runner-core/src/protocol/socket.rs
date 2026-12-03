@@ -29,7 +29,7 @@ pub fn companion_request_timeout(request: &crate::companion::ClientMessage) -> D
     }
 }
 
-fn request_timeout(request: &Request, timeout: Duration) -> Option<Duration> {
+pub fn request_timeout(request: &Request, timeout: Duration) -> Option<Duration> {
     match request {
         Request::remote_request { request, .. } => Some(
             timeout
@@ -789,9 +789,55 @@ impl Drop for SocketTransport {
         interrupt(&self.interrupt);
     }
 }
+pub fn request_path(request: &Request) -> Option<String> {
+    match request {
+        Request::files_list { root, .. }
+        | Request::files_status { root }
+        | Request::files_worktrees { root }
+        | Request::files_index { root }
+        | Request::files_read { root, .. }
+        | Request::files_watch { root }
+        | Request::files_unwatch { root }
+        | Request::changes_commits { root, .. }
+        | Request::changes_files { root, .. }
+        | Request::changes_diff { root, .. }
+        | Request::changes_branches { root }
+        | Request::changes_set_viewed { root, .. } => Some(root.display().to_string()),
+        Request::files_set_root {
+            path: Some(path), ..
+        } => Some(path.display().to_string()),
+        Request::worktree_default_base { dir }
+        | Request::worktree_check { dir, .. }
+        | Request::worktree_create { dir, .. }
+        | Request::worktree_list { dir }
+        | Request::worktree_remove { dir, .. } => Some(dir.display().to_string()),
+        Request::worktree_checkout { cwd, .. } => Some(cwd.display().to_string()),
+        Request::project_create { cwd, .. } | Request::project_create_checked { cwd, .. } => {
+            Some(cwd.clone())
+        }
+        Request::session_start_direct { cwd: Some(cwd), .. }
+        | Request::session_start_direct_with_speed { cwd: Some(cwd), .. }
+        | Request::session_start_runtime_with_speed { cwd: Some(cwd), .. }
+        | Request::session_start_shell_in { cwd: Some(cwd), .. } => Some(cwd.clone()),
+        Request::session_start_chat { args } => args.cwd.clone(),
+        Request::mission_start_impl_with_size { input, .. } => input.cwd.clone(),
+        _ => None,
+    }
+}
+
+pub fn request_timeout_message(method: &str, path: Option<&str>, timeout: Duration) -> String {
+    let ms = timeout.as_millis();
+    match path {
+        Some(path) => format!("request {method} timed out after {ms} ms for {path}"),
+        None => format!("request {method} timed out after {ms} ms"),
+    }
+}
+
 impl Transport for SocketTransport {
     fn call(&self, request: Request) -> Result<Response, ClientError> {
         let timeout = request_timeout(&request, self.timeout);
+        let method = request.method_name();
+        let path = request_path(&request);
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (done, result) = mpsc::channel();
         self.pending.lock().unwrap().insert(id, done);
@@ -799,9 +845,17 @@ impl Transport for SocketTransport {
             .map_err(client_error)
             .and_then(|frame| self.send(frame))
             .and_then(|()| match timeout {
-                Some(timeout) => result
-                    .recv_timeout(timeout)
-                    .map_err(|_| ClientError::msg("runnerd request deadline exceeded"))?,
+                Some(timeout) => result.recv_timeout(timeout).map_err(|err| match err {
+                    mpsc::RecvTimeoutError::Timeout => match path.as_deref() {
+                        Some(path) => {
+                            ClientError::msg(request_timeout_message(method, Some(path), timeout))
+                        }
+                        None => ClientError::msg("runnerd request deadline exceeded"),
+                    },
+                    mpsc::RecvTimeoutError::Disconnected => {
+                        ClientError::msg("runnerd connection closed")
+                    }
+                })?,
                 None => result
                     .recv()
                     .map_err(|_| ClientError::msg("runnerd connection closed"))?,
@@ -1139,6 +1193,55 @@ mod tests {
         let error = result.unwrap_err();
         assert!(error.message.contains("deadline"), "{error:?}");
         assert!(socket.client().app_version().is_err());
+    }
+    #[test]
+    fn path_bearing_request_client_timeout_names_path_1511() {
+        let root = tempfile::tempdir().unwrap();
+        let stalled = root.path().join("stalled-ssd");
+        let endpoint = IpcEndpoint(root.path().join("runnerd-path-timeout.sock"));
+        let listener = std::os::unix::net::UnixListener::bind(&endpoint.0).unwrap();
+        let (close, closing) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert_eq!(Frame::read(&mut stream).unwrap().kind, wire::HELLO);
+            Frame::json(
+                wire::WELCOME,
+                &wire::Welcome {
+                    exe_sha256: "hash".into(),
+                    pid: 1,
+                    started_at: "now".into(),
+                    app_clients: 0,
+                },
+            )
+            .unwrap()
+            .write(&mut stream)
+            .unwrap();
+            // Receive the path-bearing request and withhold any reply so the
+            // client-side `SocketTransport` timeout fires first.
+            let first: wire::Call = Frame::read(&mut stream).unwrap().decode().unwrap();
+            assert!(matches!(first.request, Request::files_read { .. }));
+            let _ = closing.recv_timeout(Duration::from_secs(5));
+        });
+        let socket = SocketTransport::connect_with_timeout(
+            &endpoint,
+            wire::Hello {
+                exe_sha256: "hash".into(),
+                client: "test".into(),
+            },
+            Duration::from_millis(80),
+        )
+        .unwrap();
+        let err = socket
+            .client()
+            .files_read(&stalled, "README.md", false, None)
+            .unwrap_err();
+        let _ = close.send(());
+        server.join().unwrap();
+        assert!(err.message.contains("timed out"), "{err:?}");
+        assert!(
+            err.message.contains(&stalled.display().to_string()),
+            "client timeout must name stalled path: {err:?}"
+        );
     }
     #[test]
     fn slow_fork_response_outlives_ten_seconds() {

@@ -198,29 +198,10 @@ mod cli_probe {
     use super::*;
     use crate::runtime_status::direct_chat_path;
     use crate::runtime_status::versions::{below_minimum, parse_version};
-    use crate::session::process::{kill_headless_fork, ProcessTree};
-    use std::io::Read;
-    use std::process::{Child, Command, ExitStatus, Stdio};
-    use std::sync::mpsc;
-    use std::thread;
-    use std::time::Instant;
+    use crate::session::process::run_command_with_timeout_cleanup as run_command_with_timeout;
+    use std::process::{Command, Stdio};
 
     const MIN_USAGE_VERSION: &str = "1.5.8";
-    const POLL_INTERVAL: Duration = Duration::from_millis(25);
-    const READER_JOIN_GRACE: Duration = Duration::from_millis(500);
-
-    #[derive(Debug)]
-    struct CommandOutput {
-        status: std::process::ExitStatus,
-        stdout: Vec<u8>,
-        stderr: Vec<u8>,
-    }
-
-    #[derive(Debug)]
-    enum CommandError {
-        Spawn,
-        Timeout,
-    }
 
     pub(super) fn fetch(
         command: &str,
@@ -239,9 +220,8 @@ mod cli_probe {
         }
         prepare_isolated_fork(&mut process);
 
-        let output = run_command_with_timeout(process, usage_timeout).map_err(|err| match err {
-            CommandError::Spawn | CommandError::Timeout => UnavailableReason::AntigravityNoAnswer,
-        })?;
+        let output = run_command_with_timeout(process, usage_timeout)
+            .map_err(|_| UnavailableReason::AntigravityNoAnswer)?;
 
         if !output.status.success() {
             let combined = format!(
@@ -271,9 +251,8 @@ mod cli_probe {
         }
         prepare_isolated_fork(&mut process);
 
-        let output = run_command_with_timeout(process, timeout).map_err(|err| match err {
-            CommandError::Spawn | CommandError::Timeout => UnavailableReason::AntigravityNoAnswer,
-        })?;
+        let output = run_command_with_timeout(process, timeout)
+            .map_err(|_| UnavailableReason::AntigravityNoAnswer)?;
         if !output.status.success() {
             return Err(UnavailableReason::AntigravityNoAnswer);
         }
@@ -301,9 +280,8 @@ mod cli_probe {
         }
         prepare_isolated_fork(&mut process);
 
-        let output = run_command_with_timeout(process, timeout).map_err(|err| match err {
-            CommandError::Spawn | CommandError::Timeout => UnavailableReason::AntigravityNoAnswer,
-        })?;
+        let output = run_command_with_timeout(process, timeout)
+            .map_err(|_| UnavailableReason::AntigravityNoAnswer)?;
 
         if output.status.success() {
             return Ok(());
@@ -360,189 +338,6 @@ mod cli_probe {
     #[cfg(not(unix))]
     fn prepare_isolated_fork(command: &mut Command) {
         crate::session::process::prepare_headless_fork(command);
-    }
-
-    #[derive(Clone, Copy)]
-    enum PipeStream {
-        Stdout,
-        Stderr,
-    }
-
-    fn spawn_pipe_reader(
-        mut pipe: impl Read + Send + 'static,
-        stream: PipeStream,
-        tx: mpsc::Sender<(PipeStream, Vec<u8>)>,
-    ) -> thread::JoinHandle<()> {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            let _ = tx.send((stream, buf));
-        })
-    }
-
-    fn record_pipe_bytes(
-        stream: PipeStream,
-        bytes: Vec<u8>,
-        stdout: &mut Option<Vec<u8>>,
-        stderr: &mut Option<Vec<u8>>,
-    ) {
-        match stream {
-            PipeStream::Stdout => *stdout = Some(bytes),
-            PipeStream::Stderr => *stderr = Some(bytes),
-        }
-    }
-
-    fn drain_pipes_bounded(
-        rx: &mpsc::Receiver<(PipeStream, Vec<u8>)>,
-        stdout: &mut Option<Vec<u8>>,
-        stderr: &mut Option<Vec<u8>>,
-        grace: Duration,
-    ) {
-        let deadline = Instant::now() + grace;
-        while stdout.is_none() || stderr.is_none() {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            match rx.recv_timeout(deadline.saturating_duration_since(now)) {
-                Ok((stream, bytes)) => record_pipe_bytes(stream, bytes, stdout, stderr),
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    stdout.get_or_insert_with(Vec::new);
-                    stderr.get_or_insert_with(Vec::new);
-                    break;
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => break,
-            }
-        }
-    }
-
-    fn run_command_with_timeout(
-        mut command: Command,
-        timeout: Duration,
-    ) -> Result<CommandOutput, CommandError> {
-        let mut child = command.spawn().map_err(|_| CommandError::Spawn)?;
-        // Drop stdin immediately so spawned children observe a closed pipe instead
-        // of keeping write-side handles open or hitting ModeCharDevice on nul/null.
-        drop(child.stdin.take());
-        let tree = ProcessTree::adopt(child.id()).ok();
-        let (tx, rx) = mpsc::channel();
-        let stdout_handle = spawn_pipe_reader(
-            child.stdout.take().expect("piped stdout"),
-            PipeStream::Stdout,
-            tx.clone(),
-        );
-        let stderr_handle = spawn_pipe_reader(
-            child.stderr.take().expect("piped stderr"),
-            PipeStream::Stderr,
-            tx,
-        );
-
-        let deadline = Instant::now() + timeout;
-        let mut exit_status: Option<ExitStatus> = None;
-        let mut stdout: Option<Vec<u8>> = None;
-        let mut stderr: Option<Vec<u8>> = None;
-        let mut failed = false;
-
-        loop {
-            if exit_status.is_none() {
-                match child.try_wait() {
-                    Ok(Some(status)) => exit_status = Some(status),
-                    Ok(None) => {}
-                    Err(_) => {
-                        failed = true;
-                        break;
-                    }
-                }
-            }
-            if exit_status.is_some() && stdout.is_some() && stderr.is_some() {
-                break;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let remaining = deadline.saturating_duration_since(now);
-            if stdout.is_some() && stderr.is_some() {
-                thread::sleep(remaining.min(POLL_INTERVAL));
-                continue;
-            }
-            let wait = if exit_status.is_some() {
-                remaining
-            } else {
-                remaining.min(POLL_INTERVAL)
-            };
-            match rx.recv_timeout(wait) {
-                Ok((stream, bytes)) => {
-                    record_pipe_bytes(stream, bytes, &mut stdout, &mut stderr);
-                    while let Ok((stream, bytes)) = rx.try_recv() {
-                        record_pipe_bytes(stream, bytes, &mut stdout, &mut stderr);
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    stdout.get_or_insert_with(Vec::new);
-                    stderr.get_or_insert_with(Vec::new);
-                }
-            }
-        }
-
-        match (failed, exit_status, stdout, stderr) {
-            (false, Some(status), Some(stdout), Some(stderr)) => {
-                // Terminate any remaining process-group/job descendants and release
-                // ProcessTree handles before returning on normal exit too.
-                terminate_descendants(&child, tree);
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
-                Ok(CommandOutput {
-                    status,
-                    stdout,
-                    stderr,
-                })
-            }
-            (_, status, mut stdout, mut stderr) => {
-                if status.is_none() {
-                    let active_tree = tree;
-                    shutdown_process(&mut child, active_tree.as_ref());
-                } else {
-                    terminate_descendants(&child, tree);
-                }
-                drain_pipes_bounded(&rx, &mut stdout, &mut stderr, READER_JOIN_GRACE);
-                if stdout.is_some() {
-                    let _ = stdout_handle.join();
-                }
-                if stderr.is_some() {
-                    let _ = stderr_handle.join();
-                }
-                Err(CommandError::Timeout)
-            }
-        }
-    }
-
-    fn terminate_descendants(child: &Child, tree: Option<ProcessTree>) {
-        if let Some(tree) = tree {
-            let _ = tree.terminate();
-            return;
-        }
-        #[cfg(unix)]
-        unsafe {
-            libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
-        }
-        #[cfg(not(unix))]
-        let _ = child;
-    }
-
-    fn shutdown_process(child: &mut Child, tree: Option<&ProcessTree>) {
-        #[cfg(unix)]
-        {
-            let _ = tree;
-            kill_headless_fork(child);
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = tree;
-            let _ = child.kill();
-            let _ = child.wait();
-        }
     }
 }
 

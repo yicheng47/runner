@@ -154,6 +154,7 @@ impl SessionManager {
         crate::runtimes::for_key(runtime_key).launch_gate(session_id, &self.launch_gate);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn seed_runtime_project_trust(
         &self,
         session_id: &str,
@@ -161,21 +162,52 @@ impl SessionManager {
         cwd: Option<&Path>,
         copilot_home: Option<&str>,
         claude_config_dir: Option<&str>,
+        args: Option<&[String]>,
         env: &BTreeMap<String, String>,
-    ) {
-        let result = crate::runtimes::for_key(runtime_key).seed_trust(
-            session_id,
-            cwd,
-            copilot_home,
-            claude_config_dir,
-            env,
+    ) -> Result<bool> {
+        let Some(cwd) = cwd else {
+            return Ok(args.is_some_and(|args| {
+                crate::runtimes::for_key(runtime_key).starts_trusted(None, args, env)
+            }));
+        };
+        let (sid, rt, cwd_owned, ch, cc, args_owned, env_owned) = (
+            session_id.to_owned(),
+            runtime_key.to_owned(),
+            cwd.to_path_buf(),
+            copilot_home.map(str::to_owned),
+            claude_config_dir.map(str::to_owned),
+            args.map(<[String]>::to_vec),
+            env.clone(),
         );
-        if let (Err(e), Some(cwd)) = (result, cwd) {
-            log::warn!(
-                "failed to seed {:?} project trust: session={session_id} cwd={} error={e}",
-                Runtime::parse(runtime_key),
-                cwd.display()
-            );
+        match self.path_lookup().run(cwd, move |_| {
+            let adapter = crate::runtimes::for_key(&rt);
+            if let Err(e) = adapter.seed_trust(
+                &sid,
+                Some(&cwd_owned),
+                ch.as_deref(),
+                cc.as_deref(),
+                &env_owned,
+            ) {
+                log::warn!(
+                    "failed to seed {:?} project trust: session={sid} cwd={} error={e}",
+                    Runtime::parse(&rt),
+                    cwd_owned.display()
+                );
+            }
+            Ok(args_owned
+                .as_deref()
+                .is_some_and(|args| adapter.starts_trusted(Some(&cwd_owned), args, &env_owned)))
+        }) {
+            Ok(trusted) => Ok(trusted),
+            Err(error) if error.is_path_unavailable() => Err(error),
+            Err(error) => {
+                log::warn!(
+                    "failed to seed {:?} project trust: session={session_id} cwd={} error={error}",
+                    Runtime::parse(runtime_key),
+                    cwd.display()
+                );
+                Ok(false)
+            }
         }
     }
 

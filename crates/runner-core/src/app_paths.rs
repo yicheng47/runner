@@ -178,6 +178,22 @@ pub mod test_hooks {
         let _guard = Guard;
         f()
     }
+
+    pub fn forbidden_prefixes_snapshot() -> Vec<PathBuf> {
+        FORBIDDEN_PREFIXES.with(|prefixes| prefixes.borrow().clone())
+    }
+
+    pub fn with_forbidden_prefixes<R>(prefixes: Vec<PathBuf>, f: impl FnOnce() -> R) -> R {
+        struct Guard(Vec<PathBuf>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                FORBIDDEN_PREFIXES.with(|cell| cell.replace(std::mem::take(&mut self.0)));
+            }
+        }
+        let prev = FORBIDDEN_PREFIXES.with(|cell| cell.replace(prefixes));
+        let _guard = Guard(prev);
+        f()
+    }
 }
 
 /// Normalizes `path` lexically without touching the filesystem: resolves `.`

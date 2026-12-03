@@ -89,7 +89,12 @@ fn boot_inner(
     );
     let window_registry = Arc::new(windows::WindowRegistry::new());
     let event_channel = events::EventChannel::new();
+    let files = Arc::new(crate::files::FilesService::new(
+        Arc::clone(&runtime_shell_env),
+        event_channel.clone(),
+    ));
     sessions.set_runtime_events(event_channel.clone());
+    sessions.set_path_lookup(files.path_lookup());
 
     let core = AppCore {
         remote: Default::default(),
@@ -107,10 +112,7 @@ fn boot_inner(
         mission_grid_hint: Arc::new(std::sync::Mutex::new(None)),
         windows: window_registry,
         events: event_channel.clone(),
-        files: Arc::new(crate::files::FilesService::new(
-            Arc::clone(&runtime_shell_env),
-            event_channel.clone(),
-        )),
+        files,
         session_event_observer: Default::default(),
         reports: Default::default(),
         app_version: runner_core::version::display_version(),

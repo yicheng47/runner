@@ -6,9 +6,11 @@
 pub mod changes;
 pub mod fs;
 pub mod git;
+pub mod path_lookup;
 pub mod root;
 pub mod watch;
 pub mod worktree;
+pub(crate) use path_lookup::PathLookupGate;
 pub(crate) use worktree::{worktree_checkout, worktree_remove};
 
 use std::collections::HashMap;
@@ -171,20 +173,54 @@ struct Watched {
     _watch: watch::RootWatch,
 }
 
+#[cfg(test)]
+type TestGate = Arc<Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>>;
+
+#[derive(Clone)]
+pub(crate) struct GitLookup {
+    shell_env: SharedShellEnv,
+    git_missing_logged: Arc<AtomicBool>,
+    worktree_list_without_z: Arc<AtomicBool>,
+    #[cfg(test)]
+    find_gate: TestGate,
+}
+
+impl GitLookup {
+    pub(crate) fn find(&self) -> Option<Git> {
+        #[cfg(test)]
+        if let Some((entered, release)) = self.find_gate.lock().unwrap().take() {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
+        let path = crate::runtime_status::direct_chat_path(&self.shell_env.read().unwrap());
+        let git = Git::find(path).map(|mut git| {
+            git.worktree_list_without_z = self.worktree_list_without_z.clone();
+            git
+        });
+        if git.is_none() && !self.git_missing_logged.swap(true, Ordering::Relaxed) {
+            log::warn!("git is not on PATH; the Files view shows every root as a plain folder");
+        }
+        git
+    }
+}
+
 pub struct FilesService {
     shell_env: SharedShellEnv,
     events: EventChannel,
-    git_missing_logged: AtomicBool,
+    git_missing_logged: Arc<AtomicBool>,
     worktree_list_without_z: Arc<AtomicBool>,
     status_runs: Arc<StatusRuns>,
     watches: Mutex<HashMap<PathBuf, Watched>>,
     worktree_locks: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
     pub(crate) worktree_gate: worktree::WorktreeGate,
     pub(crate) changes_viewed: changes::ViewedMarks,
+    pub(crate) path_lookup: PathLookupGate,
     /// Holds the next [`Self::prepare_watch`]: it reports on the first and
     /// waits on the second.
     #[cfg(test)]
     watch_gate: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    #[cfg(test)]
+    git_find_gate: TestGate,
     #[cfg(test)]
     missing_worktree_hooks: Mutex<HashMap<PathBuf, Box<dyn FnOnce() + Send>>>,
 }
@@ -202,31 +238,50 @@ impl FilesService {
         Self {
             shell_env,
             events,
-            git_missing_logged: AtomicBool::new(false),
+            git_missing_logged: Arc::new(AtomicBool::new(false)),
             worktree_list_without_z: Default::default(),
             status_runs: Default::default(),
             watches: Default::default(),
             worktree_locks: Default::default(),
             worktree_gate: Default::default(),
             changes_viewed: Default::default(),
+            path_lookup: PathLookupGate::default(),
             #[cfg(test)]
             watch_gate: Default::default(),
+            #[cfg(test)]
+            git_find_gate: Default::default(),
             #[cfg(test)]
             missing_worktree_hooks: Default::default(),
         }
     }
 
+    pub(crate) fn git_lookup(&self) -> GitLookup {
+        GitLookup {
+            shell_env: self.shell_env.clone(),
+            git_missing_logged: self.git_missing_logged.clone(),
+            worktree_list_without_z: self.worktree_list_without_z.clone(),
+            #[cfg(test)]
+            find_gate: self.git_find_gate.clone(),
+        }
+    }
+
     /// `git` from the login-shell PATH. Without it every root is plain.
     pub fn git(&self) -> Option<Git> {
-        let path = crate::runtime_status::direct_chat_path(&self.shell_env.read().unwrap());
-        let git = Git::find(path).map(|mut git| {
-            git.worktree_list_without_z = self.worktree_list_without_z.clone();
-            git
-        });
-        if git.is_none() && !self.git_missing_logged.swap(true, Ordering::Relaxed) {
-            log::warn!("git is not on PATH; the Files view shows every root as a plain folder");
-        }
-        git
+        self.git_lookup().find()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_next_git_find(
+        &self,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *self.git_find_gate.lock().unwrap() = Some((entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+
+    pub fn path_lookup(&self) -> PathLookupGate {
+        self.path_lookup.clone()
     }
 
     /// One `git status` of `root`; empty outside git.
@@ -270,8 +325,12 @@ impl FilesService {
     pub fn index(&self, root: &Path) -> Result<FileIndex> {
         fs::check_root(root)?;
         let listed = match (git::checkout_top(root), self.git()) {
-            (Some(_), Some(git)) if !git.ignores(root) => {
-                git.files(root, &mut IndexBudget::default()).ok()
+            (Some(_), Some(git)) if !git.try_ignores(root)? => {
+                match git.files(root, &mut IndexBudget::default()) {
+                    Ok(listed) => Some(listed),
+                    Err(error) if error.is_timeout() => return Err(error),
+                    Err(_) => None,
+                }
             }
             _ => None,
         };
@@ -289,22 +348,37 @@ impl FilesService {
     /// drive: run it holding no lock that anything else waits on.
     pub fn prepare_watch(&self, root: &Path) -> Result<PreparedWatch> {
         #[cfg(test)]
-        if let Some((entered, release)) = self.watch_gate.lock().unwrap().take() {
-            entered.send(()).unwrap();
-            release.recv().unwrap();
-        }
-        fs::check_root(root)?;
-        let git = self.git();
-        let root_canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        let checkout_top = git
-            .as_ref()
-            .and_then(|git| git.rev_parse(root))
-            .map(|repo| repo.top)
-            .or_else(|| git::checkout_top(&root_canonical).map(|(top, _)| top));
-        Ok(PreparedWatch {
-            git,
-            root_canonical,
-            checkout_top,
+        let gate = self.watch_gate.lock().unwrap().take();
+        let git_lookup = self.git_lookup();
+        let root_owned = root.to_path_buf();
+        self.path_lookup.run(root, move |budget| {
+            let op_deadline = std::time::Instant::now() + budget;
+            #[cfg(test)]
+            if let Some((entered, release)) = gate {
+                entered.send(()).unwrap();
+                release.recv().unwrap();
+            }
+            fs::check_root(&root_owned)?;
+            let root_canonical = root_owned
+                .canonicalize()
+                .unwrap_or_else(|_| root_owned.clone());
+            let git = git_lookup.find();
+            let checkout_top = match git.as_ref() {
+                Some(git) => git
+                    .with_timeout(op_deadline.saturating_duration_since(std::time::Instant::now()))
+                    .try_rev_parse(&root_owned)?
+                    .map(|repo| repo.top),
+                None => None,
+            }
+            .or_else(|| {
+                git::checkout_top(&root_canonical)
+                    .map(|(top, _)| runner_core::app_paths::normalize_checkout_path(&top))
+            });
+            Ok(PreparedWatch {
+                git,
+                root_canonical,
+                checkout_top,
+            })
         })
     }
 
@@ -360,12 +434,13 @@ impl FilesService {
     }
 
     /// Whether `client` holds an active watch on any folder inside `checkout_top`.
+    /// Both sides are normalized off-thread when prepared, so routing performs
+    /// no filesystem syscalls on the IPC loop.
     pub fn is_client_watching_checkout(&self, client: u64, checkout_top: &Path) -> bool {
-        let target = runner_core::app_paths::normalize_checkout_path(checkout_top);
         self.watches.lock().unwrap().values().any(|watched| {
             watched.subscribers.contains_key(&client)
                 && watched.checkout_top.as_deref().is_some_and(|top| {
-                    runner_core::app_paths::same_normalized_checkout_path(top, &target)
+                    runner_core::app_paths::same_lexical_checkout_path(top, checkout_top)
                 })
         })
     }
@@ -461,10 +536,70 @@ fn save_root(conn: &Connection, subject: &FilesSubject, root: Option<&str>) -> R
     Ok(())
 }
 
+fn resolve_root_bounded(
+    core: &crate::AppCore,
+    saved: Option<PathBuf>,
+    own: Option<PathBuf>,
+    require_saved_root: bool,
+) -> Result<root::Resolved> {
+    let mut forget_saved = false;
+    let mut forgotten_saved: Option<PathBuf> = None;
+    if let Some(saved_dir) = saved {
+        let files = Arc::clone(&core.files);
+        let saved_owned = saved_dir.clone();
+        let resolved = core.files.path_lookup().run(&saved_dir, move |_| {
+            if require_saved_root {
+                fs::check_root(&saved_owned)?;
+            }
+            let git = files.git();
+            root::resolve(git.as_ref(), Some(&saved_owned), None)
+        })?;
+        if let FilesRootOutcome::Root(mut root) = resolved.outcome {
+            if let Some(own_dir) = own {
+                let root_path = root.path.clone();
+                let worktrees = root.git.as_ref().map(|g| g.worktrees.clone());
+                let own_owned = own_dir.clone();
+                if let Ok((cwd, own_checkout_top)) =
+                    core.files.path_lookup().run(&own_dir, move |_| {
+                        Ok((
+                            root::relative_below(&root_path, &own_owned),
+                            root::own_checkout_top(worktrees.as_deref(), &own_owned),
+                        ))
+                    })
+                {
+                    root.cwd = cwd;
+                    root.own_checkout_top = own_checkout_top;
+                }
+            }
+            return Ok(root::Resolved {
+                outcome: FilesRootOutcome::Root(root),
+                forget_saved: false,
+            });
+        }
+        forget_saved = resolved.forget_saved;
+        if forget_saved {
+            forgotten_saved = Some(saved_dir);
+        }
+    }
+    match own {
+        None => Ok(root::Resolved {
+            outcome: FilesRootOutcome::ChooseFolder,
+            forget_saved,
+        }),
+        Some(own_dir) => {
+            let files = Arc::clone(&core.files);
+            let own_owned = own_dir.clone();
+            core.files.path_lookup().run(&own_dir, move |_| {
+                let git = files.git();
+                root::resolve(git.as_ref(), forgotten_saved.as_deref(), Some(&own_owned))
+            })
+        }
+    }
+}
+
 pub fn root(core: &crate::AppCore, subject: &FilesSubject) -> Result<FilesRootOutcome> {
     let (saved, own) = subject_dirs(&*core.db.get()?, subject)?;
-    let git = core.files.git();
-    let resolved = root::resolve(git.as_ref(), saved.as_deref(), own.as_deref())?;
+    let resolved = resolve_root_bounded(core, saved, own, false)?;
     if resolved.forget_saved {
         save_root(&*core.db.get()?, subject, None)?;
     }
@@ -472,27 +607,31 @@ pub fn root(core: &crate::AppCore, subject: &FilesSubject) -> Result<FilesRootOu
 }
 
 /// Saves `path` as the subject's root and adds it to the recent folders;
-/// `None` returns the subject to its own checkout.
+/// `None` returns the subject to its own checkout. Resolves the proposed
+/// selection before mutating SQLite so a timeout leaves the prior selection
+/// and recent folders intact.
 pub fn set_root(
     core: &crate::AppCore,
     subject: &FilesSubject,
     path: Option<&Path>,
 ) -> Result<FilesRootOutcome> {
-    let saved = match path {
-        Some(path) => {
-            fs::check_root(path)?;
-            Some(
-                path.to_str()
-                    .ok_or_else(|| Error::msg(format!("{} is not UTF-8", path.display())))?,
-            )
-        }
+    let (_, own) = subject_dirs(&*core.db.get()?, subject)?;
+    let saved_str = match path {
+        Some(path) => Some(
+            path.to_str()
+                .ok_or_else(|| Error::msg(format!("{} is not UTF-8", path.display())))?,
+        ),
         None => None,
     };
-    save_root(&*core.db.get()?, subject, saved)?;
-    if let Some(path) = path {
+    let resolved = resolve_root_bounded(core, path.map(Path::to_path_buf), own, path.is_some())?;
+    let persisted = (!resolved.forget_saved).then_some(saved_str).flatten();
+    save_root(&*core.db.get()?, subject, persisted)?;
+    if persisted.is_some()
+        && let Some(path) = path
+    {
         crate::db::push_files_recent_folder(&core.db, path)?;
     }
-    root(core, subject)
+    Ok(resolved.outcome)
 }
 
 /// The recent folders that still exist, newest first.

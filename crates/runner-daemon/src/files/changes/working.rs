@@ -182,7 +182,7 @@ pub(super) fn hash_working_files_with_git(
     }
 
     if !plain.is_empty() {
-        if let Some(batch) = hash_working_paths_batch(git, top, &plain, no_filters) {
+        if let Some(batch) = hash_working_paths_batch(git, top, &plain, no_filters)? {
             hashes.extend(batch);
         } else {
             for path in plain {
@@ -207,7 +207,7 @@ fn hash_working_paths_batch(
     top: &Path,
     paths: &[&str],
     no_filters: bool,
-) -> Option<HashMap<String, String>> {
+) -> Result<Option<HashMap<String, String>>> {
     let mut cmd = git_cmd(git, top);
     cmd.arg("hash-object");
     if no_filters {
@@ -217,29 +217,24 @@ fn hash_working_paths_batch(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().ok()?;
-    let mut stdin = child.stdin.take()?;
-    let (write_err, output) = std::thread::scope(|s| {
-        let writer = s.spawn(move || {
-            for path in paths {
-                stdin.write_all(path.as_bytes())?;
-                stdin.write_all(b"\n")?;
-            }
-            drop(stdin);
-            std::io::Result::Ok(())
-        });
-        let output = child.wait_with_output();
-        let write_err = writer.join().ok().and_then(|res| res.err());
-        (write_err, output)
-    });
-    if write_err.is_some() {
-        return None;
+    let mut input = Vec::with_capacity(paths.iter().map(|p| p.len() + 1).sum());
+    for path in paths {
+        input.extend_from_slice(path.as_bytes());
+        input.push(b'\n');
     }
-    let output = output.ok()?;
+    let output = match git.run_command_with_stdin(cmd, input) {
+        Ok(output) => output,
+        Err(crate::session::process::BoundedCommandError::Timeout) => {
+            return Err(git.timeout_error(top, "hash-object"));
+        }
+        Err(_) => return Ok(None),
+    };
     if !output.status.success() {
-        return None;
+        return Ok(None);
     }
-    let stdout = std::str::from_utf8(&output.stdout).ok()?;
+    let Ok(stdout) = std::str::from_utf8(&output.stdout) else {
+        return Ok(None);
+    };
     let oids: Vec<&str> = stdout
         .lines()
         .map(str::trim)
@@ -250,15 +245,15 @@ fn hash_working_paths_batch(
             .iter()
             .all(|oid| oid.len() >= 40 && oid.bytes().all(|b| b.is_ascii_hexdigit()))
     {
-        return None;
+        return Ok(None);
     }
-    Some(
+    Ok(Some(
         paths
             .iter()
             .zip(oids)
             .map(|(&path, oid)| (path.to_owned(), oid.to_owned()))
             .collect(),
-    )
+    ))
 }
 
 pub(super) fn hash_single_working_path(
@@ -293,10 +288,8 @@ pub(super) fn hash_single_working_path(
         path_arg = format!("--path={rel_path}");
         cmd.args(["--stdin", &path_arg]);
     }
-    let output = cmd
-        .stdin(Stdio::from(file))
-        .output()
-        .map_err(|error| Error::msg(format!("run git hash-object: {error}")))?;
+    cmd.stdin(Stdio::from(file));
+    let output = git.run_command(top, "hash-object", cmd)?;
     if !output.status.success() {
         return Err(Error::msg(format!(
             "git hash-object: {}",

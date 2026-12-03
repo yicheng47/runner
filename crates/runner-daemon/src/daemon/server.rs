@@ -494,18 +494,85 @@ impl Drop for Connected {
 const MAX_CONNECTION_IN_FLIGHT_REQUESTS: usize = 8;
 const MAX_CONNECTION_QUEUED_REQUESTS: usize = 64;
 
-#[derive(Clone, Copy)]
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DispatchStage {
+    Submitted,
+    Entered,
+    Finished,
+}
+
+#[cfg(test)]
+type DispatchObserver = Arc<dyn Fn(u64, DispatchStage) + Send + Sync>;
+
+#[derive(Clone)]
 struct ConnectionRequestLimits {
     max_in_flight: usize,
     max_queued: usize,
+    request_timeout: Duration,
+    #[cfg(test)]
+    deadline_overrides: Option<Arc<Mutex<HashMap<u64, tokio::time::Instant>>>>,
+    #[cfg(test)]
+    dispatch_observer: Option<DispatchObserver>,
 }
 impl Default for ConnectionRequestLimits {
     fn default() -> Self {
         Self {
             max_in_flight: MAX_CONNECTION_IN_FLIGHT_REQUESTS,
             max_queued: MAX_CONNECTION_QUEUED_REQUESTS,
+            request_timeout: runner_core::protocol::socket::REQUEST_TIMEOUT,
+            #[cfg(test)]
+            deadline_overrides: None,
+            #[cfg(test)]
+            dispatch_observer: None,
         }
     }
+}
+
+struct QueuedCall {
+    call: wire::Call,
+    timeout: Option<Duration>,
+    deadline: Option<tokio::time::Instant>,
+}
+
+fn timeout_frame_and_log(
+    connection_id: u64,
+    id: u64,
+    method: &'static str,
+    path: Option<&str>,
+    timeout: Duration,
+) -> std::io::Result<Frame> {
+    let ms = timeout.as_millis();
+    log::warn!("connection={connection_id} request {id} ({method}) timed out after {ms} ms");
+    let message = runner_core::protocol::socket::request_timeout_message(method, path, timeout);
+    Frame::json(wire::REQUEST_ERROR, &wire::RequestError { id, message })
+}
+
+async fn expire_queued_requests(
+    request_queue: &mut VecDeque<QueuedCall>,
+    write: &mut (impl tokio::io::AsyncWrite + Unpin),
+    connection_id: u64,
+) -> Result<()> {
+    let now = tokio::time::Instant::now();
+    let mut index = 0;
+    while index < request_queue.len() {
+        if request_queue[index].deadline.is_some_and(|d| now >= d) {
+            let expired = request_queue.remove(index).unwrap();
+            let method = expired.call.request.method_name();
+            let path = runner_core::protocol::socket::request_path(&expired.call.request);
+            let frame = timeout_frame_and_log(
+                connection_id,
+                expired.call.id,
+                method,
+                path.as_deref(),
+                expired.timeout.unwrap_or_default(),
+            )?;
+            write_frame(write, frame).await?;
+        } else {
+            index += 1;
+        }
+    }
+    Ok(())
 }
 
 struct DetachedAttachments {
@@ -982,28 +1049,145 @@ fn event_frame(event: &wire::Event) -> std::io::Result<Frame> {
         }
     }
 }
+enum DispatchOutcome {
+    Reply(Frame),
+    TimedOut,
+    Closed,
+}
+
 fn spawn_connection_request(
-    call: wire::Call,
+    queued: QueuedCall,
     permit: OwnedSemaphorePermit,
     windows: Arc<ConnectionWindows>,
     tx: mpsc::Sender<Frame>,
     cancel: CancellationToken,
+    #[cfg(test)] observer: Option<DispatchObserver>,
 ) {
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+    let deadline = queued.deadline;
+    spawn_connection_request_with_timer(
+        queued,
+        permit,
+        windows,
+        tx,
+        cancel,
+        #[cfg(test)]
+        observer,
+        async move {
+            match deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending::<()>().await,
+            }
+        },
+    );
+}
+
+fn spawn_connection_request_with_timer<F>(
+    queued: QueuedCall,
+    permit: OwnedSemaphorePermit,
+    windows: Arc<ConnectionWindows>,
+    tx: mpsc::Sender<Frame>,
+    cancel: CancellationToken,
+    #[cfg(test)] observer: Option<DispatchObserver>,
+    timer: F,
+) where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let id = queued.call.id;
+    let method = queued.call.request.method_name();
+    let path = runner_core::protocol::socket::request_path(&queued.call.request);
+    let timeout = queued.timeout;
+    let deadline = queued.deadline;
+    let request = queued.call.request;
+    tokio::spawn(async move {
+        let mut permit = Some(permit);
         if cancel.is_cancelled() {
             return;
         }
-        let Some(response) = windows.dispatch(call.request) else {
-            return;
-        };
-        if let Ok(frame) = response_frame(call.id, response) {
-            super::block_on(async {
-                tokio::select! {
-                    _ = cancel.cancelled() => {}
-                    _ = tx.send(frame) => {}
+        let frame = if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+            timeout_frame_and_log(
+                windows.id,
+                id,
+                method,
+                path.as_deref(),
+                timeout.unwrap_or_default(),
+            )
+            .ok()
+        } else {
+            #[cfg(test)]
+            let submitted_observer = observer.clone();
+            let mut work = tokio::task::spawn_blocking({
+                let windows = windows.clone();
+                let cancel = cancel.clone();
+                move || {
+                    if cancel.is_cancelled() {
+                        return DispatchOutcome::Closed;
+                    }
+                    if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                        return DispatchOutcome::TimedOut;
+                    }
+                    #[cfg(test)]
+                    if let Some(obs) = observer.as_ref() {
+                        obs(id, DispatchStage::Entered);
+                    }
+                    let outcome = match windows.dispatch(request) {
+                        Some(response) => match response_frame(id, response) {
+                            Ok(frame) => DispatchOutcome::Reply(frame),
+                            Err(_) => DispatchOutcome::Closed,
+                        },
+                        None => DispatchOutcome::Closed,
+                    };
+                    #[cfg(test)]
+                    if let Some(obs) = observer.as_ref() {
+                        obs(id, DispatchStage::Finished);
+                    }
+                    outcome
                 }
             });
+            #[cfg(test)]
+            if let Some(obs) = submitted_observer.as_ref() {
+                obs(id, DispatchStage::Submitted);
+            }
+            tokio::pin!(timer);
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                _ = &mut timer, if deadline.is_some() => {
+                    timeout_frame_and_log(windows.id, id, method, path.as_deref(), timeout.unwrap_or_default()).ok()
+                }
+                result = &mut work => match result {
+                    Ok(DispatchOutcome::Reply(_))
+                        if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) =>
+                    {
+                        timeout_frame_and_log(
+                            windows.id,
+                            id,
+                            method,
+                            path.as_deref(),
+                            timeout.unwrap_or_default(),
+                        )
+                        .ok()
+                    }
+                    Ok(DispatchOutcome::Reply(frame)) => Some(frame),
+                    Ok(DispatchOutcome::TimedOut) => timeout_frame_and_log(
+                        windows.id,
+                        id,
+                        method,
+                        path.as_deref(),
+                        timeout.unwrap_or_default(),
+                    )
+                    .ok(),
+                    Ok(DispatchOutcome::Closed) | Err(_) => return,
+                }
+            }
+        };
+        // Release the slot before sending so backpressure never holds a permit
+        // past the deadline and follow-up requests observe the freed slot.
+        drop(permit.take());
+        if let Some(frame) = frame {
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = tx.send(frame) => {}
+            }
         }
     });
 }
@@ -1218,8 +1402,9 @@ async fn connection_with_limits(
     let reader = tokio::spawn(async move {
         loop {
             let frame = read_frame(&mut read).await;
+            let arrived = tokio::time::Instant::now();
             let end = frame.is_err();
-            if read_tx.send(frame).await.is_err() || end {
+            if read_tx.send((frame, arrived)).await.is_err() || end {
                 break;
             }
         }
@@ -1231,16 +1416,38 @@ async fn connection_with_limits(
         windows: windows.clone(),
     };
     let request_workers = Arc::new(Semaphore::new(limits.max_in_flight.max(1)));
-    let mut request_queue = VecDeque::<wire::Call>::new();
+    let mut request_queue = VecDeque::<QueuedCall>::new();
     let result = async {
         loop {
+            let next_queue_deadline = request_queue
+                .iter()
+                .filter_map(|queued| queued.deadline)
+                .min();
             tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => break,
                 Some(frame) = controls.recv() => write_frame(&mut write, frame).await?,
+                _ = async {
+                    match next_queue_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                }, if next_queue_deadline.is_some() => {
+                    expire_queued_requests(&mut request_queue, &mut write, windows.id).await?;
+                }
                 Ok(permit) = request_workers.clone().acquire_owned(), if !request_queue.is_empty() => {
-                    let call = request_queue.pop_front().unwrap();
-                    spawn_connection_request(call, permit, windows.clone(), control_tx.clone(), local.clone());
+                    expire_queued_requests(&mut request_queue, &mut write, windows.id).await?;
+                    if let Some(queued) = request_queue.pop_front() {
+                        spawn_connection_request(
+                            queued,
+                            permit,
+                            windows.clone(),
+                            control_tx.clone(),
+                            local.clone(),
+                            #[cfg(test)]
+                            limits.dispatch_observer.clone(),
+                        );
+                    }
                 }
                 event = events.recv() => {
                     let event = match event {
@@ -1256,7 +1463,8 @@ async fn connection_with_limits(
                     write_frame(&mut write, event_frame(&event)?).await?;
                 }
                 received = incoming.recv() => {
-                    let frame = received.context("client reader closed")??;
+                    let (frame, arrived) = received.context("client reader closed")?;
+                    let frame = frame?;
                     match frame.kind {
                         wire::SHUTDOWN => {
                             let request: wire::Shutdown = frame.decode()?;
@@ -1281,21 +1489,64 @@ async fn connection_with_limits(
                                     continue;
                                 }
                             };
+                            let timeout = runner_core::protocol::socket::request_timeout(
+                                &call.request,
+                                limits.request_timeout,
+                            );
+                            let deadline = {
+                                #[cfg(test)]
+                                let overridden = limits
+                                    .deadline_overrides
+                                    .as_ref()
+                                    .and_then(|map| map.lock().unwrap().get(&call.id).copied());
+                                #[cfg(not(test))]
+                                let overridden = None;
+                                overridden.or_else(|| timeout.map(|timeout| arrived + timeout))
+                            };
+                            if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                                let method = call.request.method_name();
+                                let path = runner_core::protocol::socket::request_path(&call.request);
+                                let frame = timeout_frame_and_log(
+                                    windows.id,
+                                    call.id,
+                                    method,
+                                    path.as_deref(),
+                                    timeout.unwrap_or_default(),
+                                )?;
+                                write_frame(&mut write, frame).await?;
+                                continue;
+                            }
+                            let queued = QueuedCall {
+                                call,
+                                timeout,
+                                deadline,
+                            };
                             if request_queue.is_empty() {
                                 if let Ok(permit) = request_workers.clone().try_acquire_owned() {
-                                    spawn_connection_request(call, permit, windows.clone(), control_tx.clone(), local.clone());
+                                    spawn_connection_request(
+                                        queued,
+                                        permit,
+                                        windows.clone(),
+                                        control_tx.clone(),
+                                        local.clone(),
+                                        #[cfg(test)]
+                                        limits.dispatch_observer.clone(),
+                                    );
                                     continue;
                                 }
                             }
+                            if request_queue.len() >= limits.max_queued {
+                                expire_queued_requests(&mut request_queue, &mut write, windows.id).await?;
+                            }
                             if request_queue.len() < limits.max_queued {
-                                request_queue.push_back(call);
+                                request_queue.push_back(queued);
                             } else {
                                 write_frame(
                                     &mut write,
                                     Frame::json(
                                         wire::REQUEST_ERROR,
                                         &wire::RequestError {
-                                            id: call.id,
+                                            id: queued.call.id,
                                             message: "too many pending requests on connection".into(),
                                         },
                                     )?,
