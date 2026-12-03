@@ -23,7 +23,7 @@ Agents that draw their own colors, such as Codex, choose light or dark styling o
 
 ## Window material
 
-On macOS, **Window material** offers **Glass** and **Solid**. Glass adds depth to the sidebar and window chrome. Runner respects macOS **Reduce Transparency**, which makes Glass use the solid appearance.
+On macOS, **Window material** offers **Glass** and **Solid**. Glass adds depth to the left sidebar and window chrome. Runner respects macOS **Reduce Transparency**, which makes Glass use the solid appearance.
 
 Windows uses Solid and does not show the macOS material selector.
 
@@ -39,6 +39,6 @@ On macOS, the **Keyboard** section's **Option as Meta key** controls whether Opt
 
 ## File links
 
-**Settings → General → File links** sets where ⌘-click (Ctrl-click on Windows and Linux) on a file path in a terminal opens it. **Open file links in** switches between **Runner preview** (the default, including when upgrading from earlier versions) and **Editor**. When **Runner preview** is chosen while **Show the side panel** or **Files** is turned off in **Settings → Side panel**, file links open in the chosen editor instead and the row displays a note pointing back to **Side panel → Panel**; ⌘-click never turns the panel back on.
+**Settings → General → File links** sets where ⌘-click (Ctrl-click on Windows and Linux) on a file path in a terminal opens it. **Open file links in** switches between **Runner preview** (the default, including when upgrading from earlier versions) and **Editor**. When **Runner preview** is chosen while **Show the right sidebar** or **Files** is turned off in **Settings → Right sidebar**, file links open in the chosen editor instead and the row displays a note pointing back to **Right sidebar → Panel**; ⌘-click never turns the right sidebar back on.
 
-**Editor** chooses the external app among Zed, VS Code, Cursor and **Default app**; any editor whose command is not on your PATH stays listed as unavailable with a hint. This choice is shared with the file viewer's **Open in** control, so changing either updates the other and preserves any editor you already picked before upgrading. HTML files open in your default browser, and binary files the preview cannot show open in their **Default app** regardless of the chosen editor. See [Read a file in the side panel](chats-and-windows.md#read-a-file-in-the-side-panel).
+**Editor** chooses the external app among Zed, VS Code, Cursor and **Default app**; any editor whose command is not on your PATH stays listed as unavailable with a hint. This choice is shared with the file viewer's **Open in** control, so changing either updates the other and preserves any editor you already picked before upgrading. HTML files open in your default browser, and binary files the preview cannot show open in their **Default app** regardless of the chosen editor. See [Read a file in the right sidebar](chats-and-windows.md#read-a-file-in-the-right-sidebar).

@@ -1860,7 +1860,7 @@ fn nav_search_filters_labels_and_removes_empty_groups() {
         let all = filtered_nav_groups("");
         assert_eq!(
             all.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
-            ["App", "Side panel", "Integrations", "Cloud", "System"]
+            ["App", "Right sidebar", "Integrations", "Cloud", "System"]
         );
         assert_eq!(all.iter().map(|(_, panes)| panes.len()).sum::<usize>(), 17);
         assert_eq!(
@@ -1883,24 +1883,24 @@ fn nav_search_filters_labels_and_removes_empty_groups() {
         assert_eq!(
             all[1],
             (
-                "Side panel",
+                "Right sidebar",
                 vec![SettingsPane::SidePanel, SettingsPane::Files]
             )
         );
         assert_eq!(
             filtered_nav_groups("files"),
             vec![(
-                "Side panel",
+                "Right sidebar",
                 vec![SettingsPane::SidePanel, SettingsPane::Files]
             )]
         );
         assert_eq!(
             filtered_nav_groups("changes"),
-            vec![("Side panel", vec![SettingsPane::SidePanel])]
+            vec![("Right sidebar", vec![SettingsPane::SidePanel])]
         );
         assert_eq!(
             filtered_nav_groups("workspace tools"),
-            vec![("Side panel", vec![SettingsPane::SidePanel])]
+            vec![("Right sidebar", vec![SettingsPane::SidePanel])]
         );
         assert_eq!(
             SettingsPane::from_route(Some("side-panel")),

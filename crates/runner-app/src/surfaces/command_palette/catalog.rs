@@ -1352,7 +1352,7 @@ pub(crate) fn root_command_items(ctx: &RootCatalogContext<'_>) -> Vec<PaletteIte
             "folder-search.svg",
             KeymapCommand::SearchFiles,
             None,
-            "find files side panel",
+            "find files right sidebar",
             settings,
         ) {
             items.push(item);

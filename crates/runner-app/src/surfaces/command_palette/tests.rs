@@ -2381,7 +2381,7 @@ mod remote_isolation_tests {
             });
         });
 
-        // 3. Run a Root command on host B ("Toggle sidebar") and seed a local-only recent command
+        // 3. Run a Root command on host B ("Toggle left sidebar") and seed a local-only recent command
         // ("open-settings"): remote Root resolves "toggle-sidebar" in RECENTS and skips "open-settings".
         store.update(&mut visual, |store, cx| {
             store.update_settings(
@@ -2402,7 +2402,7 @@ mod remote_isolation_tests {
             .unwrap();
         visual.update(|window, cx| {
             palette.update(cx, |palette, cx| {
-                palette.query = "Toggle sidebar".into();
+                palette.query = "Toggle left sidebar".into();
                 assert_eq!(
                     palette.visible_palette(cx).get(0).unwrap().id,
                     "toggle-sidebar"
