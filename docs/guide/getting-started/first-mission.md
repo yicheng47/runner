@@ -13,7 +13,7 @@ Choose a small repository or a disposable project for the first task. Runner sta
 
 ## Start a mission
 
-1. Press **⇧⌘M** / **Ctrl+Shift+M**, or choose **Mission** on the launcher page. The page shows its crew step without creating a tab: a **Mission** chip in the search field and your crews, most recently used first. **Start mission** on a crew’s page skips to the next step with that crew picked.
+1. Press **⇧⌘M** / **Ctrl+Shift+M**, or choose **Mission** on the launcher page. The page shows its crew step without creating a tab: a **Mission** chip in the search field and your crews, most recently used first—scrolling inside the card past six crews with **Empty mission** pinned below, and **1–9** picking the first nine while search is empty. **Start mission** on a crew’s page skips to the next step with that crew picked.
 2. Pick **Pair coding**. The search field becomes the goal, with the crew's chip; its slots are listed below with each role and model.
 3. Type a concrete goal, for example:
 

@@ -184,7 +184,8 @@ impl ChatLauncher {
         if self.pending.is_some() {
             return;
         }
-        self.selected = 0;
+        self.reset_list_scroll();
+        self.column_scroll.set_offset(gpui::point(px(0.), px(0.)));
         self.error = None;
         self.slots = None;
         if !matches!(step, Step::Goal(_)) {

@@ -1,0 +1,32 @@
+# #1555 launcher list scroll QA on macOS
+
+## 2026-12-03 · 884869d3
+
+**Verdict — Passed.** L1–L7 passed in the macOS development app. These checks cover the local launcher and split panes.
+
+### Candidate and environment
+
+- Repository `yicheng47/runner`, branch `fix/1555-launcher-list-scroll`, candidate `884869d36fa87c59613d0deed274c93ca6a87267`, base `fe4b0104d929da12b804888365aa664ff322730e`. The worktree and untracked-file inventory were clean before the build. SHA-256 of the empty tracked diff was `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`.
+- macOS 26.6.2 (25G83), arm64. Cargo 1.98.1, rustc 1.98.1, Zig 0.17.1, coordinating Runner 0.21.0, candidate Runner and CLI 0.21.1, Codex CLI 0.172.0 and the system zsh. Automated checks belong to the implementation handoff.
+- Built using `make run` and this worktree's `target/`, then launched `/private/tmp/1555-whUe/Runner 1555 QA.app/Contents/MacOS/Runner` under the shared QA lock. Verified both wrapper binaries with `cmp` and SHA-256. App SHA-256 `2465fb865c2ba0f7c87b8e4a7999e07c16ae5943d2243c9a2c3aff06827d1685`. CLI SHA-256 `b1d7b980334de4fedcb04824c77cdc12c7b22e345793ff2c7b019f5015454f87`. The candidate's absolute CLI reported the socket under `/private/tmp/1555-whUe/home/Library/Application Support/com.wycstudios.runner-dev/` and mode `outside a mission`.
+- Jason approved the neon trio, scoped macOS QA, and temporary `qa1555-` fixtures in the [feature spec](../../features/1555-launcher-list-scroll.md). The run used a private home to start from a clean catalog and isolate the existing development daemon. Used native computer use for clicks, keys and scrolling, verified it on the setup and Start screens, and used the repo's mac-drag procedure for physical hover and resize. The private Codex instance remained signed out. A stopped disposable chat provided the split fixture.
+
+### Results
+
+The evidence filenames below are relative to `/private/tmp/1555-whUe/evidence/`. The directory also holds the binary hashes, CLI status, fixture inventories, and cleanup receipts.
+
+| Check | Result | Observation and evidence |
+| --- | --- | --- |
+| L1 Crews overflow | Passed | Eleven crews. Six rows at the top, with a bottom fade. Moving the pointer into the faded sixth row highlighted it and showed the app scrollbar. Scrolling showed both fades in the middle and only the top fade at the end. Empty mission stayed below the divider, and scrolling back left row 1 selected. Clicking the partially visible third crew under the top fade opened its goal. `L1-no-hover.png`, `L1-move-only-hover.png`, `L1-middle.png`, `L1-end.png`, `L1-wheel-back-selection.png`, `L1-click-through-fade.png`. |
+| L2 Keyboard | Passed | Walked the eleven crews with ↓ and ↑. Observed the selected rows crossing the viewport at 7 and 11 and both directions of wrap through Empty mission. Rows 10 and 11 had no badges. With an empty search, `7` opened crew 07's goal and Return started that crew, confirmed in the native mission view and CLI. At a 403-point window height, ↑ from the first row brought the initially clipped Empty mission fully into view, then ↓ wrapped to the first crew with its row fully visible. `L2-seventh-selected.png`, `L2-last-selected.png`, `L2-pinned-selected.png`, `L2-down-wrap.png`, `L2-up-wrap.png`, `L2-up-to-last.png`, `L2-digit7-goal.png`, `L2-digit7-mission.png`, `L2-mission-show.json`, `L2-short-window-top.png`, `L2-short-window-pinned.png`, `L2-short-window-wrapped.png`. |
+| L3 Crew search | Passed | `Crew` matched eleven crews and scrolled without numbered badges. Typing `7` extended the query to `Crew7`, and the pinned row still showed ⇧↵. From the `Crew` results with a crew selected, Shift–Return opened the Empty mission goal. `L3-crew-query.png`, `L3-digit-in-query.png`, `L3-shortcut-before.png`, `L3-shortcut-after.png`. The first shortcut capture repeated the search frame. The focused retry captured the goal. |
+| L4 Start | Passed | The empty-query list scrolled from built-in agents to the eighth test role with Terminal (⌘T) and Mission (⇧⌘M) fixed below it. Searching `Codex` showed the Codex agent, then matching roles and crews in a single scrolling list. The two pinned rows kept their position and shortcuts through the transition. `L5-chat-fixture-launcher.png`, `L4-start-end.png`, `L4-mixed-top.png`, `L4-mixed.png`. |
+| L5 Split pane | Passed | Splitting down from a stopped QA chat opened an empty pane. The tall pane showed six ranked rows. Dragging the divider down produced a one-row viewport. Scrolling reached role 08, and typing `Role 08` in the visible search field narrowed the list to that role. `L5-tall.png`, `L5-divider-after-drag.png`, `L5-one-row-end.png`, `L5-one-row-search.png`, `L5-divider-drag.json`. |
+| L6 Short lists | Passed | Three crews with empty search, a one-result Start search, and a six-result Start search kept their compact cards with no fade or scrollbar. Hover and wheel on the six-result card left all six rows visible. `L6-three-crews.png`, `L6-start-one-result.png`, `L6-start-six-results.png`. |
+| L7 Runner Light | Passed | Bottom-only, both, and top-only fades blended into the panel without a visible seam. The scrollbar and fixed Empty mission remained visible while scrolling, and a click through the top fade opened the crew underneath. `L7-theme-selection.png`, `L7-light-top.png`, `L7-light-middle.png`, `L7-light-end.png`, `L7-light-click-through.png`. |
+
+### Cleanup
+
+Stopped and archived the QA chat and both fixture missions, and closed both shell panes. A theme-restore shortcut entered its text into the goal field and launched the second fixture mission. Archived it immediately and restored system appearance through the command palette after verifying the palette was open. Both archived missions still report zero live sessions, and the active session list is empty. See `cleanup-unintended-mission-final.json`, `cleanup-session-list.json` and `theme-restored.png`.
+
+Deleted the eleven QA crews and seven unused roles. Kept the used role in the retired private home because deleting it also deletes its session records. Both archived missions and their session metadata survived crew deletion. Removed the scratch project trust entry from the private Codex config. Quit and unregistered the wrapper, stopped the private daemon, verified its processes and test shells had exited, and released the lock. Retained the private data, fixture ledger and screenshots alongside the test plan.

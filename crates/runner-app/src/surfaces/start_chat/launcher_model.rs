@@ -171,7 +171,6 @@ pub(crate) fn ranked_crews<'a>(
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
     }
-    found.truncate(4);
     found
 }
 
@@ -234,10 +233,10 @@ pub(crate) fn ranked<'a>(
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
     }
-    found.truncate(4);
     found
 }
 
+pub(crate) const MAX_VISIBLE_ROWS: usize = 6;
 pub(crate) const COMPACT_PADDING: f32 = 8.;
 pub(crate) const COMPACT_SEARCH: f32 = 32.;
 pub(crate) const COMPACT_GAP: f32 = 8.;
@@ -245,9 +244,10 @@ pub(crate) const COMPACT_ROW: f32 = 30.;
 const CARD_CHROME: f32 = 10.;
 const DIVIDER: f32 = 9.;
 
-/// How many ranked and pinned rows a split pane's launcher shows in `height`
-/// (16-px rems): recents give way first, down to one, then the pinned rows,
-/// then the last recent, leaving the search field alone.
+/// How many ranked rows fit in the scroll area (at most `MAX_VISIBLE_ROWS`)
+/// and how many pinned rows show below it in a split pane of `height` (16-px
+/// rems): the scroll area gives way first down to one row, then the pinned
+/// rows, then the last row, leaving the search field alone.
 pub(crate) fn fit_rows(height: f32, ranked: usize, pinned: usize) -> (usize, usize) {
     let fits = |ranked: usize, pinned: usize| {
         let rows = ranked + pinned;
@@ -263,7 +263,7 @@ pub(crate) fn fit_rows(height: f32, ranked: usize, pinned: usize) -> (usize, usi
         };
         2. * COMPACT_PADDING + COMPACT_SEARCH + card <= height
     };
-    let (mut ranked, mut pinned) = (ranked, pinned);
+    let (mut ranked, mut pinned) = (ranked.min(MAX_VISIBLE_ROWS), pinned);
     while ranked > 1 && !fits(ranked, pinned) {
         ranked -= 1;
     }
@@ -302,7 +302,7 @@ pub(crate) fn key_result(
         "down" if count > 0 => KeyResult::Select((selected + 1) % count),
         "enter" if count > 0 => KeyResult::Start(selected.min(count - 1)),
         "escape" if !query_empty => KeyResult::Clear,
-        "1" | "2" | "3" | "4" if query_empty => {
+        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" if query_empty => {
             let index = key.parse::<usize>().unwrap() - 1;
             if index < ranked {
                 KeyResult::Start(index)
@@ -403,15 +403,41 @@ mod tests {
         );
     }
     #[test]
-    fn short_panes_drop_recents_to_one_then_pinned_rows_then_the_last_recent() {
+    fn ranked_and_ranked_crews_keep_every_matching_row_past_four() {
+        let entries = (1..=10)
+            .map(|n| agent(&format!("agent-{n}"), &format!("Agent {n:02}")))
+            .collect::<Vec<_>>();
+        assert_eq!(ranked(&entries, &[], "agent-1", "").len(), 10);
+        assert_eq!(ranked(&entries, &[], "agent-1", "agent").len(), 10);
+
+        let crews = (1..=10)
+            .map(|n| crew(&format!("c-{n}"), &format!("Crew {n:02}"), &["coder"]))
+            .collect::<Vec<_>>();
+        let recent = vec![RecentCrew {
+            id: "c-10".into(),
+            used_at: 1,
+        }];
+        let ordered = ranked_crews(&crews, &recent, "");
+        assert_eq!(ordered.len(), 10);
+        assert_eq!(ordered[0].id, "c-10");
+        assert_eq!(ordered[9].id, "c-9");
+        assert_eq!(ranked_crews(&crews, &recent, "crew").len(), 10);
+    }
+
+    #[test]
+    fn short_panes_shrink_scroll_height_to_one_then_drop_pinned_then_hide_the_card() {
+        assert_eq!(fit_rows(500., 10, 1), (6, 1));
+        assert_eq!(fit_rows(285., 10, 1), (6, 1));
+        assert_eq!(fit_rows(284., 10, 1), (5, 1));
         assert_eq!(fit_rows(250., 4, 1), (4, 1));
         assert_eq!(fit_rows(225., 4, 1), (4, 1));
         assert_eq!(fit_rows(224., 4, 1), (3, 1));
-        assert_eq!(fit_rows(160., 4, 1), (1, 1));
-        assert_eq!(fit_rows(120., 4, 1), (1, 0));
-        assert_eq!(fit_rows(96., 4, 1), (1, 0));
-        assert_eq!(fit_rows(95., 4, 1), (0, 0));
-        assert_eq!(fit_rows(30., 4, 1), (0, 0));
+        assert_eq!(fit_rows(224., 10, 1), (3, 1));
+        assert_eq!(fit_rows(160., 10, 1), (1, 1));
+        assert_eq!(fit_rows(120., 10, 1), (1, 0));
+        assert_eq!(fit_rows(96., 10, 1), (1, 0));
+        assert_eq!(fit_rows(95., 10, 1), (0, 0));
+        assert_eq!(fit_rows(30., 10, 1), (0, 0));
         assert_eq!(fit_rows(96., 0, 1), (0, 1));
         assert_eq!(fit_rows(95., 0, 1), (0, 0));
         assert_eq!(fit_rows(200., 2, 0), (2, 0));
@@ -513,12 +539,23 @@ mod tests {
     }
 
     #[test]
-    fn keys_include_pinned_rows_and_leave_search_digits_as_text() {
-        assert_eq!(key_result("down", true, 3, 4, 2), KeyResult::Select(4));
-        assert_eq!(key_result("up", true, 0, 4, 2), KeyResult::Select(5));
-        assert_eq!(key_result("4", true, 0, 4, 2), KeyResult::Start(3));
-        assert_eq!(key_result("4", false, 0, 4, 2), KeyResult::Text);
-        assert_eq!(key_result("escape", false, 0, 4, 2), KeyResult::Clear);
-        assert_eq!(key_result("enter", false, 5, 4, 2), KeyResult::Start(5));
+    fn keys_walk_all_rows_and_start_one_through_nine_when_search_is_empty() {
+        assert_eq!(key_result("down", true, 9, 10, 2), KeyResult::Select(10));
+        assert_eq!(key_result("down", true, 11, 10, 2), KeyResult::Select(0));
+        assert_eq!(key_result("up", true, 0, 10, 2), KeyResult::Select(11));
+        for digit in 1..=9 {
+            assert_eq!(
+                key_result(&digit.to_string(), true, 0, 10, 2),
+                KeyResult::Start(digit - 1)
+            );
+            assert_eq!(
+                key_result(&digit.to_string(), false, 0, 10, 2),
+                KeyResult::Text
+            );
+        }
+        assert_eq!(key_result("0", true, 0, 10, 2), KeyResult::Text);
+        assert_eq!(key_result("6", true, 0, 5, 2), KeyResult::Text);
+        assert_eq!(key_result("escape", false, 0, 10, 2), KeyResult::Clear);
+        assert_eq!(key_result("enter", false, 11, 10, 2), KeyResult::Start(11));
     }
 }
