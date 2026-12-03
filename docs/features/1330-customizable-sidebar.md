@@ -1,6 +1,6 @@
 # 1330 — Views-first sidebar
 
-Tracking issue: [#1330](https://github.com/yicheng47/runner/issues/1330) (supersedes [#990](https://github.com/yicheng47/runner/issues/990)). Status: design signed off 2026-12-02; Phase 1a is the first mission ([brief](../impls/briefs/1330-customizable-sidebar.md)). Design source: `runner/desktop/specs/1330-customizable-sidebar.pen` in `yeelinks_design` (`7039106`), with board PNGs in `runner/desktop/specs/exports/1330-customizable-sidebar/`.
+Tracking issue: [#1330](https://github.com/yicheng47/runner/issues/1330) (supersedes [#990](https://github.com/yicheng47/runner/issues/990)). Status: design signed off 2026-12-02; Phase 1a shipped in [#1574](https://github.com/yicheng47/runner/pull/1574) ([brief](../impls/briefs/1330-customizable-sidebar.md)), and Phase 1b is next. Phase 2, custom views, is split out to [#1586](https://github.com/yicheng47/runner/issues/1586) and needs its own design. Design source: `runner/desktop/specs/1330-customizable-sidebar.pen` in `yeelinks_design` (`7039106`), with board PNGs in `runner/desktop/specs/exports/1330-customizable-sidebar/`.
 
 ## Motivation
 
@@ -109,13 +109,13 @@ SidebarView {
 }
 ```
 
-A file with `sidebar_active_only: true` opens on Active and `false` on Projects; the views default to Projects then Active, with the defaults in the table above. Phase 1b appends All Hosts. Phase 2 adds custom views to the same list with a name, icon, Group by and kind, project and runtime filters.
+A file with `sidebar_active_only: true` opens on Active and `false` on Projects; the views default to Projects then Active, with the defaults in the table above. Phase 1b appends All Hosts. Phase 2 ([#1586](https://github.com/yicheng47/runner/issues/1586)) adds custom views to the same list with a name, icon, Group by and kind, project and runtime filters.
 
 ## Implementation phases
 
-1. **Phase 1a — local views and team views:** the header and switcher menu; Projects and Active with the Pinned section and Status; Crews and Roles in the sidebar with the full-page lists retired; Settings → Sidebar with the live preview; the settings migration. All Hosts does not appear.
+1. **Phase 1a — local views and team views** (shipped, [#1574](https://github.com/yicheng47/runner/pull/1574)): the header and switcher menu; Projects and Active with the Pinned section and Status; Crews and Roles in the sidebar with the full-page lists retired; Settings → Sidebar with the live preview; the settings migration. All Hosts does not appear.
 2. **Phase 1b — All Hosts:** daemon overview subscriptions across paired hosts, host sections with per-host `+` and asleep/offline states, and cross-host row activation that keeps the sidebar on All Hosts.
-3. **Phase 2 — custom views:** **+ New view** in Settings, name and icon, Group by (`Project`, `Type`, `Priority` with `Needs you` → `Done` → `Working` → `Idle`, `Host`, `Flat`), kind, project and runtime filters, and inline host badges (`win`, `linux`) on cross-host rows grouped by anything but host.
+3. **Phase 2 — custom views** (tracked in [#1586](https://github.com/yicheng47/runner/issues/1586), not part of this issue): **+ New view** in Settings, name and icon, Group by (`Project`, `Type`, `Priority` with `Needs you` → `Done` → `Working` → `Idle`, `Host`, `Flat`), kind, project and runtime filters, and inline host badges (`win`, `linux`) on cross-host rows grouped by anything but host.
 
 ## Decisions
 
@@ -123,7 +123,7 @@ Settled on the canvas (Jason, 2026-12-02):
 
 - One dropdown switcher; no micro-strip alternative and no chrome toggles. The compact header ships for everyone.
 - Crews and Roles are sidebar views under TEAM, not a Settings group; their crew and role pages do not change.
-- Each built-in view keeps a fixed grouping. Group by, Priority grouping and kind or project filters wait for Phase 2 custom views.
+- Each built-in view keeps a fixed grouping. Group by, Priority grouping and kind or project filters wait for Phase 2 custom views ([#1586](https://github.com/yicheng47/runner/issues/1586)).
 - The Pinned section is on or off (no "active only" mode), on by default in Projects and Active.
 - The update hint sits right after the switcher.
 
