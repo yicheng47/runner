@@ -215,6 +215,8 @@ pub struct FilesService {
     pub(crate) worktree_gate: worktree::WorktreeGate,
     pub(crate) changes_viewed: changes::ViewedMarks,
     pub(crate) path_lookup: PathLookupGate,
+    #[cfg(test)]
+    overview_deadline_ms: std::sync::atomic::AtomicU64,
     /// Holds the next [`Self::prepare_watch`]: it reports on the first and
     /// waits on the second.
     #[cfg(test)]
@@ -246,6 +248,10 @@ impl FilesService {
             worktree_gate: Default::default(),
             changes_viewed: Default::default(),
             path_lookup: PathLookupGate::default(),
+            #[cfg(test)]
+            overview_deadline_ms: std::sync::atomic::AtomicU64::new(
+                crate::companion::core::OVERVIEW_DEADLINE.as_millis() as u64,
+            ),
             #[cfg(test)]
             watch_gate: Default::default(),
             #[cfg(test)]
@@ -282,6 +288,23 @@ impl FilesService {
 
     pub fn path_lookup(&self) -> PathLookupGate {
         self.path_lookup.clone()
+    }
+
+    pub(crate) fn overview_deadline(&self) -> std::time::Duration {
+        #[cfg(test)]
+        {
+            std::time::Duration::from_millis(self.overview_deadline_ms.load(Ordering::Acquire))
+        }
+        #[cfg(not(test))]
+        {
+            crate::companion::core::OVERVIEW_DEADLINE
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_overview_deadline(&self, timeout: std::time::Duration) {
+        let ms = timeout.as_millis().min(u64::MAX as u128) as u64;
+        self.overview_deadline_ms.store(ms, Ordering::Release);
     }
 
     /// One `git status` of `root`; empty outside git.

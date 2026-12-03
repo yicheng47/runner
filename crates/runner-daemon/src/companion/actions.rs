@@ -3,6 +3,14 @@ use crate::{ops, repo, AppCore};
 use runner_core::{companion::*, protocol as p};
 use serde_json::{json, Value};
 
+fn path_unavailable() -> Failure {
+    Failure(
+        ErrorCode::Failed,
+        "The folder on the host is unavailable.",
+        None,
+    )
+}
+
 fn launch_failed(error: crate::error::Error) -> Failure {
     match error {
         crate::error::Error::RuntimeVersionGate(gate) => Failure(
@@ -10,6 +18,9 @@ fn launch_failed(error: crate::error::Error) -> Failure {
             "The agent is too old for Runner.",
             Some(gate),
         ),
+        crate::error::Error::PathUnavailable { .. } | crate::error::Error::GitTimeout { .. } => {
+            path_unavailable()
+        }
         error => failed(error),
     }
 }
@@ -300,14 +311,27 @@ fn drawer_layout(core: &AppCore, node: Option<&str>, shells: Vec<String>) -> Res
     Ok(drawer)
 }
 
-fn usable_folder(path: &str) -> Result<()> {
-    std::fs::read_dir(path).map(|_| ()).map_err(|_| {
-        Failure(
+fn usable_folder(core: &AppCore, path: &str) -> Result<()> {
+    let path_owned = std::path::PathBuf::from(path);
+    match core
+        .files
+        .path_lookup
+        .run(std::path::Path::new(path), move |_| {
+            Ok(std::fs::read_dir(&path_owned).is_ok())
+        }) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Failure(
             ErrorCode::BadRequest,
             "Choose an accessible folder on the host.",
             None,
-        )
-    })
+        )),
+        Err(error) if error.is_timeout() => Err(path_unavailable()),
+        Err(_) => Err(Failure(
+            ErrorCode::BadRequest,
+            "Choose an accessible folder on the host.",
+            None,
+        )),
+    }
 }
 fn start_cwd(
     core: &AppCore,
@@ -338,7 +362,7 @@ fn start_cwd(
             .to_string_lossy()
             .into_owned()
     };
-    usable_folder(&effective)?;
+    usable_folder(core, &effective)?;
     Ok(Some(effective))
 }
 
@@ -629,7 +653,9 @@ impl DaemonCore {
                     .request_refresh(core.clone(), usage_refresh_reason(popover));
                 serde_json::to_value(usage(core)?).map_err(failed)
             }
-            Folders { path, .. } => serde_json::to_value(folders(path)?).map_err(failed),
+            Folders { path, .. } => {
+                serde_json::to_value(folders(&core.files.path_lookup, path)?).map_err(failed)
+            }
             StartChat {
                 role,
                 runtime,
@@ -860,7 +886,8 @@ impl DaemonCore {
                 Ok(Value::Null)
             }
             CreateProject { name, path, .. } => {
-                let row = ops::project::project_create_checked(core, name, path).map_err(failed)?;
+                let row = ops::project::project_create_checked(core, name, path)
+                    .map_err(launch_failed)?;
                 Ok(json!({"project":row.id}))
             }
             DeleteProject { project, force, .. } => {
@@ -1077,11 +1104,20 @@ fn usage(core: &AppCore) -> Result<runner_core::companion::Usage> {
     })
 }
 
-fn folders(path: Option<String>) -> Result<FolderPage> {
-    let path = path
+fn folders(gate: &crate::files::PathLookupGate, path: Option<String>) -> Result<FolderPage> {
+    let target = path
         .map(std::path::PathBuf::from)
         .or_else(runner_core::app_paths::home_dir)
         .ok_or_else(bad_request)?;
+    let target_owned = target.clone();
+    match gate.run(&target, move |_| Ok(folders_inner(target_owned))) {
+        Ok(result) => result,
+        Err(error) if error.is_timeout() => Err(path_unavailable()),
+        Err(error) => Err(failed(error)),
+    }
+}
+
+fn folders_inner(path: std::path::PathBuf) -> Result<FolderPage> {
     let path = path.canonicalize().map_err(|_| {
         Failure(
             ErrorCode::BadRequest,
@@ -1282,10 +1318,11 @@ mod tests {
     fn folder_pages_use_ordinary_paths_and_list_drives_on_windows() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::create_dir(temp.path().join("child")).unwrap();
-        let page = folders(Some(temp.path().to_string_lossy().into_owned())).unwrap();
+        let gate = crate::files::PathLookupGate::default();
+        let page = folders(&gate, Some(temp.path().to_string_lossy().into_owned())).unwrap();
         assert_eq!(page.folders, ["child"]);
         let root = temp.path().ancestors().last().unwrap();
-        let root = folders(Some(root.to_string_lossy().into_owned())).unwrap();
+        let root = folders(&gate, Some(root.to_string_lossy().into_owned())).unwrap();
         assert_eq!(root.parent, None);
         #[cfg(windows)]
         {
@@ -1306,12 +1343,13 @@ mod tests {
         let verbatim = temp.path().canonicalize().unwrap();
         std::fs::create_dir_all(verbatim.join("work").join("plain")).unwrap();
         std::fs::create_dir_all(verbatim.join("work.").join("dotted")).unwrap();
-        let page = folders(Some(temp.path().to_string_lossy().into_owned())).unwrap();
+        let gate = crate::files::PathLookupGate::default();
+        let page = folders(&gate, Some(temp.path().to_string_lossy().into_owned())).unwrap();
         assert_eq!(page.folders, ["work"]);
-        let work = folders(Some(format!(r"{}\work", page.path))).unwrap();
+        let work = folders(&gate, Some(format!(r"{}\work", page.path))).unwrap();
         assert_eq!(work.folders, ["plain"]);
         let dotted = verbatim.join("work.").to_string_lossy().into_owned();
-        let dotted = folders(Some(dotted)).unwrap();
+        let dotted = folders(&gate, Some(dotted)).unwrap();
         assert!(dotted.path.starts_with(r"\\?\"), "{}", dotted.path);
         assert_eq!(dotted.folders, ["dotted"]);
     }

@@ -160,6 +160,7 @@ pub(crate) fn worktree_auto_base_with_deadline(
         })
 }
 
+#[cfg(test)]
 pub(crate) fn worktree_auto_base(files: &super::FilesService, top: &Path) -> Option<String> {
     worktree_auto_base_with_deadline(files, top, None)
         .ok()

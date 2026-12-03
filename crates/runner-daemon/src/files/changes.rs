@@ -28,8 +28,8 @@ use crate::error::{Error, Result};
 use crate::AppCore;
 
 use collect::*;
-pub(crate) use git::worktree_auto_base;
 #[cfg(test)]
+pub(crate) use git::worktree_auto_base;
 pub(crate) use git::worktree_auto_base_with_deadline;
 use git::*;
 use parse::*;

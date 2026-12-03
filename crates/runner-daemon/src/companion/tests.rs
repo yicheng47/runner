@@ -3150,17 +3150,19 @@ async fn disconnect_during_delayed_overview_watch_registration_releases_all_watc
             channel: u64,
             to_watch: Vec<std::path::PathBuf>,
             to_unwatch: Vec<std::path::PathBuf>,
-        ) {
+        ) -> Vec<std::path::PathBuf> {
             if let Some(tx) = self.entered.lock().unwrap().take() {
                 let _ = tx.send(());
             }
             if let Some(rx) = self.release.lock().unwrap().take() {
                 let _ = rx.recv();
             }
-            self.inner
+            let failed = self
+                .inner
                 .sync_overview_watches(channel, to_watch, to_unwatch);
             self.watched_during_sync
                 .store(self.core.files.watched_roots().len(), Ordering::SeqCst);
+            failed
         }
     }
 
@@ -3273,6 +3275,24 @@ async fn quiet_companion_tracks_missing_worktree_removal_and_external_recreation
     .await
     .expect("initial overview reply and both watches armed");
 
+    // Let decoupled watch setup and any initial-status overview refresh settle
+    // so no background `git` process holds `.worktrees/feat-r8` as its cwd when
+    // Windows deletes the directory below.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            while adapter.next(false).await.unwrap().is_some() {}
+            if adapter.is_overview_idle() {
+                break;
+            }
+            adapter.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("initial overview, watch sync, and follow-up refresh settled");
+    let initial_watched = core.files.watched_roots();
+    assert!(initial_watched.contains(&norm_repo) && initial_watched.contains(&norm_wt));
+    assert_eq!(core.files.path_lookup.active_entries(), 0);
+
     // 1. Remove the worktree externally -> overview transitions to missing: true while keeping main_checkout watched.
     let remove = std::process::Command::new("git")
         .args(["worktree", "remove", ".worktrees/feat-r8"])
@@ -3304,15 +3324,19 @@ async fn quiet_companion_tracks_missing_worktree_removal_and_external_recreation
     })
     .await
     .expect("missing overview pushed without synthetic Runner event");
-    let watched_while_missing = core.files.watched_roots();
-    assert!(
-        watched_while_missing.contains(&norm_repo),
-        "main_checkout watch must remain while worktree is missing: {watched_while_missing:?}"
-    );
-    assert!(
-        !watched_while_missing.contains(&norm_wt),
-        "missing worktree path must not stay watched: {watched_while_missing:?}"
-    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let watched_while_missing = core.files.watched_roots();
+            if watched_while_missing.contains(&norm_repo)
+                && !watched_while_missing.contains(&norm_wt)
+            {
+                break;
+            }
+            adapter.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("main_checkout watch must remain and missing worktree watch must drop");
 
     // 2. Recreate the worktree externally -> surviving main_checkout watch refreshes overview back to live.
     let add = std::process::Command::new("git")
@@ -3340,7 +3364,16 @@ async fn quiet_companion_tracks_missing_worktree_removal_and_external_recreation
     })
     .await
     .expect("recreated worktree refreshed overview automatically via main_checkout watch");
-    assert!(core.files.watched_roots().contains(&norm_wt));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if core.files.watched_roots().contains(&norm_wt) {
+                break;
+            }
+            adapter.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("recreated worktree path re-watched after overview");
 
     drop(adapter);
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -3876,4 +3909,936 @@ async fn companion_defers_unavailable_snapshot_without_blanking_prior_screen() {
 
     drop(adapter);
     app.sessions.drain_terminal_workers();
+}
+
+fn init_git_repo(repo_dir: &std::path::Path) {
+    std::fs::create_dir_all(repo_dir).unwrap();
+    crate::files::fixture::git(repo_dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
+    crate::files::fixture::git(repo_dir, &["add", "-A"]);
+    crate::files::fixture::git(repo_dir, &["commit", "-q", "-m", "init"]);
+}
+
+async fn next_reply(adapter: &mut Adapter) -> serde_json::Value {
+    loop {
+        let msg = next(adapter).await;
+        if matches!(msg["type"].as_str(), Some("result" | "error")) {
+            return msg;
+        }
+    }
+}
+
+#[tokio::test]
+async fn remote_overview_returns_at_deadline_with_none_for_stalled_project_and_watch_does_not_delay_it_1507(
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let healthy_repo = temp.path().join("healthy-repo");
+    let stalled_repo = temp.path().join("stalled-repo");
+    init_git_repo(&healthy_repo);
+    init_git_repo(&stalled_repo);
+
+    let core = Arc::new(crate::test_support::test_core_in(temp.path().into()));
+    {
+        let conn = core.db.get().unwrap();
+        let healthy_project =
+            crate::repo::project::create(&conn, "Healthy", healthy_repo.to_str().unwrap()).unwrap();
+        let stalled_project =
+            crate::repo::project::create(&conn, "Stalled", stalled_repo.to_str().unwrap()).unwrap();
+        let healthy_parent =
+            crate::repo::node::ensure_project_node(&conn, &healthy_project.id).unwrap();
+        let stalled_parent =
+            crate::repo::node::ensure_project_node(&conn, &stalled_project.id).unwrap();
+
+        for (sid, parent_id, project_id, cwd) in [
+            (
+                "s-healthy-1507",
+                healthy_parent.id.as_str(),
+                healthy_project.id.as_str(),
+                healthy_repo.to_str().unwrap(),
+            ),
+            (
+                "s-stalled-1507",
+                stalled_parent.id.as_str(),
+                stalled_project.id.as_str(),
+                stalled_repo.to_str().unwrap(),
+            ),
+        ] {
+            let mut row =
+                crate::test_support::test_session_row(sid, crate::model::SessionStatus::Stopped);
+            row.project_id = Some(project_id.into());
+            row.cwd = Some(cwd.into());
+            crate::test_support::insert_session_row(&conn, &row).unwrap();
+            crate::repo::node::create_tab(
+                &conn,
+                Some(parent_id),
+                sid,
+                0,
+                &serde_json::json!({ "preset": "single", "slots": [sid], "sizes": {} }).to_string(),
+            )
+            .unwrap();
+        }
+    }
+
+    // Keep the full per-path deadline while `healthy_repo` runs its real git
+    // lookup, then lower it inside `healthy_repo`'s hook so only `stalled_repo`
+    // hits a short timeout (zero flakiness under heavy parallel test load).
+    let pl = core.files.path_lookup.clone();
+    core.files.path_lookup.add_hook(&healthy_repo, move || {
+        pl.set_timeout(Duration::from_millis(120));
+    });
+    let (stalled_entered, stalled_release) = core.files.path_lookup.hold_path(&stalled_repo);
+
+    struct BlockingWatchCore {
+        inner: super::core::DaemonCore,
+        watch_entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        watch_release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+    impl Core for BlockingWatchCore {
+        fn overview(&self) -> core::Result<Overview> {
+            self.inner.overview()
+        }
+        fn statuses(&self) -> core::Result<BTreeMap<String, SessionStatus>> {
+            self.inner.statuses()
+        }
+        fn subscribe(&self) -> core::Result<broadcast::Receiver<crate::events::AppEvent>> {
+            self.inner.subscribe()
+        }
+        fn attach(
+            self: Arc<Self>,
+            session: &str,
+            history: usize,
+            channel: u64,
+        ) -> core::Result<super::core::Attachment> {
+            Arc::new(super::core::DaemonCore(self.inner.0.clone()))
+                .attach(session, history, channel)
+        }
+        fn resize(
+            &self,
+            session: &str,
+            channel: u64,
+            name: &str,
+            size: (u16, u16),
+            cell_size: (u16, u16),
+            control: Control,
+        ) -> core::Result<()> {
+            self.inner
+                .resize(session, channel, name, size, cell_size, control)
+        }
+        fn input(&self, session: &str, channel: u64, bytes: &[u8]) -> core::Result<()> {
+            self.inner.input(session, channel, bytes)
+        }
+        fn detach(&self, session: &str, subscriber: u64, channel: u64, release: bool) {
+            self.inner.detach(session, subscriber, channel, release)
+        }
+        fn closed_reason(&self, session: &str) -> ClosedReason {
+            self.inner.closed_reason(session)
+        }
+        fn release_channel(&self, channel: u64) {
+            self.inner.release_channel(channel)
+        }
+        fn sync_overview_watches(
+            &self,
+            channel: u64,
+            to_watch: Vec<std::path::PathBuf>,
+            to_unwatch: Vec<std::path::PathBuf>,
+        ) -> Vec<std::path::PathBuf> {
+            if let Some(tx) = self.watch_entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.watch_release.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            self.inner
+                .sync_overview_watches(channel, to_watch, to_unwatch)
+        }
+    }
+
+    let (watch_entered_tx, watch_entered_rx) = tokio::sync::oneshot::channel();
+    let (watch_release_tx, watch_release_rx) = std::sync::mpsc::channel();
+    let backend = Arc::new(BlockingWatchCore {
+        inner: super::core::DaemonCore(Arc::downgrade(&core)),
+        watch_entered: Mutex::new(Some(watch_entered_tx)),
+        watch_release: Mutex::new(Some(watch_release_rx)),
+    });
+    let mut adapter = Adapter::new(backend, 1507, String::new()).unwrap();
+    adapter
+        .request(serde_json::from_str::<ClientMessage>(r#"{"id":1,"type":"overview"}"#).unwrap())
+        .await
+        .unwrap();
+
+    // Overview reply MUST arrive while watch setup is still held on `watch_release_rx`.
+    let reply = tokio::time::timeout(Duration::from_secs(5), next_reply(&mut adapter))
+        .await
+        .expect("overview must return at its scan deadline without waiting for watch setup");
+    assert_eq!(reply["type"], "result");
+    assert_eq!(reply["id"], 1);
+    assert_eq!(
+        reply["result"]["sessions"]["s-healthy-1507"]["checkout"]["status"], "git",
+        "healthy project must include git checkout: {reply}"
+    );
+    assert_eq!(
+        reply["result"]["sessions"]["s-healthy-1507"]["checkout"]["kind"], "main",
+        "healthy project checkout kind must be main: {reply}"
+    );
+    assert!(
+        reply["result"]["sessions"]["s-stalled-1507"]["checkout"].is_null(),
+        "stalled project must degrade to checkout=None: {reply}"
+    );
+    stalled_entered
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+
+    // Confirm background watch setup did start after overview replied, then release both gates.
+    tokio::time::timeout(Duration::from_secs(5), watch_entered_rx)
+        .await
+        .expect("background watch sync starts after overview reply")
+        .unwrap();
+    watch_release_tx.send(()).unwrap();
+    stalled_release.send(()).unwrap();
+    assert!(core
+        .files
+        .path_lookup
+        .wait_until_clear(&stalled_repo, Duration::from_secs(5)));
+
+    // Restore normal deadlines and verify the stalled project recovers without restart.
+    core.files
+        .path_lookup
+        .set_timeout(crate::files::path_lookup::PATH_LOOKUP_DEADLINE);
+    core.files
+        .set_overview_deadline(super::core::OVERVIEW_DEADLINE);
+    adapter
+        .request(serde_json::from_str::<ClientMessage>(r#"{"id":2,"type":"overview"}"#).unwrap())
+        .await
+        .unwrap();
+    let recovered = tokio::time::timeout(Duration::from_secs(5), next_reply(&mut adapter))
+        .await
+        .expect("recovered overview reply");
+    assert_eq!(recovered["type"], "result");
+    assert_eq!(recovered["id"], 2);
+    assert_eq!(
+        recovered["result"]["sessions"]["s-stalled-1507"]["checkout"]["status"], "git",
+        "stalled project checkout must recover after hold releases: {recovered}"
+    );
+    assert_eq!(
+        recovered["result"]["sessions"]["s-stalled-1507"]["checkout"]["kind"], "main",
+        "recovered project checkout kind must be main: {recovered}"
+    );
+
+    // Also verify `overview_deadline` independently caps the scan even when
+    // the per-path lookup timeout is much larger (30 s).
+    core.files.path_lookup.set_timeout(Duration::from_secs(30));
+    core.files.set_overview_deadline(Duration::from_millis(200));
+    let (_scan_entered, scan_release) = core.files.path_lookup.hold_path(&stalled_repo);
+    adapter
+        .request(serde_json::from_str::<ClientMessage>(r#"{"id":3,"type":"overview"}"#).unwrap())
+        .await
+        .unwrap();
+    let capped = tokio::time::timeout(Duration::from_secs(5), next_reply(&mut adapter))
+        .await
+        .expect("overview must return at overview_deadline instead of waiting 30 s");
+    assert_eq!(capped["type"], "result");
+    assert_eq!(capped["id"], 3);
+    assert!(
+        capped["result"]["sessions"]["s-stalled-1507"]["checkout"].is_null(),
+        "scan-deadline-capped stalled project must degrade to checkout=None: {capped}"
+    );
+    let _ = scan_release.send(());
+    assert!(core
+        .files
+        .path_lookup
+        .wait_until_clear(&stalled_repo, Duration::from_secs(5)));
+}
+
+#[tokio::test]
+async fn remote_overview_watch_and_unwatch_stay_in_order_per_channel_1507() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo_a = temp.path().join("repo-a");
+    let repo_b = temp.path().join("repo-b");
+    init_git_repo(&repo_a);
+    init_git_repo(&repo_b);
+
+    let core = Arc::new(crate::test_support::test_core_in(temp.path().into()));
+    let project_a_id;
+    let tab_a_id;
+    let session_a_id = "s-a-order-1507".to_owned();
+    {
+        let conn = core.db.get().unwrap();
+        let project_a =
+            crate::repo::project::create(&conn, "Repo A", repo_a.to_str().unwrap()).unwrap();
+        project_a_id = project_a.id.clone();
+        let parent_a = crate::repo::node::ensure_project_node(&conn, &project_a.id).unwrap();
+        let mut row = crate::test_support::test_session_row(
+            &session_a_id,
+            crate::model::SessionStatus::Stopped,
+        );
+        row.project_id = Some(project_a.id);
+        row.cwd = Some(repo_a.to_str().unwrap().into());
+        crate::test_support::insert_session_row(&conn, &row).unwrap();
+        tab_a_id = crate::repo::node::create_tab(
+            &conn,
+            Some(&parent_a.id),
+            "A",
+            0,
+            &serde_json::json!({ "preset": "single", "slots": [session_a_id], "sizes": {} })
+                .to_string(),
+        )
+        .unwrap()
+        .id;
+    }
+
+    type WatchRecord = (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>);
+    struct OrderedWatchCore {
+        inner: super::core::DaemonCore,
+        first_entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        first_release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        second_done: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        in_flight: std::sync::atomic::AtomicUsize,
+        max_concurrent: std::sync::atomic::AtomicUsize,
+        calls: Mutex<Vec<WatchRecord>>,
+    }
+    impl Core for OrderedWatchCore {
+        fn overview(&self) -> core::Result<Overview> {
+            self.inner.overview()
+        }
+        fn statuses(&self) -> core::Result<BTreeMap<String, SessionStatus>> {
+            self.inner.statuses()
+        }
+        fn subscribe(&self) -> core::Result<broadcast::Receiver<crate::events::AppEvent>> {
+            self.inner.subscribe()
+        }
+        fn attach(
+            self: Arc<Self>,
+            session: &str,
+            history: usize,
+            channel: u64,
+        ) -> core::Result<super::core::Attachment> {
+            Arc::new(super::core::DaemonCore(self.inner.0.clone()))
+                .attach(session, history, channel)
+        }
+        fn resize(
+            &self,
+            session: &str,
+            channel: u64,
+            name: &str,
+            size: (u16, u16),
+            cell_size: (u16, u16),
+            control: Control,
+        ) -> core::Result<()> {
+            self.inner
+                .resize(session, channel, name, size, cell_size, control)
+        }
+        fn input(&self, session: &str, channel: u64, bytes: &[u8]) -> core::Result<()> {
+            self.inner.input(session, channel, bytes)
+        }
+        fn detach(&self, session: &str, subscriber: u64, channel: u64, release: bool) {
+            self.inner.detach(session, subscriber, channel, release)
+        }
+        fn closed_reason(&self, session: &str) -> ClosedReason {
+            self.inner.closed_reason(session)
+        }
+        fn release_channel(&self, channel: u64) {
+            self.inner.release_channel(channel)
+        }
+        fn sync_overview_watches(
+            &self,
+            channel: u64,
+            to_watch: Vec<std::path::PathBuf>,
+            to_unwatch: Vec<std::path::PathBuf>,
+        ) -> Vec<std::path::PathBuf> {
+            let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_concurrent.fetch_max(active, Ordering::SeqCst);
+            let is_first = self.first_entered.lock().unwrap().take();
+            if let Some(tx) = is_first {
+                let _ = tx.send(());
+                if let Some(rx) = self.first_release.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+            }
+            self.calls
+                .lock()
+                .unwrap()
+                .push((to_watch.clone(), to_unwatch.clone()));
+            let failed = self
+                .inner
+                .sync_overview_watches(channel, to_watch, to_unwatch);
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            if self.calls.lock().unwrap().len() == 2 {
+                if let Some(tx) = self.second_done.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+            failed
+        }
+    }
+
+    let (first_entered_tx, first_entered_rx) = tokio::sync::oneshot::channel();
+    let (first_release_tx, first_release_rx) = std::sync::mpsc::channel();
+    let (second_done_tx, mut second_done_rx) = tokio::sync::oneshot::channel();
+    let backend = Arc::new(OrderedWatchCore {
+        inner: super::core::DaemonCore(Arc::downgrade(&core)),
+        first_entered: Mutex::new(Some(first_entered_tx)),
+        first_release: Mutex::new(Some(first_release_rx)),
+        second_done: Mutex::new(Some(second_done_tx)),
+        in_flight: Default::default(),
+        max_concurrent: Default::default(),
+        calls: Mutex::default(),
+    });
+    let mut adapter = Adapter::new(backend.clone(), 1508, String::new()).unwrap();
+
+    // Overview 1 watches repo_a and blocks inside sync_overview_watches #1.
+    adapter
+        .request(serde_json::from_str::<ClientMessage>(r#"{"id":1,"type":"overview"}"#).unwrap())
+        .await
+        .unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(5), next_reply(&mut adapter))
+        .await
+        .unwrap();
+    assert_eq!(first["id"], 1);
+    tokio::time::timeout(Duration::from_secs(5), first_entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Replace repo_a with repo_b and request Overview 2 while watch sync #1 is still held.
+    {
+        let conn = core.db.get().unwrap();
+        crate::repo::node::delete(&conn, &tab_a_id).unwrap();
+        crate::repo::session::archive(&conn, &session_a_id, chrono::Utc::now()).unwrap();
+        let _ = project_a_id;
+        let project_b =
+            crate::repo::project::create(&conn, "Repo B", repo_b.to_str().unwrap()).unwrap();
+        let parent_b = crate::repo::node::ensure_project_node(&conn, &project_b.id).unwrap();
+        let mut row = crate::test_support::test_session_row(
+            "s-b-order-1507",
+            crate::model::SessionStatus::Stopped,
+        );
+        row.project_id = Some(project_b.id);
+        row.cwd = Some(repo_b.to_str().unwrap().into());
+        crate::test_support::insert_session_row(&conn, &row).unwrap();
+        crate::repo::node::create_tab(
+            &conn,
+            Some(&parent_b.id),
+            "B",
+            0,
+            &serde_json::json!({ "preset": "single", "slots": ["s-b-order-1507"], "sizes": {} })
+                .to_string(),
+        )
+        .unwrap();
+    }
+    adapter
+        .request(serde_json::from_str::<ClientMessage>(r#"{"id":2,"type":"overview"}"#).unwrap())
+        .await
+        .unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(5), next_reply(&mut adapter))
+        .await
+        .unwrap();
+    assert_eq!(second["id"], 2);
+    assert_eq!(
+        backend.max_concurrent.load(Ordering::SeqCst),
+        1,
+        "watch sync #2 must wait for watch sync #1 to finish"
+    );
+
+    // Release watch sync #1 and pump adapter so watch sync #2 runs in strict order.
+    first_release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                _ = &mut second_done_rx => break,
+                _ = adapter.changed() => {}
+            }
+        }
+    })
+    .await
+    .expect("watch sync #2 completed after #1");
+
+    assert_eq!(backend.max_concurrent.load(Ordering::SeqCst), 1);
+    let calls = backend.calls.lock().unwrap().clone();
+    let norm_a = runner_core::app_paths::normalize_checkout_path(&repo_a);
+    let norm_b = runner_core::app_paths::normalize_checkout_path(&repo_b);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[0], (vec![norm_a.clone()], vec![]));
+    assert_eq!(calls[1], (vec![norm_b], vec![norm_a]));
+}
+
+#[tokio::test]
+async fn stalled_folders_and_start_chat_actions_fail_at_lookup_deadline_and_next_action_runs_in_order_1507(
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let stalled_dir = temp.path().join("stalled-dir");
+    let healthy_dir = temp.path().join("healthy-dir");
+    std::fs::create_dir_all(stalled_dir.join("inside-stalled")).unwrap();
+    std::fs::create_dir_all(healthy_dir.join("inside-healthy")).unwrap();
+
+    let core = Arc::new(crate::test_support::test_core_in(temp.path().into()));
+    let stalled_project_id;
+    let healthy_project_id;
+    {
+        let conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "r-pi-1507", "pi", "pi", "pi");
+        stalled_project_id =
+            crate::repo::project::create(&conn, "Stalled", stalled_dir.to_str().unwrap())
+                .unwrap()
+                .id;
+        healthy_project_id =
+            crate::repo::project::create(&conn, "Healthy", healthy_dir.to_str().unwrap())
+                .unwrap()
+                .id;
+    }
+
+    core.files
+        .path_lookup
+        .set_timeout(Duration::from_millis(200));
+    let backend = Arc::new(super::core::DaemonCore(Arc::downgrade(&core)));
+    let mut adapter = Adapter::new(backend, 1509, String::new()).unwrap();
+
+    // 1. Queue stalled `folders` action (#1) followed by healthy `folders` action (#2).
+    let (entered1, release1) = core.files.path_lookup.hold_path(&stalled_dir);
+    adapter
+        .request(ClientMessage::Action(Box::new(ActionRequest::Folders {
+            id: 1,
+            path: Some(stalled_dir.to_string_lossy().into_owned()),
+        })))
+        .await
+        .unwrap();
+    adapter
+        .request(ClientMessage::Action(Box::new(ActionRequest::Folders {
+            id: 2,
+            path: Some(healthy_dir.to_string_lossy().into_owned()),
+        })))
+        .await
+        .unwrap();
+
+    let reply1 = tokio::time::timeout(Duration::from_secs(5), next_reply(&mut adapter))
+        .await
+        .expect("stalled folders action must fail at its lookup deadline");
+    assert_eq!(reply1["type"], "error");
+    assert_eq!(reply1["id"], 1);
+    assert_eq!(reply1["message"], "The folder on the host is unavailable.");
+    entered1.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let reply2 = tokio::time::timeout(Duration::from_secs(5), next_reply(&mut adapter))
+        .await
+        .expect("next action after stalled folders must run in FIFO order");
+    assert_eq!(reply2["type"], "result");
+    assert_eq!(reply2["id"], 2);
+    assert_eq!(
+        reply2["result"]["folders"],
+        serde_json::json!(["inside-healthy"])
+    );
+
+    // 2. While `stalled_dir` is STILL stuck, queue `start_chat` in `stalled_project` (#3)
+    //    followed by `rename` on `healthy_project` (#4): #3 fast-fails and #4 runs in order.
+    adapter
+        .request(ClientMessage::Action(Box::new(ActionRequest::StartChat {
+            id: 3,
+            role: Some("r-pi-1507".into()),
+            runtime: None,
+            model: None,
+            effort: None,
+            speed: None,
+            project: Some(stalled_project_id),
+            cwd: None,
+            cols: 80,
+            rows: 24,
+        })))
+        .await
+        .unwrap();
+    adapter
+        .request(ClientMessage::Action(Box::new(ActionRequest::Rename {
+            id: 4,
+            target: ActionTarget {
+                kind: ActionKind::Project,
+                id: healthy_project_id.clone(),
+            },
+            name: "Healthy After Stall".into(),
+        })))
+        .await
+        .unwrap();
+
+    let reply3 = tokio::time::timeout(Duration::from_secs(5), next_reply(&mut adapter))
+        .await
+        .expect("start_chat on stuck path must fail");
+    assert_eq!(reply3["type"], "error");
+    assert_eq!(reply3["id"], 3);
+    assert_eq!(reply3["message"], "The folder on the host is unavailable.");
+
+    let reply4 = tokio::time::timeout(Duration::from_secs(5), next_reply(&mut adapter))
+        .await
+        .expect("next action after failed start_chat must run in FIFO order");
+    assert_eq!(reply4["type"], "result");
+    assert_eq!(reply4["id"], 4);
+    {
+        let conn = core.db.get().unwrap();
+        assert_eq!(
+            crate::repo::project::get(&conn, &healthy_project_id)
+                .unwrap()
+                .unwrap()
+                .name,
+            "Healthy After Stall"
+        );
+    }
+
+    // 3. Release the stalled path and confirm `folders` recovers without restart.
+    release1.send(()).unwrap();
+    assert!(core
+        .files
+        .path_lookup
+        .wait_until_clear(&stalled_dir, Duration::from_secs(5)));
+    core.files
+        .path_lookup
+        .set_timeout(crate::files::path_lookup::PATH_LOOKUP_DEADLINE);
+    adapter
+        .request(ClientMessage::Action(Box::new(ActionRequest::Folders {
+            id: 5,
+            path: Some(stalled_dir.to_string_lossy().into_owned()),
+        })))
+        .await
+        .unwrap();
+    let reply5 = tokio::time::timeout(Duration::from_secs(5), next_reply(&mut adapter))
+        .await
+        .expect("folders on previously stalled path must recover");
+    assert_eq!(reply5["type"], "result");
+    assert_eq!(reply5["id"], 5);
+    assert_eq!(
+        reply5["result"]["folders"],
+        serde_json::json!(["inside-stalled"])
+    );
+
+    // 4. Actual Resume action on a fresh stalled path with the VERY FIRST probe held
+    //    must fail at its lookup deadline and let the next FIFO action run.
+    let stalled_resume_dir = temp.path().join("stalled-resume-dir");
+    std::fs::create_dir_all(&stalled_resume_dir).unwrap();
+    {
+        let conn = core.db.get().unwrap();
+        let mut row = crate::test_support::test_session_row(
+            "s-resume-stalled-1507",
+            crate::model::SessionStatus::Stopped,
+        );
+        row.role_id = Some("r-pi-1507".into());
+        row.cwd = Some(stalled_resume_dir.to_string_lossy().into_owned());
+        crate::test_support::insert_session_row(&conn, &row).unwrap();
+    }
+    core.files
+        .path_lookup
+        .set_timeout(Duration::from_millis(150));
+    let (resume_entered, resume_release) = core.files.path_lookup.hold_path(&stalled_resume_dir);
+    adapter
+        .request(ClientMessage::Action(Box::new(ActionRequest::Resume {
+            id: 6,
+            session: "s-resume-stalled-1507".into(),
+            cols: 80,
+            rows: 24,
+        })))
+        .await
+        .unwrap();
+    adapter
+        .request(ClientMessage::Action(Box::new(ActionRequest::Rename {
+            id: 7,
+            target: ActionTarget {
+                kind: ActionKind::Project,
+                id: healthy_project_id.clone(),
+            },
+            name: "Healthy After Stalled Resume".into(),
+        })))
+        .await
+        .unwrap();
+
+    let reply6 = tokio::time::timeout(Duration::from_secs(5), next_reply(&mut adapter))
+        .await
+        .expect("stalled Resume action must fail at its lookup deadline");
+    assert_eq!(reply6["type"], "error");
+    assert_eq!(reply6["id"], 6);
+    assert_eq!(reply6["message"], "The folder on the host is unavailable.");
+    resume_entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Resume must hit bounded lookup at its very first filesystem probe");
+
+    let reply7 = tokio::time::timeout(Duration::from_secs(5), next_reply(&mut adapter))
+        .await
+        .expect("next action after stalled Resume must run in FIFO order");
+    assert_eq!(reply7["type"], "result");
+    assert_eq!(reply7["id"], 7);
+    {
+        let conn = core.db.get().unwrap();
+        assert_eq!(
+            crate::repo::project::get(&conn, &healthy_project_id)
+                .unwrap()
+                .unwrap()
+                .name,
+            "Healthy After Stalled Resume"
+        );
+    }
+    resume_release.send(()).unwrap();
+    assert!(core
+        .files
+        .path_lookup
+        .wait_until_clear(&stalled_resume_dir, Duration::from_secs(5)));
+}
+
+#[tokio::test]
+async fn remote_overview_auto_base_timeout_degrades_checkout_to_none_while_no_base_stays_git_1507()
+{
+    let temp = tempfile::tempdir().unwrap();
+    let main_repo = temp.path().join("main-repo");
+    let orphan_repo = temp.path().join("orphan-repo");
+    init_git_repo(&main_repo);
+    init_git_repo(&orphan_repo);
+
+    // Linked worktree with a real auto-base (`main`).
+    let feat_wt = main_repo.join(".worktrees/feat-ab");
+    assert!(std::process::Command::new("git")
+        .args([
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/ab",
+            ".worktrees/feat-ab"
+        ])
+        .current_dir(&main_repo)
+        .status()
+        .unwrap()
+        .success());
+    // Linked worktree on an unrelated branch with no default base (`main` deleted).
+    assert!(std::process::Command::new("git")
+        .args(["branch", "-m", "main", "sole"])
+        .current_dir(&orphan_repo)
+        .status()
+        .unwrap()
+        .success());
+    let orphan_wt = orphan_repo.join(".worktrees/orphan-wt");
+    assert!(std::process::Command::new("git")
+        .args([
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "side",
+            ".worktrees/orphan-wt",
+        ])
+        .current_dir(&orphan_repo)
+        .status()
+        .unwrap()
+        .success());
+
+    let core = Arc::new(crate::test_support::test_core_in(temp.path().into()));
+    {
+        let conn = core.db.get().unwrap();
+        let p_orphan =
+            crate::repo::project::create(&conn, "Orphan", orphan_repo.to_str().unwrap()).unwrap();
+        let p_main =
+            crate::repo::project::create(&conn, "Main", main_repo.to_str().unwrap()).unwrap();
+        let n_orphan = crate::repo::node::ensure_project_node(&conn, &p_orphan.id).unwrap();
+        let n_main = crate::repo::node::ensure_project_node(&conn, &p_main.id).unwrap();
+        for (sid, parent, pid, cwd) in [
+            (
+                "s-orphan-wt",
+                n_orphan.id.as_str(),
+                p_orphan.id.as_str(),
+                orphan_wt.to_str().unwrap(),
+            ),
+            (
+                "s-feat-ab",
+                n_main.id.as_str(),
+                p_main.id.as_str(),
+                feat_wt.to_str().unwrap(),
+            ),
+        ] {
+            let mut row =
+                crate::test_support::test_session_row(sid, crate::model::SessionStatus::Stopped);
+            row.project_id = Some(pid.into());
+            row.cwd = Some(cwd.into());
+            crate::test_support::insert_session_row(&conn, &row).unwrap();
+            crate::repo::node::create_tab(
+                &conn,
+                Some(parent),
+                sid,
+                0,
+                &serde_json::json!({ "preset": "single", "slots": [sid], "sizes": {} }).to_string(),
+            )
+            .unwrap();
+        }
+    }
+
+    // Keep the full per-path deadline for `orphan_wt` and `feat_wt`'s
+    // `worktree_checkout` (1st lookup on `feat_wt`), then shrink it inside
+    // `feat_wt`'s checkout hook so ONLY `worktree_auto_base` (2nd lookup on
+    // `feat_wt`) hits a short timeout.
+    let feat_top = runner_core::app_paths::normalize_checkout_path(&feat_wt);
+    let pl = core.files.path_lookup.clone();
+    core.files.path_lookup.add_hook(&feat_wt, move || {
+        pl.set_timeout(Duration::from_millis(120));
+    });
+    let (ab_entered, ab_release) = core.files.path_lookup.hold_path(&feat_top);
+
+    let backend = Arc::new(super::core::DaemonCore(Arc::downgrade(&core)));
+    let mut adapter = Adapter::new(backend, 1510, String::new()).unwrap();
+    adapter
+        .request(serde_json::from_str::<ClientMessage>(r#"{"id":1,"type":"overview"}"#).unwrap())
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), next_reply(&mut adapter))
+        .await
+        .expect("overview returns with auto-base timeout degraded to None");
+    assert_eq!(reply["type"], "result");
+    assert!(
+        reply["result"]["sessions"]["s-feat-ab"]["checkout"].is_null(),
+        "timed-out auto-base must degrade checkout to None: {reply}"
+    );
+    assert_eq!(
+        reply["result"]["sessions"]["s-orphan-wt"]["checkout"]["status"], "git",
+        "ordinary no-base linked worktree must stay git: {reply}"
+    );
+    assert!(
+        reply["result"]["sessions"]["s-orphan-wt"]["checkout"]["autoBase"].is_null(),
+        "ordinary no-base linked worktree must preserve absent autoBase: {reply}"
+    );
+    ab_entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("auto-base stage was the lookup held");
+
+    // Release and confirm recovery restores checkout + autoBase.
+    ab_release.send(()).unwrap();
+    assert!(core
+        .files
+        .path_lookup
+        .wait_until_clear(&feat_top, Duration::from_secs(5)));
+    core.files
+        .path_lookup
+        .set_timeout(crate::files::path_lookup::PATH_LOOKUP_DEADLINE);
+    core.files
+        .set_overview_deadline(super::core::OVERVIEW_DEADLINE);
+    adapter
+        .request(serde_json::from_str::<ClientMessage>(r#"{"id":2,"type":"overview"}"#).unwrap())
+        .await
+        .unwrap();
+    let recovered = tokio::time::timeout(Duration::from_secs(5), next_reply(&mut adapter))
+        .await
+        .expect("recovered overview");
+    assert_eq!(
+        recovered["result"]["sessions"]["s-feat-ab"]["checkout"]["status"], "git",
+        "{recovered}"
+    );
+    assert_eq!(
+        recovered["result"]["sessions"]["s-feat-ab"]["checkout"]["autoBase"], "main",
+        "{recovered}"
+    );
+}
+
+#[tokio::test]
+async fn create_project_bounds_trimmed_metadata_once_and_lets_next_action_run_1507() {
+    let temp = tempfile::tempdir().unwrap();
+    let stalled_dir = temp.path().join("stalled-create-project");
+    let healthy_dir = temp.path().join("healthy-create-project");
+    std::fs::create_dir_all(&stalled_dir).unwrap();
+    std::fs::create_dir_all(&healthy_dir).unwrap();
+
+    let core = Arc::new(crate::test_support::test_core_in(temp.path().into()));
+    core.files
+        .path_lookup
+        .set_timeout(Duration::from_millis(120));
+    let backend = Arc::new(super::core::DaemonCore(Arc::downgrade(&core)));
+    let mut adapter = Adapter::new(backend, 1511, String::new()).unwrap();
+
+    // 1. Stalled `CreateProject` with padded whitespace must enter PathLookupGate
+    //    ONCE on the trimmed path, fail at the lookup deadline without mutating
+    //    SQLite, and let the next FIFO healthy `CreateProject` succeed in order.
+    let (stalled_entered, stalled_release) = core.files.path_lookup.hold_path(&stalled_dir);
+    let spawns_before = core.files.path_lookup.spawn_count();
+    adapter
+        .request(ClientMessage::Action(Box::new(
+            ActionRequest::CreateProject {
+                id: 1,
+                name: "Stalled Project".into(),
+                path: format!("  {}  ", stalled_dir.display()),
+            },
+        )))
+        .await
+        .unwrap();
+    adapter
+        .request(ClientMessage::Action(Box::new(
+            ActionRequest::CreateProject {
+                id: 2,
+                name: "Healthy Project".into(),
+                path: format!("  {}  ", healthy_dir.display()),
+            },
+        )))
+        .await
+        .unwrap();
+
+    let reply1 = tokio::time::timeout(Duration::from_secs(5), next_reply(&mut adapter))
+        .await
+        .expect("stalled CreateProject must time out");
+    assert_eq!(reply1["type"], "error");
+    assert_eq!(reply1["id"], 1);
+    assert_eq!(reply1["message"], "The folder on the host is unavailable.");
+    stalled_entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("CreateProject entered PathLookupGate on trimmed stalled path");
+
+    let reply2 = tokio::time::timeout(Duration::from_secs(5), next_reply(&mut adapter))
+        .await
+        .expect("following healthy CreateProject must run in FIFO order");
+    assert_eq!(reply2["type"], "result");
+    assert_eq!(reply2["id"], 2);
+    let healthy_id = reply2["result"]["project"].as_str().unwrap().to_owned();
+    assert_eq!(
+        core.files.path_lookup.spawn_count(),
+        spawns_before + 2,
+        "each CreateProject must perform exactly one bounded metadata check"
+    );
+    {
+        let conn = core.db.get().unwrap();
+        let projects = crate::repo::project::list(&conn).unwrap();
+        assert_eq!(
+            projects.len(),
+            1,
+            "stalled CreateProject must not insert a row"
+        );
+        assert_eq!(projects[0].id, healthy_id);
+        assert_eq!(projects[0].cwd, healthy_dir.to_string_lossy());
+    }
+
+    stalled_release.send(()).unwrap();
+    assert!(core
+        .files
+        .path_lookup
+        .wait_until_clear(&stalled_dir, Duration::from_secs(5)));
+
+    // 2. On Unix, an execute-only (non-readable, 0o111) directory fails `read_dir`
+    //    but qualifies under `metadata().is_dir()` — proving CreateProject keeps
+    //    its original metadata check instead of adding `read_dir`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let exec_only = temp.path().join("exec-only-dir");
+        std::fs::create_dir_all(&exec_only).unwrap();
+        std::fs::set_permissions(&exec_only, std::fs::Permissions::from_mode(0o111)).unwrap();
+
+        core.files
+            .path_lookup
+            .set_timeout(crate::files::path_lookup::PATH_LOOKUP_DEADLINE);
+        adapter
+            .request(ClientMessage::Action(Box::new(
+                ActionRequest::CreateProject {
+                    id: 3,
+                    name: "Exec Only".into(),
+                    path: format!(" {} ", exec_only.display()),
+                },
+            )))
+            .await
+            .unwrap();
+        let reply3 = tokio::time::timeout(Duration::from_secs(5), next_reply(&mut adapter))
+            .await
+            .expect("exec-only CreateProject completes");
+        // Restore permissions so tempfile cleanup succeeds cleanly.
+        let _ = std::fs::set_permissions(&exec_only, std::fs::Permissions::from_mode(0o755));
+        assert_eq!(
+            reply3["type"], "result",
+            "CreateProject must preserve metadata().is_dir() semantics without read_dir: {reply3}"
+        );
+        assert_eq!(reply3["id"], 3);
+    }
 }
