@@ -46,6 +46,10 @@ impl UnifiedViewer {
     }
 
     pub(super) fn tab_shown(&mut self, cx: &mut Context<Self>) {
+        if self.narrow_rail_override {
+            self.narrow_rail_override = false;
+            self.notify_owner(cx);
+        }
         let active_key = self.tabs.active().map(|t| t.key.clone());
         if let Some(on_tab) = self.chrome.on_tab_activated.clone() {
             let key_clone = active_key.clone();
@@ -128,6 +132,23 @@ impl UnifiedViewer {
                 escape(window, cx);
             }
         }
+    }
+
+    pub(crate) fn contains_focus(&self, window: &Window, cx: &App) -> bool {
+        self.viewer_focus.contains_focused(window, cx)
+            || self.viewer_focus.is_focused(window)
+            || self
+                .active_diff_view()
+                .is_some_and(|v| v.read(cx).focus_handle().is_focused(window))
+            || self
+                .active_view()
+                .is_some_and(|v| v.read(cx).focus_handle().is_focused(window))
+            || self
+                .active_rendered()
+                .is_some_and(|v| v.read(cx).focus_handle().is_focused(window))
+            || self
+                .active_image_canvas()
+                .is_some_and(|v| v.read(cx).focus_handle().is_focused(window))
     }
 
     pub(crate) fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {

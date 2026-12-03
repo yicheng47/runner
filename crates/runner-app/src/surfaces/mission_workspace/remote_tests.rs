@@ -3974,3 +3974,148 @@ fn remote_add_role_submit_rejection_dismisses_if_mission_stopped_or_vanished_in_
         })
         .unwrap();
 }
+
+#[test]
+fn remote_mission_right_sidebar_shortcuts_return_focus_without_reborrowing_root() {
+    let (_temp, cx, window, _store, fake) = setup();
+    let ws = workspace(window, &cx);
+    fake.set_overview(overview_with_shells(&["shell-1"]));
+    cx.run_until_parked();
+
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1600.), px(900.)));
+    visual.update(|window, _| window.activate_window());
+
+    // 1. Remote member terminal focused: real NativeRoot action dispatch of ShowSessions twice
+    //    focuses the Sessions rail then returns focus to the remote member terminal without
+    //    re-entrantly borrowing NativeRoot; ToggleRightSidebar collapses and returns focus too.
+    window
+        .update(&mut visual, |_, window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.select_mission_session("member", window, cx);
+            })
+        })
+        .unwrap();
+    wait_remote_mission(&mut visual, "remote member terminal focused", |v| {
+        window
+            .read_with(v, |root, _| {
+                root.remote_client.remote_terminal_focus("member")
+            })
+            .unwrap()
+            .is_some_and(|focus| v.update(|w, _| focus.is_focused(w)))
+    });
+
+    visual.dispatch_action(crate::ShowSessions);
+    visual.run_until_parked();
+    assert!(visual.update(|w, cx| {
+        ws.read_with(cx, |ws, cx| {
+            ws.rail_is_open(cx)
+                && ws.rail_contains_focus(w, cx)
+                && ws.rail_surfaces.selection.selected()
+                    == Some(crate::surfaces::side_panel::PanelViewId::Sessions)
+        })
+    }));
+
+    visual.dispatch_action(crate::ShowSessions);
+    wait_remote_mission(
+        &mut visual,
+        "second ShowSessions returns focus to remote member terminal",
+        |v| {
+            ws.read_with(v, |ws, cx| ws.rail_is_open(cx))
+                && window
+                    .read_with(v, |root, _| {
+                        root.remote_client.remote_terminal_focus("member")
+                    })
+                    .unwrap()
+                    .is_some_and(|focus| v.update(|w, _| focus.is_focused(w)))
+        },
+    );
+
+    // ToggleRightSidebar collapses (keeping member focus), reopens focused, and collapses back to member.
+    visual.dispatch_action(crate::ToggleRightSidebar);
+    visual.run_until_parked();
+    assert!(!ws.read_with(&visual, |ws, cx| ws.rail_is_open(cx)));
+    visual.dispatch_action(crate::ToggleRightSidebar);
+    visual.run_until_parked();
+    assert!(visual.update(|w, cx| {
+        ws.read_with(cx, |ws, cx| {
+            ws.rail_is_open(cx) && ws.rail_contains_focus(w, cx)
+        })
+    }));
+    visual.dispatch_action(crate::ToggleRightSidebar);
+    wait_remote_mission(
+        &mut visual,
+        "ToggleRightSidebar collapse returns focus to remote member terminal",
+        |v| {
+            !ws.read_with(v, |ws, cx| ws.rail_is_open(cx))
+                && window
+                    .read_with(v, |root, _| {
+                        root.remote_client.remote_terminal_focus("member")
+                    })
+                    .unwrap()
+                    .is_some_and(|focus| v.update(|w, _| focus.is_focused(w)))
+        },
+    );
+
+    // 2. Remote drawer shell focused: ShowSessions twice opens & focuses Sessions then returns
+    //    focus to the remote drawer shell; ToggleRightSidebar collapses and returns focus too.
+    window
+        .update(&mut visual, |_, window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.layout.drawer.set_open(true);
+                ws.activate_terminal_drawer_shell("shell-1", window, cx);
+            })
+        })
+        .unwrap();
+    wait_remote_mission(&mut visual, "remote drawer shell-1 focused", |v| {
+        window
+            .read_with(v, |root, _| {
+                root.remote_client.remote_terminal_focus("shell-1")
+            })
+            .unwrap()
+            .is_some_and(|focus| v.update(|w, _| focus.is_focused(w)))
+    });
+
+    visual.dispatch_action(crate::ShowSessions);
+    visual.run_until_parked();
+    assert!(visual.update(|w, cx| {
+        ws.read_with(cx, |ws, cx| {
+            ws.rail_is_open(cx) && ws.rail_contains_focus(w, cx)
+        })
+    }));
+    visual.dispatch_action(crate::ShowSessions);
+    wait_remote_mission(
+        &mut visual,
+        "second ShowSessions returns focus to remote drawer shell-1",
+        |v| {
+            ws.read_with(v, |ws, cx| ws.rail_is_open(cx))
+                && window
+                    .read_with(v, |root, _| {
+                        root.remote_client.remote_terminal_focus("shell-1")
+                    })
+                    .unwrap()
+                    .is_some_and(|focus| v.update(|w, _| focus.is_focused(w)))
+        },
+    );
+
+    visual.dispatch_action(crate::ShowSessions);
+    visual.run_until_parked();
+    visual.dispatch_action(crate::ToggleRightSidebar);
+    wait_remote_mission(
+        &mut visual,
+        "ToggleRightSidebar collapse returns focus to remote drawer shell-1",
+        |v| {
+            !ws.read_with(v, |ws, cx| ws.rail_is_open(cx))
+                && window
+                    .read_with(v, |root, _| {
+                        root.remote_client.remote_terminal_focus("shell-1")
+                    })
+                    .unwrap()
+                    .is_some_and(|focus| v.update(|w, _| focus.is_focused(w)))
+        },
+    );
+
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}

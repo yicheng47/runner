@@ -87,7 +87,7 @@ https://github.com/user-attachments/assets/a45d2440-da17-4be4-8de5-0902f59eb1da
 - **远程控制** — 在侧边栏切换到另一台电脑，或从 iPhone 连接，操作实时终端、发起 chat 和 mission，随时回复 crew，连接采用端到端加密。由于中继服务器目前处于仅面向中国大陆的内测阶段，远程控制整体仍在内测中；海外用户的 Tailscale 支持正在开发中。[加入内测候补名单 →](https://runnersh.dev/zh-CN/beta/) · [远程访问指南 →](./docs/guide/guides/remote-access.md)
 - **真实终端** — 每个 agent 都在真实 PTY 里保留自己的 TUI，跑在 GPU 绘制的 `libghostty-vt` 网格上：鼠标上报、输入法（包括拼音）、文件路径粘贴和点击打开，每个 mission 下面还有一个终端抽屉。
 - **分栏与多窗口** — 标签页可以一直分栏到窗口放不下为止，拖动各栏重新排列，把标签页归进文件夹，用 `⇧⌘N` 或 `Ctrl+Shift+N` 打开更多窗口。
-- **在 agent 旁边看文件** — 侧面板的 Files 视图显示 agent 所在的 checkout 及其 git 状态，不离开 Runner 就能看清改了什么：代码带语法高亮，Markdown 直接渲染，`⇧⌘O` 按文件名查找，在终端里 `⌘`-点击文件路径即可在对应行打开。[文件指南 →](./docs/guide/zh-CN/guides/chats-and-windows.md#在侧面板中浏览文件)
+- **在 agent 旁边看文件** — 右侧边栏的 Files 视图显示 agent 所在的 checkout 及其 git 状态，不离开 Runner 就能看清改了什么：代码带语法高亮，Markdown 直接渲染，`⇧⌘O` 按文件名查找，在终端里 `⌘`-点击文件路径即可在对应行打开。[文件指南 →](./docs/guide/zh-CN/guides/chats-and-windows.md#在右侧边栏中浏览文件)
 - <a id="runner-cli"></a>**`runner` 命令行** — 你的 agent、脚本和终端都能通过 `runner` 命令发起 chat、启动 crew、跟踪 mission，应用关闭时也照样可用（支持 `--json` 输出）。Runner 会为检测到的 agent 安装 skill，让它们也能直接驱动 Runner。[CLI 指南 →](./docs/guide/guides/drive-runner-from-agents.md)
 - **Runner 关闭后 agent 照样工作** — 会话跑在 Runner 的后台服务 `runnerd` 里。退出应用或者应用崩溃，重新打开后会接回同一批正在运行的终端；停止的 agent 会在下次启动时各自接着原来的对话。
 - **在一个地方管理 MCP 服务与技能** — **Settings → MCP** 和 **Settings → Skills** 按 agent 列出它自己的配置，可以按 agent 单独关掉某一项，只改动你碰过的那一条。

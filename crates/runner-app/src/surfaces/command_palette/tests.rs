@@ -30,6 +30,7 @@ fn sample_item(
         shortcut: None,
         is_pill: false,
         is_checked: false,
+        extras: PaletteRowExtras::default(),
         destination: PaletteDestination::SettingsPage(SettingsPane::General),
         search_text: search_text.to_lowercase(),
         order,
@@ -141,6 +142,19 @@ fn root_items_for(
         update_visible,
         update_version: update_version.map(str::to_owned),
         remote_client: None,
+        right_sidebar: crate::surfaces::side_panel::RightSidebarAvailability {
+            toggle: settings.show_side_panel
+                && (active_scopes.mission || settings.files_view || settings.changes_view),
+            show_files: settings.show_side_panel && settings.files_view,
+            show_changes: settings.show_side_panel && settings.changes_view,
+            show_sessions: settings.show_side_panel && active_scopes.mission,
+            search_files: settings.show_side_panel && settings.files_view,
+        },
+        pin_state: Some(false),
+        shown_computer: "MacBook Pro".into(),
+        this_computer: "MacBook Pro".into(),
+        this_computer_glyph: "laptop.svg",
+        reconnect_computer: None,
     })
 }
 
@@ -338,12 +352,16 @@ fn root_catalog_lists_every_non_system_keymap_entry_with_live_rebound_shortcuts(
         Some("0.21.1"),
     );
 
-    // Every non-system, non-tab, non-palette keymap entry must be present at Root.
+    // Every non-system, non-tab, non-palette, local-available keymap entry must be present at Root.
     for entry in keymap::entries() {
         let excluded = keymap::is_tab_selection_entry(entry)
             || matches!(
                 entry.id,
-                "command-palette" | "commands" | "system-close-window"
+                "command-palette"
+                    | "commands"
+                    | "system-close-window"
+                    | "return-to-this-computer"
+                    | "reconnect-computer"
             );
         let found = items.iter().find(|item| item.id == entry.id);
         if excluded {
@@ -373,8 +391,8 @@ fn root_catalog_lists_every_non_system_keymap_entry_with_live_rebound_shortcuts(
     assert_eq!(zoom_in.shortcut, None);
     assert_eq!(zoom_in.context.as_deref(), Some("100%"));
 
-    // Verify all 40 max-visible entries on macOS (39 on Windows/Linux without window material).
-    let expected_count = if cfg!(target_os = "macos") { 40 } else { 39 };
+    // Verify all 46 max-visible local entries on macOS (45 on Windows/Linux without window material).
+    let expected_count = if cfg!(target_os = "macos") { 46 } else { 45 };
     assert_eq!(items.len(), expected_count);
 
     // Show update carries its version context.
@@ -382,7 +400,7 @@ fn root_catalog_lists_every_non_system_keymap_entry_with_live_rebound_shortcuts(
     assert_eq!(show_update.context.as_deref(), Some("0.21.1"));
 
     // Pill commands carry is_pill=true; Search carries live command-palette shortcut on macOS only.
-    for pill_id in ["search", "switch-theme", "settings"] {
+    for pill_id in ["search", "switch-computer", "switch-theme", "settings"] {
         let pill = items.iter().find(|item| item.id == pill_id).unwrap();
         assert!(pill.is_pill, "{pill_id}");
     }
@@ -396,6 +414,262 @@ fn root_catalog_lists_every_non_system_keymap_entry_with_live_rebound_shortcuts(
     } else {
         assert_eq!(search_pill.shortcut, None);
     }
+}
+
+#[test]
+fn right_sidebar_and_pin_commands_follow_availability_settings_and_capability() {
+    crate::i18n::testing::with_locale(crate::i18n::Locale::English, || {
+        let mut settings = AppSettings::default();
+        let make_root = |settings: &AppSettings,
+                         mission: bool,
+                         right_sidebar: crate::surfaces::side_panel::RightSidebarAvailability,
+                         pin_state: Option<bool>| {
+            root_command_items(&RootCatalogContext {
+                settings,
+                active_scopes: ActiveScopes {
+                    chat_split: false,
+                    mission,
+                    terminal: false,
+                },
+                active_variant: ThemeVariant::Carbon,
+                command_status: None,
+                update_visible: false,
+                update_version: None,
+                remote_client: None,
+                right_sidebar,
+                pin_state,
+                shown_computer: "MacBook Pro".into(),
+                this_computer: "MacBook Pro".into(),
+                this_computer_glyph: "laptop.svg",
+                reconnect_computer: None,
+            })
+        };
+
+        let full_chat = crate::surfaces::side_panel::RightSidebarAvailability {
+            toggle: true,
+            show_files: true,
+            show_changes: true,
+            show_sessions: false,
+            search_files: true,
+        };
+        let chat_items = make_root(&settings, false, full_chat, Some(false));
+        let right_chat = build_visible_palette(&chat_items, "right", &[]);
+        let right_chat_ids = flat_ids(&right_chat);
+        for id in [
+            "toggle-right-sidebar",
+            "show-files",
+            "show-changes",
+            "search-files",
+        ] {
+            assert!(
+                right_chat_ids.contains(&id),
+                "query `right` should list {id}: {right_chat_ids:?}"
+            );
+            let item = chat_items.iter().find(|item| item.id == id).unwrap();
+            assert!(item.shortcut.is_some(), "{id} should carry its shortcut");
+        }
+        assert!(
+            !chat_items.iter().any(|item| item.id == "show-sessions"),
+            "Show Sessions must be omitted outside missions"
+        );
+
+        let full_mission = crate::surfaces::side_panel::RightSidebarAvailability {
+            toggle: true,
+            show_files: true,
+            show_changes: true,
+            show_sessions: true,
+            search_files: true,
+        };
+        let mission_items = make_root(&settings, true, full_mission, Some(true));
+        let right_mission = build_visible_palette(&mission_items, "right", &[]);
+        assert!(flat_ids(&right_mission).contains(&"show-sessions"));
+
+        // Pin tab label/icon follow state, and None hides the command.
+        let pin_item = chat_items.iter().find(|item| item.id == "pin-tab").unwrap();
+        assert_eq!(pin_item.label, "Pin tab");
+        assert!(matches!(
+            &pin_item.leading,
+            PaletteLeading::Icon(icon) if icon.asset_path() == "pin.svg"
+        ));
+        let unpin_item = mission_items
+            .iter()
+            .find(|item| item.id == "pin-tab")
+            .unwrap();
+        assert_eq!(unpin_item.label, "Unpin tab");
+        assert!(matches!(
+            &unpin_item.leading,
+            PaletteLeading::Icon(icon) if icon.asset_path() == "pin-off.svg"
+        ));
+        let no_pin = make_root(&settings, false, full_chat, None);
+        assert!(!no_pin.iter().any(|item| item.id == "pin-tab"));
+
+        // Hiding when right sidebar is off in Settings or tools are unavailable.
+        settings.show_side_panel = false;
+        let off = make_root(
+            &settings,
+            true,
+            crate::surfaces::side_panel::RightSidebarAvailability::default(),
+            Some(false),
+        );
+        for id in [
+            "toggle-right-sidebar",
+            "show-files",
+            "show-changes",
+            "show-sessions",
+            "search-files",
+        ] {
+            assert!(!off.iter().any(|item| item.id == id), "{id} leaked");
+        }
+
+        // Only Sessions remaining in a mission when Files & Changes are off.
+        settings.show_side_panel = true;
+        let sessions_only = make_root(
+            &settings,
+            true,
+            crate::surfaces::side_panel::RightSidebarAvailability {
+                toggle: true,
+                show_files: false,
+                show_changes: false,
+                show_sessions: true,
+                search_files: false,
+            },
+            Some(false),
+        );
+        assert!(sessions_only
+            .iter()
+            .any(|item| item.id == "toggle-right-sidebar"));
+        assert!(sessions_only.iter().any(|item| item.id == "show-sessions"));
+        assert!(!sessions_only.iter().any(|item| item.id == "show-files"));
+        assert!(!sessions_only.iter().any(|item| item.id == "show-changes"));
+        assert!(!sessions_only.iter().any(|item| item.id == "search-files"));
+    });
+}
+
+#[test]
+fn switch_computer_catalog_orders_computers_marks_status_and_handles_signed_out() {
+    crate::i18n::testing::with_locale(crate::i18n::Locale::English, || {
+        use crate::surfaces::remote_client::SwitchComputerEntry;
+        use runner_core::remote::Computer;
+
+        let self_entry = SwitchComputerEntry {
+            computer: Computer {
+                id: "self".into(),
+                name: "Jason's MacBook Pro".into(),
+                is_self: true,
+                online: true,
+                ..Default::default()
+            },
+            current: false,
+            detail: "This computer".into(),
+            offline: false,
+            unpaired: false,
+            attention: false,
+            glyph: "laptop.svg",
+        };
+        let studio = SwitchComputerEntry {
+            computer: Computer {
+                id: "studio".into(),
+                name: "Mac Studio".into(),
+                online: true,
+                paired: true,
+                ..Default::default()
+            },
+            current: true,
+            detail: "Online · 42 ms · relay".into(),
+            offline: false,
+            unpaired: false,
+            attention: false,
+            glyph: "monitor.svg",
+        };
+        let linux_box = SwitchComputerEntry {
+            computer: Computer {
+                id: "linux".into(),
+                name: "Linux Box".into(),
+                online: false,
+                paired: true,
+                ..Default::default()
+            },
+            current: false,
+            detail: "Offline · seen 2 h ago".into(),
+            offline: true,
+            unpaired: false,
+            attention: false,
+            glyph: "server.svg",
+        };
+        let win_pc = SwitchComputerEntry {
+            computer: Computer {
+                id: "win".into(),
+                name: "Windows PC".into(),
+                online: true,
+                paired: false,
+                ..Default::default()
+            },
+            current: false,
+            detail: "Online · Not paired".into(),
+            offline: false,
+            unpaired: true,
+            attention: true,
+            glyph: "monitor.svg",
+        };
+
+        let items = switch_computer_items(true, &[self_entry.clone(), studio, linux_box, win_pc]);
+        assert_eq!(items.len(), 5);
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| (item.group, item.label.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (PaletteGroup::Computers, "Jason's MacBook Pro"),
+                (PaletteGroup::Computers, "Mac Studio"),
+                (PaletteGroup::Computers, "Linux Box"),
+                (PaletteGroup::Computers, "Windows PC"),
+                (
+                    PaletteGroup::SwitchComputerSettings,
+                    "Remote access settings"
+                ),
+            ]
+        );
+        assert!(matches!(
+            items[0].leading,
+            PaletteLeading::AccentIcon("laptop.svg")
+        ));
+        assert_eq!(items[0].context.as_deref(), Some("This computer"));
+        assert!(!items[0].is_checked);
+        assert!(items[0].extras.active_hint.is_some());
+
+        assert!(items[1].is_checked);
+        assert_eq!(items[1].context.as_deref(), Some("Online · 42 ms · relay"));
+        assert!(!items[1].extras.dimmed);
+        assert!(!items[1].extras.is_locked);
+
+        assert!(items[2].extras.dimmed);
+        assert_eq!(items[2].context.as_deref(), Some("Offline · seen 2 h ago"));
+
+        assert!(items[3].extras.is_locked);
+        assert!(items[3].extras.has_attention);
+        assert_eq!(items[3].context.as_deref(), Some("Online · Not paired"));
+
+        assert_eq!(
+            items[4].destination,
+            PaletteDestination::OpenThisComputerSettings(SettingsPane::Remote)
+        );
+        assert_eq!(items[4].extras.active_hint, None);
+
+        // Signed out: only this computer + Sign in to use other computers.
+        let mut local_only = self_entry;
+        local_only.current = true;
+        let signed_out = switch_computer_items(false, &[local_only]);
+        assert_eq!(signed_out.len(), 2);
+        assert_eq!(signed_out[0].group, PaletteGroup::Computers);
+        assert!(signed_out[0].is_checked);
+        assert_eq!(signed_out[1].group, PaletteGroup::Computers);
+        assert_eq!(signed_out[1].label, "Sign in to use other computers");
+        assert_eq!(
+            signed_out[1].destination,
+            PaletteDestination::OpenThisComputerSettings(SettingsPane::Account)
+        );
+    });
 }
 
 #[test]
@@ -416,6 +690,7 @@ fn root_catalog_gates_scoped_commands_by_captured_focus_context() {
         "toggle-terminal-drawer",
         "mission-tab-previous",
         "mission-tab-next",
+        "show-sessions",
         "find-in-terminal",
     ] {
         assert!(!none.iter().any(|item| item.id == scoped), "{scoped}");
@@ -455,6 +730,7 @@ fn root_catalog_gates_scoped_commands_by_captured_focus_context() {
         .any(|item| item.id == "toggle-terminal-drawer"));
     assert!(mission.iter().any(|item| item.id == "mission-tab-previous"));
     assert!(mission.iter().any(|item| item.id == "mission-tab-next"));
+    assert!(mission.iter().any(|item| item.id == "show-sessions"));
     assert!(!mission.iter().any(|item| item.id == "pane-previous"));
 
     let terminal = root_items_for(
@@ -864,7 +1140,7 @@ fn palette_switch_sidebar_view_is_translated_searchable_and_executes() {
         palette.update(cx, |palette, cx| {
             palette.open(window, cx);
             palette.query = "switch sidebar view".into();
-            palette.select(0, window, cx);
+            palette.select(0, false, window, cx);
         });
     });
     harness.visual.run_until_parked();
@@ -906,7 +1182,7 @@ fn palette_new_chat_starts_in_recents_with_no_project() {
                 palette.visible_palette(cx).get(0).unwrap().destination,
                 PaletteDestination::KeymapAction(KeymapCommand::NewTab)
             );
-            palette.select(0, window, cx);
+            palette.select(0, false, window, cx);
         });
     });
     harness.visual.run_until_parked();
@@ -1227,7 +1503,7 @@ fn settings_pill_opens_every_one_of_the_seventeen_settings_pages() {
             palette.update(cx, |palette, cx| {
                 palette.open(window, cx);
                 palette.push_scope(PaletteScope::Settings, window, cx);
-                palette.select(index, window, cx);
+                palette.select(index, false, window, cx);
             });
         });
         harness.visual.run_until_parked();
@@ -1257,7 +1533,7 @@ fn root_commands_update_zoom_terminal_font_size_and_appearance_settings() {
             palette.update(cx, |palette, cx| {
                 palette.open(window, cx);
                 palette.query = query.into();
-                palette.select(0, window, cx);
+                palette.select(0, false, window, cx);
             });
         });
         harness.visual.run_until_parked();
@@ -1378,7 +1654,7 @@ fn palette_dispatches_scoped_split_pane_actions_to_captured_focus() {
                 palette.visible_palette(cx).get(0).unwrap().id,
                 "split-pane-right"
             );
-            palette.select(0, window, cx);
+            palette.select(0, false, window, cx);
         });
     });
     visual.run_until_parked();
@@ -1413,7 +1689,7 @@ fn palette_dispatches_scoped_split_pane_actions_to_captured_focus() {
                 palette.visible_palette(cx).get(0).unwrap().id,
                 "pane-previous"
             );
-            palette.select(0, window, cx);
+            palette.select(0, false, window, cx);
         });
     });
     visual.run_until_parked();
@@ -1593,7 +1869,7 @@ fn switch_theme_apply_resolves_live_persisted_mode_after_interleaved_window_edit
         palette_b.update(cx, |palette, cx| {
             palette.open(window, cx);
             palette.query = "Switch to light mode".into();
-            palette.select(0, window, cx);
+            palette.select(0, false, window, cx);
         });
     });
     visual_b.run_until_parked();
@@ -1878,7 +2154,7 @@ mod remote_isolation_tests {
                         palette.visible_palette(cx).get(0).unwrap().id,
                         "new-terminal"
                     );
-                    palette.select(0, window, cx);
+                    palette.select(0, false, window, cx);
                 });
             });
             visual.run_until_parked();
@@ -2001,7 +2277,7 @@ mod remote_isolation_tests {
                     palette.open_search_direct(window, cx);
                     palette.query = "Remote mission".into();
                     assert_eq!(palette.visible_palette(cx).len(), 1);
-                    palette.select(0, window, cx);
+                    palette.select(0, false, window, cx);
                 });
                 match cancel {
                     "target" => {
@@ -2054,7 +2330,7 @@ mod remote_isolation_tests {
                 palette.push_scope(PaletteScope::Settings, window, cx);
                 palette.query = "Updates".into();
                 assert_eq!(palette.visible_palette(cx).len(), 1);
-                palette.select(0, window, cx);
+                palette.select(0, false, window, cx);
             });
             assert_eq!(shell.read(cx).route, AppRoute::Settings);
             assert_eq!(shell.read(cx).settings_page.pane, SettingsPane::Updates);
@@ -2087,7 +2363,7 @@ mod remote_isolation_tests {
                     .input
                     .update(cx, |input, cx| input.set_text("Remote session", cx));
                 assert_eq!(palette.visible_palette(cx).len(), 1);
-                palette.select(0, window, cx);
+                palette.select(0, false, window, cx);
             });
             clients.update(cx, |clients, cx| {
                 let overview = clients.overviews.get_mut("host").unwrap();
@@ -2173,7 +2449,7 @@ mod remote_isolation_tests {
                     .visible_palette(cx)
                     .position(|item| item.destination == PaletteDestination::InstallRunnerCommand)
                     .unwrap();
-                palette.select(index, window, cx);
+                palette.select(index, false, window, cx);
             });
         });
         visual.run_until_parked();
@@ -2313,7 +2589,7 @@ mod remote_isolation_tests {
             palette.update(cx, |palette, cx| {
                 palette.query = "Host A Chat".into();
                 assert_eq!(palette.visible_palette(cx).len(), 1);
-                palette.select(0, window, cx);
+                palette.select(0, false, window, cx);
             });
         });
         visual.run_until_parked();
@@ -2359,7 +2635,7 @@ mod remote_isolation_tests {
                 assert_ne!(visible.groups[0].group, PaletteGroup::Recents);
                 palette.query = "Host B Mission".into();
                 assert_eq!(palette.visible_palette(cx).len(), 1);
-                palette.select(0, window, cx);
+                palette.select(0, false, window, cx);
             });
         });
         visual.run_until_parked();
@@ -2407,7 +2683,7 @@ mod remote_isolation_tests {
                     palette.visible_palette(cx).get(0).unwrap().id,
                     "toggle-sidebar"
                 );
-                palette.select(0, window, cx);
+                palette.select(0, false, window, cx);
             });
         });
         visual.run_until_parked();
@@ -2492,5 +2768,382 @@ mod remote_isolation_tests {
                 palette.dismiss(window, cx);
             });
         });
+    }
+
+    #[test]
+    fn switch_computer_scope_switches_windows_handles_unpaired_offline_and_remote_computer_group() {
+        use runner_core::remote::Computer;
+
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        let (store, fake, clients) = fixture(&mut cx, temp.path());
+        enable_front_page(&fake);
+
+        let unpaired_online = Computer {
+            id: "unpaired-online".into(),
+            name: "Unpaired Online".into(),
+            online: true,
+            paired: false,
+            fingerprint: "unpaired-online-key".into(),
+            ..Default::default()
+        };
+        let unpaired_offline = Computer {
+            id: "unpaired-offline".into(),
+            name: "Unpaired Offline".into(),
+            online: false,
+            paired: false,
+            fingerprint: "unpaired-offline-key".into(),
+            ..Default::default()
+        };
+        let paired_offline = Computer {
+            id: "paired-offline".into(),
+            name: "Paired Offline".into(),
+            online: false,
+            paired: true,
+            fingerprint: "paired-offline-key".into(),
+            ..Default::default()
+        };
+        fake.add_computer(unpaired_online.clone());
+        fake.add_computer(unpaired_offline.clone());
+        fake.add_computer(paired_offline.clone());
+        clients.update(&mut cx, |clients, cx| {
+            clients.computers.push(unpaired_online.clone());
+            clients.computers.push(unpaired_offline.clone());
+            clients.computers.push(paired_offline.clone());
+            cx.notify();
+        });
+
+        let window = add_window(&mut cx, &store, temp.path(), "palette-switch-computer");
+        let palette = window
+            .read_with(&cx, |root, _| root.command_palette.clone())
+            .unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), &cx);
+
+        // 1. Works with the left sidebar collapsed; checked computer selected initially; Esc closes directly.
+        window
+            .update(&mut visual, |root, window, cx| {
+                root.set_sidebar_collapsed(true, false, cx);
+                root.show_command_palette_switch_computer(window, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                assert!(palette.open);
+                assert_eq!(palette.scope, PaletteScope::SwitchComputer);
+                assert!(palette.direct_entry);
+                let visible = palette.visible_palette(cx);
+                let active = visible.get(palette.active_index).unwrap();
+                assert!(active.is_checked);
+                assert_eq!(active.label, "Laptop");
+                palette.on_input_key_down(
+                    &gpui::KeyDownEvent {
+                        keystroke: gpui::Keystroke::parse("escape").unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    },
+                    window,
+                    cx,
+                );
+                assert!(!palette.open);
+            });
+        });
+
+        // 2. Opening from root via `Switch computer…`: local root has no COMPUTER group;
+        //    Esc pops back to Root, second Esc closes.
+        window
+            .update(&mut visual, |root, window, cx| {
+                root.show_command_palette_root(window, cx);
+            })
+            .unwrap();
+        visual.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                let visible = palette.visible_palette(cx);
+                assert!(!visible
+                    .groups
+                    .iter()
+                    .any(|group| group.group == PaletteGroup::Computer));
+                let idx = visible
+                    .position(|item| item.id == "switch-computer")
+                    .expect("Switch computer pill in root COMMANDS");
+                let switch_item = visible.get(idx).unwrap();
+                assert!(switch_item.is_pill);
+                assert_eq!(switch_item.context.as_deref(), Some("Laptop"));
+                palette.select(idx, false, window, cx);
+                assert!(palette.open);
+                assert_eq!(palette.scope, PaletteScope::SwitchComputer);
+                assert!(!palette.direct_entry);
+                palette.on_input_key_down(
+                    &gpui::KeyDownEvent {
+                        keystroke: gpui::Keystroke::parse("escape").unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    },
+                    window,
+                    cx,
+                );
+                assert!(palette.open);
+                assert_eq!(palette.scope, PaletteScope::Root);
+                palette.on_input_key_down(
+                    &gpui::KeyDownEvent {
+                        keystroke: gpui::Keystroke::parse("escape").unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    },
+                    window,
+                    cx,
+                );
+                assert!(!palette.open);
+            });
+        });
+
+        // 3. Return on paired remote computer switches this window; remote root shows COMPUTER group
+        //    with Return to this computer (and Reconnect ONLY while reconnecting/unreachable).
+        window
+            .update(&mut visual, |root, window, cx| {
+                root.show_command_palette_switch_computer(window, cx);
+            })
+            .unwrap();
+        visual.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                let idx = palette
+                    .visible_palette(cx)
+                    .position(|item| item.label == "Studio")
+                    .unwrap();
+                palette.select(idx, false, window, cx);
+            });
+        });
+        visual.run_until_parked();
+        window
+            .read_with(&visual, |root, _| {
+                assert!(root.remote_client.is_active());
+                assert_eq!(root.remote_client.workspace().unwrap().computer.id, "host");
+            })
+            .unwrap();
+
+        window
+            .update(&mut visual, |root, window, cx| {
+                root.show_command_palette_root(window, cx);
+            })
+            .unwrap();
+        visual.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                let visible = palette.visible_palette(cx);
+                let computer_group = visible
+                    .groups
+                    .iter()
+                    .find(|group| group.group == PaletteGroup::Computer)
+                    .expect("COMPUTER group in remote root palette");
+                assert_eq!(
+                    computer_group
+                        .items
+                        .iter()
+                        .map(|item| item.id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["return-to-this-computer"]
+                );
+                assert_eq!(computer_group.items[0].context.as_deref(), Some("Laptop"));
+                palette.dismiss(window, cx);
+            });
+        });
+
+        // Drop the connection to Unreachable and invalidate remote capabilities:
+        // Reconnect appears and works, AND Return to this computer still works while disconnected!
+        clients.update(&mut visual, |clients, cx| {
+            clients.connections.insert(
+                "host".into(),
+                crate::surfaces::remote_client::Connection::Unreachable,
+            );
+            clients.invalidate_capabilities("host");
+            cx.notify();
+        });
+        window
+            .update(&mut visual, |root, _, cx| root.sync_remote_state(cx))
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(&mut visual, |root, window, cx| {
+                root.show_command_palette_root(window, cx);
+            })
+            .unwrap();
+        visual.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                let visible = palette.visible_palette(cx);
+                let computer_group = visible
+                    .groups
+                    .iter()
+                    .find(|group| group.group == PaletteGroup::Computer)
+                    .unwrap();
+                assert_eq!(
+                    computer_group
+                        .items
+                        .iter()
+                        .map(|item| item.id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["return-to-this-computer", "reconnect-computer"]
+                );
+                assert_eq!(
+                    computer_group.items[1].context.as_deref(),
+                    Some("Studio is unreachable")
+                );
+                let reconnect_idx = visible
+                    .position(|item| item.id == "reconnect-computer")
+                    .unwrap();
+                palette.select(reconnect_idx, false, window, cx);
+            });
+        });
+        visual.run_until_parked();
+        assert!(matches!(
+            clients.read_with(&visual, |clients, _| clients
+                .connections
+                .get("host")
+                .copied()),
+            Some(
+                crate::surfaces::remote_client::Connection::Opening
+                    | crate::surfaces::remote_client::Connection::Connected
+            )
+        ));
+
+        // Return to this computer from disconnected remote window switches back to local.
+        window
+            .update(&mut visual, |root, window, cx| {
+                root.show_command_palette_root(window, cx);
+            })
+            .unwrap();
+        visual.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                let idx = palette
+                    .visible_palette(cx)
+                    .position(|item| item.id == "return-to-this-computer")
+                    .unwrap();
+                palette.select(idx, false, window, cx);
+            });
+        });
+        visual.run_until_parked();
+        window
+            .read_with(&visual, |root, _| assert!(root.remote_client.is_local()))
+            .unwrap();
+
+        // 4. Real Shift+Enter opens the paired online remote computer in a new window
+        //    showing that host, while keeping this window local.
+        let before_ids: std::collections::HashSet<_> = visual
+            .windows()
+            .into_iter()
+            .map(|handle| handle.window_id())
+            .collect();
+        window
+            .update(&mut visual, |root, window, cx| {
+                root.show_command_palette_switch_computer(window, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            palette.update(cx, |palette, cx| {
+                let idx = palette
+                    .visible_palette(cx)
+                    .position(|item| item.label == "Studio")
+                    .unwrap();
+                palette.active_index = idx;
+                cx.notify();
+            });
+        });
+        visual.run_until_parked();
+        visual.simulate_keystrokes("shift-enter");
+        visual.run_until_parked();
+        let new_windows: Vec<_> = visual
+            .windows()
+            .into_iter()
+            .filter(|handle| !before_ids.contains(&handle.window_id()))
+            .collect();
+        assert_eq!(new_windows.len(), 1);
+        let opened = new_windows[0]
+            .downcast::<crate::NativeRoot>()
+            .expect("new window is NativeRoot");
+        opened
+            .read_with(&visual, |root, _| {
+                assert!(root.remote_client.is_active());
+                assert_eq!(
+                    root.remote_client
+                        .workspace()
+                        .map(|ws| ws.computer.id.as_str()),
+                    Some("host")
+                );
+            })
+            .unwrap();
+        window
+            .read_with(&visual, |root, _| assert!(root.remote_client.is_local()))
+            .unwrap();
+
+        // 5. Unpaired online opens Pair dialog with PIN; unpaired offline and paired offline
+        //    (both Return and Shift+Enter) open the offline dialog without PIN and do not navigate.
+        window
+            .update(&mut visual, |root, window, cx| {
+                root.show_command_palette_switch_computer(window, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            palette.update(cx, |palette, cx| {
+                palette.active_index = palette
+                    .visible_palette(cx)
+                    .position(|item| item.label == "Unpaired Online")
+                    .unwrap();
+                cx.notify();
+            });
+        });
+        visual.run_until_parked();
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("COMPUTER_PAIR_DIALOG").is_some());
+        assert!(visual.debug_bounds("COMPUTER_PAIR_PIN").is_some());
+
+        for (label, keystroke) in [
+            ("Unpaired Offline", "enter"),
+            ("Paired Offline", "enter"),
+            ("Paired Offline", "shift-enter"),
+        ] {
+            let windows_count = visual.windows().len();
+            window
+                .update(&mut visual, |root, window, cx| {
+                    root.remote_client.ui.pair = None;
+                    root.show_command_palette_switch_computer(window, cx);
+                })
+                .unwrap();
+            visual.run_until_parked();
+            visual.update(|_, cx| {
+                palette.update(cx, |palette, cx| {
+                    palette.active_index = palette
+                        .visible_palette(cx)
+                        .position(|item| item.label == label)
+                        .unwrap();
+                    cx.notify();
+                });
+            });
+            visual.run_until_parked();
+            visual.simulate_keystrokes(keystroke);
+            visual.run_until_parked();
+            assert!(
+                visual.debug_bounds("COMPUTER_PAIR_DIALOG").is_some(),
+                "{label} ({keystroke}) should open the offline dialog"
+            );
+            assert!(
+                visual.debug_bounds("COMPUTER_PAIR_PIN").is_none(),
+                "{label} ({keystroke}) offline dialog should have no PIN input"
+            );
+            assert_eq!(
+                visual.windows().len(),
+                windows_count,
+                "{label} ({keystroke}) must not open a new window"
+            );
+            window
+                .read_with(&visual, |root, _| {
+                    assert!(
+                        root.remote_client.is_local(),
+                        "{label} ({keystroke}) must keep this window local"
+                    );
+                })
+                .unwrap();
+        }
     }
 }

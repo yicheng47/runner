@@ -18,9 +18,36 @@ use crate::*;
 pub(crate) use catalog::PaletteScope;
 use catalog::{
     build_visible_palette, local_search_items, remote_search_items, root_command_items,
-    settings_items, switch_theme_items, ActiveScopes, PaletteDestination, PaletteItem,
-    RootCatalogContext, VisiblePalette,
+    settings_items, switch_computer_items, switch_theme_items, ActiveScopes, PaletteDestination,
+    PaletteItem, RootCatalogContext, VisiblePalette,
 };
+
+#[derive(Clone, Debug)]
+pub(crate) struct PaletteShellContext {
+    pub(crate) right_sidebar: crate::surfaces::side_panel::RightSidebarAvailability,
+    pub(crate) pin_state: Option<bool>,
+    pub(crate) shown_computer: String,
+    pub(crate) this_computer: String,
+    pub(crate) this_computer_glyph: &'static str,
+    pub(crate) reconnect_computer: Option<String>,
+    pub(crate) signed_in: bool,
+    pub(crate) switch_computer_entries: Vec<crate::surfaces::remote_client::SwitchComputerEntry>,
+}
+
+impl Default for PaletteShellContext {
+    fn default() -> Self {
+        Self {
+            right_sidebar: Default::default(),
+            pin_state: None,
+            shown_computer: String::new(),
+            this_computer: String::new(),
+            this_computer_glyph: "laptop.svg",
+            reconnect_computer: None,
+            signed_in: false,
+            switch_computer_entries: Vec::new(),
+        }
+    }
+}
 
 fn visible_update_info(cx: &App) -> (bool, Option<String>) {
     cx.try_global::<GlobalUpdater>()
@@ -61,10 +88,22 @@ pub(crate) struct CommandPaletteState {
         Option<runner_core::companion::Overview>,
         crate::surfaces::front_page::FrontPageClient,
     )>,
+    shell_context: PaletteShellContext,
     _input_subscription: Subscription,
 }
 
 impl CommandPaletteState {
+    pub(crate) fn set_shell_context(
+        &mut self,
+        context: PaletteShellContext,
+        cx: &mut Context<Self>,
+    ) {
+        self.shell_context = context;
+        if self.open {
+            self.locale_changed(cx);
+        }
+    }
+
     pub(crate) fn set_remote_data(
         &mut self,
         data: Option<(
@@ -157,6 +196,7 @@ impl CommandPaletteState {
             input_sync_epoch: 0,
             previous_focus: None,
             remote_data: None,
+            shell_context: PaletteShellContext::default(),
             _input_subscription: input_subscription,
         }
     }
@@ -182,6 +222,16 @@ impl CommandPaletteState {
         self.open
     }
 
+    pub(crate) fn right_sidebar_availability(
+        &self,
+    ) -> crate::surfaces::side_panel::RightSidebarAvailability {
+        self.shell_context.right_sidebar
+    }
+
+    pub(crate) fn pin_state(&self) -> Option<bool> {
+        self.shell_context.pin_state
+    }
+
     #[cfg(test)]
     pub(crate) fn scope(&self) -> PaletteScope {
         self.scope
@@ -192,12 +242,46 @@ impl CommandPaletteState {
         self.items.iter().any(|item| item.id == id)
     }
 
+    #[cfg(test)]
+    pub(crate) fn item_label_for_test(&self, id: &str) -> Option<String> {
+        self.items
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.label.to_string())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn item_shortcut_for_test(&self, id: &str) -> Option<String> {
+        self.items
+            .iter()
+            .find(|item| item.id == id)
+            .and_then(|item| item.shortcut.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn query_for_test(&self) -> &str {
+        &self.query
+    }
+
+    #[cfg(test)]
+    pub(crate) fn input_focused_for_test(&self, window: &Window, cx: &App) -> bool {
+        self.input.read(cx).focus_handle().is_focused(window)
+    }
+
     pub(crate) fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_in(PaletteScope::Root, false, window, cx);
     }
 
     pub(crate) fn open_search_direct(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_in(PaletteScope::Search, true, window, cx);
+    }
+
+    pub(crate) fn open_switch_computer_direct(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_in(PaletteScope::SwitchComputer, true, window, cx);
     }
 
     fn resolved_persisted_theme(&self, window: &Window, cx: &App) -> ThemeVariant {
@@ -282,6 +366,14 @@ impl CommandPaletteState {
         if scope == PaletteScope::SwitchTheme {
             self.persisted_theme = self.resolved_persisted_theme(window, cx);
         }
+        if scope == PaletteScope::SwitchComputer && self.app_store.read(cx).remote_signed_in() {
+            let shell = self.shell.clone();
+            window.defer(cx, move |_, cx| {
+                let _ = shell.update(cx, |root, root_cx| {
+                    root.remote_client.refresh_computers(root_cx);
+                });
+            });
+        }
         self.scope = scope;
         self.direct_entry = false;
         self.query.clear();
@@ -327,13 +419,18 @@ impl CommandPaletteState {
     }
 
     fn initial_active_index(&self, cx: &App) -> usize {
-        if self.scope == PaletteScope::SwitchTheme {
-            let target = self.persisted_theme;
-            self.visible_palette(cx)
-                .position(|item| item.destination.theme_variant() == Some(target))
-                .unwrap_or(0)
-        } else {
-            0
+        match self.scope {
+            PaletteScope::SwitchTheme => {
+                let target = self.persisted_theme;
+                self.visible_palette(cx)
+                    .position(|item| item.destination.theme_variant() == Some(target))
+                    .unwrap_or(0)
+            }
+            PaletteScope::SwitchComputer => self
+                .visible_palette(cx)
+                .position(|item| item.is_checked)
+                .unwrap_or(0),
+            _ => 0,
         }
     }
 
@@ -359,6 +456,12 @@ impl CommandPaletteState {
                     update_visible,
                     update_version,
                     remote_client,
+                    right_sidebar: self.shell_context.right_sidebar,
+                    pin_state: self.shell_context.pin_state,
+                    shown_computer: self.shell_context.shown_computer.clone(),
+                    this_computer: self.shell_context.this_computer.clone(),
+                    this_computer_glyph: self.shell_context.this_computer_glyph,
+                    reconnect_computer: self.shell_context.reconnect_computer.clone(),
                 })
             }
             PaletteScope::Search => {
@@ -377,6 +480,10 @@ impl CommandPaletteState {
                     )
                 }
             }
+            PaletteScope::SwitchComputer => switch_computer_items(
+                self.shell_context.signed_in,
+                &self.shell_context.switch_computer_entries,
+            ),
             PaletteScope::SwitchTheme => switch_theme_items(
                 &store.settings,
                 self.persisted_theme,
@@ -472,7 +579,10 @@ impl CommandPaletteState {
     ) -> bool {
         if event.keystroke.key == "escape" {
             if self.scope == PaletteScope::Root
-                || (self.scope == PaletteScope::Search && self.direct_entry)
+                || (matches!(
+                    self.scope,
+                    PaletteScope::Search | PaletteScope::SwitchComputer
+                ) && self.direct_entry)
             {
                 self.dismiss(window, cx);
             } else {
@@ -518,7 +628,12 @@ impl CommandPaletteState {
                 true
             }
             "enter" => {
-                self.select(self.active_index, window, cx);
+                self.select(
+                    self.active_index,
+                    event.keystroke.modifiers.shift,
+                    window,
+                    cx,
+                );
                 true
             }
             _ => false,
@@ -553,6 +668,7 @@ impl CommandPaletteState {
                 "switch-theme"
             }
             PaletteDestination::SettingsPage(_) => "settings",
+            PaletteDestination::SelectComputer(_) => "switch-computer",
             _ => recent_key,
         };
         if key.is_empty() {
@@ -583,7 +699,13 @@ impl CommandPaletteState {
         });
     }
 
-    pub(super) fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn select(
+        &mut self,
+        index: usize,
+        new_window: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(item) = self.visible_palette(cx).get(index).cloned() else {
             return;
         };
@@ -642,13 +764,24 @@ impl CommandPaletteState {
             cx.notify();
             return;
         }
-        if let Some((_, client)) = &self.remote_data {
-            let current = self.shell.upgrade().is_some_and(|shell| {
-                shell.read(cx).front_page_client(cx).target == client.target && client.valid()
-            });
-            if !current {
-                cx.notify();
-                return;
+        let host_control = matches!(
+            destination,
+            PaletteDestination::SelectComputer(_)
+                | PaletteDestination::OpenThisComputerSettings(_)
+                | PaletteDestination::KeymapAction(
+                    catalog::KeymapCommand::ReturnToThisComputer
+                        | catalog::KeymapCommand::ReconnectComputer
+                )
+        );
+        if !host_control {
+            if let Some((_, client)) = &self.remote_data {
+                let current = self.shell.upgrade().is_some_and(|shell| {
+                    shell.read(cx).front_page_client(cx).target == client.target && client.valid()
+                });
+                if !current {
+                    cx.notify();
+                    return;
+                }
             }
         }
 
@@ -668,7 +801,8 @@ impl CommandPaletteState {
                         return;
                     }
                     let valid = shell.upgrade().is_some_and(|shell| {
-                        shell.read(cx).front_page_client(cx).target == expected && client.valid()
+                        shell.read(cx).front_page_client(cx).target == expected
+                            && (host_control || client.valid())
                     });
                     if valid {
                         Self::record_recent_in_store(
@@ -678,7 +812,23 @@ impl CommandPaletteState {
                             &recent_key,
                             cx,
                         );
-                        window.dispatch_action(command.boxed_action(), cx);
+                        match command {
+                            catalog::KeymapCommand::ReturnToThisComputer => {
+                                if let Some(shell) = shell.upgrade() {
+                                    shell.update(cx, |root, root_cx| {
+                                        root.return_to_this_computer(window, root_cx);
+                                    });
+                                }
+                            }
+                            catalog::KeymapCommand::ReconnectComputer => {
+                                if let Some(shell) = shell.upgrade() {
+                                    shell.update(cx, |root, root_cx| {
+                                        root.remote_client.reconnect_current(root_cx);
+                                    });
+                                }
+                            }
+                            _ => window.dispatch_action(command.boxed_action(), cx),
+                        }
                     }
                 });
             } else {
@@ -690,11 +840,37 @@ impl CommandPaletteState {
         }
 
         let recent_destination = destination.clone();
+        let defer_navigation = self.remote_data.is_some() || host_control;
         let navigate = move |shell: &mut NativeRoot,
                              window: &mut Window,
                              shell_cx: &mut Context<NativeRoot>| {
             match destination {
                 PaletteDestination::OpenScope(_) | PaletteDestination::KeymapAction(_) => true,
+                PaletteDestination::SelectComputer(computer_id) => {
+                    let (_, entries) = shell.remote_client.switch_computer_entries(shell_cx);
+                    if let Some(entry) = entries
+                        .into_iter()
+                        .find(|entry| entry.computer.id == computer_id)
+                    {
+                        if entry.offline {
+                            shell.remote_client.open_offline_computer(
+                                entry.computer,
+                                new_window,
+                                window,
+                                shell_cx,
+                            );
+                        } else {
+                            shell.choose_computer(entry.computer, new_window, window, shell_cx);
+                        }
+                    }
+                    true
+                }
+                PaletteDestination::OpenThisComputerSettings(pane) => {
+                    shell.remote_client.ui.picker_open = false;
+                    shell.enter_settings_pane(pane, window, shell_cx);
+                    shell_cx.notify();
+                    true
+                }
                 PaletteDestination::IncreaseTerminalFontSize => {
                     let next = shell
                         .settings(shell_cx)
@@ -837,12 +1013,12 @@ impl CommandPaletteState {
             }
         };
 
-        if let Some((_, client)) = &self.remote_data {
-            let client = client.clone();
+        if defer_navigation {
+            let client = self.remote_data.as_ref().map(|(_, client)| client.clone());
             let shell = self.shell.clone();
             let palette = cx.weak_entity();
             let app_store = self.app_store.clone();
-            // Remote navigation refreshes this palette entity.
+            // Remote navigation and host switching refresh or close this palette entity.
             window.defer(cx, move |window, cx| {
                 if !palette
                     .upgrade()
@@ -852,7 +1028,10 @@ impl CommandPaletteState {
                 }
                 let navigated = shell.upgrade().and_then(|shell| {
                     shell.update(cx, |shell, shell_cx| {
-                        if shell.front_page_client(shell_cx).target != expected || !client.valid() {
+                        if shell.front_page_client(shell_cx).target != expected
+                            || (!host_control
+                                && client.as_ref().is_some_and(|client| !client.valid()))
+                        {
                             return None;
                         }
                         Some(navigate(shell, window, shell_cx))

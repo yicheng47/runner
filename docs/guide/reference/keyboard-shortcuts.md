@@ -18,7 +18,6 @@ In macOS terminal panes, **Settings → Terminal → Option as Meta key** defaul
 | New mission: show the launcher page's crew step without creating a tab | ⇧⌘M | Ctrl+Shift+M |
 | Command palette (Search pill on macOS, root commands on Windows / Linux) | ⌘K | Ctrl+Shift+P |
 | Commands (open root command palette directly) | ⇧⌘P | — |
-| Search files by name in the right sidebar's folder | ⇧⌘O | Ctrl+Shift+O |
 | Toggle session or mission info popover | ⌘I | Ctrl+Shift+I |
 | Toggle left sidebar | ⌘S | Ctrl+B |
 | Switch left sidebar view (cycle enabled views, or return from Crews / Roles) | ⌘. | Ctrl+. |
@@ -27,10 +26,11 @@ In macOS terminal panes, **Settings → Terminal → Option as Meta key** defaul
 | Previous recently viewed page | ⇧⌘[ | Ctrl+Shift+[ |
 | Next recently viewed page | ⇧⌘] | Ctrl+Shift+] |
 | Select visible row 1–9 in the left sidebar | ⌘1–9 | Ctrl+1–9 |
+| Pin or unpin the current tab or mission | ⌥⌘P | Ctrl+Alt+P |
 
 **⌘.** / **Ctrl+.** cycles through the enabled views in the order configured in **Settings → Left sidebar**, expands a collapsed left sidebar, and returns from **Crews** or **Roles** to your last session view. Number shortcuts follow the visible tabs and missions from **PINNED** through the active view's sections—with a linked group's missions right after their chat, skipping collapsed headings and the missions of a collapsed group—and open a split tab on the pane that needs attention; while the left sidebar is on **Crews** or **Roles**, number shortcuts keep the last session view's order and show no pills. Hold the primary modifier to reveal each row's shortcut hint (⌘1–⌘9 or Ctrl+1–Ctrl+9) when the selection binding is enabled.
 
-Inside the command palette, **Backspace** on an empty query (or clicking **×** on the active pill) pops back to root commands. **Esc** dismisses the palette immediately when opened directly into **Search** via **⌘K** or the sidebar button; from a pill opened out of root commands, **Esc** reverts any live theme preview and returns to root commands, and a second **Esc** closes the palette.
+Inside the command palette, **Backspace** on an empty query (or clicking **×** on the active pill) pops back to root commands. **Esc** dismisses the palette immediately when opened directly into **Search** via **⌘K** or the left sidebar button, or into **Switch computer** via **⇧⌘H** / **Ctrl+Shift+H**; from a pill opened out of root commands, **Esc** reverts any live theme preview and returns to root commands, and a second **Esc** closes the palette.
 
 ## Panes and sessions
 
@@ -51,12 +51,24 @@ Inside the command palette, **Backspace** on an empty query (or clicking **×** 
 
 On Windows and Linux, **Ctrl+C** copies when terminal text is selected and clears the selection, so the next **Ctrl+C** reaches the terminal as an interrupt; without a selection it is an interrupt. **Ctrl+W**, **Ctrl+D**, **Ctrl+K**, **Ctrl+S** and **Ctrl+M** remain available to terminal programs: Runner uses **Ctrl+Shift+W** to close a pane or tab, **Ctrl+Shift+D** and **Alt+Shift+D** to split, **Ctrl+Shift+P** for the command palette and **Ctrl+B** for the left sidebar.
 
+## Right sidebar
+
+| Action | macOS | Windows / Linux |
+| --- | --- | --- |
+| Toggle right sidebar | ⌘/ | Ctrl+/ |
+| Show Files | ⇧⌘E | Ctrl+Shift+E |
+| Show Changes | ⇧⌘G | Ctrl+Shift+G |
+| Show Sessions (in a mission) | ⇧⌘S | Ctrl+Shift+S |
+| Search files by name in the right sidebar's folder | ⇧⌘O | Ctrl+Shift+O |
+
+**⌘/** / **Ctrl+/** opens a collapsed right sidebar on its last tool with focus, or collapses an open one (including a narrow window's overlay sheet) and returns focus to the pane. **⇧⌘E** / **Ctrl+Shift+E**, **⇧⌘G** / **Ctrl+Shift+G** and **⇧⌘S** / **Ctrl+Shift+S** open the right sidebar if collapsed, switch to that tool and focus it; pressing the same shortcut again while that tool has focus returns focus to the pane while keeping the right sidebar open. **Show Sessions** acts only in a mission. With **Show the right sidebar** off, a tool turned off in Settings, or **Changes** unavailable outside a Git repository, those shortcuts do nothing and their commands leave the command palette. While a terminal or file find bar has focus, **⇧⌘G** stays **Previous match**.
+
 ## Ctrl keys in terminals
 
 On Windows and Linux, **Settings → Keyboard shortcuts → Ctrl keys in terminals** decides which side gets a bare Ctrl key while a terminal has focus: a chat pane, terminal tab, mission slot, mission drawer or remote terminal.
 
 - **Runner first** (the default) keeps every Runner shortcut working, including in a focused terminal.
-- **Terminal first** sends a shortcut made of Ctrl and one key, without Shift or Alt, to the focused terminal instead. With the default keys this frees **Ctrl+N**, **Ctrl+B**, **Ctrl+.**, **Ctrl+[** / **Ctrl+]**, **Ctrl+1–9** and **Ctrl+,**; a shortcut you changed to a bare Ctrl key is freed too. Those rows show an **Outside terminals** tag, and the shortcuts still work everywhere else, such as from the left sidebar.
+- **Terminal first** sends a shortcut made of Ctrl and one key, without Shift or Alt, to the focused terminal instead. With the default keys this frees **Ctrl+N**, **Ctrl+B**, **Ctrl+.**, **Ctrl+/**, **Ctrl+[** / **Ctrl+]**, **Ctrl+1–9** and **Ctrl+,**; a shortcut you changed to a bare Ctrl key is freed too. Those rows show an **Outside terminals** tag, and the shortcuts still work everywhere else, such as from the left sidebar.
 
 With Terminal first, Ctrl+. sends a plain period in legacy terminal programs. Programs that enable Kitty keyboard disambiguation receive Ctrl+. as a distinct key.
 
@@ -126,6 +138,16 @@ These keys act only while the right sidebar's Changes view has focus and, except
 
 The dialog confirmation binding is fixed. In the launcher, ↑/↓ select rows (scrolling the list past six rows to keep the selection in view), Enter starts the selected row, 1–9 start the first nine ranked rows while search is empty, and Esc on the default page returns to the previous tab/view. In a split pane, Esc clears a non-empty search. On the launcher's crew step, ⇧Enter starts an Empty mission, and Esc leaves the step even during a search; Backspace leaves it when the field is empty. On its goal step, Enter starts the mission, ⇧Enter adds a line, and Esc returns to the crews. Digits type normally during a search. The command palette shortcut also works from the launcher's search field, unlike other text fields; closing the palette returns to the search.
 
+## Remote access
+
+| Action | macOS | Windows / Linux |
+| --- | --- | --- |
+| Switch computer | ⇧⌘H | Ctrl+Shift+H |
+| Return to this computer | Unassigned | Unassigned |
+| Reconnect | Unassigned | Unassigned |
+
+**⇧⌘H** / **Ctrl+Shift+H** opens the command palette directly in **Switch computer** (even with the left sidebar collapsed), where Return switches the current window and **⇧Return** (**Shift+Enter**) opens the chosen computer in a new window. **Return to this computer** and **Reconnect** have no default shortcut and can be bound in **Settings → Keyboard shortcuts** or run from the command palette's **COMPUTER** group in a remote window (**Reconnect** appears while the route is reconnecting or unreachable).
+
 ## Appearance and window controls
 
 | Action | macOS | Windows / Linux |
@@ -145,7 +167,7 @@ App zoom changes the application controls. Set terminal text size separately in 
 
 ## Customize
 
-**Settings → Keyboard shortcuts** groups shortcuts into **Navigation and creation**, **Panes and sessions**, **Missions**, **Terminal** and **Zoom and window**; search filters the rows within each section and hides a section with no match. Select an editable shortcut and press the new combination. Runner checks conflicts within overlapping contexts. Fixed window and system bindings cannot be reassigned; the tab-selection group can be unbound as a group. Use **Reset all to defaults** to restore the standard map.
+**Settings → Keyboard shortcuts** groups shortcuts into **Navigation and creation**, **Panes and sessions**, **Right sidebar**, **Missions**, **Terminal**, **Remote access** and **Zoom and window**; search filters the rows within each section and hides a section with no match. Select an editable shortcut and press the new combination. Runner checks conflicts within overlapping contexts. Fixed window and system bindings cannot be reassigned; the tab-selection group can be unbound as a group. Use **Reset all to defaults** to restore the standard map.
 
 These tables follow Runner's shared keymap and its Windows/Linux Ctrl defaults. Agent commands such as slash commands and terminal editing keys belong to the agent itself.
 

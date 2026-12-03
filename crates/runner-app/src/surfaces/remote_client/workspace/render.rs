@@ -541,15 +541,7 @@ impl RemoteClient {
                                                 cx,
                                             );
                                         } else {
-                                            let clients = state(&root.app_store, cx);
-                                            clients.update(cx, |clients, cx| {
-                                                clients.connections.insert(
-                                                    computer.id.clone(),
-                                                    Connection::Opening,
-                                                );
-                                                clients.send(Command::Retry(computer.id.clone()));
-                                                cx.notify();
-                                            });
+                                            root.remote_client.reconnect_current(cx);
                                         }
                                     });
                                 }),

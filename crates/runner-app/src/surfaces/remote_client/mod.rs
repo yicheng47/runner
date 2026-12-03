@@ -15,11 +15,13 @@ mod workspace;
 
 use crate::*;
 use gpui::{svg, FontWeight};
-use model::{computer_rows, state, Access, Command, Connection};
+use model::{computer_rows, state, Access, Command};
 use runner_app::ui::ButtonVariant;
 use runner_core::remote::{Computer, DeviceKind, PairedDevice, RemoteStatus, RemoteTrust};
 
+pub(crate) use model::Connection;
 pub(crate) use pairing::PairDialog;
+pub(crate) use picker::SwitchComputerEntry;
 pub(crate) use usage::usage_snapshot;
 pub(crate) use workspace::{sidebar_nodes, Item as RemoteItem, RemoteWindow};
 

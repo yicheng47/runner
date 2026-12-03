@@ -1,4 +1,5 @@
 use super::*;
+use crate::surfaces::panes::start_surface_visible;
 
 impl NativeRoot {
     pub(crate) fn terminal_style(&self, cx: &App) -> crate::terminal::element::TerminalStyle {
@@ -427,6 +428,32 @@ impl NativeRoot {
         self.select_sidebar_shortcut(9, window, cx);
     }
 
+    pub(crate) fn palette_shell_context(
+        &self,
+        cx: &App,
+    ) -> crate::surfaces::command_palette::PaletteShellContext {
+        let (this_computer, this_computer_glyph) =
+            self.remote_client.this_computer_name_and_glyph(cx);
+        let (signed_in, switch_computer_entries) = self.remote_client.switch_computer_entries(cx);
+        crate::surfaces::command_palette::PaletteShellContext {
+            right_sidebar: self.right_sidebar_availability(cx),
+            pin_state: self.active_pin_state(cx),
+            shown_computer: self.remote_client.shown_computer_name(cx),
+            this_computer,
+            this_computer_glyph,
+            reconnect_computer: self.remote_client.reconnectable_computer_name(),
+            signed_in,
+            switch_computer_entries,
+        }
+    }
+
+    pub(crate) fn sync_palette_context(&self, cx: &mut App) {
+        let context = self.palette_shell_context(cx);
+        self.command_palette.update(cx, |palette, palette_cx| {
+            palette.set_shell_context(context, palette_cx);
+        });
+    }
+
     pub(crate) fn show_command_palette_search(
         &mut self,
         window: &mut Window,
@@ -437,6 +464,7 @@ impl NativeRoot {
         }
         self.remote_client
             .refresh_remote_palette(&self.command_palette, cx);
+        self.sync_palette_context(cx);
         self.command_palette.update(cx, |palette, palette_cx| {
             palette.open_search_direct(window, palette_cx)
         });
@@ -450,10 +478,275 @@ impl NativeRoot {
         if self.route == AppRoute::Settings {
             return;
         }
+        self.probe_active_changes_git(cx);
         self.remote_client
             .refresh_remote_palette(&self.command_palette, cx);
+        self.sync_palette_context(cx);
         self.command_palette
             .update(cx, |palette, palette_cx| palette.open(window, palette_cx));
+    }
+
+    fn probe_active_changes_git(&self, cx: &mut Context<Self>) {
+        if !self.settings(cx).show_side_panel || !self.settings(cx).changes_view {
+            return;
+        }
+        if let Some(workspace) = self.active_mission_workspace() {
+            let notify = Some(cx.entity_id());
+            workspace.update(cx, |ws, ws_cx| ws.probe_rail_changes_git(notify, ws_cx));
+            return;
+        }
+        if self.showing_chat_panel_route() {
+            if let Some(context) = self.active_chat_panel_context(cx) {
+                self.side_panel
+                    .files
+                    .probe_changes_git(&context, Some(cx.entity_id()), cx);
+            }
+        }
+    }
+
+    fn remote_mission_focus_handles(
+        &self,
+        workspace: &Entity<crate::surfaces::mission_workspace::MissionWorkspace>,
+        cx: &App,
+    ) -> crate::surfaces::mission_workspace::RemoteMissionFocusHandles {
+        if !self.remote_client.is_active() {
+            return Default::default();
+        }
+        let ws = workspace.read(cx);
+        let (session_id, drawer_id) = ws.active_remote_focus_ids();
+        let session = session_id.and_then(|id| self.remote_client.remote_terminal_focus(id));
+        let drawer = drawer_id.and_then(|id| self.remote_client.remote_terminal_focus(id));
+        crate::surfaces::mission_workspace::RemoteMissionFocusHandles { session, drawer }
+    }
+
+    pub(crate) fn active_mission_workspace(&self) -> Option<Entity<MissionWorkspace>> {
+        if self.route == AppRoute::Settings {
+            return None;
+        }
+        if let Some(workspace) = self.remote_client.remote_mission_workspace() {
+            return Some(workspace);
+        }
+        if self.remote_client.is_local() && matches!(self.route, AppRoute::Mission(_)) {
+            return Some(self.mission_workspace.clone());
+        }
+        None
+    }
+
+    pub(crate) fn showing_chat_panel_route(&self) -> bool {
+        if self.route == AppRoute::Settings {
+            return false;
+        }
+        if self.showing_archived_chat() {
+            return self.archived_chat_detail.is_some();
+        }
+        self.front_page_is_chat() && !start_surface_visible(self.front_page_layout())
+    }
+
+    pub(crate) fn right_sidebar_availability(
+        &self,
+        cx: &App,
+    ) -> crate::surfaces::side_panel::RightSidebarAvailability {
+        if let Some(workspace) = self.active_mission_workspace() {
+            return workspace.read(cx).rail_availability(cx);
+        }
+        if self.showing_chat_panel_route() {
+            return self.chat_right_sidebar_availability(cx);
+        }
+        Default::default()
+    }
+
+    pub(crate) fn active_pin_state(&self, cx: &App) -> Option<bool> {
+        if self.route == AppRoute::Settings {
+            return None;
+        }
+        if let Some(workspace) = self.active_mission_workspace() {
+            return workspace.read(cx).pin_state(cx);
+        }
+        if self.showing_archived_chat() || !self.front_page_is_chat() {
+            return None;
+        }
+        let layout = self.front_page_layout()?;
+        if start_surface_visible(Some(layout)) {
+            return None;
+        }
+        if !self.front_page_client(cx).supports(&["pin"]) {
+            return None;
+        }
+        self.front_page_sidebar()
+            .read(cx)
+            .tab_pinned(&layout.id, cx)
+    }
+
+    pub(super) fn pin_tab(
+        &mut self,
+        _: &crate::PinTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.route == AppRoute::Settings || self.command_palette.read(cx).is_open() {
+            return;
+        }
+        if let Some(workspace) = self.active_mission_workspace() {
+            workspace.update(cx, |workspace, cx| {
+                workspace.toggle_mission_pin_action(window, cx);
+            });
+            return;
+        }
+        let Some(pinned) = self.active_pin_state(cx) else {
+            return;
+        };
+        let Some(tab_id) = self.front_page_layout().map(|layout| layout.id.clone()) else {
+            return;
+        };
+        let sidebar = self.front_page_sidebar();
+        window.defer(cx, move |window, cx| {
+            sidebar.update(cx, |sidebar, sidebar_cx| {
+                sidebar.toggle_tab_pin(tab_id, pinned, window, sidebar_cx);
+            });
+        });
+    }
+
+    pub(super) fn toggle_right_sidebar(
+        &mut self,
+        _: &crate::ToggleRightSidebar,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.command_palette.read(cx).is_open() {
+            return;
+        }
+        if let Some(workspace) = self.active_mission_workspace() {
+            let remote_focus = self.remote_mission_focus_handles(&workspace, cx);
+            workspace.update(cx, |workspace, cx| {
+                workspace.toggle_right_sidebar(remote_focus, window, cx);
+            });
+            return;
+        }
+        if self.showing_chat_panel_route() {
+            self.toggle_chat_right_sidebar(window, cx);
+        }
+    }
+
+    pub(super) fn show_files(
+        &mut self,
+        _: &crate::ShowFiles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_right_sidebar_view(crate::surfaces::side_panel::PanelViewId::Files, window, cx);
+    }
+
+    pub(super) fn show_changes(
+        &mut self,
+        _: &crate::ShowChanges,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_right_sidebar_view(
+            crate::surfaces::side_panel::PanelViewId::Changes,
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn show_sessions(
+        &mut self,
+        _: &crate::ShowSessions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.command_palette.read(cx).is_open() {
+            return;
+        }
+        let Some(workspace) = self.active_mission_workspace() else {
+            return;
+        };
+        let remote_focus = self.remote_mission_focus_handles(&workspace, cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.show_right_sidebar_view(
+                crate::surfaces::side_panel::PanelViewId::Sessions,
+                remote_focus,
+                window,
+                cx,
+            );
+        });
+    }
+
+    fn show_right_sidebar_view(
+        &mut self,
+        view: crate::surfaces::side_panel::PanelViewId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.command_palette.read(cx).is_open() {
+            return;
+        }
+        if let Some(workspace) = self.active_mission_workspace() {
+            let remote_focus = self.remote_mission_focus_handles(&workspace, cx);
+            workspace.update(cx, |workspace, cx| {
+                workspace.show_right_sidebar_view(view, remote_focus, window, cx);
+            });
+            return;
+        }
+        if self.showing_chat_panel_route() {
+            self.show_chat_right_sidebar_view(view, window, cx);
+        }
+    }
+
+    pub(crate) fn show_command_palette_switch_computer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.route == AppRoute::Settings {
+            return;
+        }
+        self.remote_client.ui.picker_open = false;
+        if self.app_store.read(cx).remote_signed_in() {
+            self.remote_client.refresh_computers(cx);
+        }
+        self.remote_client
+            .refresh_remote_palette(&self.command_palette, cx);
+        self.sync_palette_context(cx);
+        self.command_palette.update(cx, |palette, palette_cx| {
+            palette.open_switch_computer_direct(window, palette_cx)
+        });
+    }
+
+    pub(super) fn switch_computer(
+        &mut self,
+        _: &crate::SwitchComputer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_command_palette_switch_computer(window, cx);
+    }
+
+    pub(super) fn return_to_this_computer_action(
+        &mut self,
+        _: &crate::ReturnToThisComputer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.route == AppRoute::Settings
+            || self.command_palette.read(cx).is_open()
+            || !self.remote_client.is_active()
+        {
+            return;
+        }
+        self.return_to_this_computer(window, cx);
+    }
+
+    pub(super) fn reconnect_computer_action(
+        &mut self,
+        _: &crate::ReconnectComputer,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.route == AppRoute::Settings || self.command_palette.read(cx).is_open() {
+            return;
+        }
+        self.remote_client.reconnect_current(cx);
     }
 
     pub(super) fn open_command_palette(

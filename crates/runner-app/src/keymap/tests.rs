@@ -4,6 +4,13 @@ fn combo_for(code: &str, shift: bool) -> KeyCombo {
     key_combo(code, true, false, false, shift, None, false)
 }
 
+fn default_of(entry: &KeymapEntry) -> &KeyCombo {
+    entry
+        .default
+        .as_ref()
+        .unwrap_or_else(|| panic!("{} has no default binding", entry.id))
+}
+
 #[test]
 fn find_in_terminal_follows_toggle_terminal_drawer_and_reaches_the_open_bar() {
     let ids = entries().iter().map(|entry| entry.id).collect::<Vec<_>>();
@@ -15,12 +22,15 @@ fn find_in_terminal_follows_toggle_terminal_drawer_and_reaches_the_open_bar() {
     let entry = entry("find-in-terminal").unwrap();
     assert_eq!(entry.scope, KeymapScope::Terminal);
     assert!(!entry.fixed);
-    assert_eq!(binding_strings(&entry.default), [platform_default("cmd-f")]);
+    assert_eq!(
+        binding_strings(default_of(entry)),
+        [platform_default("cmd-f")]
+    );
     #[cfg(target_os = "macos")]
-    assert_eq!(format_combo(&entry.default), "⌘F");
-    assert!(find_conflict(&entry.default, entry.id, &KeymapOverrides::new()).is_none());
+    assert_eq!(format_combo(default_of(entry)), "⌘F");
+    assert!(find_conflict(default_of(entry), entry.id, &KeymapOverrides::new()).is_none());
     let predicate =
-        gpui::KeyBindingContextPredicate::parse(binding_context(entry, &entry.default).unwrap())
+        gpui::KeyBindingContextPredicate::parse(binding_context(entry, default_of(entry)).unwrap())
             .unwrap();
     for (stack, reaches) in [
         (&["Root", "Terminal"][..], true),
@@ -42,55 +52,87 @@ fn find_in_terminal_follows_toggle_terminal_drawer_and_reaches_the_open_bar() {
 #[test]
 fn terminal_drawer_binding_is_only_available_in_missions() {
     let entry = entry("toggle-terminal-drawer").unwrap();
-    assert_eq!(binding_context(entry, &entry.default), Some("Mission"));
+    assert_eq!(binding_context(entry, default_of(entry)), Some("Mission"));
 }
 
 #[test]
 #[cfg(target_os = "macos")]
 fn registry_matches_the_shipped_defaults_and_fixed_entries() {
-    assert_eq!(entries().len(), 38);
+    assert_eq!(entries().len(), 46);
     assert_eq!(entries().iter().filter(|entry| entry.fixed).count(), 12);
-    assert_eq!(format_combo(&entry("commands").unwrap().default), "⇧⌘P");
+    assert_eq!(format_combo(default_of(entry("commands").unwrap())), "⇧⌘P");
     assert!(!entry("commands").unwrap().fixed);
     assert_eq!(
-        format_combo(&entry("toggle-session-info").unwrap().default),
+        format_combo(default_of(entry("toggle-session-info").unwrap())),
         "⌘I"
     );
     assert!(!entry("toggle-session-info").unwrap().fixed);
     assert!(entry("new-window").unwrap().fixed);
     assert!(entry("close-pane").unwrap().fixed);
     assert!(entry("system-close-window").unwrap().fixed);
-    assert_eq!(format_combo(&entry("close-pane").unwrap().default), "⌘W");
+    assert_eq!(format_combo(default_of(entry("close-pane").unwrap())), "⌘W");
     assert_eq!(
-        format_combo(&entry("system-close-window").unwrap().default),
+        format_combo(default_of(entry("system-close-window").unwrap())),
         "⇧⌘W"
     );
     assert!(entry("copy").is_none());
-    assert_eq!(format_combo(&entry("new-window").unwrap().default), "⇧⌘N");
     assert_eq!(
-        format_combo(&entry("page-previous").unwrap().default),
+        format_combo(default_of(entry("new-window").unwrap())),
+        "⇧⌘N"
+    );
+    assert_eq!(
+        format_combo(default_of(entry("page-previous").unwrap())),
         "⇧⌘["
     );
-    assert_eq!(format_combo(&entry("zoom-in").unwrap().default), "⌘+");
-    assert_eq!(format_combo(&entry("stop-session").unwrap().default), "⇧⌘X");
+    assert_eq!(format_combo(default_of(entry("zoom-in").unwrap())), "⌘+");
     assert_eq!(
-        format_combo(&entry("resume-session").unwrap().default),
+        format_combo(default_of(entry("stop-session").unwrap())),
+        "⇧⌘X"
+    );
+    assert_eq!(
+        format_combo(default_of(entry("resume-session").unwrap())),
         "⇧⌘R"
     );
     assert_eq!(
-        format_combo(&entry("split-pane-right").unwrap().default),
+        format_combo(default_of(entry("split-pane-right").unwrap())),
         "⌘D"
     );
     assert_eq!(
-        format_combo(&entry("split-pane-down").unwrap().default),
+        format_combo(default_of(entry("split-pane-down").unwrap())),
         "⇧⌘D"
     );
     assert_eq!(
-        format_combo(&entry("toggle-maximize-pane").unwrap().default),
+        format_combo(default_of(entry("toggle-maximize-pane").unwrap())),
         "⇧⌘↩"
     );
     assert!(!entry("toggle-maximize-pane").unwrap().fixed);
-    assert_eq!(format_combo(&entry("new-terminal").unwrap().default), "⌘T");
+    assert_eq!(
+        format_combo(default_of(entry("new-terminal").unwrap())),
+        "⌘T"
+    );
+    assert_eq!(format_combo(default_of(entry("pin-tab").unwrap())), "⌥⌘P");
+    assert_eq!(
+        format_combo(default_of(entry("toggle-right-sidebar").unwrap())),
+        "⌘/"
+    );
+    assert_eq!(
+        format_combo(default_of(entry("show-files").unwrap())),
+        "⇧⌘E"
+    );
+    assert_eq!(
+        format_combo(default_of(entry("show-changes").unwrap())),
+        "⇧⌘G"
+    );
+    assert_eq!(
+        format_combo(default_of(entry("show-sessions").unwrap())),
+        "⇧⌘S"
+    );
+    assert_eq!(
+        format_combo(default_of(entry("switch-computer").unwrap())),
+        "⇧⌘H"
+    );
+    assert_eq!(entry("return-to-this-computer").unwrap().default, None);
+    assert_eq!(entry("reconnect-computer").unwrap().default, None);
     assert_eq!(
         entry("pane-previous").unwrap().default,
         entry("mission-tab-previous").unwrap().default
@@ -112,16 +154,13 @@ fn tab_shortcuts_are_global_fixed_and_ignore_overrides() {
         assert_eq!(entry.scope, KeymapScope::Global);
         assert!(entry.fixed);
         assert_eq!(
-            binding_strings(&entry.default),
+            binding_strings(default_of(entry)),
             [platform_default(&format!("cmd-{index}"))]
         );
-        assert_eq!(binding_context(entry, &entry.default), None);
+        assert_eq!(binding_context(entry, default_of(entry)), None);
         let overrides =
             KeymapOverrides::from([(entry.id.to_owned(), Some(combo_for("KeyP", false)))]);
-        assert_eq!(
-            effective_binding(entry.id, &overrides),
-            Some(entry.default.clone())
-        );
+        assert_eq!(effective_binding(entry.id, &overrides), entry.default);
     }
 }
 
@@ -135,7 +174,7 @@ fn fixed_shortcuts_turn_off_but_stay_reserved() {
     assert!(is_overridden("close-pane", &overrides));
     assert_eq!(
         effective_binding("new-window", &overrides),
-        Some(entry("new-window").unwrap().default.clone())
+        entry("new-window").unwrap().default
     );
     assert!(!is_overridden("new-window", &overrides));
 
@@ -150,7 +189,7 @@ fn fixed_shortcuts_turn_off_but_stay_reserved() {
     assert!(tab_selection_entries().all(|entry| effective_binding(entry.id, &overrides).is_none()));
     assert!(is_overridden("select-tab-1", &overrides));
 
-    let tab_one = entry("select-tab-1").unwrap().default.clone();
+    let tab_one = default_of(entry("select-tab-1").unwrap()).clone();
     assert_eq!(
         find_conflict(&tab_one, "new-chat", &overrides).unwrap().id,
         "select-tab-1"
@@ -162,14 +201,14 @@ fn overrides_preserve_null_and_absent_as_different_states() {
     let mut overrides = KeymapOverrides::new();
     assert_eq!(
         effective_binding("command-palette", &overrides),
-        Some(entry("command-palette").unwrap().default.clone())
+        entry("command-palette").unwrap().default
     );
     overrides.insert("command-palette".into(), None);
     assert_eq!(effective_binding("command-palette", &overrides), None);
     overrides.insert("new-window".into(), Some(combo_for("KeyP", false)));
     assert_eq!(
         effective_binding("new-window", &overrides),
-        Some(entry("new-window").unwrap().default.clone())
+        entry("new-window").unwrap().default
     );
 }
 
@@ -203,10 +242,10 @@ fn conflicts_follow_scope_overlap_and_refuse_conflicting_restore() {
     overrides.insert("pane-previous".into(), Some(combo_for("KeyJ", false)));
     overrides.insert(
         "mission-tab-next".into(),
-        Some(entry("pane-previous").unwrap().default.clone()),
+        entry("pane-previous").unwrap().default.clone(),
     );
     assert!(find_conflict(
-        &entry("pane-previous").unwrap().default,
+        default_of(entry("pane-previous").unwrap()),
         "pane-previous",
         &overrides
     )
@@ -214,7 +253,7 @@ fn conflicts_follow_scope_overlap_and_refuse_conflicting_restore() {
 
     overrides.insert(
         "toggle-sidebar".into(),
-        Some(entry("pane-previous").unwrap().default.clone()),
+        entry("pane-previous").unwrap().default.clone(),
     );
     let conflict = clear_override("pane-previous", &mut overrides).unwrap_err();
     assert_eq!(conflict.id, "toggle-sidebar");
@@ -228,23 +267,23 @@ fn conflicts_include_system_owned_shortcuts_and_distinct_close_keys() {
         .iter()
         .find(|entry| entry.id == "system-toggle-fullscreen")
         .unwrap();
-    let conflict = find_conflict(&reserved.default, "new-chat", &overrides).unwrap();
+    let conflict = find_conflict(default_of(reserved), "new-chat", &overrides).unwrap();
     assert_eq!(conflict.id, "system-toggle-fullscreen");
     let copy = reserved_entries()
         .iter()
         .find(|entry| entry.id == "copy")
         .unwrap();
     assert_eq!(
-        find_conflict(&copy.default, "new-chat", &overrides)
+        find_conflict(default_of(copy), "new-chat", &overrides)
             .unwrap()
             .id,
         "copy"
     );
     for id in ["close-pane", "system-close-window"] {
         let close = entry(id).unwrap();
-        assert!(find_conflict(&close.default, id, &overrides).is_none());
+        assert!(find_conflict(default_of(close), id, &overrides).is_none());
         assert_eq!(
-            find_conflict(&close.default, "new-chat", &overrides)
+            find_conflict(default_of(close), "new-chat", &overrides)
                 .unwrap()
                 .id,
             id
@@ -309,7 +348,7 @@ fn create_bindings_are_global_rebindable_and_modal_keys_stay_out_of_settings() {
             assert_eq!(entry(id).unwrap().scope, KeymapScope::Global);
             assert!(!entry(id).unwrap().fixed);
             for combo in [
-                Some(entry(id).unwrap().default.clone()),
+                entry(id).unwrap().default.clone(),
                 Some(combo_for("KeyP", true)),
                 None,
             ] {
@@ -374,7 +413,7 @@ fn installed_close_keys_match_fixed_defaults_without_a_focus_context() {
             assert_eq!(bindings.len(), 1);
             assert!(bindings[0].predicate().is_none());
             let key = Keystroke::parse_with_os(
-                &binding_strings(&entry(id).unwrap().default)[0],
+                &binding_strings(default_of(entry(id).unwrap()))[0],
                 cx.platform_info().os,
             )
             .unwrap();
@@ -393,7 +432,7 @@ fn stop_and_resume_defaults_have_no_conflicts() {
     for id in ["stop-session", "resume-session"] {
         let entry = entry(id).unwrap();
         assert!(
-            find_conflict(&entry.default, id, &overrides).is_none(),
+            find_conflict(default_of(entry), id, &overrides).is_none(),
             "{id}"
         );
     }
@@ -439,7 +478,7 @@ fn capture_validity_and_formatting_match_the_react_contract() {
 
 #[test]
 fn shift_optional_matches_both_zoom_in_forms_only() {
-    let combo = entry("zoom-in").unwrap().default.clone();
+    let combo = default_of(entry("zoom-in").unwrap()).clone();
     #[cfg(target_os = "macos")]
     assert_eq!((combo.meta, combo.ctrl, combo.alt), (true, false, false));
     for shift in [false, true] {
@@ -474,7 +513,7 @@ fn shift_optional_matches_both_zoom_in_forms_only() {
 fn registry_defaults_compile_to_gpui_runtime_keystrokes() {
     type ExpectedBinding<'a> = (&'a str, &'a str, bool, bool, bool, bool);
     type ExpectedEntry<'a> = (&'a str, &'a [ExpectedBinding<'a>]);
-    let expected: [ExpectedEntry<'_>; 34] = [
+    let expected: [ExpectedEntry<'_>; 40] = [
         (
             "new-window",
             &[("shift-cmd-n", "n", true, false, false, true)],
@@ -531,6 +570,7 @@ fn registry_defaults_compile_to_gpui_runtime_keystrokes() {
         ("select-tab-7", &[("cmd-7", "7", true, false, false, false)]),
         ("select-tab-8", &[("cmd-8", "8", true, false, false, false)]),
         ("select-tab-9", &[("cmd-9", "9", true, false, false, false)]),
+        ("pin-tab", &[("alt-cmd-p", "p", true, false, true, false)]),
         (
             "pane-previous",
             &[("cmd-[", "[", true, false, false, false)],
@@ -562,6 +602,22 @@ fn registry_defaults_compile_to_gpui_runtime_keystrokes() {
             &[("shift-cmd-r", "r", true, false, false, true)],
         ),
         (
+            "toggle-right-sidebar",
+            &[("cmd-/", "/", true, false, false, false)],
+        ),
+        (
+            "show-files",
+            &[("shift-cmd-e", "e", true, false, false, true)],
+        ),
+        (
+            "show-changes",
+            &[("shift-cmd-g", "g", true, false, false, true)],
+        ),
+        (
+            "show-sessions",
+            &[("shift-cmd-s", "s", true, false, false, true)],
+        ),
+        (
             "mission-tab-previous",
             &[("cmd-[", "[", true, false, false, false)],
         ),
@@ -569,11 +625,15 @@ fn registry_defaults_compile_to_gpui_runtime_keystrokes() {
             "mission-tab-next",
             &[("cmd-]", "]", true, false, false, false)],
         ),
+        (
+            "switch-computer",
+            &[("shift-cmd-h", "h", true, false, false, true)],
+        ),
     ];
 
     for (id, bindings) in expected {
         assert_eq!(
-            binding_strings(&entry(id).unwrap().default),
+            binding_strings(default_of(entry(id).unwrap())),
             bindings
                 .iter()
                 .map(|(binding, ..)| (*binding).to_owned())
@@ -625,190 +685,272 @@ fn registry_defaults_compile_to_gpui_runtime_keystrokes() {
 #[test]
 #[cfg(target_os = "macos")]
 fn macos_registry_defaults_match_expected_combos() {
-    let expected = [
+    let expected: [(&str, Option<KeyCombo>); 54] = [
         (
             "new-window",
-            key_combo("KeyN", true, false, false, true, None, false),
+            Some(key_combo("KeyN", true, false, false, true, None, false)),
         ),
         (
             "new-chat",
-            key_combo("KeyN", true, false, false, false, None, false),
+            Some(key_combo("KeyN", true, false, false, false, None, false)),
         ),
         (
             "new-terminal",
-            key_combo("KeyT", true, false, false, false, None, false),
+            Some(key_combo("KeyT", true, false, false, false, None, false)),
         ),
         (
             "new-mission",
-            key_combo("KeyM", true, false, false, true, None, false),
+            Some(key_combo("KeyM", true, false, false, true, None, false)),
         ),
         (
             "command-palette",
-            key_combo("KeyK", true, false, false, false, None, false),
+            Some(key_combo("KeyK", true, false, false, false, None, false)),
         ),
         (
             "commands",
-            key_combo("KeyP", true, false, false, true, None, false),
-        ),
-        (
-            "search-files",
-            key_combo("KeyO", true, false, false, true, None, false),
+            Some(key_combo("KeyP", true, false, false, true, None, false)),
         ),
         (
             "toggle-session-info",
-            key_combo("KeyI", true, false, false, false, None, false),
+            Some(key_combo("KeyI", true, false, false, false, None, false)),
         ),
         (
             "toggle-sidebar",
-            key_combo("KeyS", true, false, false, false, None, false),
+            Some(key_combo("KeyS", true, false, false, false, None, false)),
         ),
         (
             "switch-sidebar-view",
-            key_combo("Period", true, false, false, false, None, false),
+            Some(key_combo("Period", true, false, false, false, None, false)),
         ),
         (
             "toggle-terminal-drawer",
-            key_combo("F12", false, false, true, false, None, false),
+            Some(key_combo("F12", false, false, true, false, None, false)),
         ),
         (
             "find-in-terminal",
-            key_combo("KeyF", true, false, false, false, None, false),
+            Some(key_combo("KeyF", true, false, false, false, None, false)),
         ),
         (
             "open-settings",
-            key_combo("Comma", true, false, false, false, None, false),
+            Some(key_combo("Comma", true, false, false, false, None, false)),
         ),
         (
             "page-previous",
-            key_combo("BracketLeft", true, false, false, true, None, false),
+            Some(key_combo(
+                "BracketLeft",
+                true,
+                false,
+                false,
+                true,
+                None,
+                false,
+            )),
         ),
         (
             "page-next",
-            key_combo("BracketRight", true, false, false, true, None, false),
+            Some(key_combo(
+                "BracketRight",
+                true,
+                false,
+                false,
+                true,
+                None,
+                false,
+            )),
         ),
         (
             "zoom-in",
-            key_combo("Equal", true, false, false, false, Some("+"), true),
+            Some(key_combo(
+                "Equal",
+                true,
+                false,
+                false,
+                false,
+                Some("+"),
+                true,
+            )),
         ),
         (
             "zoom-out",
-            key_combo("Minus", true, false, false, false, None, false),
+            Some(key_combo("Minus", true, false, false, false, None, false)),
         ),
         (
             "zoom-reset",
-            key_combo("Digit0", true, false, false, false, None, false),
+            Some(key_combo("Digit0", true, false, false, false, None, false)),
         ),
         (
             "select-tab-1",
-            key_combo("Digit1", true, false, false, false, None, false),
+            Some(key_combo("Digit1", true, false, false, false, None, false)),
         ),
         (
             "select-tab-2",
-            key_combo("Digit2", true, false, false, false, None, false),
+            Some(key_combo("Digit2", true, false, false, false, None, false)),
         ),
         (
             "select-tab-3",
-            key_combo("Digit3", true, false, false, false, None, false),
+            Some(key_combo("Digit3", true, false, false, false, None, false)),
         ),
         (
             "select-tab-4",
-            key_combo("Digit4", true, false, false, false, None, false),
+            Some(key_combo("Digit4", true, false, false, false, None, false)),
         ),
         (
             "select-tab-5",
-            key_combo("Digit5", true, false, false, false, None, false),
+            Some(key_combo("Digit5", true, false, false, false, None, false)),
         ),
         (
             "select-tab-6",
-            key_combo("Digit6", true, false, false, false, None, false),
+            Some(key_combo("Digit6", true, false, false, false, None, false)),
         ),
         (
             "select-tab-7",
-            key_combo("Digit7", true, false, false, false, None, false),
+            Some(key_combo("Digit7", true, false, false, false, None, false)),
         ),
         (
             "select-tab-8",
-            key_combo("Digit8", true, false, false, false, None, false),
+            Some(key_combo("Digit8", true, false, false, false, None, false)),
         ),
         (
             "select-tab-9",
-            key_combo("Digit9", true, false, false, false, None, false),
+            Some(key_combo("Digit9", true, false, false, false, None, false)),
+        ),
+        (
+            "pin-tab",
+            Some(key_combo("KeyP", true, false, true, false, None, false)),
         ),
         (
             "pane-previous",
-            key_combo("BracketLeft", true, false, false, false, None, false),
+            Some(key_combo(
+                "BracketLeft",
+                true,
+                false,
+                false,
+                false,
+                None,
+                false,
+            )),
         ),
         (
             "pane-next",
-            key_combo("BracketRight", true, false, false, false, None, false),
+            Some(key_combo(
+                "BracketRight",
+                true,
+                false,
+                false,
+                false,
+                None,
+                false,
+            )),
         ),
         (
             "split-pane-right",
-            key_combo("KeyD", true, false, false, false, None, false),
+            Some(key_combo("KeyD", true, false, false, false, None, false)),
         ),
         (
             "split-pane-down",
-            key_combo("KeyD", true, false, false, true, None, false),
+            Some(key_combo("KeyD", true, false, false, true, None, false)),
         ),
         (
             "toggle-maximize-pane",
-            key_combo("Enter", true, false, false, true, None, false),
+            Some(key_combo("Enter", true, false, false, true, None, false)),
         ),
         (
             "close-pane",
-            key_combo("KeyW", true, false, false, false, None, false),
+            Some(key_combo("KeyW", true, false, false, false, None, false)),
         ),
         (
             "system-close-window",
-            key_combo("KeyW", true, false, false, true, None, false),
+            Some(key_combo("KeyW", true, false, false, true, None, false)),
         ),
         (
             "stop-session",
-            key_combo("KeyX", true, false, false, true, None, false),
+            Some(key_combo("KeyX", true, false, false, true, None, false)),
         ),
         (
             "resume-session",
-            key_combo("KeyR", true, false, false, true, None, false),
+            Some(key_combo("KeyR", true, false, false, true, None, false)),
+        ),
+        (
+            "toggle-right-sidebar",
+            Some(key_combo("Slash", true, false, false, false, None, false)),
+        ),
+        (
+            "show-files",
+            Some(key_combo("KeyE", true, false, false, true, None, false)),
+        ),
+        (
+            "show-changes",
+            Some(key_combo("KeyG", true, false, false, true, None, false)),
+        ),
+        (
+            "show-sessions",
+            Some(key_combo("KeyS", true, false, false, true, None, false)),
+        ),
+        (
+            "search-files",
+            Some(key_combo("KeyO", true, false, false, true, None, false)),
         ),
         (
             "mission-tab-previous",
-            key_combo("BracketLeft", true, false, false, false, None, false),
+            Some(key_combo(
+                "BracketLeft",
+                true,
+                false,
+                false,
+                false,
+                None,
+                false,
+            )),
         ),
         (
             "mission-tab-next",
-            key_combo("BracketRight", true, false, false, false, None, false),
+            Some(key_combo(
+                "BracketRight",
+                true,
+                false,
+                false,
+                false,
+                None,
+                false,
+            )),
         ),
         (
+            "switch-computer",
+            Some(key_combo("KeyH", true, false, false, true, None, false)),
+        ),
+        ("return-to-this-computer", None),
+        ("reconnect-computer", None),
+        (
             "system-quit",
-            key_combo("KeyQ", true, false, false, false, None, false),
+            Some(key_combo("KeyQ", true, false, false, false, None, false)),
         ),
         (
             "system-quit-stop",
-            key_combo("KeyQ", true, false, true, false, None, false),
+            Some(key_combo("KeyQ", true, false, true, false, None, false)),
         ),
         (
             "system-hide",
-            key_combo("KeyH", true, false, false, false, None, false),
+            Some(key_combo("KeyH", true, false, false, false, None, false)),
         ),
         (
             "system-hide-others",
-            key_combo("KeyH", true, false, true, false, None, false),
+            Some(key_combo("KeyH", true, false, true, false, None, false)),
         ),
         (
             "system-minimize",
-            key_combo("KeyM", true, false, false, false, None, false),
+            Some(key_combo("KeyM", true, false, false, false, None, false)),
         ),
         (
             "system-toggle-fullscreen",
-            key_combo("KeyF", true, true, false, false, None, false),
+            Some(key_combo("KeyF", true, true, false, false, None, false)),
         ),
         (
             "copy",
-            key_combo("KeyC", true, false, false, false, None, false),
+            Some(key_combo("KeyC", true, false, false, false, None, false)),
         ),
         (
             "system-paste",
-            key_combo("KeyV", true, false, false, false, None, false),
+            Some(key_combo("KeyV", true, false, false, false, None, false)),
         ),
     ];
     let actual = entries()
@@ -836,6 +978,12 @@ fn windows_defaults_replace_command_with_control() {
         ("shift-cmd-d", "alt-shift-d"),
         ("cmd-k", "ctrl-shift-p"),
         ("cmd-s", "ctrl-b"),
+        ("alt-cmd-p", "alt-ctrl-p"),
+        ("cmd-/", "ctrl-/"),
+        ("shift-cmd-e", "shift-ctrl-e"),
+        ("shift-cmd-g", "shift-ctrl-g"),
+        ("shift-cmd-s", "shift-ctrl-s"),
+        ("shift-cmd-h", "shift-ctrl-h"),
         ("shift-cmd-k", "shift-ctrl-k"),
         ("shift-cmd-r", "shift-ctrl-r"),
         ("shift-cmd-x", "shift-ctrl-x"),
@@ -868,7 +1016,10 @@ fn windows_defaults_replace_command_with_control() {
         assert_eq!(platform_default(macos).as_bytes(), macos.as_bytes());
     }
     for entry in entries().iter().chain(reserved_entries()) {
-        for binding in binding_strings(&entry.default) {
+        let Some(default) = entry.default.as_ref() else {
+            continue;
+        };
+        for binding in binding_strings(default) {
             assert_ne!(windows_default(&binding), "ctrl-w", "{}", entry.id);
             let windows = Keystroke::parse_with_os(
                 &windows_default(&binding),
@@ -884,8 +1035,9 @@ fn windows_defaults_replace_command_with_control() {
                     entry.id
                 );
             }
-            // Ctrl+Alt is AltGr text input on Windows and many Linux layouts.
-            if entries().contains(entry) {
+            // Ctrl+Alt is AltGr text input on Windows and many Linux layouts;
+            // pin-tab (#1482) explicitly uses Ctrl+Alt+P and stays out of TextInput.
+            if entries().contains(entry) && entry.id != "pin-tab" {
                 assert!(
                     !(windows.modifiers.control && windows.modifiers.alt),
                     "{}",
@@ -912,13 +1064,14 @@ fn windows_defaults_have_no_unexpected_scope_collisions() {
                     | "system-minimize"
             )
         })
-        .map(|entry| {
-            let binding = windows_default(&binding_strings(&entry.default)[0]);
+        .filter_map(|entry| {
+            let default = entry.default.as_ref()?;
+            let binding = windows_default(&binding_strings(default)[0]);
             let keystroke =
                 Keystroke::parse_with_os(&binding, gpui::OperatingSystem::Windows).unwrap();
             let mut combo = combo_from_keystroke(&keystroke).unwrap();
-            combo.shift_optional = entry.default.shift_optional;
-            (entry, combo)
+            combo.shift_optional = default.shift_optional;
+            Some((entry, combo))
         })
         .collect::<Vec<_>>();
     for (index, (left, left_combo)) in defaults.iter().enumerate() {
@@ -955,7 +1108,7 @@ fn default_navigation_reaches_terminals_and_user_overrides_keep_their_modifiers(
     for id in ids {
         let entry = entry(id).unwrap();
         assert_eq!(
-            binding_context(entry, &entry.default),
+            binding_context(entry, default_of(entry)),
             Some(
                 if matches!(id, "new-chat" | "command-palette" | "commands") {
                     "!(TextInput && !LauncherSearch) && !Settings"
@@ -971,7 +1124,7 @@ fn default_navigation_reaches_terminals_and_user_overrides_keep_their_modifiers(
         assert_eq!(
             binding_context(entry, &user_combo),
             if cfg!(any(windows, target_os = "linux")) {
-                binding_context(entry, &entry.default)
+                binding_context(entry, default_of(entry))
             } else {
                 Some("!TextInput && !Settings && !Terminal")
             }
@@ -984,7 +1137,7 @@ fn default_navigation_reaches_terminals_and_user_overrides_keep_their_modifiers(
     }
     let palette = entry("command-palette").unwrap();
     let predicate = gpui::KeyBindingContextPredicate::parse(
-        binding_context(palette, &palette.default).unwrap(),
+        binding_context(palette, default_of(palette)).unwrap(),
     )
     .unwrap();
     for (stack, opens) in [
@@ -1005,7 +1158,6 @@ fn default_navigation_reaches_terminals_and_user_overrides_keep_their_modifiers(
 #[cfg(any(windows, target_os = "linux"))]
 fn windows_table_has_no_command_modifier_or_quit_binding() {
     for entry in entries().iter().chain(reserved_entries()) {
-        assert!(!entry.default.meta, "{}", entry.id);
         assert!(!matches!(
             entry.id,
             "system-quit"
@@ -1014,7 +1166,11 @@ fn windows_table_has_no_command_modifier_or_quit_binding() {
                 | "system-hide-others"
                 | "system-minimize"
         ));
-        for binding in binding_strings(&entry.default) {
+        let Some(default) = entry.default.as_ref() else {
+            continue;
+        };
+        assert!(!default.meta, "{}", entry.id);
+        for binding in binding_strings(default) {
             assert!(!binding.contains("cmd-"), "{}: {binding}", entry.id);
             assert!(
                 !Keystroke::parse_with_os(&binding, host_os())
@@ -1025,7 +1181,7 @@ fn windows_table_has_no_command_modifier_or_quit_binding() {
         }
         if entries().iter().any(|candidate| candidate.id == entry.id) {
             assert!(
-                find_conflict(&entry.default, entry.id, &KeymapOverrides::new()).is_none(),
+                find_conflict(default, entry.id, &KeymapOverrides::new()).is_none(),
                 "{}",
                 entry.id
             );
@@ -1041,6 +1197,12 @@ fn windows_table_has_no_command_modifier_or_quit_binding() {
         ("toggle-session-info", "Ctrl+Shift+I"),
         ("toggle-sidebar", "Ctrl+B"),
         ("switch-sidebar-view", "Ctrl+."),
+        ("pin-tab", "Ctrl+Alt+P"),
+        ("toggle-right-sidebar", "Ctrl+/"),
+        ("show-files", "Ctrl+Shift+E"),
+        ("show-changes", "Ctrl+Shift+G"),
+        ("show-sessions", "Ctrl+Shift+S"),
+        ("switch-computer", "Ctrl+Shift+H"),
         ("split-pane-right", "Ctrl+Shift+D"),
         ("split-pane-down", "Alt+Shift+D"),
         ("toggle-maximize-pane", "Ctrl+Shift+Enter"),
@@ -1058,13 +1220,15 @@ fn windows_table_has_no_command_modifier_or_quit_binding() {
         ("zoom-in", "Ctrl++"),
         ("find-in-terminal", "Ctrl+Shift+F"),
     ] {
-        assert_eq!(format_combo(&entry(id).unwrap().default), hint);
+        assert_eq!(format_combo(default_of(entry(id).unwrap())), hint);
     }
+    assert_eq!(entry("return-to-this-computer").unwrap().default, None);
+    assert_eq!(entry("reconnect-computer").unwrap().default, None);
     let copy = reserved_entries()
         .iter()
         .find(|entry| entry.id == "copy")
         .unwrap();
-    assert_eq!(format_combo(&copy.default), "Ctrl+C");
+    assert_eq!(format_combo(default_of(copy)), "Ctrl+C");
     assert!(find_conflict(
         &key_combo("KeyQ", false, true, false, true, None, false),
         "new-chat",
@@ -1110,7 +1274,7 @@ fn zoom_keys_and_their_rebinds_step_the_file_text_only_in_the_viewer() {
     let rebound = combo_for("KeyK", false);
     overrides.insert("zoom-in".into(), Some(rebound.clone()));
     let rebound = binding_strings(&rebound)[0].clone();
-    let reset = binding_strings(&entry("zoom-reset").unwrap().default)[0].clone();
+    let reset = binding_strings(default_of(entry("zoom-reset").unwrap()))[0].clone();
     let cx = gpui::TestAppContext::single();
     cx.update(|cx| {
         install_bindings(cx, &overrides, TerminalCtrlKeys::RunnerFirst, false);
@@ -1180,7 +1344,7 @@ fn windows_defaults_leave_terminal_editing_keys_to_terminals() {
         ("command-palette", "ctrl-shift-p"),
         ("toggle-sidebar", "ctrl-b"),
     ] {
-        assert_eq!(binding_strings(&entry(id).unwrap().default), [binding]);
+        assert_eq!(binding_strings(default_of(entry(id).unwrap())), [binding]);
     }
     let cx = gpui::TestAppContext::single();
     cx.update(|cx| {
@@ -1208,10 +1372,11 @@ fn terminal_first_frees_bare_ctrl_defaults_only_inside_terminals() {
     let cx = gpui::TestAppContext::single();
     cx.update(|cx| {
         type FreedKey<'a> = (&'a str, &'a [&'a str], &'a [&'a str], &'a dyn gpui::Action);
-        let bare: [FreedKey<'_>; 6] = [
+        let bare: [FreedKey<'_>; 7] = [
             ("ctrl-n", TERMINAL, SIDEBAR, &NewTab),
             ("ctrl-b", TERMINAL, SIDEBAR, &ToggleSidebar),
             ("ctrl-.", TERMINAL, SIDEBAR, &SwitchSidebarView),
+            ("ctrl-/", TERMINAL, SIDEBAR, &ToggleRightSidebar),
             (
                 "ctrl-[",
                 TERMINAL,
@@ -1273,9 +1438,9 @@ fn terminal_first_frees_bare_ctrl_defaults_only_inside_terminals() {
 fn switch_sidebar_view_dispatches_defaults_rebinds_and_unbinding() {
     let entry = entry("switch-sidebar-view").unwrap();
     assert!(!entry.fixed);
-    assert_eq!(entry.default.code, "Period");
+    assert_eq!(default_of(entry).code, "Period");
     assert_eq!(windows_default("cmd-."), "ctrl-.");
-    let default_key = binding_strings(&entry.default)[0].clone();
+    let default_key = binding_strings(default_of(entry))[0].clone();
     let bare = key_combo("KeyJ", false, true, false, false, None, false);
     let overrides = KeymapOverrides::from([(entry.id.into(), Some(bare))]);
     let cx = gpui::TestAppContext::single();
@@ -1445,6 +1610,139 @@ fn saved_ctrl_k_palette_override_follows_the_terminal_policy() {
         assert_fires(cx, "ctrl-k", TERMINAL, None);
         for stack in [launcher, SIDEBAR] {
             assert_fires(cx, "ctrl-k", stack, Some(&CommandPalette));
+        }
+    });
+}
+
+#[test]
+fn right_sidebar_pin_and_remote_defaults_have_no_conflicts_and_honor_contexts() {
+    let overrides = KeymapOverrides::new();
+    for entry in entries() {
+        if let Some(default) = entry.default.as_ref() {
+            assert!(
+                find_conflict(default, entry.id, &overrides).is_none(),
+                "default conflict for {}",
+                entry.id
+            );
+        }
+    }
+
+    // Ctrl+/ is freed inside terminals under Terminal first.
+    let ctrl_slash = key_combo("Slash", false, true, false, false, None, false);
+    assert!(frees_for_terminal(
+        entry("toggle-right-sidebar").unwrap(),
+        &ctrl_slash
+    ));
+    assert!(installed_context(
+        entry("toggle-right-sidebar").unwrap(),
+        &ctrl_slash,
+        TerminalCtrlKeys::TerminalFirst
+    )
+    .unwrap()
+    .contains("!Terminal"));
+
+    // Unassigned defaults: return-to-this-computer & reconnect-computer.
+    for id in ["return-to-this-computer", "reconnect-computer"] {
+        let mut custom = KeymapOverrides::new();
+        assert_eq!(effective_binding(id, &custom), None);
+        assert_eq!(shortcut_hint(id, &custom), None);
+        assert!(!is_overridden(id, &custom));
+        let bound = combo_for("KeyL", true);
+        custom.insert(id.into(), Some(bound.clone()));
+        assert_eq!(effective_binding(id, &custom), Some(bound.clone()));
+        assert_eq!(shortcut_hint(id, &custom), Some(format_combo(&bound)));
+        assert!(is_overridden(id, &custom));
+        assert_eq!(clear_override(id, &mut custom), Ok(true));
+        assert_eq!(effective_binding(id, &custom), None);
+        assert!(!is_overridden(id, &custom));
+        custom.insert(id.into(), None);
+        assert!(!is_overridden(id, &custom));
+    }
+
+    let toggle_key = binding_strings(default_of(entry("toggle-right-sidebar").unwrap()))[0].clone();
+    let files_key = binding_strings(default_of(entry("show-files").unwrap()))[0].clone();
+    let changes_key = binding_strings(default_of(entry("show-changes").unwrap()))[0].clone();
+    let sessions_key = binding_strings(default_of(entry("show-sessions").unwrap()))[0].clone();
+    let pin_key = binding_strings(default_of(entry("pin-tab").unwrap()))[0].clone();
+    let switch_key = binding_strings(default_of(entry("switch-computer").unwrap()))[0].clone();
+
+    let cx = gpui::TestAppContext::single();
+    cx.update(|cx| {
+        install_bindings(cx, &overrides, TerminalCtrlKeys::RunnerFirst, false);
+
+        assert_fires(cx, &toggle_key, TERMINAL, Some(&ToggleRightSidebar));
+        assert_fires(cx, &toggle_key, &["Root", "Settings"], None);
+        assert_fires(cx, &files_key, TERMINAL, Some(&ShowFiles));
+        assert_fires(cx, &files_key, &["Root", "Settings"], None);
+
+        // Show Changes fires outside find bars, never inside TerminalFind or FileFind.
+        assert_fires(cx, &changes_key, TERMINAL, Some(&ShowChanges));
+        assert_fires(cx, &changes_key, MISSION_TERMINAL, Some(&ShowChanges));
+        assert_fires(cx, &changes_key, SIDEBAR, Some(&ShowChanges));
+        assert_fires(
+            cx,
+            &changes_key,
+            &["Root", "TerminalFind", "TextInput"],
+            None,
+        );
+        assert_fires(
+            cx,
+            &changes_key,
+            &["Root", "FileViewer", "FileFind", "TextInput"],
+            None,
+        );
+        assert_fires(cx, &changes_key, &["Root", "Settings"], None);
+
+        // Show Sessions is Mission-scoped only.
+        assert_fires(cx, &sessions_key, MISSION_TERMINAL, Some(&ShowSessions));
+        assert_fires(cx, &sessions_key, &["Root", "Mission"], Some(&ShowSessions));
+        assert_fires(cx, &sessions_key, TERMINAL, None);
+        assert_fires(cx, &sessions_key, SIDEBAR, None);
+
+        // Pin tab stays out of TextInput and Settings.
+        assert_fires(cx, &pin_key, TERMINAL, Some(&PinTab));
+        assert_fires(cx, &pin_key, SIDEBAR, Some(&PinTab));
+        assert_fires(cx, &pin_key, &["Root", "TextInput"], None);
+        assert_fires(cx, &pin_key, &["Root", "Settings"], None);
+
+        // Switch computer works globally except Settings.
+        assert_fires(cx, &switch_key, TERMINAL, Some(&SwitchComputer));
+        assert_fires(cx, &switch_key, SIDEBAR, Some(&SwitchComputer));
+        assert_fires(cx, &switch_key, &["Root", "Settings"], None);
+
+        // Binding a custom shortcut to ReturnToThisComputer / ReconnectComputer installs it.
+        let mut remote_overrides = KeymapOverrides::new();
+        remote_overrides.insert(
+            "return-to-this-computer".into(),
+            Some(combo_for("KeyL", true)),
+        );
+        remote_overrides.insert("reconnect-computer".into(), Some(combo_for("KeyU", true)));
+        install_bindings(cx, &remote_overrides, TerminalCtrlKeys::RunnerFirst, false);
+        let return_key = binding_strings(&combo_for("KeyL", true))[0].clone();
+        let reconnect_key = binding_strings(&combo_for("KeyU", true))[0].clone();
+        assert_fires(cx, &return_key, TERMINAL, Some(&ReturnToThisComputer));
+        assert_fires(cx, &return_key, &["Root", "Settings"], None);
+        assert_fires(cx, &reconnect_key, TERMINAL, Some(&ReconnectComputer));
+        assert_fires(cx, &reconnect_key, &["Root", "Settings"], None);
+
+        // None of the new right-sidebar, Pin tab, or Remote access bindings fire while CommandPalette is open.
+        for key in [
+            &toggle_key,
+            &files_key,
+            &changes_key,
+            &sessions_key,
+            &pin_key,
+            &switch_key,
+            &return_key,
+            &reconnect_key,
+        ] {
+            assert_fires(cx, key, &["Root", "CommandPalette", "TextInput"], None);
+            assert_fires(
+                cx,
+                key,
+                &["Root", "Mission", "CommandPalette", "TextInput"],
+                None,
+            );
         }
     });
 }

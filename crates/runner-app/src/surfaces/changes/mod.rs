@@ -293,6 +293,12 @@ impl ChangesView {
         }
     }
 
+    pub(crate) fn contains_focus(&self, window: &Window, cx: &App) -> bool {
+        self.root_focus.contains_focused(window, cx)
+            || self.root_focus.is_focused(window)
+            || self.list_focus.is_focused(window)
+    }
+
     pub(crate) fn focus_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.root_focus.contains_focused(window, cx) {
             return;

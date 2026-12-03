@@ -4,7 +4,7 @@ Create reusable roles, put them into a crew, and write a clear handoff between t
 
 ## Create the roles
 
-Open **Roles** from the sidebar switcher under **TEAM**, click **+** → **New role**, and create two roles. Choose an installed, signed-in agent for each. You can use one runtime for both or mix providers; each needs its own working installation.
+Open **Roles** from the left sidebar switcher under **TEAM**, click **+** → **New role**, and create two roles. Choose an installed, signed-in agent for each. You can use one runtime for both or mix providers; each needs its own working installation.
 
 | Role | Suggested instructions |
 | --- | --- |
@@ -15,7 +15,7 @@ If these handles already exist, use the saved roles or choose different handles.
 
 ## Assemble the crew
 
-1. Open **Crews** from the sidebar switcher under **TEAM**, click **+** → **New crew**, and give it a name.
+1. Open **Crews** from the left sidebar switcher under **TEAM**, click **+** → **New crew**, and give it a name.
 2. Add the coder and reviewer roles. Give their slots distinct handles.
 3. Review the runtime, model and effort for each slot. Leave values inherited unless this crew needs an override. If you change the runtime, recheck model and effort for that runtime.
 4. Add team conventions, for example:
@@ -34,7 +34,7 @@ Each mission shares one directory across its members. To isolate a run from your
 
 ## Share or import a template
 
-Export an existing crew to a `.crew.toml` file from its sidebar row's right-click menu (**Export template…**), from the crew page `⋯` menu, or with `runner crew export <crew> -o team.crew.toml`. Exported files contain the crew's name, team conventions, slots, and referenced roles without local working directories, environment variables, custom commands, or IDs.
+Export an existing crew to a `.crew.toml` file from its left sidebar row's right-click menu (**Export template…**), from the crew page `⋯` menu, or with `runner crew export <crew> -o team.crew.toml`. Exported files contain the crew's name, team conventions, slots, and referenced roles without local working directories, environment variables, custom commands, or IDs.
 
 Import a downloaded or shared `.crew.toml` file from **Crews → + → Import template…** (or **Import…** in an empty Crews view; both support drag-and-drop and the file picker) to read every prompt and the team conventions in Source or Rendered view, switch any missing runtime to an installed agent, and confirm before anything is created. In the terminal, `runner crew import team.crew.toml` writes the crew and fresh roles immediately without overwriting existing roles; pass `--dry-run` first to inspect the plan without writing.
 

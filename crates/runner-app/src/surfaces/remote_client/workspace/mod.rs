@@ -337,7 +337,6 @@ impl RemoteClient {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn remote_terminal_focus(&self, id: &str) -> Option<FocusHandle> {
         self.workspace
             .as_ref()

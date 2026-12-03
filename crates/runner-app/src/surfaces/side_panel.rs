@@ -16,6 +16,15 @@ use crate::app_settings::{AppSettings, DiffViewMode};
 use crate::surfaces::root::SidebarVisibilityTransition;
 use crate::theme;
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct RightSidebarAvailability {
+    pub(crate) toggle: bool,
+    pub(crate) show_files: bool,
+    pub(crate) show_changes: bool,
+    pub(crate) show_sessions: bool,
+    pub(crate) search_files: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub(crate) enum PanelViewId {
     #[default]
@@ -36,6 +45,7 @@ pub(crate) struct PanelView {
     pub(crate) id: PanelViewId,
     label: &'static str,
     pub(crate) icon: &'static str,
+    keymap_id: &'static str,
     surfaces: &'static [PanelSurface],
 }
 
@@ -60,12 +70,14 @@ pub(crate) const VIEWS: [PanelView; 3] = [
         id: PanelViewId::Sessions,
         label: "ui.sessions",
         icon: "users.svg",
+        keymap_id: "show-sessions",
         surfaces: &[PanelSurface::Mission],
     },
     PanelView {
         id: PanelViewId::Files,
         label: "ui.files",
         icon: "files.svg",
+        keymap_id: "show-files",
         surfaces: &[
             PanelSurface::Chat,
             PanelSurface::Terminal,
@@ -76,6 +88,7 @@ pub(crate) const VIEWS: [PanelView; 3] = [
         id: PanelViewId::Changes,
         label: "ui.changes",
         icon: "git-compare.svg",
+        keymap_id: "show-changes",
         surfaces: &[
             PanelSurface::Chat,
             PanelSurface::Terminal,
@@ -528,6 +541,8 @@ pub(crate) struct SidePanelState {
     pub(crate) open: Option<bool>,
     pub(crate) maximized: bool,
     pub(crate) focus: FocusHandle,
+    pub(crate) return_focus: Option<FocusHandle>,
+    pub(crate) pending_show_changes: u64,
     pub(crate) panels_by_tab: HashMap<String, SavedPanel>,
     pub(crate) files: crate::surfaces::files::FilesPanel,
     pub(crate) chat_by_tab: HashMap<String, String>,
@@ -549,6 +564,8 @@ impl SidePanelState {
             open: None,
             maximized: false,
             focus: cx.focus_handle(),
+            return_focus: None,
+            pending_show_changes: 0,
             panels_by_tab: HashMap::new(),
             files: Default::default(),
             chat_by_tab: HashMap::new(),
@@ -596,6 +613,12 @@ impl SidePanelState {
             self.maximized = false;
         }
         self.tab = tab;
+        self.return_focus = None;
+        self.cancel_pending_show_changes();
+    }
+
+    pub(crate) fn cancel_pending_show_changes(&mut self) {
+        self.pending_show_changes = self.pending_show_changes.wrapping_add(1);
     }
 
     pub(crate) fn snap_to_target(
@@ -614,6 +637,7 @@ impl SidePanelState {
     }
 
     pub(crate) fn set_open(&mut self, open: bool) {
+        self.cancel_pending_show_changes();
         self.open = Some(open);
         if !open {
             self.maximized = false;
@@ -632,21 +656,31 @@ impl SidePanelState {
     }
 
     pub(crate) fn contains_focus(&self, window: &Window, cx: &App) -> bool {
-        self.focus.contains_focused(window, cx)
+        self.focus.contains_focused(window, cx) || self.files.contains_focus(window, cx)
     }
 
     pub(crate) fn focus_shown(
         &self,
-        subject: Option<&PanelSubject>,
+        context: Option<&PanelContext>,
         shown: Option<PanelViewId>,
+        widened: Option<Widened>,
+        reveal_rail: bool,
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.files
-            .focus_shown(subject, shown, &self.focus, window, cx);
+        self.files.ensure_and_focus_shown(
+            context,
+            shown,
+            widened,
+            reveal_rail,
+            &self.focus,
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn open_files_in_tab(&mut self, tab: &str) {
+        self.cancel_pending_show_changes();
         if self.tab.as_deref() == Some(tab) {
             self.surfaces.selection.select(PanelViewId::Files);
             self.open = Some(true);
@@ -842,7 +876,14 @@ pub(crate) fn activity_bar(
             let dot = view.id == PanelViewId::Changes
                 && git_state == ChangesGitState::Git
                 && dirty_changes;
-            activity_button(view, is_active, git_state, dot, handler.clone())
+            activity_button(
+                view,
+                is_active,
+                git_state,
+                dot,
+                &settings.keymap_overrides,
+                handler.clone(),
+            )
         })
         .collect::<Vec<_>>();
     let maximize = maximize.map(|control| maximize_button(control, settings));
@@ -901,6 +942,7 @@ fn activity_button(
     active: bool,
     git_state: ChangesGitState,
     dirty_dot: bool,
+    overrides: &crate::keymap::KeymapOverrides,
     handler: SurfaceHandler,
 ) -> AnyElement {
     let id = view.id;
@@ -917,6 +959,10 @@ fn activity_button(
     } else {
         view.label()
     };
+    let shortcut = (!disabled)
+        .then(|| crate::keymap::shortcut_hint(view.keymap_id, overrides))
+        .flatten();
+    let debug_shortcut = shortcut.clone();
     let tile = stop_titlebar_drag(div().id(view_element_id("activity", view)))
         .relative()
         .size(rems(28. / 16.))
@@ -971,13 +1017,15 @@ fn activity_button(
                 .flex()
                 .items_center()
                 .when(cfg!(test), |el| {
-                    el.debug_selector(move || format!("PANEL_ACTIVITY_TOOLTIP {id:?} {tooltip}"))
+                    el.debug_selector(move || match &debug_shortcut {
+                        Some(key) => format!("PANEL_ACTIVITY_TOOLTIP {id:?} {tooltip} {key}"),
+                        None => format!("PANEL_ACTIVITY_TOOLTIP {id:?} {tooltip}"),
+                    })
                 })
-                .child(Tooltip::new(
-                    view_element_id("activity-tip", view),
-                    tooltip,
-                    tile,
-                )),
+                .child(
+                    Tooltip::new(view_element_id("activity-tip", view), tooltip, tile)
+                        .maybe_shortcut(shortcut),
+                ),
         );
 
     let wrapped = div()

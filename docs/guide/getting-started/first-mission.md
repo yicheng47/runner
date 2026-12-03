@@ -42,7 +42,7 @@ The seeded conventions ask the coder and reviewer to repeat their review until n
 
 Use the mission's **Stop** control when you are finished. **Resume** brings stopped members back to their conversations. You can also stop or resume one slot through its own controls without stopping the others.
 
-Archive the mission when you want it out of the active sidebar. When archiving empties a Runner-created `.worktrees/` folder, the confirmation offers to remove the clean folder while keeping its branch. Archived missions are available in **Settings → Archived**, and restoring one reopens it with its members stopped (or offers **Restore in main checkout** if a missing worktree’s branch is gone or ambiguous). Use **Resume** afterward to continue their conversations. The CLI equivalents are:
+Archive the mission when you want it out of the active left sidebar. When archiving empties a Runner-created `.worktrees/` folder, the confirmation offers to remove the clean folder while keeping its branch. Archived missions are available in **Settings → Archived**, and restoring one reopens it with its members stopped (or offers **Restore in main checkout** if a missing worktree’s branch is gone or ambiguous). Use **Resume** afterward to continue their conversations. The CLI equivalents are:
 
 ```sh
 runner mission list

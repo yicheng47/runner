@@ -2581,7 +2581,7 @@ fn slot_control_titles_follow_effective_bindings() {
 
     overrides.insert(
         "stop-session".into(),
-        Some(keymap::entry("resume-session").unwrap().default.clone()),
+        keymap::entry("resume-session").unwrap().default.clone(),
     );
     overrides.insert("resume-session".into(), None);
     assert_eq!(
@@ -8839,5 +8839,678 @@ fn mission_rail_cards_show_runtime_line_omit_shell_and_fit_two_up() {
             .is_none());
     }
     host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn mission_right_sidebar_shortcuts_toggle_focus_return_and_pin() {
+    use crate::surfaces::side_panel::PanelViewId;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let wait = |visual: &mut VisualTestContext,
+                what: &str,
+                pred: &dyn Fn(&mut VisualTestContext) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !pred(visual) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            visual.run_until_parked();
+        }
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q", "-b", "main"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    store.update(&mut cx, |store, _| {
+        crate::app_store::seed_mixed_working_sessions(store);
+        store
+            .test_core
+            .db
+            .get()
+            .unwrap()
+            .execute(
+                "UPDATE missions SET cwd = ?1, files_root = ?1 WHERE id = 'test-mission'",
+                [repo.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+    });
+    let mission = store.read_with(&cx, |store, _| {
+        runner_daemon::ops::mission::mission_get(&store.test_core, "test-mission").unwrap()
+    });
+    let host = cx.add_window(|window, cx| {
+        let mut workspace = MissionWorkspace::new(
+            "rail-shortcuts".into(),
+            WeakEntity::new_invalid(),
+            store.clone(),
+            window,
+            cx,
+        );
+        workspace.active = true;
+        workspace.loading = false;
+        workspace.mission_id = Some("test-mission".into());
+        workspace.mission = Some(mission);
+        workspace
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1200.), px(720.)));
+    visual.run_until_parked();
+    wait(&mut visual, "mission rail git root resolves", &|v| {
+        v.debug_bounds("PANEL_ACTIVITY Sessions active").is_some()
+            && v.debug_bounds("PANEL_ACTIVITY Changes pending").is_none()
+            && v.debug_bounds("PANEL_ACTIVITY Changes disabled").is_none()
+    });
+
+    // Focus the mission composer on Feed, then collapse/reopen with toggle_right_sidebar.
+    host.update(&mut visual, |workspace, window, cx| {
+        let composer = workspace.composer_input.read(cx).focus_handle();
+        composer.focus(window, cx);
+        assert!(workspace.rail_is_open(cx));
+        workspace.toggle_right_sidebar(RemoteMissionFocusHandles::default(), window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    host.update(&mut visual, |workspace, window, cx| {
+        assert!(!workspace.rail_is_open(cx));
+        assert!(workspace
+            .composer_input
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+    })
+    .unwrap();
+
+    // ShowSessions opens the collapsed rail on Sessions with focus; pressing again returns focus to composer keeping rail open.
+    host.update(&mut visual, |workspace, window, cx| {
+        workspace.show_right_sidebar_view(
+            PanelViewId::Sessions,
+            RemoteMissionFocusHandles::default(),
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    visual.run_until_parked();
+    host.update(&mut visual, |workspace, window, cx| {
+        assert!(workspace.rail_is_open(cx));
+        assert!(workspace.rail_contains_focus(window, cx));
+        assert_eq!(
+            workspace.rail_surfaces.selection.selected(),
+            Some(PanelViewId::Sessions)
+        );
+    })
+    .unwrap();
+    host.update(&mut visual, |workspace, window, cx| {
+        workspace.show_right_sidebar_view(
+            PanelViewId::Sessions,
+            RemoteMissionFocusHandles::default(),
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    visual.run_until_parked();
+    host.update(&mut visual, |workspace, window, cx| {
+        assert!(workspace.rail_is_open(cx));
+        assert!(workspace
+            .composer_input
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+    })
+    .unwrap();
+
+    // Switching Files -> Changes -> second press returns focus to composer.
+    host.update(&mut visual, |workspace, window, cx| {
+        workspace.show_right_sidebar_view(
+            PanelViewId::Files,
+            RemoteMissionFocusHandles::default(),
+            window,
+            cx,
+        );
+        workspace.show_right_sidebar_view(
+            PanelViewId::Changes,
+            RemoteMissionFocusHandles::default(),
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    visual.run_until_parked();
+    host.update(&mut visual, |workspace, window, cx| {
+        assert!(workspace.rail_contains_focus(window, cx));
+        assert_eq!(
+            workspace.rail_surfaces.selection.selected(),
+            Some(PanelViewId::Changes)
+        );
+    })
+    .unwrap();
+    host.update(&mut visual, |workspace, window, cx| {
+        workspace.show_right_sidebar_view(
+            PanelViewId::Changes,
+            RemoteMissionFocusHandles::default(),
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    visual.run_until_parked();
+    host.update(&mut visual, |workspace, window, cx| {
+        assert!(workspace.rail_is_open(cx));
+        assert!(workspace
+            .composer_input
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+    })
+    .unwrap();
+
+    // With show_side_panel off, rail_availability hides every command and shortcuts do nothing.
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings.show_side_panel = false;
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    visual.run_until_parked();
+    host.update(&mut visual, |workspace, window, cx| {
+        let avail = workspace.rail_availability(cx);
+        assert!(!avail.toggle && !avail.show_sessions && !avail.show_files && !avail.show_changes);
+        workspace.set_rail_open(false, cx);
+        workspace.show_right_sidebar_view(
+            PanelViewId::Sessions,
+            RemoteMissionFocusHandles::default(),
+            window,
+            cx,
+        );
+        assert!(!workspace.rail_is_open(cx));
+    })
+    .unwrap();
+
+    // Pin toggle pins and unpins the mission.
+    assert_eq!(
+        host.read_with(&visual, |workspace, cx| workspace.pin_state(cx))
+            .unwrap(),
+        Some(false)
+    );
+    host.update(&mut visual, |workspace, window, cx| {
+        workspace.toggle_mission_pin_action(window, cx);
+    })
+    .unwrap();
+    wait(&mut visual, "mission becomes pinned", &|v| {
+        host.read_with(v, |workspace, cx| workspace.pin_state(cx))
+            .unwrap()
+            == Some(true)
+    });
+    host.update(&mut visual, |workspace, window, cx| {
+        workspace.toggle_mission_pin_action(window, cx);
+    })
+    .unwrap();
+    wait(&mut visual, "mission becomes unpinned", &|v| {
+        host.read_with(v, |workspace, cx| workspace.pin_state(cx))
+            .unwrap()
+            == Some(false)
+    });
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn local_mission_cold_show_changes_updates_open_palette_without_reborrow_and_respects_cancellation()
+{
+    use crate::surfaces::side_panel::{PanelSubject, PanelViewId};
+    use runner_core::protocol::files::FilesSubject;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let wait = |visual: &mut gpui::VisualTestContext,
+                what: &str,
+                pred: &dyn Fn(&mut gpui::VisualTestContext) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !pred(visual) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            visual.run_until_parked();
+        }
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("mission-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "t@example.com"],
+        &["config", "user.name", "Test"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+    }
+    std::fs::write(repo.join("lib.rs"), "fn main() {}\n").unwrap();
+    for args in [&["add", "lib.rs"][..], &["commit", "-q", "-m", "init"]] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    let mut cx = gpui::TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    store.update(&mut cx, |store, cx| {
+        crate::app_store::seed_mixed_working_sessions(store);
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+    });
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+    let client = store.read_with(&cx, |store, _| store.client.clone());
+    client
+        .files_set_root(&FilesSubject::Mission("test-mission".into()), Some(&repo))
+        .unwrap();
+    cx.run_until_parked();
+
+    let window = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "mission-cold-palette".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.route = AppRoute::Mission("test-mission".into());
+        root.mission_workspace.update(cx, |workspace, cx| {
+            workspace.active = true;
+            workspace.mission_id = Some("test-mission".into());
+            workspace.mission =
+                Some(runner_daemon::ops::mission::mission_get(&core, "test-mission").unwrap());
+            workspace.roster =
+                runner_daemon::ops::mission::mission_roster(&core, "test-mission").unwrap();
+            workspace.sessions =
+                runner_daemon::ops::session::session_list(&core, "test-mission").unwrap();
+            workspace.rail_open = Some(false);
+            let composer = workspace.composer_input.read(cx).focus_handle();
+            composer.focus(window, cx);
+        });
+        root
+    });
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(size(px(1600.), px(900.)));
+
+    // 1. Cold ShowChanges in local mission -> open Command Palette before response returns ->
+    //    releasing response updates the open palette without re-borrowing MissionWorkspace.
+    let gate_handle = window
+        .update(&mut visual, |root, _, cx| {
+            root.mission_workspace.update(cx, |ws, cx| {
+                ws.rail_files.release(cx);
+                ws.rail_files.stage_changes_probe_gate()
+            })
+        })
+        .unwrap();
+
+    visual.dispatch_action(crate::ShowChanges);
+    wait(&mut visual, "cold mission ShowChanges enters gate", &|_| {
+        gate_handle.is_entered()
+    });
+
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.show_command_palette_root(window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(window
+        .update(&mut visual, |root, window, cx| {
+            let palette = root.command_palette.read(cx);
+            palette.is_open()
+                && palette.input_focused_for_test(window, cx)
+                && !palette.contains_item("show-changes")
+        })
+        .unwrap());
+
+    let applied = gate_handle.release();
+    wait(
+        &mut visual,
+        "delayed mission probe updates open palette cleanly",
+        &|v| {
+            applied.is_applied()
+                && window
+                    .read_with(v, |root, cx| {
+                        root.command_palette.read(cx).contains_item("show-changes")
+                    })
+                    .unwrap()
+        },
+    );
+    assert!(window
+        .update(&mut visual, |root, window, cx| {
+            let palette = root.command_palette.read(cx);
+            palette.is_open()
+                && palette.input_focused_for_test(window, cx)
+                && !root.mission_workspace.read(cx).rail_is_open(cx)
+        })
+        .unwrap());
+
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+
+    // 2. Pending cold ShowChanges in a mission is superseded by a later ShowSessions.
+    let gate_handle2 = window
+        .update(&mut visual, |root, _, cx| {
+            root.mission_workspace.update(cx, |ws, cx| {
+                ws.rail_files.release(cx);
+                ws.rail_files.stage_changes_probe_gate()
+            })
+        })
+        .unwrap();
+
+    visual.dispatch_action(crate::ShowChanges);
+    wait(
+        &mut visual,
+        "second cold mission ShowChanges enters gate",
+        &|_| gate_handle2.is_entered(),
+    );
+
+    visual.dispatch_action(crate::ShowSessions);
+    visual.run_until_parked();
+    assert!(window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.mission_workspace.read(cx);
+            ws.rail_is_open(cx)
+                && ws.rail_contains_focus(window, cx)
+                && ws.rail_surfaces.selection.selected() == Some(PanelViewId::Sessions)
+        })
+        .unwrap());
+
+    let applied2 = gate_handle2.release();
+    wait(
+        &mut visual,
+        "superseded ShowChanges response finishes",
+        &|_| applied2.is_applied(),
+    );
+    visual.run_until_parked();
+    assert!(window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.mission_workspace.read(cx);
+            ws.rail_is_open(cx)
+                && ws.rail_contains_focus(window, cx)
+                && ws.rail_surfaces.selection.selected() == Some(PanelViewId::Sessions)
+        })
+        .unwrap());
+
+    let _ = PanelSubject::Mission("test-mission".into());
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn warm_sessions_rail_collapsed_tracks_root_changes_between_git_and_non_git() {
+    use crate::surfaces::files::{self, FilesEvent};
+    use crate::surfaces::side_panel::{PanelSubject, PanelViewId};
+    use runner_core::protocol::files::FilesSubject;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let wait = |visual: &mut gpui::VisualTestContext,
+                what: &str,
+                pred: &dyn Fn(&mut gpui::VisualTestContext) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !pred(visual) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            visual.run_until_parked();
+        }
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("mission-git");
+    let non_git = temp.path().join("mission-plain");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&non_git).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "t@example.com"],
+        &["config", "user.name", "Test"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+    }
+    std::fs::write(repo.join("lib.rs"), "fn main() {}\n").unwrap();
+    for args in [&["add", "lib.rs"][..], &["commit", "-q", "-m", "init"]] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    let mut cx = gpui::TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    store.update(&mut cx, |store, cx| {
+        crate::app_store::seed_mixed_working_sessions(store);
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+    });
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+    let client = store.read_with(&cx, |store, _| store.client.clone());
+    let subject = PanelSubject::Mission("test-mission".into());
+    client
+        .files_set_root(&FilesSubject::Mission("test-mission".into()), Some(&repo))
+        .unwrap();
+    cx.run_until_parked();
+
+    let window = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "mission-warm-collapse-root-change".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.route = AppRoute::Mission("test-mission".into());
+        root.mission_workspace.update(cx, |workspace, cx| {
+            workspace.active = true;
+            workspace.mission_id = Some("test-mission".into());
+            workspace.mission =
+                Some(runner_daemon::ops::mission::mission_get(&core, "test-mission").unwrap());
+            workspace.roster =
+                runner_daemon::ops::mission::mission_roster(&core, "test-mission").unwrap();
+            workspace.sessions =
+                runner_daemon::ops::session::session_list(&core, "test-mission").unwrap();
+            workspace.rail_open = Some(true);
+            let composer = workspace.composer_input.read(cx).focus_handle();
+            composer.focus(window, cx);
+        });
+        root
+    });
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(size(px(1600.), px(900.)));
+    visual.run_until_parked();
+
+    // 1. Wide mission starts on Sessions without a Files bundle and learns is_git=true via DirtyTracker.
+    wait(
+        &mut visual,
+        "warm Sessions rail learns git root via DirtyTracker",
+        &|v| {
+            v.debug_bounds("PANEL_ACTIVITY Sessions active").is_some()
+                && v.debug_bounds("PANEL_ACTIVITY Changes pending").is_none()
+                && v.debug_bounds("PANEL_ACTIVITY Changes disabled").is_none()
+                && window
+                    .read_with(v, |root, cx| {
+                        let ws = root.mission_workspace.read(cx);
+                        let context = ws.rail_context(ws.mission_view().unwrap());
+                        ws.rail_files.view(&subject).is_none()
+                            && ws.rail_files.changes_git_for(&context, cx) == Some(true)
+                    })
+                    .unwrap()
+        },
+    );
+
+    // 2. Collapse the rail: drive headless animation frames until the collapse transition finishes
+    //    so active watch/status sub is dropped (`!dirty_tracker_active`), still with no Files bundle.
+    visual.dispatch_action(crate::ToggleRightSidebar);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        window
+            .update(&mut visual, |root, _, cx| {
+                root.mission_workspace.update(cx, |_, cx| cx.notify());
+            })
+            .unwrap();
+        visual.run_until_parked();
+        let state = window
+            .read_with(&visual, |root, cx| {
+                let ws = root.mission_workspace.read(cx);
+                (
+                    ws.rail_is_open(cx),
+                    ws.rail_files.dirty_tracker_active(cx),
+                    ws.rail_files.view(&subject).is_none(),
+                )
+            })
+            .unwrap();
+        if !state.0 && !state.1 && state.2 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for mission rail collapse: state={state:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // 3. Another window changes the mission's Files folder from git -> non-git while collapsed.
+    client
+        .files_set_root(
+            &FilesSubject::Mission("test-mission".into()),
+            Some(&non_git),
+        )
+        .unwrap();
+    visual.update(|_, cx| {
+        let origin = store.entity_id();
+        files::hub(&client, cx).update(cx, |_, cx| {
+            cx.emit(FilesEvent::RootChanged {
+                subject: subject.clone(),
+                origin,
+            });
+        });
+    });
+    wait(
+        &mut visual,
+        "collapsed mission invalidates old is_git and learns non-git",
+        &|v| {
+            window
+                .read_with(v, |root, cx| {
+                    let ws = root.mission_workspace.read(cx);
+                    let context = ws.rail_context(ws.mission_view().unwrap());
+                    ws.rail_files.changes_git_for(&context, cx) == Some(false)
+                })
+                .unwrap()
+        },
+    );
+    visual.dispatch_action(crate::ShowChanges);
+    visual.run_until_parked();
+    assert!(window
+        .read_with(&visual, |root, cx| {
+            !root.mission_workspace.read(cx).rail_is_open(cx)
+        })
+        .unwrap());
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.show_command_palette_root(window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(window
+        .read_with(&visual, |root, cx| {
+            !root.command_palette.read(cx).contains_item("show-changes")
+        })
+        .unwrap());
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+
+    // 4. Another window changes the mission's Files folder back from non-git -> git while collapsed.
+    client
+        .files_set_root(&FilesSubject::Mission("test-mission".into()), Some(&repo))
+        .unwrap();
+    visual.update(|_, cx| {
+        let origin = store.entity_id();
+        files::hub(&client, cx).update(cx, |_, cx| {
+            cx.emit(FilesEvent::RootChanged {
+                subject: subject.clone(),
+                origin,
+            });
+        });
+    });
+    wait(
+        &mut visual,
+        "collapsed mission learns git root again",
+        &|v| {
+            window
+                .read_with(v, |root, cx| {
+                    let ws = root.mission_workspace.read(cx);
+                    let context = ws.rail_context(ws.mission_view().unwrap());
+                    ws.rail_files.changes_git_for(&context, cx) == Some(true)
+                })
+                .unwrap()
+        },
+    );
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.show_command_palette_root(window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(window
+        .read_with(&visual, |root, cx| {
+            root.command_palette.read(cx).contains_item("show-changes")
+        })
+        .unwrap());
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+
+    visual.dispatch_action(crate::ShowChanges);
+    visual.run_until_parked();
+    assert!(window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.mission_workspace.read(cx);
+            ws.rail_is_open(cx)
+                && ws.rail_surfaces.selection.selected() == Some(PanelViewId::Changes)
+                && ws
+                    .rail_files
+                    .view_contains_focus(&subject, PanelViewId::Changes, window, cx)
+        })
+        .unwrap());
+
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
         .unwrap();
 }

@@ -163,6 +163,27 @@ impl MissionWorkspace {
         self.menu_pinned
     }
 
+    pub(crate) fn pin_state(&self, cx: &App) -> Option<bool> {
+        let mission = self.mission_view()?;
+        let running = mission.status == MissionStatus::Running;
+        let busy = self.lifecycle_busy() || self.secondary || self.archived();
+        if !running || self.resuming || busy || !self.remote_supports(&["pin"]) {
+            return None;
+        }
+        Some(self.mission_pinned(&mission, cx))
+    }
+
+    pub(crate) fn toggle_mission_pin_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pin_state(cx).is_none() || self.secondary_state(cx).secondary {
+            return;
+        }
+        self.toggle_mission_pin(window, cx);
+    }
+
     fn toggle_mission_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(mission) = self.mission_view() else {
             return;

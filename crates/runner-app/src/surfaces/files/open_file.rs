@@ -627,6 +627,7 @@ pub(crate) struct UnifiedViewer {
     pub(crate) tabs: FileTabs,
     pub(super) docs: HashMap<TabKey, OpenDocument>,
     pub(crate) tree_hidden: bool,
+    pub(crate) narrow_rail_override: bool,
     pub(crate) widened: Option<Widened>,
     pub(crate) maximized: bool,
     pub(crate) on_request_maximize: Option<PanelMaximizeCallback>,
@@ -733,6 +734,7 @@ impl UnifiedViewer {
             tabs: FileTabs::default(),
             docs: HashMap::new(),
             tree_hidden: false,
+            narrow_rail_override: false,
             widened: None,
             maximized: false,
             on_request_maximize: None,
@@ -830,7 +832,11 @@ impl UnifiedViewer {
     }
 
     pub(crate) fn set_widened(&mut self, widened: Option<Widened>, cx: &mut Context<Self>) {
-        if self.widened != widened {
+        let cleared_narrow_rail = widened.is_some_and(|w| w.tree) && self.narrow_rail_override;
+        if cleared_narrow_rail {
+            self.narrow_rail_override = false;
+        }
+        if self.widened != widened || cleared_narrow_rail {
             self.widened = widened;
             self.sync_effective_diff_mode(cx);
             cx.notify();

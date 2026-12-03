@@ -10,7 +10,7 @@ Each account shows its sign-in status, email and any available organization or p
 
 ## Switch the active account
 
-Choose **Use** beside a signed-in account, or select it from the Claude Code dropdown in the usage popover. The dropdown lists signed-in accounts and their weekly usage. **Manage accounts…** opens the Claude Code settings page. The popover, footer and **Settings → Usage** show the active account’s usage. Usage settings control sidebar badges, the check interval and the 5-hour window. Near-the-limit notifications cover the active account only.
+Choose **Use** beside a signed-in account, or select it from the Claude Code dropdown in the usage popover. The dropdown lists signed-in accounts and their weekly usage. **Manage accounts…** opens the Claude Code settings page. The popover, footer and **Settings → Usage** show the active account’s usage. Usage settings control left sidebar badges, the check interval and the 5-hour window. Near-the-limit notifications cover the active account only.
 
 The selected account shows **Active**, including when it is also **main**; both badges appear together.
 

@@ -2,6 +2,17 @@ use super::*;
 use gpui::Hsla;
 use runner_app::ui::menu::{popup_layer_positioned, PopupWidth};
 
+#[derive(Clone, Debug)]
+pub(crate) struct SwitchComputerEntry {
+    pub(crate) computer: Computer,
+    pub(crate) current: bool,
+    pub(crate) detail: String,
+    pub(crate) offline: bool,
+    pub(crate) unpaired: bool,
+    pub(crate) attention: bool,
+    pub(crate) glyph: &'static str,
+}
+
 pub(super) fn computer_detail(computer: &Computer) -> String {
     if computer.is_self {
         return crate::i18n::text("client.this_computer").into();
@@ -125,11 +136,14 @@ impl RemoteClient {
                 .absolute()
                 .inset_0(),
             );
+        let shortcut =
+            crate::keymap::shortcut_hint("switch-computer", &self.settings(cx).keymap_overrides);
         Tooltip::new(
             "sidebar-host-tooltip",
             crate::i18n::text("client.host_button"),
             button,
         )
+        .maybe_shortcut(shortcut)
         .into_any_element()
     }
     fn toggle_computer_picker(&mut self, window: &mut Window, cx: &mut Context<NativeRoot>) {
@@ -145,15 +159,44 @@ impl RemoteClient {
         }
         cx.notify();
     }
-    pub(crate) fn render_computer_picker(
-        &mut self,
-        window: &Window,
-        cx: &mut Context<NativeRoot>,
-    ) -> Option<AnyElement> {
-        if !self.ui.picker_open {
-            return None;
-        }
-        let anchor = self.ui.anchor?;
+    pub(crate) fn reconnectable_computer_name(&self) -> Option<String> {
+        self.workspace
+            .as_ref()
+            .filter(|remote| {
+                matches!(
+                    remote.connection,
+                    Connection::Reconnecting | Connection::Unreachable
+                )
+            })
+            .map(|remote| remote.computer.name.clone())
+    }
+
+    pub(crate) fn reconnect_current(&mut self, cx: &mut Context<NativeRoot>) -> bool {
+        let Some(computer_id) = self
+            .workspace
+            .as_ref()
+            .filter(|remote| {
+                matches!(
+                    remote.connection,
+                    Connection::Reconnecting | Connection::Unreachable
+                )
+            })
+            .map(|remote| remote.computer.id.clone())
+        else {
+            return false;
+        };
+        let clients = state(&self.app_store, cx);
+        clients.update(cx, |clients, cx| {
+            clients
+                .connections
+                .insert(computer_id.clone(), Connection::Opening);
+            clients.send(Command::Retry(computer_id));
+            cx.notify();
+        });
+        true
+    }
+
+    fn ordered_picker_computers(&self, cx: &App) -> (bool, Vec<Computer>) {
         let clients = state(&self.app_store, cx);
         let status = self
             .app_store
@@ -184,6 +227,80 @@ impl RemoteClient {
             }
         }
         computers.sort_by_key(|computer| !computer.is_self);
+        (signed_in, computers)
+    }
+
+    pub(crate) fn this_computer_name_and_glyph(&self, cx: &App) -> (String, &'static str) {
+        let (_, computers) = self.ordered_picker_computers(cx);
+        computers
+            .iter()
+            .find(|computer| computer.is_self)
+            .map(|computer| (computer.name.clone(), computer_glyph(computer)))
+            .unwrap_or_else(|| (String::new(), "laptop.svg"))
+    }
+
+    pub(crate) fn shown_computer_name(&self, cx: &App) -> String {
+        if let Some(remote) = &self.workspace {
+            remote.computer.name.clone()
+        } else {
+            self.this_computer_name_and_glyph(cx).0
+        }
+    }
+
+    pub(crate) fn switch_computer_entries(&self, cx: &App) -> (bool, Vec<SwitchComputerEntry>) {
+        let clients = state(&self.app_store, cx);
+        let (signed_in, computers) = self.ordered_picker_computers(cx);
+        let entries = computers
+            .into_iter()
+            .map(|computer| {
+                let current = if computer.is_self {
+                    self.workspace.is_none()
+                } else {
+                    self.workspace
+                        .as_ref()
+                        .is_some_and(|remote| remote.computer.id == computer.id)
+                };
+                let status = self.workspace.as_ref().filter(|_| current).map(|remote| {
+                    connection_status(
+                        remote.connection,
+                        clients.read(cx).latency(&computer.id),
+                        clients.read(cx).lacks_ping(&computer.id),
+                        clients.read(cx).slow(&computer.id),
+                        &computer.name,
+                    )
+                });
+                let detail = status
+                    .as_ref()
+                    .map_or_else(|| computer_detail(&computer), |status| status.text.clone());
+                let offline = !computer.is_self && !computer.online;
+                let unpaired = !computer.is_self && !computer.paired;
+                let attention = !current && clients.read(cx).needs_attention(&computer.id);
+                let glyph = computer_glyph(&computer);
+                SwitchComputerEntry {
+                    computer,
+                    current,
+                    detail,
+                    offline,
+                    unpaired,
+                    attention,
+                    glyph,
+                }
+            })
+            .collect();
+        (signed_in, entries)
+    }
+
+    pub(crate) fn render_computer_picker(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<NativeRoot>,
+    ) -> Option<AnyElement> {
+        if !self.ui.picker_open {
+            return None;
+        }
+        let anchor = self.ui.anchor?;
+        let clients = state(&self.app_store, cx);
+        let (signed_in, computers) = self.ordered_picker_computers(cx);
         let trust = self
             .app_store
             .read(cx)

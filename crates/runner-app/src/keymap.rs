@@ -10,11 +10,12 @@ use crate::{CloseFileTab, FindInFile, NextFileTab, PreviousFileTab};
 use crate::{
     CloseTab, CloseWindow, CommandPalette, ConfirmStartChat, Copy, FindInTerminal, FocusNextPane,
     FocusPreviousPane, MissionTabNext, MissionTabPrevious, NavigateNextPage, NavigatePreviousPage,
-    NewMission, NewTab, NewTerminal, NewWindow, OpenSettings, Paste, ResumeFocusedSession,
-    SearchFiles, SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6,
-    SelectTab7, SelectTab8, SelectTab9, SplitPaneDown, SplitPaneRight, StopFocusedSession,
-    SwitchSidebarView, ToggleFullscreen, ToggleMaximizePane, ToggleSessionInfo, ToggleSidebar,
-    ToggleTerminalDrawer, ZoomIn, ZoomOut, ZoomReset,
+    NewMission, NewTab, NewTerminal, NewWindow, OpenSettings, Paste, PinTab, ReconnectComputer,
+    ResumeFocusedSession, ReturnToThisComputer, SearchFiles, SelectTab1, SelectTab2, SelectTab3,
+    SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8, SelectTab9, ShowChanges, ShowFiles,
+    ShowSessions, SplitPaneDown, SplitPaneRight, StopFocusedSession, SwitchComputer,
+    SwitchSidebarView, ToggleFullscreen, ToggleMaximizePane, ToggleRightSidebar, ToggleSessionInfo,
+    ToggleSidebar, ToggleTerminalDrawer, ZoomIn, ZoomOut, ZoomReset,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -87,7 +88,7 @@ pub(crate) struct KeymapEntry {
     pub(crate) title_key: &'static str,
     pub(crate) description_key: &'static str,
     pub(crate) scope: KeymapScope,
-    pub(crate) default: KeyCombo,
+    pub(crate) default: Option<KeyCombo>,
     pub(crate) fixed: bool,
 }
 
@@ -210,6 +211,10 @@ pub(crate) fn fixed_shortcut(binding: &str) -> String {
     format_combo(&default_combo(binding, None, false))
 }
 
+pub(crate) fn shortcut_hint(id: &str, overrides: &KeymapOverrides) -> Option<String> {
+    effective_binding(id, overrides).map(|combo| format_combo(&combo))
+}
+
 pub(crate) fn entries() -> &'static [KeymapEntry] {
     static KEYMAP: std::sync::OnceLock<Vec<KeymapEntry>> = std::sync::OnceLock::new();
     KEYMAP.get_or_init(|| {
@@ -219,7 +224,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.new-window.title",
                 description_key: "keymap.new-window.description",
                 scope: KeymapScope::Global,
-                default: default_combo("shift-cmd-n", None, false),
+                default: Some(default_combo("shift-cmd-n", None, false)),
                 fixed: true,
             },
             KeymapEntry {
@@ -227,7 +232,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.new-chat.title",
                 description_key: "keymap.new-chat.description",
                 scope: KeymapScope::Global,
-                default: default_combo("cmd-n", None, false),
+                default: Some(default_combo("cmd-n", None, false)),
                 fixed: false,
             },
             KeymapEntry {
@@ -235,7 +240,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.new-terminal.title",
                 description_key: "keymap.new-terminal.description",
                 scope: KeymapScope::Global,
-                default: default_combo("cmd-t", None, false),
+                default: Some(default_combo("cmd-t", None, false)),
                 fixed: false,
             },
             KeymapEntry {
@@ -243,7 +248,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.new-mission.title",
                 description_key: "keymap.new-mission.description",
                 scope: KeymapScope::Global,
-                default: default_combo("shift-cmd-m", None, false),
+                default: Some(default_combo("shift-cmd-m", None, false)),
                 fixed: false,
             },
             KeymapEntry {
@@ -251,7 +256,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.command-palette.title",
                 description_key: "keymap.command-palette.description",
                 scope: KeymapScope::Global,
-                default: default_combo("cmd-k", None, false),
+                default: Some(default_combo("cmd-k", None, false)),
                 fixed: false,
             },
             #[cfg(target_os = "macos")]
@@ -260,15 +265,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.commands.title",
                 description_key: "keymap.commands.description",
                 scope: KeymapScope::Global,
-                default: default_combo("shift-cmd-p", None, false),
-                fixed: false,
-            },
-            KeymapEntry {
-                id: "search-files",
-                title_key: "keymap.search-files.title",
-                description_key: "keymap.search-files.description",
-                scope: KeymapScope::Global,
-                default: default_combo("shift-cmd-o", None, false),
+                default: Some(default_combo("shift-cmd-p", None, false)),
                 fixed: false,
             },
             KeymapEntry {
@@ -276,7 +273,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.toggle-session-info.title",
                 description_key: "keymap.toggle-session-info.description",
                 scope: KeymapScope::Global,
-                default: default_combo("cmd-i", None, false),
+                default: Some(default_combo("cmd-i", None, false)),
                 fixed: false,
             },
             KeymapEntry {
@@ -284,7 +281,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.toggle-sidebar.title",
                 description_key: "keymap.toggle-sidebar.description",
                 scope: KeymapScope::Global,
-                default: default_combo("cmd-s", None, false),
+                default: Some(default_combo("cmd-s", None, false)),
                 fixed: false,
             },
             KeymapEntry {
@@ -292,7 +289,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.switch-sidebar-view.title",
                 description_key: "keymap.switch-sidebar-view.description",
                 scope: KeymapScope::Global,
-                default: default_combo("cmd-.", None, false),
+                default: Some(default_combo("cmd-.", None, false)),
                 fixed: false,
             },
             KeymapEntry {
@@ -300,7 +297,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.toggle-terminal-drawer.title",
                 description_key: "keymap.toggle-terminal-drawer.description",
                 scope: KeymapScope::Mission,
-                default: default_combo("alt-f12", None, false),
+                default: Some(default_combo("alt-f12", None, false)),
                 fixed: false,
             },
             KeymapEntry {
@@ -308,7 +305,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.find-in-terminal.title",
                 description_key: "keymap.find-in-terminal.description",
                 scope: KeymapScope::Terminal,
-                default: default_combo("cmd-f", None, false),
+                default: Some(default_combo("cmd-f", None, false)),
                 fixed: false,
             },
             KeymapEntry {
@@ -316,7 +313,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.open-settings.title",
                 description_key: "keymap.open-settings.description",
                 scope: KeymapScope::Global,
-                default: default_combo("cmd-,", None, false),
+                default: Some(default_combo("cmd-,", None, false)),
                 fixed: false,
             },
             KeymapEntry {
@@ -324,7 +321,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.page-previous.title",
                 description_key: "keymap.page-previous.description",
                 scope: KeymapScope::Global,
-                default: default_combo("shift-cmd-[", None, false),
+                default: Some(default_combo("shift-cmd-[", None, false)),
                 fixed: false,
             },
             KeymapEntry {
@@ -332,7 +329,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.page-next.title",
                 description_key: "keymap.page-next.description",
                 scope: KeymapScope::Global,
-                default: default_combo("shift-cmd-]", None, false),
+                default: Some(default_combo("shift-cmd-]", None, false)),
                 fixed: false,
             },
             KeymapEntry {
@@ -340,7 +337,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.zoom-in.title",
                 description_key: "keymap.zoom-in.description",
                 scope: KeymapScope::Global,
-                default: default_combo("cmd-=", Some("+"), true),
+                default: Some(default_combo("cmd-=", Some("+"), true)),
                 fixed: false,
             },
             KeymapEntry {
@@ -348,7 +345,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.zoom-out.title",
                 description_key: "keymap.zoom-out.description",
                 scope: KeymapScope::Global,
-                default: default_combo("cmd--", None, false),
+                default: Some(default_combo("cmd--", None, false)),
                 fixed: false,
             },
             KeymapEntry {
@@ -356,7 +353,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.zoom-reset.title",
                 description_key: "keymap.zoom-reset.description",
                 scope: KeymapScope::Global,
-                default: default_combo("cmd-0", None, false),
+                default: Some(default_combo("cmd-0", None, false)),
                 fixed: false,
             },
             KeymapEntry {
@@ -364,7 +361,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.select-tab-1.title",
                 description_key: "keymap.select-tab-1.description",
                 scope: KeymapScope::Global,
-                default: default_combo("cmd-1", None, false),
+                default: Some(default_combo("cmd-1", None, false)),
                 fixed: true,
             },
             KeymapEntry {
@@ -372,7 +369,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.select-tab-2.title",
                 description_key: "keymap.select-tab-2.description",
                 scope: KeymapScope::Global,
-                default: default_combo("cmd-2", None, false),
+                default: Some(default_combo("cmd-2", None, false)),
                 fixed: true,
             },
             KeymapEntry {
@@ -380,7 +377,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.select-tab-3.title",
                 description_key: "keymap.select-tab-3.description",
                 scope: KeymapScope::Global,
-                default: default_combo("cmd-3", None, false),
+                default: Some(default_combo("cmd-3", None, false)),
                 fixed: true,
             },
             KeymapEntry {
@@ -388,7 +385,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.select-tab-4.title",
                 description_key: "keymap.select-tab-4.description",
                 scope: KeymapScope::Global,
-                default: default_combo("cmd-4", None, false),
+                default: Some(default_combo("cmd-4", None, false)),
                 fixed: true,
             },
             KeymapEntry {
@@ -396,7 +393,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.select-tab-5.title",
                 description_key: "keymap.select-tab-5.description",
                 scope: KeymapScope::Global,
-                default: default_combo("cmd-5", None, false),
+                default: Some(default_combo("cmd-5", None, false)),
                 fixed: true,
             },
             KeymapEntry {
@@ -404,7 +401,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.select-tab-6.title",
                 description_key: "keymap.select-tab-6.description",
                 scope: KeymapScope::Global,
-                default: default_combo("cmd-6", None, false),
+                default: Some(default_combo("cmd-6", None, false)),
                 fixed: true,
             },
             KeymapEntry {
@@ -412,7 +409,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.select-tab-7.title",
                 description_key: "keymap.select-tab-7.description",
                 scope: KeymapScope::Global,
-                default: default_combo("cmd-7", None, false),
+                default: Some(default_combo("cmd-7", None, false)),
                 fixed: true,
             },
             KeymapEntry {
@@ -420,7 +417,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.select-tab-8.title",
                 description_key: "keymap.select-tab-8.description",
                 scope: KeymapScope::Global,
-                default: default_combo("cmd-8", None, false),
+                default: Some(default_combo("cmd-8", None, false)),
                 fixed: true,
             },
             KeymapEntry {
@@ -428,15 +425,23 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.select-tab-9.title",
                 description_key: "keymap.select-tab-9.description",
                 scope: KeymapScope::Global,
-                default: default_combo("cmd-9", None, false),
+                default: Some(default_combo("cmd-9", None, false)),
                 fixed: true,
+            },
+            KeymapEntry {
+                id: "pin-tab",
+                title_key: "keymap.pin-tab.title",
+                description_key: "keymap.pin-tab.description",
+                scope: KeymapScope::Global,
+                default: Some(default_combo("alt-cmd-p", None, false)),
+                fixed: false,
             },
             KeymapEntry {
                 id: "pane-previous",
                 title_key: "keymap.pane-previous.title",
                 description_key: "keymap.pane-previous.description",
                 scope: KeymapScope::ChatSplit,
-                default: default_combo("cmd-[", None, false),
+                default: Some(default_combo("cmd-[", None, false)),
                 fixed: false,
             },
             KeymapEntry {
@@ -444,7 +449,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.pane-next.title",
                 description_key: "keymap.pane-next.description",
                 scope: KeymapScope::ChatSplit,
-                default: default_combo("cmd-]", None, false),
+                default: Some(default_combo("cmd-]", None, false)),
                 fixed: false,
             },
             KeymapEntry {
@@ -452,7 +457,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.split-pane-right.title",
                 description_key: "keymap.split-pane-right.description",
                 scope: KeymapScope::Global,
-                default: default_combo("cmd-d", None, false),
+                default: Some(default_combo("cmd-d", None, false)),
                 fixed: false,
             },
             KeymapEntry {
@@ -460,7 +465,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.split-pane-down.title",
                 description_key: "keymap.split-pane-down.description",
                 scope: KeymapScope::Global,
-                default: default_combo("shift-cmd-d", None, false),
+                default: Some(default_combo("shift-cmd-d", None, false)),
                 fixed: false,
             },
             KeymapEntry {
@@ -468,7 +473,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.toggle-maximize-pane.title",
                 description_key: "keymap.toggle-maximize-pane.description",
                 scope: KeymapScope::Global,
-                default: default_combo("shift-cmd-enter", None, false),
+                default: Some(default_combo("shift-cmd-enter", None, false)),
                 fixed: false,
             },
             KeymapEntry {
@@ -476,7 +481,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.close-pane.title",
                 description_key: "keymap.close-pane.description",
                 scope: KeymapScope::Global,
-                default: default_combo("cmd-w", None, false),
+                default: Some(default_combo("cmd-w", None, false)),
                 fixed: true,
             },
             KeymapEntry {
@@ -484,7 +489,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.system-close-window.title",
                 description_key: "keymap.system-close-window.description",
                 scope: KeymapScope::Global,
-                default: default_combo("shift-cmd-w", None, false),
+                default: Some(default_combo("shift-cmd-w", None, false)),
                 fixed: true,
             },
             KeymapEntry {
@@ -492,7 +497,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.stop-session.title",
                 description_key: "keymap.stop-session.description",
                 scope: KeymapScope::Global,
-                default: default_combo("shift-cmd-x", None, false),
+                default: Some(default_combo("shift-cmd-x", None, false)),
                 fixed: false,
             },
             KeymapEntry {
@@ -500,7 +505,47 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.resume-session.title",
                 description_key: "keymap.resume-session.description",
                 scope: KeymapScope::Global,
-                default: default_combo("shift-cmd-r", None, false),
+                default: Some(default_combo("shift-cmd-r", None, false)),
+                fixed: false,
+            },
+            KeymapEntry {
+                id: "toggle-right-sidebar",
+                title_key: "keymap.toggle-right-sidebar.title",
+                description_key: "keymap.toggle-right-sidebar.description",
+                scope: KeymapScope::Global,
+                default: Some(default_combo("cmd-/", None, false)),
+                fixed: false,
+            },
+            KeymapEntry {
+                id: "show-files",
+                title_key: "keymap.show-files.title",
+                description_key: "keymap.show-files.description",
+                scope: KeymapScope::Global,
+                default: Some(default_combo("shift-cmd-e", None, false)),
+                fixed: false,
+            },
+            KeymapEntry {
+                id: "show-changes",
+                title_key: "keymap.show-changes.title",
+                description_key: "keymap.show-changes.description",
+                scope: KeymapScope::Global,
+                default: Some(default_combo("shift-cmd-g", None, false)),
+                fixed: false,
+            },
+            KeymapEntry {
+                id: "show-sessions",
+                title_key: "keymap.show-sessions.title",
+                description_key: "keymap.show-sessions.description",
+                scope: KeymapScope::Mission,
+                default: Some(default_combo("shift-cmd-s", None, false)),
+                fixed: false,
+            },
+            KeymapEntry {
+                id: "search-files",
+                title_key: "keymap.search-files.title",
+                description_key: "keymap.search-files.description",
+                scope: KeymapScope::Global,
+                default: Some(default_combo("shift-cmd-o", None, false)),
                 fixed: false,
             },
             KeymapEntry {
@@ -508,7 +553,7 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.mission-tab-previous.title",
                 description_key: "keymap.mission-tab-previous.description",
                 scope: KeymapScope::Mission,
-                default: default_combo("cmd-[", None, false),
+                default: Some(default_combo("cmd-[", None, false)),
                 fixed: false,
             },
             KeymapEntry {
@@ -516,7 +561,35 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.mission-tab-next.title",
                 description_key: "keymap.mission-tab-next.description",
                 scope: KeymapScope::Mission,
-                default: default_combo("cmd-]", None, false),
+                default: Some(default_combo("cmd-]", None, false)),
+                fixed: false,
+            },
+            KeymapEntry {
+                id: "switch-computer",
+                title_key: "keymap.switch-computer.title",
+                description_key: if cfg!(any(windows, target_os = "linux")) {
+                    "keymap.switch-computer.description-win"
+                } else {
+                    "keymap.switch-computer.description"
+                },
+                scope: KeymapScope::Global,
+                default: Some(default_combo("shift-cmd-h", None, false)),
+                fixed: false,
+            },
+            KeymapEntry {
+                id: "return-to-this-computer",
+                title_key: "keymap.return-to-this-computer.title",
+                description_key: "keymap.return-to-this-computer.description",
+                scope: KeymapScope::Global,
+                default: None,
+                fixed: false,
+            },
+            KeymapEntry {
+                id: "reconnect-computer",
+                title_key: "keymap.reconnect-computer.title",
+                description_key: "keymap.reconnect-computer.description",
+                scope: KeymapScope::Global,
+                default: None,
                 fixed: false,
             },
         ]
@@ -547,7 +620,7 @@ fn reserved_entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.system-quit.title",
                 description_key: "keymap.system-quit.description",
                 scope: KeymapScope::Global,
-                default: default_combo("cmd-q", None, false),
+                default: Some(default_combo("cmd-q", None, false)),
                 fixed: true,
             },
             #[cfg(target_os = "macos")]
@@ -556,7 +629,7 @@ fn reserved_entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.system-quit-stop.title",
                 description_key: "keymap.system-quit-stop.description",
                 scope: KeymapScope::Global,
-                default: default_combo("alt-cmd-q", None, false),
+                default: Some(default_combo("alt-cmd-q", None, false)),
                 fixed: true,
             },
             #[cfg(target_os = "macos")]
@@ -565,7 +638,7 @@ fn reserved_entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.system-hide.title",
                 description_key: "keymap.system-hide.description",
                 scope: KeymapScope::Global,
-                default: default_combo("cmd-h", None, false),
+                default: Some(default_combo("cmd-h", None, false)),
                 fixed: true,
             },
             #[cfg(target_os = "macos")]
@@ -574,7 +647,7 @@ fn reserved_entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.system-hide-others.title",
                 description_key: "keymap.system-hide-others.description",
                 scope: KeymapScope::Global,
-                default: default_combo("alt-cmd-h", None, false),
+                default: Some(default_combo("alt-cmd-h", None, false)),
                 fixed: true,
             },
             // Ctrl+M is Return in a terminal, so only macOS binds Minimize.
@@ -584,7 +657,7 @@ fn reserved_entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.system-minimize.title",
                 description_key: "keymap.system-minimize.description",
                 scope: KeymapScope::Global,
-                default: default_combo("cmd-m", None, false),
+                default: Some(default_combo("cmd-m", None, false)),
                 fixed: true,
             },
             KeymapEntry {
@@ -592,7 +665,7 @@ fn reserved_entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.system-toggle-fullscreen.title",
                 description_key: "keymap.system-toggle-fullscreen.description",
                 scope: KeymapScope::Global,
-                default: default_combo("ctrl-cmd-f", None, false),
+                default: Some(default_combo("ctrl-cmd-f", None, false)),
                 fixed: true,
             },
             KeymapEntry {
@@ -604,7 +677,7 @@ fn reserved_entries() -> &'static [KeymapEntry] {
                     "keymap.copy.description"
                 },
                 scope: KeymapScope::Terminal,
-                default: default_combo("cmd-c", None, false),
+                default: Some(default_combo("cmd-c", None, false)),
                 fixed: true,
             },
             KeymapEntry {
@@ -612,7 +685,7 @@ fn reserved_entries() -> &'static [KeymapEntry] {
                 title_key: "keymap.system-paste.title",
                 description_key: "keymap.system-paste.description",
                 scope: KeymapScope::Global,
-                default: default_combo("cmd-v", None, false),
+                default: Some(default_combo("cmd-v", None, false)),
                 fixed: true,
             },
         ]
@@ -668,12 +741,14 @@ pub(crate) fn normalize_overrides(overrides: &mut KeymapOverrides) {
 pub(crate) fn effective_binding(id: &str, overrides: &KeymapOverrides) -> Option<KeyCombo> {
     let entry = entry(id)?;
     if is_tab_selection_entry(entry) {
-        return (!tab_selection_unbound(overrides)).then(|| entry.default.clone());
+        return (!tab_selection_unbound(overrides))
+            .then(|| entry.default.clone())
+            .flatten();
     }
     match overrides.get(id) {
         Some(None) => None,
         Some(Some(combo)) if !entry.fixed => Some(combo.clone()),
-        _ => Some(entry.default.clone()),
+        _ => entry.default.clone(),
     }
 }
 
@@ -693,7 +768,7 @@ pub(crate) fn is_overridden(id: &str, overrides: &KeymapOverrides) -> bool {
     }
     match overrides.get(id) {
         None => false,
-        Some(None) => true,
+        Some(None) => entry.default.is_some(),
         Some(Some(_)) => !entry.fixed,
     }
 }
@@ -718,7 +793,7 @@ pub(crate) fn find_conflict(
             // A fixed key stays reserved while it is turned off, so turning
             // it off never frees it for another shortcut.
             let binding = if other.fixed {
-                Some(other.default.clone())
+                other.default.clone()
             } else {
                 effective_binding(other.id, overrides)
             };
@@ -727,9 +802,12 @@ pub(crate) fn find_conflict(
                 && binding.is_some_and(|binding| combos_collide(&binding, candidate))
         })
         .or_else(|| {
-            reserved_entries()
-                .iter()
-                .find(|other| combos_collide(&other.default, candidate))
+            reserved_entries().iter().find(|other| {
+                other
+                    .default
+                    .as_ref()
+                    .is_some_and(|default| combos_collide(default, candidate))
+            })
         })
 }
 
@@ -743,8 +821,10 @@ pub(crate) fn clear_override(
     let Some(entry) = entry(id) else {
         return Ok(false);
     };
-    if let Some(conflict) = find_conflict(&entry.default, id, overrides) {
-        return Err(conflict);
+    if let Some(default) = entry.default.as_ref() {
+        if let Some(conflict) = find_conflict(default, id, overrides) {
+            return Err(conflict);
+        }
     }
     overrides.remove(id);
     Ok(true)
@@ -1134,6 +1214,15 @@ fn binding_context(entry: &KeymapEntry, combo: &KeyCombo) -> Option<&'static str
         "toggle-sidebar" | "switch-sidebar-view" | "toggle-session-info" => {
             Some("!TextInput && !Settings")
         }
+        "pin-tab" => Some("!TextInput && !Settings && !CommandPalette"),
+        // ⇧⌘G stays Previous match while a find bar has focus.
+        "show-changes" => Some("!TerminalFind && !FileFind && !Settings && !CommandPalette"),
+        "toggle-right-sidebar"
+        | "show-files"
+        | "switch-computer"
+        | "return-to-this-computer"
+        | "reconnect-computer" => Some("!Settings && !CommandPalette"),
+        "show-sessions" => Some("Mission && !CommandPalette"),
         // The open find bar sits beside the terminal, outside its context.
         "find-in-terminal" => Some("Terminal || TerminalFind"),
         _ => entry.scope.context(),
@@ -1285,6 +1374,7 @@ pub(crate) fn install_bindings(
                 "select-tab-7" => load_binding(&binding, SelectTab7, context, cx),
                 "select-tab-8" => load_binding(&binding, SelectTab8, context, cx),
                 "select-tab-9" => load_binding(&binding, SelectTab9, context, cx),
+                "pin-tab" => load_binding(&binding, PinTab, context, cx),
                 "pane-previous" => load_binding(&binding, FocusPreviousPane, context, cx),
                 "pane-next" => load_binding(&binding, FocusNextPane, context, cx),
                 "split-pane-right" => load_binding(&binding, SplitPaneRight, context, cx),
@@ -1292,8 +1382,17 @@ pub(crate) fn install_bindings(
                 "toggle-maximize-pane" => load_binding(&binding, ToggleMaximizePane, context, cx),
                 "stop-session" => load_binding(&binding, StopFocusedSession, context, cx),
                 "resume-session" => load_binding(&binding, ResumeFocusedSession, context, cx),
+                "toggle-right-sidebar" => load_binding(&binding, ToggleRightSidebar, context, cx),
+                "show-files" => load_binding(&binding, ShowFiles, context, cx),
+                "show-changes" => load_binding(&binding, ShowChanges, context, cx),
+                "show-sessions" => load_binding(&binding, ShowSessions, context, cx),
                 "mission-tab-previous" => load_binding(&binding, MissionTabPrevious, context, cx),
                 "mission-tab-next" => load_binding(&binding, MissionTabNext, context, cx),
+                "switch-computer" => load_binding(&binding, SwitchComputer, context, cx),
+                "return-to-this-computer" => {
+                    load_binding(&binding, ReturnToThisComputer, context, cx)
+                }
+                "reconnect-computer" => load_binding(&binding, ReconnectComputer, context, cx),
                 _ => continue,
             };
             cx.bind_keys([key_binding]);

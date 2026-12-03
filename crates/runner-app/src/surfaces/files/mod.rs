@@ -185,6 +185,20 @@ pub(crate) struct FilesPanel {
             Option<futures::channel::oneshot::Receiver<()>>,
         )>,
     >,
+    #[cfg(test)]
+    next_changes_probe_gate: RefCell<Option<crate::test_support::StagedReplyGate>>,
+}
+
+fn viewer_and_rail_visibility(
+    has_tabs: bool,
+    tree_hidden: bool,
+    narrow_rail_override: bool,
+    widened: Option<Widened>,
+) -> (bool, bool) {
+    let narrow_hides_rail = has_tabs && widened.is_some_and(|w| !w.tree) && !tree_hidden;
+    let show_viewer = has_tabs && !(narrow_hides_rail && narrow_rail_override);
+    let show_rail_column = !show_viewer || (widened.is_none_or(|w| w.tree) && !tree_hidden);
+    (show_viewer, show_rail_column)
 }
 
 impl FilesPanel {
@@ -609,15 +623,18 @@ impl FilesPanel {
                 (None, None, None)
             };
 
-        let has_viewer = viewer_enabled
+        let has_tabs = viewer_enabled
             && viewer_opt
                 .as_ref()
                 .is_some_and(|viewer| viewer.read(cx).has_tabs());
         let tree_hidden = viewer_opt
             .as_ref()
             .is_some_and(|viewer| viewer.read(cx).tree_hidden);
-        let show_rail_column =
-            !has_viewer || (props.widened.is_none_or(|w| w.tree) && !tree_hidden);
+        let narrow_rail_override = viewer_opt
+            .as_ref()
+            .is_some_and(|viewer| viewer.read(cx).narrow_rail_override);
+        let (has_viewer, show_rail_column) =
+            viewer_and_rail_visibility(has_tabs, tree_hidden, narrow_rail_override, props.widened);
 
         let mut rail_watches = false;
         let mut changes_rail_shown = false;
@@ -829,9 +846,11 @@ impl FilesPanel {
         if let Some(changes) = &changes_opt {
             changes.update(cx, |v, cx| v.set_shown(false, cx));
         }
-        let has_viewer = !context.remote && viewer.read(cx).has_tabs();
+        let has_tabs = !context.remote && viewer.read(cx).has_tabs();
         let tree_hidden = viewer.read(cx).tree_hidden;
-        let show_rail_column = !has_viewer || (widened.is_none_or(|w| w.tree) && !tree_hidden);
+        let narrow_rail_override = viewer.read(cx).narrow_rail_override;
+        let (has_viewer, show_rail_column) =
+            viewer_and_rail_visibility(has_tabs, tree_hidden, narrow_rail_override, widened);
         files.update(cx, |view, cx| {
             view.set_context(context.clone(), cx);
             view.set_widened(widened, cx);
@@ -925,9 +944,11 @@ impl FilesPanel {
         if let Some(files) = &files_opt {
             files.update(cx, |v, cx| v.set_shown(false, cx));
         }
-        let has_viewer = !context.remote && viewer.read(cx).has_tabs();
+        let has_tabs = !context.remote && viewer.read(cx).has_tabs();
         let tree_hidden = viewer.read(cx).tree_hidden;
-        let show_rail_column = !has_viewer || (widened.is_none_or(|w| w.tree) && !tree_hidden);
+        let narrow_rail_override = viewer.read(cx).narrow_rail_override;
+        let (has_viewer, show_rail_column) =
+            viewer_and_rail_visibility(has_tabs, tree_hidden, narrow_rail_override, widened);
         let mut not_in_git = false;
         changes.update(cx, |view, cx| {
             view.set_context(context.clone(), cx);
@@ -1222,10 +1243,254 @@ impl FilesPanel {
         )
     }
 
+    fn cached_view_changes_git_for(&self, context: &PanelContext, cx: &App) -> Option<bool> {
+        let subjects = self.subjects.borrow();
+        subjects
+            .iter()
+            .find(|b| b.subject == context.subject)
+            .and_then(|b| {
+                b.changes
+                    .as_ref()
+                    .and_then(|v| v.read(cx).changes_root_is_git())
+                    .or_else(|| {
+                        b.files
+                            .as_ref()
+                            .and_then(|v| v.read(cx).changes_root_is_git())
+                    })
+                    .or_else(|| b.viewer.read(cx).changes_root_is_git())
+            })
+    }
+
+    pub(crate) fn changes_git_for(&self, context: &PanelContext, cx: &App) -> Option<bool> {
+        if context.remote {
+            return Some(true);
+        }
+        self.cached_view_changes_git_for(context, cx).or_else(|| {
+            self.dirty_tracker
+                .borrow()
+                .as_ref()
+                .and_then(|tracker| tracker.read(cx).availability_is_git_for(context))
+        })
+    }
+
+    pub(crate) fn changes_available_for(&self, context: &PanelContext, cx: &App) -> bool {
+        self.changes_git_for(context, cx) == Some(true)
+    }
+
+    pub(crate) fn probe_changes_git(
+        &self,
+        context: &PanelContext,
+        owner: Option<EntityId>,
+        cx: &mut App,
+    ) -> Option<bool> {
+        if context.remote {
+            return Some(true);
+        }
+        if let Some(is_git) = self.cached_view_changes_git_for(context, cx) {
+            return Some(is_git);
+        }
+        let tracker = {
+            let mut slot = self.dirty_tracker.borrow_mut();
+            slot.get_or_insert_with(|| cx.new(DirtyTracker::new))
+                .clone()
+        };
+        tracker.update(cx, |tracker, cx| tracker.probe_git(context, owner, cx))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_changes_action_probe(
+        &self,
+        context: &PanelContext,
+        owner: Option<EntityId>,
+        cx: &mut App,
+    ) -> (u64, Option<crate::test_support::StagedReplyGate>) {
+        let tracker = {
+            let mut slot = self.dirty_tracker.borrow_mut();
+            slot.get_or_insert_with(|| cx.new(DirtyTracker::new))
+                .clone()
+        };
+        let probe_gen = tracker.update(cx, |tracker, cx| {
+            tracker.begin_action_probe(context, owner, cx)
+        });
+        let gate = self.next_changes_probe_gate.borrow_mut().take();
+        (probe_gen, gate)
+    }
+
+    #[cfg(not(test))]
+    pub(crate) fn begin_changes_action_probe(
+        &self,
+        context: &PanelContext,
+        owner: Option<EntityId>,
+        cx: &mut App,
+    ) -> u64 {
+        let tracker = {
+            let mut slot = self.dirty_tracker.borrow_mut();
+            slot.get_or_insert_with(|| cx.new(DirtyTracker::new))
+                .clone()
+        };
+        tracker.update(cx, |tracker, cx| {
+            tracker.begin_action_probe(context, owner, cx)
+        })
+    }
+
+    pub(crate) fn record_changes_action_probe_if_current(
+        &self,
+        context: &PanelContext,
+        probe_gen: u64,
+        is_git: Option<bool>,
+        cx: &mut App,
+    ) -> bool {
+        let Some(tracker) = self.dirty_tracker.borrow().clone() else {
+            return false;
+        };
+        tracker.update(cx, |tracker, cx| {
+            tracker.record_action_probe_if_current(context, probe_gen, is_git, cx)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stage_changes_probe_gate(&self) -> crate::test_support::StagedReplyHandle {
+        let (gate, handle) = crate::test_support::StagedReplyGate::pair();
+        *self.next_changes_probe_gate.borrow_mut() = Some(gate);
+        handle
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_changes_probe_once(&self, cx: &mut App) {
+        let tracker = {
+            let mut slot = self.dirty_tracker.borrow_mut();
+            slot.get_or_insert_with(|| cx.new(DirtyTracker::new))
+                .clone()
+        };
+        tracker.update(cx, |tracker, _| tracker.fail_next_git_probe());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn changes_probe_in_flight(&self, cx: &App) -> bool {
+        self.dirty_tracker
+            .borrow()
+            .as_ref()
+            .is_some_and(|tracker| tracker.read(cx).probe_in_flight())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn changes_probe_stats(&self, cx: &App) -> (usize, usize) {
+        self.dirty_tracker
+            .borrow()
+            .as_ref()
+            .map_or((0, 0), |tracker| tracker.read(cx).probe_stats())
+    }
+
+    pub(crate) fn rail_hidden_for(
+        &self,
+        subject: &PanelSubject,
+        widened: Option<Widened>,
+        cx: &App,
+    ) -> bool {
+        let (has_tabs, tree_hidden, narrow_rail_override) = if let Some(viewer) = self
+            .subjects
+            .borrow()
+            .iter()
+            .find(|b| &b.subject == subject)
+            .map(|b| b.viewer.clone())
+        {
+            let v = viewer.read(cx);
+            (v.has_tabs(), v.tree_hidden, v.narrow_rail_override)
+        } else if let Some(viewer) = self
+            .saved
+            .borrow()
+            .get(subject)
+            .and_then(|saved| saved.viewer.as_ref())
+        {
+            (!viewer.tabs.is_empty(), viewer.tree_hidden, false)
+        } else {
+            return false;
+        };
+        let (_, show_rail_column) =
+            viewer_and_rail_visibility(has_tabs, tree_hidden, narrow_rail_override, widened);
+        !show_rail_column
+    }
+
+    pub(crate) fn reveal_rail(
+        &self,
+        subject: &PanelSubject,
+        widened: Option<Widened>,
+        cx: &mut App,
+    ) {
+        let layout_hides_rail = widened.is_some_and(|w| !w.tree);
+        if let Some(viewer) = self
+            .subjects
+            .borrow()
+            .iter()
+            .find(|b| &b.subject == subject)
+            .map(|b| b.viewer.clone())
+        {
+            viewer.update(cx, |v, cx| {
+                let mut changed = false;
+                if v.tree_hidden {
+                    v.tree_hidden = false;
+                    changed = true;
+                }
+                if layout_hides_rail && v.has_tabs() && !v.narrow_rail_override {
+                    v.narrow_rail_override = true;
+                    changed = true;
+                }
+                if changed {
+                    v.notify_owner(cx);
+                    cx.notify();
+                }
+            });
+        }
+        if let Some(saved) = self.saved.borrow_mut().get_mut(subject) {
+            if let Some(viewer) = saved.viewer.as_mut() {
+                viewer.tree_hidden = false;
+            }
+        }
+    }
+
+    pub(crate) fn view_contains_focus(
+        &self,
+        subject: &PanelSubject,
+        view: PanelViewId,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        let subjects = self.subjects.borrow();
+        let Some(bundle) = subjects.iter().find(|b| &b.subject == subject) else {
+            return false;
+        };
+        match view {
+            PanelViewId::Files => bundle
+                .files
+                .as_ref()
+                .is_some_and(|v| v.read(cx).contains_focus(window, cx)),
+            PanelViewId::Changes => bundle
+                .changes
+                .as_ref()
+                .is_some_and(|v| v.read(cx).contains_focus(window, cx)),
+            PanelViewId::Sessions => false,
+        }
+    }
+
+    pub(crate) fn contains_focus(&self, window: &Window, cx: &App) -> bool {
+        self.subjects.borrow().iter().any(|b| {
+            b.files
+                .as_ref()
+                .is_some_and(|v| v.read(cx).contains_focus(window, cx))
+                || b.changes
+                    .as_ref()
+                    .is_some_and(|v| v.read(cx).contains_focus(window, cx))
+                || b.viewer.read(cx).contains_focus(window, cx)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn focus_shown(
         &self,
         subject: Option<&PanelSubject>,
         shown: Option<PanelViewId>,
+        widened: Option<Widened>,
+        prefer_viewer_if_rail_hidden: bool,
         fallback: &FocusHandle,
         window: &mut Window,
         cx: &mut App,
@@ -1238,7 +1503,8 @@ impl FilesPanel {
                 .find(|b| &b.subject == subject)
                 .map(|b| (b.viewer.clone(), b.files.clone(), b.changes.clone()));
             if let Some((viewer, files, changes)) = bundle {
-                let viewer_only = viewer.read(cx).has_tabs() && viewer.read(cx).tree_hidden;
+                let viewer_only =
+                    prefer_viewer_if_rail_hidden && self.rail_hidden_for(subject, widened, cx);
                 if viewer_only {
                     viewer.update(cx, |v, cx| v.focus_active(window, cx));
                     return;
@@ -1259,6 +1525,54 @@ impl FilesPanel {
                     _ => {}
                 }
             }
+        }
+        fallback.focus(window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ensure_and_focus_shown(
+        &self,
+        context: Option<&PanelContext>,
+        shown: Option<PanelViewId>,
+        widened: Option<Widened>,
+        reveal_rail: bool,
+        fallback: &FocusHandle,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(ctx) = context {
+            if ctx.remote {
+                fallback.focus(window, cx);
+                return;
+            }
+            let need_bundle = matches!(shown, Some(PanelViewId::Files | PanelViewId::Changes))
+                || (reveal_rail && self.viewer_has_tabs(&ctx.subject, cx));
+            if need_bundle {
+                if let Some(idx) = self.touch_or_create_bundle(ctx, true, cx) {
+                    match shown {
+                        Some(PanelViewId::Files) => {
+                            let _ = self.ensure_files_in_bundle(idx, ctx, cx);
+                        }
+                        Some(PanelViewId::Changes) => {
+                            let _ = self.ensure_changes_in_bundle(idx, ctx, cx);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if reveal_rail {
+                self.reveal_rail(&ctx.subject, widened, cx);
+            }
+            self.focus_shown(
+                Some(&ctx.subject),
+                shown,
+                widened,
+                !reveal_rail,
+                fallback,
+                window,
+                cx,
+            );
+            return;
         }
         fallback.focus(window, cx);
     }
@@ -1302,7 +1616,7 @@ impl FilesPanel {
             .and_then(|b| b.files.clone())
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn dirty_tracker_active(&self, cx: &App) -> bool {
         self.dirty_tracker.borrow().as_ref().is_some_and(|tracker| {
             let t = tracker.read(cx);

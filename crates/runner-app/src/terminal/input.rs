@@ -231,7 +231,8 @@ mod tests {
         let mut ctrl_period = keymap::entry("switch-sidebar-view")
             .unwrap()
             .default
-            .clone();
+            .clone()
+            .unwrap();
         ctrl_period.meta = false;
         ctrl_period.ctrl = true;
         let overrides = KeymapOverrides::from([("switch-sidebar-view".into(), Some(ctrl_period))]);
@@ -559,9 +560,14 @@ mod tests {
         terminal.test_feed(3, b"\x1b[?1049l\x1b[?1l\x1b[<u");
 
         // Other cmd chords and modified variants still route to the app, not the terminal.
-        let default_switch =
-            keymap::binding_strings(&keymap::entry("switch-sidebar-view").unwrap().default)[0]
-                .clone();
+        let default_switch = keymap::binding_strings(
+            keymap::entry("switch-sidebar-view")
+                .unwrap()
+                .default
+                .as_ref()
+                .unwrap(),
+        )[0]
+        .clone();
         for chord in [
             default_switch.as_str(),
             "cmd-.",

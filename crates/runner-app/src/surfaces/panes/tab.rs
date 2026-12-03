@@ -159,6 +159,10 @@ impl NativeRoot {
                     header.child(
                         IconButton::new("open-archived-chat-panel", "panel-right-hidden.svg")
                             .tooltip(crate::i18n::text("ui.open_side_panel"))
+                            .tooltip_shortcut(crate::keymap::shortcut_hint(
+                                "toggle-right-sidebar",
+                                &self.settings(cx).keymap_overrides,
+                            ))
                             .on_press(move |window, cx| {
                                 panel_root.update(cx, |this, cx| {
                                     this.set_chat_panel_open(true, cx);

@@ -364,6 +364,12 @@ impl FilesView {
         }
     }
 
+    pub(crate) fn contains_focus(&self, window: &Window, cx: &App) -> bool {
+        self.root_focus.contains_focused(window, cx)
+            || self.root_focus.is_focused(window)
+            || self.focus.is_focused(window)
+    }
+
     pub(crate) fn focus_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.root_focus.contains_focused(window, cx) {
             return;
@@ -775,6 +781,9 @@ impl Render for FilesView {
         let viewing = self.viewer.read(cx).has_tabs();
         if self._focus_lost.is_none() {
             self._focus_lost = Some(cx.on_focus_lost(window, Self::on_focus_lost));
+        }
+        if matches!(self.body, Body::Root(_)) && self.root_focus.is_focused(window) {
+            self.focus.focus(window, cx);
         }
         div()
             .when(cfg!(test), |view| {

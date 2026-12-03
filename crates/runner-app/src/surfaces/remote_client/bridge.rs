@@ -20,7 +20,7 @@ impl NativeRoot {
         self.remote_client.set_secondaries(HashSet::new());
     }
 
-    pub(super) fn choose_computer(
+    pub(crate) fn choose_computer(
         &mut self,
         computer: Computer,
         new_window: bool,
@@ -131,6 +131,7 @@ impl NativeRoot {
         }
         self.remote_client
             .refresh_remote_palette(&self.command_palette, cx);
+        self.sync_palette_context(cx);
         if self.window_active && self.remote_unobstructed() {
             self.remote_client.mark_remote_sessions_viewed_on_sync(cx);
         }
