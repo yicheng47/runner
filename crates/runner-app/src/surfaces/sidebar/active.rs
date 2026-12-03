@@ -494,7 +494,7 @@ impl Sidebar {
                         .items_center()
                         .gap(rems(6. / 16.))
                         .cursor_pointer()
-                        .text_size(theme::text_caption())
+                        .text_size(theme::text_meta())
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme::faint())
                         .hover(|header| header.text_color(theme::muted()))

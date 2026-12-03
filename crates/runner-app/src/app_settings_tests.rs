@@ -536,6 +536,9 @@ fn invalid_persisted_values_follow_react_fallbacks() {
     assert!(loaded.sidebar_projects_open);
     assert!(loaded.sidebar_chats_open);
 
+    fs::write(&path, r#"{"sidebarWidth":200}"#).unwrap();
+    assert_eq!(AppSettings::load(&path).unwrap().sidebar_width, SIDEBAR_MIN);
+
     assert_eq!(normalize_terminal_font_size(0), TERMINAL_FONT_SIZE_DEFAULT);
     assert_eq!(normalize_terminal_font_size(1), TERMINAL_FONT_SIZE_MIN);
 }

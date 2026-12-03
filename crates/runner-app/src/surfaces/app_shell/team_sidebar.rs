@@ -8,6 +8,7 @@ use gpui::{
 use runner_app::ui::menu::popup_layer;
 use runner_app::ui::{RoleAvatar, Tooltip};
 
+use super::sidebar::sidebar_divider;
 use crate::app_settings::SidebarSelection;
 use crate::surfaces::crews::{crew_picture, CrewListRow};
 use crate::surfaces::remote_client::RemoteItem;
@@ -193,19 +194,15 @@ impl NativeRoot {
             .min_w(px(0.))
             .flex_1()
             .h(px(26. * zoom))
-            .px(px(6. * zoom))
-            .rounded_sm()
+            .px(px(7. * zoom))
+            .rounded_md()
             .border_1()
             .border_color(if input_focused {
                 theme::accent()
-            } else if !query_text.is_empty() {
-                theme::border_strong()
             } else {
-                gpui::transparent_black()
+                theme::chrome_selected_border()
             })
-            .when(input_focused || !query_text.is_empty(), |el| {
-                el.bg(theme::bg())
-            })
+            .bg(theme::chrome_selected())
             .flex()
             .items_center()
             .gap(px(5. * zoom))
@@ -330,9 +327,9 @@ impl NativeRoot {
                 .when(cfg!(test), |el| {
                     el.debug_selector(|| "SIDEBAR_TEAM_REMOTE_STRIP".into())
                 })
-                .mx(px(8. * zoom))
+                .mx(px(12. * zoom))
                 .mt(px(6. * zoom))
-                .px(px(8. * zoom))
+                .px(px(7. * zoom))
                 .py(px(5. * zoom))
                 .rounded_md()
                 .border_1()
@@ -388,12 +385,12 @@ impl NativeRoot {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(div().mx(px(8. * zoom)).h(px(1.)).bg(theme::border()))
             .children(remote_strip)
             .child(
                 div()
                     .flex_none()
-                    .px(px(6. * zoom))
+                    .pl(px(12. * zoom))
+                    .pr(px(6. * zoom))
                     .py(px(5. * zoom))
                     .flex()
                     .items_center()
@@ -401,7 +398,7 @@ impl NativeRoot {
                     .child(filter_box)
                     .children(add_button),
             )
-            .child(div().mx(px(8. * zoom)).h(px(1.)).bg(theme::border()))
+            .child(div().flex_none().px_3().child(sidebar_divider()))
             .child(
                 div()
                     .relative()
@@ -438,7 +435,7 @@ impl NativeRoot {
                                     this.load_more_sidebar_team(kind, cx);
                                 }
                             }))
-                            .px(px(6. * zoom))
+                            .px(px(12. * zoom))
                             .py(px(6. * zoom))
                             .flex()
                             .flex_col()
@@ -538,7 +535,7 @@ impl NativeRoot {
                 })
                 .tab_index(0)
                 .w_full()
-                .px(px(8. * zoom))
+                .px(px(7. * zoom))
                 .py(px(6. * zoom))
                 .rounded_md()
                 .border_1()
@@ -735,7 +732,7 @@ impl NativeRoot {
                 })
                 .tab_index(0)
                 .w_full()
-                .px(px(8. * zoom))
+                .px(px(7. * zoom))
                 .py(px(6. * zoom))
                 .rounded_md()
                 .border_1()

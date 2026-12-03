@@ -921,7 +921,9 @@ fn sidebar_footer_fits_weekly_values_and_settings_in_one_row() {
         theme::ThemeVariant::Carbon,
         theme::ThemeVariant::RunnerLight,
     ] {
+        // 200 px is below SIDEBAR_MIN; it keeps the overflow chip covered.
         for width in [
+            200.,
             app_settings::SIDEBAR_MIN,
             app_settings::SIDEBAR_DEFAULT,
             app_settings::SIDEBAR_MAX,
@@ -983,7 +985,7 @@ fn sidebar_footer_fits_weekly_values_and_settings_in_one_row() {
                 assert!(gear.right() <= footer.right());
                 assert!(usage.right() <= host_button.left());
                 assert!(usage.size.width <= px(176. * zoom + 1.));
-                if width >= app_settings::SIDEBAR_DEFAULT {
+                if width >= app_settings::SIDEBAR_MIN {
                     assert!(gear.left() - usage.right() >= px(8. * zoom - 1.));
                     assert!(visual.debug_bounds("SIDEBAR_USAGE_OVERFLOW").is_none());
                     let entries = [
@@ -1186,7 +1188,13 @@ fn compact_header_fits_all_views_at_sidebar_min_with_update_hint_after_switcher(
         SidebarSelection::Crews,
         SidebarSelection::Roles,
     ];
-    for width in [app_settings::SIDEBAR_MIN, app_settings::SIDEBAR_DEFAULT] {
+    // Full name widths come from the default width; below SIDEBAR_MIN the name may truncate but nothing may overlap.
+    let mut full_name_widths = Vec::new();
+    for width in [
+        app_settings::SIDEBAR_DEFAULT,
+        app_settings::SIDEBAR_MIN,
+        200.,
+    ] {
         for zoom in [1., 1.5] {
             for selection in selections {
                 let mut right_edge_without_update = None;
@@ -1228,6 +1236,19 @@ fn compact_header_fits_all_views_at_sidebar_min_with_update_hint_after_switcher(
                         name.right() <= switcher.right(),
                         "width={width} zoom={zoom} selection={selection:?}: name must fit inside switcher"
                     );
+                    if width == app_settings::SIDEBAR_DEFAULT {
+                        full_name_widths.push(((zoom, selection, available), name.size.width));
+                    } else if width >= app_settings::SIDEBAR_MIN {
+                        let full = full_name_widths
+                            .iter()
+                            .find(|(key, _)| *key == (zoom, selection, available))
+                            .map(|(_, full)| *full);
+                        assert_eq!(
+                            Some(name.size.width),
+                            full,
+                            "width={width} zoom={zoom} selection={selection:?} update={available}: name must not truncate at SIDEBAR_MIN"
+                        );
+                    }
                     assert!(
                         switcher.right() <= search.left(),
                         "width={width} zoom={zoom} selection={selection:?}: switcher overlaps search ({switcher:?} {search:?})"

@@ -189,7 +189,7 @@ impl NativeRoot {
             .debug_selector(|| "SIDEBAR_VIEW_SWITCHER".into())
             .tab_index(0)
             .relative()
-            .flex_none()
+            .min_w(px(0.))
             .h(px(26. * zoom))
             .px(px(4. * zoom))
             .flex()
@@ -236,9 +236,9 @@ impl NativeRoot {
                     .when(cfg!(test), |name| {
                         name.debug_selector(|| "SIDEBAR_VIEW_NAME".into())
                     })
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .text_size(theme::text_body())
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(theme::text_title())
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::text())
                     .child(selection.label()),
@@ -270,6 +270,7 @@ impl NativeRoot {
                 switcher_tooltip,
                 switcher_button,
             )
+            .shrink()
             .into_any_element()
         };
         let search_button = div()
@@ -417,7 +418,9 @@ impl NativeRoot {
             })
             .flex_none()
             .h(px(30. * zoom))
-            .px(px(6. * zoom))
+            // The switcher's border and padding (5 px) put its icon on the section labels' 20 px column.
+            .pl(px(15. * zoom))
+            .pr(px(6. * zoom))
             .mb(px(8. * zoom))
             .flex()
             .items_center()
@@ -425,7 +428,7 @@ impl NativeRoot {
             .gap(px(2. * zoom))
             .child(
                 div()
-                    .flex_none()
+                    .min_w(px(0.))
                     .flex()
                     .items_center()
                     .gap(px(2. * zoom))
@@ -531,7 +534,7 @@ impl NativeRoot {
                 footer.debug_selector(|| "SIDEBAR_FOOTER".into())
             })
             .px_3()
-            .child(sidebar_footer_divider())
+            .child(sidebar_divider())
             .child(
                 sidebar_footer_contents(
                     usage.map(IntoElement::into_any_element),
@@ -570,6 +573,13 @@ impl NativeRoot {
             .pb_3()
             .children(titlebar)
             .child(header)
+            .child(
+                div()
+                    .flex_none()
+                    .px_3()
+                    .mb(px(8. * zoom))
+                    .child(sidebar_divider()),
+            )
             .child(body)
             .child(footer)
             .children(
@@ -745,7 +755,7 @@ pub(crate) fn sidebar_footer_contents(
         )
 }
 
-pub(crate) fn sidebar_footer_divider() -> Div {
+pub(crate) fn sidebar_divider() -> Div {
     div()
         .w_full()
         .h(px(1.))

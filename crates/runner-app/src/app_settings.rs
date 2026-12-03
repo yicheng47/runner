@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::keymap::{self, KeymapOverrides};
 use crate::theme::{DarkTheme, LightTheme, ThemeIntent, ThemeVariant};
 
-pub const SIDEBAR_MIN: f32 = 200.;
+pub const SIDEBAR_MIN: f32 = 220.;
 pub const SIDEBAR_MAX: f32 = 480.;
 pub const SIDEBAR_DEFAULT: f32 = 240.;
 pub const ZOOM_STEPS: [f32; 15] = [
@@ -1342,8 +1342,9 @@ pub fn normalize_terminal_scrollback(value: usize) -> usize {
 }
 
 pub fn normalize_sidebar_width(value: f32) -> f32 {
-    if value.is_finite() && (SIDEBAR_MIN..=SIDEBAR_MAX).contains(&value) {
-        value
+    // A width saved under an older, smaller minimum widens to the current one instead of resetting.
+    if value.is_finite() && value <= SIDEBAR_MAX {
+        value.max(SIDEBAR_MIN)
     } else {
         SIDEBAR_DEFAULT
     }
