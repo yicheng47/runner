@@ -31,7 +31,7 @@ The brand row and the `New tab`, `Role` and `Crew` rows are removed. One 30 px h
 - **Update hint ([#1204](https://github.com/yicheng47/runner/issues/1204)):** the existing download ring / Ready icon and its popover, local windows only, placed directly after the switcher, as it follows the Runner title today. Search and New tab never move when it appears or disappears.
 - **Command search ([#559](https://github.com/yicheng47/runner/issues/559)):** unchanged button, glyph, tooltip and shortcut.
 - **New tab:** an icon button (square with an accent plus) that runs today's `New tab` row action, with tooltip `New tab ⌘N`. Where the old row showed the launcher's selection (the launcher is open and its Recents row has nowhere to show, as in Active or under a collapsed section), the button shows its selected state instead.
-- Every built-in view name fits beside the update hint and both buttons at `SIDEBAR_MIN` (200 px).
+- Every built-in view name fits beside the update hint and both buttons at `SIDEBAR_MIN` (220 px). Where a name still runs out of room, such as in a wider system font, it truncates instead of pushing the buttons out of the sidebar.
 - The Runner mark stays on the launcher, About Runner, the app icon and the Windows/Linux caption bar, which already centres `Runner`; dropping the sidebar title removes that duplicate. The footer (usage · host · settings) is unchanged.
 
 ## Switcher menu
@@ -142,7 +142,7 @@ Proposed, to confirm before Phase 1b: All Hosts stays out of the menu until a ho
 
 - **Settings (`runner-app`):** `sidebar_active_only: true/false` migrates to Active/Projects; view order, enable flags, Pinned section and Status survive restart; at least one view stays enabled; Reset defaults restores the table above.
 - **Projection (`runner-app`):** the Pinned section on and off in Projects and Active, with no duplicate rows, linked groups intact under `PINNED` and in the groups, and stopped pinned rows dimmed; Status combinations keep errors and approvals visible; `⌘1`–`⌘9` match the visible order in each view; `⌘.` cycles enabled views in order and returns from Crews or Roles.
-- **Header (`runner-app`):** no brand, New tab, Role or Crew rows; the update hint directly after the switcher; a headless layout check that every view name fits at 200 px with the hint.
+- **Header (`runner-app`):** no brand, New tab, Role or Crew rows; the update hint directly after the switcher; a headless layout check that every view name fits at `SIDEBAR_MIN` (220 px) with the hint, and that at 200 px a truncated name still leaves the buttons inside the header.
 - **Crews and Roles views (`runner-app`):** filtering and paging, the `+` and row menus, empty and zero-match states, the remote read-only strip without `+`, and the breadcrumb link switching the sidebar view.
 - **Gates:** `make verify`, plus `cargo nextest run -p runner-app --stress-count 20 -E '<filter>'` on any test that waits on watcher- or timer-backed work.
 
@@ -155,6 +155,6 @@ Selected under `AGENTS.md` Test Scope because this changes the sidebar's header,
 | **WS-SIDEBAR-01** | macOS, Windows | Pin, rename, drag and collapse in Projects still work under the new header, with the Pinned section on and off. |
 | **WS-SIDEBAR-03** | macOS | Active's projection changes (Pinned section, Status); attention priority and aggregate targets must hold. |
 | **WS-SIDEBAR-04** | macOS | #748 linked groups must stay intact under `PINNED` and in Active's groups. |
-| **#1330 header and switcher** | macOS, Windows | The menu lists views and Crews/Roles with counts; `⌘.` / `Ctrl+.` cycles and returns from Crews/Roles; New tab button and `⌘N`; update hint position; 200 px width; Runner Light. |
+| **#1330 header and switcher** | macOS, Windows | The menu lists views and Crews/Roles with counts; `⌘.` / `Ctrl+.` cycles and returns from Crews/Roles; New tab button and `⌘N`; update hint position; 220 px minimum width; Runner Light. |
 | **#1330 Settings → Sidebar** | macOS | Reorder, disable (the last enabled view cannot be disabled), Pinned section and Status edits, Reset defaults and the live preview all reflect in the real sidebar after restart. |
 | **#1330 Crews and Roles views** | macOS, Windows | Filter, paging, `+` menus, row menus, empty and zero-match states; selecting opens the unchanged page and its breadcrumb switches the sidebar view; a remote host shows the read-only strip and no `+`. |

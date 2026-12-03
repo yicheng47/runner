@@ -48,6 +48,7 @@ pub struct Tooltip {
     child: AnyElement,
     focus_handle: Option<FocusHandle>,
     expand: bool,
+    shrink: bool,
     refresh: Option<(TooltipContent, Duration)>,
 }
 
@@ -63,6 +64,7 @@ impl Tooltip {
             child: child.into_any_element(),
             focus_handle: None,
             expand: false,
+            shrink: false,
             refresh: None,
         }
     }
@@ -80,12 +82,18 @@ impl Tooltip {
             child: child.into_any_element(),
             focus_handle: None,
             expand: false,
+            shrink: false,
             refresh: Some((content, interval)),
         }
     }
 
     pub fn focus_handle(mut self, focus_handle: FocusHandle) -> Self {
         self.focus_handle = Some(focus_handle);
+        self
+    }
+
+    pub fn shrink(mut self) -> Self {
+        self.shrink = true;
         self
     }
 
@@ -101,6 +109,7 @@ impl RenderOnce for Tooltip {
         let hover_content = self.content.clone();
         let refresh = self.refresh.clone();
         let expand = self.expand;
+        let shrink = self.shrink;
         let focused = self
             .focus_handle
             .as_ref()
@@ -110,6 +119,7 @@ impl RenderOnce for Tooltip {
             .id(self.id)
             .relative()
             .when(expand, |trigger| trigger.min_w(px(0.)).flex_1())
+            .when(shrink, |trigger| trigger.min_w(px(0.)))
             .when(!focused, |trigger| {
                 trigger.tooltip(move |_, cx| match refresh.clone() {
                     Some((content, interval)) => cx

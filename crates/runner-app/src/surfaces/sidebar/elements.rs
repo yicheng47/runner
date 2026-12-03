@@ -21,7 +21,7 @@ pub(crate) fn section_title(label: &'static str) -> gpui::Div {
         .debug_selector(move || format!("SIDEBAR_SECTION:{label}"))
         .px_5()
         .pb_2()
-        .text_size(theme::text_ui())
+        .text_size(theme::text_meta())
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme::faint())
         .child(label)
@@ -56,7 +56,7 @@ pub(crate) fn sidebar_section_header(
                 .child(
                     div()
                         .min_w(px(0.))
-                        .text_size(theme::text_ui())
+                        .text_size(theme::text_meta())
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(label),
                 )
