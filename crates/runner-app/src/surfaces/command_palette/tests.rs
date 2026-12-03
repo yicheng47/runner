@@ -671,14 +671,14 @@ fn switch_theme_catalog_lists_all_twelve_themes_grouped_dark_then_light() {
 }
 
 #[test]
-fn settings_catalog_lists_all_sixteen_pages_in_nav_groups_order() {
+fn settings_catalog_lists_all_seventeen_pages_in_nav_groups_order() {
     let items = settings_items(Some("0.21.1"));
     let expected_panes: Vec<SettingsPane> = NAV_GROUPS
         .iter()
         .flat_map(|(_, panes)| panes.iter().copied())
         .collect();
-    assert_eq!(expected_panes.len(), 16);
-    assert_eq!(items.len(), 16);
+    assert_eq!(expected_panes.len(), 17);
+    assert_eq!(items.len(), 17);
     let actual_panes: Vec<SettingsPane> = items
         .iter()
         .map(|item| match item.destination {
@@ -870,7 +870,10 @@ fn palette_switch_sidebar_view_is_translated_searchable_and_executes() {
     harness.visual.run_until_parked();
     harness.read_root(|root, cx| {
         assert!(!root.front_page_sidebar_collapsed());
-        assert!(root.front_page_sidebar().read(cx).active_only(cx));
+        assert_eq!(
+            root.front_page_sidebar().read(cx).sidebar_selection(cx),
+            crate::app_settings::SidebarSelection::View(crate::app_settings::PresetKind::Active)
+        );
     });
 }
 
@@ -924,7 +927,7 @@ fn palette_entry_points_esc_backspace_pill_dismiss_and_focus_restore() {
     let palette = harness.read_root(|root, _| root.command_palette.clone());
     harness.act(|root, window, cx| {
         root.start_chat_modal = None;
-        root.set_route(AppRoute::Roles, cx);
+        root.set_route(AppRoute::RoleDetail("role".into()), cx);
         window.activate_window();
         root.root_focus.focus(window, cx);
     });
@@ -1200,7 +1203,7 @@ fn switch_theme_pill_previews_live_reverts_on_esc_and_backspace_and_persists_on_
 }
 
 #[test]
-fn settings_pill_opens_every_one_of_the_sixteen_settings_pages() {
+fn settings_pill_opens_every_one_of_the_seventeen_settings_pages() {
     use crate::surfaces::start_chat::tests::modal_harness;
     use crate::surfaces::start_chat::ChatMode;
 
@@ -1212,7 +1215,7 @@ fn settings_pill_opens_every_one_of_the_sixteen_settings_pages() {
         .iter()
         .flat_map(|(_, panes)| panes.iter().copied())
         .collect();
-    assert_eq!(all_panes.len(), 16);
+    assert_eq!(all_panes.len(), 17);
 
     for (index, expected_pane) in all_panes.into_iter().enumerate() {
         harness.act(|root, window, cx| {

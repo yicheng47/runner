@@ -283,6 +283,15 @@ impl Sidebar {
                 row.debug_selector(|| "REMOTE_SIDEBAR_ROW".into())
             })
             .when(!live, |row| row.text_color(theme::faint()))
+            .map(|row| {
+                #[cfg(test)]
+                let row = if node.pinned_position.is_some() && !live {
+                    crate::theme_snapshot::note_text("SIDEBAR_STOPPED_PINNED_ROW", row)
+                } else {
+                    row
+                };
+                row
+            })
             .children(group.links.map(link_count))
             .child(trailing)
             .on_hover({
@@ -451,6 +460,18 @@ impl Sidebar {
                 row.tooltip(move |_, cx| runner_app::ui::tooltip::tooltip_view(tip.clone(), cx))
             })
             .when_some(shape, |row, shape| shape.apply(row))
+            .when(!summary.any_session_live, |row| {
+                row.text_color(theme::faint())
+            })
+            .map(|row| {
+                #[cfg(test)]
+                let row = if node.pinned_position.is_some() && !summary.any_session_live {
+                    crate::theme_snapshot::note_text("SIDEBAR_STOPPED_PINNED_ROW", row)
+                } else {
+                    row
+                };
+                row
+            })
             .when(self.front_page.is_remote(), |row| {
                 row.debug_selector(|| "REMOTE_SIDEBAR_ROW".into())
             })
@@ -720,30 +741,60 @@ impl Sidebar {
         let before_marker = format!("project:{}:false", node.id);
         let after_marker = format!("project:{}:true", node.id);
         if self.drop_marker.as_deref() == Some(container_marker.as_str()) {
-            header_wrap = header_wrap
-                .border_1()
-                .border_color(theme::accent())
-                .rounded_sm();
+            header_wrap = header_wrap.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(theme::accent()),
+            );
         } else if self.drop_marker.as_deref() == Some(before_marker.as_str()) {
-            header_wrap = header_wrap.border_t_2().border_color(theme::accent());
+            header_wrap = header_wrap.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(2.))
+                    .bg(theme::accent()),
+            );
         } else if self.drop_marker.as_deref() == Some(after_marker.as_str()) {
-            header_wrap = header_wrap.border_b_2().border_color(theme::accent());
+            header_wrap = header_wrap.child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(2.))
+                    .bg(theme::accent()),
+            );
         }
+        let clear_project_marker = container_marker.clone();
         div()
             .flex()
             .flex_col()
             .gap(rems(2. / 16.))
+            .on_drag_move::<SidebarNodeDrag>(cx.listener(
+                move |this, event: &DragMoveEvent<SidebarNodeDrag>, _, cx| {
+                    if !event.bounds.contains(&event.event.position)
+                        && this.drop_marker.as_deref() == Some(clear_project_marker.as_str())
+                    {
+                        let dragged = event.drag(cx).node_id.clone();
+                        this.clear_drop_target(&dragged, cx);
+                    }
+                },
+            ))
             .child(header_wrap)
             .children((!collapsed).then(|| {
                 project_children()
+                    .relative()
                     .children(launcher_here.then(|| self.launcher_row(cx)))
                     .children(if nested.is_empty() {
-                        if self.dragged_id.is_some() {
-                            vec![self.render_empty_project_drop_area(node.id.clone(), cx)]
-                        } else if launcher_here {
+                        if launcher_here {
                             Vec::new()
                         } else {
-                            vec![empty_sidebar_label(crate::i18n::text("ui.empty"))]
+                            vec![self.render_empty_project_drop_area(node.id.clone(), cx)]
                         }
                     } else {
                         self.render_scope(
@@ -762,6 +813,8 @@ impl Sidebar {
                             DropKind::Leaf,
                             Some(node.id.clone()),
                             nested_ids,
+                            rems(8. / 16.).into(),
+                            px(0.).into(),
                             cx,
                         )
                     }))
@@ -782,7 +835,6 @@ impl Sidebar {
                 "sidebar-empty-project-drop-{project_node_id}"
             )))
             .relative()
-            .min_h(rems(28. / 16.))
             .flex_none()
             .on_drag_move::<SidebarNodeDrag>(cx.listener(
                 move |this, event: &DragMoveEvent<SidebarNodeDrag>, _, cx| {
@@ -795,18 +847,69 @@ impl Sidebar {
             ))
             .on_drop(cx.listener(|this, drag: &SidebarNodeDrag, window, cx| {
                 this.commit_sidebar_drop(&drag.node_id, window, cx);
-            }));
+            }))
+            .child(empty_sidebar_label(crate::i18n::text("ui.empty")));
         if active {
-            area = area.border_t_2().border_color(theme::accent());
+            area = area.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(2.))
+                    .bg(theme::accent()),
+            );
         }
         area.into_any_element()
     }
 
+    pub(super) fn render_empty_root_drop_area(&self, cx: &mut Context<Self>) -> AnyElement {
+        let active = self.drop_marker.as_deref() == Some("container:root");
+        let mut area = div()
+            .id("sidebar-empty-root-drop")
+            .relative()
+            .flex_none()
+            .on_drag_move::<SidebarNodeDrag>(cx.listener(
+                move |this, event: &DragMoveEvent<SidebarNodeDrag>, _, cx| {
+                    if !event.bounds.contains(&event.event.position) {
+                        return;
+                    }
+                    let dragged = event.drag(cx).node_id.clone();
+                    this.update_root_container_drop_target(&dragged, &[], cx);
+                },
+            ))
+            .on_drop(cx.listener(|this, drag: &SidebarNodeDrag, window, cx| {
+                this.commit_sidebar_drop(&drag.node_id, window, cx);
+            }))
+            .child(
+                div()
+                    .when(cfg!(test), |el| {
+                        el.debug_selector(|| "SIDEBAR_EMPTY_ROOT_LABEL".into())
+                    })
+                    .child(empty_sidebar_label(crate::i18n::text("ui.no_chats_yet"))),
+            );
+        if active {
+            area = area.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(2.))
+                    .bg(theme::accent()),
+            );
+        }
+        area.into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_end_drop_divider(
         &self,
         kind: DropKind,
         parent_id: Option<String>,
         visible_ids: Vec<String>,
+        inset_left: gpui::Length,
+        inset_right: gpui::Length,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let hovered_id = visible_ids
@@ -818,13 +921,16 @@ impl Sidebar {
         let marker = format!("end:{marker_prefix}:{scope}");
         let active = self.drop_marker.as_deref() == Some(marker.as_str());
         let drop_marker = marker.clone();
+        // Position out of normal flow so starting a drag never shifts lower sections such as RECENTS.
         let mut divider = div()
             .id(SharedString::from(format!(
                 "sidebar-end-drop-{marker_prefix}-{scope}"
             )))
-            .relative()
+            .absolute()
+            .left(inset_left)
+            .right(inset_right)
+            .bottom(rems(-4. / 16.))
             .h(rems(6. / 16.))
-            .flex_none()
             .on_drag_move::<SidebarNodeDrag>(cx.listener(
                 move |this, event: &DragMoveEvent<SidebarNodeDrag>, _, cx| {
                     if !event.bounds.contains(&event.event.position) {

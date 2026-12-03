@@ -77,7 +77,7 @@ fn shown(harness: &mut ModalHarness, selector: &'static str) -> bool {
 #[test]
 fn mission_entry_points_show_a_page_and_dismiss_back_through_steps() {
     let mut harness = harness();
-    harness.act(|root, window, cx| root.open_crews(window, cx));
+    harness.act(|root, window, cx| root.open_crew_editor("crew".into(), window, cx));
     harness.act(|root, window, cx| root.new_mission_action(&NewMission, window, cx));
     harness.act(|root, _, cx| {
         assert_eq!(root.route, AppRoute::Launcher);
@@ -93,7 +93,7 @@ fn mission_entry_points_show_a_page_and_dismiss_back_through_steps() {
     harness.act(|root, _, cx| assert_eq!(step(root, cx), Step::Start));
     harness.visual.simulate_keystrokes("escape");
     harness.visual.run_until_parked();
-    harness.act(|root, _, _| assert_eq!(root.route, AppRoute::Crews));
+    harness.act(|root, _, _| assert_eq!(root.route, AppRoute::CrewEditor("crew".into())));
 }
 
 #[test]
@@ -468,7 +468,7 @@ fn failed_and_canceled_starts_keep_the_destination_collapsed() {
                         );
                     });
                 }
-                root.open_crews(window, cx);
+                root.open_crew_editor("crew".into(), window, cx);
                 root.open_launcher_page(scope.clone(), Step::Start, false, window, cx);
                 if kind == "chat" {
                     root.finish_local_chat_launch(
@@ -511,7 +511,7 @@ fn failed_and_canceled_starts_keep_the_destination_collapsed() {
                     .iter()
                     .all(|node| node.node_type == runner_core::protocol::node::NodeType::Project));
                 if kind == "cancel" {
-                    assert_eq!(root.route, AppRoute::Crews);
+                    assert_eq!(root.route, AppRoute::CrewEditor("crew".into()));
                 } else if kind == "chat" {
                     assert!(root.chat_error.is_some());
                 } else {
@@ -533,7 +533,7 @@ fn crew_step_lists_crews_with_roles_and_a_roleless_crew_dimmed_that_opens_its_pa
         )
     });
     let (alpha, empty) = ids;
-    harness.act(|root, window, cx| root.open_crews(window, cx));
+    harness.act(|root, window, cx| root.open_crew_editor(alpha.clone(), window, cx));
     harness.act(|root, window, cx| root.new_mission_action(&NewMission, window, cx));
     harness.act(|root, window, cx| {
         let launcher = active_launcher(root, cx);

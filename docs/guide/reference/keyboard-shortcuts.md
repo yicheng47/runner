@@ -21,14 +21,14 @@ In macOS terminal panes, **Settings → Terminal → Option as Meta key** defaul
 | Search files by name in the side panel's folder | ⇧⌘O | Ctrl+Shift+O |
 | Toggle session or mission info popover | ⌘I | Ctrl+Shift+I |
 | Toggle sidebar | ⌘S | Ctrl+B |
-| Switch sidebar view (Projects / Active) | ⌘. | Ctrl+. |
+| Switch sidebar view (cycle enabled views, or return from Crews / Roles) | ⌘. | Ctrl+. |
 | Toggle mission terminal drawer | ⌥F12 | Alt+F12 |
 | Open Settings | ⌘, | Ctrl+, |
 | Previous recently viewed page | ⇧⌘[ | Ctrl+Shift+[ |
 | Next recently viewed page | ⇧⌘] | Ctrl+Shift+] |
 | Select visible sidebar row 1–9 | ⌘1–9 | Ctrl+1–9 |
 
-In Projects, number shortcuts follow the visible tabs and missions, with a linked group's missions right after their chat. In Active, they follow tabs and missions from top to bottom across Agents and Terminals, skipping collapsed headings and the missions of a collapsed group; a split tab opens on the pane that needs attention. Hold the primary modifier to reveal each row's shortcut hint (⌘1–⌘9 or Ctrl+1–Ctrl+9) when the selection binding is enabled.
+**⌘.** / **Ctrl+.** cycles through the enabled views in the order configured in **Settings → Sidebar**, expands a collapsed sidebar, and returns from **Crews** or **Roles** to your last session view. Number shortcuts follow the visible tabs and missions from **PINNED** through the active view's sections—with a linked group's missions right after their chat, skipping collapsed headings and the missions of a collapsed group—and open a split tab on the pane that needs attention; while the sidebar is on **Crews** or **Roles**, number shortcuts keep the last session view's order and show no pills. Hold the primary modifier to reveal each row's shortcut hint (⌘1–⌘9 or Ctrl+1–Ctrl+9) when the selection binding is enabled.
 
 Inside the command palette, **Backspace** on an empty query (or clicking **×** on the active pill) pops back to root commands. **Esc** dismisses the palette immediately when opened directly into **Search** via **⌘K** or the sidebar button; from a pill opened out of root commands, **Esc** reverts any live theme preview and returns to root commands, and a second **Esc** closes the palette.
 

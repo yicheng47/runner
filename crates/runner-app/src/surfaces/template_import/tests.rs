@@ -291,18 +291,30 @@ role = "reviewer"
 #[test]
 fn template_entry_points_show_locally_and_hide_on_remote_host() {
     let mut h = harness("template-entry-local", &[Runtime::ClaudeCode]);
-    h.update(|root, window, cx| root.open_crews(window, cx));
-    h.wait_visual("crews empty loaded", |v| {
-        v.debug_bounds("EMPTY_IMPORT_CREW").is_some()
+    h.update(|root, window, cx| {
+        root.select_sidebar_view(crate::app_settings::SidebarSelection::Crews, window, cx)
     });
-    assert!(h.visual.debug_bounds("CREWS_IMPORT").is_some());
-    assert!(h.visual.debug_bounds("CREWS_BROWSE_SAMPLES").is_some());
-    assert!(h.visual.debug_bounds("EMPTY_IMPORT_CREW").is_some());
-    assert!(h.visual.debug_bounds("EMPTY_BROWSE_SAMPLES").is_some());
+    h.wait_visual("crews empty loaded", |v| {
+        v.debug_bounds("SIDEBAR_TEAM_EMPTY_IMPORT").is_some()
+    });
+    assert!(h.visual.debug_bounds("SIDEBAR_TEAM_ADD").is_some());
+    assert!(h.visual.debug_bounds("SIDEBAR_TEAM_EMPTY_IMPORT").is_some());
+    assert!(h
+        .visual
+        .debug_bounds("SIDEBAR_TEAM_EMPTY_SAMPLES")
+        .is_some());
 
-    h.update(|root, window, cx| root.open_roles(window, cx));
-    h.wait_visual("roles loaded", |v| v.debug_bounds("ROLES_IMPORT").is_some());
-    assert!(h.visual.debug_bounds("ROLES_IMPORT").is_some());
+    h.update(|root, window, cx| {
+        root.select_sidebar_view(crate::app_settings::SidebarSelection::Roles, window, cx)
+    });
+    h.wait_visual("roles loaded", |v| {
+        v.debug_bounds("SIDEBAR_TEAM_ADD").is_some()
+            && v.debug_bounds("SIDEBAR_TEAM_EMPTY_IMPORT").is_some()
+    });
+    assert!(h
+        .visual
+        .debug_bounds("SIDEBAR_TEAM_EMPTY_SAMPLES")
+        .is_none());
 
     let role = h.create_role("alpha", Runtime::ClaudeCode);
     let crew = runner_daemon::ops::crew::crew_create(
@@ -338,27 +350,38 @@ fn template_entry_points_show_locally_and_hide_on_remote_host() {
     visual.run_until_parked();
     fake.queue_result("catalog", Ok(remote::library_catalog(1)));
     window
-        .update(&mut visual, |root, window, cx| root.open_crews(window, cx))
+        .update(&mut visual, |root, window, cx| {
+            root.select_sidebar_view(crate::app_settings::SidebarSelection::Crews, window, cx)
+        })
         .unwrap();
     visual.run_until_parked();
-    assert!(visual.debug_bounds("CREWS_IMPORT").is_none());
-    assert!(visual.debug_bounds("CREWS_BROWSE_SAMPLES").is_none());
-    assert!(visual.debug_bounds("EMPTY_IMPORT_CREW").is_none());
+    assert!(visual.debug_bounds("SIDEBAR_TEAM_REMOTE_STRIP").is_some());
+    assert!(visual.debug_bounds("SIDEBAR_TEAM_ADD").is_none());
+    assert!(visual.debug_bounds("SIDEBAR_TEAM_EMPTY_IMPORT").is_none());
 
     fake.queue_result("catalog", Ok(remote::library_catalog(1)));
     window
-        .update(&mut visual, |root, window, cx| root.open_roles(window, cx))
+        .update(&mut visual, |root, window, cx| {
+            root.select_sidebar_view(crate::app_settings::SidebarSelection::Roles, window, cx)
+        })
         .unwrap();
     visual.run_until_parked();
-    assert!(visual.debug_bounds("ROLES_IMPORT").is_none());
+    assert!(visual.debug_bounds("SIDEBAR_TEAM_REMOTE_STRIP").is_some());
+    assert!(visual.debug_bounds("SIDEBAR_TEAM_ADD").is_none());
 }
 
 #[test]
 fn step1_error_recovery_and_choose_file_prompt_work() {
     let mut h = harness("template-error-retry", &[Runtime::ClaudeCode]);
-    h.update(|root, window, cx| root.open_crews(window, cx));
-    h.wait_visual("crews loaded", |v| v.debug_bounds("CREWS_IMPORT").is_some());
-    h.click("CREWS_IMPORT");
+    h.update(|root, window, cx| {
+        root.select_sidebar_view(crate::app_settings::SidebarSelection::Crews, window, cx)
+    });
+    h.wait_visual("crews loaded", |v| {
+        v.debug_bounds("SIDEBAR_TEAM_ADD").is_some()
+    });
+    h.click("SIDEBAR_TEAM_ADD");
+    assert!(h.visual.debug_bounds("SIDEBAR_TEAM_ADD_IMPORT").is_some());
+    h.click("SIDEBAR_TEAM_ADD_IMPORT");
     assert!(h.visual.debug_bounds("TEMPLATE_IMPORT_DROP_ZONE").is_some());
 
     h.click("TEMPLATE_IMPORT_CHOOSE_FILE");

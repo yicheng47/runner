@@ -314,7 +314,10 @@ fn new_tab_uses_the_hosts_opening_tab_project_and_picker_close_restores_navigati
         .unwrap();
 
     fake.queue_result("catalog", Ok(catalog()));
-    for item in [RemoteItem::Roles, RemoteItem::Crews] {
+    for item in [
+        RemoteItem::RoleDetail("host-role".into()),
+        RemoteItem::CrewDetail("host-crew".into()),
+    ] {
         fake.queue_result("catalog", Ok(catalog()));
         window
             .update(&mut cx, |root, window, cx| {
@@ -759,12 +762,15 @@ fn a_host_crew_page_start_shows_the_launcher_page_on_that_crews_goal_step() {
     let (_temp, mut cx, window, fake) = setup(None);
     fake.queue_result("catalog", Ok(catalog()));
     window
-        .update(&mut cx, |root, window, cx| root.open_crews(window, cx))
+        .update(&mut cx, |root, window, cx| {
+            root.select_sidebar_view(crate::app_settings::SidebarSelection::Crews, window, cx);
+            root.open_remote_crew_detail("host-crew".into(), window, cx);
+        })
         .unwrap();
     cx.run_until_parked();
     fake.queue_result("catalog", Ok(catalog()));
     let mut visual = VisualTestContext::from_window(window.into(), &cx);
-    let start = visual.debug_bounds("CREW_ROW_START:host-crew").unwrap();
+    let start = visual.debug_bounds("REMOTE_CREW_START").unwrap();
     visual.simulate_click(start.center(), Default::default());
     visual.run_until_parked();
     window

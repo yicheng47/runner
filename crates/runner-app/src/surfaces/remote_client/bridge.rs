@@ -3,6 +3,8 @@ use super::*;
 impl NativeRoot {
     fn clear_remote_transients(&mut self) {
         self.usage.close();
+        self.sidebar_switcher.close_without_focus();
+        self.sidebar_team_add_menu.close_without_focus();
         self.remote_client.usage_popover = None;
         self.start_chat_modal = None;
         self.clear_template_import_modal();
@@ -81,6 +83,12 @@ impl NativeRoot {
         let in_settings = self.route == crate::surfaces::AppRoute::Settings;
         self.remote_client
             .return_to_this_computer(!in_settings, window, cx);
+        let local_selection = self.settings(cx).sidebar.current;
+        if local_selection != self.last_local_sidebar_selection {
+            self.last_local_sidebar_selection = local_selection;
+            self.ensure_sidebar_team_loaded(local_selection, cx);
+            self.sync_sidebar_shortcut_rows(cx);
+        }
         if in_settings && window.focused(cx).is_none() {
             self.focus_settings_page(window, cx);
         }
@@ -165,14 +173,15 @@ impl NativeRoot {
             .workspace
             .as_ref()
             .and_then(|remote| remote.active.clone());
-        let body = if matches!(library, Some(RemoteItem::Roles)) {
-            self.render_roles_page(window, cx)
-        } else if matches!(library, Some(RemoteItem::Crews)) {
-            self.render_crews_page(window, cx)
-        } else if mission {
-            self.remote_client.mission_surface(cx).into_any_element()
-        } else {
-            self.render_active_tab(window, cx)
+        let body = match library {
+            Some(RemoteItem::RoleDetail(role_id)) => {
+                self.render_remote_role_detail(&role_id, window, cx)
+            }
+            Some(RemoteItem::CrewDetail(crew_id)) => {
+                self.render_remote_crew_detail(&crew_id, window, cx)
+            }
+            _ if mission => self.remote_client.mission_surface(cx).into_any_element(),
+            _ => self.render_active_tab(window, cx),
         };
         self.remote_client.render_remote_workspace(body, cx)
     }

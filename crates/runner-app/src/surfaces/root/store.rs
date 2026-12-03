@@ -66,8 +66,14 @@ impl NativeRoot {
             if !settings.show_side_panel {
                 self.side_panel.clear_all_maximized();
             }
-            self.sync_role_page_size(cx);
-            self.sync_crew_page_size(cx);
+            if self.remote_client.is_local()
+                && settings.sidebar.current != self.last_local_sidebar_selection
+            {
+                let selection = settings.sidebar.current;
+                self.last_local_sidebar_selection = selection;
+                self.ensure_sidebar_team_loaded(selection, cx);
+                self.sync_sidebar_shortcut_rows(cx);
+            }
             let language = self.settings(cx).language.key();
             self.settings_page
                 .language
@@ -157,17 +163,25 @@ impl NativeRoot {
             self.sync_cached_active_chat_detail(cx);
         }
         if reactions.reload_role_surfaces {
-            match self.route.clone() {
-                AppRoute::Roles => self.load_local_role_page(cx),
-                AppRoute::RoleDetail(handle) => self.load_role_detail(handle, cx),
-                _ => {}
+            if self.sidebar.read(cx).sidebar_selection(cx)
+                == crate::app_settings::SidebarSelection::Roles
+                || self.role_surfaces.list.loaded
+            {
+                self.load_local_role_page(cx);
+            }
+            if let AppRoute::RoleDetail(handle) = self.route.clone() {
+                self.load_role_detail(handle, cx);
             }
         }
         if reactions.reload_crew_surfaces {
-            match self.route.clone() {
-                AppRoute::Crews => self.load_local_crew_page(cx),
-                AppRoute::CrewEditor(crew_id) => self.load_crew_editor(crew_id, cx),
-                _ => {}
+            if self.sidebar.read(cx).sidebar_selection(cx)
+                == crate::app_settings::SidebarSelection::Crews
+                || self.crew_surfaces.list.loaded
+            {
+                self.load_local_crew_page(cx);
+            }
+            if let AppRoute::CrewEditor(crew_id) = self.route.clone() {
+                self.load_crew_editor(crew_id, cx);
             }
         }
         if reactions.apply_terminal_settings {

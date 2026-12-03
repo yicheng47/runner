@@ -1,5 +1,6 @@
 use runner_core::protocol::model::{CodexSpeed, Runtime};
 
+#[cfg(test)]
 use chrono::{DateTime, TimeZone};
 use gpui::Context;
 use runner_app::ui::SelectOption;
@@ -10,9 +11,9 @@ use runner_core::protocol::runtime::{RuntimeCatalogEntry, RuntimeCatalogOption};
 use runner_core::protocol::slot::CrewMembership;
 
 use super::*;
-pub(super) use crate::surfaces::profile_page::{
-    local_short_timestamp, prompt_meta, short_id, short_timestamp,
-};
+#[cfg(test)]
+pub(super) use crate::surfaces::profile_page::short_timestamp;
+pub(super) use crate::surfaces::profile_page::{local_short_timestamp, prompt_meta, short_id};
 use crate::*;
 
 #[derive(Clone, Copy)]
@@ -398,6 +399,7 @@ pub(super) fn distinct_crew_count(crews: &[CrewMembership]) -> usize {
         .len()
 }
 
+#[cfg(test)]
 pub(super) fn crews_label(count: i64) -> String {
     if count > 0 {
         count.to_string()
@@ -421,6 +423,7 @@ pub(super) fn live_activity_label(activity: &RoleActivity) -> Option<String> {
 
 /// The list's Last active cell and whether it is live: the live counts, the
 /// last start, or a dash for a role that never ran.
+#[cfg(test)]
 pub(super) fn last_active_label<Tz: TimeZone>(
     activity: &RoleActivity,
     now: &DateTime<Tz>,
@@ -446,6 +449,7 @@ pub(crate) fn runtime_display_name(runtime: &str) -> String {
         .unwrap_or_else(|| runtime.to_owned())
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum RoleColumn {
     Runtime,
@@ -455,10 +459,14 @@ pub(super) enum RoleColumn {
     LastActive,
 }
 
+#[cfg(test)]
 pub(super) const ROLE_ROW_PADDING_X: f32 = 12.;
+#[cfg(test)]
 pub(super) const ROLE_CELL_MIN_WIDTH: f32 = 176.;
+#[cfg(test)]
 pub(super) const ROLE_ROW_ACTIONS_WIDTH: f32 = 92.;
 
+#[cfg(test)]
 impl RoleColumn {
     const ORDER: [Self; 5] = [
         Self::Runtime,
@@ -477,24 +485,14 @@ impl RoleColumn {
             Self::LastActive => 168.,
         }
     }
-
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::Runtime => crate::i18n::text("ui.runtime"),
-            Self::Model => crate::i18n::text("ui.model"),
-            Self::Effort => crate::i18n::text("ui.effort"),
-            Self::Crews => crate::i18n::text("ui.crews"),
-            Self::LastActive => crate::i18n::text("ui.last_active"),
-        }
-    }
 }
 
-/// The columns a table this wide shows beside Role. A narrow table drops the
-/// least telling columns first, and the Role column takes whatever is left.
+#[cfg(test)]
 pub(super) fn role_table_columns(table_width: f32) -> Vec<RoleColumn> {
     role_table_columns_with_activity(table_width, true)
 }
 
+#[cfg(test)]
 pub(super) fn role_table_columns_with_activity(
     table_width: f32,
     activity: bool,

@@ -259,6 +259,9 @@ pub(crate) struct NativeRoot {
     pub(crate) side_panel: surfaces::side_panel::SidePanelState,
     pub(crate) command_palette: Entity<CommandPaletteState>,
     pub(crate) sidebar_preview: surfaces::app_shell::SidebarPreviewState,
+    pub(crate) sidebar_switcher: surfaces::app_shell::SidebarSwitcherState,
+    pub(crate) sidebar_team_add_menu: surfaces::app_shell::SidebarTeamAddMenuState,
+    pub(crate) last_local_sidebar_selection: crate::app_settings::SidebarSelection,
     pub(crate) titlebar_drag_armed: bool,
     pub(crate) window_state: window_state::WindowState,
     pub(crate) window_state_save_generation: u64,
@@ -571,14 +574,6 @@ mod native_root_tests {
             close_target(&AppRoute::Chat, 1, false, false),
             CloseTarget::Tab
         );
-        assert_eq!(
-            close_target(&AppRoute::Roles, 0, false, false),
-            CloseTarget::None
-        );
-        assert_eq!(
-            close_target(&AppRoute::Crews, 0, false, false),
-            CloseTarget::None
-        );
         for route in [
             AppRoute::Chat,
             AppRoute::NewRole,
@@ -591,8 +586,8 @@ mod native_root_tests {
             assert_eq!(close_target(&route, 0, false, false), CloseTarget::None);
         }
         for route in [
-            AppRoute::Roles,
-            AppRoute::Crews,
+            AppRoute::RoleDetail("role".into()),
+            AppRoute::CrewEditor("crew".into()),
             AppRoute::Settings,
             AppRoute::ArchivedChat,
             AppRoute::Mission("mission".into()),
@@ -743,9 +738,9 @@ mod native_root_tests {
     fn terminal_repaints_only_when_the_chat_surface_is_visible() {
         assert!(AppRoute::Chat.terminal_visible());
         for route in [
-            AppRoute::Roles,
+            AppRoute::NewRole,
             AppRoute::RoleDetail("role".into()),
-            AppRoute::Crews,
+            AppRoute::NewCrew,
             AppRoute::CrewEditor("crew".into()),
             AppRoute::Mission("mission".into()),
             AppRoute::ArchivedChat,

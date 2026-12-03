@@ -668,9 +668,7 @@ fn entity_pages_keep_the_sidebar_cluster_when_it_collapses() {
     let host = page.host;
     for route in [
         AppRoute::RoleDetail("page-reviewer".into()),
-        AppRoute::Roles,
         AppRoute::NewRole,
-        AppRoute::Crews,
         AppRoute::NewCrew,
         AppRoute::CrewEditor("crew".into()),
         AppRoute::ArchivedChat,
@@ -784,214 +782,150 @@ fn entity_pages_keep_the_sidebar_cluster_when_it_collapses() {
 }
 
 #[test]
-fn role_list_table_fits_the_minimum_window_and_counts_its_rows() {
+fn roles_sidebar_view_filters_pages_shows_menus_and_breadcrumb_switches_back() {
+    use crate::app_settings::{PresetKind, SidebarSelection};
     use crate::surfaces::AppRoute;
     use gpui::{px, size};
 
-    let mut page = role_page_harness("role-list-layout");
-    for index in 0..9 {
-        create_test_role(&page.core, &format!("page-role-{index}"), None);
+    let mut page = role_page_harness("roles-sidebar-view");
+    for index in 0..12 {
+        create_test_role(&page.core, &format!("sidebar-role-{index:02}"), None);
     }
+    page.visual.simulate_resize(size(px(1100.), px(900.)));
+    let initial_route = page.read(|root| root.route.clone());
     page.host
         .update(&mut page.visual, |root, window, cx| {
-            root.open_roles(window, cx)
-        })
-        .unwrap();
-    page.visual.run_until_parked();
-    assert_eq!(page.read(|root| root.route.clone()), AppRoute::Roles);
-    for width in [640., 1100., 1440.] {
-        page.visual.simulate_resize(size(px(width), px(700.)));
-        page.visual.run_until_parked();
-        let rows = page.visual.debug_bounds("ROLE_TABLE_ROWS").unwrap();
-        let header = page.visual.debug_bounds("ROLE_TABLE_HEADER").unwrap();
-        let actions = page.visual.debug_bounds("ROLE_ROW_ACTIONS").unwrap();
-        let new_role = page.visual.debug_bounds("PAGINATED_LIST_ACTION").unwrap();
-        let search = page.visual.debug_bounds("PAGINATED_LIST_SEARCH").unwrap();
-        assert!(
-            new_role.right() <= rows.right() + px(1.) && new_role.size.width > px(40.),
-            "{width}: + New role {new_role:?} is pushed off the page {rows:?}"
-        );
-        assert!(
-            header.top() - search.bottom() >= px(32.),
-            "{width}: the table header sits too close under the search {search:?} vs {header:?}"
-        );
-        assert!(
-            actions.right() <= rows.right() + px(1.),
-            "{width}: row actions {actions:?} overflow the table {rows:?}"
-        );
-        assert!(
-            (header.right() - rows.right()).abs() <= px(1.),
-            "{width}: header {header:?} and rows {rows:?} end apart"
-        );
-    }
-    let roles = runner_daemon::ops::role::role_list(&page.core)
-        .unwrap()
-        .len();
-    let (filtered, total, searching) = page.read(|root| {
-        let list = &root.role_surfaces.list;
-        (list.filtered_count, list.total_count, list.searching())
-    });
-    assert_eq!((filtered, total, searching), (roles, roles, false));
-    assert_eq!(
-        runner_app::ui::count_label(filtered, total, "roles", searching),
-        format!("{roles} roles")
-    );
-}
-
-#[test]
-fn role_list_pager_fits_narrow_zoomed_footers_and_navigates() {
-    use gpui::{px, size};
-
-    let mut page = role_page_harness("role-pager-zoom");
-    for index in 0..61 {
-        create_test_role(&page.core, &format!("pager-role-{index:02}"), None);
-    }
-    page.host
-        .update(&mut page.visual, |root, window, cx| {
-            root.app_store.update(cx, |store, _| {
-                store.settings.sidebar_width = 230.17729;
-            });
             root.set_sidebar_collapsed(false, false, cx);
-            root.open_roles(window, cx);
+            root.select_sidebar_view(SidebarSelection::Roles, window, cx);
         })
         .unwrap();
     page.visual.run_until_parked();
-    for zoom in [1., 1.3] {
-        for width in [640., 1100.] {
-            page.visual.simulate_resize(size(px(width), px(1100.)));
-            page.host
-                .update(&mut page.visual, |root, window, cx| {
-                    root.set_zoom(zoom, window, cx);
-                    root.set_role_page(4, cx);
-                })
-                .unwrap();
-            page.visual.run_until_parked();
-            let footer = page.visual.debug_bounds("PAGINATED_LIST_FOOTER").unwrap();
-            for selector in [
-                "PAGINATED_LIST_COUNT",
-                "PAGINATED_LIST_PAGE_SIZE",
-                "PAGINATED_LIST_PAGER",
-                "pager-previous",
-                "PAGER_PAGE_3",
-                "PAGER_PAGE_4",
-                "PAGER_PAGE_5",
-                "pager-next",
-            ] {
-                let bounds = page.visual.debug_bounds(selector).unwrap();
-                assert!(
-                    bounds.left() >= footer.left() - px(1.)
-                        && bounds.right() <= footer.right() + px(1.),
-                    "{width}, {zoom}: {selector} {bounds:?} leaves {footer:?}"
-                );
-            }
-            for (selector, expected) in [
-                ("pager-previous", 3),
-                ("pager-next", 4),
-                ("PAGER_PAGE_5", 5),
-            ] {
-                page.click(selector);
-                assert_eq!(
-                    page.read(|root| root.role_surfaces.list.page),
-                    expected,
-                    "{width}, {zoom}: {selector}"
-                );
-            }
-        }
-    }
-}
 
-#[test]
-fn role_list_page_size_select_loads_persists_and_fits_the_footer() {
-    use gpui::{px, size};
+    // Switching sidebar to Roles does not change the open route.
+    assert_eq!(page.read(|root| root.route.clone()), initial_route);
+    assert!(page.visual.debug_bounds("SIDEBAR_ROLES_VIEW").is_some());
+    assert!(page.visual.debug_bounds("SIDEBAR_TEAM_ADD").is_some());
+    let total = page.read(|root| root.role_surfaces.list.total_count);
+    assert!(total >= 12);
+    assert_eq!(
+        page.read(|root| root.role_surfaces.list.items.len()),
+        runner_app::ui::list::DEFAULT_PAGE_SIZE
+    );
+    assert!(page.visual.debug_bounds("SIDEBAR_TEAM_LOAD_MORE").is_some());
 
-    let mut page = role_page_harness("role-page-size");
-    for index in 0..61 {
-        create_test_role(&page.core, &format!("size-role-{index:02}"), None);
-    }
-    page.host
-        .update(&mut page.visual, |root, window, cx| {
-            root.open_roles(window, cx)
-        })
-        .unwrap();
+    // Loading more appends the next page.
+    page.click("SIDEBAR_TEAM_LOAD_MORE");
+    assert_eq!(page.read(|root| root.role_surfaces.list.items.len()), total);
+    assert!(page.visual.debug_bounds("SIDEBAR_TEAM_LOAD_MORE").is_none());
+
+    // + menu offers New role and Import template… (no sample crews link).
+    page.click("SIDEBAR_TEAM_ADD");
+    assert!(page.visual.debug_bounds("SIDEBAR_TEAM_ADD_MENU").is_some());
+    assert!(page.visual.debug_bounds("SIDEBAR_TEAM_ADD_NEW").is_some());
+    assert!(page
+        .visual
+        .debug_bounds("SIDEBAR_TEAM_ADD_IMPORT")
+        .is_some());
+    assert!(page
+        .visual
+        .debug_bounds("SIDEBAR_TEAM_ADD_SAMPLES")
+        .is_none());
+    page.visual.simulate_keystrokes("escape");
     page.visual.run_until_parked();
-    assert_eq!(page.read(|root| root.role_surfaces.list.items.len()), 10);
-    for width in [640., 1100., 1440.] {
-        page.visual.simulate_resize(size(px(width), px(700.)));
-        page.visual.run_until_parked();
-        let footer = page.visual.debug_bounds("PAGINATED_LIST_FOOTER").unwrap();
-        let count = page.visual.debug_bounds("PAGINATED_LIST_COUNT").unwrap();
-        let pager = page.visual.debug_bounds("PAGINATED_LIST_PAGER").unwrap();
-        let selector = page
-            .visual
-            .debug_bounds("PAGINATED_LIST_PAGE_SIZE")
-            .unwrap();
-        assert!(
-            count.size.width >= px(60.),
-            "{width}: count is clipped: {count:?}"
-        );
-        for bounds in [count, pager, selector] {
-            assert!(
-                bounds.left() >= footer.left() && bounds.right() <= footer.right() + px(1.),
-                "{width}: {bounds:?} leaves {footer:?}"
-            );
-        }
-        if width == 640. {
-            assert!(pager.top() >= selector.bottom());
-        } else {
-            assert!(pager.right() < selector.left());
-            assert!((pager.center().x - footer.center().x).abs() < px(1.));
-        }
-    }
+    assert!(page.visual.debug_bounds("SIDEBAR_TEAM_ADD_MENU").is_none());
+
+    // Debounced filtering + zero-match Clear search.
     page.host
         .update(&mut page.visual, |root, _, cx| {
-            root.set_role_page(3, cx);
             root.role_surfaces
-                .scroll
-                .set_offset(gpui::point(px(0.), px(-80.)));
+                .search
+                .update(cx, |search, cx| search.set_value("sidebar-role-05", cx));
         })
         .unwrap();
+    page._cx
+        .background_executor
+        .advance_clock(std::time::Duration::from_millis(
+            crate::list_controls::LIST_QUERY_DEBOUNCE_MS,
+        ));
     page.visual.run_until_parked();
-    page.click("PAGINATED_LIST_PAGE_SIZE");
-    let menu = page.visual.debug_bounds("STYLED_SELECT_OPTION_0").unwrap();
-    let selector = page
-        .visual
-        .debug_bounds("PAGINATED_LIST_PAGE_SIZE")
+    assert_eq!(page.read(|root| root.role_surfaces.list.items.len()), 1);
+
+    page.host
+        .update(&mut page.visual, |root, _, cx| {
+            root.role_surfaces
+                .search
+                .update(cx, |search, cx| search.set_value("no-such-role-xyz", cx));
+        })
         .unwrap();
-    assert!(menu.top() < selector.top(), "the footer menu opens upwards");
-    page.visual.simulate_keystrokes("down enter");
+    page._cx
+        .background_executor
+        .advance_clock(std::time::Duration::from_millis(
+            crate::list_controls::LIST_QUERY_DEBOUNCE_MS,
+        ));
     page.visual.run_until_parked();
-    assert_eq!(
-        page.read(|root| (
-            root.role_surfaces.list.page,
-            root.role_surfaces.list.items.len()
-        )),
-        (1, 25)
-    );
-    assert_eq!(
-        page.read(|root| root.role_surfaces.scroll.offset().y),
-        px(0.)
-    );
-    assert!(page.read(|root| root.role_surfaces.scroll.max_offset().y) > px(0.));
-    let saved =
-        crate::app_settings::AppSettings::load(&page._temp.path().join("settings.json")).unwrap();
-    assert_eq!((saved.roles_page_size, saved.crews_page_size), (25, 10));
-    page.click("PAGINATED_LIST_PAGE_SIZE");
-    page.visual.simulate_keystrokes("down enter");
+    assert!(page
+        .visual
+        .debug_bounds("SIDEBAR_TEAM_NO_MATCHES")
+        .is_some());
+    page.click("SIDEBAR_TEAM_CLEAR_SEARCH");
+    page._cx
+        .background_executor
+        .advance_clock(std::time::Duration::from_millis(
+            crate::list_controls::LIST_QUERY_DEBOUNCE_MS,
+        ));
     page.visual.run_until_parked();
-    assert_eq!(page.read(|root| root.role_surfaces.list.items.len()), 50);
+    assert!(page
+        .visual
+        .debug_bounds("SIDEBAR_TEAM_NO_MATCHES")
+        .is_none());
+
+    // Right-clicking a role row opens its context menu.
+    let (target_id, target_handle) = page.read(|root| match &root.role_surfaces.list.items[0] {
+        RoleListRow::Local(item) => (item.role.id.clone(), item.role.handle.clone()),
+        RoleListRow::Remote { role } => (role.id.clone(), role.handle.clone()),
+    });
+    let row_sel: &'static str = Box::leak(format!("SIDEBAR_ROLE_ROW:{target_id}").into_boxed_str());
+    let row_bounds = page.visual.debug_bounds(row_sel).unwrap();
+    page.visual.simulate_mouse_down(
+        row_bounds.center(),
+        gpui::MouseButton::Right,
+        gpui::Modifiers::default(),
+    );
+    page.visual.run_until_parked();
+    assert!(page.read(|root| root.role_surfaces.context_menu.is_some()));
+    page.visual.simulate_keystrokes("escape");
+    page.visual.run_until_parked();
+    assert!(page.read(|root| root.role_surfaces.context_menu.is_none()));
+
+    // Selecting a role row opens RoleDetail unchanged; breadcrumb switches sidebar back to Roles.
+    page.click(row_sel);
+    assert_eq!(
+        page.read(|root| root.route.clone()),
+        AppRoute::RoleDetail(target_handle)
+    );
     page.host
         .update(&mut page.visual, |root, window, cx| {
-            root.open_crews(window, cx);
-            root.open_roles(window, cx);
+            root.select_sidebar_view(SidebarSelection::View(PresetKind::Projects), window, cx);
+            root.set_sidebar_collapsed(true, false, cx);
         })
         .unwrap();
     page.visual.run_until_parked();
+    assert!(page.read(|root| root.front_page_sidebar_collapsed()));
+    page.host
+        .update(&mut page.visual, |root, window, cx| {
+            root.switch_to_sidebar_team_view(SidebarSelection::Roles, window, cx);
+        })
+        .unwrap();
+    page.visual.run_until_parked();
+    assert!(!page.read(|root| root.front_page_sidebar_collapsed()));
     assert_eq!(
-        page.read(|root| (
-            root.role_surfaces.list.page_size,
-            root.role_surfaces.list.items.len()
-        )),
-        (50, 50)
+        page.host
+            .read_with(&page.visual, |root, cx| root
+                .front_page_sidebar()
+                .read(cx)
+                .sidebar_selection(cx))
+            .unwrap(),
+        SidebarSelection::Roles
     );
 }
 
@@ -1572,7 +1506,7 @@ fn a_legacy_shell_role_saves_only_after_an_agent_is_picked() {
 
 #[test]
 fn a_search_with_no_matches_keeps_the_count() {
-    use crate::surfaces::AppRoute;
+    use crate::app_settings::SidebarSelection;
 
     let mut page = role_page_harness("role-list-no-matches");
     let _ = create_test_role(&page.core, "seeded-role", None);
@@ -1580,35 +1514,32 @@ fn a_search_with_no_matches_keeps_the_count() {
         .unwrap()
         .len();
     page.visual.run_until_parked();
-    // Seed the list as a finished zero-match search before the Roles route
-    // first draws, since test frames keep a selector's bounds once drawn.
     page.host
-        .update(&mut page.visual, |root, _, cx| {
-            let list = &mut root.role_surfaces.list;
-            list.query = "zzz-no-role".into();
-            list.debounced_query = "zzz-no-role".into();
-            list.items.clear();
-            list.filtered_count = 0;
-            list.total_count = total;
-            list.loaded = true;
-            list.loading = false;
-            root.route = AppRoute::Roles;
-            cx.notify();
+        .update(&mut page.visual, |root, window, cx| {
+            root.select_sidebar_view(SidebarSelection::Roles, window, cx);
         })
         .unwrap();
     page.visual.run_until_parked();
+    page.host
+        .update(&mut page.visual, |root, _, cx| {
+            root.set_role_query("zzz-no-role".into(), cx);
+        })
+        .unwrap();
+    page._cx
+        .background_executor
+        .advance_clock(std::time::Duration::from_millis(250));
+    page.visual.run_until_parked();
     assert!(
-        page.visual.debug_bounds("PAGINATED_LIST_COUNT").is_some(),
-        "the pager row and its count stay under the no-match card"
+        page.visual
+            .debug_bounds("SIDEBAR_TEAM_NO_MATCHES")
+            .is_some(),
+        "zero-match card shows inside the Roles sidebar"
     );
     let (filtered, total_count, searching) = page.read(|root| {
         let list = &root.role_surfaces.list;
         (list.filtered_count, list.total_count, list.searching())
     });
-    assert_eq!(
-        runner_app::ui::count_label(filtered, total_count, "roles", searching),
-        format!("0 of {total} roles")
-    );
+    assert_eq!((filtered, total_count, searching), (0, total, true));
 }
 
 #[test]
@@ -1792,8 +1723,8 @@ fn leaving_the_role_page_discards_an_in_place_draft() {
         .unwrap();
     assert!(page.in_place_edit());
     page.host
-        .update(&mut page.visual, |root, window, cx| {
-            root.open_roles(window, cx)
+        .update(&mut page.visual, |root, _, cx| {
+            root.set_route(crate::surfaces::AppRoute::Chat, cx);
         })
         .unwrap();
     page.visual.run_until_parked();
@@ -1802,13 +1733,14 @@ fn leaving_the_role_page_discards_an_in_place_draft() {
 
 #[test]
 fn edit_details_opens_the_role_page_in_edit_mode() {
+    use crate::app_settings::SidebarSelection;
     use crate::surfaces::AppRoute;
 
     let mut page = role_page_harness("role-menu-edit");
     let role = create_test_role(&page.core, "page-planner", None);
     page.host
         .update(&mut page.visual, |root, window, cx| {
-            root.open_roles(window, cx)
+            root.select_sidebar_view(SidebarSelection::Roles, window, cx)
         })
         .unwrap();
     page.visual.run_until_parked();
@@ -1980,17 +1912,19 @@ fn the_setup_section_ends_at_its_last_row_in_view_and_edit() {
 }
 
 #[test]
-fn new_role_entry_points_use_a_page_and_cancel_returns_to_the_list() {
+fn new_role_entry_points_use_a_page_and_cancel_returns_to_previous_route() {
+    use crate::app_settings::SidebarSelection;
     use crate::surfaces::AppRoute;
-    for entry in ["NEW_ROLE", "EMPTY_NEW_ROLE"] {
+    for via_empty in [false, true] {
         let mut page = role_page_harness("new-role-entry");
+        let initial_route = page.read(|root| root.route.clone());
         page.host
             .update(&mut page.visual, |root, window, cx| {
-                root.open_roles(window, cx)
+                root.select_sidebar_view(SidebarSelection::Roles, window, cx)
             })
             .unwrap();
         page.visual.run_until_parked();
-        if entry == "EMPTY_NEW_ROLE" {
+        if via_empty {
             page.host
                 .update(&mut page.visual, |root, _, cx| {
                     let list = &mut root.role_surfaces.list;
@@ -2001,8 +1935,11 @@ fn new_role_entry_points_use_a_page_and_cancel_returns_to_the_list() {
                 })
                 .unwrap();
             page.visual.run_until_parked();
+            page.click("SIDEBAR_TEAM_EMPTY_NEW");
+        } else {
+            page.click("SIDEBAR_TEAM_ADD");
+            page.click("SIDEBAR_TEAM_ADD_NEW");
         }
-        page.click(entry);
         assert_eq!(page.read(|root| root.route.clone()), AppRoute::NewRole);
         for selector in [
             "ROLE_NEW_TAG",
@@ -2027,7 +1964,7 @@ fn new_role_entry_points_use_a_page_and_cancel_returns_to_the_list() {
             })
             .unwrap();
         page.click("ROLE_EDIT_CANCEL");
-        assert_eq!(page.read(|root| root.route.clone()), AppRoute::Roles);
+        assert_eq!(page.read(|root| root.route.clone()), initial_route);
         assert!(page.read(|root| root.role_surfaces.create.is_none()));
     }
 }
@@ -2258,9 +2195,19 @@ fn new_role_validation_and_runtime_changes_keep_creation_safe() {
 fn creating_routes_support_history_and_discard_drafts_when_leaving() {
     use crate::surfaces::AppRoute;
     let mut page = role_page_harness("creating-history");
+    let role = create_test_role(&page.core, "history-role", None);
+    let crew = runner_daemon::ops::crew::crew_create(
+        &page.core,
+        runner_daemon::ops::crew::CreateCrewInput {
+            name: "History crew".into(),
+            system_prompt_addendum: None,
+        },
+    )
+    .unwrap();
     page.host
         .update(&mut page.visual, |root, window, cx| {
-            assert_eq!(root.route, AppRoute::Roles);
+            root.open_role_detail(role.handle.clone(), window, cx);
+            assert_eq!(root.route, AppRoute::RoleDetail(role.handle.clone()));
             root.open_create_role(window, cx);
             root.role_surfaces
                 .create
@@ -2269,7 +2216,7 @@ fn creating_routes_support_history_and_discard_drafts_when_leaving() {
                 .display_name
                 .update(cx, |field, cx| field.set_text("Draft", cx));
             root.navigate_runtime_page(-1, window, cx);
-            assert_eq!(root.route, AppRoute::Roles);
+            assert_eq!(root.route, AppRoute::RoleDetail(role.handle.clone()));
             assert!(root.role_surfaces.create.is_none());
             root.navigate_runtime_page(1, window, cx);
             assert_eq!(root.route, AppRoute::NewRole);
@@ -2283,14 +2230,14 @@ fn creating_routes_support_history_and_discard_drafts_when_leaving() {
                     .text(),
                 ""
             );
-            root.open_crews(window, cx);
+            root.open_crew_editor(crew.id.clone(), window, cx);
             root.open_create_crew(window, cx);
             root.navigate_runtime_page(-1, window, cx);
-            assert_eq!(root.route, AppRoute::Crews);
+            assert_eq!(root.route, AppRoute::CrewEditor(crew.id.clone()));
             root.navigate_runtime_page(1, window, cx);
             assert_eq!(root.route, AppRoute::NewCrew);
             root.navigate_runtime_page(-1, window, cx);
-            assert_eq!(root.route, AppRoute::Crews);
+            assert_eq!(root.route, AppRoute::CrewEditor(crew.id.clone()));
         })
         .unwrap();
     page.visual.run_until_parked();
@@ -2593,7 +2540,6 @@ fn new_role_enter_is_ime_safe_and_tabs_start_with_name_then_handle() {
 
 #[test]
 fn new_role_keyboard_reaches_the_breadcrumb() {
-    use crate::surfaces::AppRoute;
     let mut page = role_page_harness("new-role-breadcrumb-keyboard");
     page.host
         .update(&mut page.visual, |root, window, cx| {
@@ -2603,7 +2549,15 @@ fn new_role_keyboard_reaches_the_breadcrumb() {
     page.visual.run_until_parked();
     page.visual.simulate_keystrokes("shift-tab enter");
     page.visual.run_until_parked();
-    assert_eq!(page.read(|root| root.route.clone()), AppRoute::Roles);
+    assert_eq!(
+        page.host
+            .read_with(&page.visual, |root, cx| root
+                .front_page_sidebar()
+                .read(cx)
+                .sidebar_selection(cx))
+            .unwrap(),
+        crate::app_settings::SidebarSelection::Roles
+    );
 }
 
 #[test]
@@ -2766,22 +2720,6 @@ fn chinese_effort_summary_translates_values_without_changing_model_names() {
         assert!(page.visual.debug_bounds("COLUMN_TEXT 高").is_some());
         assert!(page.visual.debug_bounds("COLUMN_TEXT high").is_some());
         assert!(page.visual.debug_bounds("SETUP_ROW 思考强度").is_some());
-        page.host
-            .update(&mut page.visual, |root, window, cx| {
-                root.open_roles(window, cx)
-            })
-            .unwrap();
-        page.visual
-            .simulate_resize(gpui::size(gpui::px(1600.), gpui::px(1000.)));
-        page.visual.run_until_parked();
-        assert!(page
-            .visual
-            .debug_bounds("ROLE_TABLE_CELL Effort 高")
-            .is_some());
-        assert!(page
-            .visual
-            .debug_bounds("ROLE_TABLE_CELL Model high")
-            .is_some());
     });
 }
 
@@ -2937,7 +2875,8 @@ fn refreshed_role_runtime_placeholders_follow_peer_language_changes() {
 }
 
 #[test]
-fn remote_libraries_preserve_local_list_query_page_size_and_pending_search() {
+fn remote_libraries_preserve_local_list_query_and_pending_search() {
+    use crate::app_settings::SidebarSelection;
     use crate::surfaces::remote_client::tests as remote;
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     let temp = tempfile::tempdir().unwrap();
@@ -2947,8 +2886,7 @@ fn remote_libraries_preserve_local_list_query_page_size_and_pending_search() {
     let window = remote::add_window(&mut cx, &store, temp.path(), "saved-local-role-list");
     window
         .update(&mut cx, |root, window, cx| {
-            root.open_roles(window, cx);
-            root.set_role_page_size(10, cx);
+            root.select_sidebar_view(SidebarSelection::Roles, window, cx);
             root.role_surfaces
                 .search
                 .update(cx, |search, cx| search.set_value("local-only-filter", cx));
@@ -2963,7 +2901,9 @@ fn remote_libraries_preserve_local_list_query_page_size_and_pending_search() {
     cx.run_until_parked();
     fake.queue_result("catalog", Ok(remote::library_catalog(25)));
     window
-        .update(&mut cx, |root, window, cx| root.open_roles(window, cx))
+        .update(&mut cx, |root, window, cx| {
+            root.select_sidebar_view(SidebarSelection::Roles, window, cx)
+        })
         .unwrap();
     cx.run_until_parked();
     let old_search = window
@@ -2978,7 +2918,6 @@ fn remote_libraries_preserve_local_list_query_page_size_and_pending_search() {
         .unwrap();
     window
         .update(&mut cx, |root, _, cx| {
-            root.set_role_page_size(50, cx);
             root.set_role_query("host-coder-24".into(), cx);
             root.load_local_role_page(cx);
         })
@@ -2992,18 +2931,22 @@ fn remote_libraries_preserve_local_list_query_page_size_and_pending_search() {
         .unwrap();
     cx.run_until_parked();
     window
-        .read_with(&cx, |root, _| {
-            assert_eq!(root.route, AppRoute::Roles);
+        .read_with(&cx, |root, cx| {
+            assert_eq!(
+                root.front_page_sidebar().read(cx).sidebar_selection(cx),
+                SidebarSelection::Roles
+            );
             assert_eq!(root.role_surfaces.list.query, "local-only-filter");
             assert_eq!(root.role_surfaces.list.debounced_query, "local-only-filter");
-            assert_eq!(root.role_surfaces.list.page_size, 10);
         })
         .unwrap();
     window.update(&mut cx, remote::choose_host).unwrap();
     cx.run_until_parked();
     fake.queue_result("catalog", Ok(remote::library_catalog(2)));
     window
-        .update(&mut cx, |root, window, cx| root.open_roles(window, cx))
+        .update(&mut cx, |root, window, cx| {
+            root.select_sidebar_view(SidebarSelection::Roles, window, cx)
+        })
         .unwrap();
     cx.run_until_parked();
     old_search.update(&mut cx, |search, cx| {
@@ -3027,6 +2970,7 @@ fn remote_libraries_preserve_local_list_query_page_size_and_pending_search() {
 
 #[test]
 fn role_list_scrollbar_reveals_over_rows_and_lingers_on_leave() {
+    use crate::app_settings::SidebarSelection;
     use gpui::{point, px, size, Modifiers};
     let mut page = role_page_harness("role-scrollbar-hover");
     for i in 0..26 {
@@ -3034,8 +2978,8 @@ fn role_list_scrollbar_reveals_over_rows_and_lingers_on_leave() {
     }
     page.host
         .update(&mut page.visual, |root, window, cx| {
-            root.open_roles(window, cx);
-            root.set_role_page_size(25, cx);
+            root.role_surfaces.list.set_page_size(25);
+            root.select_sidebar_view(SidebarSelection::Roles, window, cx);
         })
         .unwrap();
     page.visual.run_until_parked();
@@ -3047,27 +2991,20 @@ fn role_list_scrollbar_reveals_over_rows_and_lingers_on_leave() {
             })
             .unwrap();
         page.visual
-            .simulate_mouse_move(point(px(0.), px(0.)), None, Modifiers::default());
+            .simulate_mouse_move(point(px(900.), px(0.)), None, Modifiers::default());
         page.visual
             .executor()
             .advance_clock(std::time::Duration::from_secs(1));
         page.visual.run_until_parked();
         assert!(page.visual.debug_bounds("SCROLLBAR_THUMB").is_none());
-        let list = page.visual.debug_bounds("PAGINATED_LIST_SCROLL").unwrap();
+        let list = page.visual.debug_bounds("SIDEBAR_TEAM_SCROLL").unwrap();
         page.visual
             .simulate_mouse_move(list.center(), None, Modifiers::default());
         page.visual.run_until_parked();
         let thumb = page.visual.debug_bounds("SCROLLBAR_THUMB").unwrap();
         assert!((thumb.size.width - px(4. * zoom)).abs() < px(0.5));
-        assert!(
-            (list.right() + px(runner_app::ui::list::LIST_PAGE_PADDING_X * zoom)
-                - thumb.right()
-                - px(3. * zoom))
-            .abs()
-                < px(0.5)
-        );
         page.visual
-            .simulate_mouse_move(point(px(0.), px(0.)), None, Modifiers::default());
+            .simulate_mouse_move(point(px(900.), px(0.)), None, Modifiers::default());
         page.visual
             .executor()
             .advance_clock(std::time::Duration::from_millis(899));
@@ -3078,5 +3015,39 @@ fn role_list_scrollbar_reveals_over_rows_and_lingers_on_leave() {
             .advance_clock(std::time::Duration::from_millis(1));
         page.visual.run_until_parked();
         assert!(page.visual.debug_bounds("SCROLLBAR_THUMB").is_none());
+    }
+}
+
+#[test]
+fn role_named_new_restores_detail_route_for_roles_and_legacy_runners_paths() {
+    use crate::surfaces::AppRoute;
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = gpui::TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+    create_test_role(&core, "new", None);
+
+    for path in ["/roles/new", "/runners/new"] {
+        let host = cx.add_window(|window, cx| {
+            NativeRoot::new(
+                format!("restore-role-new-{path}"),
+                temp.path().join("logs"),
+                Some(path.into()),
+                None,
+                store.clone(),
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        host.read_with(&cx, |root, _| {
+            assert_eq!(
+                root.route,
+                AppRoute::RoleDetail("new".into()),
+                "{path} must restore RoleDetail(\"new\"), not NewRole"
+            );
+        })
+        .unwrap();
     }
 }

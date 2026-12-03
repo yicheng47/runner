@@ -14,10 +14,18 @@ pub(crate) struct SidebarTree {
 }
 
 impl SidebarTree {
+    #[cfg(test)]
     pub(crate) fn from_local(
         nodes: &[impl Clone + Into<crate::surfaces::front_page::model::SidebarNodeDisplay>],
     ) -> Self {
-        Self::new(
+        Self::from_local_with_pinned(nodes, true)
+    }
+
+    pub(crate) fn from_local_with_pinned(
+        nodes: &[impl Clone + Into<crate::surfaces::front_page::model::SidebarNodeDisplay>],
+        pinned_section: bool,
+    ) -> Self {
+        Self::new_with_pinned(
             nodes
                 .iter()
                 .cloned()
@@ -36,10 +44,16 @@ impl SidebarTree {
                     },
                 )
                 .collect(),
+            pinned_section,
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn new(nodes: Vec<SidebarNode>) -> Self {
+        Self::new_with_pinned(nodes, true)
+    }
+
+    pub(crate) fn new_with_pinned(nodes: Vec<SidebarNode>, pinned_section: bool) -> Self {
         let mut tree = Self {
             pinned: Vec::new(),
             projects: Vec::new(),
@@ -49,7 +63,7 @@ impl SidebarTree {
             match node.kind {
                 SidebarNodeKind::Project if node.parent.is_none() => tree.projects.push(node),
                 SidebarNodeKind::Tab | SidebarNodeKind::Mission => {
-                    if node.pinned_position.is_some() {
+                    if pinned_section && node.pinned_position.is_some() {
                         tree.pinned.push(node);
                     } else {
                         tree.leaves.push(node);
@@ -60,7 +74,17 @@ impl SidebarTree {
         }
         tree.pinned.sort_by_key(|node| node.pinned_position);
         tree.projects.sort_by_key(|node| node.position);
-        tree.leaves.sort_by_key(|node| node.position);
+        if pinned_section {
+            tree.leaves.sort_by_key(|node| node.position);
+        } else {
+            tree.leaves.sort_by_key(|node| {
+                (
+                    node.pinned_position.is_none(),
+                    node.pinned_position,
+                    node.position,
+                )
+            });
+        }
         tree
     }
 
@@ -85,6 +109,31 @@ pub(crate) enum AttentionState {
     Interrupted,
     NeedsYou,
     Error,
+}
+
+/// Whether a row matches a view's `Status` filter. Unresolved errors and
+/// pending approvals always pass regardless of `statuses`.
+pub(crate) fn row_matches_status(
+    live: bool,
+    attention: AttentionState,
+    interrupted: bool,
+    archiving: bool,
+    statuses: crate::app_settings::StatusFlags,
+) -> bool {
+    if matches!(attention, AttentionState::Error | AttentionState::NeedsYou) {
+        return true;
+    }
+    let running = live || archiving || attention == AttentionState::Working;
+    let needs_attention = matches!(
+        attention,
+        AttentionState::Unread
+            | AttentionState::Interrupted
+            | AttentionState::NeedsYou
+            | AttentionState::Error
+    ) || interrupted;
+    (statuses.running && running)
+        || (statuses.attention && needs_attention)
+        || (statuses.stopped && !running)
 }
 
 pub(crate) const SHORTCUT_PILL_REVEAL_DELAY: Duration = Duration::from_millis(150);
@@ -246,10 +295,11 @@ pub(crate) fn take_drag_state(
     had_id || had_target || had_marker
 }
 
-pub(crate) fn can_drop_in_scope(
+pub(crate) fn can_drop_in_scope_with_pinned(
     nodes: &[impl Clone + Into<crate::surfaces::front_page::model::SidebarNodeDisplay>],
     dragged_id: &str,
     parent_id: Option<&str>,
+    pinned_section: bool,
 ) -> bool {
     let nodes = nodes
         .iter()
@@ -259,7 +309,9 @@ pub(crate) fn can_drop_in_scope(
     let Some(dragged) = node(&nodes, dragged_id) else {
         return false;
     };
-    if dragged.pinned_position.is_some() || dragged.node_type == NodeType::Project {
+    if (pinned_section && dragged.pinned_position.is_some())
+        || dragged.node_type == NodeType::Project
+    {
         return false;
     }
     let Some(parent_id) = parent_id else {
@@ -271,6 +323,7 @@ pub(crate) fn can_drop_in_scope(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn list_drop_target(
     nodes: &[impl Clone + Into<crate::surfaces::front_page::model::SidebarNodeDisplay>],
     kind: DropKind,
@@ -279,6 +332,29 @@ pub(crate) fn list_drop_target(
     dragged_id: &str,
     hovered_id: &str,
     after: bool,
+) -> Option<DropTarget> {
+    list_drop_target_with_pinned(
+        nodes,
+        kind,
+        parent_id,
+        visible_ids,
+        dragged_id,
+        hovered_id,
+        after,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn list_drop_target_with_pinned(
+    nodes: &[impl Clone + Into<crate::surfaces::front_page::model::SidebarNodeDisplay>],
+    kind: DropKind,
+    parent_id: Option<&str>,
+    visible_ids: &[String],
+    dragged_id: &str,
+    hovered_id: &str,
+    after: bool,
+    pinned_section: bool,
 ) -> Option<DropTarget> {
     let nodes = nodes
         .iter()
@@ -289,11 +365,47 @@ pub(crate) fn list_drop_target(
     match kind {
         DropKind::Pinned if dragged.pinned_position.is_none() => return None,
         DropKind::Project if dragged.node_type != NodeType::Project => return None,
-        DropKind::Leaf if !can_drop_in_scope(&nodes, dragged_id, parent_id) => return None,
+        DropKind::Leaf
+            if !can_drop_in_scope_with_pinned(&nodes, dragged_id, parent_id, pinned_section) =>
+        {
+            return None;
+        }
         _ => {}
     }
     let hovered = visible_ids.iter().position(|id| id == hovered_id)?;
     let original_index = hovered + usize::from(after);
+    if kind == DropKind::Leaf && !pinned_section {
+        let is_pinned =
+            |id: &str| node(&nodes, id).is_some_and(|item| item.pinned_position.is_some());
+        let hovered_pinned = is_pinned(hovered_id);
+        let index = if dragged.pinned_position.is_some() {
+            if dragged.parent_id.as_deref() == parent_id && hovered_pinned {
+                visible_ids[..original_index]
+                    .iter()
+                    .filter(|id| id.as_str() != dragged_id && is_pinned(id))
+                    .count()
+            } else {
+                return None;
+            }
+        } else if hovered_pinned {
+            let has_later_pinned = visible_ids[hovered + 1..].iter().any(|id| is_pinned(id));
+            if !after || has_later_pinned {
+                return None;
+            }
+            0
+        } else {
+            visible_ids[..original_index]
+                .iter()
+                .filter(|id| id.as_str() != dragged_id && !is_pinned(id))
+                .count()
+        };
+        return Some(DropTarget {
+            kind,
+            parent_id: parent_id.map(str::to_owned),
+            index,
+            group: None,
+        });
+    }
     let index = visible_ids[..original_index]
         .iter()
         .filter(|id| id.as_str() != dragged_id)
@@ -306,27 +418,67 @@ pub(crate) fn list_drop_target(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn container_drop_target(
     nodes: &[impl Clone + Into<crate::surfaces::front_page::model::SidebarNodeDisplay>],
     visible_child_ids: &[String],
     dragged_id: &str,
     container_id: &str,
 ) -> Option<DropTarget> {
+    container_drop_target_with_pinned(nodes, visible_child_ids, dragged_id, container_id, true)
+}
+
+pub(crate) fn container_drop_target_with_pinned(
+    nodes: &[impl Clone + Into<crate::surfaces::front_page::model::SidebarNodeDisplay>],
+    visible_child_ids: &[String],
+    dragged_id: &str,
+    container_id: &str,
+    pinned_section: bool,
+) -> Option<DropTarget> {
+    scope_container_drop_target_with_pinned(
+        nodes,
+        visible_child_ids,
+        dragged_id,
+        Some(container_id),
+        pinned_section,
+    )
+}
+
+pub(crate) fn scope_container_drop_target_with_pinned(
+    nodes: &[impl Clone + Into<crate::surfaces::front_page::model::SidebarNodeDisplay>],
+    visible_child_ids: &[String],
+    dragged_id: &str,
+    parent_id: Option<&str>,
+    pinned_section: bool,
+) -> Option<DropTarget> {
     let nodes = nodes
         .iter()
         .cloned()
         .map(Into::into)
         .collect::<Vec<crate::surfaces::front_page::model::SidebarNodeDisplay>>();
-    if !can_drop_in_scope(&nodes, dragged_id, Some(container_id)) {
+    if !can_drop_in_scope_with_pinned(&nodes, dragged_id, parent_id, pinned_section) {
         return None;
     }
+    let dragged = node(&nodes, dragged_id)?;
+    let is_pinned = |id: &str| node(&nodes, id).is_some_and(|item| item.pinned_position.is_some());
+    let index = if dragged.pinned_position.is_some() {
+        if dragged.parent_id.as_deref() == parent_id {
+            return None;
+        }
+        visible_child_ids
+            .iter()
+            .filter(|id| id.as_str() != dragged_id && is_pinned(id))
+            .count()
+    } else {
+        visible_child_ids
+            .iter()
+            .filter(|id| id.as_str() != dragged_id && !is_pinned(id))
+            .count()
+    };
     Some(DropTarget {
         kind: DropKind::Leaf,
-        parent_id: Some(container_id.to_owned()),
-        index: visible_child_ids
-            .iter()
-            .filter(|id| id.as_str() != dragged_id)
-            .count(),
+        parent_id: parent_id.map(str::to_owned),
+        index,
         group: None,
     })
 }
@@ -362,39 +514,73 @@ pub(crate) fn complete_unpinned_scope_order(
         .filter(|node| node.pinned_position.is_some())
         .map(|node| node.id.as_str())
         .collect::<std::collections::HashSet<_>>();
-    let visible = ordered_visible_ids
+    let mut scope_nodes = nodes
         .iter()
-        .filter(|id| !pinned.contains(id.as_str()))
-        .cloned()
+        .filter(|node| node.parent_id.as_deref() == parent_id && node.pinned_position.is_none())
         .collect::<Vec<_>>();
-    let visible_set = visible
-        .iter()
-        .map(String::as_str)
-        .collect::<std::collections::HashSet<_>>();
-    let siblings = nodes.iter().filter(|node| {
-        node.parent_id.as_deref() == parent_id
-            && node.id != dragged_id
-            && node.pinned_position.is_none()
-    });
+    scope_nodes.sort_by_key(|node| node.position);
     let projects_first = if parent_id.is_none() {
-        siblings
-            .clone()
+        scope_nodes
+            .iter()
             .filter(|node| node.node_type == NodeType::Project)
             .map(|node| node.id.clone())
             .collect::<Vec<_>>()
     } else {
         Vec::new()
     };
-    let hidden = siblings
+    let all_leaves = scope_nodes
+        .into_iter()
         .filter(|node| !(parent_id.is_none() && node.node_type == NodeType::Project))
         .map(|node| node.id.clone())
-        .filter(|id| !visible_set.contains(id.as_str()))
         .collect::<Vec<_>>();
-    projects_first
-        .into_iter()
-        .chain(visible)
-        .chain(hidden)
-        .collect()
+    let leaf_set = all_leaves
+        .iter()
+        .map(String::as_str)
+        .collect::<std::collections::HashSet<_>>();
+    let mut seen = std::collections::HashSet::new();
+    let visible = ordered_visible_ids
+        .iter()
+        .filter(|id| {
+            !pinned.contains(id.as_str())
+                && (id.as_str() == dragged_id || leaf_set.contains(id.as_str()))
+                && seen.insert(id.as_str())
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let leaves = if leaf_set.contains(dragged_id) && visible.iter().any(|id| id == dragged_id) {
+        let visible_set = visible
+            .iter()
+            .map(String::as_str)
+            .collect::<std::collections::HashSet<_>>();
+        let mut replacement = visible.iter().cloned();
+        all_leaves
+            .into_iter()
+            .map(|id| {
+                if visible_set.contains(id.as_str()) {
+                    replacement.next().expect("visible leaf replacement")
+                } else {
+                    id
+                }
+            })
+            .collect::<Vec<_>>()
+    } else if let Some(drag_pos) = visible.iter().position(|id| id == dragged_id) {
+        let mut leaves = all_leaves;
+        let insert_at = visible[drag_pos + 1..]
+            .iter()
+            .find_map(|next_id| leaves.iter().position(|id| id == next_id))
+            .or_else(|| {
+                visible[..drag_pos]
+                    .iter()
+                    .rev()
+                    .find_map(|prev_id| leaves.iter().position(|id| id == prev_id).map(|i| i + 1))
+            })
+            .unwrap_or(leaves.len());
+        leaves.insert(insert_at, dragged_id.to_owned());
+        leaves
+    } else {
+        all_leaves
+    };
+    projects_first.into_iter().chain(leaves).collect()
 }
 
 pub(crate) fn ordered_pinned_node_ids_after_drop(
@@ -855,7 +1041,7 @@ mod tests {
         assert_eq!(visible, ["root-b", "root-a"]);
         assert_eq!(
             complete_unpinned_scope_order(&nodes, None, "root-b", &visible),
-            ["project-a", "project-b", "root-b", "root-a", "hidden"]
+            ["project-a", "project-b", "root-b", "hidden", "root-a"]
         );
         assert_eq!(
             ordered_root_node_ids_after_project_drop(&nodes, "project-b", 0),
@@ -877,7 +1063,137 @@ mod tests {
         );
         assert_eq!(
             complete_unpinned_scope_order(&nodes, Some("project-a"), "child-b", &nested),
-            ["child-b", "child-a", "child-hidden"]
+            ["child-b", "child-hidden", "child-a"]
+        );
+    }
+
+    #[test]
+    fn filtered_scope_order_preserves_hidden_slots_no_ops_and_pinned_drops() {
+        let nodes = vec![
+            row("project-a", NodeType::Project, None, 0, None),
+            row("project-b", NodeType::Project, None, 1, None),
+            row("a", NodeType::Tab, Some("project-a"), 0, None),
+            row("hidden", NodeType::Tab, Some("project-a"), 1, None),
+            row("b", NodeType::Tab, Some("project-a"), 2, None),
+            row("pin-a", NodeType::Tab, Some("project-a"), 3, Some(0)),
+            row("pin-b", NodeType::Tab, Some("project-a"), 4, Some(1)),
+            row("other", NodeType::Tab, Some("project-b"), 0, None),
+        ];
+
+        // Visible [a, b] over full [a, hidden, b]: dropping a immediately before b is a no-op.
+        let noop_visible = ordered_visible_node_ids_after_drop(&["a".into(), "b".into()], "a", 0);
+        assert_eq!(noop_visible, ["a", "b"]);
+        assert_eq!(
+            complete_unpinned_scope_order(&nodes, Some("project-a"), "a", &noop_visible),
+            ["a", "hidden", "b"]
+        );
+
+        // Moving a across hidden sibling after b replaces only visible slots -> [b, hidden, a].
+        let moved_visible = ordered_visible_node_ids_after_drop(&["a".into(), "b".into()], "a", 1);
+        assert_eq!(moved_visible, ["b", "a"]);
+        assert_eq!(
+            complete_unpinned_scope_order(&nodes, Some("project-a"), "a", &moved_visible),
+            ["b", "hidden", "a"]
+        );
+
+        // With Pinned section off, pinned rows sort before unpinned rows in their folder.
+        let tree = SidebarTree::from_local_with_pinned(&nodes, false);
+        let ordered_in_a: Vec<&str> = tree
+            .children(Some("project-a"))
+            .map(|n| n.id.as_str())
+            .collect();
+        assert_eq!(ordered_in_a, ["pin-a", "pin-b", "a", "hidden", "b"]);
+
+        // Pinned row can drop onto another folder container or reorder with pinned siblings,
+        // while unpinned drags stay below pinned rows and never mutate pinned rows.
+        assert!(!can_drop_in_scope_with_pinned(
+            &nodes,
+            "pin-a",
+            Some("project-b"),
+            true
+        ));
+        assert!(can_drop_in_scope_with_pinned(
+            &nodes,
+            "pin-a",
+            Some("project-b"),
+            false
+        ));
+        assert!(container_drop_target_with_pinned(
+            &nodes,
+            &["other".into()],
+            "pin-a",
+            "project-b",
+            false
+        )
+        .is_some());
+        assert!(container_drop_target_with_pinned(
+            &nodes,
+            &["pin-a".into(), "pin-b".into(), "a".into(), "b".into()],
+            "pin-a",
+            "project-a",
+            false
+        )
+        .is_none());
+        let visible_a = vec!["pin-a".into(), "pin-b".into(), "a".into(), "b".into()];
+        // Unpinned row cannot drop above a pinned row, but can drop right below the last pin.
+        assert!(list_drop_target_with_pinned(
+            &nodes,
+            DropKind::Leaf,
+            Some("project-a"),
+            &visible_a,
+            "b",
+            "pin-a",
+            false,
+            false
+        )
+        .is_none());
+        assert_eq!(
+            list_drop_target_with_pinned(
+                &nodes,
+                DropKind::Leaf,
+                Some("project-a"),
+                &visible_a,
+                "b",
+                "pin-b",
+                true,
+                false
+            )
+            .unwrap()
+            .index,
+            0
+        );
+        // Pinned row can reorder among pinned siblings in the same folder.
+        assert_eq!(
+            list_drop_target_with_pinned(
+                &nodes,
+                DropKind::Leaf,
+                Some("project-a"),
+                &visible_a,
+                "pin-b",
+                "pin-a",
+                false,
+                false
+            )
+            .unwrap()
+            .index,
+            0
+        );
+        // Pinned row cannot drop among unpinned rows in its own folder.
+        assert!(list_drop_target_with_pinned(
+            &nodes,
+            DropKind::Leaf,
+            Some("project-a"),
+            &visible_a,
+            "pin-a",
+            "b",
+            true,
+            false
+        )
+        .is_none());
+        // Reparenting a pinned row into project-b keeps project-b's unpinned order unchanged.
+        assert_eq!(
+            complete_unpinned_scope_order(&nodes, Some("project-b"), "pin-a", &[]),
+            ["other"]
         );
     }
 }

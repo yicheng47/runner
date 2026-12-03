@@ -162,7 +162,7 @@ struct AddSlotForm {
 
 #[derive(Clone)]
 enum CrewMenuAction {
-    Open(String),
+    StartMission(String),
     Export { id: String },
     Delete { id: String, name: String },
 }
@@ -181,76 +181,43 @@ pub(crate) enum CrewListRow {
     Local(CrewListItem),
     Remote {
         crew: runner_core::companion::CatalogCrew,
-        role_handles: Vec<Option<String>>,
-        runtimes: Vec<(String, usize)>,
-        target: crate::surfaces::front_page::FrontPageTarget,
-        epoch: u64,
     },
 }
 
 impl CrewListRow {
-    fn id(&self) -> &str {
+    pub(crate) fn id(&self) -> &str {
         match self {
             Self::Local(item) => &item.crew.id,
-            Self::Remote { crew, .. } => &crew.id,
+            Self::Remote { crew } => &crew.id,
         }
     }
-    fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         match self {
             Self::Local(item) => &item.crew.name,
-            Self::Remote { crew, .. } => &crew.name,
+            Self::Remote { crew } => &crew.name,
         }
     }
-    fn handles(&self) -> Vec<gpui::SharedString> {
+    pub(crate) fn handles(&self) -> Vec<gpui::SharedString> {
         match self {
             Self::Local(item) => item
                 .members
                 .iter()
                 .map(|slot| slot.slot_handle.clone().into())
                 .collect(),
-            Self::Remote { crew, .. } => crew
+            Self::Remote { crew } => crew
                 .slots
                 .iter()
                 .map(|slot| slot.handle.clone().into())
                 .collect(),
         }
     }
-    fn local(&self) -> Option<&CrewListItem> {
-        match self {
-            Self::Local(item) => Some(item),
-            Self::Remote { .. } => None,
-        }
-    }
-    fn summary(&self) -> String {
-        match self {
-            Self::Local(item) => logic::crew_summary(item.members.len()),
-            Self::Remote {
-                crew, role_handles, ..
-            } => crew
-                .slots
-                .iter()
-                .zip(role_handles)
-                .map(|(slot, role_handle)| {
-                    let role = role_handle
-                        .as_ref()
-                        .map(|handle| format!(": @{handle}"))
-                        .unwrap_or_default();
-                    format!("@{}{}", slot.handle, role)
-                })
-                .collect::<Vec<_>>()
-                .join("; "),
-        }
-    }
 }
 
 pub(crate) struct CrewSurfaces {
-    list: ListControls<CrewListRow>,
-    /// The list row under the pointer, which trades its play icon for a button.
-    hovered_row: Option<String>,
-    search: Entity<SearchInput>,
-    page_size: Entity<StyledSelect>,
-    scroll: ScrollHandle,
-    scrollbar: Entity<Scrollbar>,
+    pub(crate) list: ListControls<CrewListRow>,
+    pub(crate) search: Entity<SearchInput>,
+    pub(crate) scroll: ScrollHandle,
+    pub(crate) scrollbar: Entity<Scrollbar>,
     editor: CrewEditorState,
     create: Option<CreateCrewForm>,
     add_slot: Option<AddSlotForm>,
@@ -291,29 +258,11 @@ impl CrewSurfaces {
         remote_epoch: Option<u64>,
         cx: &mut Context<NativeRoot>,
     ) -> Self {
-        let size_root = root.clone();
-        let size_select = runner_app::ui::list::page_size_select(
-            "crew-page-size",
-            page_size,
-            Rc::new(move |size, _, cx| {
-                size_root.update(cx, |this, cx| match remote_epoch {
-                    None => this.set_local_crew_page_size(size, cx),
-                    Some(epoch)
-                        if this.remote_client.is_active()
-                            && this.remote_client.ui.epoch == epoch =>
-                    {
-                        this.set_crew_page_size(size, cx)
-                    }
-                    Some(_) => {}
-                });
-            }),
-            cx,
-        );
         let search = cx.new(move |search_cx| {
             SearchInput::new(
                 "",
                 crate::i18n::message("ui.search_crews"),
-                crate::i18n::message("ui.search_crews_slots_and_roles"),
+                crate::i18n::message("sidebar_team.filter_crews"),
                 Rc::new(move |query, cx| {
                     root.update(cx, |this, cx| match remote_epoch {
                         None => this.set_local_crew_query(query, cx),
@@ -336,9 +285,7 @@ impl CrewSurfaces {
         list.set_page_size(page_size);
         Self {
             list,
-            hovered_row: None,
             search,
-            page_size: size_select,
             scroll,
             scrollbar,
             editor: CrewEditorState::default(),

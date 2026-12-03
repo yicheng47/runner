@@ -204,15 +204,16 @@ impl Sidebar {
                             lifecycle: Lifecycle::Running,
                             ..Default::default()
                         });
-                if Runtime::parse(&member.agent_runtime).is_some_and(Runtime::is_shell)
-                    && status.observation.program_status.is_none()
-                {
-                    return None;
-                }
                 match member.status {
                     SessionStatus::Running => {}
                     SessionStatus::Stopped => status.lifecycle = Lifecycle::Stopped,
                     SessionStatus::Crashed => status.lifecycle = Lifecycle::Error,
+                }
+                if Runtime::parse(&member.agent_runtime).is_some_and(Runtime::is_shell)
+                    && status.observation.program_status.is_none()
+                    && !status_has_mandatory_attention(member, &status)
+                {
+                    return None;
                 }
                 if self.archiving_sessions.contains(&member.session_id) {
                     mark_archiving_status(&mut status);
@@ -381,6 +382,119 @@ impl Sidebar {
             .into_any_element()
     }
 
+    pub(super) fn tab_has_mandatory_attention<'a>(
+        &self,
+        members: impl IntoIterator<Item = &'a SessionDisplay>,
+        cx: &App,
+    ) -> bool {
+        members.into_iter().any(|member| {
+            self.session_status(&member.session_id, cx)
+                .is_some_and(|status| status_has_mandatory_attention(member, &status))
+        })
+    }
+
+    pub(super) fn row_matches_statuses(
+        &self,
+        row: &SidebarRow,
+        statuses: crate::app_settings::StatusFlags,
+        cx: &App,
+    ) -> bool {
+        match row {
+            SidebarRow::Tab {
+                members, attention, ..
+            } => {
+                if self.tab_has_mandatory_attention(members.iter(), cx) {
+                    return true;
+                }
+                let live = row.is_live();
+                let archiving = members
+                    .iter()
+                    .any(|member| self.archiving_sessions.contains(&member.session_id));
+                let rollup = self.tab_status_rollup(members, cx);
+                let interrupted = rollup
+                    .entries
+                    .iter()
+                    .any(|(_, status)| status.interrupted_since.is_some());
+                let effective = (*attention).max(status_attention(rollup.priority_value()));
+                super::logic::row_matches_status(live, effective, interrupted, archiving, statuses)
+            }
+            SidebarRow::Mission {
+                summary, attention, ..
+            } => {
+                let live = summary.mission.running && summary.any_session_live;
+                let archiving = self.archiving_missions.contains(&summary.mission.id);
+                let rollup = self.mission_status_rollup(summary);
+                let interrupted = *attention == AttentionState::Interrupted
+                    || rollup
+                        .entries
+                        .iter()
+                        .any(|(_, status)| status.interrupted_since.is_some());
+                let effective = (*attention).max(status_attention(rollup.priority_value()));
+                super::logic::row_matches_status(live, effective, interrupted, archiving, statuses)
+            }
+        }
+    }
+
+    pub(super) fn projected_projects_rows(
+        &self,
+        view: &crate::app_settings::SidebarView,
+        cx: &App,
+    ) -> Vec<SidebarRow> {
+        if self.front_page.is_remote() {
+            return self.project_projects_rows(self.remote_rows(cx), view, cx);
+        }
+        let Some(shell) = self.shell.upgrade() else {
+            return Vec::new();
+        };
+        let shell = shell.read(cx);
+        self.projected_projects_rows_for_tabs(&shell.tabs, view, cx)
+    }
+
+    pub(super) fn projected_projects_rows_for_tabs(
+        &self,
+        tabs: &TabSet,
+        view: &crate::app_settings::SidebarView,
+        cx: &App,
+    ) -> Vec<SidebarRow> {
+        let all = self.resolved_sidebar_rows_for_tabs(tabs, cx);
+        self.project_projects_rows(all, view, cx)
+    }
+
+    pub(super) fn project_projects_rows(
+        &self,
+        all: Vec<SidebarRow>,
+        view: &crate::app_settings::SidebarView,
+        cx: &App,
+    ) -> Vec<SidebarRow> {
+        if view.statuses.is_all() {
+            return all;
+        }
+        let groups = super::link::LinkGroups::of(&all);
+        let mut shown = all
+            .iter()
+            .filter(|row| {
+                (view.pinned_section && row.node().pinned_position.is_some())
+                    || self.row_matches_statuses(row, view.statuses, cx)
+            })
+            .map(|row| row.node().id.clone())
+            .collect::<HashSet<_>>();
+        let heads = shown
+            .iter()
+            .filter_map(|id| groups.head(id).map(str::to_owned))
+            .collect::<Vec<_>>();
+        shown.extend(heads);
+        for row in &all {
+            let id = &row.node().id;
+            if groups.head(id).is_some_and(|head| shown.contains(head)) {
+                shown.insert(id.clone());
+            }
+        }
+        all.into_iter()
+            .filter(|row| shown.contains(&row.node().id))
+            .collect()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn scope_rows(
         &self,
         rows: &[SidebarRow],
@@ -414,7 +528,8 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text_size = if self.settings(cx).sidebar_active_only {
+        let text_size = if self.active_session_preset(cx) == crate::app_settings::PresetKind::Active
+        {
             theme::text_ui()
         } else {
             theme::text_body()
@@ -570,6 +685,16 @@ pub(super) fn status_attention(priority: u8) -> AttentionState {
         1 => AttentionState::Unavailable,
         _ => AttentionState::None,
     }
+}
+
+pub(super) fn status_has_mandatory_attention(
+    member: &SessionDisplay,
+    status: &runner_core::protocol::status::AgentStatus,
+) -> bool {
+    member.archived_at.is_none()
+        && (status.error_since.is_some()
+            || status.failed_since.is_some()
+            || (member.status == SessionStatus::Running && status.observation.needs_you()))
 }
 
 pub(super) fn mark_archiving_status(status: &mut runner_core::protocol::status::AgentStatus) {

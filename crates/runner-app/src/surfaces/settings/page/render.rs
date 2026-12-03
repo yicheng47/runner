@@ -47,7 +47,19 @@ impl NativeRoot {
         } else {
             SETTINGS_CONTENT_MAX_WIDTH
         };
-        let content = self.render_settings_pane(gallery_columns, cx);
+        let content = if active == SettingsPane::Sidebar {
+            None
+        } else {
+            self.render_settings_pane(gallery_columns, cx)
+        };
+        let sidebar_layout = (active == SettingsPane::Sidebar).then(|| {
+            self.render_sidebar_settings_layout(
+                available_content_width,
+                px(horizontal_padding),
+                window,
+                cx,
+            )
+        });
 
         div()
             .absolute()
@@ -116,6 +128,24 @@ impl NativeRoot {
                 settings
             })
             .occlude()
+            // Clear abandoned Settings → Sidebar drags on this occluding surface rather than
+            // on the occluded root, whose `on_mouse_up_out` fires during capture before `on_drop`.
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.settings_page.sidebar.clear_drag() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.settings_page.sidebar.clear_drag() {
+                        cx.notify();
+                    }
+                }),
+            )
             .child(
                 div()
                     .relative()
@@ -203,25 +233,31 @@ impl NativeRoot {
                             .pt(rems(SETTINGS_DRAG_INSET / 16.))
                             .child(banner)
                     }))
-                    .child(settings_content_column(
-                        self.render_settings_titlebar_drag_area(
-                            "settings-content-titlebar-drag",
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .right_0()
-                                .h(rems(WORKSPACE_HEADER_HEIGHT / 16.))
-                                .debug_selector(|| "SETTINGS_TITLEBAR_DRAG".into()),
-                            cx,
-                        ),
-                        content,
-                        &self.settings_page.content_scroll,
-                        self.settings_page.content_scrollbar.clone(),
-                        zoom,
-                        px(horizontal_padding),
-                        content_max_width,
-                    )),
+                    .map(|card| {
+                        if let Some(sidebar_layout) = sidebar_layout {
+                            card.child(sidebar_layout)
+                        } else {
+                            card.child(settings_content_column(
+                                self.render_settings_titlebar_drag_area(
+                                    "settings-content-titlebar-drag",
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .right_0()
+                                        .h(rems(WORKSPACE_HEADER_HEIGHT / 16.))
+                                        .debug_selector(|| "SETTINGS_TITLEBAR_DRAG".into()),
+                                    cx,
+                                ),
+                                content,
+                                &self.settings_page.content_scroll,
+                                self.settings_page.content_scrollbar.clone(),
+                                zoom,
+                                px(horizontal_padding),
+                                content_max_width,
+                            ))
+                        }
+                    }),
             )
             .child(self.render_sidebar_resize_handle(width, cx))
             .when(active == SettingsPane::Agents, |takeover| {
@@ -424,6 +460,7 @@ impl NativeRoot {
             SettingsPane::Usage => Some(self.render_usage_settings(cx)),
             SettingsPane::Missions => Some(self.render_missions_settings(cx)),
             SettingsPane::Appearance => Some(self.render_appearance_settings(gallery_columns, cx)),
+            SettingsPane::Sidebar => None,
             SettingsPane::Account => Some(self.render_account_settings(cx)),
             SettingsPane::Remote => Some(self.render_remote_settings(cx)),
             SettingsPane::Notifications => Some(self.render_notifications_settings(cx)),

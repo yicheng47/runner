@@ -1128,6 +1128,9 @@ fn binding_context(entry: &KeymapEntry, combo: &KeyCombo) -> Option<&'static str
         "new-chat" | "command-palette" | "commands" | "page-previous" | "page-next" => {
             Some("!TextInput && !Settings && !Terminal")
         }
+        "switch-sidebar-view" if combo.meta || combo.ctrl => {
+            Some("!(TextInput && !SidebarTeamFilter && !LauncherSearch) && !Settings")
+        }
         "toggle-sidebar" | "switch-sidebar-view" | "toggle-session-info" => {
             Some("!TextInput && !Settings")
         }

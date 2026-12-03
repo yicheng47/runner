@@ -779,7 +779,7 @@ fn usage_preview_tracks_badges_and_keeps_the_same_footer_anchors() {
                 if preview {
                     root.enter_settings_pane(SettingsPane::Usage, window, cx);
                 } else {
-                    root.route = AppRoute::Roles;
+                    root.route = AppRoute::RoleDetail("role".into());
                     cx.notify();
                 }
             })
@@ -1830,6 +1830,12 @@ fn settings_routes_fall_back_to_general() {
         SettingsPane::Appearance
     );
     assert_eq!(
+        SettingsPane::from_route(Some("sidebar")),
+        SettingsPane::Sidebar
+    );
+    assert_eq!(SettingsPane::Sidebar.key(), "sidebar");
+    assert_eq!(SettingsPane::Sidebar.icon(), "panel-left-open.svg");
+    assert_eq!(
         SettingsPane::from_route(Some("not-a-pane")),
         SettingsPane::General
     );
@@ -1856,7 +1862,7 @@ fn nav_search_filters_labels_and_removes_empty_groups() {
             all.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
             ["App", "Side panel", "Integrations", "Cloud", "System"]
         );
-        assert_eq!(all.iter().map(|(_, panes)| panes.len()).sum::<usize>(), 16);
+        assert_eq!(all.iter().map(|(_, panes)| panes.len()).sum::<usize>(), 17);
         assert_eq!(
             all[0],
             (
@@ -1864,6 +1870,7 @@ fn nav_search_filters_labels_and_removes_empty_groups() {
                 vec![
                     SettingsPane::General,
                     SettingsPane::Appearance,
+                    SettingsPane::Sidebar,
                     SettingsPane::Notifications,
                     SettingsPane::Missions,
                     SettingsPane::Terminal,
@@ -2719,4 +2726,580 @@ fn shaped_ui_text_width(window: &mut gpui::VisualTestContext, text: &str) -> gpu
             )
             .width
     })
+}
+
+#[test]
+fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
+    use crate::app_settings::{PresetKind, StatusFlags};
+    use crate::theme_snapshot::ThemeGuard;
+    use gpui::{size, TestAppContext, VisualTestContext};
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let host = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "settings-sidebar".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1200.), px(800.)));
+    host.update(&mut visual, |root, window, cx| {
+        root.enter_settings_pane(SettingsPane::Sidebar, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+
+    assert!(visual.debug_bounds("SETTINGS_SIDEBAR_PANE").is_some());
+    assert!(visual.debug_bounds("SETTINGS_SIDEBAR_PREVIEW").is_some());
+    assert!(visual
+        .debug_bounds("SETTINGS_SIDEBAR_EDITING:projects")
+        .is_some());
+
+    // Selecting Active moves the Editing tag and updates the preview to Active.
+    let active_row = visual.debug_bounds("SETTINGS_SIDEBAR_VIEW:active").unwrap();
+    visual.simulate_click(active_row.center(), Default::default());
+    visual.run_until_parked();
+    assert!(visual
+        .debug_bounds("SETTINGS_SIDEBAR_EDITING:active")
+        .is_some());
+    assert!(visual
+        .debug_bounds("SETTINGS_PREVIEW_SECTION:pinned")
+        .is_some());
+    assert!(visual
+        .debug_bounds("SETTINGS_PREVIEW_SECTION:agents")
+        .is_some());
+
+    // Turning off Pinned section immediately removes PINNED from the live preview.
+    let pinned_toggle = visual
+        .debug_bounds("SETTINGS_SIDEBAR_PINNED_TOGGLE")
+        .unwrap();
+    visual.simulate_click(pinned_toggle.center(), Default::default());
+    visual.run_until_parked();
+    assert!(visual
+        .debug_bounds("SETTINGS_PREVIEW_SECTION:pinned")
+        .is_none());
+    store.read_with(&visual, |store, _| {
+        assert!(
+            !store
+                .settings
+                .sidebar
+                .view(PresetKind::Active)
+                .pinned_section
+        );
+    });
+
+    // Opening Status menu allows toggling Stopped without closing the menu.
+    let status_trigger = visual
+        .debug_bounds("SETTINGS_SIDEBAR_STATUS_TRIGGER")
+        .unwrap();
+    visual.simulate_click(status_trigger.center(), Default::default());
+    visual.run_until_parked();
+    assert!(visual
+        .debug_bounds("SETTINGS_SIDEBAR_STATUS_MENU")
+        .is_some());
+    let stopped_opt = visual
+        .debug_bounds("SETTINGS_SIDEBAR_STATUS_OPT:stopped")
+        .unwrap();
+    visual.simulate_click(stopped_opt.center(), Default::default());
+    visual.run_until_parked();
+    assert!(
+        visual
+            .debug_bounds("SETTINGS_SIDEBAR_STATUS_MENU")
+            .is_some(),
+        "multi-select status dropdown stays open after toggling an option"
+    );
+    store.read_with(&visual, |store, _| {
+        assert_eq!(
+            store.settings.sidebar.view(PresetKind::Active).statuses,
+            StatusFlags::all()
+        );
+    });
+
+    // Escape closes the Status dropdown without leaving Settings.
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert!(visual
+        .debug_bounds("SETTINGS_SIDEBAR_STATUS_MENU")
+        .is_none());
+    host.read_with(&visual, |root, _| {
+        assert_eq!(root.route, AppRoute::Settings);
+    })
+    .unwrap();
+
+    // Reset defaults restores Active's Pinned section and Status defaults.
+    let reset = visual
+        .debug_bounds("SETTINGS_SIDEBAR_RESET_DEFAULTS")
+        .unwrap();
+    visual.simulate_click(reset.center(), Default::default());
+    visual.run_until_parked();
+    store.read_with(&visual, |store, _| {
+        let active = store.settings.sidebar.view(PresetKind::Active);
+        assert!(active.pinned_section);
+        assert_eq!(active.statuses, StatusFlags::active());
+    });
+    assert!(visual
+        .debug_bounds("SETTINGS_PREVIEW_SECTION:pinned")
+        .is_some());
+
+    // Reordering Views via real mouse drag (Active -> upper half of Projects, then Active ->
+    // lower half of Projects, plus cancelling by dragging outside the Views card) must update
+    // the drop target, reorder views, and persist without being cleared by Settings capture.
+    let active_bounds = visual
+        .debug_bounds("SETTINGS_SIDEBAR_VIEW:active")
+        .expect("Active row bounds");
+    let projects_bounds = visual
+        .debug_bounds("SETTINGS_SIDEBAR_VIEW:projects")
+        .expect("Projects row bounds");
+    let drag_start = active_bounds.center();
+    let drag_mid = gpui::point(drag_start.x, drag_start.y - px(10.));
+    let drag_end = gpui::point(projects_bounds.center().x, projects_bounds.top() + px(8.));
+    visual.simulate_mouse_move(drag_start, None, Default::default());
+    visual.simulate_mouse_down(drag_start, gpui::MouseButton::Left, Default::default());
+    visual.run_until_parked();
+    visual.simulate_mouse_move(drag_mid, Some(gpui::MouseButton::Left), Default::default());
+    visual.run_until_parked();
+    host.read_with(&visual, |root, cx| {
+        assert!(cx.has_active_drag(), "dragging Active must start GPUI drag");
+        assert_eq!(root.settings_page.sidebar.dragged, Some(PresetKind::Active));
+    })
+    .unwrap();
+    visual.simulate_mouse_move(drag_end, Some(gpui::MouseButton::Left), Default::default());
+    visual.run_until_parked();
+    host.read_with(&visual, |root, _| {
+        assert_eq!(
+            root.settings_page.sidebar.drop_target,
+            Some((PresetKind::Projects, false))
+        );
+    })
+    .unwrap();
+    visual.simulate_mouse_up(drag_end, gpui::MouseButton::Left, Default::default());
+    visual.run_until_parked();
+    let order_after_up = store.read_with(&visual, |store, _| {
+        store
+            .settings
+            .sidebar
+            .phase_1a_views()
+            .map(|v| v.preset)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        order_after_up,
+        vec![PresetKind::Active, PresetKind::Projects],
+        "dragging Active onto upper half of Projects must reorder Views"
+    );
+
+    // Dragging Active out of the Views card clears drop_target and cancels without reordering.
+    let active_top = visual
+        .debug_bounds("SETTINGS_SIDEBAR_VIEW:active")
+        .expect("Active row at top");
+    let projects_bottom = visual
+        .debug_bounds("SETTINGS_SIDEBAR_VIEW:projects")
+        .expect("Projects row at bottom");
+    let cancel_start = active_top.center();
+    let cancel_mid = gpui::point(cancel_start.x, cancel_start.y + px(10.));
+    let cancel_over = gpui::point(
+        projects_bottom.center().x,
+        projects_bottom.bottom() - px(8.),
+    );
+    let cancel_outside = gpui::point(
+        projects_bottom.center().x,
+        projects_bottom.bottom() + px(80.),
+    );
+    visual.simulate_mouse_down(cancel_start, gpui::MouseButton::Left, Default::default());
+    visual.run_until_parked();
+    visual.simulate_mouse_move(
+        cancel_mid,
+        Some(gpui::MouseButton::Left),
+        Default::default(),
+    );
+    visual.run_until_parked();
+    visual.simulate_mouse_move(
+        cancel_over,
+        Some(gpui::MouseButton::Left),
+        Default::default(),
+    );
+    visual.run_until_parked();
+    host.read_with(&visual, |root, _| {
+        assert_eq!(
+            root.settings_page.sidebar.drop_target,
+            Some((PresetKind::Projects, true))
+        );
+    })
+    .unwrap();
+    visual.simulate_mouse_move(
+        cancel_outside,
+        Some(gpui::MouseButton::Left),
+        Default::default(),
+    );
+    visual.run_until_parked();
+    host.read_with(&visual, |root, _| {
+        assert_eq!(
+            root.settings_page.sidebar.drop_target, None,
+            "leaving the Views card must clear drop_target"
+        );
+    })
+    .unwrap();
+    visual.simulate_mouse_up(cancel_outside, gpui::MouseButton::Left, Default::default());
+    visual.run_until_parked();
+    let order_after_cancel = store.read_with(&visual, |store, _| {
+        store
+            .settings
+            .sidebar
+            .phase_1a_views()
+            .map(|v| v.preset)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        order_after_cancel,
+        vec![PresetKind::Active, PresetKind::Projects],
+        "releasing outside the Views card must cancel without reordering"
+    );
+
+    // Drag Active back down onto lower half of Projects to restore [Projects, Active].
+    let rev_start = gpui::point(active_top.left() + px(16.), active_top.center().y);
+    let rev_mid = gpui::point(rev_start.x, rev_start.y + px(10.));
+    let rev_end = gpui::point(
+        projects_bottom.center().x,
+        projects_bottom.bottom() - px(8.),
+    );
+    visual.simulate_mouse_down(rev_start, gpui::MouseButton::Left, Default::default());
+    visual.run_until_parked();
+    visual.simulate_mouse_move(rev_mid, Some(gpui::MouseButton::Left), Default::default());
+    visual.run_until_parked();
+    visual.simulate_mouse_move(rev_end, Some(gpui::MouseButton::Left), Default::default());
+    visual.run_until_parked();
+    visual.simulate_mouse_up(rev_end, gpui::MouseButton::Left, Default::default());
+    visual.run_until_parked();
+    let order_restored = store.read_with(&visual, |store, _| {
+        store
+            .settings
+            .sidebar
+            .phase_1a_views()
+            .map(|v| v.preset)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        order_restored,
+        vec![PresetKind::Projects, PresetKind::Active],
+        "dragging from the grip onto lower half of Projects must restore [Projects, Active]"
+    );
+
+    // Disabling Active succeeds, then attempting to disable Projects (last enabled) is rejected.
+    let active_toggle = visual
+        .debug_bounds("SETTINGS_SIDEBAR_TOGGLE:active")
+        .unwrap();
+    visual.simulate_click(active_toggle.center(), Default::default());
+    visual.run_until_parked();
+    store.read_with(&visual, |store, _| {
+        assert!(!store.settings.sidebar.is_preset_enabled(PresetKind::Active));
+        assert!(store
+            .settings
+            .sidebar
+            .is_preset_enabled(PresetKind::Projects));
+    });
+    let projects_toggle = visual
+        .debug_bounds("SETTINGS_SIDEBAR_TOGGLE:projects")
+        .unwrap();
+    visual.simulate_click(projects_toggle.center(), Default::default());
+    visual.run_until_parked();
+    store.read_with(&visual, |store, _| {
+        assert!(
+            store
+                .settings
+                .sidebar
+                .is_preset_enabled(PresetKind::Projects),
+            "at least one view must stay enabled"
+        );
+    });
+}
+
+#[test]
+fn settings_sidebar_preview_reuses_real_projection_and_respects_unbound_shortcut() {
+    use crate::app_settings::PresetKind;
+    use crate::theme_snapshot::ThemeGuard;
+    use gpui::{px, size, TestAppContext, VisualTestContext};
+    use runner_app::pane_layout::PaneLayout;
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+
+    let zeta_dir = temp.path().join("zeta");
+    let alpha_dir = temp.path().join("alpha");
+    let pinned_only_dir = temp.path().join("pinned-only");
+    std::fs::create_dir_all(&zeta_dir).unwrap();
+    std::fs::create_dir_all(&alpha_dir).unwrap();
+    std::fs::create_dir_all(&pinned_only_dir).unwrap();
+    let zeta = runner_daemon::ops::project::project_create(
+        &core,
+        "Zeta".into(),
+        zeta_dir.to_string_lossy().into_owned(),
+    )
+    .unwrap();
+    let alpha = runner_daemon::ops::project::project_create(
+        &core,
+        "Alpha".into(),
+        alpha_dir.to_string_lossy().into_owned(),
+    )
+    .unwrap();
+    let pinned_only = runner_daemon::ops::project::project_create(
+        &core,
+        "PinnedOnly".into(),
+        pinned_only_dir.to_string_lossy().into_owned(),
+    )
+    .unwrap();
+
+    let conn = core.db.get().unwrap();
+    let nodes = runner_daemon::repo::node::list(&conn).unwrap();
+    let zeta_node = nodes
+        .iter()
+        .find(|n| n.ref_id.as_deref() == Some(zeta.id.as_str()))
+        .unwrap()
+        .clone();
+    let alpha_node = nodes
+        .iter()
+        .find(|n| n.ref_id.as_deref() == Some(alpha.id.as_str()))
+        .unwrap()
+        .clone();
+    let pinned_only_node = nodes
+        .iter()
+        .find(|n| n.ref_id.as_deref() == Some(pinned_only.id.as_str()))
+        .unwrap()
+        .clone();
+    // Place Zeta BEFORE Alpha, then PinnedOnly in node drag order (non-alphabetical).
+    conn.execute(
+        "UPDATE nodes SET position = 0 WHERE id = ?1",
+        [&zeta_node.id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE nodes SET position = 1 WHERE id = ?1",
+        [&alpha_node.id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE nodes SET position = 2 WHERE id = ?1",
+        [&pinned_only_node.id],
+    )
+    .unwrap();
+
+    // Seed two running tabs whose creation order (older in Alpha, newer in Zeta) disagrees with
+    // node order, a pinned tab inside PinnedOnly, plus a linked mission whose chat has no tab.
+    conn.execute_batch(&format!(
+        "INSERT INTO roles (id, handle, display_name, runtime, command, created_at, updated_at)
+         VALUES ('role-preview', 'agent', 'Agent', 'codex', 'codex', '2026-10-15T00:00:00Z', '2026-10-15T00:00:00Z');
+         INSERT INTO crews (id, name, created_at, updated_at)
+         VALUES ('crew-preview', 'Preview Crew', '2026-10-15T00:00:00Z', '2026-10-15T00:00:00Z');
+         INSERT INTO slots (id, crew_id, role_id, slot_handle, position, lead, added_at)
+         VALUES ('slot-preview', 'crew-preview', 'role-preview', 'agent', 0, 1, '2026-10-15T00:00:00Z');
+         INSERT INTO sessions (id, status, agent_runtime, agent_command, title, project_id, started_at)
+         VALUES ('s-newer', 'running', 'codex', 'codex', 'Newer tab', '{}', '2026-10-15T00:05:00Z'),
+                ('s-older', 'running', 'codex', 'codex', 'Older tab', '{}', '2026-10-15T00:01:00Z'),
+                ('s-pinned-only', 'running', 'codex', 'codex', 'Pinned only', '{}', '2026-10-15T00:02:00Z'),
+                ('s-orphan-chat', 'stopped', 'codex', 'codex', 'Missing tab chat', NULL, '2026-10-15T00:00:00Z');
+         INSERT INTO missions (id, crew_id, title, status, started_at, linked_session_id)
+         VALUES ('m-orphan', 'crew-preview', 'Orphan linked mission', 'running', '2026-10-15T00:03:00Z', 's-orphan-chat');
+         INSERT INTO sessions (id, role_id, mission_id, slot_id, status, agent_runtime, agent_command, started_at)
+         VALUES ('m-orphan-member', 'role-preview', 'm-orphan', 'slot-preview', 'running', 'codex', 'codex', '2026-10-15T00:03:00Z');",
+        zeta.id, alpha.id, pinned_only.id
+    ))
+    .unwrap();
+    let newer_tab = runner_daemon::repo::node::create_tab(
+        &conn,
+        Some(&zeta_node.id),
+        "Newer tab",
+        0,
+        &PaneLayout::single(Some("s-newer"), &["s-newer".into()])
+            .serialize()
+            .unwrap(),
+    )
+    .unwrap();
+    let older_tab = runner_daemon::repo::node::create_tab(
+        &conn,
+        Some(&alpha_node.id),
+        "Older tab",
+        0,
+        &PaneLayout::single(Some("s-older"), &["s-older".into()])
+            .serialize()
+            .unwrap(),
+    )
+    .unwrap();
+    let pinned_only_tab = runner_daemon::repo::node::create_tab(
+        &conn,
+        Some(&pinned_only_node.id),
+        "Pinned only",
+        0,
+        &PaneLayout::single(Some("s-pinned-only"), &["s-pinned-only".into()])
+            .serialize()
+            .unwrap(),
+    )
+    .unwrap();
+    runner_daemon::repo::node::set_pinned(&conn, &pinned_only_tab.id, true).unwrap();
+    // Explicitly backdate older_tab.created_at before newer_tab.created_at so Active creation order
+    // puts older_tab above newer_tab.
+    conn.execute(
+        "UPDATE nodes SET created_at = '2026-10-15T00:01:00Z' WHERE id = ?1",
+        [&older_tab.id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE nodes SET created_at = '2026-10-15T00:05:00Z' WHERE id = ?1",
+        [&newer_tab.id],
+    )
+    .unwrap();
+    let orphan_mission_node =
+        runner_daemon::repo::node::ensure_mission_node(&conn, "m-orphan", None).unwrap();
+    drop(conn);
+
+    store.update(&mut cx, |store, cx| {
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        // Also unbind switch-sidebar-view to verify Finding 9 (unbound copy).
+        store.update_settings(
+            |settings| {
+                settings
+                    .keymap_overrides
+                    .insert("switch-sidebar-view".into(), None);
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    let host = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "settings-sidebar-real-preview".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1200.), px(900.)));
+    host.update(&mut visual, |root, window, cx| {
+        root.enter_settings_route(Some("sidebar"), window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+
+    // 1. Projects preview keeps user drag order (Zeta above Alpha, NOT alphabetical)
+    //    and keeps the linked mission without a visible chat standalone.
+    let zeta_sel: &'static str =
+        Box::leak(format!("SETTINGS_PREVIEW_PROJECT:{}", zeta_node.id).into_boxed_str());
+    let alpha_sel: &'static str =
+        Box::leak(format!("SETTINGS_PREVIEW_PROJECT:{}", alpha_node.id).into_boxed_str());
+    let pinned_only_sel: &'static str =
+        Box::leak(format!("SETTINGS_PREVIEW_PROJECT:{}", pinned_only_node.id).into_boxed_str());
+    let orphan_sel: &'static str =
+        Box::leak(format!("SETTINGS_PREVIEW_ROW:{}", orphan_mission_node.id).into_boxed_str());
+    let zeta_bounds = visual
+        .debug_bounds(zeta_sel)
+        .expect("Zeta project shown in preview");
+    let alpha_bounds = visual
+        .debug_bounds(alpha_sel)
+        .expect("Alpha project shown in preview");
+    assert!(
+        zeta_bounds.top() < alpha_bounds.top(),
+        "Projects preview must follow user drag order (Zeta above Alpha): {zeta_bounds:?} vs {alpha_bounds:?}"
+    );
+    assert!(
+        visual.debug_bounds(pinned_only_sel).is_some(),
+        "project whose only tab is in PINNED must still render as a folder in Projects preview"
+    );
+    assert!(
+        visual.debug_bounds(orphan_sel).is_some(),
+        "linked mission whose chat has no visible tab must render standalone in Projects preview"
+    );
+
+    // Filtering Projects to Stopped-only removes Zeta/Alpha's running tabs, yet real folders remain.
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                let proj = settings.sidebar.view_mut(PresetKind::Projects).unwrap();
+                proj.statuses = crate::app_settings::StatusFlags {
+                    running: false,
+                    attention: false,
+                    stopped: true,
+                };
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds(zeta_sel).is_some() && visual.debug_bounds(alpha_sel).is_some(),
+        "real project folders must stay visible in Projects preview when Status filters out all children"
+    );
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings
+                    .sidebar
+                    .view_mut(PresetKind::Projects)
+                    .unwrap()
+                    .statuses = crate::app_settings::StatusFlags::all();
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    visual.run_until_parked();
+
+    // 2. Unbound switch-sidebar-view uses unbound copy without advertising ⌘./Ctrl+.
+    host.read_with(&visual, |root, cx| {
+        let subtitle = root.sidebar_subtitle_text(cx);
+        let hint = root.sidebar_drag_hint_text(cx);
+        assert_eq!(
+            subtitle,
+            crate::i18n::text("sidebar_settings.subtitle_unbound")
+        );
+        assert_eq!(
+            hint,
+            crate::i18n::text("sidebar_settings.drag_hint_unbound")
+        );
+        assert!(!subtitle.contains("⌘.") && !subtitle.contains("Ctrl+."));
+        assert!(!hint.contains("⌘.") && !hint.contains("Ctrl+."));
+    })
+    .unwrap();
+
+    // 3. Active preview uses real creation order (older_tab above newer_tab) and keeps orphan mission.
+    let active_row = visual.debug_bounds("SETTINGS_SIDEBAR_VIEW:active").unwrap();
+    visual.simulate_click(active_row.center(), Default::default());
+    visual.run_until_parked();
+    let older_sel: &'static str =
+        Box::leak(format!("SETTINGS_PREVIEW_ROW:{}", older_tab.id).into_boxed_str());
+    let newer_sel: &'static str =
+        Box::leak(format!("SETTINGS_PREVIEW_ROW:{}", newer_tab.id).into_boxed_str());
+    let older_bounds = visual
+        .debug_bounds(older_sel)
+        .expect("older_tab shown in Active preview");
+    let newer_bounds = visual
+        .debug_bounds(newer_sel)
+        .expect("newer_tab shown in Active preview");
+    assert!(
+        older_bounds.top() < newer_bounds.top(),
+        "Active preview must order rows by creation order (older above newer): {older_bounds:?} vs {newer_bounds:?}"
+    );
+    assert!(
+        visual.debug_bounds(orphan_sel).is_some(),
+        "linked mission without visible chat must render standalone in Active preview too"
+    );
+    let _ = PresetKind::Active;
 }

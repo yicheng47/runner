@@ -1,8 +1,9 @@
 use super::*;
 use crate::surfaces::sidebar::logic::{
-    complete_unpinned_scope_order, container_drop_target, list_drop_target,
+    complete_unpinned_scope_order, container_drop_target_with_pinned, list_drop_target_with_pinned,
     ordered_pinned_node_ids_after_drop, ordered_root_node_ids_after_project_drop,
-    ordered_visible_node_ids_after_drop, take_drag_state, DropKind,
+    ordered_visible_node_ids_after_drop, scope_container_drop_target_with_pinned, take_drag_state,
+    DropKind,
 };
 use crate::*;
 
@@ -109,6 +110,20 @@ impl Sidebar {
         cx.notify();
     }
 
+    pub(super) fn clear_drop_target(&mut self, dragged_id: &str, cx: &mut Context<Self>) {
+        let changed = self.dragged_id.as_deref() != Some(dragged_id)
+            || self.drop_target.is_some()
+            || self.drop_marker.is_some()
+            || self.link_drop.is_some();
+        self.dragged_id = Some(dragged_id.to_owned());
+        self.drop_target = None;
+        self.drop_marker = None;
+        self.link_drop = None;
+        if changed {
+            cx.notify();
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn update_row_drop_target(
         &mut self,
@@ -122,21 +137,34 @@ impl Sidebar {
         group: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if !self.front_page.supports(&[if kind == DropKind::Pinned {
-            "reorderPinned"
+        let pinned_section = self
+            .settings(cx)
+            .sidebar
+            .view(crate::app_settings::PresetKind::Projects)
+            .pinned_section;
+        let nodes = self.drop_nodes(dragged_id, kind, cx);
+        let dragged_node = nodes.iter().find(|node| node.id == dragged_id);
+        let dragged_pinned = dragged_node.is_some_and(|node| node.pinned_position.is_some());
+        let required: &[&str] = if kind == DropKind::Pinned
+            || (kind == DropKind::Leaf && !pinned_section && dragged_pinned)
+        {
+            &["reorderPinned"]
         } else {
-            "move"
-        }]) {
+            &["move"]
+        };
+        if !self.front_page.supports(required) {
+            self.clear_drop_target(dragged_id, cx);
             return;
         }
-        let drop_target = list_drop_target(
-            &self.drop_nodes(dragged_id, kind, cx),
+        let drop_target = list_drop_target_with_pinned(
+            &nodes,
             kind,
             parent_id,
             visible_ids,
             dragged_id,
             hovered_id,
             after,
+            pinned_section,
         )
         .map(|target| DropTarget { group, ..target })
         .filter(|target| self.remote_keeps_link(dragged_id, target, cx));
@@ -170,14 +198,22 @@ impl Sidebar {
         visible_ids: &[String],
         cx: &mut Context<Self>,
     ) {
+        let pinned_section = self
+            .settings(cx)
+            .sidebar
+            .view(crate::app_settings::PresetKind::Projects)
+            .pinned_section;
+        let nodes = self.source_nodes(cx);
         if !self.front_page.supports(&["move"]) {
+            self.clear_drop_target(dragged_id, cx);
             return;
         }
-        let drop_target = container_drop_target(
-            &self.source_nodes(cx),
+        let drop_target = container_drop_target_with_pinned(
+            &nodes,
             visible_ids,
             dragged_id,
             project_node_id,
+            pinned_section,
         )
         .filter(|target| self.remote_keeps_link(dragged_id, target, cx));
         let drop_marker = drop_target
@@ -195,6 +231,53 @@ impl Sidebar {
             tracing::debug!(
                 target: "sidebar::drag",
                 path = "container-target",
+                window_id = self.window_id,
+                dragged_id = ?self.dragged_id,
+                marker = ?self.drop_marker,
+                drop_target = ?self.drop_target,
+                "set sidebar drop target"
+            );
+        }
+        cx.notify();
+    }
+
+    pub(super) fn update_root_container_drop_target(
+        &mut self,
+        dragged_id: &str,
+        visible_ids: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        let pinned_section = self
+            .settings(cx)
+            .sidebar
+            .view(crate::app_settings::PresetKind::Projects)
+            .pinned_section;
+        let nodes = self.source_nodes(cx);
+        if !self.front_page.supports(&["move"]) {
+            self.clear_drop_target(dragged_id, cx);
+            return;
+        }
+        let drop_target = scope_container_drop_target_with_pinned(
+            &nodes,
+            visible_ids,
+            dragged_id,
+            None,
+            pinned_section,
+        )
+        .filter(|target| self.remote_keeps_link(dragged_id, target, cx));
+        let drop_marker = drop_target.as_ref().map(|_| "container:root".to_owned());
+        let changed = self.dragged_id.as_deref() != Some(dragged_id)
+            || self.drop_target != drop_target
+            || self.drop_marker != drop_marker
+            || self.link_drop.is_some();
+        self.dragged_id = Some(dragged_id.to_owned());
+        self.drop_target = drop_target;
+        self.drop_marker = drop_marker;
+        self.link_drop = None;
+        if changed {
+            tracing::debug!(
+                target: "sidebar::drag",
+                path = "root-container-target",
                 window_id = self.window_id,
                 dragged_id = ?self.dragged_id,
                 marker = ?self.drop_marker,
@@ -355,7 +438,11 @@ impl Sidebar {
             drop_target = ?target,
             "commit sidebar drop"
         );
-        let rows = self.resolved_sidebar_rows(cx);
+        let view = self
+            .settings(cx)
+            .sidebar
+            .view(crate::app_settings::PresetKind::Projects);
+        let rows = self.projected_projects_rows(&view, cx);
         let nodes = self.source_nodes(cx);
         let Some(node) = nodes.iter().find(|node| node.id == dragged_id) else {
             self.clear_sidebar_drag("drop", cx);
@@ -374,7 +461,12 @@ impl Sidebar {
                 .filter_map(|id| nodes.iter().find(|node| node.id == id).cloned())
                 .collect::<Vec<_>>()
         };
-        let order = match target.kind {
+        #[derive(Clone)]
+        enum DropAction {
+            ReorderPinned(Vec<NodeRow>),
+            MoveItem(Vec<NodeRow>),
+        }
+        let (action, pending_order) = match target.kind {
             DropKind::Pinned => {
                 let mut visible = rows
                     .iter()
@@ -385,47 +477,96 @@ impl Sidebar {
                 if !visible.iter().any(|id| id == dragged_id) {
                     visible.push(dragged_id.to_owned());
                 }
-                ordered_pinned_node_ids_after_drop(
+                let order = ordered(ordered_pinned_node_ids_after_drop(
                     &self.drop_nodes(dragged_id, DropKind::Pinned, cx),
                     &visible,
                     dragged_id,
                     target.index,
-                )
+                ));
+                (DropAction::ReorderPinned(order.clone()), order)
             }
-            DropKind::Project => ordered_root_node_ids_after_project_drop(
-                &self.source_nodes(cx),
-                dragged_id,
-                target.index,
-            ),
+            DropKind::Project => {
+                let order = ordered(ordered_root_node_ids_after_project_drop(
+                    &self.source_nodes(cx),
+                    dragged_id,
+                    target.index,
+                ));
+                (DropAction::MoveItem(order.clone()), order)
+            }
             DropKind::Leaf => {
                 let groups = super::link::LinkGroups::of(&rows);
-                let visible = match &target.group {
-                    Some(tab) => groups.missions(tab).to_vec(),
-                    None => self
-                        .scope_rows(&rows, target.parent_id.as_deref())
-                        .into_iter()
-                        .map(|row| row.node().id.clone())
-                        .filter(|id| groups.head(id).is_none())
-                        .collect(),
-                };
-                let visible =
-                    ordered_visible_node_ids_after_drop(&visible, dragged_id, target.index);
-                complete_unpinned_scope_order(
-                    &self.source_nodes(cx),
-                    target.parent_id.as_deref(),
-                    dragged_id,
-                    &visible,
-                )
+                let tree =
+                    super::logic::SidebarTree::from_local_with_pinned(&nodes, view.pinned_section);
+                let shown_ids = rows
+                    .iter()
+                    .map(|row| row.node().id.as_str())
+                    .collect::<HashSet<_>>();
+                if !view.pinned_section && target.group.is_none() && node.pinned_position.is_some()
+                {
+                    if node.parent_id == target.parent_id {
+                        let visible_pinned: Vec<String> = tree
+                            .children(target.parent_id.as_deref())
+                            .filter(|child| {
+                                child.pinned_position.is_some()
+                                    && shown_ids.contains(child.id.as_str())
+                                    && groups.head(&child.id).is_none()
+                            })
+                            .map(|child| child.id.clone())
+                            .collect();
+                        let order = ordered(ordered_pinned_node_ids_after_drop(
+                            &nodes,
+                            &visible_pinned,
+                            dragged_id,
+                            target.index,
+                        ));
+                        (DropAction::ReorderPinned(order.clone()), order)
+                    } else {
+                        let unpinned_order = ordered(complete_unpinned_scope_order(
+                            &nodes,
+                            target.parent_id.as_deref(),
+                            dragged_id,
+                            &[],
+                        ));
+                        (DropAction::MoveItem(unpinned_order.clone()), unpinned_order)
+                    }
+                } else {
+                    let visible_unpinned = match &target.group {
+                        Some(tab) => groups.missions(tab).to_vec(),
+                        None => tree
+                            .children(target.parent_id.as_deref())
+                            .filter(|child| {
+                                child.pinned_position.is_none()
+                                    && shown_ids.contains(child.id.as_str())
+                                    && groups.head(&child.id).is_none()
+                            })
+                            .map(|child| child.id.clone())
+                            .collect(),
+                    };
+                    let visible_unpinned = ordered_visible_node_ids_after_drop(
+                        &visible_unpinned,
+                        dragged_id,
+                        target.index,
+                    );
+                    let order = ordered(complete_unpinned_scope_order(
+                        &nodes,
+                        target.parent_id.as_deref(),
+                        dragged_id,
+                        &visible_unpinned,
+                    ));
+                    (DropAction::MoveItem(order.clone()), order)
+                }
             }
         };
-        let order = ordered(order);
         let project = target
             .parent_id
             .as_ref()
             .and_then(|id| nodes.iter().find(|node| &node.id == id));
         let pinned = target.kind == DropKind::Pinned;
-        let feature = if pinned { "reorderPinned" } else { "move" };
-        if !self.front_page.supports(&[feature]) {
+        let required_features: &[&str] = match &action {
+            DropAction::ReorderPinned(_) => &["reorderPinned"],
+            DropAction::MoveItem(_) => &["move"],
+        };
+        if !self.front_page.supports(required_features) {
             self.clear_sidebar_drag("drop", cx);
             return;
         }
@@ -454,7 +595,7 @@ impl Sidebar {
                             let pending = super::link::PendingMove {
                                 node: node.clone(),
                                 project: project.cloned(),
-                                order,
+                                order: pending_order,
                             };
                             self.open_link_picker(
                                 mission_id,
@@ -481,12 +622,11 @@ impl Sidebar {
         let pin_node = node.clone();
         let move_node = node.clone();
         let project = project.cloned();
-        let operation = move |client: crate::surfaces::front_page::FrontPageClient| {
-            if pinned {
-                client.reorder_pinned(&order)
-            } else {
-                client.move_item(&move_node, project.as_ref(), &order)
-            }
+        let operation = move |client: crate::surfaces::front_page::FrontPageClient| match action
+            .clone()
+        {
+            DropAction::ReorderPinned(order) => client.reorder_pinned(&order),
+            DropAction::MoveItem(order) => client.move_item(&move_node, project.as_ref(), &order),
         };
         if self.front_page.is_remote() {
             if let Some(shell) = self.shell.upgrade() {
@@ -494,20 +634,24 @@ impl Sidebar {
                     Some(DropLinkStep::Link {
                         mission_id,
                         session,
-                    }) => root.remote_client.remote_action(
-                        "sidebar-order".into(),
-                        &["linkMission", feature],
-                        move |client| {
-                            client.link_mission(mission_id, session)?;
-                            operation(client)?;
-                            Ok(Default::default())
-                        },
-                        cx,
-                    ),
+                    }) => {
+                        let mut features = vec!["linkMission"];
+                        features.extend_from_slice(required_features);
+                        root.remote_client.remote_action(
+                            "sidebar-order".into(),
+                            &features,
+                            move |client| {
+                                client.link_mission(mission_id, session)?;
+                                operation(client)?;
+                                Ok(Default::default())
+                            },
+                            cx,
+                        )
+                    }
                     Some(DropLinkStep::Unlink { mission_id }) if pinned => {
                         root.remote_client.remote_action(
                             "sidebar-order".into(),
-                            &["unlinkMission", "pin", feature],
+                            &["unlinkMission", "pin", "reorderPinned"],
                             move |client| {
                                 client.unlink_mission(mission_id)?;
                                 client.pin(&pin_node, true)?;
@@ -517,19 +661,23 @@ impl Sidebar {
                             cx,
                         )
                     }
-                    Some(DropLinkStep::Unlink { mission_id }) => root.remote_client.remote_action(
-                        "sidebar-order".into(),
-                        &["unlinkMission", feature],
-                        move |client| {
-                            client.unlink_mission(mission_id)?;
-                            operation(client)?;
-                            Ok(Default::default())
-                        },
-                        cx,
-                    ),
+                    Some(DropLinkStep::Unlink { mission_id }) => {
+                        let mut features = vec!["unlinkMission"];
+                        features.extend_from_slice(required_features);
+                        root.remote_client.remote_action(
+                            "sidebar-order".into(),
+                            &features,
+                            move |client| {
+                                client.unlink_mission(mission_id)?;
+                                operation(client)?;
+                                Ok(Default::default())
+                            },
+                            cx,
+                        )
+                    }
                     None => root.remote_client.remote_action(
                         "sidebar-order".into(),
-                        &[feature],
+                        required_features,
                         move |client| {
                             operation(client)?;
                             Ok(Default::default())

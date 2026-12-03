@@ -87,7 +87,7 @@ impl NativeRoot {
                         this.role_surfaces.delete_confirm = None;
                         if matches!(&this.route, AppRoute::RoleDetail(active) if active == &handle)
                         {
-                            this.set_route(AppRoute::Roles, cx);
+                            this.set_route(AppRoute::Chat, cx);
                         }
                         if let Ok(roles) = this.core(cx).role_list() {
                             this.app_store

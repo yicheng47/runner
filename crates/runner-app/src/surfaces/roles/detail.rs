@@ -103,7 +103,13 @@ impl NativeRoot {
             .into_any_element()
         };
         let on_back: crate::surfaces::profile_page::ClickHandler = Rc::new(move |window, cx| {
-            back_root.update(cx, |this, cx| this.open_roles(window, cx));
+            back_root.update(cx, |this, cx| {
+                this.switch_to_sidebar_team_view(
+                    crate::app_settings::SidebarSelection::Roles,
+                    window,
+                    cx,
+                )
+            });
         });
         div()
             .id("role-detail-scroll")

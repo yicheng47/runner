@@ -10,58 +10,61 @@ use crate::surfaces::sidebar::logic::{
     SHORTCUT_PILL_REVEAL_DELAY,
 };
 use crate::*;
-use runner_core::protocol::node::NodeType;
 
 impl Sidebar {
     fn shortcut_row_walk(
         &self,
         rows: &[(NodeRow, SidebarShortcutRow)],
         groups: &super::link::LinkGroups,
+        pinned_section: bool,
         cx: &App,
     ) -> Vec<crate::surfaces::sidebar::logic::VisibleSidebarRow> {
-        // Each scope in the order it draws: a linked mission right after its
-        // chat's row, unless the group is collapsed (#748).
+        // Each scope in the order it draws: use the exact same SidebarTree order
+        // as render_sidebar_contents, with a linked mission right after its chat
+        // unless the group is collapsed (#748).
         let collapsed = &self.settings(cx).sidebar_collapsed_link_groups;
-        let expand = |scope: Vec<&(NodeRow, SidebarShortcutRow)>| {
-            scope
-                .into_iter()
-                .filter(|(node, _)| groups.head(&node.id).is_none())
-                .flat_map(|(node, row)| {
-                    let children = if collapsed.contains(&node.id) {
-                        &[][..]
-                    } else {
-                        groups.missions(&node.id)
-                    };
-                    std::iter::once(row.clone()).chain(children.iter().filter_map(|id| {
-                        rows.iter()
-                            .find(|(child, _)| &child.id == id)
-                            .map(|(_, row)| row.clone())
-                    }))
-                })
-                .collect::<Vec<_>>()
-        };
-        let mut pinned = rows
-            .iter()
-            .filter(|(node, _)| node.pinned_position.is_some())
-            .collect::<Vec<_>>();
-        pinned.sort_by_key(|(node, _)| node.pinned_position);
         let source_projects = self.source_projects(cx);
         let source_nodes = self.source_nodes(cx);
+        let tree = super::logic::SidebarTree::from_local_with_pinned(&source_nodes, pinned_section);
+        let row_by_id: HashMap<&str, &SidebarShortcutRow> = rows
+            .iter()
+            .map(|(node, row)| (node.id.as_str(), row))
+            .collect();
+        let expand_ids = |ids: Vec<&str>| {
+            ids.into_iter()
+                .filter(|id| groups.head(id).is_none())
+                .filter_map(|id| {
+                    let row = row_by_id.get(id).copied()?;
+                    let children = if collapsed.contains(id) {
+                        &[][..]
+                    } else {
+                        groups.missions(id)
+                    };
+                    Some(std::iter::once(row.clone()).chain(
+                        children.iter().filter_map(|child_id| {
+                            row_by_id.get(child_id.as_str()).copied().cloned()
+                        }),
+                    ))
+                })
+                .flatten()
+                .collect::<Vec<_>>()
+        };
+        let pinned = expand_ids(tree.pinned.iter().map(|node| node.id.as_str()).collect());
         let project_ids = source_projects
             .iter()
             .map(|project| project.id.as_str())
             .collect::<HashSet<_>>();
-        let projects = source_nodes
+        let project_ref_by_node: HashMap<&str, &str> = source_nodes
             .iter()
-            .filter(|node| {
-                node.parent_id.is_none()
-                    && node.pinned_position.is_none()
-                    && node.node_type == NodeType::Project
-            })
+            .filter_map(|node| Some((node.id.as_str(), node.ref_id.as_deref()?)))
+            .collect();
+        let projects = tree
+            .projects
+            .iter()
             .filter_map(|node| {
-                let project_id = node
-                    .ref_id
-                    .as_deref()
+                let project_id = project_ref_by_node
+                    .get(node.id.as_str())
+                    .copied()
                     .filter(|project_id| project_ids.contains(project_id))?;
                 Some(SidebarShortcutProject {
                     node_id: node.id.clone(),
@@ -69,24 +72,17 @@ impl Sidebar {
                         .settings(cx)
                         .sidebar_collapsed_projects
                         .contains(project_id),
-                    children: expand(
-                        rows.iter()
-                            .filter(|(child, _)| {
-                                child.pinned_position.is_none()
-                                    && child.parent_id.as_deref() == Some(node.id.as_str())
-                            })
+                    children: expand_ids(
+                        tree.children(Some(&node.id))
+                            .map(|child| child.id.as_str())
                             .collect(),
                     ),
                 })
             })
             .collect();
-        let recent = expand(
-            rows.iter()
-                .filter(|(node, _)| node.pinned_position.is_none() && node.parent_id.is_none())
-                .collect(),
-        );
+        let recent = expand_ids(tree.children(None).map(|child| child.id.as_str()).collect());
         visible_sidebar_walk(
-            expand(pinned),
+            pinned,
             self.settings(cx).sidebar_projects_open,
             projects,
             self.settings(cx).sidebar_chats_open,
@@ -95,23 +91,51 @@ impl Sidebar {
     }
 
     pub(crate) fn refresh_shortcut_rows(&mut self, tabs: &TabSet, cx: &App) {
-        let walk = if self.settings(cx).sidebar_active_only {
+        let view = self.active_session_view(cx);
+        let walk = if view.preset == crate::app_settings::PresetKind::Active {
             let collapsed = &self.settings(cx).sidebar_collapsed_active_groups;
             let collapsed_links = &self.settings(cx).sidebar_collapsed_link_groups;
-            let rows = self.resolved_active_rows_for_tabs(tabs, cx);
-            let sources = rows
-                .iter()
-                .map(|row| row.source.clone())
-                .collect::<Vec<_>>();
-            let groups = super::link::LinkGroups::of(&sources);
+            let projection = self.resolved_active_projection_for_tabs(tabs, &view, cx);
             let nodes = self.source_nodes(cx);
             let activatable = |row: &super::active::ActiveSidebarRow| {
                 crate::surfaces::sidebar::logic::VisibleSidebarRow::Activatable(
                     row.shortcut_row(&nodes),
                 )
             };
+            let push_section =
+                |walk: &mut Vec<crate::surfaces::sidebar::logic::VisibleSidebarRow>,
+                 section_rows: &[super::active::ActiveSidebarRow],
+                 filter_group: Option<super::active::ActiveGroup>| {
+                    let sources = section_rows
+                        .iter()
+                        .map(|row| row.source.clone())
+                        .collect::<Vec<_>>();
+                    let groups = super::link::LinkGroups::of(&sources);
+                    for row in section_rows
+                        .iter()
+                        .filter(|row| filter_group.is_none_or(|group| row.group() == group))
+                    {
+                        if groups.head(&row.source.node().id).is_some() {
+                            continue;
+                        }
+                        walk.push(activatable(row));
+                        if collapsed_links.contains(&row.source.node().id) {
+                            continue;
+                        }
+                        for id in groups.missions(&row.source.node().id) {
+                            if let Some(child) =
+                                section_rows.iter().find(|row| &row.source.node().id == id)
+                            {
+                                walk.push(activatable(child));
+                            }
+                        }
+                    }
+                };
             // Each heading in the order it draws, a group's missions under its chat.
             let mut walk = Vec::new();
+            if !projection.pinned.is_empty() && !collapsed.contains("pinned") {
+                push_section(&mut walk, &projection.pinned, None);
+            }
             for group in [
                 super::active::ActiveGroup::Agents,
                 super::active::ActiveGroup::Terminals,
@@ -119,30 +143,18 @@ impl Sidebar {
                 if collapsed.contains(group.key()) {
                     continue;
                 }
-                for row in rows.iter().filter(|row| row.group() == group) {
-                    if groups.head(&row.source.node().id).is_some() {
-                        continue;
-                    }
-                    walk.push(activatable(row));
-                    if collapsed_links.contains(&row.source.node().id) {
-                        continue;
-                    }
-                    for id in groups.missions(&row.source.node().id) {
-                        if let Some(child) = rows.iter().find(|row| &row.source.node().id == id) {
-                            walk.push(activatable(child));
-                        }
-                    }
-                }
+                push_section(&mut walk, &projection.rows, Some(group));
             }
             walk
         } else {
-            let resolved = self.resolved_sidebar_rows_for_tabs(tabs, cx);
+            let resolved = self.projected_projects_rows_for_tabs(tabs, &view, cx);
             let groups = super::link::LinkGroups::of(&resolved);
+            let source_nodes = self.source_nodes(cx);
             let rows = resolved
                 .iter()
-                .map(|row| (row.node().clone(), row.shortcut_row(&self.source_nodes(cx))))
+                .map(|row| (row.node().clone(), row.shortcut_row(&source_nodes)))
                 .collect::<Vec<_>>();
-            self.shortcut_row_walk(&rows, &groups, cx)
+            self.shortcut_row_walk(&rows, &groups, view.pinned_section, cx)
         };
         let numbered_shortcut_rows = numbered_sidebar_rows(walk);
         self.tab_index_by_node = numbered_shortcut_rows
@@ -242,7 +254,7 @@ impl Sidebar {
         index: Option<u8>,
         cx: &App,
     ) -> Option<(u8, TabShortcutHint)> {
-        if !self.show_shortcut_pills {
+        if !self.show_shortcut_pills || self.sidebar_selection(cx).is_team() {
             return None;
         }
         let index = index?;

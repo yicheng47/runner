@@ -200,7 +200,7 @@ impl NativeRoot {
             if tabs.activate_session(session_id) {
                 AppRoute::Chat
             } else {
-                AppRoute::Roles
+                AppRoute::Launcher
             }
         } else if let Some(handle) = route_path
             .strip_prefix("roles/")
@@ -215,16 +215,12 @@ impl NativeRoot {
             AppRoute::CrewEditor(crew_id.to_owned())
         } else if route_path == "chats" {
             AppRoute::Chat
-        } else if matches!(route_path, "roles" | "runners") {
-            AppRoute::Roles
-        } else if route_path == "crews" {
-            AppRoute::Crews
         } else if route_path == "settings" {
             AppRoute::Settings
         } else if window_label == "main" {
             AppRoute::Chat
         } else {
-            AppRoute::Roles
+            AppRoute::Launcher
         };
 
         let root_focus = cx.focus_handle();
@@ -307,10 +303,8 @@ impl NativeRoot {
                 .map(|session| vec![RuntimeLocation::Chat(session.session_id.clone())])
                 .unwrap_or_default(),
             AppRoute::Mission(mission_id) => vec![RuntimeLocation::Mission(mission_id.clone())],
-            AppRoute::Roles
-            | AppRoute::NewRole
+            AppRoute::NewRole
             | AppRoute::RoleDetail(_)
-            | AppRoute::Crews
             | AppRoute::NewCrew
             | AppRoute::CrewEditor(_) => vec![RuntimeLocation::Entity(initial_route.clone())],
             _ => Vec::new(),
@@ -413,6 +407,9 @@ impl NativeRoot {
             ),
             command_palette,
             sidebar_preview: surfaces::app_shell::SidebarPreviewState::default(),
+            sidebar_switcher: surfaces::app_shell::SidebarSwitcherState::new(cx),
+            sidebar_team_add_menu: surfaces::app_shell::SidebarTeamAddMenuState::new(cx),
+            last_local_sidebar_selection: settings.sidebar.current,
             titlebar_drag_armed: false,
             window_state: initial_window_state
                 .unwrap_or_else(|| window_state::snapshot(window, None)),
@@ -498,16 +495,8 @@ impl NativeRoot {
             AppRoute::Mission(mission_id) => root.open_mission(mission_id, window, cx),
             AppRoute::NewRole => root.open_create_role(window, cx),
             AppRoute::NewCrew => root.open_create_crew(window, cx),
-            AppRoute::Roles => {
-                root.load_role_page(cx);
-                window.focus(&root.root_focus, cx);
-            }
             AppRoute::RoleDetail(handle) => {
                 root.load_role_detail(handle, cx);
-                window.focus(&root.root_focus, cx);
-            }
-            AppRoute::Crews => {
-                root.load_crew_page(cx);
                 window.focus(&root.root_focus, cx);
             }
             AppRoute::CrewEditor(crew_id) => {
@@ -518,8 +507,11 @@ impl NativeRoot {
                 root.enter_settings_pane(SettingsPane::General, window, cx);
                 window.focus(&root.root_focus, cx);
             }
-            AppRoute::Chat | AppRoute::Launcher | AppRoute::ArchivedChat => {}
+            AppRoute::Launcher => window.focus(&root.root_focus, cx),
+            AppRoute::Chat | AppRoute::ArchivedChat => {}
         }
+        let initial_sidebar = root.front_page_sidebar().read(cx).sidebar_selection(cx);
+        root.ensure_sidebar_team_loaded(initial_sidebar, cx);
         root.sync_window_activation(window, cx);
         if root.route == AppRoute::Chat {
             if let Err(error) = root.ensure_active_tab_attached(window, cx) {

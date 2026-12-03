@@ -551,7 +551,14 @@ impl Render for ActiveRender {
             .size_full()
             .child(self.sidebar.update(cx, |sidebar, cx| {
                 let tabs = TabSet::from_rows(&sidebar.app_store.read(cx).nodes);
-                sidebar.render_active_groups(sidebar.resolved_active_rows_for_tabs(&tabs, cx), cx)
+                let view = sidebar
+                    .settings(cx)
+                    .sidebar
+                    .view(crate::app_settings::PresetKind::Active);
+                sidebar.render_active_groups(
+                    sidebar.resolved_active_projection_for_tabs(&tabs, &view, cx),
+                    cx,
+                )
             }))
     }
 }
@@ -1032,7 +1039,12 @@ fn shortcuts_number_rows_in_the_order_groups_draw() {
 
     store.update(&mut cx, |store, _| {
         store.settings.sidebar_collapsed_link_groups.clear();
-        store.settings.sidebar_active_only = true;
+        store
+            .settings
+            .sidebar
+            .select(crate::app_settings::SidebarSelection::View(
+                crate::app_settings::PresetKind::Active,
+            ));
         store.session_statuses.insert("chat".into(), idle());
     });
     let order = numbered(&mut cx);
@@ -2553,6 +2565,12 @@ fn a_group_takes_the_selected_border_while_one_of_its_rows_is_selected_without_m
     let mut cx = TestAppContext::single();
     let mut f = RootFixture::new(&mut cx, temp.path(), &["chat"]);
     f.link("m1", "chat");
+    let window = f.window;
+    window
+        .update(&mut f.visual, |root, _, cx| {
+            root.set_route(AppRoute::RoleDetail("role".into()), cx);
+        })
+        .unwrap();
     f.visual.update(|window, _| window.refresh());
     f.visual.run_until_parked();
     let selector = leak(format!("LINK_GROUP_OUTLINE {}", f.tab));
@@ -2562,7 +2580,6 @@ fn a_group_takes_the_selected_border_while_one_of_its_rows_is_selected_without_m
         Some(theme::border())
     );
 
-    let window = f.window;
     window
         .update(&mut f.visual, |root, window, cx| {
             root.open_mission("m1".into(), window, cx)
@@ -2588,8 +2605,11 @@ fn a_group_takes_the_selected_border_while_one_of_its_rows_is_selected_without_m
     crate::theme_snapshot::clear_border("LINKED_MISSION_ROW_STYLE");
     f.sidebar.update(&mut f.visual, |sidebar, cx| {
         sidebar.update_app_settings(cx, true, |settings| {
-            settings.sidebar_active_only = true;
-            true
+            settings
+                .sidebar
+                .select(crate::app_settings::SidebarSelection::View(
+                    crate::app_settings::PresetKind::Active,
+                ))
         });
     });
     f.visual.update(|window, _| window.refresh());
@@ -2622,7 +2642,7 @@ fn only_the_last_linked_mission_rounds_into_the_outlines_corners() {
     let square = radius(0.);
     for shape in [
         MissionShape::projects(26., false),
-        MissionShape::active(false),
+        MissionShape::active(false, false),
     ] {
         assert!(
             corners(shape) == [square; 4],
@@ -2634,7 +2654,7 @@ fn only_the_last_linked_mission_rounds_into_the_outlines_corners() {
         "Projects' row starts at the outline's inner edge"
     );
     assert!(
-        corners(MissionShape::active(true)) == [square, square, radius(6.), radius(6.)],
+        corners(MissionShape::active(false, true)) == [square, square, radius(6.), radius(6.)],
         "Active's lies under the outline itself"
     );
 }

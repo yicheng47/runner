@@ -25,6 +25,7 @@ mod worktree_archive;
 
 use elements::sidebar_tab_target;
 
+pub(crate) use active::{SidebarPreviewData, SidebarPreviewMission, SidebarPreviewRow};
 pub(crate) use archive::{
     archive_all_confirmation_body, archive_confirmation_counts, archive_targets_for_chats,
     LinkedMissionArchiveItem, LinkedMissionIdleState,
@@ -37,7 +38,7 @@ pub(crate) use elements::{
 pub(crate) use location::{
     resolve_row_location_with_resolver, LocationKind, LocationMode, PaneLocationInput,
 };
-pub(crate) use logic::AttentionState;
+pub(crate) use logic::{row_matches_status, AttentionState};
 pub(crate) use worktree_archive::{
     checked_worktrees_to_remove, render_worktree_remove_options, WorktreeCleanScope,
     WorktreeRemoveOption, WorktreeToRemove,
@@ -253,35 +254,6 @@ enum SidebarMenuAction {
     StopMission(String),
     ResumeMission(String),
     DeleteProject(String),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum WorkspaceEntry {
-    NewTab,
-    Role,
-    Crew,
-}
-
-const WORKSPACE_ENTRIES: [WorkspaceEntry; 3] = [
-    WorkspaceEntry::NewTab,
-    WorkspaceEntry::Role,
-    WorkspaceEntry::Crew,
-];
-
-impl WorkspaceEntry {
-    fn selected(self, route: &AppRoute) -> bool {
-        match self {
-            Self::NewTab => *route == AppRoute::Launcher,
-            Self::Role => matches!(
-                route,
-                AppRoute::Roles | AppRoute::NewRole | AppRoute::RoleDetail(_)
-            ),
-            Self::Crew => matches!(
-                route,
-                AppRoute::Crews | AppRoute::NewCrew | AppRoute::CrewEditor(_)
-            ),
-        }
-    }
 }
 
 pub(crate) struct Sidebar {

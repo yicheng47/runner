@@ -1,32 +1,47 @@
 use super::*;
 
 impl RemoteClient {
-    pub(crate) fn invalidate_library(&mut self) {
-        if let Some(remote) = self.workspace.as_mut() {
-            remote.library_target = None;
-        }
+    pub(crate) fn remote_team_counts(&self) -> Option<(usize, usize)> {
+        let remote = self.workspace.as_ref()?;
+        let catalog = remote
+            .library_catalog
+            .as_ref()
+            .or(remote.catalog.as_ref())?;
+        Some((catalog.crews.len(), catalog.roles.len()))
     }
+
+    fn remote_library_needed(&self, cx: &App) -> bool {
+        self.workspace.as_ref().is_some_and(|remote| {
+            remote.front_page.supports(&["catalog"])
+                && (matches!(
+                    remote.sidebar.read(cx).sidebar_selection(cx),
+                    crate::app_settings::SidebarSelection::Crews
+                        | crate::app_settings::SidebarSelection::Roles
+                ) || matches!(
+                    remote.active,
+                    Some(RemoteItem::RoleDetail(_) | RemoteItem::CrewDetail(_))
+                ))
+        })
+    }
+
     pub(crate) fn ensure_remote_library(&mut self, cx: &mut Context<NativeRoot>) {
-        if self.workspace.as_ref().is_some_and(|remote| {
-            matches!(remote.active, Some(RemoteItem::Roles | RemoteItem::Crews))
-                && remote.library_target.as_ref() != Some(&remote.front_page.target)
-                && remote.front_page.supports(&["catalog"])
-        }) {
+        let needs_fetch = self.remote_library_needed(cx)
+            && self.workspace.as_ref().is_some_and(|remote| {
+                remote.library_target.as_ref() != Some(&remote.front_page.target)
+            });
+        if needs_fetch {
             self.refresh_remote_library(cx);
         }
     }
     pub(crate) fn refresh_remote_library(&mut self, cx: &mut Context<NativeRoot>) {
+        if !self.remote_library_needed(cx) {
+            return;
+        }
         let Some(remote) = self.workspace.as_mut() else {
             return;
         };
-        if !matches!(remote.active, Some(RemoteItem::Roles | RemoteItem::Crews))
-            || !remote.front_page.supports(&["catalog"])
-        {
-            return;
-        }
         remote.library_request = remote.library_request.wrapping_add(1);
         let request = remote.library_request;
-        let navigation = remote.navigation_generation;
         let client = remote.front_page.clone();
         remote.library_target = Some(client.target.clone());
         remote.role_surfaces.set_library_load(None);
@@ -41,9 +56,7 @@ impl RemoteClient {
                     return;
                 }
                 let Some(remote) = root.remote_client.workspace.as_mut().filter(|remote| {
-                    remote.front_page.target == guard.target
-                        && remote.library_request == request
-                        && remote.navigation_generation == navigation
+                    remote.front_page.target == guard.target && remote.library_request == request
                 }) else {
                     return;
                 };
@@ -125,16 +138,42 @@ impl RemoteClient {
         let Some(remote) = self.workspace.as_mut() else {
             return;
         };
-        let Some(catalog) = remote.library_catalog.as_ref() else {
+        let Some(catalog) = remote
+            .library_catalog
+            .as_ref()
+            .or(remote.catalog.as_ref())
+            .cloned()
+        else {
             return;
         };
-        if remote
-            .role_surfaces
-            .load_remote_page(catalog, &remote.front_page.target, self.ui.epoch)
-        {
-            self.load_role_page(cx);
-        }
+        remote.role_surfaces.load_remote_page(
+            &catalog,
+            &remote.front_page.target,
+            self.ui.epoch,
+            false,
+        );
         cx.notify();
+    }
+    pub(crate) fn load_more_remote_roles(&mut self, cx: &mut Context<NativeRoot>) {
+        let Some(remote) = self.workspace.as_mut() else {
+            return;
+        };
+        let Some(catalog) = remote
+            .library_catalog
+            .as_ref()
+            .or(remote.catalog.as_ref())
+            .cloned()
+        else {
+            return;
+        };
+        if remote.role_surfaces.load_remote_page(
+            &catalog,
+            &remote.front_page.target,
+            self.ui.epoch,
+            true,
+        ) {
+            cx.notify();
+        }
     }
     pub(crate) fn crew_surfaces(&self) -> Option<&crate::surfaces::crews::CrewSurfaces> {
         self.workspace.as_ref().map(|remote| &remote.crew_surfaces)
@@ -150,15 +189,41 @@ impl RemoteClient {
         let Some(remote) = self.workspace.as_mut() else {
             return;
         };
-        let Some(catalog) = remote.library_catalog.as_ref() else {
+        let Some(catalog) = remote
+            .library_catalog
+            .as_ref()
+            .or(remote.catalog.as_ref())
+            .cloned()
+        else {
             return;
         };
-        if remote
-            .crew_surfaces
-            .load_remote_page(catalog, &remote.front_page.target, self.ui.epoch)
-        {
-            self.load_crew_page(cx);
-        }
+        remote.crew_surfaces.load_remote_page(
+            &catalog,
+            &remote.front_page.target,
+            self.ui.epoch,
+            false,
+        );
         cx.notify();
+    }
+    pub(crate) fn load_more_remote_crews(&mut self, cx: &mut Context<NativeRoot>) {
+        let Some(remote) = self.workspace.as_mut() else {
+            return;
+        };
+        let Some(catalog) = remote
+            .library_catalog
+            .as_ref()
+            .or(remote.catalog.as_ref())
+            .cloned()
+        else {
+            return;
+        };
+        if remote.crew_surfaces.load_remote_page(
+            &catalog,
+            &remote.front_page.target,
+            self.ui.epoch,
+            true,
+        ) {
+            cx.notify();
+        }
     }
 }

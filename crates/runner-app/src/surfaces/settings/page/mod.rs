@@ -3,12 +3,14 @@ mod general;
 mod render;
 mod shortcuts;
 mod side_panel;
+mod sidebar;
 
 use appearance::*;
 pub(crate) use general::*;
 #[cfg(test)]
 use shortcuts::*;
 use side_panel::*;
+pub(crate) use sidebar::SidebarSettingsState;
 
 use std::path::{Path, PathBuf};
 
@@ -74,6 +76,7 @@ pub(crate) enum SettingsPane {
     General,
     Missions,
     Appearance,
+    Sidebar,
     Notifications,
     Remote,
     Terminal,
@@ -96,6 +99,7 @@ impl SettingsPane {
             Some("account") => Self::Account,
             Some("missions") => Self::Missions,
             Some("appearance") => Self::Appearance,
+            Some("sidebar") => Self::Sidebar,
             Some("remote") => Self::Remote,
             Some("notifications") => Self::Notifications,
             Some("terminal") => Self::Terminal,
@@ -120,6 +124,7 @@ impl SettingsPane {
             Self::General => "general",
             Self::Missions => "missions",
             Self::Appearance => "appearance",
+            Self::Sidebar => "sidebar",
             Self::Remote => "remote",
             Self::Notifications => "notifications",
             Self::Terminal => "terminal",
@@ -143,6 +148,7 @@ impl SettingsPane {
             Self::General => "ui.general",
             Self::Missions => "ui.missions",
             Self::Appearance => "ui.appearance",
+            Self::Sidebar => "ui.sidebar",
             Self::Remote => "ui.remote_access",
             Self::Notifications => "ui.notifications",
             Self::Terminal => "ui.terminal",
@@ -184,6 +190,13 @@ impl SettingsPane {
                 "appearance.dark_mode_theme",
                 "ui.light_theme",
                 "ui.dark_theme",
+            ],
+            Self::Sidebar => &[
+                "sidebar_settings.views",
+                "sidebar_settings.pinned_section",
+                "sidebar_settings.status",
+                "ui.projects",
+                "ui.active",
             ],
             Self::Terminal => &[
                 "ui.font_family",
@@ -235,6 +248,7 @@ impl SettingsPane {
             Self::General => "settings.svg",
             Self::Missions => "rocket.svg",
             Self::Appearance => "sun.svg",
+            Self::Sidebar => "panel-left-open.svg",
             Self::Remote => "globe.svg",
             Self::Notifications => "bell.svg",
             Self::Terminal => "terminal.svg",
@@ -256,6 +270,7 @@ impl SettingsPane {
 const APP_PANES: &[SettingsPane] = &[
     SettingsPane::General,
     SettingsPane::Appearance,
+    SettingsPane::Sidebar,
     SettingsPane::Notifications,
     SettingsPane::Missions,
     SettingsPane::Terminal,
@@ -337,6 +352,7 @@ enum SettingsSelection {
 
 pub(crate) struct SettingsState {
     pub(crate) remote: settings::remote::RemotePaneState,
+    pub(crate) sidebar: SidebarSettingsState,
     pub(crate) pane: SettingsPane,
     focus: FocusHandle,
     search_query: String,
@@ -622,6 +638,7 @@ impl SettingsState {
         });
         Self {
             remote: settings::remote::RemotePaneState::new(cx),
+            sidebar: SidebarSettingsState::new(settings.sidebar.active_session_preset(), cx),
             pane: SettingsPane::General,
             focus: cx.focus_handle(),
             search_query: String::new(),
@@ -955,6 +972,7 @@ impl NativeRoot {
                 .search
                 .update(cx, |input, input_cx| input.reset("", input_cx));
             self.usage.close();
+            self.sidebar_switcher.close_without_focus();
             self.remote_client.ui.picker_open = false;
             if self.remote_client.ui.pair.take().is_some() {
                 self.remote_client.ui.pair_generation += 1;
@@ -1055,6 +1073,14 @@ impl NativeRoot {
             }
             SettingsPane::General => {
                 self.sync_file_link_editor_select(cx);
+            }
+            SettingsPane::Sidebar => {
+                self.settings_page.sidebar.close_status_menu();
+                self.settings_page.sidebar.clear_drag();
+                let current = self.settings(cx).sidebar.active_session_preset();
+                if current.is_phase_1a() {
+                    self.settings_page.sidebar.editing = current;
+                }
             }
             SettingsPane::Appearance
             | SettingsPane::Terminal
@@ -1499,6 +1525,13 @@ impl NativeRoot {
         cx: &mut Context<Self>,
     ) {
         if self.route != AppRoute::Settings || event.keystroke.key != "escape" {
+            return;
+        }
+        if self.settings_page.pane == SettingsPane::Sidebar
+            && self.settings_page.sidebar.close_status_menu()
+        {
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
         let modifiers = event.keystroke.modifiers;

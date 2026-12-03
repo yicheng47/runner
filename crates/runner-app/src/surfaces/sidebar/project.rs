@@ -191,8 +191,7 @@ impl NativeRoot {
                 .as_deref()
                 == Some(project_id.as_str());
             if deleting_active_chat {
-                self.set_route(AppRoute::Roles, cx);
-                self.load_role_page(cx);
+                self.set_route(AppRoute::Launcher, cx);
                 window.focus(&self.root_focus, cx);
             }
             self.project_delete_busy = true;

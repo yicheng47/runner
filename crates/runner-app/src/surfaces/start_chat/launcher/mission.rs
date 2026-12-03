@@ -288,7 +288,7 @@ impl ChatLauncher {
         window.defer(cx, move |window, cx| {
             root.update(cx, |root, cx| {
                 if root.remote_client.is_active() {
-                    root.open_crews(window, cx);
+                    root.open_remote_crew_detail(id, window, cx);
                 } else {
                     root.open_crew_editor(id, window, cx);
                 }
