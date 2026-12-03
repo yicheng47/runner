@@ -23,7 +23,7 @@ Logs, full local captures, and the pre-run settings backup are under `%TEMP%/run
 
 ## Native Windows checks
 
-The five rows follow the Windows mission brief and the feature spec. The launcher shortcut case draws on WS-CREATE-01, and the owned split-shell checks cover workspace behavior through the new palette dispatch. [Feature spec](../../features/559-command-palette.md#live-qa-checks), [Workspace checks](../regression/workspace.md#creation-and-keyboard)
+The five rows follow the Windows mission brief and the feature spec. The launcher shortcut case draws on WS-CREATE-01, and the owned split-shell checks cover workspace behavior through the new palette dispatch. [Feature spec](../../features/archive/559-command-palette.md#live-qa-checks-required), [Workspace checks](../regression/workspace.md#creation-and-keyboard)
 
 | Check | Result | Observation and evidence |
 | --- | --- | --- |

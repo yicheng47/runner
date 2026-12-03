@@ -9,15 +9,15 @@ Use [Full smoke test procedure](../full-smoke-test.md) for authorization, candid
 | Area | File | Cases | Smoke | Additional full |
 | --- | --- | ---: | ---: | ---: |
 | Runtime lifecycle, conversation identity, status and hooks | [runtimes.md](runtimes.md) | 63 | 10 | 53 |
-| Native terminal rendering, input, resize, history, find, clipboard and settings | [terminal.md](terminal.md) | 57 | 5 | 52 |
-| Windows, tabs, panes, sidebar and its Active view, cwd, drawers, worktrees and side panel files and changes | [workspace.md](workspace.md) | 81 | 6 | 75 |
-| Crews, missions, membership, delivery, asks, feed, linked chats and reports | [missions.md](missions.md) | 56 | 5 | 51 |
-| Quit, daemon lifetime, reconnect and recovery | [daemon.md](daemon.md) | 22 | 4 | 18 |
+| Native terminal rendering, input, resize, history, find, clipboard and settings | [terminal.md](terminal.md) | 58 | 5 | 53 |
+| Windows, tabs, panes, sidebar and its Active view, cwd, drawers, worktrees and side panel files and changes | [workspace.md](workspace.md) | 84 | 6 | 78 |
+| Crews, missions, membership, delivery, asks, feed, linked chats and reports | [missions.md](missions.md) | 57 | 5 | 52 |
+| Quit, daemon lifetime, reconnect and recovery | [daemon.md](daemon.md) | 23 | 4 | 19 |
 | Agents, first-run setup, Claude accounts, settings, themes, list preferences, language, notifications, privacy, skills, MCP, side panel, launch flags, installation and updates | [settings.md](settings.md) | 89 | 4 | 85 |
 | Candidate CLI commands, output, feeds and connection | [cli.md](cli.md) | 17 | 4 | 13 |
-| Remote access: account, pairing, remote windows, terminals and missions | [remote.md](remote.md) | 58 | 6 | 52 |
+| Remote access: account, pairing, remote windows, terminals and missions | [remote.md](remote.md) | 59 | 6 | 53 |
 | Linux desktop, input, packages, updates, service and hosted remote acceptance | [linux.md](linux.md) | 8 | 0 | 8 |
-| **Total** | | **451** | **44** | **407** |
+| **Total** | | **458** | **44** | **414** |
 
 `regression/` holds this README and one table file per area, with feature sections. Historical feature records remain in `../archive/` and are never edited to turn their old result into a current result. New run results live separately under `docs/tests/runs/`: feature/bug QA runs use `<issue>-<slug>-<platform>.md`, and full smoke or release runs use `YYYY-MM-DD-<platform>.md`, where platform is `mac`, `win`, `linux` or `both`. Repeated runs on the same issue or smoke date append a separately identified candidate/attempt block to that file. Existing dated filenames remain stable. No run record is needed merely to edit this suite.
 
@@ -67,6 +67,8 @@ Follow the results table with findings (expected/actual, minimal repro, severity
 When a feature's test record is archived in a [release's docs sweep](../../../AGENTS.md#docs-sweep-at-release), add its lasting live checks here, or have the record state why none apply. Trace every promoted case to its record/spec/issue/code, reconcile its expectation with current code, set platform/needs/tier and retain the evidence requirements. Results, temporary investigation recipes and automated-only assertions stay with the run/archive or owning test. Change navigation/counts when adding or retiring rows, check all relative links with a script and review at least two cases per area against origin and current code.
 
 ## Not carried over
+
+The 0.21.1 sweep added 8 full-tier cases and retired 1 superseded one (net +7): `WS-PALETTE-01` and `WS-PALETTE-02` from #559 (#1571), `WS-SIDEBAR-06` from #1567, `TERM-RENDER-08` from #1551/#1549 (#1554), `TERM-FONT-02` replacing retired `TERM-FONT-01` for #1154 (#1557, also dropping the Appearance text preview removed in #1319), `DAE-STOP-03` from #1512 (#1570), `MIS-DRAFT-09` from #1404 (#1562), and `REMOTE-TERM-12` from #1535 (#1578). #1248's two archived mechanical-refactor records ([inline test extraction](../archive/1248-extract-inline-tests.md) and [Files module split](../archive/1248-files-modules.md)) change no production behavior and add no live cases. Promotion establishes no new pass: recorded run gaps — including #1567's unrun live check, #1551's 100%/125% Windows DPI, 1×/2× display move, macOS 125% zoom and Linux fractional scaling checks (and pre-existing Windows Pinyin cross-pane focus bug #1564), #1154's installed Nerd-Font-patched system font priority check, and native Windows/Linux runs for #1512, #1535 and #1404 — remain in their run records and PRs.
 
 The 0.21.0 sweep added 10 full-tier cases (0 retired, net +10): `TERM-GFX-01` from #1489 Phase 1 (#1495), `TERM-RENDER-07` from #1534 (with `TERM-INPUT-01` and `TERM-INPUT-07` now citing its Windows run), `TERM-INPUT-09` from #1499 (#1524), `TERM-LINK-04` from #1544 (#1546), `WS-FILES-14` from #1493 (#1524), `WS-WT-05` from #1510 (#1543), `SET-AGENT-08` from #1051 Phase 3 (#1540, also reconciling `RT-STATUS-15` to Copilot's Hooks section), `SET-AGENT-09` from #1531 (#1541, also updating `SET-PRIV-01`), `RT-TRAE-01` from #1528 (#1532, updating the `runtimes.md` preamble for TRAE CLI 2.0's hookless OSC 7501 status), and `REMOTE-TERM-11` from #1506 (#1542). `RT-START-03` now covers #1365's Windows npm/pnpm/yarn `.cmd` shim unwrapping and cites its Windows run, and `TERM-PERF-02` now cites #1536's scene-animated spinner run. #1508 Phase 1 (`libghostty-vt`, #1509) exercises the existing `TERM-*` and `REMOTE-TERM-*` suites rather than adding separate case rows (retaining its macOS QA record in [1508-libghostty-vt-mac.md](../runs/1508-libghostty-vt-mac.md)); #1498 (#1525), #1533 (#1539) and #1520 are CI and README-translation changes with no new live cases. Promotion establishes no new pass: recorded run gaps (including TRAE CLI 2.0 enterprise sessions and native Linux checks) remain in their run records and PRs.
 
