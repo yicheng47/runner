@@ -679,3 +679,237 @@ fn typing_finds_crews_after_agents_and_the_goal_step_shows_slots_and_steps_back(
         assert!(root.tabs.tabs().is_empty());
     });
 }
+
+#[test]
+fn crew_step_scrolls_past_six_keeps_empty_mission_pinned_and_handles_digits_and_search() {
+    let mut harness = harness();
+    let mut crew_ids = Vec::new();
+    harness.act(|root, _, cx| {
+        for n in 1..=10 {
+            crew_ids.push(crew(root, &format!("Crew{n:02} team"), &["coder"], cx));
+        }
+    });
+    harness.act(|root, window, cx| root.new_mission_action(&NewMission, window, cx));
+    harness.wait(
+        |h| {
+            h.read_root(|root, cx| {
+                let rows = active_launcher(root, cx).read(cx).rows(cx).0;
+                rows.len() == 11
+                    && rows[..10]
+                        .iter()
+                        .all(|row| matches!(row.choice, Choice::Crew(_)))
+                    && rows[10].choice == Choice::EmptyMission
+            })
+        },
+        "ten crews plus Empty mission in crew step",
+    );
+
+    let mut ordered_ids = Vec::new();
+    harness.act(|root, _, cx| {
+        let rows = active_launcher(root, cx).read(cx).rows(cx).0;
+        assert_eq!(rows.len(), 11, "10 crews + Empty mission");
+        assert_eq!(rows.last().unwrap().choice, Choice::EmptyMission);
+        ordered_ids = rows
+            .iter()
+            .filter_map(|row| match &row.choice {
+                Choice::Crew(id) => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ordered_ids.len(), 10);
+    });
+
+    let scroll = harness
+        .visual
+        .debug_bounds("LAUNCHER_RANKED_SCROLL")
+        .expect("ten crews scroll inside the card");
+    assert!((scroll.size.height - px(6. * model::COMPACT_ROW)).abs() < px(1.5));
+    assert!(harness.visual.debug_bounds("LAUNCHER_FADE_TOP").is_none());
+    let bottom_fade = harness
+        .visual
+        .debug_bounds("LAUNCHER_FADE_BOTTOM")
+        .expect("bottom fade shows at top");
+    for index in 0..9 {
+        assert!(shown(
+            &mut harness,
+            Box::leak(format!("LAUNCHER_BADGE:{index}").into_boxed_str())
+        ));
+    }
+    assert!(!shown(&mut harness, "LAUNCHER_BADGE:9"));
+    assert!(shown(&mut harness, "LAUNCHER_BADGE:10"));
+
+    let empty_before = harness.visual.debug_bounds("LAUNCHER_ROW:10").unwrap();
+    assert!(empty_before.top() > scroll.bottom());
+
+    // Clicking a row under the bottom fade still selects that crew (fade is paint-only).
+    let row5 = harness.visual.debug_bounds("LAUNCHER_ROW:5").unwrap();
+    let click_y =
+        (row5.top().max(bottom_fade.top()) + row5.bottom().min(bottom_fade.bottom())) / 2.;
+    harness
+        .visual
+        .simulate_click(gpui::point(row5.center().x, click_y), Default::default());
+    harness.visual.run_until_parked();
+    harness.act(|root, _, cx| {
+        assert_eq!(step(root, cx), Step::Goal(Some(ordered_ids[5].clone())));
+    });
+    harness.visual.simulate_keystrokes("escape");
+    harness.visual.run_until_parked();
+
+    // Digits 5-9 start their corresponding crews.
+    for digit in 5..=9 {
+        harness.visual.simulate_keystrokes(&digit.to_string());
+        harness.visual.run_until_parked();
+        harness.act(|root, _, cx| {
+            assert_eq!(
+                step(root, cx),
+                Step::Goal(Some(ordered_ids[digit - 1].clone())),
+                "digit {digit} should start crew {}",
+                digit
+            );
+        });
+        harness.visual.simulate_keystrokes("escape");
+        harness.visual.run_until_parked();
+    }
+
+    // Wheel scroll moves crews without changing selection or scrolling Empty mission.
+    let scroll = harness
+        .visual
+        .debug_bounds("LAUNCHER_RANKED_SCROLL")
+        .unwrap();
+    harness.visual.simulate_event(gpui::ScrollEvent {
+        position: scroll.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-60.))),
+        ..Default::default()
+    });
+    harness.visual.run_until_parked();
+    harness.act(|root, _, cx| {
+        let launcher = active_launcher(root, cx);
+        let launcher = launcher.read(cx);
+        assert!(launcher.list_scroll.offset().y < px(0.));
+        assert_eq!(launcher.selected, 0);
+    });
+    assert!(shown(&mut harness, "LAUNCHER_FADE_TOP"));
+    assert!(shown(&mut harness, "LAUNCHER_FADE_BOTTOM"));
+    assert_eq!(
+        harness.visual.debug_bounds("LAUNCHER_ROW:10"),
+        Some(empty_before)
+    );
+
+    // Reset to top via re-entering Crews, then walk all crews with down, reach Empty mission, wrap, and up.
+    harness.act(|root, window, cx| {
+        active_launcher(root, cx).update(cx, |launcher, cx| {
+            launcher.open_step(Step::Crews, window, cx);
+        });
+    });
+    harness.visual.run_until_parked();
+    for index in 1..10 {
+        harness.visual.simulate_keystrokes("down");
+        harness.visual.run_until_parked();
+        let scroll = harness
+            .visual
+            .debug_bounds("LAUNCHER_RANKED_SCROLL")
+            .unwrap();
+        let row = harness
+            .visual
+            .debug_bounds(Box::leak(format!("LAUNCHER_ROW:{index}").into_boxed_str()))
+            .unwrap();
+        assert!(
+            row.top() >= scroll.top() - px(0.5) && row.bottom() <= scroll.bottom() + px(0.5),
+            "crew row {index} ({row:?}) must stay fully visible in {scroll:?}"
+        );
+    }
+    assert!(shown(&mut harness, "LAUNCHER_FADE_TOP"));
+    assert!(!shown(&mut harness, "LAUNCHER_FADE_BOTTOM"));
+    assert_eq!(
+        harness.visual.debug_bounds("LAUNCHER_ROW:10"),
+        Some(empty_before)
+    );
+
+    harness.visual.simulate_keystrokes("down");
+    harness.visual.run_until_parked();
+    harness.act(|root, _, cx| assert_eq!(active_launcher(root, cx).read(cx).selected, 10));
+    harness.visual.simulate_keystrokes("down");
+    harness.visual.run_until_parked();
+    harness.act(|root, _, cx| assert_eq!(active_launcher(root, cx).read(cx).selected, 0));
+    assert!(!shown(&mut harness, "LAUNCHER_FADE_TOP"));
+    assert!(shown(&mut harness, "LAUNCHER_FADE_BOTTOM"));
+
+    // Up from first crew goes to Empty mission; up once more scrolls the tenth crew into view.
+    harness.visual.simulate_keystrokes("up");
+    harness.visual.run_until_parked();
+    harness.act(|root, _, cx| assert_eq!(active_launcher(root, cx).read(cx).selected, 10));
+    harness.visual.simulate_keystrokes("up");
+    harness.visual.run_until_parked();
+    harness.act(|root, _, cx| assert_eq!(active_launcher(root, cx).read(cx).selected, 9));
+    let row9 = harness.visual.debug_bounds("LAUNCHER_ROW:9").unwrap();
+    let scroll = harness
+        .visual
+        .debug_bounds("LAUNCHER_RANKED_SCROLL")
+        .unwrap();
+    assert!(row9.top() >= scroll.top() - px(0.5) && row9.bottom() <= scroll.bottom() + px(0.5));
+
+    // Searching past six crews scrolls without badges, types digits, and keeps Empty mission with Shift+Enter.
+    harness.visual.simulate_input("crew");
+    harness.visual.run_until_parked();
+    assert!(shown(&mut harness, "LAUNCHER_RANKED_SCROLL"));
+    assert!(!shown(&mut harness, "LAUNCHER_BADGE:0"));
+    assert!(shown(&mut harness, "LAUNCHER_BADGE:10"));
+    harness.visual.simulate_keystrokes("7");
+    harness.visual.run_until_parked();
+    harness.act(|root, _, cx| {
+        assert_eq!(
+            active_launcher(root, cx).read(cx).query.read(cx).text(),
+            "crew7"
+        );
+    });
+    harness.visual.simulate_keystrokes("shift-enter");
+    harness.visual.run_until_parked();
+    harness.act(|root, _, cx| assert_eq!(step(root, cx), Step::Goal(None)));
+}
+
+#[test]
+fn crew_step_with_six_or_fewer_crews_renders_no_scrollbar_or_fades() {
+    for count in [4, 6] {
+        let mut harness = harness();
+        harness.act(|root, _, cx| {
+            for n in 1..=count {
+                crew(root, &format!("Crew{n:02} team"), &["coder"], cx);
+            }
+        });
+        harness.act(|root, window, cx| root.new_mission_action(&NewMission, window, cx));
+        harness.wait(
+            |h| {
+                h.read_root(|root, cx| {
+                    let rows = active_launcher(root, cx).read(cx).rows(cx).0;
+                    rows.len() == count + 1
+                        && rows[..count]
+                            .iter()
+                            .all(|row| matches!(row.choice, Choice::Crew(_)))
+                        && rows[count].choice == Choice::EmptyMission
+                })
+            },
+            "expected crews plus Empty mission in short crew step",
+        );
+        assert!(
+            shown(
+                &mut harness,
+                Box::leak(format!("LAUNCHER_ROW:{}", count - 1).into_boxed_str())
+            ),
+            "last crew row must render before checking overflow absence"
+        );
+        assert!(
+            shown(
+                &mut harness,
+                Box::leak(format!("LAUNCHER_ROW:{count}").into_boxed_str())
+            ),
+            "Empty mission row must render before checking overflow absence"
+        );
+        assert!(
+            !shown(&mut harness, "LAUNCHER_RANKED_SCROLL"),
+            "{count} crews should not scroll"
+        );
+        assert!(!shown(&mut harness, "LAUNCHER_RANKED_SCROLLBAR"));
+        assert!(!shown(&mut harness, "LAUNCHER_FADE_TOP"));
+        assert!(!shown(&mut harness, "LAUNCHER_FADE_BOTTOM"));
+    }
+}

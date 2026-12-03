@@ -2669,11 +2669,21 @@ fn project_trigger_is_inline_with_one_location_icon_and_keeps_its_menu() {
 }
 
 #[test]
-fn a_short_split_measures_its_launcher_and_drops_recents_to_fit() {
+fn a_short_split_measures_its_launcher_and_scrolls_ranked_rows_to_fit() {
     let mut harness = modal_harness(1200., 440., Vec::new(), Vec::new(), ChatMode::Runtime);
     let mut launcher = None;
     harness.act(|root, window, cx| {
         root.start_chat_modal = None;
+        root.app_store.update(cx, |store, cx| {
+            store.replace_roles(
+                (1..=4)
+                    .map(|n| {
+                        crate::surfaces::start_chat::tests::test_role(&format!("{n:02}"), "codex")
+                    })
+                    .collect(),
+                cx,
+            );
+        });
         root.set_route(AppRoute::Chat, cx);
         root.test_open_empty_tab(window, cx);
         let first = root.front_page_layout().unwrap().focused_pane_id.clone();
@@ -2683,29 +2693,61 @@ fn a_short_split_measures_its_launcher_and_drops_recents_to_fit() {
         let view = root.render_launcher(Some(pane), false, window, cx);
         view.update(cx, |launcher, _| {
             launcher.runtimes = vec![agent()];
-            launcher.roles = (1..=4)
-                .map(|n| RoleChoice {
-                    id: format!("role-{n}"),
-                    display_name: format!("Role {n}"),
-                    ..role()
-                })
-                .collect();
         });
         launcher = Some(view);
     });
     harness.visual.run_until_parked();
+    let mut visible_ranked = 0;
     harness.act(|_, _, cx| {
         let launcher = launcher.as_ref().unwrap().read(cx);
         let height = launcher.height.expect("the launcher measures its pane");
-        let rows = launcher.rows(cx).0;
+        let (rows, _, fit_ranked) = launcher.rows_layout(cx);
         let ranked = rows
             .iter()
             .filter(|row| matches!(row.choice, Choice::Chat(_)))
             .count();
         assert!(height < 225., "the split is short: {height}");
-        assert!((1..4).contains(&ranked), "{ranked} recents in {height}");
-        assert_eq!((ranked, rows.len() - ranked), model::fit_rows(height, 4, 1));
+        assert_eq!(ranked, 5, "short split keeps every ranked row");
+        assert!(
+            (1..4).contains(&fit_ranked),
+            "{fit_ranked} visible rows in {height}"
+        );
+        assert_eq!(
+            (fit_ranked, rows.len() - ranked),
+            model::fit_rows(height, 5, 1)
+        );
+        visible_ranked = fit_ranked;
     });
+    let scroll = harness
+        .visual
+        .debug_bounds("LAUNCHER_RANKED_SCROLL")
+        .expect("short split renders a scroll area for ranked rows");
+    assert!(
+        (scroll.size.height - px(visible_ranked as f32 * model::COMPACT_ROW)).abs() < px(1.5),
+        "scroll area height {scroll:?} should fit {visible_ranked} rows"
+    );
+    harness.act(|_, window, cx| {
+        launcher
+            .as_ref()
+            .unwrap()
+            .update(cx, |launcher, cx| launcher.focus(window, cx));
+    });
+    for index in 1..5 {
+        harness.visual.simulate_keystrokes("down");
+        harness.visual.run_until_parked();
+        let scroll = harness
+            .visual
+            .debug_bounds("LAUNCHER_RANKED_SCROLL")
+            .unwrap();
+        let row = harness
+            .visual
+            .debug_bounds(Box::leak(format!("LAUNCHER_ROW:{index}").into_boxed_str()))
+            .unwrap();
+        assert!(
+            row.top() >= scroll.top() - px(0.5) && row.bottom() <= scroll.bottom() + px(0.5),
+            "row {index} ({row:?}) must stay inside short split scroll area ({scroll:?})"
+        );
+    }
     harness.act(|root, _, cx| {
         let layout = root.tabs.active_mut().unwrap();
         let focused = layout.focused_pane_id.clone();
@@ -2753,6 +2795,47 @@ fn a_short_split_measures_its_launcher_and_drops_recents_to_fit() {
             "below one row only the search field is left in {height}"
         );
     });
+
+    // A tall split pane keeps every ranked row and caps its scroll viewport at six rows.
+    harness
+        .visual
+        .simulate_resize(gpui::size(px(1200.), px(900.)));
+    harness.act(|root, _, cx| {
+        root.app_store.update(cx, |store, cx| {
+            store.replace_roles(
+                (1..=9)
+                    .map(|n| {
+                        crate::surfaces::start_chat::tests::test_role(&format!("{n:02}"), "codex")
+                    })
+                    .collect(),
+                cx,
+            );
+        });
+        launcher.as_ref().unwrap().update(cx, |launcher, cx| {
+            launcher.runtimes = vec![agent()];
+            cx.notify();
+        });
+    });
+    harness.visual.run_until_parked();
+    harness.act(|_, _, cx| {
+        let launcher = launcher.as_ref().unwrap().read(cx);
+        let (rows, _, fit_ranked) = launcher.rows_layout(cx);
+        let ranked = rows
+            .iter()
+            .filter(|row| matches!(row.choice, Choice::Chat(_)))
+            .count();
+        assert_eq!(ranked, 10);
+        assert_eq!(fit_ranked, model::MAX_VISIBLE_ROWS);
+        assert_eq!(rows.len() - ranked, 1);
+    });
+    let tall_scroll = harness
+        .visual
+        .debug_bounds("LAUNCHER_RANKED_SCROLL")
+        .unwrap();
+    assert!(
+        (tall_scroll.size.height - px(6. * model::COMPACT_ROW)).abs() < px(1.5),
+        "tall split scroll area should cap at six rows: {tall_scroll:?}"
+    );
 }
 
 #[test]
@@ -2790,9 +2873,9 @@ fn capability_hiding_keeps_pinned_rows_out_of_ranking() {
                 .update(cx, |query, cx| query.reset("Role", cx));
             let (rows, total) = launcher.rows(cx);
             assert_eq!(total, 7);
-            assert_eq!(rows.len(), 6);
-            assert_eq!(rows[4].choice, Choice::Terminal);
-            assert_eq!(rows[5].choice, Choice::Mission);
+            assert_eq!(rows.len(), 8);
+            assert_eq!(rows[6].choice, Choice::Terminal);
+            assert_eq!(rows[7].choice, Choice::Mission);
             access.set_features(vec!["catalog".into(), "startChat".into()]);
             assert!(launcher.rows(cx).0.is_empty());
             access.set_features(vec!["layout".into(), "startShell".into()]);
@@ -4153,4 +4236,624 @@ fn choosing_no_project_stays_no_project_when_the_default_is_a_linked_worktree() 
         },
         "No project kept after the linked worktree's checkout is applied",
     );
+}
+
+struct RecordChatStart {
+    inner: runner_daemon::daemon::InProcessTransport,
+    started: std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>,
+}
+
+impl runner_core::protocol::Transport for RecordChatStart {
+    fn call(
+        &self,
+        request: runner_core::protocol::Request,
+    ) -> runner_core::protocol::ClientResult<runner_core::protocol::Response> {
+        if let runner_core::protocol::Request::session_start_direct_with_speed { role_id, .. } =
+            &request
+        {
+            self.started.lock().unwrap().push(Some(role_id.clone()));
+            return Ok(
+                runner_core::protocol::Response::session_start_direct_with_speed(Err(
+                    runner_core::protocol::ClientError::msg("recorded start"),
+                )),
+            );
+        }
+        if let runner_core::protocol::Request::session_start_chat { args } = &request {
+            self.started.lock().unwrap().push(args.role_id.clone());
+            return Ok(runner_core::protocol::Response::session_start_chat(Err(
+                runner_core::protocol::ClientError::msg("recorded start"),
+            )));
+        }
+        self.inner.call(request)
+    }
+
+    fn subscribe(&self) -> Box<dyn runner_core::protocol::EventSubscription> {
+        self.inner.subscribe()
+    }
+}
+
+#[test]
+fn start_step_scrolls_past_six_keeps_pinned_rows_and_handles_digits_fades_and_wheel() {
+    let mut harness = modal_harness(1200., 1000., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let started = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut view = None;
+    harness.act(|root, window, cx| {
+        root.start_chat_modal = None;
+        root.app_store.update(cx, |store, cx| {
+            store.client =
+                runner_core::protocol::DaemonClient::new(std::sync::Arc::new(RecordChatStart {
+                    inner: runner_daemon::daemon::InProcessTransport(store.test_core.clone()),
+                    started: started.clone(),
+                }));
+            store.replace_roles(
+                (1..=9)
+                    .map(|n| {
+                        crate::surfaces::start_chat::tests::test_role(&format!("{n:02}"), "codex")
+                    })
+                    .collect(),
+                cx,
+            );
+        });
+        let target = root.front_page_client(cx).target;
+        root.launchers.reset_page(&target, cx);
+        root.set_route(AppRoute::Chat, cx);
+        let launcher = root.render_launcher(None, true, window, cx);
+        launcher.update(cx, |launcher, cx| {
+            launcher.runtimes = vec![agent()];
+            launcher.default_runtime = "codex".into();
+            launcher.crews = (1..=3)
+                .map(|n| CrewEntry {
+                    id: format!("crew-{n:02}"),
+                    name: format!("Role crew {n:02}"),
+                    handles: vec!["coder".into()],
+                    roles: 1,
+                    slots: None,
+                })
+                .collect();
+            cx.notify();
+        });
+        view = Some(launcher);
+    });
+    harness.visual.run_until_parked();
+    let launcher = view.unwrap();
+
+    harness.act(|_, _, cx| {
+        let rows = launcher.read(cx).rows(cx).0;
+        assert_eq!(rows.len(), 12, "10 ranked rows + Terminal + Mission");
+        assert_eq!(rows[10].choice, Choice::Terminal);
+        assert_eq!(rows[11].choice, Choice::Mission);
+    });
+
+    let scroll = harness
+        .visual
+        .debug_bounds("LAUNCHER_RANKED_SCROLL")
+        .expect("more than six ranked rows render in a scroll container");
+    assert!(
+        (scroll.size.height - px(6. * model::COMPACT_ROW)).abs() < px(1.5),
+        "scroll area should be six rows tall: {scroll:?}"
+    );
+    assert!(harness.visual.debug_bounds("LAUNCHER_FADE_TOP").is_none());
+    let bottom_fade = harness
+        .visual
+        .debug_bounds("LAUNCHER_FADE_BOTTOM")
+        .expect("bottom fade shows while rows are hidden below");
+    let scrollbar = harness
+        .visual
+        .debug_bounds("LAUNCHER_RANKED_SCROLLBAR")
+        .expect("overflowing list mounts the app scrollbar");
+    assert!(harness.visual.debug_bounds("SCROLLBAR_THUMB").is_none());
+    harness
+        .visual
+        .simulate_mouse_move(scroll.center(), None, Default::default());
+    harness.visual.run_until_parked();
+    let thumb = harness
+        .visual
+        .debug_bounds("SCROLLBAR_THUMB")
+        .expect("hovering the list reveals the app scrollbar thumb");
+    assert!(
+        thumb.left() >= scrollbar.left() - px(0.5) && thumb.right() <= scrollbar.right() + px(0.5),
+        "scrollbar thumb {thumb:?} must sit inside launcher scrollbar gutter {scrollbar:?}"
+    );
+
+    // Badges 1-9 on the first nine ranked rows, none on the tenth, shortcuts on pinned rows.
+    for index in 0..9 {
+        assert!(
+            harness
+                .visual
+                .debug_bounds(Box::leak(
+                    format!("LAUNCHER_BADGE:{index}").into_boxed_str()
+                ))
+                .is_some(),
+            "row {index} should have a number badge"
+        );
+    }
+    assert!(
+        harness.visual.debug_bounds("LAUNCHER_BADGE:9").is_none(),
+        "tenth ranked row must have no badge"
+    );
+    assert!(harness.visual.debug_bounds("LAUNCHER_BADGE:10").is_some());
+    assert!(harness.visual.debug_bounds("LAUNCHER_BADGE:11").is_some());
+
+    let terminal_before = harness.visual.debug_bounds("LAUNCHER_ROW:10").unwrap();
+    let mission_before = harness.visual.debug_bounds("LAUNCHER_ROW:11").unwrap();
+    assert!(terminal_before.top() > scroll.bottom());
+    assert!(mission_before.top() >= terminal_before.bottom());
+
+    // Clicking a row covered by the bottom fade still activates the row (fade is paint-only).
+    let row5 = harness.visual.debug_bounds("LAUNCHER_ROW:5").unwrap();
+    let fade_click_y =
+        (row5.top().max(bottom_fade.top()) + row5.bottom().min(bottom_fade.bottom())) / 2.;
+    assert!(row5.bottom() > bottom_fade.top());
+    harness.visual.simulate_click(
+        gpui::point(row5.center().x, fade_click_y),
+        Default::default(),
+    );
+    harness.wait(
+        |h| {
+            started.lock().unwrap().as_slice() == [Some("role-05".to_owned())]
+                && h.read_root(|_, cx| launcher.read(cx).pending.is_none())
+        },
+        "bottom fade click starts role-05 and clears pending",
+    );
+    started.lock().unwrap().clear();
+
+    // Digits 5-9 start ranked rows 5-9 while search is empty; 0 types into search.
+    harness.act(|_, window, cx| {
+        launcher.update(cx, |launcher, cx| launcher.focus(window, cx));
+    });
+    for (offset, digit) in (5..=9).enumerate() {
+        let expected_len = offset + 1;
+        harness.visual.simulate_keystrokes(&digit.to_string());
+        harness.wait(
+            |h| {
+                started.lock().unwrap().len() == expected_len
+                    && h.read_root(|_, cx| launcher.read(cx).pending.is_none())
+            },
+            "digit shortcut records start and clears pending",
+        );
+    }
+    assert_eq!(
+        started.lock().unwrap().as_slice(),
+        &[
+            Some("role-04".to_owned()),
+            Some("role-05".to_owned()),
+            Some("role-06".to_owned()),
+            Some("role-07".to_owned()),
+            Some("role-08".to_owned()),
+        ]
+    );
+    started.lock().unwrap().clear();
+    harness.visual.simulate_keystrokes("0");
+    harness.visual.run_until_parked();
+    harness.act(|_, _, cx| {
+        assert_eq!(launcher.read(cx).query.read(cx).text(), "0");
+    });
+    harness.visual.simulate_keystrokes("backspace");
+    harness.visual.run_until_parked();
+    harness.act(|_, _, cx| {
+        assert_eq!(launcher.read(cx).query.read(cx).text(), "");
+    });
+
+    // Wheel scrolling moves the list and shows both fades in the middle without changing selection or moving pinned rows.
+    let scroll = harness
+        .visual
+        .debug_bounds("LAUNCHER_RANKED_SCROLL")
+        .unwrap();
+    let terminal_before_wheel = harness.visual.debug_bounds("LAUNCHER_ROW:10").unwrap();
+    let mission_before_wheel = harness.visual.debug_bounds("LAUNCHER_ROW:11").unwrap();
+    harness.visual.simulate_event(gpui::ScrollEvent {
+        position: scroll.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-60.))),
+        ..Default::default()
+    });
+    harness.visual.run_until_parked();
+    harness.act(|_, _, cx| {
+        let view = launcher.read(cx);
+        assert!(view.list_scroll.offset().y < px(0.));
+        assert_eq!(view.selected, 0, "wheel scroll must not change selection");
+    });
+    assert!(harness.visual.debug_bounds("LAUNCHER_FADE_TOP").is_some());
+    assert!(harness
+        .visual
+        .debug_bounds("LAUNCHER_FADE_BOTTOM")
+        .is_some());
+    assert_eq!(
+        harness.visual.debug_bounds("LAUNCHER_ROW:10"),
+        Some(terminal_before_wheel)
+    );
+    assert_eq!(
+        harness.visual.debug_bounds("LAUNCHER_ROW:11"),
+        Some(mission_before_wheel)
+    );
+
+    // Reset to top, then walk every ranked row with down, through pinned rows, and wrap.
+    harness.act(|_, window, cx| {
+        launcher.update(cx, |launcher, cx| {
+            launcher.selected = 0;
+            launcher.list_scroll.set_offset(gpui::point(px(0.), px(0.)));
+            launcher.focus(window, cx);
+            cx.notify();
+        });
+    });
+    harness.visual.run_until_parked();
+    for index in 1..10 {
+        harness.visual.simulate_keystrokes("down");
+        harness.visual.run_until_parked();
+        let scroll = harness
+            .visual
+            .debug_bounds("LAUNCHER_RANKED_SCROLL")
+            .unwrap();
+        let row = harness
+            .visual
+            .debug_bounds(Box::leak(format!("LAUNCHER_ROW:{index}").into_boxed_str()))
+            .unwrap();
+        assert!(
+            row.top() >= scroll.top() - px(0.5) && row.bottom() <= scroll.bottom() + px(0.5),
+            "row {index} ({row:?}) must stay fully visible in {scroll:?}"
+        );
+    }
+    assert!(harness.visual.debug_bounds("LAUNCHER_FADE_TOP").is_some());
+    assert!(harness
+        .visual
+        .debug_bounds("LAUNCHER_FADE_BOTTOM")
+        .is_none());
+
+    // Down from last ranked row reaches Terminal, then Mission, then wraps to row 0 at the top.
+    harness.visual.simulate_keystrokes("down");
+    harness.visual.run_until_parked();
+    harness.act(|_, _, cx| assert_eq!(launcher.read(cx).selected, 10));
+    harness.visual.simulate_keystrokes("down");
+    harness.visual.run_until_parked();
+    harness.act(|_, _, cx| assert_eq!(launcher.read(cx).selected, 11));
+    harness.visual.simulate_keystrokes("down");
+    harness.visual.run_until_parked();
+    harness.act(|_, _, cx| assert_eq!(launcher.read(cx).selected, 0));
+    let row0 = harness.visual.debug_bounds("LAUNCHER_ROW:0").unwrap();
+    let scroll = harness
+        .visual
+        .debug_bounds("LAUNCHER_RANKED_SCROLL")
+        .unwrap();
+    assert!(row0.top() >= scroll.top() - px(0.5) && row0.bottom() <= scroll.bottom() + px(0.5));
+    assert!(harness.visual.debug_bounds("LAUNCHER_FADE_TOP").is_none());
+    assert!(harness
+        .visual
+        .debug_bounds("LAUNCHER_FADE_BOTTOM")
+        .is_some());
+
+    // Up from row 0 wraps to Mission, then Terminal, then scrolls the last ranked row into view.
+    harness.visual.simulate_keystrokes("up up up");
+    harness.visual.run_until_parked();
+    harness.act(|_, _, cx| assert_eq!(launcher.read(cx).selected, 9));
+    let row9 = harness.visual.debug_bounds("LAUNCHER_ROW:9").unwrap();
+    let scroll = harness
+        .visual
+        .debug_bounds("LAUNCHER_RANKED_SCROLL")
+        .unwrap();
+    assert!(row9.top() >= scroll.top() - px(0.5) && row9.bottom() <= scroll.bottom() + px(0.5));
+    assert!(harness.visual.debug_bounds("LAUNCHER_FADE_TOP").is_some());
+    assert!(harness
+        .visual
+        .debug_bounds("LAUNCHER_FADE_BOTTOM")
+        .is_none());
+
+    // Searching across roles and crews scrolls as one list, hides ranked badges, and types digits.
+    harness.visual.simulate_input("Role");
+    harness.visual.run_until_parked();
+    harness.act(|_, _, cx| {
+        let rows = launcher.read(cx).rows(cx).0;
+        let ranked = rows.iter().filter(|row| !row.choice.pinned()).count();
+        assert_eq!(ranked, 12, "9 roles + 3 matching crews scroll as one list");
+    });
+    assert!(harness
+        .visual
+        .debug_bounds("LAUNCHER_RANKED_SCROLL")
+        .is_some());
+    assert!(harness.visual.debug_bounds("LAUNCHER_BADGE:0").is_none());
+    assert!(harness.visual.debug_bounds("LAUNCHER_BADGE:12").is_some());
+    harness.visual.simulate_keystrokes("7");
+    harness.visual.run_until_parked();
+    harness.act(|_, _, cx| {
+        assert_eq!(launcher.read(cx).query.read(cx).text(), "Role7");
+    });
+    assert!(started.lock().unwrap().is_empty());
+
+    // Six or fewer ranked rows render no scroll container, no scrollbar, and no fades.
+    harness.act(|root, _, cx| {
+        root.app_store.update(cx, |store, cx| {
+            store.replace_roles(
+                (1..=5)
+                    .map(|n| {
+                        crate::surfaces::start_chat::tests::test_role(&format!("{n:02}"), "codex")
+                    })
+                    .collect(),
+                cx,
+            );
+        });
+        launcher.update(cx, |launcher, cx| {
+            launcher.query.update(cx, |field, cx| field.reset("", cx));
+            cx.notify();
+        });
+    });
+    harness.visual.run_until_parked();
+    harness.act(|_, _, cx| {
+        let rows = launcher.read(cx).rows(cx).0;
+        assert_eq!(rows.iter().filter(|row| !row.choice.pinned()).count(), 6);
+    });
+    assert!(harness
+        .visual
+        .debug_bounds("LAUNCHER_RANKED_SCROLL")
+        .is_none());
+    assert!(harness
+        .visual
+        .debug_bounds("LAUNCHER_RANKED_SCROLLBAR")
+        .is_none());
+    assert!(harness.visual.debug_bounds("SCROLLBAR_THUMB").is_none());
+    assert!(harness.visual.debug_bounds("LAUNCHER_FADE_TOP").is_none());
+    assert!(harness
+        .visual
+        .debug_bounds("LAUNCHER_FADE_BOTTOM")
+        .is_none());
+}
+
+#[test]
+fn constrained_default_page_arrow_navigation_reveals_ranked_pinned_and_wrapped_rows() {
+    let mut harness = modal_harness(1200., 400., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let mut view = None;
+    harness.act(|root, window, cx| {
+        root.start_chat_modal = None;
+        root.app_store.update(cx, |store, cx| {
+            store.replace_roles(
+                (1..=9)
+                    .map(|n| {
+                        crate::surfaces::start_chat::tests::test_role(&format!("{n:02}"), "codex")
+                    })
+                    .collect(),
+                cx,
+            );
+        });
+        root.set_route(AppRoute::Chat, cx);
+        let launcher = root.render_launcher(None, true, window, cx);
+        launcher.update(cx, |launcher, cx| {
+            launcher.runtimes = vec![agent()];
+            launcher.default_runtime = "codex".into();
+            launcher.enable_sample_prompt(window, cx);
+            launcher.focus(window, cx);
+        });
+        view = Some(launcher);
+    });
+    harness.visual.run_until_parked();
+    let launcher = view.unwrap();
+
+    let column = harness.visual.debug_bounds("START_SURFACE_COLUMN").unwrap();
+    let mission_initial = harness.visual.debug_bounds("LAUNCHER_ROW:11").unwrap();
+    assert!(
+        mission_initial.bottom() > column.bottom(),
+        "400 px default page with sample prompt must clip pinned rows below outer viewport (mission={mission_initial:?}, column={column:?})"
+    );
+    harness.act(|_, _, cx| {
+        assert!(
+            launcher.read(cx).column_scroll.max_offset().y >= px(1.),
+            "outer launcher column must overflow vertically"
+        );
+    });
+
+    let assert_visible = |harness: &mut ModalHarness, index: usize, ranked: bool| {
+        let column = harness.visual.debug_bounds("START_SURFACE_COLUMN").unwrap();
+        let row = harness
+            .visual
+            .debug_bounds(Box::leak(format!("LAUNCHER_ROW:{index}").into_boxed_str()))
+            .unwrap();
+        assert!(
+            row.top() >= column.top() - px(0.5) && row.bottom() <= column.bottom() + px(0.5),
+            "row {index} ({row:?}) must be visible in outer column ({column:?})"
+        );
+        if ranked {
+            let scroll = harness
+                .visual
+                .debug_bounds("LAUNCHER_RANKED_SCROLL")
+                .unwrap();
+            assert!(
+                row.top() >= scroll.top() - px(0.5) && row.bottom() <= scroll.bottom() + px(0.5),
+                "ranked row {index} ({row:?}) must be visible in inner scroll ({scroll:?})"
+            );
+        }
+    };
+
+    // Walk every ranked row and into both pinned rows; every selected row must be visible in the outer viewport.
+    for index in 1..12 {
+        harness.visual.simulate_keystrokes("down");
+        harness.visual.run_until_parked();
+        harness.act(|_, _, cx| assert_eq!(launcher.read(cx).selected, index));
+        assert_visible(&mut harness, index, index < 10);
+    }
+    let scrolled_column_offset =
+        harness.read_root(|_, cx| launcher.read(cx).column_scroll.offset().y);
+    assert!(
+        scrolled_column_offset < px(0.),
+        "outer column must scroll down to reveal pinned rows"
+    );
+
+    // Wheel-scrolling the outer column moves it independently without changing selection or snapping back.
+    let column = harness.visual.debug_bounds("START_SURFACE_COLUMN").unwrap();
+    let wheel_pos = gpui::point(column.center().x, column.top() + px(8.));
+    harness.visual.simulate_event(gpui::ScrollEvent {
+        position: wheel_pos,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(40.))),
+        ..Default::default()
+    });
+    harness.visual.run_until_parked();
+    harness.act(|_, _, cx| {
+        let view = launcher.read(cx);
+        assert_eq!(
+            view.selected, 11,
+            "outer wheel scroll must not change selection"
+        );
+        assert!(
+            view.column_scroll.offset().y > scrolled_column_offset,
+            "outer wheel scroll must move column independently"
+        );
+    });
+
+    // Shrink the window so row 0 is clipped above the outer viewport while Mission is at the bottom,
+    // then wrap down from Mission -> row 0 and confirm the outer viewport scrolls back up to reveal row 0.
+    harness
+        .visual
+        .simulate_resize(gpui::size(px(1200.), px(260.)));
+    harness.act(|_, window, cx| {
+        launcher.update(cx, |launcher, cx| {
+            let max_y = launcher.column_scroll.max_offset().y;
+            launcher
+                .column_scroll
+                .set_offset(gpui::point(px(0.), -max_y));
+            launcher.focus(window, cx);
+            cx.notify();
+        });
+    });
+    harness.visual.run_until_parked();
+    let column_short = harness.visual.debug_bounds("START_SURFACE_COLUMN").unwrap();
+    let scroll_short = harness
+        .visual
+        .debug_bounds("LAUNCHER_RANKED_SCROLL")
+        .unwrap();
+    assert!(
+        scroll_short.top() < column_short.top(),
+        "top of ranked list must be clipped above the short outer viewport before wrap"
+    );
+    harness.visual.simulate_keystrokes("down");
+    harness.visual.run_until_parked();
+    harness.act(|_, _, cx| assert_eq!(launcher.read(cx).selected, 0));
+    assert_visible(&mut harness, 0, true);
+
+    // Restore 400 px height and top scroll offset, then wrap up from row 0 -> Mission -> Terminal -> last ranked row.
+    harness
+        .visual
+        .simulate_resize(gpui::size(px(1200.), px(400.)));
+    harness.act(|_, window, cx| {
+        launcher.update(cx, |launcher, cx| {
+            launcher
+                .column_scroll
+                .set_offset(gpui::point(px(0.), px(0.)));
+            launcher.focus(window, cx);
+            cx.notify();
+        });
+    });
+    harness.visual.run_until_parked();
+    for (index, ranked) in [(11, false), (10, false), (9, true)] {
+        harness.visual.simulate_keystrokes("up");
+        harness.visual.run_until_parked();
+        harness.act(|_, _, cx| assert_eq!(launcher.read(cx).selected, index));
+        assert_visible(&mut harness, index, ranked);
+    }
+}
+
+#[test]
+fn selection_reset_supersedes_queued_scroll_to_item_before_draw() {
+    let mut harness = modal_harness(1200., 1000., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let mut view = None;
+    harness.act(|root, window, cx| {
+        root.start_chat_modal = None;
+        root.app_store.update(cx, |store, cx| {
+            store.replace_roles(
+                (1..=10)
+                    .map(|n| {
+                        crate::surfaces::start_chat::tests::test_role(&format!("{n:02}"), "codex")
+                    })
+                    .collect(),
+                cx,
+            );
+        });
+        root.set_route(AppRoute::Chat, cx);
+        let launcher = root.render_launcher(None, true, window, cx);
+        launcher.update(cx, |launcher, cx| {
+            launcher.runtimes = vec![agent()];
+            launcher.default_runtime = "codex".into();
+            launcher.crews = (1..=10)
+                .map(|n| CrewEntry {
+                    id: format!("crew-{n:02}"),
+                    name: format!("Crew {n:02}"),
+                    handles: vec!["coder".into()],
+                    roles: 1,
+                    slots: None,
+                })
+                .collect();
+            launcher.focus(window, cx);
+            cx.notify();
+        });
+        view = Some(launcher);
+    });
+    harness.visual.run_until_parked();
+    let launcher = view.unwrap();
+
+    let key_down = gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("down").unwrap(),
+        is_held: false,
+        prefer_character_input: false,
+    };
+
+    // Case 1: arrow to a later row, then edit the query before any draw occurs.
+    harness.visual.update(|window, cx| {
+        launcher.update(cx, |launcher, cx| {
+            for _ in 0..9 {
+                assert!(launcher.on_key(&key_down, window, cx));
+            }
+            assert_eq!(launcher.selected, 9);
+            launcher
+                .query
+                .update(cx, |field, cx| field.reset("Role", cx));
+        });
+    });
+    harness.visual.run_until_parked();
+    harness.act(|_, _, cx| {
+        let view = launcher.read(cx);
+        assert_eq!(view.selected, 0);
+        assert_eq!(
+            view.list_scroll.offset().y,
+            px(0.),
+            "query reset must supersede queued scroll_to_item before draw"
+        );
+    });
+    let scroll = harness
+        .visual
+        .debug_bounds("LAUNCHER_RANKED_SCROLL")
+        .unwrap();
+    let row0 = harness.visual.debug_bounds("LAUNCHER_ROW:0").unwrap();
+    assert!(row0.top() >= scroll.top() - px(0.5) && row0.bottom() <= scroll.bottom() + px(0.5));
+    assert!(harness.visual.debug_bounds("LAUNCHER_FADE_TOP").is_none());
+    assert!(harness
+        .visual
+        .debug_bounds("LAUNCHER_FADE_BOTTOM")
+        .is_some());
+
+    // Case 2: arrow to a later row, then switch step to Crews before any draw occurs.
+    harness.visual.update(|window, cx| {
+        launcher.update(cx, |launcher, cx| {
+            for _ in 0..9 {
+                assert!(launcher.on_key(&key_down, window, cx));
+            }
+            assert_eq!(launcher.selected, 9);
+            launcher.open_step(Step::Crews, window, cx);
+        });
+    });
+    harness.visual.run_until_parked();
+    harness.act(|_, _, cx| {
+        let view = launcher.read(cx);
+        assert_eq!(view.step, Step::Crews);
+        assert_eq!(view.selected, 0);
+        assert_eq!(
+            view.list_scroll.offset().y,
+            px(0.),
+            "step switch must supersede queued scroll_to_item before draw"
+        );
+    });
+    let scroll = harness
+        .visual
+        .debug_bounds("LAUNCHER_RANKED_SCROLL")
+        .unwrap();
+    let row0 = harness.visual.debug_bounds("LAUNCHER_ROW:0").unwrap();
+    assert!(row0.top() >= scroll.top() - px(0.5) && row0.bottom() <= scroll.bottom() + px(0.5));
+    assert!(harness.visual.debug_bounds("LAUNCHER_FADE_TOP").is_none());
+    assert!(harness
+        .visual
+        .debug_bounds("LAUNCHER_FADE_BOTTOM")
+        .is_some());
 }

@@ -7,7 +7,10 @@ use crate::surfaces::front_page::{
     client::{ChatLaunch, ChatStart},
     FrontPageClient, FrontPageTarget,
 };
-use gpui::{canvas, Bounds, Pixels, Render, SharedString, WeakEntity};
+use gpui::{
+    canvas, linear_color_stop, linear_gradient, Bounds, Pixels, Render, ScrollHandle, SharedString,
+    WeakEntity,
+};
 use runner_core::protocol::worktree::{WorktreeCheckout, WorktreeSpec};
 use runner_core::protocol::Runtime;
 use std::cell::Cell;
@@ -101,6 +104,10 @@ pub(crate) struct ChatLauncher {
     height: Option<f32>,
     query: Entity<TextField>,
     selected: usize,
+    list_scroll: ScrollHandle,
+    column_scroll: ScrollHandle,
+    reveal_selected_in_column: Rc<Cell<bool>>,
+    scrollbar: Entity<Scrollbar>,
     runtimes: Vec<RuntimeChoice>,
     roles: Vec<RoleChoice>,
     default_runtime: String,
@@ -461,8 +468,13 @@ impl ChatLauncher {
                 let _ = owner.update(cx, |this, cx| this.focus(window, cx));
             }));
         });
+        let list_scroll = ScrollHandle::new();
+        let column_scroll = ScrollHandle::new();
+        let reveal_selected_in_column = Rc::new(Cell::new(false));
+        let owner = cx.entity_id();
+        let scrollbar = cx.new(|_| Scrollbar::app(list_scroll.clone(), owner));
         let subscription = cx.observe(&query, |this, _, cx| {
-            this.selected = 0;
+            this.reset_list_scroll();
             cx.notify();
         });
         if claims_focus(root, pane.as_ref()) {
@@ -486,6 +498,10 @@ impl ChatLauncher {
             height: None,
             query,
             selected: 0,
+            list_scroll,
+            column_scroll,
+            reveal_selected_in_column,
+            scrollbar,
             runtimes,
             roles,
             default_runtime,
@@ -531,6 +547,13 @@ impl ChatLauncher {
         this
     }
 
+    pub(super) fn reset_list_scroll(&mut self) {
+        self.selected = 0;
+        self.reveal_selected_in_column.set(false);
+        self.list_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        self.list_scroll.scroll_to_top_of_item(0);
+    }
+
     pub(crate) fn enable_sample_prompt(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let prompt = sample_prompt_for_folder(self.cwd.read(cx).text());
         let field = cx.new(|input_cx| {
@@ -550,7 +573,8 @@ impl ChatLauncher {
         self.sample_prompt = Some(field);
         self.sample_prompt_auto = Some(prompt);
         self.step = Step::Start;
-        self.selected = 0;
+        self.reset_list_scroll();
+        self.column_scroll.set_offset(gpui::point(px(0.), px(0.)));
         self.query.update(cx, |query, cx| query.reset("", cx));
         cx.notify();
     }
@@ -727,117 +751,130 @@ impl ChatLauncher {
     }
 
     fn rows(&self, cx: &App) -> (Vec<Row>, usize) {
-        match self.step {
-            Step::Goal(_) => return (Vec::new(), 0),
-            Step::Crews => return (self.crew_rows(cx), self.crews.len()),
-            Step::Start => {}
-        }
-        let mut entries = Vec::new();
-        let chat = self.client.supports(&["catalog", "startChat", "layout"]);
-        if chat {
-            entries.extend(
-                self.runtimes
-                    .iter()
-                    .filter(|runtime| runtime.available)
-                    .map(|runtime| SearchEntry {
-                        key: EntryKey::Agent(runtime.name.to_string()),
-                        name: runtime.display_name.clone(),
-                        runtime: runtime.name.to_string(),
-                        handle: String::new(),
-                    }),
-            );
-            entries.extend(self.roles.iter().map(|role| SearchEntry {
-                key: EntryKey::Role(role.id.clone()),
-                name: role.display_name.clone(),
-                runtime: role.runtime.clone(),
-                handle: role.handle.clone(),
-            }));
-        }
-        let total = entries.len();
-        let recent = self.recents.entries(&computer_key(&self.client.target));
-        let query = self.query.read(cx).text();
-        let mut rows = model::ranked(&entries, recent, &self.default_runtime, query)
-            .into_iter()
-            .map(|entry| {
-                let role = match &entry.key {
-                    EntryKey::Role(id) => self.roles.iter().find(|role| &role.id == id),
-                    _ => None,
-                };
-                let runtime = self
-                    .runtimes
-                    .iter()
-                    .find(|runtime| runtime.name.key() == entry.runtime);
-                let unavailable = runtime.is_none_or(|runtime| !runtime.available);
-                let detail = if unavailable {
-                    crate::i18n::text("launcher.unavailable").into()
-                } else if let Some(role) = role {
-                    let mut detail = format!(
-                        "{} · {}",
-                        crate::i18n::text("launcher.role"),
-                        runtime.unwrap().display_name
-                    );
-                    for value in [&role.model, &role.effort].into_iter().flatten() {
-                        detail.push_str(" · ");
-                        detail.push_str(value);
-                    }
-                    detail
-                } else {
-                    crate::i18n::text("launcher.agent").into()
-                };
-                let detail = if entry.runtime == "claude-code" {
-                    self.host_account
-                        .as_ref()
-                        .map(|account| format!("{detail} · {account}"))
-                        .unwrap_or(detail)
-                } else {
-                    detail
-                };
-                Row {
-                    choice: Choice::Chat(entry.key.clone()),
-                    name: entry.name.clone(),
-                    detail,
-                    runtime: Some(entry.runtime.clone()),
-                    avatar: role.map(|role| role.handle.clone()),
-                    crew: None,
-                    unavailable,
-                    dimmed: unavailable,
-                    previously_used: recent.iter().any(|recent| recent.key == entry.key),
-                    used_at: recent
-                        .iter()
-                        .find(|recent| recent.key == entry.key)
-                        .and_then(|recent| recent.used_at),
-                }
-            })
-            .collect::<Vec<_>>();
-        if self.offers_missions() && !query.is_empty() {
-            rows.extend(self.typed_crew_rows(query, cx));
-        }
-        if self.client.supports(&["startShell", "layout"]) {
-            rows.push(Row::pinned(
-                Choice::Terminal,
-                crate::i18n::text("launcher.terminal"),
-                "",
-            ));
-        }
-        if self.offers_missions() {
-            rows.push(Row::pinned(
-                Choice::Mission,
-                crate::i18n::text("launcher.mission"),
-                if self.crews.is_empty() {
-                    crate::i18n::text("launcher.no_crews_yet")
-                } else {
-                    crate::i18n::text("ui.work_with_a_crew_of_agents")
-                },
-            ));
-        }
-        if let (false, Some(height)) = (self.default_page, self.height) {
-            let ranked = rows.iter().filter(|row| !row.choice.pinned()).count();
-            let (keep_ranked, keep_pinned) = model::fit_rows(height, ranked, rows.len() - ranked);
-            let pinned = rows.split_off(ranked);
-            rows.truncate(keep_ranked);
-            rows.extend(pinned.into_iter().take(keep_pinned));
-        }
+        let (rows, total, _) = self.rows_layout(cx);
         (rows, total)
+    }
+
+    fn rows_layout(&self, cx: &App) -> (Vec<Row>, usize, usize) {
+        let (mut rows, total) = match self.step {
+            Step::Goal(_) => return (Vec::new(), 0, 0),
+            Step::Crews => (self.crew_rows(cx), self.crews.len()),
+            Step::Start => {
+                let mut entries = Vec::new();
+                let chat = self.client.supports(&["catalog", "startChat", "layout"]);
+                if chat {
+                    entries.extend(
+                        self.runtimes
+                            .iter()
+                            .filter(|runtime| runtime.available)
+                            .map(|runtime| SearchEntry {
+                                key: EntryKey::Agent(runtime.name.to_string()),
+                                name: runtime.display_name.clone(),
+                                runtime: runtime.name.to_string(),
+                                handle: String::new(),
+                            }),
+                    );
+                    entries.extend(self.roles.iter().map(|role| SearchEntry {
+                        key: EntryKey::Role(role.id.clone()),
+                        name: role.display_name.clone(),
+                        runtime: role.runtime.clone(),
+                        handle: role.handle.clone(),
+                    }));
+                }
+                let total = entries.len();
+                let recent = self.recents.entries(&computer_key(&self.client.target));
+                let query = self.query.read(cx).text();
+                let mut rows = model::ranked(&entries, recent, &self.default_runtime, query)
+                    .into_iter()
+                    .map(|entry| {
+                        let role = match &entry.key {
+                            EntryKey::Role(id) => self.roles.iter().find(|role| &role.id == id),
+                            _ => None,
+                        };
+                        let runtime = self
+                            .runtimes
+                            .iter()
+                            .find(|runtime| runtime.name.key() == entry.runtime);
+                        let unavailable = runtime.is_none_or(|runtime| !runtime.available);
+                        let detail = if unavailable {
+                            crate::i18n::text("launcher.unavailable").into()
+                        } else if let Some(role) = role {
+                            let mut detail = format!(
+                                "{} · {}",
+                                crate::i18n::text("launcher.role"),
+                                runtime.unwrap().display_name
+                            );
+                            for value in [&role.model, &role.effort].into_iter().flatten() {
+                                detail.push_str(" · ");
+                                detail.push_str(value);
+                            }
+                            detail
+                        } else {
+                            crate::i18n::text("launcher.agent").into()
+                        };
+                        let detail = if entry.runtime == "claude-code" {
+                            self.host_account
+                                .as_ref()
+                                .map(|account| format!("{detail} · {account}"))
+                                .unwrap_or(detail)
+                        } else {
+                            detail
+                        };
+                        Row {
+                            choice: Choice::Chat(entry.key.clone()),
+                            name: entry.name.clone(),
+                            detail,
+                            runtime: Some(entry.runtime.clone()),
+                            avatar: role.map(|role| role.handle.clone()),
+                            crew: None,
+                            unavailable,
+                            dimmed: unavailable,
+                            previously_used: recent.iter().any(|recent| recent.key == entry.key),
+                            used_at: recent
+                                .iter()
+                                .find(|recent| recent.key == entry.key)
+                                .and_then(|recent| recent.used_at),
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                if self.offers_missions() && !query.is_empty() {
+                    rows.extend(self.typed_crew_rows(query, cx));
+                }
+                if self.client.supports(&["startShell", "layout"]) {
+                    rows.push(Row::pinned(
+                        Choice::Terminal,
+                        crate::i18n::text("launcher.terminal"),
+                        "",
+                    ));
+                }
+                if self.offers_missions() {
+                    rows.push(Row::pinned(
+                        Choice::Mission,
+                        crate::i18n::text("launcher.mission"),
+                        if self.crews.is_empty() {
+                            crate::i18n::text("launcher.no_crews_yet")
+                        } else {
+                            crate::i18n::text("ui.work_with_a_crew_of_agents")
+                        },
+                    ));
+                }
+                (rows, total)
+            }
+        };
+        let ranked = rows.iter().filter(|row| !row.choice.pinned()).count();
+        let pinned_count = rows.len() - ranked;
+        let visible_ranked = if let (false, Some(height)) = (self.default_page, self.height) {
+            let (fit_ranked, keep_pinned) = model::fit_rows(height, ranked, pinned_count);
+            let pinned = rows.split_off(ranked);
+            if fit_ranked == 0 {
+                rows.clear();
+            }
+            rows.extend(pinned.into_iter().take(keep_pinned));
+            fit_ranked
+        } else {
+            ranked.min(model::MAX_VISIBLE_ROWS)
+        };
+        (rows, total, visible_ranked)
     }
 
     fn on_key(
@@ -889,11 +926,16 @@ impl ChatLauncher {
             }
             _ => {}
         }
-        let (rows, _) = self.rows(cx);
+        let (rows, _, visible_ranked) = self.rows_layout(cx);
         let ranked = rows.iter().filter(|row| !row.choice.pinned()).count();
-        match model::key_result(key, empty, self.selected, ranked, rows.len() - ranked) {
+        let selected = self.selected.min(rows.len().saturating_sub(1));
+        match model::key_result(key, empty, selected, ranked, rows.len() - ranked) {
             KeyResult::Select(index) => {
                 self.selected = index;
+                self.reveal_selected_in_column.set(true);
+                if index < ranked && ranked > visible_ranked {
+                    self.list_scroll.scroll_to_item(index);
+                }
                 cx.notify();
                 true
             }
@@ -1138,6 +1180,15 @@ fn last_use(timestamp: Option<i64>) -> String {
     }
 }
 
+fn scroll_fades(scroll: &ScrollHandle) -> (bool, bool) {
+    let max = scroll.max_offset().y;
+    if max < px(1.) {
+        return (false, false);
+    }
+    let scrolled = (-scroll.offset().y).clamp(px(0.), max);
+    (scrolled > px(0.5), scrolled < max - px(0.5))
+}
+
 impl Render for ChatLauncher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.update_retry.is_some() {
@@ -1157,16 +1208,18 @@ impl Render for ChatLauncher {
         if reclaim {
             self.focus(window, cx);
         }
-        let (rows, total) = self.rows(cx);
+        let (rows, total, visible_ranked) = self.rows_layout(cx);
         let query = self.query.read(cx).text().to_owned();
         self.selected = self.selected.min(rows.len().saturating_sub(1));
         let ranked_count = rows.iter().filter(|row| !row.choice.pinned()).count();
+        let overflows = ranked_count > visible_ranked && visible_ranked > 0;
         let overrides = self.keymap_overrides.clone();
         let split = !self.default_page;
         let goal_step = matches!(self.step, Step::Goal(_));
         let hide_card = goal_step || (split && rows.is_empty() && !self.loading && total > 0);
         let tight = split && self.height.is_some_and(model::search_is_tight);
         let mut card = div()
+            .debug_selector(|| "LAUNCHER_CARD".into())
             .flex()
             .flex_col()
             .p(rems(4. / 16.))
@@ -1276,23 +1329,44 @@ impl Render for ChatLauncher {
                 card = card.child(div().h(px(1.)).mx_2().my_1().bg(theme::border()));
             }
         }
+        let mut ranked_elements = Vec::with_capacity(ranked_count);
+        let mut pinned_elements = Vec::with_capacity(rows.len().saturating_sub(ranked_count));
         for (index, row) in rows.into_iter().enumerate() {
-            if index == ranked_count && ranked_count > 0 {
-                card = card.child(div().h(px(1.)).mx_2().my_1().bg(theme::border()));
-            }
+            let pinned = row.choice.pinned();
             let selected = index == self.selected;
             let pending = self.pending.as_ref() == Some(&row.choice);
-            let badge_width = if row.choice.pinned() { 40. } else { 18. };
+            let badge_width = if pinned { 40. } else { 18. };
             let badge = match &row.choice {
-                Choice::Chat(_) => query.is_empty().then(|| (index + 1).to_string()),
-                Choice::Crew(_) => {
-                    (self.step == Step::Crews && query.is_empty()).then(|| (index + 1).to_string())
-                }
+                Choice::Chat(_) => (query.is_empty() && index < 9).then(|| (index + 1).to_string()),
+                Choice::Crew(_) => (self.step == Step::Crews && query.is_empty() && index < 9)
+                    .then(|| (index + 1).to_string()),
                 Choice::Terminal => keymap::effective_binding("new-terminal", &overrides)
                     .map(|key| keymap::format_combo(&key)),
                 Choice::Mission => keymap::effective_binding("new-mission", &overrides)
                     .map(|key| keymap::format_combo(&key)),
                 Choice::EmptyMission => Some(mission::SHIFT_ENTER.into()),
+            };
+            let badge_slot = if let Some(badge) = badge {
+                Some(
+                    div()
+                        .debug_selector(move || format!("LAUNCHER_BADGE:{index}"))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .min_w(rems(badge_width / 16.))
+                        .px(rems(4. / 16.))
+                        .py(rems(2. / 16.))
+                        .rounded(rems(4. / 16.))
+                        .bg(theme::raised())
+                        .text_size(rems(11. / 16.))
+                        .text_color(theme::muted())
+                        .child(badge),
+                )
+            } else if !pinned && query.is_empty() {
+                Some(div().flex_none().w(rems(badge_width / 16.)))
+            } else {
+                None
             };
             let mark_size = 20.;
             let mark = if let Some(handles) = &row.crew {
@@ -1324,186 +1398,314 @@ impl Render for ChatLauncher {
             let choice = row.choice.clone();
             let unavailable = row.unavailable;
             let start_allowed = self.new_worktree_allows_start();
-            card = card.child(
-                div()
-                    .id(SharedString::from(format!("launcher-row-{index}")))
-                    .debug_selector(move || format!("LAUNCHER_ROW:{index}"))
-                    .min_h(rems(model::COMPACT_ROW / 16.))
-                    .px(rems(10. / 16.))
-                    .py(rems(4. / 16.))
-                    .flex()
-                    .items_center()
-                    .gap(rems(8. / 16.))
-                    .rounded(rems(6. / 16.))
-                    .when(selected, |row| row.bg(theme::sidebar_selected()))
-                    .when(row.dimmed || !start_allowed, |row| row.opacity(0.45))
-                    .when(start_allowed, |row| {
-                        row.cursor_pointer()
-                            .hover(|row| row.bg(theme::sidebar_selected()))
-                    })
-                    .children(badge.map(|badge| {
-                        div()
-                            .debug_selector(move || format!("LAUNCHER_BADGE:{index}"))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .min_w(rems(badge_width / 16.))
-                            .px(rems(4. / 16.))
-                            .py(rems(2. / 16.))
-                            .rounded(rems(4. / 16.))
-                            .bg(theme::raised())
-                            .text_size(rems(11. / 16.))
-                            .text_color(theme::muted())
-                            .child(badge)
-                    }))
-                    .child(mark)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(highlighted(&row.name, &query))
-                            .child(
-                                div()
-                                    .min_w(px(0.))
-                                    .truncate()
-                                    .text_size(rems(12. / 16.))
-                                    .text_color(theme::muted())
-                                    .child(row.detail),
-                            ),
-                    )
-                    .children(
-                        row.runtime
-                            .as_deref()
-                            .and_then(|key| {
-                                self.runtimes
-                                    .iter()
-                                    .find(|runtime| runtime.name.key() == key)
-                            })
-                            .and_then(|runtime| {
-                                if !matches!(row.choice, Choice::Chat(EntryKey::Agent(_))) {
-                                    return None;
-                                }
-                                if !crate::surfaces::agent_recovery::runtime_updatable_for_version(
-                                    runtime.name,
-                                    runtime.installed_version.as_deref(),
-                                ) {
-                                    return None;
-                                }
-                                if runtime.below_minimum {
-                                    return Some(
-                                        div()
-                                            .debug_selector(|| {
-                                                format!("LAUNCHER_UPDATE_NEEDED:{}", row.name)
-                                            })
-                                            .text_size(theme::text_meta())
-                                            .text_color(theme::warning())
-                                            .child(crate::i18n::text("agent_updates.update_needed"))
-                                            .into_any_element(),
-                                    );
-                                }
-                                let latest = runtime.available_version.as_ref()?;
-                                let name = runtime.name;
-                                let root = self.root.clone();
-                                let client = self.client.clone();
-                                let task = root
-                                    .upgrade()
-                                    .and_then(|root| root.read(cx).target_task(&client.target, name).cloned())
-                                    .filter(|task| task.state.active());
-                                let action_label = task.as_ref().map_or(crate::i18n::text("ui.update"), |task| {
-                                    if task.state == runner_core::protocol::RuntimeUpdateState::MayNeedInput {
+            let row_element = div()
+                .id(SharedString::from(format!("launcher-row-{index}")))
+                .debug_selector(move || format!("LAUNCHER_ROW:{index}"))
+                .relative()
+                .min_h(rems(model::COMPACT_ROW / 16.))
+                .px(rems(10. / 16.))
+                .py(rems(4. / 16.))
+                .flex()
+                .items_center()
+                .gap(rems(8. / 16.))
+                .rounded(rems(6. / 16.))
+                .when(selected, |row| row.bg(theme::sidebar_selected()))
+                .when(row.dimmed || !start_allowed, |row| row.opacity(0.45))
+                .when(start_allowed, |row| {
+                    row.cursor_pointer()
+                        .hover(|row| row.bg(theme::sidebar_selected()))
+                })
+                .children(badge_slot)
+                .child(mark)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(highlighted(&row.name, &query))
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(rems(12. / 16.))
+                                .text_color(theme::muted())
+                                .child(row.detail),
+                        ),
+                )
+                .children(
+                    row.runtime
+                        .as_deref()
+                        .and_then(|key| {
+                            self.runtimes
+                                .iter()
+                                .find(|runtime| runtime.name.key() == key)
+                        })
+                        .and_then(|runtime| {
+                            if !matches!(row.choice, Choice::Chat(EntryKey::Agent(_))) {
+                                return None;
+                            }
+                            if !crate::surfaces::agent_recovery::runtime_updatable_for_version(
+                                runtime.name,
+                                runtime.installed_version.as_deref(),
+                            ) {
+                                return None;
+                            }
+                            if runtime.below_minimum {
+                                return Some(
+                                    div()
+                                        .debug_selector(|| {
+                                            format!("LAUNCHER_UPDATE_NEEDED:{}", row.name)
+                                        })
+                                        .text_size(theme::text_meta())
+                                        .text_color(theme::warning())
+                                        .child(crate::i18n::text("agent_updates.update_needed"))
+                                        .into_any_element(),
+                                );
+                            }
+                            let latest = runtime.available_version.as_ref()?;
+                            let name = runtime.name;
+                            let root = self.root.clone();
+                            let client = self.client.clone();
+                            let task = root
+                                .upgrade()
+                                .and_then(|root| {
+                                    root.read(cx).target_task(&client.target, name).cloned()
+                                })
+                                .filter(|task| task.state.active());
+                            let action_label =
+                                task.as_ref()
+                                    .map_or(crate::i18n::text("ui.update"), |task| {
+                                        if task.state
+                                        == runner_core::protocol::RuntimeUpdateState::MayNeedInput
+                                    {
                                         crate::i18n::text("agent_updates.answer")
                                     } else {
                                         crate::i18n::text("agent_updates.show_output")
                                     }
-                                });
-                                Some(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "launcher-update-action-{name}"
-                                        )))
-                                        .debug_selector(move || format!("LAUNCHER_OPTIONAL_UPDATE:{name}"))
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .on_click(|_, _, cx| cx.stop_propagation())
-                                        .child(
-                                            div()
-                                                .text_size(theme::text_meta())
-                                                .text_color(theme::muted())
-                                                .child(format!(
-                                                    "{} → {latest}",
-                                                    runtime.installed_version.as_deref().unwrap_or(
-                                                        crate::i18n::text("agent_updates.unknown")
-                                                    )
-                                                )),
-                                        )
-                                        .child(
-                                            Button::new(
-                                                SharedString::from(format!(
-                                                    "launcher-update-{name}"
-                                                )),
-                                                action_label,
-                                            )
-                                            .size(runner_app::ui::ButtonSize::Sm)
-                                            .variant(ButtonVariant::Ghost)
-                                            .on_press(
-                                                move |window, cx| {
-                                                    let _ = root.update(cx, |root, cx| {
-                                                        if let Some(task) = &task {
-                                                            root.show_target_task(
-                                                                task.clone(),
-                                                                Some(client.clone()),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        } else {
-                                                            root.start_target_update(
-                                                                client.clone(),
-                                                                name,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        }
-                                                    });
-                                                },
-                                            ),
-                                        )
-                                        .into_any_element(),
-                                )
-                            }),
-                    )
-                    .when(
-                        !query.is_empty()
-                            && matches!(row.choice, Choice::Chat(_))
-                            && (row.used_at.is_some() || !row.previously_used),
-                        |row_div| {
-                            row_div.child(
+                                    });
+                            Some(
                                 div()
-                                    .flex_none()
-                                    .text_size(rems(10. / 16.))
-                                    .text_color(theme::muted())
-                                    .child(last_use(row.used_at)),
+                                    .id(SharedString::from(format!(
+                                        "launcher-update-action-{name}"
+                                    )))
+                                    .debug_selector(move || {
+                                        format!("LAUNCHER_OPTIONAL_UPDATE:{name}")
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .on_click(|_, _, cx| cx.stop_propagation())
+                                    .child(
+                                        div()
+                                            .text_size(theme::text_meta())
+                                            .text_color(theme::muted())
+                                            .child(format!(
+                                                "{} → {latest}",
+                                                runtime.installed_version.as_deref().unwrap_or(
+                                                    crate::i18n::text("agent_updates.unknown")
+                                                )
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new(
+                                            SharedString::from(format!("launcher-update-{name}")),
+                                            action_label,
+                                        )
+                                        .size(runner_app::ui::ButtonSize::Sm)
+                                        .variant(ButtonVariant::Ghost)
+                                        .on_press(
+                                            move |window, cx| {
+                                                let _ = root.update(cx, |root, cx| {
+                                                    if let Some(task) = &task {
+                                                        root.show_target_task(
+                                                            task.clone(),
+                                                            Some(client.clone()),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    } else {
+                                                        root.start_target_update(
+                                                            client.clone(),
+                                                            name,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }
+                                                });
+                                            },
+                                        ),
+                                    )
+                                    .into_any_element(),
                             )
-                        },
+                        }),
+                )
+                .when(
+                    !query.is_empty()
+                        && matches!(row.choice, Choice::Chat(_))
+                        && (row.used_at.is_some() || !row.previously_used),
+                    |row_div| {
+                        row_div.child(
+                            div()
+                                .flex_none()
+                                .text_size(rems(10. / 16.))
+                                .text_color(theme::muted())
+                                .child(last_use(row.used_at)),
+                        )
+                    },
+                )
+                .when(pending, |row| {
+                    row.child(runner_app::ui::button::spinner(
+                        "launcher-starting",
+                        14.,
+                        theme::accent(),
+                    ))
+                })
+                .when(selected && !pending, |row| {
+                    row.child(div().text_color(theme::muted()).child("↵"))
+                })
+                .when(selected && self.reveal_selected_in_column.get(), |row| {
+                    let column_scroll = self.column_scroll.clone();
+                    let reveal = self.reveal_selected_in_column.clone();
+                    row.child(
+                        canvas(
+                            move |bounds, window, cx| {
+                                let viewport = column_scroll.bounds();
+                                let max_y = column_scroll.max_offset().y;
+                                if max_y >= px(1.) && viewport.size.height > px(0.) {
+                                    let offset = column_scroll.offset();
+                                    let delta = if bounds.size.height > viewport.size.height
+                                        || bounds.top() < viewport.top()
+                                    {
+                                        viewport.top() - bounds.top()
+                                    } else if bounds.bottom() > viewport.bottom() {
+                                        viewport.bottom() - bounds.bottom()
+                                    } else {
+                                        px(0.)
+                                    };
+                                    let next_y = (offset.y + delta).clamp(-max_y, px(0.));
+                                    if (next_y - offset.y).abs() > px(0.5) {
+                                        column_scroll.set_offset(gpui::point(offset.x, next_y));
+                                        let view = window.current_view();
+                                        cx.defer(move |cx| cx.notify(view));
+                                    }
+                                }
+                                reveal.set(false);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
                     )
-                    .when(pending, |row| {
-                        row.child(runner_app::ui::button::spinner(
-                            "launcher-starting",
-                            14.,
-                            theme::accent(),
-                        ))
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.start(choice.clone(), unavailable, window, cx)
+                }))
+                .into_any_element();
+            if pinned {
+                pinned_elements.push(row_element);
+            } else {
+                ranked_elements.push(row_element);
+            }
+        }
+        if overflows {
+            let scroll_height = rems(visible_ranked as f32 * model::COMPACT_ROW / 16.);
+            let (fade_top, fade_bottom) = scroll_fades(&self.list_scroll);
+            let panel = theme::panel();
+            let fade = |top: bool| {
+                div()
+                    .debug_selector(move || {
+                        if top {
+                            "LAUNCHER_FADE_TOP".into()
+                        } else {
+                            "LAUNCHER_FADE_BOTTOM".into()
+                        }
                     })
-                    .when(selected && !pending, |row| {
-                        row.child(div().text_color(theme::muted()).child("↵"))
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .when(top, |el| el.top_0())
+                    .when(!top, |el| el.bottom_0())
+                    .h(rems(24. / 16.))
+                    .bg(if top {
+                        linear_gradient(
+                            180.,
+                            linear_color_stop(panel, 0.),
+                            linear_color_stop(theme::with_alpha(panel, 0.), 1.),
+                        )
+                    } else {
+                        linear_gradient(
+                            180.,
+                            linear_color_stop(theme::with_alpha(panel, 0.), 0.),
+                            linear_color_stop(panel, 1.),
+                        )
                     })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.start(choice.clone(), unavailable, window, cx)
-                    })),
+            };
+            let measured = self.list_scroll.clone();
+            card = card.child(
+                div()
+                    .debug_selector(|| "LAUNCHER_RANKED_SCROLL_WRAPPER".into())
+                    .relative()
+                    .w_full()
+                    .max_h(scroll_height)
+                    .overflow_hidden()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .id("launcher-ranked-scroll")
+                            .debug_selector(|| "LAUNCHER_RANKED_SCROLL".into())
+                            .w_full()
+                            .max_h(scroll_height)
+                            .overflow_y_scroll()
+                            .scrollbar_width(px(0.))
+                            .track_scroll(&self.list_scroll)
+                            .flex()
+                            .flex_col()
+                            .pr(runner_app::ui::app_scrollbar_gutter())
+                            .children(ranked_elements),
+                    )
+                    .when(fade_top, |el| el.child(fade(true)))
+                    .when(fade_bottom, |el| el.child(fade(false)))
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .child(
+                                div()
+                                    .debug_selector(|| "LAUNCHER_RANKED_SCROLLBAR".into())
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .right_0()
+                                    .w(runner_app::ui::app_scrollbar_gutter()),
+                            )
+                            .child(self.scrollbar.clone()),
+                    )
+                    .child(
+                        canvas(
+                            move |_, window, cx| {
+                                if scroll_fades(&measured) != (fade_top, fade_bottom) {
+                                    let view = window.current_view();
+                                    cx.defer(move |cx| cx.notify(view));
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_0(),
+                    ),
             );
+        } else {
+            self.list_scroll.set_offset(gpui::point(px(0.), px(0.)));
+            self.list_scroll.scroll_to_top_of_item(0);
+            card = card.children(ranked_elements);
+        }
+        if !pinned_elements.is_empty() {
+            if ranked_count > 0 {
+                card = card.child(div().h(px(1.)).mx_2().my_1().bg(theme::border()));
+            }
+            card = card.children(pinned_elements);
         }
         // A split pane's chat files with its tab and starts in its neighbour's folder.
         let location = (!split).then(|| {
@@ -1733,6 +1935,7 @@ impl Render for ChatLauncher {
                     .id("launcher-column")
                     .max_h_full()
                     .overflow_y_scroll()
+                    .track_scroll(&self.column_scroll)
                     .debug_selector(|| "START_SURFACE_COLUMN".into())
                     .w(rems(if self.default_page { 440. } else { 400. } / 16.))
                     .max_w_full()
@@ -1834,6 +2037,16 @@ impl Render for ChatLauncher {
                             let _ = launcher.update(cx, |launcher, cx| {
                                 if launcher.height != Some(height) {
                                     launcher.height = Some(height);
+                                    if !launcher.default_page {
+                                        let (rows, _, visible_ranked) = launcher.rows_layout(cx);
+                                        let ranked = rows
+                                            .iter()
+                                            .filter(|row| !row.choice.pinned())
+                                            .count();
+                                        if ranked > visible_ranked && launcher.selected < ranked {
+                                            launcher.list_scroll.scroll_to_item(launcher.selected);
+                                        }
+                                    }
                                     cx.notify();
                                 }
                             });
@@ -2110,7 +2323,7 @@ impl ChatLauncher {
         if let Some(catalogs) = catalogs {
             if self.roles != catalogs.roles {
                 self.roles = catalogs.roles;
-                self.selected = 0;
+                self.reset_list_scroll();
                 cx.notify();
             }
             if self.crews != catalogs.crews {
