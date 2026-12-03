@@ -246,6 +246,11 @@ impl NativeRoot {
             )
             .children(self.render_windows_navigation(window, cx))
             .children(self.render_caption_buttons(window, cx))
+            .map(|titlebar| {
+                #[cfg(windows)]
+                let titlebar = super::windows::top_frame_border(titlebar, window);
+                titlebar
+            })
             .into_any_element()
     }
 
