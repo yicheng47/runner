@@ -30,6 +30,8 @@ GPUI’s foreground executor owns every UI entity. Its background executor sends
 
 Tokio owns the daemon’s client-protocol server and older-app sentinel. Requests reach the same `AppCore` through synchronous `ops` functions; process and network waits run in its blocking pool. The daemon’s ordinary threads share the SQLite pool, manager and terminal registry through `Arc`, mutexes and channels. The app shares no address space with them.
 
+Each client connection runs at most eight requests at once in the blocking pool and queues up to 64 more; past that, a request fails with `too many pending requests on connection`. The app sends every request over one connection, so these limits are the app's. They keep a retrying client from filling Tokio's blocking pool, which every connection shares. A remote companion channel has smaller limits of its own: one overview scan at a time, and ordinary actions one at a time in arrival order, with forks on separate workers.
+
 The CLI uses a current-thread runtime, runs typed `DaemonClient` calls in the blocking pool, and receives pushed feed events when following a mission. Inside a mission, messages and signals append directly to `events.ndjson`; the daemon’s watcher and router continue consuming those writes while the app is closed.
 
 ## Terminal threads
@@ -45,6 +47,12 @@ A slow mirror never slows an agent: terminal queue overflow asks the client to r
 - UI database and process work goes through background client requests; render never calls a request.
 - Long waits in socket handlers use `tokio::task::spawn_blocking`.
 - A blocking read that never ends gets its own thread.
+- A file, `git` or network call can hang instead of failing: an external drive or network share can stall for hours, and a thread blocked inside such a call cannot be interrupted. Every such call outside the daemon's own data directory runs under a deadline. A `git` child is killed at its deadline; an in-process file call is left on its thread, and its caller gets an error.
+- A request gives its slot back at its deadline, not when its thread returns. The daemon's deadline for a request is the one its client already waits for, so the daemon never holds a slot for a reply nobody is waiting for.
+- At most one lookup runs at a time per path. While one is stuck, later lookups of that path wait for it or fail at once, so a stalled volume costs one thread per path, not one per request.
+- A reply that gathers many projects returns what it has at its deadline instead of waiting for the slowest one.
+
+The client-protocol request server and the remote overview do not follow the last four rules yet; #1511 and #1507 track them.
 
 ## Inspecting the processes
 
