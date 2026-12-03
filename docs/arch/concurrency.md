@@ -34,6 +34,70 @@ Each client connection runs at most eight requests at once in the blocking pool 
 
 The CLI uses a current-thread runtime, runs typed `DaemonClient` calls in the blocking pool, and receives pushed feed events when following a mission. Inside a mission, messages and signals append directly to `events.ndjson`; the daemon’s watcher and router continue consuming those writes while the app is closed.
 
+## Threads inside runnerd
+
+`runnerd`'s threads fall into three groups. Tokio's async workers run the sockets and must never block. Tokio's blocking pool runs the work clients ask for, because the core is synchronous: `rusqlite`, `std::fs` and `git` subprocesses. Dedicated threads run work that lasts as long as a session, a mission or the daemon.
+
+```mermaid
+flowchart LR
+    app["Runner app<br/>one connection, all windows"]
+    cli["runner CLI<br/>one connection per command"]
+    phone["Remote client<br/>one relay channel each"]
+    subgraph rt["runner-ipc Tokio runtime"]
+        subgraph async["Async workers: one per core, never block"]
+            conn["Connection loop<br/>reads, routes, writes frames"]
+            chan["Companion channel loop<br/>answers Ping itself"]
+        end
+        subgraph pool["Blocking pool: on demand, at most 512"]
+            req["Requests<br/>8 running + 64 queued per connection"]
+            term["Terminal forwarder per attached pane<br/>input worker per connection"]
+            cwork["Companion work per channel<br/>1 overview, 1 status, 1 action,<br/>1 feed, 1 mission write,<br/>up to 4 terminal jobs"]
+        end
+    end
+    core["AppCore, synchronous<br/>SQLite, SessionManager, files, git"]
+    subgraph own["Dedicated threads"]
+        sess["Per session<br/>PTY reader and writer, output forwarder,<br/>terminal model, input"]
+        mis["Per mission<br/>event bus, dispatch"]
+        dw["Daemon-wide<br/>folder watchers, reports, telemetry, probes"]
+    end
+    app --> conn
+    cli --> conn
+    phone --> chan
+    conn --> req
+    conn --> term
+    chan --> cwork
+    req --> core
+    cwork --> core
+    term <--> sess
+    own -.-> core
+```
+
+| Group | Thread names | How many | Lifetime |
+| --- | --- | --- | --- |
+| Async workers | `runner-ipc` | One per CPU core | The daemon |
+| Blocking pool | `runner-ipc` too | Started on demand, at most 512; idle threads exit after 10 s | One task |
+| Per live session | `pty-reader-<id>`, `pty-input-<id>`, `pty-idle-<id>`, `native-term-input-<id>`, `native-term-actor-<id>`, `native-term-events-<id>` and an unnamed output forwarder | Seven | The session |
+| Per live mission | `event-bus-<mission>`, `mission-dispatch` | Two | The mission |
+| Per watched root | `files-watch` | One per root that any client watches | Until the last client unwatches it |
+| Daemon-wide | `mission-reports`, `mission-report-events`, `runner-telemetry`, and unnamed usage, discovery and version probes | One each | The daemon |
+| Startup | `launch-resume` | Up to four at once while saved chats resume, and up to 16 left running past a stalled resume | Until each resume returns |
+
+### One request, end to end
+
+1. The connection's reader task reads a frame, and the connection loop decodes the request.
+2. If one of the connection's eight slots is free, the loop starts the request in the blocking pool with that slot. Otherwise the request waits in the connection's queue, or fails once 64 are waiting.
+3. The blocking thread calls `ConnectionWindows::dispatch`, which runs a synchronous `ops` function against `AppCore`: SQLite reads and writes, file access, `git`.
+4. The thread hands the reply to the connection loop, which writes it to the socket. The slot is free again when the function returns.
+5. The client waits up to `REQUEST_TIMEOUT`, 10 s, or longer for remote, fork and sign-out requests. When it gives up, it drops its waiter; the protocol has no cancel message, so the daemon finishes the request anyway.
+
+Terminal traffic takes a separate path. Attaching a pane starts a forwarder in the blocking pool that streams the session's output for as long as the pane stays attached, and each connection has one input worker for keys and resizes. Neither uses a request slot, so open terminals keep working when every slot is busy.
+
+A remote client reaches the host through a companion channel instead of a connection. The channel's loop answers `Ping` itself and runs each kind of work in the blocking pool, one at a time per kind: an overview scan, a status refresh, an ordinary action (forks run beside it), a feed request and a mission write. Terminal jobs run up to four at a time.
+
+### What a stalled call holds
+
+A thread blocked inside a file read or a `git` call on a stalled volume cannot be interrupted. Until the volume responds, it holds a blocking-pool thread, any lock or SQLite connection it took before the call, and the slot it ran in: one of its connection's eight request slots, or its companion channel's only overview or action slot. Once every slot is held, the connection or channel stops answering, even for requests that never touch that volume. The rules below keep each of these bounded.
+
 ## Terminal threads
 
 `portable-pty` has a blocking reader, so each session gets a reader thread. A manager forwarder numbers chunks, publishes them to bounded client queues and feeds the authoritative model. The daemon’s terminal-event worker answers queries; its input worker serializes user input behind the delivery gate. The app’s socket reader feeds a separate mirror parser, and panes paint the mirror. All sessions parse while no app is attached.
