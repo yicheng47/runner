@@ -65,6 +65,18 @@ pub fn resolve(git: Option<&Git>, saved: Option<&Path>, own: Option<&Path>) -> R
     })
 }
 
+pub(super) fn own_checkout_top(
+    worktrees: Option<&[WorktreeEntry]>,
+    own_dir: &Path,
+) -> Option<PathBuf> {
+    if let Some(worktrees) = worktrees
+        && let Some(top) = containing_top(worktrees, own_dir)
+    {
+        return Some(top);
+    }
+    checkout_top(own_dir).map(|(top, _)| top)
+}
+
 /// A saved root is the folder chosen; an own root is the top of the checkout
 /// holding `dir`, or `dir` itself outside git. One `git worktree list` names
 /// the checkout, its branch and commit.
@@ -82,12 +94,7 @@ fn describe(
         forgotten_saved.map(|saved| removed_checkout_name(saved, worktrees.as_deref()));
     let checkout = worktrees.and_then(|worktrees| containing(worktrees, dir));
     let own_checkout_top = cwd.and_then(|own_dir| {
-        if let Some(checkout) = &checkout
-            && let Some(top) = containing_top(&checkout.worktrees, own_dir)
-        {
-            return Some(top);
-        }
-        checkout_top(own_dir).map(|(top, _)| top)
+        own_checkout_top(checkout.as_ref().map(|g| g.worktrees.as_slice()), own_dir)
     });
     let path = match (&checkout, source) {
         (Some(checkout), FilesRootSource::Own) => checkout.top.clone(),

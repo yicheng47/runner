@@ -172,13 +172,16 @@ pub fn start(
     start_with_files(conn, app_data_dir, None, input)
 }
 
-pub(crate) fn start_with_files(
-    conn: &mut Connection,
-    app_data_dir: &Path,
-    files: Option<&crate::files::FilesService>,
-    input: impl Into<MissionStart>,
-) -> Result<StartMissionOutput> {
-    let mut input = input.into();
+struct PreparedMissionInputs {
+    title: String,
+    explicit_project_cwd: Option<String>,
+    projects: Vec<crate::repo::project::ProjectRow>,
+}
+
+fn prepare_mission_inputs(
+    conn: &Connection,
+    input: &MissionStart,
+) -> Result<PreparedMissionInputs> {
     let title = input.title.trim().to_string();
     if title.is_empty() {
         return Err(Error::msg("mission title must not be empty"));
@@ -203,6 +206,47 @@ pub(crate) fn start_with_files(
             None
         }
     };
+    let projects = repo::project::list(conn)?;
+    Ok(PreparedMissionInputs {
+        title,
+        explicit_project_cwd,
+        projects,
+    })
+}
+
+fn prepare_mission_fs(
+    files: &crate::files::FilesService,
+    input: &mut MissionStart,
+    prepared: &PreparedMissionInputs,
+) -> Result<(Option<String>, Option<String>)> {
+    if let Some(spec) = input.worktree.take() {
+        let base_dir = crate::files::worktree::resolve_worktree_base_dir(
+            input.cwd.as_deref(),
+            prepared.explicit_project_cwd.as_deref(),
+            None,
+        )?;
+        let created = files.worktree_create(base_dir, &spec.branch, spec.base.as_deref())?;
+        input.cwd = Some(created.path.to_string_lossy().into_owned());
+    }
+    let resolved = project::resolve_scope_from_projects(
+        &prepared.projects,
+        Some(files),
+        &input.scope,
+        input.cwd.take(),
+    )?;
+    #[cfg(test)]
+    files.worktree_gate().fire_before_registration();
+    Ok(resolved)
+}
+
+pub(crate) fn start_with_files(
+    conn: &mut Connection,
+    app_data_dir: &Path,
+    files: Option<&crate::files::FilesService>,
+    input: impl Into<MissionStart>,
+) -> Result<StartMissionOutput> {
+    let mut input = input.into();
+    let prepared = prepare_mission_inputs(conn, &input)?;
 
     let owned_files;
     let files = match files {
@@ -212,22 +256,18 @@ pub(crate) fn start_with_files(
             &owned_files
         }
     };
-    if let Some(spec) = input.worktree.take() {
-        let base_dir = crate::files::worktree::resolve_worktree_base_dir(
-            input.cwd.as_deref(),
-            explicit_project_cwd.as_deref(),
-            None,
-        )?;
-        let created = files.worktree_create(base_dir, &spec.branch, spec.base.as_deref())?;
-        input.cwd = Some(created.path.to_string_lossy().into_owned());
-    }
+    let (project_id, cwd) = prepare_mission_fs(files, &mut input, &prepared)?;
+    register_mission_in_db(conn, app_data_dir, prepared.title, input, project_id, cwd)
+}
 
-    let git = files.git();
-    let (project_id, cwd) =
-        project::resolve_scope_with_git(conn, git.as_ref(), &input.scope, input.cwd)?;
-    #[cfg(test)]
-    files.worktree_gate().fire_before_registration();
-
+fn register_mission_in_db(
+    conn: &mut Connection,
+    app_data_dir: &Path,
+    title: String,
+    input: MissionStart,
+    project_id: Option<String>,
+    cwd: Option<String>,
+) -> Result<StartMissionOutput> {
     // Validate crew exists and is launchable.
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let crew = input
@@ -706,8 +746,21 @@ pub async fn mission_start_impl_with_size(
     let was_completed = crate::db::is_onboarding_completed(&state.db).unwrap_or(false);
     let out = {
         let _reg_guard = state.files.worktree_gate().read();
+        let mut input = input;
+        let prepared = {
+            let conn = state.db.get()?;
+            prepare_mission_inputs(&conn, &input)?
+        };
+        let (project_id, cwd) = prepare_mission_fs(&state.files, &mut input, &prepared)?;
         let mut conn = state.db.get()?;
-        start_with_files(&mut conn, &state.app_data_dir, Some(&state.files), input)?
+        register_mission_in_db(
+            &mut conn,
+            &state.app_data_dir,
+            prepared.title,
+            input,
+            project_id,
+            cwd,
+        )?
     };
     if !was_completed {
         state.events.emit("onboarding/changed", &());

@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
     sync::{Arc, Weak},
+    time::{Duration, Instant},
 };
 
 use runner_core::{companion::*, protocol::terminal::TerminalAttachment};
@@ -8,6 +9,12 @@ use serde::Deserialize;
 use tokio::sync::broadcast;
 
 use crate::{events::AppEvent, repo, AppCore};
+
+/// Bounded scan budget for gathering checkout metadata in a remote overview.
+/// Fits well inside the 30 s `companion_request_timeout`, leaving 20 s of
+/// margin for relay round-trip, status snapshots, serialization and queued
+/// overview waiters.
+pub(crate) const OVERVIEW_DEADLINE: Duration = Duration::from_secs(10);
 
 pub type Result<T> = std::result::Result<T, Failure>;
 #[derive(Debug, Clone)]
@@ -87,7 +94,8 @@ pub trait Core: Send + Sync {
         _channel: u64,
         _to_watch: Vec<std::path::PathBuf>,
         _to_unwatch: Vec<std::path::PathBuf>,
-    ) {
+    ) -> Vec<std::path::PathBuf> {
+        Vec::new()
     }
 }
 
@@ -286,17 +294,21 @@ impl Core for DaemonCore {
         channel: u64,
         to_watch: Vec<std::path::PathBuf>,
         to_unwatch: Vec<std::path::PathBuf>,
-    ) {
+    ) -> Vec<std::path::PathBuf> {
         let Ok(core) = self.core() else {
-            return;
+            return to_watch;
         };
         let client_id = companion_watch_client(channel);
         for root in to_unwatch {
             core.files.unwatch(client_id, &root);
         }
+        let mut failed = Vec::new();
         for root in to_watch {
-            let _ = core.files.watch(client_id, root);
+            if core.files.watch(client_id, root.clone()).is_err() {
+                failed.push(root);
+            }
         }
+        failed
     }
     fn closed_reason(&self, session: &str) -> ClosedReason {
         let Ok(core) = self.core() else {
@@ -475,39 +487,57 @@ fn derive_overview_checkout(
     core: &AppCore,
     cwd: Option<&str>,
     project_id: Option<&str>,
+    scan_deadline: Instant,
     checkout_cache: &mut std::collections::HashMap<(String, Option<String>), Option<Checkout>>,
-    auto_base_cache: &mut std::collections::HashMap<std::path::PathBuf, Option<String>>,
+    auto_base_cache: &mut std::collections::HashMap<std::path::PathBuf, Option<Option<String>>>,
 ) -> Option<Checkout> {
     let cwd = cwd.map(str::trim).filter(|cwd| !cwd.is_empty())?;
     let key = (cwd.to_owned(), project_id.map(str::to_owned));
     if let Some(cached) = checkout_cache.get(&key) {
         return cached.clone();
     }
-    let derived =
-        crate::files::worktree::worktree_checkout(core, std::path::Path::new(cwd), project_id)
-            .ok()
-            .map(|checkout| {
-                let auto_base = match &checkout {
-                    runner_core::protocol::worktree::WorktreeCheckout::Git {
-                        top,
-                        kind: runner_core::protocol::files::WorktreeKind::Linked,
-                        missing: false,
-                        ..
-                    } => auto_base_cache
-                        .entry(top.clone())
-                        .or_insert_with(|| {
-                            crate::files::changes::worktree_auto_base(&core.files, top)
-                        })
-                        .clone(),
-                    _ => None,
-                };
-                Checkout::from_protocol(&checkout, auto_base)
-            });
+    let derived = if scan_deadline <= Instant::now() {
+        None
+    } else {
+        crate::files::worktree::worktree_checkout_with_deadline(
+            core,
+            std::path::Path::new(cwd),
+            project_id,
+            Some(scan_deadline),
+        )
+        .ok()
+        .and_then(|checkout| {
+            let auto_base = match &checkout {
+                runner_core::protocol::worktree::WorktreeCheckout::Git {
+                    top,
+                    kind: runner_core::protocol::files::WorktreeKind::Linked,
+                    missing: false,
+                    ..
+                } => auto_base_cache
+                    .entry(top.clone())
+                    .or_insert_with(
+                        || match crate::files::changes::worktree_auto_base_with_deadline(
+                            &core.files,
+                            top,
+                            Some(scan_deadline),
+                        ) {
+                            Ok(base) => Some(base),
+                            Err(err) if err.is_timeout() => None,
+                            Err(_) => Some(None),
+                        },
+                    )
+                    .clone()?,
+                _ => None,
+            };
+            Some(Checkout::from_protocol(&checkout, auto_base))
+        })
+    };
     checkout_cache.insert(key, derived.clone());
     derived
 }
 
 fn overview(core: &AppCore) -> crate::error::Result<Overview> {
+    let scan_deadline = Instant::now() + core.files.overview_deadline();
     let nodes = crate::ops::node::node_list(core)?;
     let statuses = crate::ops::session::session_status_snapshot(core)?;
     let mut overview = Overview {
@@ -587,6 +617,7 @@ fn overview(core: &AppCore) -> crate::error::Result<Overview> {
                     core,
                     snapshot.mission.cwd.as_deref(),
                     snapshot.mission.project_id.as_deref(),
+                    scan_deadline,
                     &mut checkout_cache,
                     &mut auto_base_cache,
                 );
@@ -745,6 +776,7 @@ fn overview(core: &AppCore) -> crate::error::Result<Overview> {
             core,
             session.cwd.as_deref(),
             project_id.as_deref(),
+            scan_deadline,
             &mut checkout_cache,
             &mut auto_base_cache,
         );

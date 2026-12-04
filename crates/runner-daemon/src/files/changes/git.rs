@@ -15,14 +15,13 @@ pub(super) fn git_cmd(git: &Git, dir: &Path) -> Command {
 }
 
 pub(super) fn run_git(git: &Git, dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = git_cmd(git, dir)
-        .args(args)
-        .output()
-        .map_err(|error| Error::msg(format!("run git: {error}")))?;
+    let sub = args.first().copied().unwrap_or_default();
+    let mut cmd = git_cmd(git, dir);
+    cmd.args(args);
+    let output = git.run_command(dir, sub, cmd)?;
     if !output.status.success() {
         return Err(Error::msg(format!(
-            "git {}: {}",
-            args.first().copied().unwrap_or_default(),
+            "git {sub}: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
@@ -30,10 +29,10 @@ pub(super) fn run_git(git: &Git, dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
 }
 
 pub(super) fn try_run_git(git: &Git, dir: &Path, args: &[&str]) -> Result<Option<Vec<u8>>> {
-    let output = git_cmd(git, dir)
-        .args(args)
-        .output()
-        .map_err(|error| Error::msg(format!("run git: {error}")))?;
+    let sub = args.first().copied().unwrap_or_default();
+    let mut cmd = git_cmd(git, dir);
+    cmd.args(args);
+    let output = git.run_command(dir, sub, cmd)?;
     if output.status.success() {
         Ok(Some(output.stdout))
     } else {
@@ -42,16 +41,15 @@ pub(super) fn try_run_git(git: &Git, dir: &Path, args: &[&str]) -> Result<Option
 }
 
 pub(super) fn run_git_diff_allow_changes(git: &Git, dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = git_cmd(git, dir)
-        .args(args)
-        .output()
-        .map_err(|error| Error::msg(format!("run git: {error}")))?;
+    let sub = args.first().copied().unwrap_or_default();
+    let mut cmd = git_cmd(git, dir);
+    cmd.args(args);
+    let output = git.run_command(dir, sub, cmd)?;
     if matches!(output.status.code(), Some(0 | 1)) {
         Ok(output.stdout)
     } else {
         Err(Error::msg(format!(
-            "git {}: {}",
-            args.first().copied().unwrap_or_default(),
+            "git {sub}: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         )))
     }
@@ -67,11 +65,10 @@ pub(super) fn write_blob_to_temp(
         .as_file()
         .try_clone()
         .map_err(|error| Error::msg(format!("clone temp file: {error}")))?;
-    let output = git_cmd(git, top)
-        .args(["cat-file", "blob", oid])
-        .stdout(Stdio::from(out_file))
-        .output()
-        .map_err(|error| Error::msg(format!("run git: {error}")))?;
+    let mut cmd = git_cmd(git, top);
+    cmd.args(["cat-file", "blob", oid])
+        .stdout(Stdio::from(out_file));
+    let output = git.run_command(top, "cat-file", cmd)?;
     if !output.status.success() {
         return Err(Error::msg(format!(
             "git cat-file blob {oid}: {}",
@@ -143,12 +140,31 @@ pub(super) fn resolve_auto_base(git: &Git, top: &Path) -> Result<Option<(String,
     Ok(Some((name, merge_base)))
 }
 
+pub(crate) fn worktree_auto_base_with_deadline(
+    files: &super::FilesService,
+    top: &Path,
+    deadline: Option<std::time::Instant>,
+) -> Result<Option<String>> {
+    let git_lookup = files.git_lookup();
+    let top_owned = top.to_path_buf();
+    files
+        .path_lookup
+        .run_with_deadline(top, deadline, move |budget| {
+            let op_deadline = std::time::Instant::now() + budget;
+            let Some(git) = git_lookup.find() else {
+                return Ok(None);
+            };
+            let git =
+                git.with_timeout(op_deadline.saturating_duration_since(std::time::Instant::now()));
+            Ok(resolve_auto_base(&git, &top_owned)?.map(|(name, _)| name))
+        })
+}
+
+#[cfg(test)]
 pub(crate) fn worktree_auto_base(files: &super::FilesService, top: &Path) -> Option<String> {
-    let git = files.git()?;
-    resolve_auto_base(&git, top)
+    worktree_auto_base_with_deadline(files, top, None)
         .ok()
         .flatten()
-        .map(|(name, _)| name)
 }
 
 /// Verifies `requested` as a real local (`refs/heads/…`) or remote-tracking

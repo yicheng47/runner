@@ -323,14 +323,18 @@ impl SessionManager {
         }
         let initial_size = spec.initial_size;
         let initial_cell_size = spec.initial_cell_size;
-        self.seed_runtime_project_trust(
+        if let Err(error) = self.seed_runtime_project_trust(
             &session_id,
             &role.runtime,
             spec.cwd.as_deref(),
             role.env.get("COPILOT_HOME").map(String::as_str),
             crate::runtimes::claude_code::spawned_config_dir(&spec.env),
+            None,
             &spec.env,
-        );
+        ) {
+            crate::session::system_prompt::remove(&app_data_dir, &session_id);
+            return Err(error);
+        }
         let capture_root =
             match crate::runtimes::for_key(&role.runtime).key_capture_for_spawn(&spec) {
                 crate::runtimes::KeyCapture::RolloutScan { sessions_root } => sessions_root,

@@ -52,9 +52,14 @@ fn git_error_message(output: &std::process::Output, fallback: &str) -> String {
 }
 
 fn run_git_status(git: &Git, dir: &Path, args: &[&str]) -> Result<std::process::Output> {
-    git.command(dir).args(args).output().map_err(|error| {
-        let sub = args.first().copied().unwrap_or("");
-        Error::msg(format!("failed to run git {sub}: {error}"))
+    let sub = args.first().copied().unwrap_or("");
+    let mut command = git.command(dir);
+    command.args(args);
+    let output = git.run_command(dir, sub, command)?;
+    Ok(std::process::Output {
+        status: output.status,
+        stdout: output.stdout,
+        stderr: output.stderr,
     })
 }
 
@@ -98,7 +103,7 @@ fn repo_context(git: &Git, dir: &Path) -> Result<RepoContext> {
             dir.display()
         )));
     }
-    let Some(repo) = git.rev_parse(dir) else {
+    let Some(repo) = git.try_rev_parse(dir)? else {
         return Err(Error::msg(format!(
             "{} is not inside a git repository",
             dir.display()
@@ -116,21 +121,30 @@ fn repo_context(git: &Git, dir: &Path) -> Result<RepoContext> {
     })
 }
 
+fn ignore_non_timeout<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.is_timeout() => Err(error),
+        Err(_) => Ok(None),
+    }
+}
+
 /// If `dir` is inside a linked worktree, return the repository's main checkout path.
-pub(crate) fn linked_main_checkout(git: &Git, dir: &Path) -> Option<PathBuf> {
+pub(crate) fn linked_main_checkout_checked(git: &Git, dir: &Path) -> Result<Option<PathBuf>> {
     if !is_existing_dir(dir) {
-        return None;
+        return Ok(None);
     }
-    let repo = git.rev_parse(dir)?;
-    let entries = git.worktrees(&repo.top).ok()?;
-    let main = entries
-        .iter()
-        .find(|entry| entry.kind == WorktreeKind::Main)?;
+    let Some(repo) = git.try_rev_parse(dir)? else {
+        return Ok(None);
+    };
+    let Some(entries) = ignore_non_timeout(git.worktrees(&repo.top))? else {
+        return Ok(None);
+    };
+    let Some(main) = entries.iter().find(|e| e.kind == WorktreeKind::Main) else {
+        return Ok(None);
+    };
     let main_path = normalize_checkout_path(&main.path);
-    if same_normalized_checkout_path(&main_path, &repo.top) {
-        return None;
-    }
-    Some(main_path)
+    Ok((!same_normalized_checkout_path(&main_path, &repo.top)).then_some(main_path))
 }
 
 fn commit_exists(git: &Git, dir: &Path, rev: &str) -> bool {
@@ -376,20 +390,19 @@ fn list_local_branches(git: &Git, main_checkout: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
-fn head_branch_and_commit(git: &Git, checkout: &Path) -> (Option<String>, Option<String>) {
-    let branch = run_git_status(
+fn head_branch_and_commit(git: &Git, checkout: &Path) -> Result<(Option<String>, Option<String>)> {
+    let branch = ignore_non_timeout(run_git_status(
         git,
         checkout,
         &["symbolic-ref", "--quiet", "--short", "HEAD"],
-    )
-    .ok()
+    ))?
     .filter(|out| out.status.success())
     .and_then(|out| {
         let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         (!name.is_empty()).then_some(name)
     });
-    let commit = short_commit(git, checkout, "HEAD").ok().flatten();
-    (branch, commit)
+    let commit = ignore_non_timeout(short_commit(git, checkout, "HEAD"))?.flatten();
+    Ok((branch, commit))
 }
 
 #[derive(Debug, Clone)]
@@ -482,7 +495,7 @@ fn detect_missing_external_by_branch(
         .find(|ancestor| is_existing_dir(ancestor))
     {
         if git
-            .rev_parse(existing_ancestor)
+            .try_rev_parse(existing_ancestor)?
             .is_some_and(|repo| same_checkout_path(&repo.common_dir, &ctx.common_dir))
         {
             return Ok(None);
@@ -581,7 +594,7 @@ fn detect_missing_worktree_with_hint(
         if is_existing_dir(&wt_root) {
             continue;
         }
-        if let Ok(ctx) = repo_context(git, &main_candidate) {
+        if let Some(ctx) = ignore_non_timeout(repo_context(git, &main_candidate))? {
             if same_checkout_path(&ctx.main_checkout, &main_candidate) {
                 let resolution =
                     resolve_missing_branch(git, &ctx.main_checkout, &ctx.entries, &wt_root)?;
@@ -598,7 +611,7 @@ fn detect_missing_worktree_with_hint(
 
     if let Some(hint) = resolve_hint()? {
         let norm_cwd = normalize_checkout_path(cwd);
-        if let Ok(ctx) = repo_context(git, &hint) {
+        if let Some(ctx) = ignore_non_timeout(repo_context(git, &hint))? {
             if let Some(entry) = ctx.entries.iter().find(|entry| {
                 !is_existing_dir(&entry.path)
                     && normalized_checkout_starts_with(&norm_cwd, &entry.path)
@@ -1065,22 +1078,43 @@ impl FilesService {
         cwd: &Path,
         project_cwd_hint: Option<&Path>,
     ) -> Result<WorktreeCheckout> {
-        self.worktree_checkout_state_with_hint(cwd, || Ok(project_cwd_hint.map(Path::to_path_buf)))
+        let hint = project_cwd_hint.map(Path::to_path_buf);
+        self.worktree_checkout_state_with_hint(cwd, None, move || Ok(hint))
     }
 
     pub(crate) fn worktree_checkout_state_with_hint(
         &self,
         cwd: &Path,
+        deadline: Option<std::time::Instant>,
+        resolve_hint: impl FnOnce() -> Result<Option<PathBuf>> + Send + 'static,
+    ) -> Result<WorktreeCheckout> {
+        let git_lookup = self.git_lookup();
+        let cwd_owned = cwd.to_path_buf();
+        self.path_lookup
+            .run_with_deadline(cwd, deadline, move |budget| {
+                let op_deadline = std::time::Instant::now() + budget;
+                let git = git_lookup.find().map(|git| {
+                    git.with_timeout(
+                        op_deadline.saturating_duration_since(std::time::Instant::now()),
+                    )
+                });
+                Self::worktree_checkout_state_inner(git.as_ref(), &cwd_owned, resolve_hint)
+            })
+    }
+
+    fn worktree_checkout_state_inner(
+        git: Option<&Git>,
+        cwd: &Path,
         resolve_hint: impl FnOnce() -> Result<Option<PathBuf>>,
     ) -> Result<WorktreeCheckout> {
-        let Some(git) = self.git() else {
+        let Some(git) = git else {
             return Ok(WorktreeCheckout::Plain {
                 missing: !is_existing_dir(cwd),
             });
         };
 
         if is_existing_dir(cwd) {
-            if let Some(repo) = git.rev_parse(cwd) {
+            if let Some(repo) = git.try_rev_parse(cwd)? {
                 match git.worktrees(&repo.top) {
                     Ok(entries) => {
                         let Some(main) = entries.iter().find(|e| e.kind == WorktreeKind::Main)
@@ -1100,7 +1134,7 @@ impl FilesService {
                                 WorktreeKind::Linked
                             }
                         });
-                        let (head_branch, head_commit) = head_branch_and_commit(&git, &repo.top);
+                        let (head_branch, head_commit) = head_branch_and_commit(git, &repo.top)?;
                         let branch = head_branch.or_else(|| current.and_then(|e| e.branch.clone()));
                         let commit = head_commit.or_else(|| current.and_then(|e| e.commit.clone()));
                         let managed = kind == WorktreeKind::Linked
@@ -1118,7 +1152,9 @@ impl FilesService {
                         });
                     }
                     Err(error) => {
-                        if is_existing_dir(cwd) && is_existing_dir(&repo.top) {
+                        if error.is_timeout()
+                            || (is_existing_dir(cwd) && is_existing_dir(&repo.top))
+                        {
                             return Err(error);
                         }
                     }
@@ -1128,7 +1164,7 @@ impl FilesService {
             }
         }
 
-        if let Some(info) = detect_missing_worktree_with_hint(&git, cwd, resolve_hint)? {
+        if let Some(info) = detect_missing_worktree_with_hint(git, cwd, resolve_hint)? {
             let (branch, missing_branch, candidate_branches) = match info.resolution {
                 MissingBranchResolution::Surviving(branch) => (
                     Some(branch),
@@ -1160,23 +1196,62 @@ impl FilesService {
         Ok(WorktreeCheckout::Plain { missing: true })
     }
 
+    pub(crate) fn linked_main_checkout(&self, dir: &Path) -> Result<Option<PathBuf>> {
+        let git_lookup = self.git_lookup();
+        let dir_owned = dir.to_path_buf();
+        self.path_lookup.run(dir, move |budget| {
+            let op_deadline = std::time::Instant::now() + budget;
+            let Some(git) = git_lookup.find() else {
+                return Ok(None);
+            };
+            let git =
+                git.with_timeout(op_deadline.saturating_duration_since(std::time::Instant::now()));
+            linked_main_checkout_checked(&git, &dir_owned)
+        })
+    }
+
+    fn probe_missing_worktree(
+        &self,
+        cwd: &Path,
+        project_cwd_hint: Option<&Path>,
+    ) -> Result<Option<MissingWorktreeInfo>> {
+        let git_lookup = self.git_lookup();
+        let cwd_owned = cwd.to_path_buf();
+        let hint_owned = project_cwd_hint.map(Path::to_path_buf);
+        self.path_lookup.run(cwd, move |budget| {
+            let op_deadline = std::time::Instant::now() + budget;
+            if is_existing_dir(&cwd_owned) {
+                return Ok(None);
+            }
+            let Some(git) = git_lookup.find() else {
+                return Ok(None);
+            };
+            let git =
+                git.with_timeout(op_deadline.saturating_duration_since(std::time::Instant::now()));
+            detect_missing_worktree(&git, &cwd_owned, hint_owned.as_deref())
+        })
+    }
+
+    pub(crate) fn check_missing_worktree_path(
+        &self,
+        cwd: &Path,
+        project_cwd_hint: Option<&Path>,
+    ) -> Result<bool> {
+        #[cfg(test)]
+        self.run_missing_worktree_hook(cwd);
+        Ok(self
+            .probe_missing_worktree(cwd, project_cwd_hint)?
+            .is_some())
+    }
+
+    #[cfg(test)]
     pub(crate) fn is_missing_worktree_path(
         &self,
         cwd: &Path,
         project_cwd_hint: Option<&Path>,
     ) -> bool {
-        #[cfg(test)]
-        self.run_missing_worktree_hook(cwd);
-        if is_existing_dir(cwd) {
-            return false;
-        }
-        let Some(git) = self.git() else {
-            return false;
-        };
-        detect_missing_worktree(&git, cwd, project_cwd_hint)
-            .ok()
-            .flatten()
-            .is_some()
+        self.check_missing_worktree_path(cwd, project_cwd_hint)
+            .unwrap_or(false)
     }
 
     pub(crate) fn restore_if_missing(
@@ -1184,23 +1259,17 @@ impl FilesService {
         cwd: &Path,
         project_cwd_hint: Option<&Path>,
     ) -> Result<Option<PathBuf>> {
-        if is_existing_dir(cwd) {
-            return Ok(None);
-        }
-        let Some(git) = self.git() else {
-            return Ok(None);
-        };
-        let Some(initial) = detect_missing_worktree(&git, cwd, project_cwd_hint)? else {
+        let Some(initial) = self.probe_missing_worktree(cwd, project_cwd_hint)? else {
             return Ok(None);
         };
 
         let lock = self.repo_lock(&initial.main_checkout);
         let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
 
-        if is_existing_dir(cwd) {
+        let Some(info) = self.probe_missing_worktree(cwd, project_cwd_hint)? else {
             return Ok(None);
-        }
-        let Some(info) = detect_missing_worktree(&git, cwd, project_cwd_hint)? else {
+        };
+        let Some(git) = self.git() else {
             return Ok(None);
         };
 
@@ -1335,35 +1404,48 @@ pub(crate) fn worktree_checkout(
     cwd: &Path,
     project_id: Option<&str>,
 ) -> Result<WorktreeCheckout> {
-    core.files.worktree_checkout_state_with_hint(cwd, || {
-        if let Some(id) = project_id {
-            let conn = core.db.get()?;
-            return Ok(repo::project::get(&conn, id)?.map(|p| PathBuf::from(p.cwd)));
-        }
-        let projects = {
-            let conn = core.db.get()?;
-            repo::project::list(&conn)?
-        };
-        if projects.is_empty() {
-            return Ok(None);
-        }
-        let raw_cwd = cwd.to_string_lossy();
-        if let Some(index) = runner_core::protocol::project::deepest_folder_of(
-            projects.iter().map(|project| project.cwd.as_str()),
-            &raw_cwd,
-            false,
-        ) {
-            return Ok(Some(PathBuf::from(&projects[index].cwd)));
-        }
-        let norm_cwd = normalize_checkout_path(cwd);
-        let norm_cwd_str = norm_cwd.to_string_lossy();
-        Ok(runner_core::protocol::project::deepest_folder_of(
-            projects.iter().map(|project| project.cwd.as_str()),
-            &norm_cwd_str,
-            false,
-        )
-        .map(|index| PathBuf::from(&projects[index].cwd)))
-    })
+    worktree_checkout_with_deadline(core, cwd, project_id, None)
+}
+
+pub(crate) fn worktree_checkout_with_deadline(
+    core: &AppCore,
+    cwd: &Path,
+    project_id: Option<&str>,
+    deadline: Option<std::time::Instant>,
+) -> Result<WorktreeCheckout> {
+    let db = core.db.clone();
+    let project_id = project_id.map(str::to_owned);
+    let cwd_owned = cwd.to_path_buf();
+    core.files
+        .worktree_checkout_state_with_hint(cwd, deadline, move || {
+            if let Some(id) = project_id.as_deref() {
+                let conn = db.get()?;
+                return Ok(repo::project::get(&conn, id)?.map(|p| PathBuf::from(p.cwd)));
+            }
+            let projects = {
+                let conn = db.get()?;
+                repo::project::list(&conn)?
+            };
+            if projects.is_empty() {
+                return Ok(None);
+            }
+            let raw_cwd = cwd_owned.to_string_lossy();
+            if let Some(index) = runner_core::protocol::project::deepest_folder_of(
+                projects.iter().map(|project| project.cwd.as_str()),
+                &raw_cwd,
+                false,
+            ) {
+                return Ok(Some(PathBuf::from(&projects[index].cwd)));
+            }
+            let norm_cwd = normalize_checkout_path(&cwd_owned);
+            let norm_cwd_str = norm_cwd.to_string_lossy();
+            Ok(runner_core::protocol::project::deepest_folder_of(
+                projects.iter().map(|project| project.cwd.as_str()),
+                &norm_cwd_str,
+                false,
+            )
+            .map(|index| PathBuf::from(&projects[index].cwd)))
+        })
 }
 
 pub(crate) fn resolve_worktree_base_dir<'a>(

@@ -222,13 +222,11 @@ fn git_aware_project_membership_and_precedence_across_chat_terminal_and_mission(
         repo::project::create(&conn, "Dedicated", &dedicated_wt.to_string_lossy()).unwrap()
     };
 
-    let git_handle = core.files.git();
-    let conn = core.db.get().unwrap();
     // Containment & sibling non-git behavior.
     assert_eq!(
-        project::resolve_scope_with_git(
-            &conn,
-            git_handle.as_ref(),
+        project::resolve_scope(
+            &core.db,
+            &core.files,
             &ProjectScope::Infer,
             Some(main_repo.to_string_lossy().into_owned()),
         )
@@ -238,9 +236,9 @@ fn git_aware_project_membership_and_precedence_across_chat_terminal_and_mission(
         Some(main_project.id.as_str())
     );
     assert_eq!(
-        project::resolve_scope_with_git(
-            &conn,
-            git_handle.as_ref(),
+        project::resolve_scope(
+            &core.db,
+            &core.files,
             &ProjectScope::Infer,
             Some(sibling.to_string_lossy().into_owned()),
         )
@@ -250,9 +248,9 @@ fn git_aware_project_membership_and_precedence_across_chat_terminal_and_mission(
     );
     // Dedicated registered worktree keeps its own project rather than falling back to Main.
     assert_eq!(
-        project::resolve_scope_with_git(
-            &conn,
-            git_handle.as_ref(),
+        project::resolve_scope(
+            &core.db,
+            &core.files,
             &ProjectScope::Infer,
             Some(dedicated_wt.to_string_lossy().into_owned()),
         )
@@ -263,9 +261,9 @@ fn git_aware_project_membership_and_precedence_across_chat_terminal_and_mission(
     );
     // Root keeps worktree outside projects.
     assert_eq!(
-        project::resolve_scope_with_git(
-            &conn,
-            git_handle.as_ref(),
+        project::resolve_scope(
+            &core.db,
+            &core.files,
             &ProjectScope::Root,
             Some(ext_wt.to_string_lossy().into_owned()),
         )
@@ -273,7 +271,6 @@ fn git_aware_project_membership_and_precedence_across_chat_terminal_and_mission(
         .0,
         None
     );
-    drop(conn);
 
     // Chat in subfolder of an external linked worktree infers Main via git.
     let chat = session::session_start_chat(

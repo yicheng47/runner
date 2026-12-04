@@ -28,7 +28,9 @@ use crate::error::{Error, Result};
 use crate::AppCore;
 
 use collect::*;
+#[cfg(test)]
 pub(crate) use git::worktree_auto_base;
+pub(crate) use git::worktree_auto_base_with_deadline;
 use git::*;
 use parse::*;
 use working::*;
@@ -676,7 +678,7 @@ fn resolve_checkout(core: &AppCore, root: &Path) -> Result<(Git, RepoPaths)> {
         .git()
         .ok_or_else(|| Error::msg("git is not on PATH"))?;
     let repo = git
-        .rev_parse(root)
+        .try_rev_parse(root)?
         .ok_or_else(|| Error::msg(format!("{} is not inside a git checkout", root.display())))?;
     Ok((git, repo))
 }

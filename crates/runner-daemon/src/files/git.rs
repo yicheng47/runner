@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use runner_core::protocol::files::{
     FileStatus, GitStatus, IndexBudget, StatusEntry, WorktreeEntry, WorktreeKind,
@@ -13,6 +14,15 @@ use runner_core::protocol::files::{
 };
 
 use crate::error::{Error, Result};
+use crate::session::process::{
+    run_command_with_stdin_timeout, run_command_with_timeout, run_streaming_with_timeout,
+    BoundedCommandError, BoundedOutput,
+};
+
+/// Default deadline for a standalone `git` command in `files/`. Stays inside
+/// the 10 s local connection slot deadline (`REQUEST_TIMEOUT`) while leaving
+/// ample time for large repositories.
+pub const GIT_COMMAND_DEADLINE: Duration = Duration::from_secs(8);
 
 /// The most of `git status`'s output read before stopping git: paths past the
 /// limits are only counted, as the ignored paths come last.
@@ -22,6 +32,7 @@ const MAX_STATUS_READ_BYTES: usize = 256 * 1024 * 1024;
 pub struct Git {
     exe: PathBuf,
     path_env: String,
+    timeout: Duration,
     /// Set once this git has refused `git worktree list -z`, as gits before
     /// 2.36 do; shared by every `Git` a [`super::FilesService`] hands out.
     pub(super) worktree_list_without_z: Arc<AtomicBool>,
@@ -69,8 +80,23 @@ impl Git {
         Some(Self {
             exe,
             path_env,
+            timeout: GIT_COMMAND_DEADLINE,
             worktree_list_without_z: Default::default(),
         })
+    }
+
+    pub(crate) fn with_timeout(&self, timeout: Duration) -> Self {
+        let mut git = self.clone();
+        git.timeout = timeout;
+        git
+    }
+
+    pub(super) fn timeout_error(&self, dir: &Path, subcommand: &str) -> Error {
+        Error::GitTimeout {
+            subcommand: subcommand.to_owned(),
+            dir: dir.to_path_buf(),
+            timeout_ms: self.timeout.as_millis().min(u64::MAX as u128) as u64,
+        }
     }
 
     pub(super) fn command(&self, dir: &Path) -> Command {
@@ -93,49 +119,80 @@ impl Git {
         command
     }
 
+    pub(super) fn run_command(
+        &self,
+        dir: &Path,
+        subcommand: &str,
+        command: Command,
+    ) -> Result<BoundedOutput> {
+        run_command_with_timeout(command, self.timeout).map_err(|error| match error {
+            BoundedCommandError::Timeout => self.timeout_error(dir, subcommand),
+            other => Error::msg(format!("run git: {other}")),
+        })
+    }
+
+    pub(super) fn run_command_with_stdin(
+        &self,
+        command: Command,
+        stdin_bytes: Vec<u8>,
+    ) -> std::result::Result<BoundedOutput, BoundedCommandError> {
+        run_command_with_stdin_timeout(command, Some(stdin_bytes), self.timeout)
+    }
+
     pub(super) fn run(&self, dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
-        let output = self
-            .command(dir)
-            .args(args)
-            .output()
-            .map_err(|error| Error::msg(format!("run git: {error}")))?;
+        let sub = args.first().copied().unwrap_or_default();
+        let mut command = self.command(dir);
+        command.args(args);
+        let output = self.run_command(dir, sub, command)?;
         if !output.status.success() {
             return Err(Error::msg(format!(
-                "git {}: {}",
-                args.first().copied().unwrap_or_default(),
+                "git {sub}: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
             )));
         }
         Ok(output.stdout)
     }
 
-    /// `None` outside a git checkout.
-    pub fn rev_parse(&self, dir: &Path) -> Option<RepoPaths> {
-        let stdout = self
-            .run(
-                dir,
-                &[
-                    "rev-parse",
-                    "--show-toplevel",
-                    "--absolute-git-dir",
-                    "--show-prefix",
-                    "--git-common-dir",
-                ],
-            )
-            .ok()?;
+    /// `Ok(None)` outside a git checkout; propagates timeout errors.
+    pub fn try_rev_parse(&self, dir: &Path) -> Result<Option<RepoPaths>> {
+        let stdout = match self.run(
+            dir,
+            &[
+                "rev-parse",
+                "--show-toplevel",
+                "--absolute-git-dir",
+                "--show-prefix",
+                "--git-common-dir",
+            ],
+        ) {
+            Ok(stdout) => stdout,
+            Err(error) if error.is_timeout() => return Err(error),
+            Err(_) => return Ok(None),
+        };
         let stdout = String::from_utf8_lossy(&stdout);
         let mut lines = stdout.split('\n');
-        let top = lines.next().filter(|line| !line.is_empty())?;
-        let git_dir = lines.next().filter(|line| !line.is_empty())?;
+        let (Some(top), Some(git_dir)) = (
+            lines.next().filter(|l| !l.is_empty()),
+            lines.next().filter(|l| !l.is_empty()),
+        ) else {
+            return Ok(None);
+        };
         let prefix = lines.next().unwrap_or_default();
         // Relative to `dir` unless it is elsewhere, as in a linked worktree.
-        let common_dir = lines.next().filter(|line| !line.is_empty())?;
-        Some(RepoPaths {
+        let Some(common_dir) = lines.next().filter(|l| !l.is_empty()) else {
+            return Ok(None);
+        };
+        Ok(Some(RepoPaths {
             top: runner_core::app_paths::normalize_checkout_path(Path::new(top)),
             git_dir: PathBuf::from(git_dir),
             common_dir: dir.join(common_dir),
             prefix: prefix.to_owned(),
-        })
+        }))
+    }
+
+    /// `None` outside a git checkout.
+    pub fn rev_parse(&self, dir: &Path) -> Option<RepoPaths> {
+        self.try_rev_parse(dir).ok().flatten()
     }
 
     /// The status of the folder `dir`, which is `prefix` below its checkout's
@@ -145,39 +202,31 @@ impl Git {
     }
 
     fn status_reading(&self, dir: &Path, prefix: &str, limit: usize) -> Result<GitStatus> {
-        let fail = |error: std::io::Error| Error::msg(format!("run git: {error}"));
-        let mut child = self
-            .command(dir)
-            .args([
-                "--no-optional-locks",
-                "status",
-                "--porcelain=v2",
-                "-z",
-                "--untracked-files=all",
-                "--ignored=matching",
-                "--",
-                ".",
-            ])
-            .spawn()
-            .map_err(fail)?;
-        let stdout = child.stdout.take().expect("stdout is piped");
-        let mut stderr = child.stderr.take().expect("stderr is piped");
-        let errors = std::thread::spawn(move || {
-            let mut text = Vec::new();
-            let _ = (&mut stderr).take(64 * 1024).read_to_end(&mut text);
-            String::from_utf8_lossy(&text).trim().to_owned()
-        });
-        let read = read_status(stdout, prefix, StatusBudget::default(), limit);
-        if !matches!(read, Ok((_, false))) {
-            // git is left mid-write, and ends only when told to.
-            let _ = child.kill();
-        }
-        let exit = child.wait().map_err(fail)?;
-        let errors = errors.join().unwrap_or_default();
-        let (mut status, overflowed) = read.map_err(fail)?;
-        if overflowed {
+        let mut command = self.command(dir);
+        command.args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--untracked-files=all",
+            "--ignored=matching",
+            "--",
+            ".",
+        ]);
+        let prefix_owned = prefix.to_owned();
+        let streamed =
+            run_streaming_with_timeout(command, self.timeout, Some(64 * 1024), move |stdout| {
+                read_status(stdout, &prefix_owned, StatusBudget::default(), limit)
+            })
+            .map_err(|error| match error {
+                BoundedCommandError::Timeout => self.timeout_error(dir, "status"),
+                other => Error::msg(format!("run git: {other}")),
+            })?;
+        let mut status = streamed.value;
+        if streamed.stopped_early {
             status.truncated = true;
-        } else if !exit.success() {
+        } else if !streamed.status.success() {
+            let errors = String::from_utf8_lossy(&streamed.stderr).trim().to_owned();
             return Err(Error::msg(format!("git status: {errors}")));
         }
         Ok(status)
@@ -185,11 +234,15 @@ impl Git {
 
     /// Whether `dir` is, or is inside, a folder git ignores, where `ls-files`
     /// lists nothing though the tree shows everything.
+    pub fn try_ignores(&self, dir: &Path) -> Result<bool> {
+        let mut command = self.command(dir);
+        command.args(["check-ignore", "-q", "--", "."]);
+        let output = self.run_command(dir, "check-ignore", command)?;
+        Ok(output.status.success())
+    }
+
     pub fn ignores(&self, dir: &Path) -> bool {
-        self.command(dir)
-            .args(["check-ignore", "-q", "--", "."])
-            .output()
-            .is_ok_and(|output| output.status.success())
+        self.try_ignores(dir).unwrap_or(false)
     }
 
     /// The files under `dir` that git does not ignore, tracked or not,
@@ -197,9 +250,8 @@ impl Git {
     /// Tracked files since deleted, submodules and nested repositories are
     /// not files on disk, so they are left out.
     pub fn files(&self, dir: &Path, budget: &mut IndexBudget) -> Result<(Vec<String>, bool)> {
-        let fail = |error: std::io::Error| Error::msg(format!("run git: {error}"));
-        let mut child = self
-            .command(dir)
+        let mut command = self.command(dir);
+        command
             .args([
                 "ls-files",
                 "-z",
@@ -207,39 +259,40 @@ impl Git {
                 "--others",
                 "--exclude-standard",
             ])
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(fail)?;
-        let stdout = child.stdout.take().expect("stdout is piped");
-        // One more than the budget, so that a record too long to fit ends the
-        // read rather than filling memory.
-        let mut reader = BufReader::new(stdout.take(budget.bytes() as u64 + 1));
-        let mut files = Vec::new();
-        let mut record = Vec::new();
-        let mut truncated = false;
-        let read = loop {
-            record.clear();
-            match reader.read_until(0, &mut record) {
-                Ok(0) => break Ok(()),
-                Ok(_) => {}
-                Err(error) => break Err(error),
+            .stderr(Stdio::null());
+        let dir_owned = dir.to_path_buf();
+        let mut moved_budget = std::mem::take(budget);
+        let streamed = run_streaming_with_timeout(command, self.timeout, None, move |stdout| {
+            // One more than the budget, so that a record too long to fit ends the
+            // read rather than filling memory.
+            let mut reader = BufReader::new(stdout.take(moved_budget.bytes() as u64 + 1));
+            let mut files = Vec::new();
+            let mut record = Vec::new();
+            let mut truncated = false;
+            loop {
+                record.clear();
+                if reader.read_until(0, &mut record)? == 0 {
+                    break;
+                }
+                if record.pop() != Some(0) || !moved_budget.take(&record) {
+                    truncated = true;
+                    break;
+                }
+                if let Some(path) = file_on_disk(&dir_owned, &record) {
+                    files.push(path);
+                }
             }
-            if record.pop() != Some(0) || !budget.take(&record) {
-                truncated = true;
-                break Ok(());
-            }
-            if let Some(path) = file_on_disk(dir, &record) {
-                files.push(path);
-            }
-        };
-        if truncated || read.is_err() {
-            // git is left mid-write, and ends only when told to.
-            let _ = child.kill();
-        }
-        let status = child.wait().map_err(fail)?;
-        read.map_err(fail)?;
-        if !truncated && !status.success() {
-            return Err(Error::msg(format!("git ls-files: {status}")));
+            Ok(((files, moved_budget), truncated))
+        })
+        .map_err(|error| match error {
+            BoundedCommandError::Timeout => self.timeout_error(dir, "ls-files"),
+            other => Error::msg(format!("run git: {other}")),
+        })?;
+        let (mut files, returned_budget) = streamed.value;
+        *budget = returned_budget;
+        let truncated = streamed.stopped_early;
+        if !truncated && !streamed.status.success() {
+            return Err(Error::msg(format!("git ls-files: {}", streamed.status)));
         }
         files.sort_unstable();
         files.dedup();
@@ -265,6 +318,7 @@ impl Git {
         }
         match self.run(dir, &["worktree", "list", "--porcelain", "-z"]) {
             Ok(stdout) => Ok(normalize(parse_worktrees(&stdout, b'\0'))),
+            Err(error) if error.is_timeout() => Err(error),
             Err(error) => {
                 let worktrees = lines(self).map_err(|_| error)?;
                 self.worktree_list_without_z.store(true, Ordering::Relaxed);
@@ -962,5 +1016,872 @@ mod tests {
         assert_eq!(worktrees.len(), 1);
         assert_eq!(worktrees[0].commit, None);
         assert_eq!(worktrees[0].branch.as_deref(), Some("main"));
+    }
+
+    #[cfg(test)]
+    fn wait_for_file(path: &Path, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while !path.exists() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
+    #[cfg(unix)]
+    fn wait_reaped(pid: i32, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            // `kill(pid, 0)` still returns 0 for a zombie, so `ESRCH`
+            // proves the child exited AND was reaped.
+            let res = unsafe { libc::kill(pid, 0) };
+            if res == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hanging_git_child_is_killed_with_tree_and_reaped_at_deadline_1511() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir(&bin_dir).unwrap();
+        let pid_file = dir.path().join("pids.txt");
+        let tmp_pid_file = dir.path().join("pids.tmp");
+        let sep_ready = dir.path().join("sep.ready");
+        let sep_tmp = dir.path().join("sep.tmp");
+        let script_path = bin_dir.join("git");
+        // Spawn both a same-group child and a separate-session/group helper
+        // (`POSIX::setsid`) that keeps stdout/stderr open while the git parent
+        // stays alive at timeout.
+        let script = format!(
+            "#!/bin/sh\nsleep 600 &\nsame_grp=$!\nperl -MPOSIX -e 'POSIX::setsid() > 0 or die $!; open my $f, \">\", $ARGV[0] or die $!; print $f $$; close $f; rename $ARGV[0], $ARGV[1] or die $!; sleep 600;' \"{}\" \"{}\" &\nsep_grp=$!\ntries=0\nwhile [ ! -f \"{}\" ]; do\n  kill -0 \"$sep_grp\" 2>/dev/null || {{ kill \"$same_grp\" 2>/dev/null; exit 1; }}\n  tries=$((tries + 1))\n  [ \"$tries\" -ge 100 ] && {{ kill \"$same_grp\" \"$sep_grp\" 2>/dev/null; exit 1; }}\n  sleep 0.05\ndone\nprintf '%s %s %s\\n' \"$$\" \"$same_grp\" \"$sep_grp\" > \"{}\"\nmv \"{}\" \"{}\"\nwait\n",
+            sep_tmp.display(),
+            sep_ready.display(),
+            sep_ready.display(),
+            tmp_pid_file.display(),
+            tmp_pid_file.display(),
+            pid_file.display(),
+        );
+        std::fs::write(&script_path, script).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let path_env = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let git = Git::find(path_env)
+            .unwrap()
+            .with_timeout(Duration::from_millis(100));
+        let gate = crate::files::PathLookupGate::new(Duration::from_secs(5));
+
+        for mode in ["rev-parse", "status", "ls-files"] {
+            struct DetachedHelperGuard(std::sync::Arc<std::sync::atomic::AtomicI32>);
+            impl Drop for DetachedHelperGuard {
+                fn drop(&mut self) {
+                    let pid = self.0.load(std::sync::atomic::Ordering::Acquire);
+                    if pid > 1 {
+                        let _ = crate::session::process::kill_process(pid);
+                        let _ = crate::session::process::wait_for_process_exit_until(
+                            pid,
+                            Instant::now() + Duration::from_secs(5),
+                        );
+                    }
+                }
+            }
+
+            let _ = std::fs::remove_file(&pid_file);
+            let _ = std::fs::remove_file(&tmp_pid_file);
+            let _ = std::fs::remove_file(&sep_ready);
+            let _ = std::fs::remove_file(&sep_tmp);
+            let ready = pid_file.clone();
+            let sep_pgid_diff = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let sep_pgid_flag = sep_pgid_diff.clone();
+            let detached_pid_slot = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
+            let detached_guard = DetachedHelperGuard(detached_pid_slot.clone());
+            crate::session::process::bounded::test_hooks::on_next_before_deadline(
+                dir.path(),
+                move |parent_pid| {
+                    assert!(
+                        wait_for_file(&ready, Duration::from_secs(10)),
+                        "{mode}: fake git did not reach ready state before deadline"
+                    );
+                    let raw = std::fs::read_to_string(&ready).unwrap();
+                    let sep_pid: i32 = raw.split_whitespace().nth(2).unwrap().parse().unwrap();
+                    detached_pid_slot.store(sep_pid, std::sync::atomic::Ordering::Release);
+                    let sep_pgid = unsafe { libc::getpgid(sep_pid) };
+                    if sep_pgid > 0 && sep_pgid != parent_pid as i32 {
+                        sep_pgid_flag.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                },
+            );
+            let git_run = git.clone();
+            let dir_run = dir.path().to_path_buf();
+            let err = gate
+                .run(dir.path(), move |_| match mode {
+                    "rev-parse" => git_run.try_rev_parse(&dir_run).map(|_| ()),
+                    "status" => git_run.status(&dir_run, "").map(|_| ()),
+                    "ls-files" => git_run
+                        .files(&dir_run, &mut IndexBudget::default())
+                        .map(|_| ()),
+                    _ => unreachable!(),
+                })
+                .unwrap_err();
+            assert!(err.is_timeout(), "{mode}: {err}");
+            assert!(
+                err.to_string().contains(&dir.path().display().to_string()),
+                "{mode}: {err}"
+            );
+            assert!(
+                sep_pgid_diff.load(std::sync::atomic::Ordering::Acquire),
+                "{mode}: separate-group helper did not move to its own process group before timeout"
+            );
+
+            let raw = std::fs::read_to_string(&pid_file)
+                .unwrap_or_else(|e| panic!("{mode}: fake git did not record pids: {e}"));
+            let mut parts = raw.split_whitespace();
+            let child_pid: i32 = parts.next().expect("child pid").parse().unwrap();
+            let grandchild_pid: i32 = parts.next().expect("grandchild pid").parse().unwrap();
+            let separate_group_pid: i32 =
+                parts.next().expect("separate-group pid").parse().unwrap();
+
+            assert!(
+                wait_reaped(child_pid, Duration::from_secs(5)),
+                "{mode}: git child {child_pid} was not killed and reaped"
+            );
+            assert!(
+                crate::session::process::wait_for_process_exit_until(
+                    grandchild_pid,
+                    Instant::now() + Duration::from_secs(5),
+                ),
+                "{mode}: git grandchild {grandchild_pid} survived timeout"
+            );
+            // PathHold must release and the path must recover once the root is
+            // reaped, even while the detached `setsid` helper still lives and
+            // holds the inherited stdout/stderr pipes open.
+            assert!(
+                gate.wait_until_clear(dir.path(), Duration::from_secs(5)),
+                "{mode}: path hold did not clear while detached helper still held stdout/stderr"
+            );
+            assert_eq!(
+                gate.run(dir.path(), |_| Ok("recovered")).unwrap(),
+                "recovered"
+            );
+            assert_eq!(
+                unsafe { libc::kill(separate_group_pid, 0) },
+                0,
+                "{mode}: detached setsid helper {separate_group_pid} should remain alive across group kill and path recovery"
+            );
+            drop(detached_guard);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_readiness_hook_cleans_up_spawned_tree_1511() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir(&bin_dir).unwrap();
+        let pid_file = dir.path().join("pids.txt");
+        let tmp_pid_file = dir.path().join("pids.tmp");
+        let script_path = bin_dir.join("git");
+        let script = format!(
+            "#!/bin/sh\nsleep 600 &\nsame_grp=$!\nprintf '%s %s\\n' \"$$\" \"$same_grp\" > \"{}\"\nmv \"{}\" \"{}\"\nwait\n",
+            tmp_pid_file.display(),
+            tmp_pid_file.display(),
+            pid_file.display(),
+        );
+        std::fs::write(&script_path, script).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let path_env = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let git = Git::find(path_env)
+            .unwrap()
+            .with_timeout(Duration::from_secs(5));
+        let gate = crate::files::PathLookupGate::new(Duration::from_secs(5));
+        let ready = pid_file.clone();
+        crate::session::process::bounded::test_hooks::on_next_before_deadline(
+            dir.path(),
+            move |_| {
+                assert!(
+                    wait_for_file(&ready, Duration::from_secs(10)),
+                    "fake git did not record pids"
+                );
+                panic!("simulated readiness hook failure");
+            },
+        );
+
+        let dir_owned = dir.path().to_path_buf();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            gate.run(dir.path(), move |_| git.try_rev_parse(&dir_owned))
+        }));
+        assert!(
+            res.is_err() || matches!(res, Ok(Err(_))),
+            "readiness panic must fail the lookup"
+        );
+
+        let raw = std::fs::read_to_string(&pid_file).expect("pids were recorded before panic");
+        let mut parts = raw.split_whitespace();
+        let child_pid: i32 = parts.next().unwrap().parse().unwrap();
+        let same_grp_pid: i32 = parts.next().unwrap().parse().unwrap();
+
+        assert!(
+            wait_reaped(child_pid, Duration::from_secs(5)),
+            "readiness failure must kill and reap git child {child_pid}"
+        );
+        assert!(
+            crate::session::process::wait_for_process_exit_until(
+                same_grp_pid,
+                Instant::now() + Duration::from_secs(5),
+            ),
+            "readiness failure must kill same-group child {same_grp_pid}"
+        );
+        assert!(
+            gate.wait_until_clear(dir.path(), Duration::from_secs(5)),
+            "path hold must clear after failed readiness cleanup"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hanging_git_child_is_killed_with_tree_and_reaped_at_deadline_1511() {
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir(&bin_dir).unwrap();
+        let pid_file = dir.path().join("pids.txt");
+        let tmp_pid_file = dir.path().join("pids.tmp");
+        let script_path = bin_dir.join("git.cmd");
+        let script = format!(
+            "@echo off\r\npowershell -NoProfile -NonInteractive -Command \"$child = Start-Process -FilePath $env:ComSpec -ArgumentList '/d /c ping -n 60 127.0.0.1 >nul' -NoNewWindow -PassThru; Set-Content -Path '{}' -Value ($PID.ToString() + ' ' + $child.Id); Move-Item -Force '{}' '{}'; $child.WaitForExit()\"\r\n",
+            tmp_pid_file.display(),
+            tmp_pid_file.display(),
+            pid_file.display()
+        );
+        std::fs::write(&script_path, script).unwrap();
+
+        let path_env = format!(
+            "{};{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let git = Git::find(path_env)
+            .unwrap()
+            .with_timeout(Duration::from_millis(150));
+
+        let ready = pid_file.clone();
+        crate::session::process::bounded::test_hooks::on_next_before_deadline(
+            dir.path(),
+            move |_| {
+                assert!(
+                    wait_for_file(&ready, Duration::from_secs(20)),
+                    "fake git did not record child and grandchild PIDs before deadline"
+                );
+            },
+        );
+        let err = git.try_rev_parse(dir.path()).unwrap_err();
+        assert!(err.is_timeout(), "{err}");
+        let raw = std::fs::read_to_string(&pid_file).expect("pid file must exist");
+        let pids: Vec<i32> = raw
+            .split_whitespace()
+            .map(|p| p.parse::<i32>().expect("numeric pid"))
+            .collect();
+        assert_eq!(pids.len(), 2, "expected parent and grandchild pids: {raw}");
+        for pid in pids {
+            assert!(
+                crate::session::process::wait_for_process_exit_until(
+                    pid,
+                    Instant::now() + Duration::from_secs(5),
+                ),
+                "git process tree member {pid} survived timeout"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delayed_reaper_retains_path_hold_until_cleanup_finishes_1511() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir(&bin_dir).unwrap();
+        let script_path = bin_dir.join("git");
+        std::fs::write(&script_path, "#!/bin/sh\nexec sleep 600\n").unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let path_env = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let git = Git::find(path_env)
+            .unwrap()
+            .with_timeout(Duration::from_millis(80));
+        let gate = crate::files::PathLookupGate::new(Duration::from_secs(5));
+        let (reap_entered, reap_release) =
+            crate::session::process::bounded::test_hooks::hold_next_reap(dir.path());
+
+        let git_probe = git.clone();
+        let dir_owned = dir.path().to_path_buf();
+        let err1 = gate
+            .run(dir.path(), move |_| git_probe.try_rev_parse(&dir_owned))
+            .expect_err("timed out git must return error");
+        assert!(err1.is_timeout(), "{err1}");
+        reap_entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("background reaper entered while holding path entry");
+
+        // Immediate retry MUST fast-fail without spawning a new thread/child while
+        // the detached reaper is still holding cleanup.
+        let spawns_before = gate.spawn_count();
+        let started = Instant::now();
+        let err2 = gate
+            .run(dir.path(), |_| Ok("should-not-run"))
+            .expect_err("retry during delayed cleanup must fast-fail");
+        assert!(err2.is_path_unavailable(), "{err2}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            gate.spawn_count(),
+            spawns_before,
+            "retry during delayed cleanup must not spawn new work"
+        );
+
+        reap_release.send(()).unwrap();
+        assert!(gate.wait_until_clear(dir.path(), Duration::from_secs(5)));
+        assert_eq!(
+            gate.run(dir.path(), |_| Ok("recovered")).unwrap(),
+            "recovered"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn successful_command_leaves_detached_background_helper_alive_1511() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("helper.pid");
+        let script_path = dir.path().join("ok-with-helper.sh");
+        let script = format!(
+            "#!/bin/sh\nsleep 60 </dev/null >/dev/null 2>&1 &\nprintf '%s' \"$!\" > \"{}\"\nprintf 'ok'\n",
+            pid_file.display()
+        );
+        std::fs::write(&script_path, script).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let mut cmd = Command::new(&script_path);
+        cmd.current_dir(dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        crate::session::process::prepare_headless_fork(&mut cmd);
+        let out = run_command_with_timeout(cmd, Duration::from_secs(5)).unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"ok");
+
+        let helper_pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let alive = unsafe { libc::kill(helper_pid, 0) } == 0;
+        let _ = crate::session::process::kill_process(helper_pid);
+        assert!(
+            alive,
+            "ordinary successful command must not kill detached background helpers"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_spawn_worker_skips_os_spawn_and_releases_path_hold_1511() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir(&bin_dir).unwrap();
+        let marker = dir.path().join("os-spawn-ran.marker");
+        let script_path = bin_dir.join("git");
+        let script = format!(
+            "#!/bin/sh\nprintf 'ran' > \"{}\"\nexec sleep 600\n",
+            marker.display()
+        );
+        std::fs::write(&script_path, script).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let path_env = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let git = Git::find(path_env)
+            .unwrap()
+            .with_timeout(Duration::from_millis(80));
+        let gate = crate::files::PathLookupGate::new(Duration::from_secs(5));
+        let (spawn_entered, spawn_release) =
+            crate::session::process::bounded::test_hooks::hold_next_spawn(dir.path());
+
+        let git_probe = git.clone();
+        let dir_owned = dir.path().to_path_buf();
+        let started = Instant::now();
+        let err = gate
+            .run(dir.path(), move |_| git_probe.try_rev_parse(&dir_owned))
+            .expect_err("delayed spawn worker must time out at command deadline");
+        assert!(err.is_timeout(), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        spawn_entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("spawn worker reached pre-spawn hold");
+
+        let spawns_before = gate.spawn_count();
+        let retry = gate
+            .run(dir.path(), |_| Ok("should-not-run"))
+            .expect_err("retry while delayed spawn worker is held must fast-fail");
+        assert!(retry.is_path_unavailable(), "{retry}");
+        assert_eq!(gate.spawn_count(), spawns_before);
+
+        // Once released after cancellation, the worker must skip OS spawn and
+        // drop its PathHold so the path clears immediately.
+        spawn_release.send(()).unwrap();
+        assert!(gate.wait_until_clear(dir.path(), Duration::from_secs(5)));
+        assert!(
+            !marker.exists(),
+            "cancelled spawn worker must not launch OS process"
+        );
+        assert_eq!(
+            gate.run(dir.path(), |_| Ok("recovered")).unwrap(),
+            "recovered"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_progress_spawn_killed_and_reaped_while_retaining_path_hold_1511() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir(&bin_dir).unwrap();
+        let pid_file = dir.path().join("late-child.pid");
+        let tmp_pid_file = dir.path().join("late-child.pid.tmp");
+        let script_path = bin_dir.join("git");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s' \"$$\" > \"{}\"\nmv \"{}\" \"{}\"\nexec sleep 600\n",
+            tmp_pid_file.display(),
+            tmp_pid_file.display(),
+            pid_file.display()
+        );
+        std::fs::write(&script_path, script).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let path_env = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let git = Git::find(path_env)
+            .unwrap()
+            .with_timeout(Duration::from_millis(80));
+        let gate = crate::files::PathLookupGate::new(Duration::from_secs(5));
+        let (in_progress_entered, in_progress_release) =
+            crate::session::process::bounded::test_hooks::hold_next_in_progress_spawn(dir.path());
+        let (reap_entered, reap_release) =
+            crate::session::process::bounded::test_hooks::hold_next_reap(dir.path());
+
+        let git_probe = git.clone();
+        let dir_owned = dir.path().to_path_buf();
+        let started = Instant::now();
+        let err = gate
+            .run(dir.path(), move |_| git_probe.try_rev_parse(&dir_owned))
+            .expect_err("in-progress spawn past deadline must time out");
+        assert!(err.is_timeout(), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        in_progress_entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("OS spawn finished and entered post-spawn hold");
+        assert!(
+            wait_for_file(&pid_file, Duration::from_secs(5)),
+            "in-progress child should have launched and recorded its PID"
+        );
+        let child_pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+
+        // Release in-progress spawn: worker must terminate and reap the late
+        // child while keeping PathHold until `child.wait()` completes.
+        in_progress_release.send(()).unwrap();
+        reap_entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("late-spawned child entered cleanup reaper");
+        let spawns_before = gate.spawn_count();
+        let retry_during_reap = gate
+            .run(dir.path(), |_| Ok("should-not-run"))
+            .expect_err("retry during late-spawn cleanup must still fast-fail");
+        assert!(
+            retry_during_reap.is_path_unavailable(),
+            "{retry_during_reap}"
+        );
+        assert_eq!(gate.spawn_count(), spawns_before);
+
+        reap_release.send(()).unwrap();
+        assert!(
+            wait_reaped(child_pid, Duration::from_secs(5)),
+            "late-spawned child {child_pid} must be killed and reaped"
+        );
+        assert!(gate.wait_until_clear(dir.path(), Duration::from_secs(5)));
+        assert_eq!(
+            gate.run(dir.path(), |_| Ok("recovered")).unwrap(),
+            "recovered"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reaper_spawn_failure_reaps_inline_and_retains_path_hold_until_done_1511() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir(&bin_dir).unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let tmp_pid_file = dir.path().join("child.pid.tmp");
+        let script_path = bin_dir.join("git");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s' \"$$\" > \"{}\"\nmv \"{}\" \"{}\"\nexec sleep 600\n",
+            tmp_pid_file.display(),
+            tmp_pid_file.display(),
+            pid_file.display()
+        );
+        std::fs::write(&script_path, script).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let path_env = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let git = Git::find(path_env)
+            .unwrap()
+            .with_timeout(Duration::from_millis(80));
+        let gate = crate::files::PathLookupGate::new(Duration::from_secs(5));
+        let ready = pid_file.clone();
+        crate::session::process::bounded::test_hooks::on_next_before_deadline(
+            dir.path(),
+            move |_| {
+                assert!(
+                    wait_for_file(&ready, Duration::from_secs(5)),
+                    "fake git did not record pid"
+                );
+            },
+        );
+        crate::session::process::bounded::test_hooks::fail_next_reaper_spawn(dir.path());
+        let (reap_entered, reap_release) =
+            crate::session::process::bounded::test_hooks::hold_next_reap(dir.path());
+
+        let gate_worker = gate.clone();
+        let dir_owned = dir.path().to_path_buf();
+        let caller = std::thread::spawn(move || {
+            let dir_inner = dir_owned.clone();
+            gate_worker.run(&dir_owned, move |_| git.try_rev_parse(&dir_inner))
+        });
+
+        // Inline cleanup starts while the path is marked stuck and retains PathHold.
+        reap_entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("inline cleanup must run when reaper thread spawn fails");
+        let spawns_before = gate.spawn_count();
+        let retry = gate
+            .run(dir.path(), |_| Ok("should-not-run"))
+            .expect_err("retry during inline cleanup must fast-fail");
+        assert!(retry.is_path_unavailable(), "{retry}");
+        assert_eq!(gate.spawn_count(), spawns_before);
+
+        reap_release.send(()).unwrap();
+        let err = caller
+            .join()
+            .unwrap()
+            .expect_err("timed-out git must return error");
+        assert!(err.is_timeout(), "{err}");
+        let child_pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            wait_reaped(child_pid, Duration::from_secs(5)),
+            "inline cleanup must kill and reap child {child_pid}"
+        );
+        assert!(gate.wait_until_clear(dir.path(), Duration::from_secs(5)));
+        assert_eq!(
+            gate.run(dir.path(), |_| Ok("recovered")).unwrap(),
+            "recovered"
+        );
+    }
+
+    #[cfg(windows)]
+    #[allow(clippy::zombie_processes)]
+    #[test]
+    fn windows_helper_spawner_probe() {
+        if std::env::var_os("RUNNER_TEST_WINDOWS_HELPER_PROBE").is_none() {
+            return;
+        }
+        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+
+        // Clear `HANDLE_FLAG_INHERIT` on the probe's stdout/stderr pipe handles
+        // before spawning `ping.exe`: Rust's `Command::spawn` inherits handles
+        // without `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, so leaving these flags
+        // set would copy the pipe writers into `ping.exe` and block EOF after
+        // the probe exits.
+        for handle in [
+            std::io::stdout().as_raw_handle(),
+            std::io::stderr().as_raw_handle(),
+        ] {
+            let ok = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+            assert_ne!(
+                ok,
+                0,
+                "SetHandleInformation failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+
+        let pid_tmp = std::env::var_os("RUNNER_TEST_HELPER_PID_TMP").unwrap();
+        let pid_file = std::env::var_os("RUNNER_TEST_HELPER_PID_FILE").unwrap();
+        let go_file = PathBuf::from(std::env::var_os("RUNNER_TEST_HELPER_GO_FILE").unwrap());
+        let mut child = Command::new("ping.exe")
+            .args(["-n", "60", "127.0.0.1"])
+            .current_dir(std::env::temp_dir())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        std::fs::write(&pid_tmp, child.id().to_string()).unwrap();
+        std::fs::rename(&pid_tmp, &pid_file).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !go_file.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !go_file.exists() {
+            let _ = child.kill();
+            let _ = child.wait();
+            std::process::exit(1);
+        }
+        println!("runner-helper-ok");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn successful_command_preserves_helper_while_cleanup_terminates_it_1511() {
+        let dir = tempfile::tempdir().unwrap();
+        let run_helper_probe =
+            |name: &'static str, cleanup: bool| -> crate::session::process::RetainedProcessHandle {
+                let pid_file = dir.path().join(format!("{name}.pid"));
+                let pid_tmp = dir.path().join(format!("{name}.pid.tmp"));
+                let go_file = dir.path().join(format!("{name}.go"));
+
+                let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+                let pid_watch = pid_file.clone();
+                let go_signal = go_file.clone();
+                crate::session::process::bounded::test_hooks::on_next_before_deadline(
+                    dir.path(),
+                    move |_| {
+                        assert!(
+                            wait_for_file(&pid_watch, Duration::from_secs(15)),
+                            "{name}: helper did not publish its PID"
+                        );
+                        let pid: u32 = std::fs::read_to_string(&pid_watch)
+                            .unwrap()
+                            .trim()
+                            .parse()
+                            .unwrap();
+                        let handle = crate::session::process::RetainedProcessHandle::open(pid)
+                            .expect("helper handle must open while process is still alive");
+                        let _ = handle_tx.send(handle);
+                        std::fs::write(&go_signal, "go").unwrap();
+                    },
+                );
+
+                let mut cmd = Command::new(std::env::current_exe().unwrap());
+                cmd.args([
+                    "--exact",
+                    "files::git::tests::windows_helper_spawner_probe",
+                    "--nocapture",
+                ])
+                .env("RUNNER_TEST_WINDOWS_HELPER_PROBE", "1")
+                .env("RUNNER_TEST_HELPER_PID_TMP", &pid_tmp)
+                .env("RUNNER_TEST_HELPER_PID_FILE", &pid_file)
+                .env("RUNNER_TEST_HELPER_GO_FILE", &go_file)
+                .current_dir(dir.path())
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+                let out = if cleanup {
+                    crate::session::process::bounded::run_command_with_timeout_cleanup(
+                        cmd,
+                        Duration::from_secs(15),
+                    )
+                    .unwrap()
+                } else {
+                    run_command_with_timeout(cmd, Duration::from_secs(15)).unwrap()
+                };
+                assert!(out.status.success());
+                assert!(
+                    String::from_utf8_lossy(&out.stdout).contains("runner-helper-ok"),
+                    "stdout: {}",
+                    String::from_utf8_lossy(&out.stdout)
+                );
+                handle_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("retained helper handle must arrive")
+            };
+
+        // 1. Ordinary Git mode (`kill_tree_on_exit = false`): helper survives,
+        //    then is cleaned up through the retained handle.
+        let kept_handle = run_helper_probe("keep-helper", false);
+        let kept_exited = kept_handle
+            .wait_exit(Duration::from_millis(200))
+            .expect("wait on retained helper handle");
+        let _ = kept_handle.terminate();
+        let _ = kept_handle.wait_exit(Duration::from_secs(5));
+        assert!(
+            !kept_exited,
+            "ordinary successful command must preserve detached background helper on Windows"
+        );
+
+        // 2. Cleanup mode (`kill_tree_on_exit = true`): helper exits on parent
+        //    completion, verified directly on the retained handle without
+        //    reopening or signaling a dead PID.
+        let killed_handle = run_helper_probe("kill-helper", true);
+        let exited = killed_handle
+            .wait_exit(Duration::from_secs(5))
+            .expect("wait on retained cleanup helper handle");
+        if !exited {
+            let _ = killed_handle.terminate();
+            let _ = killed_handle.wait_exit(Duration::from_secs(5));
+        }
+        assert!(
+            exited,
+            "cleanup-mode command must terminate detached background helper on Windows"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_readiness_hook_cleans_up_spawned_tree_1511() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("fail-ready.pid");
+        let pid_tmp = dir.path().join("fail-ready.pid.tmp");
+        let go_file = dir.path().join("fail-ready.go");
+        let out_file = dir.path().join("fail-ready.out");
+        let err_file = dir.path().join("fail-ready.err");
+        let script_path = dir.path().join("fail-ready.ps1");
+        let script = format!(
+            "$child = Start-Process -FilePath ping.exe -ArgumentList '-n','60','127.0.0.1' -RedirectStandardOutput '{}' -RedirectStandardError '{}' -NoNewWindow -PassThru\r\nSet-Content -Path '{}' -Value $child.Id\r\nMove-Item -Force '{}' '{}'\r\n$tries = 0\r\nwhile (-not (Test-Path '{}') -and $tries -lt 500) {{ Start-Sleep -Milliseconds 10; $tries++ }}\r\nif (-not (Test-Path '{}')) {{ Stop-Process -Id $child.Id -Force -ErrorAction SilentlyContinue; exit 1 }}\r\n",
+            out_file.display(),
+            err_file.display(),
+            pid_tmp.display(),
+            pid_tmp.display(),
+            pid_file.display(),
+            go_file.display(),
+            go_file.display()
+        );
+        std::fs::write(&script_path, script).unwrap();
+
+        let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+        let pid_watch = pid_file.clone();
+        crate::session::process::bounded::test_hooks::on_next_before_deadline(
+            dir.path(),
+            move |_| {
+                assert!(
+                    wait_for_file(&pid_watch, Duration::from_secs(15)),
+                    "helper did not publish its PID"
+                );
+                let pid: u32 = std::fs::read_to_string(&pid_watch)
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                let handle = crate::session::process::RetainedProcessHandle::open(pid)
+                    .expect("helper handle must open while alive");
+                let _ = handle_tx.send(handle);
+                panic!("simulated readiness hook failure");
+            },
+        );
+
+        let mut cmd = Command::new("powershell");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(&script_path)
+        .current_dir(dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            run_command_with_timeout(cmd, Duration::from_secs(15))
+        }));
+        assert!(res.is_err(), "readiness panic must surface");
+
+        let handle = handle_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("retained helper handle must arrive before panic");
+        let exited = handle
+            .wait_exit(Duration::from_secs(5))
+            .expect("wait on retained handle");
+        if !exited {
+            let _ = handle.terminate();
+            let _ = handle.wait_exit(Duration::from_secs(5));
+        }
+        assert!(
+            exited,
+            "readiness panic cleanup must terminate Job Object helper without leaving a process behind"
+        );
     }
 }

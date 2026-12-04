@@ -61,21 +61,23 @@ pub(crate) fn test_core_in_with_runtime(
         crate::shell_path::DiscoveryState::startup(None, None),
     ));
     let events = EventChannel::new();
+    let files = Arc::new(crate::files::FilesService::new(
+        Arc::new(std::sync::RwLock::new(LoginShellEnv::default())),
+        events.clone(),
+    ));
     let sessions = SessionManager::new(
         Arc::clone(&runtime_shell_env),
         Arc::clone(&runtime_discovery),
         runtime,
     );
     sessions.set_runtime_events(events.clone());
+    sessions.set_path_lookup(files.path_lookup());
     AppCore {
         remote: Default::default(),
         db: Arc::new(db::open_in_memory().unwrap()),
         app_data_dir,
         sessions,
-        files: Arc::new(crate::files::FilesService::new(
-            Arc::new(std::sync::RwLock::new(LoginShellEnv::default())),
-            events.clone(),
-        )),
+        files,
         runtime_shell_env,
         runtime_discovery,
         usage: Arc::new(crate::usage::UsageService::default()),

@@ -623,6 +623,8 @@ pub struct Adapter {
     overview_hash: Option<u64>,
     pending_overview: Option<PendingOverview>,
     watched_roots: BTreeSet<PathBuf>,
+    watch_desired: Option<BTreeSet<PathBuf>>,
+    watch_work: Option<tokio::task::JoinHandle<Vec<PathBuf>>>,
     status_work: Option<tokio::task::JoinHandle<core::Result<BTreeMap<String, SessionStatus>>>>,
     status_dirty: bool,
     status_revision: u64,
@@ -685,6 +687,8 @@ impl Adapter {
             overview_hash: None,
             pending_overview: None,
             watched_roots: BTreeSet::new(),
+            watch_desired: None,
+            watch_work: None,
             status_work: None,
             status_dirty: false,
             status_revision: 0,
@@ -825,25 +829,10 @@ impl Adapter {
         if self.overview_work.is_none() {
             let core = self.core.clone();
             let status_epoch = self.status_epoch.clone();
-            let prev_watched = self.watched_roots.clone();
-            let channel = self.channel;
-            let lease = self.lease.clone();
             self.overview_work = Some(tokio::task::spawn_blocking(move || {
-                let _lease = lease;
                 let status_revision = status_epoch.load(Ordering::Acquire);
                 let overview = core.overview()?;
                 let watched_roots = overview_watch_roots(&overview);
-                let to_watch = watched_roots
-                    .difference(&prev_watched)
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let to_unwatch = prev_watched
-                    .difference(&watched_roots)
-                    .cloned()
-                    .collect::<Vec<_>>();
-                if !to_watch.is_empty() || !to_unwatch.is_empty() {
-                    core.sync_overview_watches(channel, to_watch, to_unwatch);
-                }
                 let statuses = core.statuses()?;
                 Ok(OverviewSnapshot {
                     overview,
@@ -853,6 +842,46 @@ impl Adapter {
                 })
             }));
         }
+    }
+    fn queue_overview_watches(&mut self, desired: BTreeSet<PathBuf>) {
+        self.watch_desired = Some(desired);
+        self.start_watch_sync();
+    }
+    fn start_watch_sync(&mut self) {
+        if self.watch_work.is_some() {
+            return;
+        }
+        let Some(desired) = self.watch_desired.take() else {
+            return;
+        };
+        let to_watch = desired
+            .difference(&self.watched_roots)
+            .cloned()
+            .collect::<Vec<_>>();
+        let to_unwatch = self
+            .watched_roots
+            .difference(&desired)
+            .cloned()
+            .collect::<Vec<_>>();
+        if to_watch.is_empty() && to_unwatch.is_empty() {
+            return;
+        }
+        self.watched_roots = desired;
+        let core = self.core.clone();
+        let channel = self.channel;
+        let lease = self.lease.clone();
+        self.watch_work = Some(tokio::task::spawn_blocking(move || {
+            let _lease = lease;
+            core.sync_overview_watches(channel, to_watch, to_unwatch)
+        }));
+    }
+    #[cfg(test)]
+    pub(crate) fn is_overview_idle(&mut self) -> bool {
+        let _ = self.drain_events();
+        self.overview_work.is_none()
+            && self.overview_due.is_none()
+            && self.watch_work.is_none()
+            && self.watch_desired.is_none()
     }
     fn start_statuses(&mut self) {
         if self.status_work.is_none() && self.status_dirty {
@@ -1776,7 +1805,7 @@ impl Adapter {
                 let broadcast = std::mem::take(&mut self.overview_broadcast);
                 match result.unwrap_or(Err(Failure(ErrorCode::Failed, "The host worker failed.", None))) {
                     Ok(OverviewSnapshot { overview, statuses, status_revision, watched_roots }) => {
-                        self.watched_roots = watched_roots;
+                        self.queue_overview_watches(watched_roots);
                         self.drain_events()?;
                         if self.status_revision == status_revision {
                             self.status_changes(statuses)?;
@@ -1815,6 +1844,15 @@ impl Adapter {
                     self.overview_waiters = std::mem::take(&mut self.overview_next);
                     self.start_overview();
                 }
+            }
+            result = async { match &mut self.watch_work { Some(work) => work.await, None => std::future::pending().await } } => {
+                self.watch_work = None;
+                if let Ok(failed) = result {
+                    for root in failed {
+                        self.watched_roots.remove(&root);
+                    }
+                }
+                self.start_watch_sync();
             }
             result = async { match &mut self.status_work { Some(work) => work.await, None => std::future::pending().await } } => {
                 self.finish_status_work(result)?;

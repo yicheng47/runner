@@ -336,13 +336,15 @@ impl SessionManager {
         // slots before probing runtime transcripts so missing-dir errors are
         // never masked by missing-conversation errors.
         if !shell {
-            if let Some(missing_cwd) = resolved_cwd_for_check
+            if let Some(cwd) = resolved_cwd_for_check
                 .as_deref()
-                .filter(|cwd| !cwd.is_empty() && !Path::new(cwd).is_dir())
+                .filter(|cwd| !cwd.is_empty())
             {
-                return Err(Error::msg(format!(
-                    "working directory does not exist: {missing_cwd}"
-                )));
+                if !self.check_working_dir(Path::new(cwd))? {
+                    return Err(Error::msg(format!(
+                        "working directory does not exist: {cwd}"
+                    )));
+                }
             }
         }
         let adapter = crate::runtimes::for_key(&role.runtime);
@@ -472,11 +474,28 @@ impl SessionManager {
                 None => None,
             };
             let home = runner_core::app_paths::home_dir();
-            let (cwd, notice) = resolve_shell_resume_cwd(
-                snap.cwd.as_deref(),
-                project_cwd.as_deref(),
-                home.as_deref(),
-            )?;
+            let target = [snap.cwd.as_deref(), project_cwd.as_deref()]
+                .into_iter()
+                .flatten()
+                .map(str::trim)
+                .find(|cwd| !cwd.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| home.clone());
+            let (recorded, project, home_owned) = (snap.cwd.clone(), project_cwd.clone(), home);
+            let (cwd, notice) = match target {
+                Some(target) => self.path_lookup().run(&target, move |_| {
+                    resolve_shell_resume_cwd(
+                        recorded.as_deref(),
+                        project.as_deref(),
+                        home_owned.as_deref(),
+                    )
+                })?,
+                None => resolve_shell_resume_cwd(
+                    recorded.as_deref(),
+                    project.as_deref(),
+                    home_owned.as_deref(),
+                )?,
+            };
             (Some(cwd), notice)
         } else {
             (resolved_cwd_for_check, None)
@@ -631,19 +650,21 @@ impl SessionManager {
         // HOME volume never blocks shutdown or leaves a phantom `running` row.
         #[cfg(test)]
         self.run_resume_trust_hook(session_id);
-        self.seed_runtime_project_trust(
+        let starts_trusted = match self.seed_runtime_project_trust(
             session_id,
             &role.runtime,
             spec.cwd.as_deref(),
             role.env.get("COPILOT_HOME").map(String::as_str),
             crate::runtimes::claude_code::spawned_config_dir(&spec.env),
+            Some(&spec.args),
             &spec.env,
-        );
-        let starts_trusted = crate::runtimes::for_key(&role.runtime).starts_trusted(
-            spec.cwd.as_deref(),
-            &spec.args,
-            &spec.env,
-        );
+        ) {
+            Ok(trusted) => trusted,
+            Err(error) => {
+                crate::session::system_prompt::remove(app_data_dir, session_id);
+                return Err(error);
+            }
+        };
         let capture_root =
             match crate::runtimes::for_key(&role.runtime).key_capture_for_spawn(&spec) {
                 crate::runtimes::KeyCapture::RolloutScan { sessions_root } => sessions_root,

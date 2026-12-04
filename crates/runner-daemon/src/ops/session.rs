@@ -1380,12 +1380,13 @@ pub(crate) fn session_resume_on_launch_with_permit(
                 None
             }
         };
-        let missing_worktree_cwd = worktree_check.and_then(|(cwd, project_cwd)| {
-            state
+        let missing_worktree_cwd = match worktree_check {
+            Some((cwd, project_cwd)) => state
                 .files
-                .is_missing_worktree_path(std::path::Path::new(&cwd), project_cwd.as_deref())
-                .then_some(cwd)
-        });
+                .check_missing_worktree_path(std::path::Path::new(&cwd), project_cwd.as_deref())?
+                .then_some(cwd),
+            None => None,
+        };
         if state.sessions.is_shutting_down() {
             return Err(Error::msg("runnerd is stopping"));
         }
@@ -1461,7 +1462,7 @@ pub(crate) fn resolve_direct_start_in(
         ProjectScope::Project(_) => cwd,
         ProjectScope::Infer | ProjectScope::Root => cwd.or_else(|| role.working_dir.clone()),
     };
-    let (project_id, cwd) = project::resolve_scope(conn, scope, cwd)?;
+    let (project_id, cwd) = project::resolve_scope_in_conn(conn, scope, cwd)?;
     Ok((role, project_id, cwd))
 }
 
@@ -1502,9 +1503,7 @@ fn resolve_direct_start_in_with_worktree(
             .worktree_create(base_dir, &spec.branch, spec.base.as_deref())?;
         cwd = Some(created.path.to_string_lossy().into_owned());
     }
-    let conn = state.db.get()?;
-    let (project_id, cwd) =
-        project::resolve_scope_with_git(&conn, state.files.git().as_ref(), scope, cwd)?;
+    let (project_id, cwd) = project::resolve_scope(&state.db, &state.files, scope, cwd)?;
     Ok((role, project_id, cwd))
 }
 
@@ -1614,10 +1613,7 @@ pub fn session_start_direct(
             }
             let reg_guard = state.files.worktree_gate().read();
             let cwd = resolve_worktree_before_start(state, &scope, cwd, worktree)?;
-            let (project_id, cwd) = {
-                let conn = state.db.get()?;
-                project::resolve_scope_with_git(&conn, state.files.git().as_ref(), &scope, cwd)?
-            };
+            let (project_id, cwd) = project::resolve_scope(&state.db, &state.files, &scope, cwd)?;
             #[cfg(test)]
             state.files.worktree_gate().fire_before_registration();
             let emitter: Arc<dyn SessionEvents> = Arc::new(state.session_events());
@@ -1751,10 +1747,7 @@ pub fn session_start_shell_in(
     let role = runtime_direct_role(Runtime::Shell.key(), Some(&command), None, None)?;
     let reg_guard = state.files.worktree_gate().read();
     let cwd = resolve_worktree_before_start(state, &scope, cwd, worktree)?;
-    let (project_id, cwd) = {
-        let conn = state.db.get()?;
-        project::resolve_scope_with_git(&conn, state.files.git().as_ref(), &scope, cwd)?
-    };
+    let (project_id, cwd) = project::resolve_scope(&state.db, &state.files, &scope, cwd)?;
     #[cfg(test)]
     state.files.worktree_gate().fire_before_registration();
     let emitter: Arc<dyn SessionEvents> = Arc::new(state.session_events());

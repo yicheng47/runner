@@ -119,7 +119,7 @@ impl SessionManager {
                 "home directory is unavailable; select a working directory before forking a chat",
             ));
         };
-        if !Path::new(chat_cwd).is_dir() {
+        if !self.check_working_dir(Path::new(chat_cwd))? {
             return Err(Error::msg(format!(
                 "working directory does not exist: {chat_cwd}"
             )));
@@ -298,14 +298,23 @@ impl SessionManager {
                         return Err(error);
                     }
                 }
-                self.seed_runtime_project_trust(
+                if let Err(error) = self.seed_runtime_project_trust(
                     &session_id,
                     &role.runtime,
                     spec.cwd.as_deref(),
                     role.env.get("COPILOT_HOME").map(String::as_str),
                     crate::runtimes::claude_code::spawned_config_dir(&spec.env),
+                    None,
                     &spec.env,
-                );
+                ) {
+                    crate::session::system_prompt::remove(app_data_dir, &session_id);
+                    let _ = delete_failed_fork(&pool, &session_id);
+                    events.updated(&SessionUpdatedEvent {
+                        session_id: session_id.clone(),
+                        mission_id: None,
+                    });
+                    return Err(error);
+                }
                 let direct_spawn_started_at = Instant::now();
                 let spawning = self.shutdown.read().unwrap();
                 if *spawning {
@@ -456,14 +465,22 @@ impl SessionManager {
                 })
             }
             headless @ router::runtime::ForkPlan::Headless { .. } => {
-                self.seed_runtime_project_trust(
+                if let Err(error) = self.seed_runtime_project_trust(
                     &session_id,
                     &role.runtime,
                     spec.cwd.as_deref(),
                     role.env.get("COPILOT_HOME").map(String::as_str),
                     crate::runtimes::claude_code::spawned_config_dir(&spec.env),
+                    None,
                     &spec.env,
-                );
+                ) {
+                    let _ = delete_failed_fork(&pool, &session_id);
+                    events.updated(&SessionUpdatedEvent {
+                        session_id: session_id.clone(),
+                        mission_id: None,
+                    });
+                    return Err(error);
+                }
                 let materialize_started_at = Instant::now();
                 let fork_key = match run_headless_fork(&spec, &headless, FORK_MATERIALIZE_TIMEOUT) {
                     Ok(key) => key,

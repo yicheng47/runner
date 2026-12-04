@@ -478,6 +478,7 @@ pub struct SessionManager {
     unstopped_late_handles: Mutex<Vec<Arc<RetainedLateHandleEntry>>>,
     publish_locks: KeyedLockMap,
     mission_publish_locks: KeyedLockMap,
+    path_lookup: RwLock<crate::files::PathLookupGate>,
     #[cfg(test)]
     wake_baseline_read: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     #[cfg(test)]
@@ -755,6 +756,19 @@ impl SessionManager {
         *self.runtime_events.write().unwrap() = Some(events);
     }
 
+    pub(crate) fn set_path_lookup(&self, gate: crate::files::PathLookupGate) {
+        *self.path_lookup.write().unwrap() = gate;
+    }
+
+    pub(crate) fn path_lookup(&self) -> crate::files::PathLookupGate {
+        self.path_lookup.read().unwrap().clone()
+    }
+
+    pub(super) fn check_working_dir(&self, cwd: &Path) -> Result<bool> {
+        let path = cwd.to_path_buf();
+        self.path_lookup().run(cwd, move |_| Ok(path.is_dir()))
+    }
+
     pub(crate) fn admit_hook(
         &self,
         report: runner_core::protocol::HookReport,
@@ -792,6 +806,7 @@ impl SessionManager {
             unstopped_late_handles: Mutex::default(),
             publish_locks: KeyedLockMap::default(),
             mission_publish_locks: KeyedLockMap::default(),
+            path_lookup: RwLock::new(crate::files::PathLookupGate::default()),
             #[cfg(test)]
             wake_baseline_read: Mutex::default(),
             #[cfg(test)]

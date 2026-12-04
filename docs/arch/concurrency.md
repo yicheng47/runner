@@ -116,7 +116,7 @@ A slow mirror never slows an agent: terminal queue overflow asks the client to r
 - At most one lookup runs at a time per path. While one is stuck, later lookups of that path wait for it or fail at once, so a stalled volume costs one thread per path, not one per request.
 - A reply that gathers many projects returns what it has at its deadline instead of waiting for the slowest one.
 
-The client-protocol request server and the remote overview do not follow the last four rules yet; #1511 and #1507 track them.
+The Files list, read, and index requests do not follow the per-path lookup rule yet; they rely on the request slot and git deadlines.
 
 ## Inspecting the processes
 

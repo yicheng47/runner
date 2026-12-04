@@ -1106,3 +1106,333 @@ fn unbound_worktree_checkout_never_probes_unrelated_registered_projects_1510() {
         ));
     });
 }
+
+#[test]
+fn bounded_path_lookups_fail_fast_and_recover_for_checkout_auto_base_and_watch_1511() {
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().unwrap();
+    let healthy_repo = temp.path().join("healthy");
+    std::fs::create_dir_all(&healthy_repo).unwrap();
+    git(&healthy_repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(healthy_repo.join("README.md"), "ok\n").unwrap();
+    git(&healthy_repo, &["add", "-A"]);
+    git(&healthy_repo, &["commit", "-q", "-m", "init"]);
+
+    let core = crate::test_support::test_core();
+    let wt = core
+        .files
+        .worktree_create(&healthy_repo, "feat/stalled", None)
+        .unwrap();
+    core.files
+        .path_lookup
+        .set_timeout(Duration::from_millis(80));
+
+    let (entered, release) = core.files.path_lookup.hold_path(&wt.path);
+    let spawns_before = core.files.path_lookup.spawn_count();
+    let err = crate::files::worktree_checkout(&core, &wt.path, None)
+        .expect_err("stalled worktree_checkout must time out");
+    assert!(err.is_path_unavailable(), "{err}");
+    assert!(
+        err.to_string().contains(&wt.path.display().to_string()),
+        "{err}"
+    );
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    let spawns_after_stall = core.files.path_lookup.spawn_count();
+    assert_eq!(spawns_after_stall, spawns_before + 1);
+
+    // Restore the normal lookup deadline now that `wt.path` is marked stuck:
+    // fast-fail on `wt.path` must still return immediately, while real `git`
+    // lookups on healthy repos get their full budget even under heavy CI load.
+    core.files
+        .path_lookup
+        .set_timeout(crate::files::path_lookup::PATH_LOOKUP_DEADLINE);
+
+    // Subsequent auto_base and prepare_watch for the same stuck path must fail
+    // immediately without spawning new lookup threads.
+    let auto_base_err =
+        crate::files::changes::worktree_auto_base_with_deadline(&core.files, &wt.path, None)
+            .expect_err("auto_base on stuck path must fail immediately");
+    assert!(auto_base_err.is_path_unavailable(), "{auto_base_err}");
+    assert!(
+        auto_base_err
+            .to_string()
+            .contains("previous lookup stalled"),
+        "{auto_base_err}"
+    );
+    let watch_err = core
+        .files
+        .prepare_watch(&wt.path)
+        .err()
+        .expect("prepare_watch on stuck path must fail immediately");
+    assert!(watch_err.is_path_unavailable(), "{watch_err}");
+    assert_eq!(
+        core.files.path_lookup.spawn_count(),
+        spawns_after_stall,
+        "stuck path must not spawn additional threads"
+    );
+
+    // Healthy project continues working while the stalled worktree is stuck.
+    assert!(matches!(
+        crate::files::worktree_checkout(&core, &healthy_repo, None).unwrap(),
+        WorktreeCheckout::Git {
+            missing: false,
+            branch: Some(ref branch),
+            ..
+        } if branch == "main"
+    ));
+
+    // Releasing the stuck lookup restores all three operations without restart.
+    release.send(()).unwrap();
+    assert!(
+        core.files
+            .path_lookup
+            .wait_until_clear(&wt.path, Duration::from_secs(5)),
+        "stuck lookup entry did not clear after release"
+    );
+    assert!(matches!(
+        crate::files::worktree_checkout(&core, &wt.path, None).unwrap(),
+        WorktreeCheckout::Git {
+            missing: false,
+            branch: Some(ref branch),
+            ..
+        } if branch == "feat/stalled"
+    ));
+    assert_eq!(
+        crate::files::changes::worktree_auto_base(&core.files, &wt.path).as_deref(),
+        Some("main")
+    );
+    assert!(core.files.prepare_watch(&wt.path).is_ok());
+    assert_eq!(core.files.path_lookup.active_entries(), 0);
+}
+
+#[test]
+fn git_discovery_runs_inside_path_gate_and_fast_fails_when_stuck_1511() {
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("README.md"), "ok\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+
+    let core = crate::test_support::test_core();
+    core.files
+        .path_lookup
+        .set_timeout(Duration::from_millis(80));
+    let (find_entered, find_release) = core.files.hold_next_git_find();
+    let spawns_before = core.files.path_lookup.spawn_count();
+
+    let err = crate::files::worktree_checkout(&core, &repo, None)
+        .expect_err("stalled git discovery must time out inside PathLookupGate");
+    assert!(err.is_path_unavailable(), "{err}");
+    find_entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("git discovery entered inside bounded lookup");
+    let spawns_after_stall = core.files.path_lookup.spawn_count();
+    assert_eq!(spawns_after_stall, spawns_before + 1);
+
+    // Follow-up calls on the stuck path fast-fail BEFORE touching git discovery.
+    core.files
+        .path_lookup
+        .set_timeout(crate::files::path_lookup::PATH_LOOKUP_DEADLINE);
+    let watch_err = core
+        .files
+        .prepare_watch(&repo)
+        .err()
+        .expect("prepare_watch must fast-fail without retrying git discovery");
+    assert!(watch_err.is_path_unavailable(), "{watch_err}");
+    let auto_base_err =
+        crate::files::changes::worktree_auto_base_with_deadline(&core.files, &repo, None)
+            .expect_err("auto_base must fast-fail without retrying git discovery");
+    assert!(auto_base_err.is_path_unavailable(), "{auto_base_err}");
+    assert_eq!(
+        core.files.path_lookup.spawn_count(),
+        spawns_after_stall,
+        "stuck path must not spawn new lookup threads"
+    );
+
+    find_release.send(()).unwrap();
+    assert!(core
+        .files
+        .path_lookup
+        .wait_until_clear(&repo, Duration::from_secs(5)));
+    assert!(matches!(
+        crate::files::worktree_checkout(&core, &repo, None).unwrap(),
+        WorktreeCheckout::Git { missing: false, .. }
+    ));
+    assert!(core.files.prepare_watch(&repo).is_ok());
+    assert_eq!(core.files.path_lookup.active_entries(), 0);
+}
+
+#[test]
+fn files_root_and_set_root_bound_stalled_path_name_path_and_recover_1511() {
+    use runner_core::protocol::files::{FilesRootOutcome, FilesRootSource, FilesSubject};
+    use std::time::{Duration, Instant};
+
+    let temp = tempfile::tempdir().unwrap();
+    let stalled = temp.path().join("stalled");
+    let healthy = temp.path().join("healthy");
+    let other = temp.path().join("other");
+    for dir in [&stalled, &healthy, &other] {
+        std::fs::create_dir_all(dir).unwrap();
+        git(dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("README.md"), "ok\n").unwrap();
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-q", "-m", "init"]);
+    }
+
+    let core = crate::test_support::test_core();
+    let stalled_str = stalled.to_string_lossy().into_owned();
+    let healthy_str = healthy.to_string_lossy().into_owned();
+    {
+        let conn = core.db.get().unwrap();
+        let p_stalled = crate::repo::project::create(&conn, "stalled", &stalled_str).unwrap();
+        let p_healthy = crate::repo::project::create(&conn, "healthy", &healthy_str).unwrap();
+        for (id, pid, cwd) in [
+            ("sess-stalled", p_stalled.id.as_str(), stalled_str.as_str()),
+            ("sess-healthy", p_healthy.id.as_str(), healthy_str.as_str()),
+        ] {
+            conn.execute(
+                "INSERT INTO sessions (id, title, status, agent_runtime, agent_command, cwd, project_id)
+                 VALUES (?1, ?1, 'running', 'claude', 'claude', ?2, ?3)",
+                rusqlite::params![id, cwd, pid],
+            )
+            .unwrap();
+        }
+    }
+
+    let stalled_subject = FilesSubject::Session("sess-stalled".into());
+    let healthy_subject = FilesSubject::Session("sess-healthy".into());
+
+    // (a) First `files_root` on a stalled project fails at the lookup deadline
+    // and names the stalled path (never waiting for the 10 s slot deadline).
+    core.files
+        .path_lookup
+        .set_timeout(Duration::from_millis(80));
+    let (entered, release) = core.files.path_lookup.hold_path(&stalled);
+    let spawns_before = core.files.path_lookup.spawn_count();
+    let err = crate::files::root(&core, &stalled_subject)
+        .expect_err("stalled files_root must fail at lookup deadline");
+    assert!(err.is_path_unavailable(), "{err}");
+    assert!(
+        err.to_string().contains(&stalled_str),
+        "files_root timeout must name stalled path: {err}"
+    );
+    entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("stalled files_root lookup entered");
+    let spawns_after_first = core.files.path_lookup.spawn_count();
+    assert_eq!(spawns_after_first, spawns_before + 1);
+
+    // Repeat `files_root` and `files_set_root` on the stalled path fast-fail
+    // immediately without spawning new threads or mutating SQLite, while the
+    // healthy project resolves normally.
+    core.files
+        .path_lookup
+        .set_timeout(crate::files::path_lookup::PATH_LOOKUP_DEADLINE);
+    let started = Instant::now();
+    let retry_err = crate::files::root(&core, &stalled_subject)
+        .expect_err("repeat files_root while stalled must fast-fail");
+    assert!(retry_err.is_path_unavailable(), "{retry_err}");
+    assert!(retry_err.to_string().contains(&stalled_str), "{retry_err}");
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    let set_err = crate::files::set_root(&core, &healthy_subject, Some(&stalled))
+        .expect_err("files_set_root to a stalled path must fast-fail");
+    assert!(set_err.is_path_unavailable(), "{set_err}");
+    assert!(set_err.to_string().contains(&stalled_str), "{set_err}");
+    assert_eq!(
+        crate::repo::session::files_root(&core.db.get().unwrap(), "sess-healthy").unwrap(),
+        None,
+        "failed files_set_root must not persist stalled path"
+    );
+    assert_eq!(
+        core.files.path_lookup.spawn_count(),
+        spawns_after_first,
+        "fast-fail retries must not spawn new lookup threads"
+    );
+
+    assert!(matches!(
+        crate::files::root(&core, &healthy_subject).unwrap(),
+        FilesRootOutcome::Root(root) if root.source == FilesRootSource::Own && root.git.is_some()
+    ));
+
+    // (b) `set_root` resolves the proposed selection before writing SQLite or
+    // recent folders: save `healthy` on `sess-stalled`, verify a post-check
+    // timeout on `other` and a stalled clear (`None`) both preserve the prior
+    // saved root and recents.
+    assert!(matches!(
+        crate::files::set_root(&core, &stalled_subject, Some(&healthy)).unwrap(),
+        FilesRootOutcome::Root(root) if root.source == FilesRootSource::Saved && root.git.is_some()
+    ));
+    let saved_before =
+        crate::repo::session::files_root(&core.db.get().unwrap(), "sess-stalled").unwrap();
+    assert_eq!(saved_before.as_deref(), Some(healthy_str.as_str()));
+    let recents_before = crate::db::files_recent_folders(&core.db).unwrap();
+    assert_eq!(recents_before, vec![healthy.clone()]);
+
+    let clear_err = crate::files::set_root(&core, &stalled_subject, None)
+        .expect_err("clearing saved root while own checkout is stalled must fail");
+    assert!(clear_err.is_path_unavailable(), "{clear_err}");
+    assert!(clear_err.to_string().contains(&stalled_str), "{clear_err}");
+    assert_eq!(
+        crate::repo::session::files_root(&core.db.get().unwrap(), "sess-stalled").unwrap(),
+        saved_before,
+        "failed clear must keep the previous saved root intact"
+    );
+
+    let (git_entered, git_release) = core.files.hold_next_git_find();
+    core.files
+        .path_lookup
+        .set_timeout(Duration::from_millis(80));
+    let post_check_err = crate::files::set_root(&core, &stalled_subject, Some(&other))
+        .expect_err("post-directory-check timeout in set_root must fail");
+    assert!(post_check_err.is_path_unavailable(), "{post_check_err}");
+    assert!(
+        post_check_err
+            .to_string()
+            .contains(&other.display().to_string()),
+        "{post_check_err}"
+    );
+    git_entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("set_root passed directory check and entered git discovery");
+    assert_eq!(
+        crate::repo::session::files_root(&core.db.get().unwrap(), "sess-stalled").unwrap(),
+        saved_before,
+        "timed-out set_root must preserve the previous saved root"
+    );
+    assert_eq!(
+        crate::db::files_recent_folders(&core.db).unwrap(),
+        recents_before,
+        "timed-out set_root must preserve recent folders"
+    );
+    git_release.send(()).unwrap();
+    core.files
+        .path_lookup
+        .set_timeout(crate::files::path_lookup::PATH_LOOKUP_DEADLINE);
+    assert!(core
+        .files
+        .path_lookup
+        .wait_until_clear(&other, Duration::from_secs(5)));
+
+    // After releasing the stalled hold, clearing the saved root and resolving
+    // `files_root` recover with git metadata on the same daemon without restart.
+    release.send(()).unwrap();
+    assert!(core
+        .files
+        .path_lookup
+        .wait_until_clear(&stalled, Duration::from_secs(5)));
+    assert!(matches!(
+        crate::files::set_root(&core, &stalled_subject, None).unwrap(),
+        FilesRootOutcome::Root(root) if root.source == FilesRootSource::Own && root.git.is_some()
+    ));
+    assert_eq!(
+        crate::repo::session::files_root(&core.db.get().unwrap(), "sess-stalled").unwrap(),
+        None
+    );
+    assert_eq!(core.files.path_lookup.active_entries(), 0);
+}

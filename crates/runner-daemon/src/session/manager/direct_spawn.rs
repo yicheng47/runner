@@ -142,7 +142,7 @@ impl SessionManager {
                 "home directory is unavailable; select a working directory before starting a chat",
             ));
         };
-        if !std::path::Path::new(chat_cwd).is_dir() {
+        if !self.check_working_dir(std::path::Path::new(chat_cwd))? {
             return Err(Error::msg(format!(
                 "working directory does not exist: {chat_cwd}"
             )));
@@ -263,19 +263,22 @@ impl SessionManager {
         let spawn_started_at_dt = Utc::now();
         #[cfg(windows)]
         let first_turn_deadline = Instant::now() + WINDOWS_FIRST_TURN_TIMEOUT;
-        self.seed_runtime_project_trust(
+        let starts_trusted = match self.seed_runtime_project_trust(
             &session_id,
             &role.runtime,
             spec.cwd.as_deref(),
             role.env.get("COPILOT_HOME").map(String::as_str),
             crate::runtimes::claude_code::spawned_config_dir(&spec.env),
+            Some(&spec.args),
             &spec.env,
-        );
-        let starts_trusted = crate::runtimes::for_key(&role.runtime).starts_trusted(
-            spec.cwd.as_deref(),
-            &spec.args,
-            &spec.env,
-        );
+        ) {
+            Ok(trusted) => trusted,
+            Err(error) => {
+                let _ = delete_session_row(&pool, &session_id);
+                crate::session::system_prompt::remove(app_data_dir, &session_id);
+                return Err(error);
+            }
+        };
         let capture_root =
             match crate::runtimes::for_key(&role.runtime).key_capture_for_spawn(&spec) {
                 crate::runtimes::KeyCapture::RolloutScan { sessions_root } => sessions_root,
