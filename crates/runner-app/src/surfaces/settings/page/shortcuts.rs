@@ -60,7 +60,11 @@ impl ShortcutRow {
 
     pub(super) fn binding_label(self, overrides: &keymap::KeymapOverrides) -> String {
         if let Self::DisplayOnly(entry) = self {
-            return keymap::format_combo(&entry.default);
+            return entry
+                .default
+                .as_ref()
+                .map(keymap::format_combo)
+                .unwrap_or_else(|| crate::i18n::text("ui.unassigned").into());
         }
         let label = |id: &str| {
             keymap::effective_binding(id, overrides).map(|combo| keymap::format_combo(&combo))
@@ -125,17 +129,21 @@ pub(super) fn shortcut_rows(query: &str, overrides: &keymap::KeymapOverrides) ->
 pub(super) enum ShortcutSection {
     Navigation,
     Panes,
+    RightSidebar,
     Missions,
     Terminal,
+    RemoteAccess,
     ZoomAndWindow,
 }
 
 impl ShortcutSection {
-    pub(super) const ALL: [Self; 5] = [
+    pub(super) const ALL: [Self; 7] = [
         Self::Navigation,
         Self::Panes,
+        Self::RightSidebar,
         Self::Missions,
         Self::Terminal,
+        Self::RemoteAccess,
         Self::ZoomAndWindow,
     ];
 
@@ -143,8 +151,10 @@ impl ShortcutSection {
         crate::i18n::text(match self {
             Self::Navigation => "keymap.section.navigation",
             Self::Panes => "keymap.section.panes",
+            Self::RightSidebar => "keymap.section.right-sidebar",
             Self::Missions => "keymap.section.missions",
             Self::Terminal => "keymap.section.terminal",
+            Self::RemoteAccess => "keymap.section.remote-access",
             Self::ZoomAndWindow => "keymap.section.zoom-and-window",
         })
     }
@@ -153,8 +163,10 @@ impl ShortcutSection {
         match self {
             Self::Navigation => "navigation",
             Self::Panes => "panes",
+            Self::RightSidebar => "right-sidebar",
             Self::Missions => "missions",
             Self::Terminal => "terminal",
+            Self::RemoteAccess => "remote-access",
             Self::ZoomAndWindow => "zoom-and-window",
         }
     }
@@ -169,10 +181,18 @@ impl ShortcutSection {
             | "close-pane"
             | "stop-session"
             | "resume-session" => Self::Panes,
+            "toggle-right-sidebar"
+            | "show-files"
+            | "show-changes"
+            | "show-sessions"
+            | "search-files" => Self::RightSidebar,
             "toggle-terminal-drawer" | "mission-tab-previous" | "mission-tab-next" => {
                 Self::Missions
             }
             "find-in-terminal" | "copy" | "system-paste" => Self::Terminal,
+            "switch-computer" | "return-to-this-computer" | "reconnect-computer" => {
+                Self::RemoteAccess
+            }
             "zoom-in"
             | "zoom-out"
             | "zoom-reset"
@@ -634,7 +654,13 @@ impl NativeRoot {
         self.update_app_settings(cx, true, |settings| {
             let mut changed = false;
             for id in ids {
-                if settings.keymap_overrides.get(*id) != Some(&value) {
+                let matches_unassigned_default = value.is_none()
+                    && keymap::entry(id).is_some_and(|entry| entry.default.is_none());
+                if matches_unassigned_default {
+                    if settings.keymap_overrides.remove(*id).is_some() {
+                        changed = true;
+                    }
+                } else if settings.keymap_overrides.get(*id) != Some(&value) {
                     settings
                         .keymap_overrides
                         .insert((*id).into(), value.clone());

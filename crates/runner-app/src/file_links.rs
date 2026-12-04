@@ -2581,7 +2581,7 @@ mod tests {
                         modifier,
                     )
                     .as_deref(),
-                    Some(format!("{modifier}-click to open in side panel").as_str())
+                    Some(format!("{modifier}-click to open in right sidebar").as_str())
                 );
                 // Remote links preserve legacy Editor tooltip even with DefaultApp.
                 assert_eq!(
@@ -2617,7 +2617,7 @@ mod tests {
                         modifier,
                     )
                     .as_deref(),
-                    Some(format!("{modifier}-click to open in side panel").as_str())
+                    Some(format!("{modifier}-click to open in right sidebar").as_str())
                 );
                 assert_eq!(
                     link_tooltip_for(
@@ -2630,7 +2630,7 @@ mod tests {
                         modifier,
                     )
                     .as_deref(),
-                    Some("Open in side panel · panes.rs:1311")
+                    Some("Open in right sidebar · panes.rs:1311")
                 );
             }
             let no_line = LinkTarget::File {
@@ -2649,7 +2649,7 @@ mod tests {
                     modifier,
                 )
                 .as_deref(),
-                Some("Open in side panel · README.md")
+                Some("Open in right sidebar · README.md")
             );
             let url = LinkTarget::Url("https://example.com".into());
             assert_eq!(

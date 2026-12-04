@@ -329,6 +329,7 @@ impl UnifiedViewer {
                         close: action(|this, window, cx| this.close_find(window, cx)),
                     })
                     .id("file-find")
+                    .key_context("FileFind")
                     .debug_selector(|| "FILE_FIND_BAR".into()),
                 )
         });

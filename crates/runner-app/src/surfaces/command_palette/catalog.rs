@@ -21,6 +21,7 @@ pub(crate) enum PaletteScope {
     #[default]
     Root,
     Search,
+    SwitchComputer,
     SwitchTheme,
     Settings,
 }
@@ -30,6 +31,7 @@ impl PaletteScope {
         match self {
             Self::Root => "palette.placeholder.root",
             Self::Search => "palette.placeholder.search",
+            Self::SwitchComputer => "palette.placeholder.switch_computer",
             Self::SwitchTheme => "palette.placeholder.switch_theme",
             Self::Settings => "palette.placeholder.settings",
         }
@@ -39,6 +41,7 @@ impl PaletteScope {
         match self {
             Self::Root => None,
             Self::Search => Some(("search.svg", "palette.pill.search")),
+            Self::SwitchComputer => Some(("monitor.svg", "palette.pill.switch_computer")),
             Self::SwitchTheme => Some(("palette.svg", "palette.pill.switch_theme")),
             Self::Settings => Some(("settings.svg", "palette.pill.settings")),
         }
@@ -79,7 +82,11 @@ pub(crate) enum PaletteGroup {
     SplitTab,
     MissionScope,
     TerminalScope,
+    Computer,
     Commands,
+    // Switch computer groups
+    Computers,
+    SwitchComputerSettings,
     // Search groups
     Missions,
     Chats,
@@ -104,7 +111,12 @@ impl PaletteGroup {
             Self::SplitTab => crate::i18n::text("palette.heading.split_tab").to_owned(),
             Self::MissionScope => crate::i18n::text("palette.heading.mission").to_owned(),
             Self::TerminalScope => crate::i18n::text("palette.heading.terminal").to_owned(),
+            Self::Computer => crate::i18n::text("palette.heading.computer").to_owned(),
             Self::Commands => crate::i18n::text("palette.heading.commands").to_owned(),
+            Self::Computers => crate::i18n::text("palette.heading.computers").to_owned(),
+            Self::SwitchComputerSettings => {
+                crate::i18n::text("palette.heading.settings").to_owned()
+            }
             Self::Missions => crate::i18n::text("heading.missions").to_owned(),
             Self::Chats => crate::i18n::text("heading.chats").to_owned(),
             Self::Terminals => crate::i18n::text("heading.terminals").to_owned(),
@@ -126,7 +138,10 @@ impl PaletteGroup {
             Self::SplitTab => "split-tab",
             Self::MissionScope => "mission-scope",
             Self::TerminalScope => "terminal-scope",
+            Self::Computer => "computer",
             Self::Commands => "commands",
+            Self::Computers => "computers",
+            Self::SwitchComputerSettings => "settings",
             Self::Missions => "missions",
             Self::Chats => "chats",
             Self::Terminals => "terminals",
@@ -146,6 +161,7 @@ impl PaletteGroup {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum PaletteLeading {
     Icon(ChatIcon),
+    AccentIcon(&'static str),
     ThemeSwatch(ThemeVariant),
 }
 
@@ -157,12 +173,17 @@ pub(crate) enum KeymapCommand {
     NewWindow,
     CloseTab,
     OpenSettings,
+    PinTab,
     SplitPaneRight,
     SplitPaneDown,
     ToggleMaximizePane,
     StopFocusedSession,
     ResumeFocusedSession,
     ToggleSessionInfo,
+    ToggleRightSidebar,
+    ShowFiles,
+    ShowChanges,
+    ShowSessions,
     SearchFiles,
     ToggleSidebar,
     SwitchSidebarView,
@@ -174,6 +195,8 @@ pub(crate) enum KeymapCommand {
     MissionTabPrevious,
     MissionTabNext,
     FindInTerminal,
+    ReturnToThisComputer,
+    ReconnectComputer,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -188,12 +211,17 @@ impl KeymapCommand {
             Self::NewWindow => Box::new(NewWindow),
             Self::CloseTab => Box::new(CloseTab),
             Self::OpenSettings => Box::new(OpenSettings),
+            Self::PinTab => Box::new(PinTab),
             Self::SplitPaneRight => Box::new(SplitPaneRight),
             Self::SplitPaneDown => Box::new(SplitPaneDown),
             Self::ToggleMaximizePane => Box::new(ToggleMaximizePane),
             Self::StopFocusedSession => Box::new(StopFocusedSession),
             Self::ResumeFocusedSession => Box::new(ResumeFocusedSession),
             Self::ToggleSessionInfo => Box::new(ToggleSessionInfo),
+            Self::ToggleRightSidebar => Box::new(ToggleRightSidebar),
+            Self::ShowFiles => Box::new(ShowFiles),
+            Self::ShowChanges => Box::new(ShowChanges),
+            Self::ShowSessions => Box::new(ShowSessions),
             Self::SearchFiles => Box::new(SearchFiles),
             Self::ToggleSidebar => Box::new(ToggleSidebar),
             Self::SwitchSidebarView => Box::new(SwitchSidebarView),
@@ -205,6 +233,8 @@ impl KeymapCommand {
             Self::MissionTabPrevious => Box::new(MissionTabPrevious),
             Self::MissionTabNext => Box::new(MissionTabNext),
             Self::FindInTerminal => Box::new(FindInTerminal),
+            Self::ReturnToThisComputer => Box::new(ReturnToThisComputer),
+            Self::ReconnectComputer => Box::new(ReconnectComputer),
             Self::ZoomIn => Box::new(ZoomIn),
             Self::ZoomOut => Box::new(ZoomOut),
             Self::ZoomReset => Box::new(ZoomReset),
@@ -216,6 +246,8 @@ impl KeymapCommand {
 pub(crate) enum PaletteDestination {
     OpenScope(PaletteScope),
     KeymapAction(KeymapCommand),
+    SelectComputer(String),
+    OpenThisComputerSettings(SettingsPane),
     IncreaseTerminalFontSize,
     DecreaseTerminalFontSize,
     ResetTerminalFontSize,
@@ -248,6 +280,14 @@ impl PaletteDestination {
     }
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PaletteRowExtras {
+    pub(crate) active_hint: Option<String>,
+    pub(crate) is_locked: bool,
+    pub(crate) has_attention: bool,
+    pub(crate) dimmed: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PaletteItem {
     pub(crate) group: PaletteGroup,
@@ -260,6 +300,7 @@ pub(crate) struct PaletteItem {
     pub(crate) shortcut: Option<String>,
     pub(crate) is_pill: bool,
     pub(crate) is_checked: bool,
+    pub(crate) extras: PaletteRowExtras,
     pub(crate) destination: PaletteDestination,
     pub(crate) search_text: String,
     pub(crate) order: usize,
@@ -560,6 +601,7 @@ pub(crate) fn local_search_items(
             shortcut: None,
             is_pill: false,
             is_checked: false,
+            extras: Default::default(),
             destination,
             search_text,
             order,
@@ -600,6 +642,7 @@ pub(crate) fn local_search_items(
             shortcut: None,
             is_pill: false,
             is_checked: false,
+            extras: Default::default(),
             destination,
             search_text,
             order,
@@ -624,6 +667,7 @@ pub(crate) fn local_search_items(
             shortcut: None,
             is_pill: false,
             is_checked: false,
+            extras: Default::default(),
             destination,
             order,
         }
@@ -642,6 +686,7 @@ pub(crate) fn local_search_items(
             shortcut: None,
             is_pill: false,
             is_checked: false,
+            extras: Default::default(),
             destination,
             search_text: crew.crew.name.to_lowercase(),
             order,
@@ -699,6 +744,7 @@ pub(crate) fn remote_search_items(overview: &runner_core::companion::Overview) -
                     shortcut: None,
                     is_pill: false,
                     is_checked: false,
+                    extras: Default::default(),
                     destination,
                     search_text,
                     order,
@@ -755,6 +801,7 @@ pub(crate) fn remote_search_items(overview: &runner_core::companion::Overview) -
                     shortcut: None,
                     is_pill: false,
                     is_checked: false,
+                    extras: Default::default(),
                     destination,
                     search_text,
                     order,
@@ -791,6 +838,12 @@ pub(crate) struct RootCatalogContext<'a> {
     pub(crate) update_visible: bool,
     pub(crate) update_version: Option<String>,
     pub(crate) remote_client: Option<&'a crate::surfaces::front_page::FrontPageClient>,
+    pub(crate) right_sidebar: crate::surfaces::side_panel::RightSidebarAvailability,
+    pub(crate) pin_state: Option<bool>,
+    pub(crate) shown_computer: String,
+    pub(crate) this_computer: String,
+    pub(crate) this_computer_glyph: &'static str,
+    pub(crate) reconnect_computer: Option<String>,
 }
 
 fn shortcut_label(id: &str, settings: &AppSettings) -> Option<String> {
@@ -843,6 +896,7 @@ fn keymap_item(
         shortcut: shortcut_label(id, settings),
         is_pill: false,
         is_checked: false,
+        extras: Default::default(),
         destination: PaletteDestination::KeymapAction(command),
         search_text,
         order: 0,
@@ -918,6 +972,20 @@ pub(crate) fn root_command_items(ctx: &RootCatalogContext<'_>) -> Vec<PaletteIte
         }
     }
 
+    if ctx.right_sidebar.show_sessions {
+        if let Some(item) = keymap_item(
+            "show-sessions",
+            PaletteGroup::MissionScope,
+            "users.svg",
+            KeymapCommand::ShowSessions,
+            None,
+            "right sidebar sessions roster mission",
+            settings,
+        ) {
+            items.push(item);
+        }
+    }
+
     if ctx.active_scopes.matches(KeymapScope::Terminal) {
         if let Some(item) = keymap_item(
             "find-in-terminal",
@@ -932,7 +1000,40 @@ pub(crate) fn root_command_items(ctx: &RootCatalogContext<'_>) -> Vec<PaletteIte
         }
     }
 
-    // Pill commands (3)
+    // Remote-window scoped COMPUTER group
+    if is_remote {
+        let this_context = (!ctx.this_computer.is_empty()).then(|| ctx.this_computer.clone());
+        if let Some(item) = keymap_item(
+            "return-to-this-computer",
+            PaletteGroup::Computer,
+            ctx.this_computer_glyph,
+            KeymapCommand::ReturnToThisComputer,
+            this_context,
+            "return local this computer host remote",
+            settings,
+        ) {
+            items.push(item);
+        }
+        if let Some(computer) = &ctx.reconnect_computer {
+            let context = crate::i18n::tf(
+                "palette.context.computer_unreachable",
+                &[("computer", computer.clone())],
+            );
+            if let Some(item) = keymap_item(
+                "reconnect-computer",
+                PaletteGroup::Computer,
+                "refresh-cw.svg",
+                KeymapCommand::ReconnectComputer,
+                Some(context),
+                "reconnect retry computer host remote",
+                settings,
+            ) {
+                items.push(item);
+            }
+        }
+    }
+
+    // Pill commands (4, or 3 in remote windows without Settings)
     {
         let context = crate::i18n::text("palette.context.places_only").to_owned();
         let (label, search_text) = bilingual_search(
@@ -956,7 +1057,37 @@ pub(crate) fn root_command_items(ctx: &RootCatalogContext<'_>) -> Vec<PaletteIte
             shortcut,
             is_pill: true,
             is_checked: false,
+            extras: Default::default(),
             destination: PaletteDestination::OpenScope(PaletteScope::Search),
+            search_text,
+            order: 0,
+        });
+    }
+    {
+        let context = (!ctx.shown_computer.is_empty()).then(|| ctx.shown_computer.clone());
+        let extra = format!(
+            "{} {} remote access host computer switch",
+            crate::i18n::text("keymap.switch-computer.title"),
+            i18n::text_for(i18n::Locale::English, "keymap.switch-computer.title"),
+        );
+        let (label, search_text) = bilingual_search(
+            "palette.command.switch_computer",
+            context.as_deref(),
+            &extra,
+        );
+        items.push(PaletteItem {
+            group: PaletteGroup::Commands,
+            leading: PaletteLeading::Icon(ChatIcon::generic("monitor.svg")),
+            live: false,
+            id: "switch-computer".into(),
+            recent_key: "switch-computer".into(),
+            label,
+            context,
+            shortcut: shortcut_label("switch-computer", settings),
+            is_pill: true,
+            is_checked: false,
+            extras: Default::default(),
+            destination: PaletteDestination::OpenScope(PaletteScope::SwitchComputer),
             search_text,
             order: 0,
         });
@@ -983,6 +1114,7 @@ pub(crate) fn root_command_items(ctx: &RootCatalogContext<'_>) -> Vec<PaletteIte
             shortcut: None,
             is_pill: true,
             is_checked: false,
+            extras: Default::default(),
             destination: PaletteDestination::OpenScope(PaletteScope::SwitchTheme),
             search_text,
             order: 0,
@@ -1010,6 +1142,7 @@ pub(crate) fn root_command_items(ctx: &RootCatalogContext<'_>) -> Vec<PaletteIte
             shortcut: None,
             is_pill: true,
             is_checked: false,
+            extras: Default::default(),
             destination: PaletteDestination::OpenScope(PaletteScope::Settings),
             search_text,
             order: 0,
@@ -1040,6 +1173,7 @@ pub(crate) fn root_command_items(ctx: &RootCatalogContext<'_>) -> Vec<PaletteIte
             shortcut: None,
             is_pill: false,
             is_checked: false,
+            extras: Default::default(),
             destination: PaletteDestination::ToggleLightDarkMode,
             search_text,
             order: 0,
@@ -1062,6 +1196,7 @@ pub(crate) fn root_command_items(ctx: &RootCatalogContext<'_>) -> Vec<PaletteIte
             shortcut: None,
             is_pill: false,
             is_checked: false,
+            extras: Default::default(),
             destination: PaletteDestination::SwitchToDarkMode,
             search_text,
             order: 0,
@@ -1084,6 +1219,7 @@ pub(crate) fn root_command_items(ctx: &RootCatalogContext<'_>) -> Vec<PaletteIte
             shortcut: None,
             is_pill: false,
             is_checked: false,
+            extras: Default::default(),
             destination: PaletteDestination::SwitchToLightMode,
             search_text,
             order: 0,
@@ -1106,6 +1242,7 @@ pub(crate) fn root_command_items(ctx: &RootCatalogContext<'_>) -> Vec<PaletteIte
             shortcut: None,
             is_pill: false,
             is_checked: false,
+            extras: Default::default(),
             destination: PaletteDestination::UseSystemMode,
             search_text,
             order: 0,
@@ -1134,6 +1271,7 @@ pub(crate) fn root_command_items(ctx: &RootCatalogContext<'_>) -> Vec<PaletteIte
             shortcut: None,
             is_pill: false,
             is_checked: false,
+            extras: Default::default(),
             destination: PaletteDestination::ToggleWindowMaterial,
             search_text,
             order: 0,
@@ -1177,6 +1315,7 @@ pub(crate) fn root_command_items(ctx: &RootCatalogContext<'_>) -> Vec<PaletteIte
             shortcut: None,
             is_pill: false,
             is_checked: false,
+            extras: Default::default(),
             destination,
             search_text,
             order: 0,
@@ -1344,15 +1483,88 @@ pub(crate) fn root_command_items(ctx: &RootCatalogContext<'_>) -> Vec<PaletteIte
         }
     }
 
-    // Navigation & View (5, Global keymap)
-    if !is_remote {
+    // Navigation & View
+    if let Some(pinned) = ctx.pin_state {
+        if remote_supports(&["pin"]) {
+            let title_key = if pinned {
+                "palette.command.unpin_tab"
+            } else {
+                "keymap.pin-tab.title"
+            };
+            let icon = if pinned { "pin-off.svg" } else { "pin.svg" };
+            let extra = format!(
+                "{} {} {} {} pin unpin tab mission left sidebar",
+                crate::i18n::text("keymap.pin-tab.title"),
+                i18n::text_for(i18n::Locale::English, "keymap.pin-tab.title"),
+                crate::i18n::text("palette.command.unpin_tab"),
+                i18n::text_for(i18n::Locale::English, "palette.command.unpin_tab"),
+            );
+            let (label, search_text) = bilingual_search(title_key, None, &extra);
+            items.push(PaletteItem {
+                group: PaletteGroup::Commands,
+                leading: PaletteLeading::Icon(ChatIcon::generic(icon)),
+                live: false,
+                id: "pin-tab".into(),
+                recent_key: "pin-tab".into(),
+                label,
+                context: None,
+                shortcut: shortcut_label("pin-tab", settings),
+                is_pill: false,
+                is_checked: false,
+                extras: Default::default(),
+                destination: PaletteDestination::KeymapAction(KeymapCommand::PinTab),
+                search_text,
+                order: 0,
+            });
+        }
+    }
+    if ctx.right_sidebar.toggle {
+        if let Some(item) = keymap_item(
+            "toggle-right-sidebar",
+            PaletteGroup::Commands,
+            "panel-right-open.svg",
+            KeymapCommand::ToggleRightSidebar,
+            None,
+            "right sidebar collapse open panel",
+            settings,
+        ) {
+            items.push(item);
+        }
+    }
+    if ctx.right_sidebar.show_files {
+        if let Some(item) = keymap_item(
+            "show-files",
+            PaletteGroup::Commands,
+            "files.svg",
+            KeymapCommand::ShowFiles,
+            None,
+            "right sidebar files tree explorer",
+            settings,
+        ) {
+            items.push(item);
+        }
+    }
+    if ctx.right_sidebar.show_changes {
+        if let Some(item) = keymap_item(
+            "show-changes",
+            PaletteGroup::Commands,
+            "git-compare.svg",
+            KeymapCommand::ShowChanges,
+            None,
+            "right sidebar changes git diff",
+            settings,
+        ) {
+            items.push(item);
+        }
+    }
+    if !is_remote && ctx.right_sidebar.search_files {
         if let Some(item) = keymap_item(
             "search-files",
             PaletteGroup::Commands,
             "folder-search.svg",
             KeymapCommand::SearchFiles,
             None,
-            "find files side panel",
+            "find files right sidebar",
             settings,
         ) {
             items.push(item);
@@ -1424,6 +1636,7 @@ pub(crate) fn root_command_items(ctx: &RootCatalogContext<'_>) -> Vec<PaletteIte
                 shortcut: None,
                 is_pill: false,
                 is_checked: false,
+                extras: Default::default(),
                 destination: PaletteDestination::CheckForUpdates,
                 search_text,
                 order: 0,
@@ -1447,6 +1660,7 @@ pub(crate) fn root_command_items(ctx: &RootCatalogContext<'_>) -> Vec<PaletteIte
                 shortcut: None,
                 is_pill: false,
                 is_checked: false,
+                extras: Default::default(),
                 destination: PaletteDestination::ShowUpdate,
                 search_text,
                 order: 0,
@@ -1476,6 +1690,7 @@ pub(crate) fn root_command_items(ctx: &RootCatalogContext<'_>) -> Vec<PaletteIte
                     shortcut: None,
                     is_pill: false,
                     is_checked: false,
+                    extras: Default::default(),
                     destination: PaletteDestination::UninstallRunnerCommand,
                     search_text,
                     order: 0,
@@ -1500,6 +1715,7 @@ pub(crate) fn root_command_items(ctx: &RootCatalogContext<'_>) -> Vec<PaletteIte
                     shortcut: None,
                     is_pill: false,
                     is_checked: false,
+                    extras: Default::default(),
                     destination: PaletteDestination::InstallRunnerCommand,
                     search_text,
                     order: 0,
@@ -1511,6 +1727,105 @@ pub(crate) fn root_command_items(ctx: &RootCatalogContext<'_>) -> Vec<PaletteIte
 
     for (order, item) in items.iter_mut().enumerate() {
         item.order = order;
+    }
+    items
+}
+
+pub(crate) fn switch_computer_items(
+    signed_in: bool,
+    entries: &[crate::surfaces::remote_client::SwitchComputerEntry],
+) -> Vec<PaletteItem> {
+    let hint = crate::i18n::text(if cfg!(target_os = "macos") {
+        "palette.hint.new_window_mac"
+    } else {
+        "palette.hint.new_window_win"
+    })
+    .to_owned();
+    let mut items = Vec::with_capacity(entries.len() + 1);
+    for (order, entry) in entries.iter().enumerate() {
+        let leading = if entry.computer.is_self {
+            PaletteLeading::AccentIcon(entry.glyph)
+        } else {
+            PaletteLeading::Icon(ChatIcon::generic(entry.glyph))
+        };
+        let search_text = format!(
+            "{} {} {} {}",
+            entry.computer.name,
+            entry.detail,
+            entry.computer.info.hostname,
+            if entry.computer.is_self {
+                "this computer local"
+            } else {
+                ""
+            }
+        )
+        .to_lowercase();
+        items.push(PaletteItem {
+            group: PaletteGroup::Computers,
+            leading,
+            live: false,
+            id: format!("computer-{}", entry.computer.id),
+            recent_key: "switch-computer".into(),
+            label: entry.computer.name.clone(),
+            context: Some(entry.detail.clone()),
+            shortcut: None,
+            is_pill: false,
+            is_checked: entry.current,
+            extras: PaletteRowExtras {
+                active_hint: Some(hint.clone()),
+                is_locked: entry.unpaired,
+                has_attention: entry.attention,
+                dimmed: entry.offline,
+            },
+            destination: PaletteDestination::SelectComputer(entry.computer.id.clone()),
+            search_text,
+            order,
+        });
+    }
+    if signed_in {
+        let (label, search_text) = bilingual_search(
+            "client.remote_access_settings",
+            None,
+            "remote access settings relay pair",
+        );
+        items.push(PaletteItem {
+            group: PaletteGroup::SwitchComputerSettings,
+            leading: PaletteLeading::Icon(ChatIcon::generic("sliders-horizontal.svg")),
+            live: false,
+            id: "remote-access-settings".into(),
+            recent_key: "settings".into(),
+            label,
+            context: None,
+            shortcut: None,
+            is_pill: false,
+            is_checked: false,
+            extras: Default::default(),
+            destination: PaletteDestination::OpenThisComputerSettings(SettingsPane::Remote),
+            search_text,
+            order: 0,
+        });
+    } else {
+        let (label, search_text) = bilingual_search(
+            "client.sign_in_other_computers",
+            None,
+            "sign in account login remote access",
+        );
+        items.push(PaletteItem {
+            group: PaletteGroup::Computers,
+            leading: PaletteLeading::Icon(ChatIcon::generic("log-in.svg")),
+            live: false,
+            id: "sign-in-other-computers".into(),
+            recent_key: "settings".into(),
+            label,
+            context: None,
+            shortcut: None,
+            is_pill: false,
+            is_checked: false,
+            extras: Default::default(),
+            destination: PaletteDestination::OpenThisComputerSettings(SettingsPane::Account),
+            search_text,
+            order: entries.len(),
+        });
     }
     items
 }
@@ -1570,6 +1885,7 @@ pub(crate) fn switch_theme_items(
             shortcut: None,
             is_pill: false,
             is_checked: is_active,
+            extras: Default::default(),
             destination: PaletteDestination::ApplyDarkTheme(dark),
             search_text,
             order,
@@ -1624,6 +1940,7 @@ pub(crate) fn switch_theme_items(
             shortcut: None,
             is_pill: false,
             is_checked: is_active,
+            extras: Default::default(),
             destination: PaletteDestination::ApplyLightTheme(light),
             search_text,
             order,
@@ -1718,6 +2035,7 @@ pub(crate) fn settings_items(ready_update_version: Option<&str>) -> Vec<PaletteI
                 shortcut: None,
                 is_pill: false,
                 is_checked: false,
+                extras: Default::default(),
                 destination: PaletteDestination::SettingsPage(pane),
                 search_text: search_parts.join(" ").to_lowercase(),
                 order,

@@ -603,6 +603,7 @@ pub struct IconButton {
     reveal_on_group_hover: Option<SharedString>,
     focus_handle: Option<FocusHandle>,
     tooltip: Option<SharedString>,
+    tooltip_shortcut: Option<SharedString>,
     on_press: Option<PressHandler>,
 }
 
@@ -620,6 +621,7 @@ impl IconButton {
             reveal_on_group_hover: None,
             focus_handle: None,
             tooltip: None,
+            tooltip_shortcut: None,
             on_press: None,
         }
     }
@@ -666,6 +668,11 @@ impl IconButton {
 
     pub fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
         self.tooltip = Some(tooltip.into());
+        self
+    }
+
+    pub fn tooltip_shortcut(mut self, shortcut: Option<impl Into<SharedString>>) -> Self {
+        self.tooltip_shortcut = shortcut.map(Into::into);
         self
     }
 
@@ -791,7 +798,8 @@ impl RenderOnce for IconButton {
             )
         };
         if let Some(content) = self.tooltip {
-            let tooltip = Tooltip::new(tooltip_id, content, button);
+            let tooltip =
+                Tooltip::new(tooltip_id, content, button).maybe_shortcut(self.tooltip_shortcut);
             if let Some(focus_handle) = tooltip_focus {
                 tooltip.focus_handle(focus_handle).into_any_element()
             } else {

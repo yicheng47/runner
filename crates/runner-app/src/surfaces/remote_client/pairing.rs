@@ -78,6 +78,16 @@ pub(crate) struct PairDialog {
 }
 
 impl RemoteClient {
+    pub(crate) fn open_offline_computer(
+        &mut self,
+        computer: Computer,
+        new_window: bool,
+        window: &mut Window,
+        cx: &mut Context<NativeRoot>,
+    ) {
+        self.open_computer_pair(computer, Purpose::Open { new_window }, window, cx);
+    }
+
     pub(super) fn open_computer_pair(
         &mut self,
         computer: Computer,
@@ -152,6 +162,16 @@ impl RemoteClient {
                 || dialog.field.read(cx).value().0.len() == 6
             {
                 return false;
+            }
+            if computer.paired {
+                let purpose = dialog.purpose;
+                self.ui.pair = None;
+                self.ui.pair_generation += 1;
+                if let Purpose::Open { new_window } = purpose {
+                    self.open_computer(computer, new_window, cx);
+                }
+                cx.notify();
+                return true;
             }
         }
         self.ui.pair_generation += 1;

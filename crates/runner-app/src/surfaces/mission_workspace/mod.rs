@@ -8,6 +8,7 @@ mod feed;
 mod feed_model;
 mod input;
 mod rail;
+pub(crate) use rail::RemoteMissionFocusHandles;
 mod remote;
 #[cfg(test)]
 mod remote_tests;
@@ -430,6 +431,8 @@ pub(crate) struct MissionWorkspace {
     rail_open: Option<bool>,
     pub(crate) rail_maximized: bool,
     pub(crate) rail_focus: FocusHandle,
+    rail_return_focus: Option<FocusHandle>,
+    rail_pending_show_changes: u64,
     rail_switched: bool,
     rail_resizing: bool,
     rail_width_anim: SidebarVisibilityTransition,

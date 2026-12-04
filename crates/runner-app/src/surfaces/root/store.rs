@@ -100,8 +100,14 @@ impl NativeRoot {
         }
         if revisions.locale != previous.locale {
             self.toasts.relocalize();
+            self.sync_palette_context(cx);
             self.command_palette
                 .update(cx, |palette, cx| palette.locale_changed(cx));
+        } else if self.command_palette.read(cx).is_open()
+            && (revisions.settings != previous.settings
+                || revisions.remote_enrollment != previous.remote_enrollment)
+        {
+            self.sync_palette_context(cx);
         }
         let mut recovery_toast = None;
         if reactions.sync_error {

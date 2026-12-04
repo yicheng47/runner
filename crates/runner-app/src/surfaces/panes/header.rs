@@ -1,9 +1,10 @@
 use super::*;
 use crate::file_links::FileLinkRoute;
 use crate::surfaces::files::FilesView;
+use crate::surfaces::side_panel::PanelViewId;
 
 impl NativeRoot {
-    fn showing_archived_chat(&self) -> bool {
+    pub(crate) fn showing_archived_chat(&self) -> bool {
         self.remote_client.is_local() && self.route == AppRoute::ArchivedChat
     }
 
@@ -104,6 +105,7 @@ impl NativeRoot {
 
     pub(crate) fn set_chat_panel_open(&mut self, open: bool, cx: &mut Context<Self>) {
         self.sync_chat_panel(cx);
+        self.side_panel.cancel_pending_show_changes();
         if self.remote_client.is_active() {
             self.remote_client.set_chat_panel_open(open);
             cx.notify();
@@ -117,7 +119,81 @@ impl NativeRoot {
         self.side_panel.contains_focus(window, cx)
     }
 
+    pub(crate) fn active_chat_panel_context(&self, cx: &App) -> Option<PanelContext> {
+        let surface = if self.showing_archived_chat() {
+            PanelSurface::Chat
+        } else {
+            side_panel_surface(self.active_tab_is_terminal(cx))
+        };
+        if self.remote_client.is_active() {
+            let focused = self
+                .front_page_layout()
+                .and_then(PaneLayout::focused_session_id);
+            self.panel_session_for(focused, cx)
+                .map(|(id, _)| PanelContext {
+                    following: self.split_following_badge(&id, cx),
+                    subject: PanelSubject::Session(id),
+                    surface,
+                    cwd: None,
+                    project: None,
+                    remote: true,
+                })
+        } else {
+            let detail = if self.showing_archived_chat() {
+                self.archived_chat_detail.as_ref()
+            } else {
+                self.active_chat_detail.as_ref()
+            };
+            detail.map(|detail| self.chat_panel_context(detail, surface, cx))
+        }
+    }
+
+    pub(crate) fn chat_right_sidebar_availability(
+        &self,
+        cx: &App,
+    ) -> side_panel::RightSidebarAvailability {
+        let settings = self.settings(cx);
+        if !settings.show_side_panel {
+            return Default::default();
+        }
+        let surface = if self.showing_archived_chat() {
+            PanelSurface::Chat
+        } else {
+            side_panel_surface(self.active_tab_is_terminal(cx))
+        };
+        let context = self.active_chat_panel_context(cx);
+        let toggle = side_panel_available(settings, surface);
+        let show_files = settings.files_view;
+        let show_changes = settings.changes_view
+            && context
+                .as_ref()
+                .is_some_and(|ctx| self.side_panel.files.changes_available_for(ctx, cx));
+        let search_files = self.remote_client.is_local()
+            && !self.showing_archived_chat()
+            && settings.files_view
+            && self.active_focused_session_id().is_some();
+        side_panel::RightSidebarAvailability {
+            toggle,
+            show_files,
+            show_changes,
+            show_sessions: false,
+            search_files,
+        }
+    }
+
     pub(crate) fn focus_chat_panel_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_chat_panel_with_mode(false, window, cx);
+    }
+
+    fn focus_chat_panel_with_mode(
+        &mut self,
+        reveal_rail: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.chat_panel_contains_focus(window, cx) {
+            self.side_panel.return_focus = window.focused(cx);
+        }
         let surface = if self.showing_archived_chat() {
             PanelSurface::Chat
         } else {
@@ -126,14 +202,242 @@ impl NativeRoot {
         let settings = self.settings(cx);
         let selection = self.active_chat_panel_selection();
         let shown = side_panel::shown(surface, settings, &selection);
-        let detail = if self.showing_archived_chat() {
-            self.archived_chat_detail.as_ref()
-        } else {
-            self.active_chat_detail.as_ref()
-        };
-        let subject = detail.map(|d| PanelSubject::Session(d.session_id.clone()));
+        let context = self.active_chat_panel_context(cx);
+        let widened = self.active_chat_panel_layout(cx).widened;
         self.side_panel
-            .focus_shown(subject.as_ref(), shown, window, cx);
+            .focus_shown(context.as_ref(), shown, widened, reveal_rail, window, cx);
+    }
+
+    fn return_focus_from_chat_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.remote_client.is_local() && self.side_panel.maximized {
+            self.side_panel.set_maximized(false);
+        }
+        let saved = self.side_panel.return_focus.take();
+        if self.showing_archived_chat() {
+            self.chat_focus.focus(window, cx);
+            return;
+        }
+        if let Some(handle) = saved {
+            let valid_in_tab = self.front_page_layout().is_some_and(|layout| {
+                let mut ids = layout.session_ids();
+                if layout.drawer_open() {
+                    if let Some(shell_id) = layout.active_drawer_shell() {
+                        ids.push(shell_id.to_owned());
+                    }
+                }
+                ids.iter().any(|id| {
+                    if self.remote_client.is_active() {
+                        self.remote_client.remote_terminal_focus(id).as_ref() == Some(&handle)
+                    } else {
+                        self.attached
+                            .get(id)
+                            .is_some_and(|chat| chat.terminal_focus == handle)
+                    }
+                })
+            });
+            if valid_in_tab {
+                handle.focus(window, cx);
+                return;
+            }
+        }
+        self.focus_active_terminal(window, cx);
+    }
+
+    pub(crate) fn toggle_chat_right_sidebar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_chat_panel(cx);
+        self.side_panel.cancel_pending_show_changes();
+        if !self.chat_right_sidebar_availability(cx).toggle {
+            return;
+        }
+        if self.chat_panel_is_open(cx) {
+            let return_focus =
+                self.chat_panel_contains_focus(window, cx) || self.side_panel.maximized;
+            self.set_chat_panel_open(false, cx);
+            if return_focus {
+                self.return_focus_from_chat_panel(window, cx);
+            }
+        } else {
+            self.set_chat_panel_open(true, cx);
+            self.focus_chat_panel_shown(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn show_chat_right_sidebar_view(
+        &mut self,
+        view: PanelViewId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_chat_panel(cx);
+        self.side_panel.cancel_pending_show_changes();
+        let settings = self.settings(cx);
+        if !settings.show_side_panel {
+            return;
+        }
+        let Some(context) = self.active_chat_panel_context(cx) else {
+            return;
+        };
+        match view {
+            PanelViewId::Files => {
+                if !settings.files_view {
+                    return;
+                }
+            }
+            PanelViewId::Changes => {
+                if !settings.changes_view {
+                    return;
+                }
+                match self.side_panel.files.changes_git_for(&context, cx) {
+                    Some(true) => {}
+                    Some(false) => return,
+                    None => {
+                        self.probe_and_show_chat_changes(context, window, cx);
+                        return;
+                    }
+                }
+            }
+            PanelViewId::Sessions => return,
+        }
+        self.apply_show_chat_right_sidebar_view(view, &context, window, cx);
+    }
+
+    fn probe_and_show_chat_changes(
+        &mut self,
+        context: PanelContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let intent_gen = self.side_panel.pending_show_changes;
+        #[cfg(test)]
+        let (probe_gen, gate) =
+            self.side_panel
+                .files
+                .begin_changes_action_probe(&context, Some(cx.entity_id()), cx);
+        #[cfg(not(test))]
+        let probe_gen =
+            self.side_panel
+                .files
+                .begin_changes_action_probe(&context, Some(cx.entity_id()), cx);
+        let client = self.app_store.read(cx).client.clone();
+        let files_subject = match &context.subject {
+            side_panel::PanelSubject::Session(id) => {
+                runner_core::protocol::files::FilesSubject::Session(id.clone())
+            }
+            side_panel::PanelSubject::Mission(id) => {
+                runner_core::protocol::files::FilesSubject::Mission(id.clone())
+            }
+        };
+        let work = cx.background_spawn(async move {
+            let outcome = client.files_root(&files_subject).ok().map(|outcome| {
+                matches!(
+                    outcome,
+                    runner_core::protocol::files::FilesRootOutcome::Root(root) if root.git.is_some()
+                )
+            });
+            #[cfg(test)]
+            let ack = match gate {
+                Some(gate) => Some(gate.wait().await),
+                None => None,
+            };
+            #[cfg(test)]
+            {
+                (outcome, ack)
+            }
+            #[cfg(not(test))]
+            {
+                outcome
+            }
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            #[cfg(test)]
+            let (is_git, _ack) = work.await;
+            #[cfg(not(test))]
+            let is_git = work.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                let still_current = this
+                    .side_panel
+                    .files
+                    .record_changes_action_probe_if_current(&context, probe_gen, is_git, cx);
+                let Some(is_git) = is_git else {
+                    return;
+                };
+                if this.command_palette.read(cx).is_open() {
+                    if still_current {
+                        this.sync_palette_context(cx);
+                    }
+                    return;
+                }
+                if !still_current
+                    || this.side_panel.pending_show_changes != intent_gen
+                    || !is_git
+                    || !this.showing_chat_panel_route()
+                {
+                    return;
+                }
+                let settings = this.settings(cx);
+                if !settings.show_side_panel || !settings.changes_view {
+                    return;
+                }
+                if this.active_chat_panel_context(cx).as_ref() != Some(&context) {
+                    return;
+                }
+                this.apply_show_chat_right_sidebar_view(PanelViewId::Changes, &context, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn apply_show_chat_right_sidebar_view(
+        &mut self,
+        view: PanelViewId,
+        context: &PanelContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let surface = if self.showing_archived_chat() {
+            PanelSurface::Chat
+        } else {
+            side_panel_surface(self.active_tab_is_terminal(cx))
+        };
+        let open = self.chat_panel_is_open(cx);
+        let selection = self.active_chat_panel_selection();
+        let shown = side_panel::shown(surface, self.settings(cx), &selection);
+        let widened = self.active_chat_panel_layout(cx).widened;
+        let rail_visible = context.remote
+            || !self
+                .side_panel
+                .files
+                .rail_hidden_for(&context.subject, widened, cx);
+        let tool_focused = if context.remote {
+            self.side_panel.focus.contains_focused(window, cx)
+        } else {
+            self.side_panel
+                .files
+                .view_contains_focus(&context.subject, view, window, cx)
+        };
+        if open && rail_visible && shown == Some(view) && tool_focused {
+            self.return_focus_from_chat_panel(window, cx);
+            cx.notify();
+            return;
+        }
+        if !self.chat_panel_contains_focus(window, cx) {
+            self.side_panel.return_focus = window.focused(cx);
+        }
+        if self.remote_client.is_active() {
+            self.remote_client.select_chat_panel_mode(view);
+        } else {
+            self.side_panel.surfaces.selection.select(view);
+        }
+        if !open {
+            self.set_chat_panel_open(true, cx);
+        }
+        self.focus_chat_panel_with_mode(true, window, cx);
+        cx.notify();
     }
 
     pub(crate) fn chat_panel_effectively_maximized(&self, cx: &App) -> bool {
@@ -239,6 +543,10 @@ impl NativeRoot {
                     IconButton::new("open-chat-panel", "panel-right-hidden.svg")
                         .size(IconButtonSize::Sm)
                         .tooltip(crate::i18n::text("ui.open_side_panel"))
+                        .tooltip_shortcut(crate::keymap::shortcut_hint(
+                            "toggle-right-sidebar",
+                            &self.settings(cx).keymap_overrides,
+                        ))
                         .on_press(move |window, cx| {
                             root.update(cx, |this, cx| {
                                 this.set_chat_panel_open(true, cx);
@@ -525,6 +833,15 @@ impl NativeRoot {
         cx.notify();
     }
 
+    pub(crate) fn active_chat_panel_layout(&self, cx: &App) -> side_panel::PanelLayout {
+        let detail = if self.showing_archived_chat() {
+            self.archived_chat_detail.as_ref()
+        } else {
+            self.active_chat_detail.as_ref()
+        };
+        self.chat_panel_layout(detail, self.active_chat_split_columns(), cx)
+    }
+
     /// The chat panel's width, widened state, and Docked vs Sheet presentation.
     pub(super) fn chat_panel_layout(
         &self,
@@ -800,6 +1117,13 @@ impl NativeRoot {
         };
         if !show_panel {
             self.side_panel.files.hide(cx);
+            if self.settings(cx).show_side_panel && self.settings(cx).changes_view {
+                if let Some(context) = self.active_chat_panel_context(cx) {
+                    self.side_panel
+                        .files
+                        .probe_changes_git(&context, Some(cx.entity_id()), cx);
+                }
+            }
             return div()
                 .id("chat-side-panel")
                 .relative()
@@ -819,6 +1143,7 @@ impl NativeRoot {
         let shown = side_panel::shown(surface, &settings, &selection);
         let handler: side_panel::SurfaceHandler = Rc::new(move |action, _window, cx| {
             surface_root.update(cx, |this, cx| {
+                this.side_panel.cancel_pending_show_changes();
                 match action {
                     side_panel::SurfaceAction::Select(id) => {
                         if this.remote_client.is_active() {
@@ -916,10 +1241,13 @@ impl NativeRoot {
                 });
             area.into_any_element()
         });
+        let collapse_shortcut =
+            crate::keymap::shortcut_hint("toggle-right-sidebar", &settings.keymap_overrides);
         let make_collapse_button: Rc<dyn Fn(&mut App) -> AnyElement> = Rc::new(move |_| {
             let collapse_root = collapse_root.clone();
             IconButton::new("collapse-chat-panel", "panel-right-open.svg")
                 .tooltip(crate::i18n::text("ui.collapse_side_panel"))
+                .tooltip_shortcut(collapse_shortcut.clone())
                 .on_press(move |window, cx| {
                     collapse_root.update(cx, |this, cx| {
                         let return_focus = this.chat_panel_contains_focus(window, cx)

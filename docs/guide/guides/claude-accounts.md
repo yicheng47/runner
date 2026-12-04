@@ -10,11 +10,11 @@ Each account shows its sign-in status, email and any available organization or p
 
 ## Switch the active account
 
-Choose **Use** beside a signed-in account, or select it from the Claude Code dropdown in the usage popover. The dropdown lists signed-in accounts and their weekly usage. **Manage accounts…** opens the Claude Code settings page. The popover, footer and **Settings → Usage** show the active account’s usage. Usage settings control sidebar badges, the check interval and the 5-hour window. Near-the-limit notifications cover the active account only.
+Choose **Use** beside a signed-in account, or select it from the Claude Code dropdown in the usage popover. The dropdown lists signed-in accounts and their weekly usage. **Manage accounts…** opens the Claude Code settings page. The popover, footer and **Settings → Usage** show the active account’s usage. Usage settings control left sidebar badges, the check interval and the 5-hour window. Near-the-limit notifications cover the active account only.
 
 The selected account shows **Active**, including when it is also **main**; both badges appear together.
 
-The active account applies to new direct chats, role chats, crew members, resumed chats and recovery after a restart. Running sessions keep their original account. With several accounts configured, a Claude Code pane shows its account after the title, and its side panel shows **Account** and the `config` folder.
+The active account applies to new direct chats, role chats, crew members, resumed chats and recovery after a restart. Running sessions keep their original account. With several accounts configured, a Claude Code pane shows its account after the title, and its right sidebar shows **Account** and the `config` folder.
 
 A role or launch environment that explicitly sets `CLAUDE_CONFIG_DIR` keeps that pin. An explicit `~/.claude` pin is distinct from the original native sign-in, which leaves the variable unset.
 

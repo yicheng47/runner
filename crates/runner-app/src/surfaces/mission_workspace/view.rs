@@ -716,6 +716,10 @@ impl MissionWorkspace {
             (self.settings(cx).show_side_panel && !self.rail_is_open(cx)).then(|| {
                 IconButton::new("open-mission-rail", "panel-right-hidden.svg")
                     .tooltip(crate::i18n::text("ui.open_side_panel"))
+                    .tooltip_shortcut(crate::keymap::shortcut_hint(
+                        "toggle-right-sidebar",
+                        &self.settings(cx).keymap_overrides,
+                    ))
                     .on_press(move |_, cx| {
                         open_rail_root.update(cx, |this, cx| {
                             this.set_rail_open(true, cx);

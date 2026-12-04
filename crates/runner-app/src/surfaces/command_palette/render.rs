@@ -140,6 +140,7 @@ impl Render for CommandPaletteState {
         };
 
         div()
+            .key_context("CommandPalette")
             .absolute()
             .inset_0()
             .flex()
@@ -220,9 +221,22 @@ impl CommandPaletteState {
         let leading = match &item.leading {
             PaletteLeading::Icon(icon) => icon.render(
                 rems(14. / 16.),
-                icon.color(theme::muted(), item.live),
+                icon.color(
+                    if item.extras.dimmed {
+                        theme::faint()
+                    } else {
+                        theme::muted()
+                    },
+                    item.live,
+                ),
                 item.live,
             ),
+            PaletteLeading::AccentIcon(path) => svg()
+                .path(*path)
+                .size(rems(14. / 16.))
+                .flex_none()
+                .text_color(theme::accent())
+                .into_any_element(),
             PaletteLeading::ThemeSwatch(variant) => {
                 let colors = theme::colors_for(*variant);
                 div()
@@ -245,13 +259,33 @@ impl CommandPaletteState {
             }
         };
 
-        let has_trailing = item.shortcut.is_some() || item.is_pill || item.is_checked;
+        let active_hint = active.then(|| item.extras.active_hint.clone()).flatten();
+        let has_trailing = item.shortcut.is_some()
+            || active_hint.is_some()
+            || item.is_pill
+            || item.is_checked
+            || item.extras.is_locked
+            || item.extras.has_attention;
         let trailing = has_trailing.then(|| {
             div()
                 .flex_none()
                 .flex()
                 .items_center()
                 .gap(rems(6. / 16.))
+                .children(active_hint.map(|hint| {
+                    div()
+                        .when(cfg!(test), |el| {
+                            el.debug_selector(|| "PALETTE_NEW_WINDOW_HINT".into())
+                        })
+                        .flex_none()
+                        .rounded(rems(4. / 16.))
+                        .bg(theme::bg())
+                        .px(rems(6. / 16.))
+                        .py(rems(2. / 16.))
+                        .text_size(theme::text_meta())
+                        .text_color(theme::faint())
+                        .child(hint)
+                }))
                 .children(item.shortcut.clone().map(|shortcut| {
                     div()
                         .flex_none()
@@ -272,9 +306,36 @@ impl CommandPaletteState {
                             .text_color(theme::faint()),
                     )
                 })
+                .when(item.extras.has_attention, |el| {
+                    el.child(
+                        div()
+                            .when(cfg!(test), |dot| {
+                                dot.debug_selector(|| "PALETTE_COMPUTER_ATTENTION".into())
+                            })
+                            .flex_none()
+                            .size(rems(7. / 16.))
+                            .rounded_full()
+                            .bg(theme::accent()),
+                    )
+                })
+                .when(item.extras.is_locked, |el| {
+                    el.child(
+                        svg()
+                            .when(cfg!(test), |lock| {
+                                lock.debug_selector(|| "PALETTE_COMPUTER_LOCK".into())
+                            })
+                            .path("lock.svg")
+                            .size(rems(13. / 16.))
+                            .flex_none()
+                            .text_color(theme::faint()),
+                    )
+                })
                 .when(item.is_checked, |el| {
                     el.child(
                         svg()
+                            .when(cfg!(test), |check| {
+                                check.debug_selector(|| "PALETTE_ROW_CHECK".into())
+                            })
                             .path("check.svg")
                             .size(rems(13. / 16.))
                             .flex_none()
@@ -312,9 +373,9 @@ impl CommandPaletteState {
                     });
                 }
             })
-            .on_click(move |_, window, cx| {
+            .on_click(move |event: &gpui::ClickEvent, window, cx| {
                 click_palette.update(cx, |palette, palette_cx| {
-                    palette.select(index, window, palette_cx)
+                    palette.select(index, event.modifiers().shift, window, palette_cx)
                 });
             })
             .child(
@@ -332,7 +393,11 @@ impl CommandPaletteState {
                             .truncate()
                             .text_size(theme::text_body())
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::text())
+                            .text_color(if item.extras.dimmed {
+                                theme::faint()
+                            } else {
+                                theme::text()
+                            })
                             .child(item.label.clone()),
                     )
                     .children(item.context.clone().map(|context| {

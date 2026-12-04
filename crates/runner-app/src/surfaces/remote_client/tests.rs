@@ -5786,7 +5786,11 @@ fn switching_computers_restores_each_hosts_saved_sidebar_view() {
         local
     );
     let overrides = store.update(&mut cx, |store, _| {
-        let mut shortcut = crate::keymap::entry("new-chat").unwrap().default.clone();
+        let mut shortcut = crate::keymap::entry("new-chat")
+            .unwrap()
+            .default
+            .clone()
+            .unwrap();
         shortcut.shift = !shortcut.shift;
         store
             .settings

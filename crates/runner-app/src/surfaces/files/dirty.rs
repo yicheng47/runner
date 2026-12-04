@@ -19,14 +19,24 @@ pub(super) struct DirtyTracker {
     client: DaemonClient,
     pub(super) active: bool,
     key: Option<(PanelSubject, Option<String>, Option<String>)>,
-    last_subject: Option<PanelSubject>,
+    pub(super) synced_subject: Option<PanelSubject>,
     pub(super) watched: Option<PathBuf>,
     watch_chain: Option<Task<()>>,
     dirty: bool,
-    is_git: Option<bool>,
-    owner: Option<EntityId>,
+    pub(super) is_git: Option<bool>,
+    availability_key: Option<(PanelSubject, Option<String>, Option<String>)>,
+    availability_generation: u64,
+    probing_generation: Option<u64>,
+    probe_hub: Option<Subscription>,
+    owners: Vec<EntityId>,
     generation: u64,
     pub(super) hub: Option<Subscription>,
+    #[cfg(test)]
+    fail_next_git_probe: bool,
+    #[cfg(test)]
+    probe_attempts: usize,
+    #[cfg(test)]
+    probe_failures: usize,
 }
 
 impl DirtyTracker {
@@ -39,19 +49,54 @@ impl DirtyTracker {
             client,
             active: false,
             key: None,
-            last_subject: None,
+            synced_subject: None,
             watched: None,
             watch_chain: None,
             dirty: false,
             is_git: None,
-            owner: None,
+            availability_key: None,
+            availability_generation: 0,
+            probing_generation: None,
+            probe_hub: None,
+            owners: Vec::new(),
             generation: 0,
             hub: None,
+            #[cfg(test)]
+            fail_next_git_probe: false,
+            #[cfg(test)]
+            probe_attempts: 0,
+            #[cfg(test)]
+            probe_failures: 0,
+        }
+    }
+
+    fn key_for(context: &PanelContext) -> (PanelSubject, Option<String>, Option<String>) {
+        (
+            context.subject.clone(),
+            context.cwd.clone(),
+            context.project.clone(),
+        )
+    }
+
+    fn register_owner(&mut self, owner: Option<EntityId>) {
+        if let Some(owner) = owner
+            && !self.owners.contains(&owner)
+        {
+            self.owners.push(owner);
+        }
+    }
+
+    fn ensure_probe_hub(&mut self, cx: &mut Context<Self>) {
+        if self.probe_hub.is_none() {
+            let hub = hub(&self.client, cx);
+            self.probe_hub = Some(cx.subscribe(&hub, |this, _: Entity<FilesHub>, event, cx| {
+                this.on_probe_event(event, cx);
+            }));
         }
     }
 
     fn notify_owner(&self, cx: &mut Context<Self>) {
-        if let Some(owner) = self.owner {
+        for &owner in &self.owners {
             cx.defer(move |cx| cx.notify(owner));
         }
     }
@@ -84,13 +129,208 @@ impl DirtyTracker {
         self.hub = None;
         self.key = None;
         self.generation += 1;
+        if self.availability_key.is_some() {
+            self.ensure_probe_hub(cx);
+        }
         self.unwatch(cx);
     }
 
     pub(super) fn release(&mut self, cx: &mut Context<Self>) {
-        self.deactivate(cx);
+        self.active = false;
+        self.hub = None;
+        self.key = None;
+        self.generation += 1;
+        self.unwatch(cx);
+        self.probe_hub = None;
+        self.availability_key = None;
+        self.synced_subject = None;
+        self.is_git = None;
+        self.probing_generation = None;
+        self.availability_generation += 1;
+        self.owners.clear();
         if let Some(task) = self.watch_chain.take() {
             task.detach();
+        }
+    }
+
+    pub(super) fn availability_is_git_for(&self, context: &PanelContext) -> Option<bool> {
+        let key = Self::key_for(context);
+        (self.availability_key.as_ref() == Some(&key))
+            .then_some(self.is_git)
+            .flatten()
+    }
+
+    pub(super) fn begin_action_probe(
+        &mut self,
+        context: &PanelContext,
+        owner: Option<EntityId>,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        self.register_owner(owner);
+        self.ensure_probe_hub(cx);
+        let next_key = Self::key_for(context);
+        if self.availability_key.as_ref() != Some(&next_key) {
+            self.availability_key = Some(next_key);
+            self.is_git = None;
+            self.availability_generation += 1;
+        }
+        self.probing_generation = Some(self.availability_generation);
+        self.availability_generation
+    }
+
+    pub(super) fn record_action_probe_if_current(
+        &mut self,
+        context: &PanelContext,
+        probe_generation: u64,
+        is_git: Option<bool>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = Self::key_for(context);
+        if self.availability_generation != probe_generation
+            || self.availability_key.as_ref() != Some(&key)
+        {
+            return false;
+        }
+        if self.probing_generation == Some(probe_generation) {
+            self.probing_generation = None;
+        }
+        if let Some(is_git) = is_git {
+            if self.is_git != Some(is_git) {
+                self.is_git = Some(is_git);
+                self.notify_owner(cx);
+            }
+        }
+        true
+    }
+
+    pub(super) fn probe_git(
+        &mut self,
+        context: &PanelContext,
+        owner: Option<EntityId>,
+        cx: &mut Context<Self>,
+    ) -> Option<bool> {
+        self.register_owner(owner);
+        if context.remote {
+            return Some(true);
+        }
+        self.ensure_probe_hub(cx);
+        let next_key = Self::key_for(context);
+        if self.availability_key.as_ref() == Some(&next_key) {
+            if let Some(is_git) = self.is_git {
+                return Some(is_git);
+            }
+            if !self.active && self.probing_generation != Some(self.availability_generation) {
+                self.start_git_probe(context.subject.clone(), cx);
+            }
+            return None;
+        }
+        self.availability_key = Some(next_key);
+        self.is_git = None;
+        self.probing_generation = None;
+        self.availability_generation += 1;
+        self.start_git_probe(context.subject.clone(), cx);
+        None
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_next_git_probe(&mut self) {
+        self.fail_next_git_probe = true;
+    }
+
+    #[cfg(test)]
+    pub(super) fn probe_in_flight(&self) -> bool {
+        self.probing_generation == Some(self.availability_generation)
+    }
+
+    #[cfg(test)]
+    pub(super) fn probe_stats(&self) -> (usize, usize) {
+        (self.probe_attempts, self.probe_failures)
+    }
+
+    fn start_git_probe(&mut self, subject: PanelSubject, cx: &mut Context<Self>) {
+        let generation = self.availability_generation;
+        self.probing_generation = Some(generation);
+        #[cfg(test)]
+        {
+            self.probe_attempts += 1;
+        }
+        #[cfg(test)]
+        let force_fail = std::mem::take(&mut self.fail_next_git_probe);
+        let client = self.client.clone();
+        let files_subject = match subject {
+            PanelSubject::Session(id) => FilesSubject::Session(id),
+            PanelSubject::Mission(id) => FilesSubject::Mission(id),
+        };
+        let work = cx.background_spawn(async move {
+            #[cfg(test)]
+            if force_fail {
+                return None;
+            }
+            let outcome = client.files_root(&files_subject).ok()?;
+            Some(matches!(
+                outcome,
+                FilesRootOutcome::Root(root) if root.git.is_some()
+            ))
+        });
+        cx.spawn(async move |this, cx| {
+            let is_git = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.availability_generation != generation {
+                    return;
+                }
+                if this.probing_generation == Some(generation) {
+                    this.probing_generation = None;
+                }
+                #[cfg(test)]
+                if is_git.is_none() {
+                    this.probe_failures += 1;
+                }
+                if let Some(is_git) = is_git
+                    && this.is_git != Some(is_git)
+                {
+                    this.is_git = Some(is_git);
+                    this.notify_owner(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn on_probe_event(&mut self, event: &FilesEvent, cx: &mut Context<Self>) {
+        match event {
+            FilesEvent::RootChanged { subject, .. } => {
+                if self
+                    .availability_key
+                    .as_ref()
+                    .is_some_and(|(s, _, _)| s == subject)
+                {
+                    let had_value = self.is_git.take().is_some();
+                    self.synced_subject = None;
+                    self.probing_generation = None;
+                    self.availability_generation += 1;
+                    if had_value {
+                        self.notify_owner(cx);
+                    }
+                    if !self.active {
+                        self.start_git_probe(subject.clone(), cx);
+                    }
+                }
+            }
+            FilesEvent::Resync { .. } => {
+                if let Some((subject, _, _)) = self.availability_key.clone() {
+                    let had_value = self.is_git.take().is_some();
+                    self.synced_subject = None;
+                    self.probing_generation = None;
+                    self.availability_generation += 1;
+                    if had_value {
+                        self.notify_owner(cx);
+                    }
+                    if !self.active {
+                        self.start_git_probe(subject, cx);
+                    }
+                }
+            }
+            FilesEvent::Status { .. } | FilesEvent::Changed(_) | FilesEvent::Viewed(_) => {}
         }
     }
 
@@ -103,22 +343,36 @@ impl DirtyTracker {
         active_git: Option<bool>,
         cx: &mut Context<Self>,
     ) -> (bool, Option<bool>) {
-        self.owner = owner;
+        self.register_owner(owner);
         if context.remote {
             self.deactivate(cx);
-            self.last_subject = None;
+            self.availability_key = None;
+            self.synced_subject = None;
             self.dirty = false;
             self.is_git = Some(true);
+            self.probing_generation = None;
+            self.availability_generation += 1;
             return (false, Some(true));
         }
-        let subject_changed = self.last_subject.as_ref() != Some(&context.subject);
+        let next_key = Self::key_for(context);
+        let key_changed = self.availability_key.as_ref() != Some(&next_key);
+        let subject_changed = self.synced_subject.as_ref() != Some(&context.subject);
+        if key_changed {
+            self.availability_key = Some(next_key.clone());
+            self.probing_generation = None;
+            self.availability_generation += 1;
+        }
         if external_watch_owner {
             self.deactivate(cx);
-            self.last_subject = Some(context.subject.clone());
+            self.synced_subject = Some(context.subject.clone());
             if let Some(git) = active_git {
-                self.is_git = Some(git);
-            } else if subject_changed {
+                if self.is_git != Some(git) {
+                    self.is_git = Some(git);
+                    self.availability_generation += 1;
+                }
+            } else if subject_changed || key_changed {
                 self.is_git = None;
+                self.availability_generation += 1;
             }
             if self.is_git == Some(false) {
                 self.dirty = false;
@@ -137,15 +391,10 @@ impl DirtyTracker {
                 this.on_event(event, cx);
             }));
         }
-        let next_key = (
-            context.subject.clone(),
-            context.cwd.clone(),
-            context.project.clone(),
-        );
         if self.key.as_ref() != Some(&next_key) {
             self.key = Some(next_key);
-            self.last_subject = Some(context.subject.clone());
-            if subject_changed {
+            self.synced_subject = Some(context.subject.clone());
+            if subject_changed || key_changed {
                 self.dirty = false;
                 self.is_git = None;
             }

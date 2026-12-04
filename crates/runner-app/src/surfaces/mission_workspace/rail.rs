@@ -18,6 +18,12 @@ use crate::surfaces::files::FilesView;
 use crate::surfaces::side_panel::{self, PanelContext, PanelSubject, PanelSurface};
 use crate::*;
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RemoteMissionFocusHandles {
+    pub(crate) session: Option<gpui::FocusHandle>,
+    pub(crate) drawer: Option<gpui::FocusHandle>,
+}
+
 impl MissionWorkspace {
     pub(super) fn rail_is_open(&self, cx: &App) -> bool {
         side_panel::resolved_open(
@@ -30,6 +36,7 @@ impl MissionWorkspace {
     }
 
     pub(super) fn set_rail_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.cancel_pending_rail_show_changes();
         self.rail_open = Some(open);
         if !open {
             self.rail_maximized = false;
@@ -37,22 +44,373 @@ impl MissionWorkspace {
         cx.notify();
     }
 
+    pub(super) fn cancel_pending_rail_show_changes(&mut self) {
+        self.rail_pending_show_changes = self.rail_pending_show_changes.wrapping_add(1);
+    }
+
     pub(crate) fn rail_contains_focus(&self, window: &Window, cx: &App) -> bool {
-        self.rail_focus.contains_focused(window, cx)
+        self.rail_focus.contains_focused(window, cx) || self.rail_files.contains_focus(window, cx)
+    }
+
+    pub(crate) fn probe_rail_changes_git(
+        &self,
+        notify: Option<gpui::EntityId>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(mission) = self.mission_view() {
+            let context = self.rail_context(mission);
+            self.rail_files.probe_changes_git(&context, notify, cx);
+        }
+    }
+
+    pub(crate) fn active_remote_focus_ids(&self) -> (Option<&str>, Option<&str>) {
+        let session = match &self.active_tab {
+            MissionTab::Session(id) => Some(id.as_str()),
+            MissionTab::Feed => None,
+        };
+        let drawer = self
+            .layout
+            .drawer
+            .open()
+            .then(|| self.layout.drawer.active_shell())
+            .flatten();
+        (session, drawer)
+    }
+
+    pub(crate) fn rail_availability(&self, cx: &App) -> side_panel::RightSidebarAvailability {
+        let settings = self.settings(cx);
+        let Some(mission) = self.mission_view() else {
+            return Default::default();
+        };
+        if !settings.show_side_panel {
+            return Default::default();
+        }
+        let context = self.rail_context(mission);
+        let toggle = crate::surfaces::panes::side_panel_available(settings, PanelSurface::Mission);
+        let show_files = settings.files_view;
+        let show_changes =
+            settings.changes_view && self.rail_files.changes_available_for(&context, cx);
+        let search_files = !self.presentation.is_remote() && settings.files_view;
+        side_panel::RightSidebarAvailability {
+            toggle,
+            show_files,
+            show_changes,
+            show_sessions: true,
+            search_files,
+        }
     }
 
     pub(crate) fn focus_rail_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_rail_with_mode(false, window, cx);
+    }
+
+    fn focus_rail_with_mode(
+        &mut self,
+        reveal_rail: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.rail_contains_focus(window, cx) {
+            self.rail_return_focus = window.focused(cx);
+        }
         let settings = self.settings(cx);
         let shown = side_panel::shown(
             PanelSurface::Mission,
             settings,
             &self.rail_surfaces.selection,
         );
-        let subject = self
+        let context = self
             .mission_view()
-            .map(|mission| PanelSubject::Mission(mission.id));
-        self.rail_files
-            .focus_shown(subject.as_ref(), shown, &self.rail_focus, window, cx);
+            .map(|mission| self.rail_context(mission));
+        let widened = self.rail_layout(cx).widened;
+        self.rail_files.ensure_and_focus_shown(
+            context.as_ref(),
+            shown,
+            widened,
+            reveal_rail,
+            &self.rail_focus,
+            window,
+            cx,
+        );
+    }
+
+    fn resolve_remote_focus_handles_outside_shell(&self, cx: &App) -> RemoteMissionFocusHandles {
+        if !self.presentation.is_remote() {
+            return Default::default();
+        }
+        let Some(shell) = self.shell.upgrade() else {
+            return Default::default();
+        };
+        let root = shell.read(cx);
+        let session = match &self.active_tab {
+            MissionTab::Session(id) => root.remote_client.remote_terminal_focus(id),
+            MissionTab::Feed => None,
+        };
+        let drawer = self
+            .layout
+            .drawer
+            .open()
+            .then(|| self.layout.drawer.active_shell())
+            .flatten()
+            .and_then(|id| root.remote_client.remote_terminal_focus(id));
+        RemoteMissionFocusHandles { session, drawer }
+    }
+
+    pub(crate) fn return_focus_from_rail(
+        &mut self,
+        remote_focus: RemoteMissionFocusHandles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.rail_maximized {
+            self.rail_maximized = false;
+        }
+        if let Some(handle) = self.rail_return_focus.take() {
+            let composer_focus = self.composer_input.read(cx).focus_handle();
+            let valid_composer = self.active_tab == MissionTab::Feed && handle == composer_focus;
+            let valid_drawer = self.layout.drawer.open()
+                && if self.presentation.is_remote() {
+                    remote_focus.drawer.as_ref() == Some(&handle)
+                } else {
+                    self.layout.drawer.active_shell().is_some_and(|shell_id| {
+                        self.attached
+                            .get(shell_id)
+                            .is_some_and(|chat| chat.terminal_focus == handle)
+                    })
+                };
+            let valid_session = matches!(&self.active_tab, MissionTab::Session(id) if {
+                if self.presentation.is_remote() {
+                    remote_focus.session.as_ref() == Some(&handle)
+                } else {
+                    self.attached
+                        .get(id)
+                        .is_some_and(|chat| chat.terminal_focus == handle)
+                }
+            });
+            if valid_composer || valid_drawer || valid_session || handle == self.root_focus {
+                handle.focus(window, cx);
+                return;
+            }
+        }
+        if self.active_tab == MissionTab::Feed && !self.layout.drawer.open() {
+            self.composer_input
+                .read(cx)
+                .focus_handle()
+                .focus(window, cx);
+            return;
+        }
+        self.focus_active_mission_terminal(window, cx);
+    }
+
+    pub(crate) fn toggle_right_sidebar(
+        &mut self,
+        remote_focus: RemoteMissionFocusHandles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_pending_rail_show_changes();
+        if !self.rail_availability(cx).toggle {
+            return;
+        }
+        if self.rail_is_open(cx) {
+            let return_focus = self.rail_contains_focus(window, cx) || self.rail_maximized;
+            self.set_rail_open(false, cx);
+            if return_focus {
+                self.return_focus_from_rail(remote_focus, window, cx);
+            }
+        } else {
+            self.set_rail_open(true, cx);
+            self.focus_rail_shown(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn show_right_sidebar_view(
+        &mut self,
+        view: PanelViewId,
+        remote_focus: RemoteMissionFocusHandles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_pending_rail_show_changes();
+        let settings = self.settings(cx);
+        let Some(mission) = self.mission_view() else {
+            return;
+        };
+        if !settings.show_side_panel {
+            return;
+        }
+        let context = self.rail_context(mission);
+        match view {
+            PanelViewId::Files => {
+                if !settings.files_view {
+                    return;
+                }
+            }
+            PanelViewId::Changes => {
+                if !settings.changes_view {
+                    return;
+                }
+                match self.rail_files.changes_git_for(&context, cx) {
+                    Some(true) => {}
+                    Some(false) => return,
+                    None => {
+                        self.probe_and_show_rail_changes(context, remote_focus, window, cx);
+                        return;
+                    }
+                }
+            }
+            PanelViewId::Sessions => {}
+        }
+        self.apply_show_right_sidebar_view(view, &context, remote_focus, window, cx);
+    }
+
+    fn probe_and_show_rail_changes(
+        &mut self,
+        context: PanelContext,
+        remote_focus: RemoteMissionFocusHandles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let intent_gen = self.rail_pending_show_changes;
+        #[cfg(test)]
+        let (probe_gen, gate) =
+            self.rail_files
+                .begin_changes_action_probe(&context, Some(cx.entity_id()), cx);
+        #[cfg(not(test))]
+        let probe_gen =
+            self.rail_files
+                .begin_changes_action_probe(&context, Some(cx.entity_id()), cx);
+        let client = self.app_store.read(cx).client.clone();
+        let files_subject = match &context.subject {
+            PanelSubject::Session(id) => {
+                runner_core::protocol::files::FilesSubject::Session(id.clone())
+            }
+            PanelSubject::Mission(id) => {
+                runner_core::protocol::files::FilesSubject::Mission(id.clone())
+            }
+        };
+        let work = cx.background_spawn(async move {
+            let outcome = client.files_root(&files_subject).ok().map(|outcome| {
+                matches!(
+                    outcome,
+                    runner_core::protocol::files::FilesRootOutcome::Root(root) if root.git.is_some()
+                )
+            });
+            #[cfg(test)]
+            let ack = match gate {
+                Some(gate) => Some(gate.wait().await),
+                None => None,
+            };
+            #[cfg(test)]
+            {
+                (outcome, ack)
+            }
+            #[cfg(not(test))]
+            {
+                outcome
+            }
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            #[cfg(test)]
+            let (is_git, _ack) = work.await;
+            #[cfg(not(test))]
+            let is_git = work.await;
+            let refresh_shell = weak
+                .update_in(cx, |this, window, cx| {
+                    let still_current = this
+                        .rail_files
+                        .record_changes_action_probe_if_current(&context, probe_gen, is_git, cx);
+                    let is_git = is_git?;
+                    if let Some(shell) = this.shell.upgrade() {
+                        if shell.read(cx).command_palette.read(cx).is_open() {
+                            return still_current.then_some(shell);
+                        }
+                    }
+                    if !still_current
+                        || this.rail_pending_show_changes != intent_gen
+                        || !is_git
+                        || !this.active
+                    {
+                        return None;
+                    }
+                    let settings = this.settings(cx);
+                    if !settings.show_side_panel || !settings.changes_view {
+                        return None;
+                    }
+                    let current = this
+                        .mission_view()
+                        .map(|mission| this.rail_context(mission));
+                    if current.as_ref() != Some(&context) {
+                        return None;
+                    }
+                    this.apply_show_right_sidebar_view(
+                        PanelViewId::Changes,
+                        &context,
+                        remote_focus,
+                        window,
+                        cx,
+                    );
+                    None
+                })
+                .ok()
+                .flatten();
+            if let Some(shell) = refresh_shell {
+                let _ = cx.update(|_, cx| {
+                    shell.update(cx, |root, root_cx| root.sync_palette_context(root_cx));
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn apply_show_right_sidebar_view(
+        &mut self,
+        view: PanelViewId,
+        context: &PanelContext,
+        remote_focus: RemoteMissionFocusHandles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let open = self.rail_is_open(cx);
+        let shown = side_panel::shown(
+            PanelSurface::Mission,
+            self.settings(cx),
+            &self.rail_surfaces.selection,
+        );
+        let widened = self.rail_layout(cx).widened;
+        let rail_visible = context.remote
+            || !self
+                .rail_files
+                .rail_hidden_for(&context.subject, widened, cx);
+        let tool_focused = match view {
+            PanelViewId::Sessions => {
+                self.rail_focus.contains_focused(window, cx)
+                    && !self.rail_files.contains_focus(window, cx)
+            }
+            PanelViewId::Files | PanelViewId::Changes => {
+                if context.remote {
+                    self.rail_focus.contains_focused(window, cx)
+                } else {
+                    self.rail_files
+                        .view_contains_focus(&context.subject, view, window, cx)
+                }
+            }
+        };
+        if open && rail_visible && shown == Some(view) && tool_focused {
+            self.return_focus_from_rail(remote_focus, window, cx);
+            cx.notify();
+            return;
+        }
+        if !self.rail_contains_focus(window, cx) {
+            self.rail_return_focus = window.focused(cx);
+        }
+        self.rail_surfaces.selection.select(view);
+        if !open {
+            self.set_rail_open(true, cx);
+        }
+        self.focus_rail_with_mode(true, window, cx);
+        cx.notify();
     }
 
     pub(super) fn rail_effectively_maximized(&self, cx: &App) -> bool {
@@ -130,7 +488,7 @@ impl MissionWorkspace {
         )
     }
 
-    fn rail_context(
+    pub(super) fn rail_context(
         &self,
         mission: crate::surfaces::front_page::model::WorkspaceMission,
     ) -> PanelContext {
@@ -235,6 +593,13 @@ impl MissionWorkspace {
         };
         if !show_rail {
             self.rail_files.hide(cx);
+            if self.settings(cx).show_side_panel && self.settings(cx).changes_view {
+                if let Some(mission) = self.mission_view() {
+                    let context = self.rail_context(mission);
+                    self.rail_files
+                        .probe_changes_git(&context, Some(cx.entity_id()), cx);
+                }
+            }
             return div()
                 .id("mission-rail")
                 .debug_selector(|| "MISSION_RAIL".into())
@@ -258,6 +623,7 @@ impl MissionWorkspace {
         );
         let handler: side_panel::SurfaceHandler = Rc::new(move |action, _window, cx| {
             surface_root.update(cx, |this, cx| {
+                this.cancel_pending_rail_show_changes();
                 this.rail_surfaces.apply(action);
                 cx.notify();
             })
@@ -343,13 +709,24 @@ impl MissionWorkspace {
                 })
                 .into_any_element()
         });
+        let collapse_shortcut =
+            crate::keymap::shortcut_hint("toggle-right-sidebar", &settings.keymap_overrides);
         let make_collapse_button: Rc<dyn Fn(&mut gpui::App) -> AnyElement> = Rc::new(move |_| {
             let collapse_root = collapse_root.clone();
             IconButton::new("collapse-mission-rail", "panel-right-open.svg")
                 .tooltip(crate::i18n::text("ui.collapse_side_panel"))
-                .on_press(move |_, cx| {
+                .tooltip_shortcut(collapse_shortcut.clone())
+                .on_press(move |window, cx| {
+                    let remote_focus = collapse_root
+                        .read(cx)
+                        .resolve_remote_focus_handles_outside_shell(cx);
                     collapse_root.update(cx, |this, cx| {
+                        let return_focus = this.rail_contains_focus(window, cx)
+                            || (!this.presentation.is_remote() && this.rail_maximized);
                         this.set_rail_open(false, cx);
+                        if return_focus {
+                            this.return_focus_from_rail(remote_focus, window, cx);
+                        }
                         cx.notify();
                     });
                 })

@@ -295,6 +295,8 @@ impl MissionWorkspace {
             rail_open: None,
             rail_maximized: false,
             rail_focus: cx.focus_handle(),
+            rail_return_focus: None,
+            rail_pending_show_changes: 0,
             rail_switched: true,
             rail_resizing: false,
             rail_width_anim: SidebarVisibilityTransition::at(
@@ -349,6 +351,8 @@ impl MissionWorkspace {
             self.rail_open = None;
             self.rail_maximized = false;
         }
+        self.rail_return_focus = None;
+        self.rail_pending_show_changes = self.rail_pending_show_changes.wrapping_add(1);
         self.mission_id = Some(mission_id);
         self.pending_mark_viewed_session = None;
         self.attached.clear();

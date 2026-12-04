@@ -111,6 +111,17 @@ impl NativeRoot {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.sync_theme(window, cx);
+        if self.command_palette.read(cx).is_open() {
+            let palette = self.command_palette.read(cx);
+            if self.right_sidebar_availability(cx) != palette.right_sidebar_availability()
+                || self.active_pin_state(cx) != palette.pin_state()
+            {
+                let weak = cx.weak_entity();
+                window.defer(cx, move |_, cx| {
+                    let _ = weak.update(cx, |root, root_cx| root.sync_palette_context(root_cx));
+                });
+            }
+        }
         runner_app::appearance::configure(self.settings(cx).window_material, cx);
         #[cfg(target_os = "linux")]
         let background = platform_ui::window_background(window.window_decorations());
@@ -376,6 +387,14 @@ impl NativeRoot {
             })
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::switch_sidebar_view))
+            .on_action(cx.listener(Self::pin_tab))
+            .on_action(cx.listener(Self::toggle_right_sidebar))
+            .on_action(cx.listener(Self::show_files))
+            .on_action(cx.listener(Self::show_changes))
+            .on_action(cx.listener(Self::show_sessions))
+            .on_action(cx.listener(Self::switch_computer))
+            .on_action(cx.listener(Self::return_to_this_computer_action))
+            .on_action(cx.listener(Self::reconnect_computer_action))
             .on_action(cx.listener(Self::open_command_palette))
             .on_action(cx.listener(Self::open_commands_palette))
             .on_action(cx.listener(Self::search_files))

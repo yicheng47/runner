@@ -13,11 +13,12 @@ use crate::ui::app_zoom;
 
 struct TooltipView {
     content: SharedString,
+    shortcut: Option<SharedString>,
 }
 
 impl Render for TooltipView {
     fn render(&mut self, _window: &mut Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
-        tooltip_content(self.content.clone())
+        tooltip_content(self.content.clone(), self.shortcut.clone())
     }
 }
 
@@ -30,7 +31,7 @@ struct RefreshingTooltipView {
 
 impl Render for RefreshingTooltipView {
     fn render(&mut self, _window: &mut Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
-        tooltip_content((self.content)())
+        tooltip_content((self.content)(), None)
     }
 }
 
@@ -38,13 +39,18 @@ impl Render for RefreshingTooltipView {
 /// themselves instead of going through `Tooltip`.
 pub fn tooltip_view(content: impl Into<SharedString>, cx: &mut App) -> AnyView {
     let content = content.into();
-    cx.new(|_| TooltipView { content }).into()
+    cx.new(|_| TooltipView {
+        content,
+        shortcut: None,
+    })
+    .into()
 }
 
 #[derive(IntoElement)]
 pub struct Tooltip {
     id: ElementId,
     content: SharedString,
+    shortcut: Option<SharedString>,
     child: AnyElement,
     focus_handle: Option<FocusHandle>,
     expand: bool,
@@ -61,6 +67,7 @@ impl Tooltip {
         Self {
             id: id.into(),
             content: content.into(),
+            shortcut: None,
             child: child.into_any_element(),
             focus_handle: None,
             expand: false,
@@ -79,12 +86,18 @@ impl Tooltip {
         Self {
             id: id.into(),
             content: content(),
+            shortcut: None,
             child: child.into_any_element(),
             focus_handle: None,
             expand: false,
             shrink: false,
             refresh: Some((content, interval)),
         }
+    }
+
+    pub fn maybe_shortcut(mut self, shortcut: Option<impl Into<SharedString>>) -> Self {
+        self.shortcut = shortcut.map(Into::into);
+        self
     }
 
     pub fn focus_handle(mut self, focus_handle: FocusHandle) -> Self {
@@ -107,6 +120,7 @@ impl RenderOnce for Tooltip {
     fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let zoom = app_zoom(window);
         let hover_content = self.content.clone();
+        let hover_shortcut = self.shortcut.clone();
         let refresh = self.refresh.clone();
         let expand = self.expand;
         let shrink = self.shrink;
@@ -139,6 +153,7 @@ impl RenderOnce for Tooltip {
                     _ => cx
                         .new(|_| TooltipView {
                             content: hover_content.clone(),
+                            shortcut: hover_shortcut.clone(),
                         })
                         .into(),
                 })
@@ -151,7 +166,7 @@ impl RenderOnce for Tooltip {
                             .anchor(Anchor::BottomLeft)
                             .position_mode(AnchoredPositionMode::Local)
                             .offset(point(px(0.), px(-6. * zoom)))
-                            .child(tooltip_content(self.content)),
+                            .child(tooltip_content(self.content, self.shortcut)),
                     )
                     .with_priority(60),
                 )
@@ -159,8 +174,8 @@ impl RenderOnce for Tooltip {
     }
 }
 
-fn tooltip_content(content: SharedString) -> impl IntoElement {
-    div()
+fn tooltip_content(content: SharedString, shortcut: Option<SharedString>) -> impl IntoElement {
+    let base = div()
         .max_w(rems(320. / 16.))
         .px_2()
         .py_1()
@@ -171,7 +186,26 @@ fn tooltip_content(content: SharedString) -> impl IntoElement {
         .shadow_lg()
         .font_weight(FontWeight::NORMAL)
         .text_size(theme::text_meta())
-        .line_height(rems(15. / 16.))
-        .text_color(theme::muted())
-        .child(content)
+        .line_height(rems(15. / 16.));
+    if let Some(shortcut) = shortcut {
+        base.flex()
+            .items_center()
+            .gap(rems(6. / 16.))
+            .text_color(theme::text())
+            .child(content)
+            .child(
+                div()
+                    .flex_none()
+                    .rounded(rems(4. / 16.))
+                    .bg(theme::bg())
+                    .px(rems(5. / 16.))
+                    .py(px(1.))
+                    .text_size(theme::text_caption())
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::faint())
+                    .child(shortcut),
+            )
+    } else {
+        base.text_color(theme::muted()).child(content)
+    }
 }

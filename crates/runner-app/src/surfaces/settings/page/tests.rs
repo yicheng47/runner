@@ -6,15 +6,16 @@ fn shortcut_rows_keep_registry_order_with_one_tab_row_and_display_only_system_ke
     let overrides = keymap::KeymapOverrides::new();
     let rows = shortcut_rows("", &overrides);
     let titles = rows.iter().map(|row| row.title()).collect::<Vec<_>>();
-    assert_eq!(titles.len(), 33);
+    assert_eq!(titles.len(), 41);
     assert_eq!(titles[0], "New window");
     assert_eq!(
-        titles[30..],
+        titles[38..],
         ["Copy selection", "Paste", "Toggle fullscreen"]
     );
     let after = |title: &str| titles[titles.iter().position(|t| *t == title).unwrap() + 1];
     assert_eq!(after("Command palette"), "Commands");
     assert_eq!(after("Reset zoom"), "Go to tab 1–9");
+    assert_eq!(after("Go to tab 1–9"), "Pin tab");
     assert_eq!(after("Toggle mission terminal drawer"), "Find in terminal");
     assert_eq!(after("Split pane down"), "Maximize pane");
     assert_eq!(after("Maximize pane"), "Close tab");
@@ -35,7 +36,7 @@ fn shortcut_rows_keep_registry_order_with_one_tab_row_and_display_only_system_ke
     );
     assert_eq!(ShortcutRow::TabSelection.binding_label(&overrides), "⌘1–⌘9");
     assert_eq!(
-        rows[30..]
+        rows[38..]
             .iter()
             .map(|row| row.binding_label(&overrides))
             .collect::<Vec<_>>(),
@@ -56,8 +57,10 @@ fn shortcut_sections_follow_the_guide_and_hide_sections_without_a_match() {
             [
                 "Navigation and creation",
                 "Panes and sessions",
+                "Right sidebar",
                 "Missions",
                 "Terminal",
+                "Remote access",
                 "Zoom and window",
             ]
         );
@@ -76,7 +79,6 @@ fn shortcut_sections_follow_the_guide_and_hide_sections_without_a_match() {
                     "command-palette",
                     #[cfg(target_os = "macos")]
                     "commands",
-                    "search-files",
                     "toggle-session-info",
                     "toggle-sidebar",
                     "switch-sidebar-view",
@@ -84,6 +86,7 @@ fn shortcut_sections_follow_the_guide_and_hide_sections_without_a_match() {
                     "page-previous",
                     "page-next",
                     TAB_SHORTCUT_ID,
+                    "pin-tab",
                 ][..],
                 &[
                     "pane-previous",
@@ -96,11 +99,23 @@ fn shortcut_sections_follow_the_guide_and_hide_sections_without_a_match() {
                     "resume-session",
                 ],
                 &[
+                    "toggle-right-sidebar",
+                    "show-files",
+                    "show-changes",
+                    "show-sessions",
+                    "search-files",
+                ],
+                &[
                     "toggle-terminal-drawer",
                     "mission-tab-previous",
                     "mission-tab-next",
                 ],
                 &["find-in-terminal", "copy", "system-paste"],
+                &[
+                    "switch-computer",
+                    "return-to-this-computer",
+                    "reconnect-computer",
+                ],
                 &[
                     "zoom-in",
                     "zoom-out",
@@ -114,6 +129,11 @@ fn shortcut_sections_follow_the_guide_and_hide_sections_without_a_match() {
             ids.iter().map(Vec::len).sum::<usize>(),
             shortcut_rows("", &overrides).len()
         );
+        for unassigned_id in ["return-to-this-computer", "reconnect-computer"] {
+            let row = ShortcutRow::Entry(keymap::entry(unassigned_id).unwrap());
+            assert_eq!(row.binding_label(&overrides), "Unassigned");
+            assert!(!row.overridden(&overrides));
+        }
 
         let zoom = shortcut_sections("zoom", &overrides, false);
         assert_eq!(zoom.len(), 1);
@@ -132,7 +152,7 @@ fn shortcut_sections_follow_the_guide_and_hide_sections_without_a_match() {
                 assert!(!row.freed_for_terminal(&overrides));
                 assert_eq!(
                     row.binding_label(&overrides),
-                    keymap::format_combo(&entry.default)
+                    keymap::format_combo(entry.default.as_ref().unwrap())
                 );
                 assert!(keymap::entry(entry.id).is_none());
             }
@@ -165,9 +185,9 @@ fn switch_sidebar_view_settings_row_is_editable_and_tracks_its_effective_key() {
             assert_eq!(ShortcutSection::of(row), ShortcutSection::Navigation);
             assert_eq!(
                 row.binding_label(&overrides),
-                keymap::format_combo(&entry.default)
+                keymap::format_combo(entry.default.as_ref().unwrap())
             );
-            let mut combo = entry.default.clone();
+            let mut combo = entry.default.clone().unwrap();
             combo.meta = false;
             combo.ctrl = true;
             overrides.insert(entry.id.into(), Some(combo.clone()));
@@ -209,6 +229,7 @@ fn outside_terminals_tags_follow_the_effective_binding() {
         "new-chat",
         "toggle-sidebar",
         "switch-sidebar-view",
+        "toggle-right-sidebar",
         "open-settings",
         "pane-next",
     ] {
@@ -478,7 +499,7 @@ fn fixed_rows_turn_off_and_restore_without_taking_a_custom_key() {
     let mut stale = keymap::KeymapOverrides::new();
     stale.insert(
         "close-pane".into(),
-        Some(keymap::entry("new-chat").unwrap().default.clone()),
+        keymap::entry("new-chat").unwrap().default.clone(),
     );
     stale.insert("select-tab-3".into(), None);
     assert_eq!(close.binding_label(&stale), "⌘W");
@@ -1860,7 +1881,7 @@ fn nav_search_filters_labels_and_removes_empty_groups() {
         let all = filtered_nav_groups("");
         assert_eq!(
             all.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
-            ["App", "Side panel", "Integrations", "Cloud", "System"]
+            ["App", "Right sidebar", "Integrations", "Cloud", "System"]
         );
         assert_eq!(all.iter().map(|(_, panes)| panes.len()).sum::<usize>(), 17);
         assert_eq!(
@@ -1883,24 +1904,24 @@ fn nav_search_filters_labels_and_removes_empty_groups() {
         assert_eq!(
             all[1],
             (
-                "Side panel",
+                "Right sidebar",
                 vec![SettingsPane::SidePanel, SettingsPane::Files]
             )
         );
         assert_eq!(
             filtered_nav_groups("files"),
             vec![(
-                "Side panel",
+                "Right sidebar",
                 vec![SettingsPane::SidePanel, SettingsPane::Files]
             )]
         );
         assert_eq!(
             filtered_nav_groups("changes"),
-            vec![("Side panel", vec![SettingsPane::SidePanel])]
+            vec![("Right sidebar", vec![SettingsPane::SidePanel])]
         );
         assert_eq!(
             filtered_nav_groups("workspace tools"),
-            vec![("Side panel", vec![SettingsPane::SidePanel])]
+            vec![("Right sidebar", vec![SettingsPane::SidePanel])]
         );
         assert_eq!(
             SettingsPane::from_route(Some("side-panel")),
@@ -3302,4 +3323,39 @@ fn settings_sidebar_preview_reuses_real_projection_and_respects_unbound_shortcut
         "linked mission without visible chat must render standalone in Active preview too"
     );
     let _ = PresetKind::Active;
+}
+
+#[test]
+fn unassigned_default_shortcuts_stay_unassigned_and_clear_back_to_unassigned() {
+    for (locale, expected) in [
+        (crate::i18n::Locale::English, "Unassigned"),
+        (crate::i18n::Locale::SimplifiedChinese, "未分配"),
+    ] {
+        crate::i18n::testing::with_locale(locale, || {
+            for id in ["return-to-this-computer", "reconnect-computer"] {
+                let row = ShortcutRow::Entry(keymap::entry(id).unwrap());
+                assert_eq!(ShortcutSection::of(row), ShortcutSection::RemoteAccess);
+                let mut overrides = keymap::KeymapOverrides::new();
+                assert_eq!(row.binding_label(&overrides), expected);
+                assert!(!row.overridden(&overrides));
+
+                let custom = keymap::KeyCombo {
+                    meta: true,
+                    ctrl: false,
+                    alt: false,
+                    shift: true,
+                    code: "KeyL".into(),
+                    label: None,
+                    shift_optional: false,
+                };
+                overrides.insert(id.into(), Some(custom.clone()));
+                assert_eq!(row.binding_label(&overrides), keymap::format_combo(&custom));
+                assert!(row.overridden(&overrides));
+
+                overrides.remove(id);
+                assert_eq!(row.binding_label(&overrides), expected);
+                assert!(!row.overridden(&overrides));
+            }
+        });
+    }
 }

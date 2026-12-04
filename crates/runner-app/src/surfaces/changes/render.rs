@@ -109,7 +109,15 @@ impl Render for ChangesView {
                     )
                     .into_any_element()
             }
-            Body::Root(_) => self.render_root_view(window, cx),
+            Body::Root(_) => {
+                if self.root_focus.is_focused(window) {
+                    if self.focus_place == FocusPlace::Diff {
+                        self.focus_place = FocusPlace::Files;
+                    }
+                    self.list_focus.focus(window, cx);
+                }
+                self.render_root_view(window, cx)
+            }
         };
 
         div()
