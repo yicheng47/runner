@@ -1,28 +1,452 @@
 use chrono::{DateTime, Utc};
 use std::{
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 
 pub(super) const DEBOUNCE: Duration = Duration::from_millis(300);
 pub(super) const MAX_DEBOUNCE: Duration = Duration::from_millis(1500);
 pub(super) const CLOCK_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+#[cfg(any(target_os = "macos", test))]
+pub(super) const SLEEP_CLOSE_BUDGET: Duration = Duration::from_millis(1200);
+#[cfg(target_os = "macos")]
+pub(super) const SLEEP_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(target_os = "macos")]
+const STARTUP_DARK_WAKE_RECHECK_DELAY: Duration = Duration::from_millis(500);
 const SUSPEND_GAP: Duration = Duration::from_secs(3);
 
-#[derive(Default)]
-pub(super) struct Trigger {
-    seq: AtomicU64,
-    notify: Notify,
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SleepOrigin {
+    WillSleep,
+    StartupDarkWake,
 }
 
-impl Trigger {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PowerSnapshot {
+    pub sleeping: bool,
+    pub generation: u64,
+    pub last_sleep_gen: u64,
+    #[cfg(any(target_os = "macos", test))]
+    pub origin: Option<SleepOrigin>,
+    pub last_sleep_deadline: Option<tokio::time::Instant>,
+}
+
+impl PowerSnapshot {
+    pub(super) fn awake() -> Self {
+        Self {
+            sleeping: false,
+            generation: 0,
+            last_sleep_gen: 0,
+            #[cfg(any(target_os = "macos", test))]
+            origin: None,
+            last_sleep_deadline: None,
+        }
+    }
+
+    pub(super) fn close_deadline(&self) -> tokio::time::Instant {
+        self.last_sleep_deadline
+            .unwrap_or_else(tokio::time::Instant::now)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CloseOutcome {
+    Sent,
+    TimedOut,
+    AlreadyClosed,
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) trait AckSink: Send + Sync {
+    fn allow_power_change(&self, port: u32, notification_id: isize);
+    fn close_service(&self, port: u32);
+}
+
+#[cfg(any(target_os = "macos", test))]
+struct PowerPortState {
+    root_port: Option<u32>,
+    next_sleep_seq: u64,
+    pending_sleep: Option<(u64, isize)>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) struct PowerPort {
+    state: Mutex<PowerPortState>,
+    sink: Arc<dyn AckSink>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl PowerPort {
+    pub(super) fn new(sink: Arc<dyn AckSink>) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(PowerPortState {
+                root_port: None,
+                next_sleep_seq: 0,
+                pending_sleep: None,
+            }),
+            sink,
+        })
+    }
+
+    pub(super) fn set_root_port(&self, port: u32) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.root_port = Some(port);
+    }
+
+    pub(super) fn allow_immediate(&self, notification_id: isize) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(port) = state.root_port {
+            self.sink.allow_power_change(port, notification_id);
+        }
+    }
+
+    pub(super) fn begin_sleep(self: &Arc<Self>, notification_id: isize) -> Option<(SleepAck, u64)> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let port = state.root_port?;
+        if let Some((_, previous_id)) = state.pending_sleep.take() {
+            self.sink.allow_power_change(port, previous_id);
+        }
+        state.next_sleep_seq += 1;
+        let sleep_seq = state.next_sleep_seq;
+        state.pending_sleep = Some((sleep_seq, notification_id));
+        Some((
+            SleepAck {
+                port: Some(self.clone()),
+                sleep_seq,
+            },
+            sleep_seq,
+        ))
+    }
+
+    pub(super) fn ack(&self, sleep_seq: u64) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(port) = state.root_port else {
+            return false;
+        };
+        if matches!(state.pending_sleep, Some((seq, _)) if seq == sleep_seq) {
+            let (_, notification_id) = state.pending_sleep.take().unwrap();
+            self.sink.allow_power_change(port, notification_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let port = state.root_port.take();
+        let pending = state.pending_sleep.take();
+        if let Some(port) = port {
+            if let Some((_, notification_id)) = pending {
+                self.sink.allow_power_change(port, notification_id);
+            }
+            self.sink.close_service(port);
+        }
+    }
+}
+
+pub(super) struct SleepAck {
+    #[cfg(any(target_os = "macos", test))]
+    port: Option<Arc<PowerPort>>,
+    #[cfg(any(target_os = "macos", test))]
+    sleep_seq: u64,
+}
+
+impl SleepAck {
+    pub(super) fn complete(mut self) {
+        self.finish();
+    }
+
+    fn finish(&mut self) {
+        #[cfg(any(target_os = "macos", test))]
+        if let Some(port) = self.port.take() {
+            port.ack(self.sleep_seq);
+        }
+    }
+}
+
+impl Drop for SleepAck {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+type FullWakeProbe = Arc<dyn Fn() -> Option<bool> + Send + Sync>;
+
+struct SignalState {
+    probe_seq: u64,
+    cleared_at_seq: u64,
+    snapshot: PowerSnapshot,
+    pending_ack: Option<(u64, SleepAck)>,
+}
+
+pub(super) struct Signal {
+    state: Mutex<SignalState>,
+    probe_notify: Notify,
+    power_tx: watch::Sender<PowerSnapshot>,
+    #[cfg(any(target_os = "macos", test))]
+    full_wake_probe: FullWakeProbe,
+}
+
+impl Default for Signal {
+    fn default() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::with_full_wake_probe(Arc::new(platform::macos_system_is_full_wake))
+        }
+        #[cfg(all(not(target_os = "macos"), test))]
+        {
+            Self::with_full_wake_probe(Arc::new(|| None))
+        }
+        #[cfg(not(any(target_os = "macos", test)))]
+        {
+            let snapshot = PowerSnapshot::awake();
+            let (power_tx, _) = watch::channel(snapshot);
+            Self {
+                state: Mutex::new(SignalState {
+                    probe_seq: 0,
+                    cleared_at_seq: 0,
+                    snapshot,
+                    pending_ack: None,
+                }),
+                probe_notify: Notify::new(),
+                power_tx,
+            }
+        }
+    }
+}
+
+impl Signal {
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn with_full_wake_probe(full_wake_probe: FullWakeProbe) -> Self {
+        let snapshot = PowerSnapshot::awake();
+        let (power_tx, _) = watch::channel(snapshot);
+        Self {
+            state: Mutex::new(SignalState {
+                probe_seq: 0,
+                cleared_at_seq: 0,
+                snapshot,
+                pending_ack: None,
+            }),
+            probe_notify: Notify::new(),
+            power_tx,
+            full_wake_probe,
+        }
+    }
+
+    pub(super) fn subscribe_power(&self) -> watch::Receiver<PowerSnapshot> {
+        self.power_tx.subscribe()
+    }
+
+    pub(super) fn is_sleeping(&self) -> bool {
+        self.power_tx.borrow().sleeping
+    }
+
+    fn probe_state(&self) -> (u64, u64) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (state.probe_seq, state.cleared_at_seq)
+    }
+
     pub(super) fn fire(&self) {
-        self.seq.fetch_add(1, Ordering::Release);
-        self.notify.notify_one();
+        let notify = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.snapshot.sleeping {
+                false
+            } else {
+                state.probe_seq += 1;
+                true
+            }
+        };
+        if notify {
+            self.probe_notify.notify_one();
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn enter_sleep(
+        &self,
+        origin: SleepOrigin,
+        ack: Option<SleepAck>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> PowerSnapshot {
+        let (snapshot, superseded) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let next_gen = state.snapshot.generation + 1;
+            let snapshot = PowerSnapshot {
+                sleeping: true,
+                generation: next_gen,
+                last_sleep_gen: next_gen,
+                origin: Some(origin),
+                last_sleep_deadline: deadline,
+            };
+            state.snapshot = snapshot;
+            state.cleared_at_seq = state.probe_seq;
+            let superseded = state.pending_ack.take();
+            if let Some(ack) = ack {
+                state.pending_ack = Some((next_gen, ack));
+            }
+            self.power_tx.send_replace(snapshot);
+            (snapshot, superseded)
+        };
+        drop(superseded);
+        self.probe_notify.notify_one();
+        snapshot
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn enter_wake(&self) -> PowerSnapshot {
+        let (snapshot, superseded) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let next_gen = state.snapshot.generation + 1;
+            let snapshot = PowerSnapshot {
+                sleeping: false,
+                generation: next_gen,
+                last_sleep_gen: state.snapshot.last_sleep_gen,
+                origin: None,
+                last_sleep_deadline: state.snapshot.last_sleep_deadline,
+            };
+            state.snapshot = snapshot;
+            let superseded = state.pending_ack.take();
+            self.power_tx.send_replace(snapshot);
+            (snapshot, superseded)
+        };
+        drop(superseded);
+        self.probe_notify.notify_one();
+        snapshot
+    }
+
+    pub(super) fn take_sleep_ack(&self, generation: u64) -> Option<SleepAck> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(state.pending_ack, Some((g, _)) if g == generation) {
+            state.pending_ack.take().map(|(_, ack)| ack)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn drop_ack_before(&self, generation: u64) {
+        let superseded = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state
+                .pending_ack
+                .as_ref()
+                .is_some_and(|(g, _)| *g < generation)
+            {
+                state.pending_ack.take()
+            } else {
+                None
+            }
+        };
+        drop(superseded);
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn apply_startup_dark_wake(&self, is_full_wake: Option<bool>) -> bool {
+        let applied = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.snapshot.generation == 0 && is_full_wake == Some(false) {
+                let snapshot = PowerSnapshot {
+                    sleeping: true,
+                    generation: 1,
+                    last_sleep_gen: 1,
+                    origin: Some(SleepOrigin::StartupDarkWake),
+                    last_sleep_deadline: None,
+                };
+                state.snapshot = snapshot;
+                state.cleared_at_seq = state.probe_seq;
+                self.power_tx.send_replace(snapshot);
+                true
+            } else {
+                false
+            }
+        };
+        if applied {
+            self.probe_notify.notify_one();
+        }
+        applied
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn recheck_startup_dark_wake_if_gen(
+        &self,
+        expected_gen: u64,
+        is_full_wake: Option<bool>,
+    ) -> bool {
+        if is_full_wake != Some(true) {
+            return false;
+        }
+        let woke = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.snapshot.generation == expected_gen
+                && state.snapshot.sleeping
+                && state.snapshot.origin == Some(SleepOrigin::StartupDarkWake)
+            {
+                let next_gen = state.snapshot.generation + 1;
+                let snapshot = PowerSnapshot {
+                    sleeping: false,
+                    generation: next_gen,
+                    last_sleep_gen: state.snapshot.last_sleep_gen,
+                    origin: None,
+                    last_sleep_deadline: state.snapshot.last_sleep_deadline,
+                };
+                state.snapshot = snapshot;
+                self.power_tx.send_replace(snapshot);
+                true
+            } else {
+                false
+            }
+        };
+        if woke {
+            self.probe_notify.notify_one();
+        }
+        woke
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn recheck_startup_dark_wake(&self) -> bool {
+        {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.snapshot.sleeping
+                || state.snapshot.origin != Some(SleepOrigin::StartupDarkWake)
+            {
+                return false;
+            }
+        }
+        if (self.full_wake_probe)() != Some(true) {
+            return false;
+        }
+        let woke = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.snapshot.sleeping
+                && state.snapshot.origin == Some(SleepOrigin::StartupDarkWake)
+            {
+                let next_gen = state.snapshot.generation + 1;
+                let snapshot = PowerSnapshot {
+                    sleeping: false,
+                    generation: next_gen,
+                    last_sleep_gen: state.snapshot.last_sleep_gen,
+                    origin: None,
+                    last_sleep_deadline: state.snapshot.last_sleep_deadline,
+                };
+                state.snapshot = snapshot;
+                self.power_tx.send_replace(snapshot);
+                true
+            } else {
+                false
+            }
+        };
+        if woke {
+            self.probe_notify.notify_one();
+        }
+        woke
+    }
+
+    #[cfg(not(any(target_os = "macos", test)))]
+    pub(super) fn recheck_startup_dark_wake(&self) -> bool {
+        false
     }
 }
 
@@ -64,8 +488,10 @@ pub(super) fn clock_jumped(
 }
 
 pub(super) struct Watcher {
-    trigger: Arc<Trigger>,
+    signal: Arc<Signal>,
+    power_rx: watch::Receiver<PowerSnapshot>,
     seen: u64,
+    seen_sleep_gen: u64,
     burst_start: Option<tokio::time::Instant>,
     settle_at: Option<tokio::time::Instant>,
     _platform: Option<platform::PlatformWatcher>,
@@ -77,12 +503,16 @@ const _: fn() = || {
 };
 
 impl Watcher {
-    pub(super) fn new_with_trigger(trigger: Arc<Trigger>, native: bool) -> Self {
-        let seen = trigger.seq.load(Ordering::Acquire);
-        let platform = native.then(|| platform::PlatformWatcher::new(trigger.clone()));
+    pub(super) fn new_with_signal(signal: Arc<Signal>, native: bool) -> Self {
+        let platform = native.then(|| platform::PlatformWatcher::new(signal.clone()));
+        let mut power_rx = signal.subscribe_power();
+        let snap = *power_rx.borrow_and_update();
+        let (seen, _) = signal.probe_state();
         Self {
-            trigger,
+            signal,
+            power_rx,
             seen,
+            seen_sleep_gen: snap.last_sleep_gen,
             burst_start: None,
             settle_at: None,
             _platform: platform,
@@ -90,7 +520,7 @@ impl Watcher {
     }
 
     pub(super) fn fire(&self) {
-        self.trigger.fire();
+        self.signal.fire();
     }
 
     #[cfg(all(test, target_os = "macos"))]
@@ -102,8 +532,29 @@ impl Watcher {
 
     pub(super) async fn next(&mut self) {
         loop {
-            let notified = self.trigger.notify.notified();
-            let current = self.trigger.seq.load(Ordering::Acquire);
+            let snap = *self.power_rx.borrow_and_update();
+            if snap.sleeping {
+                self.burst_start = None;
+                self.settle_at = None;
+                self.seen_sleep_gen = snap.last_sleep_gen;
+                self.seen = self.signal.probe_state().0;
+                if self.power_rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+                continue;
+            }
+            if snap.last_sleep_gen > self.seen_sleep_gen {
+                self.burst_start = None;
+                self.settle_at = None;
+                self.seen_sleep_gen = snap.last_sleep_gen;
+            }
+            let notified = self.signal.probe_notify.notified();
+            let (current, cleared) = self.signal.probe_state();
+            if self.seen < cleared {
+                self.seen = cleared;
+                self.burst_start = None;
+                self.settle_at = None;
+            }
             if current != self.seen {
                 self.seen = current;
                 let now = tokio::time::Instant::now();
@@ -113,13 +564,34 @@ impl Watcher {
             }
             if let Some(settle) = self.settle_at {
                 if tokio::time::Instant::now() >= settle {
+                    let latest = *self.power_rx.borrow();
+                    if latest.sleeping || latest.last_sleep_gen > self.seen_sleep_gen {
+                        continue;
+                    }
                     self.burst_start = None;
                     self.settle_at = None;
                     return;
                 }
                 tokio::select! {
+                    biased;
+                    changed = self.power_rx.changed() => {
+                        if changed.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                        continue;
+                    }
                     _ = tokio::time::sleep_until(settle) => {
-                        let current = self.trigger.seq.load(Ordering::Acquire);
+                        let latest = *self.power_rx.borrow();
+                        if latest.sleeping || latest.last_sleep_gen > self.seen_sleep_gen {
+                            continue;
+                        }
+                        let (current, cleared) = self.signal.probe_state();
+                        if self.seen < cleared {
+                            self.seen = cleared;
+                            self.burst_start = None;
+                            self.settle_at = None;
+                            continue;
+                        }
                         let now = tokio::time::Instant::now();
                         let cap = self.burst_start.unwrap_or(now) + MAX_DEBOUNCE;
                         if current != self.seen && now < cap {
@@ -135,21 +607,77 @@ impl Watcher {
                     _ = notified => continue,
                 }
             } else {
-                notified.await;
+                tokio::select! {
+                    biased;
+                    changed = self.power_rx.changed() => {
+                        if changed.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                    _ = notified => {}
+                }
             }
         }
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(super) const K_IO_MESSAGE_CAN_SYSTEM_SLEEP: u32 = 0xe000_0270;
+#[cfg(any(target_os = "macos", test))]
+pub(super) const K_IO_MESSAGE_SYSTEM_WILL_SLEEP: u32 = 0xe000_0280;
+#[cfg(any(target_os = "macos", test))]
+pub(super) const K_IO_MESSAGE_SYSTEM_WILL_NOT_SLEEP: u32 = 0xe000_0290;
+#[cfg(any(target_os = "macos", test))]
+pub(super) const K_IO_MESSAGE_SYSTEM_HAS_POWERED_ON: u32 = 0xe000_0300;
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn handle_power_message(
+    signal: &Signal,
+    port: &Arc<PowerPort>,
+    active: bool,
+    message_type: u32,
+    message_argument: isize,
+    schedule_fallback: impl FnOnce(Arc<PowerPort>, u64),
+) {
+    match message_type {
+        K_IO_MESSAGE_CAN_SYSTEM_SLEEP => {
+            port.allow_immediate(message_argument);
+        }
+        K_IO_MESSAGE_SYSTEM_WILL_NOT_SLEEP => {}
+        K_IO_MESSAGE_SYSTEM_WILL_SLEEP => {
+            if !active {
+                port.allow_immediate(message_argument);
+                return;
+            }
+            let Some((ack, sleep_seq)) = port.begin_sleep(message_argument) else {
+                return;
+            };
+            schedule_fallback(port.clone(), sleep_seq);
+            let deadline = tokio::time::Instant::now() + SLEEP_CLOSE_BUDGET;
+            signal.enter_sleep(SleepOrigin::WillSleep, Some(ack), Some(deadline));
+        }
+        K_IO_MESSAGE_SYSTEM_HAS_POWERED_ON => {
+            if !active {
+                return;
+            }
+            signal.enter_wake();
+        }
+        _ => {}
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::Trigger;
+    use super::{
+        handle_power_message, AckSink, PowerPort, Signal, SLEEP_ACK_TIMEOUT,
+        STARTUP_DARK_WAKE_RECHECK_DELAY,
+    };
     use std::{
         ffi::c_void,
         ptr::{null, null_mut},
         sync::{
-            atomic::{AtomicBool, AtomicU32, Ordering},
-            Arc,
+            atomic::{AtomicBool, Ordering},
+            Arc, Weak,
         },
     };
 
@@ -160,9 +688,10 @@ mod platform {
     ];
 
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-    const K_IO_MESSAGE_CAN_SYSTEM_SLEEP: u32 = 0xe000_0270;
-    const K_IO_MESSAGE_SYSTEM_WILL_SLEEP: u32 = 0xe000_0280;
-    const K_IO_MESSAGE_SYSTEM_HAS_POWERED_ON: u32 = 0xe000_0300;
+    const K_CF_NUMBER_SINT64_TYPE: isize = 4;
+    const K_IOPM_SYSTEM_CAPABILITY_GRAPHICS: i64 = 0x02;
+    const QOS_CLASS_UTILITY: isize = 0x11;
+    const DISPATCH_TIME_NOW: u64 = 0;
 
     #[repr(C)]
     struct CFArrayCallBacks([usize; 5]);
@@ -202,6 +731,9 @@ mod platform {
             num_values: isize,
             callbacks: *const CFArrayCallBacks,
         ) -> *const c_void;
+        fn CFGetTypeID(cf: *const c_void) -> usize;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> u8;
         fn CFRelease(cf: *const c_void);
     }
 
@@ -234,10 +766,27 @@ mod platform {
         fn IODeregisterForSystemPower(notifier: *mut u32) -> i32;
         fn IOAllowPowerChange(kernel_port: u32, notification_id: isize) -> i32;
         fn IOServiceClose(connect: u32) -> i32;
+        fn IOServiceMatching(name: *const i8) -> *mut c_void;
+        fn IOServiceGetMatchingService(main_port: u32, matching: *mut c_void) -> u32;
+        fn IORegistryEntryCreateCFProperty(
+            entry: u32,
+            key: *const c_void,
+            allocator: *const c_void,
+            options: u32,
+        ) -> *const c_void;
+        fn IOObjectRelease(object: u32) -> i32;
     }
 
     unsafe extern "C" {
         fn dispatch_queue_create(label: *const i8, attr: *const c_void) -> *mut c_void;
+        fn dispatch_get_global_queue(identifier: isize, flags: usize) -> *mut c_void;
+        fn dispatch_time(when: u64, delta: i64) -> u64;
+        fn dispatch_after_f(
+            when: u64,
+            queue: *mut c_void,
+            context: *mut c_void,
+            work: unsafe extern "C" fn(*mut c_void),
+        );
         fn dispatch_sync_f(
             queue: *mut c_void,
             context: *mut c_void,
@@ -246,14 +795,67 @@ mod platform {
         fn dispatch_release(object: *mut c_void);
     }
 
+    struct MacAckSink;
+
+    impl AckSink for MacAckSink {
+        fn allow_power_change(&self, port: u32, notification_id: isize) {
+            unsafe {
+                let _ = IOAllowPowerChange(port, notification_id);
+            }
+        }
+
+        fn close_service(&self, port: u32) {
+            unsafe {
+                let _ = IOServiceClose(port);
+            }
+        }
+    }
+
+    struct IoObject(u32);
+
+    impl Drop for IoObject {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    let _ = IOObjectRelease(self.0);
+                }
+            }
+        }
+    }
+
+    pub(super) fn macos_system_is_full_wake() -> Option<bool> {
+        let matching = unsafe { IOServiceMatching(c"IOPMrootDomain".as_ptr()) };
+        if matching.is_null() {
+            return None;
+        }
+        // IOServiceGetMatchingService consumes one reference to `matching`.
+        let service = IoObject(unsafe { IOServiceGetMatchingService(0, matching) });
+        if service.0 == 0 {
+            return None;
+        }
+        let key = cf_string("System Capabilities")?;
+        let prop = unsafe { IORegistryEntryCreateCFProperty(service.0, key.0, null(), 0) };
+        if prop.is_null() {
+            return None;
+        }
+        let prop = CfRef(prop);
+        if unsafe { CFGetTypeID(prop.0) != CFNumberGetTypeID() } {
+            return None;
+        }
+        let mut caps: i64 = 0;
+        let ok = unsafe {
+            CFNumberGetValue(prop.0, K_CF_NUMBER_SINT64_TYPE, (&raw mut caps).cast()) != 0
+        };
+        ok.then_some((caps & K_IOPM_SYSTEM_CAPABILITY_GRAPHICS) != 0)
+    }
+
     struct CallbackContext {
-        trigger: Arc<Trigger>,
-        root_port: AtomicU32,
+        signal: Arc<Signal>,
+        port: Arc<PowerPort>,
         active: AtomicBool,
     }
 
     struct PowerWatch {
-        root_port: u32,
         notify_port: usize,
         notifier: u32,
         refcon: usize,
@@ -267,10 +869,10 @@ mod platform {
     }
 
     impl PlatformWatcher {
-        pub(super) fn new(trigger: Arc<Trigger>) -> Self {
+        pub(super) fn new(signal: Arc<Signal>) -> Self {
             let ctx = Arc::new(CallbackContext {
-                trigger,
-                root_port: AtomicU32::new(0),
+                signal,
+                port: PowerPort::new(Arc::new(MacAckSink)),
                 active: AtomicBool::new(true),
             });
             let queue = unsafe {
@@ -286,8 +888,14 @@ mod platform {
                 };
             }
 
-            let store = register_store(&ctx, queue);
             let power = register_power(&ctx, queue);
+            if ctx
+                .signal
+                .apply_startup_dark_wake(macos_system_is_full_wake())
+            {
+                schedule_startup_dark_wake_recheck(&ctx);
+            }
+            let store = register_store(&ctx, queue);
 
             Self {
                 ctx,
@@ -313,19 +921,15 @@ mod platform {
                 }
             }
             let power = self.power.take();
-            if let Some(mut power) = power
-                .as_ref()
-                .map(|p| (p.root_port, p.notify_port, p.notifier))
+            if let Some((notify_port, mut notifier)) =
+                power.as_ref().map(|p| (p.notify_port, p.notifier))
             {
                 unsafe {
-                    if power.2 != 0 {
-                        let _ = IODeregisterForSystemPower(&mut power.2);
+                    if notifier != 0 {
+                        let _ = IODeregisterForSystemPower(&mut notifier);
                     }
-                    if power.0 != 0 {
-                        let _ = IOServiceClose(power.0);
-                    }
-                    if power.1 != 0 {
-                        IONotificationPortDestroy(power.1 as *mut c_void);
+                    if notify_port != 0 {
+                        IONotificationPortDestroy(notify_port as *mut c_void);
                     }
                 }
             }
@@ -335,6 +939,8 @@ mod platform {
                     dispatch_sync_f(queue, null_mut(), noop_dispatch);
                 }
             }
+            // Acknowledge any pending sleep notification strictly before closing the IOKit root port.
+            self.ctx.port.close();
             if let Some(power) = power {
                 unsafe {
                     drop(Arc::from_raw(power.refcon as *const CallbackContext));
@@ -456,16 +1062,72 @@ mod platform {
             }
             return None;
         }
-        ctx.root_port.store(root_port, Ordering::Release);
+        ctx.port.set_root_port(root_port);
         unsafe {
             IONotificationPortSetDispatchQueue(notify_port, queue);
         }
         Some(PowerWatch {
-            root_port,
             notify_port: notify_port as usize,
             notifier,
             refcon: refcon as usize,
         })
+    }
+
+    struct FallbackToken {
+        port: Arc<PowerPort>,
+        sleep_seq: u64,
+    }
+
+    fn schedule_sleep_ack_fallback(port: Arc<PowerPort>, sleep_seq: u64) {
+        let queue = unsafe { dispatch_get_global_queue(QOS_CLASS_UTILITY, 0) };
+        if queue.is_null() {
+            return;
+        }
+        let when = unsafe { dispatch_time(DISPATCH_TIME_NOW, SLEEP_ACK_TIMEOUT.as_nanos() as i64) };
+        let context = Box::into_raw(Box::new(FallbackToken { port, sleep_seq })).cast();
+        unsafe {
+            dispatch_after_f(when, queue, context, on_sleep_ack_fallback);
+        }
+    }
+
+    unsafe extern "C" fn on_sleep_ack_fallback(context: *mut c_void) {
+        if context.is_null() {
+            return;
+        }
+        let token = unsafe { Box::from_raw(context.cast::<FallbackToken>()) };
+        token.port.ack(token.sleep_seq);
+    }
+
+    fn schedule_startup_dark_wake_recheck(ctx: &Arc<CallbackContext>) {
+        let queue = unsafe { dispatch_get_global_queue(QOS_CLASS_UTILITY, 0) };
+        if queue.is_null() {
+            return;
+        }
+        let when = unsafe {
+            dispatch_time(
+                DISPATCH_TIME_NOW,
+                STARTUP_DARK_WAKE_RECHECK_DELAY.as_nanos() as i64,
+            )
+        };
+        let context = Box::into_raw(Box::new(Arc::downgrade(ctx))).cast();
+        unsafe {
+            dispatch_after_f(when, queue, context, on_startup_dark_wake_recheck);
+        }
+    }
+
+    unsafe extern "C" fn on_startup_dark_wake_recheck(context: *mut c_void) {
+        if context.is_null() {
+            return;
+        }
+        let weak = unsafe { Box::from_raw(context.cast::<Weak<CallbackContext>>()) };
+        let Some(ctx) = weak.upgrade() else {
+            return;
+        };
+        if !ctx.active.load(Ordering::Acquire) {
+            return;
+        }
+        ctx.signal
+            .recheck_startup_dark_wake_if_gen(1, macos_system_is_full_wake());
     }
 
     unsafe extern "C" fn retain_context(info: *const c_void) -> *const c_void {
@@ -490,8 +1152,8 @@ mod platform {
             return;
         }
         let ctx = unsafe { &*info.cast::<CallbackContext>() };
-        if ctx.active.load(Ordering::Acquire) {
-            ctx.trigger.fire();
+        if ctx.active.load(Ordering::Acquire) && !ctx.signal.is_sleeping() {
+            ctx.signal.fire();
         }
     }
 
@@ -505,20 +1167,14 @@ mod platform {
             return;
         }
         let ctx = unsafe { &*refcon.cast::<CallbackContext>() };
-        match message_type {
-            K_IO_MESSAGE_CAN_SYSTEM_SLEEP | K_IO_MESSAGE_SYSTEM_WILL_SLEEP => {
-                let port = ctx.root_port.load(Ordering::Acquire);
-                if port != 0 {
-                    unsafe {
-                        let _ = IOAllowPowerChange(port, message_argument as isize);
-                    }
-                }
-            }
-            K_IO_MESSAGE_SYSTEM_HAS_POWERED_ON if ctx.active.load(Ordering::Acquire) => {
-                ctx.trigger.fire();
-            }
-            _ => {}
-        }
+        handle_power_message(
+            &ctx.signal,
+            &ctx.port,
+            ctx.active.load(Ordering::Acquire),
+            message_type,
+            message_argument as isize,
+            schedule_sleep_ack_fallback,
+        );
     }
 
     unsafe extern "C" fn noop_dispatch(_: *mut c_void) {}
@@ -526,7 +1182,7 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
-    use super::Trigger;
+    use super::Signal;
     use std::{
         ffi::c_void,
         ptr::{null, null_mut},
@@ -560,7 +1216,7 @@ mod platform {
     };
 
     struct CallbackContext {
-        trigger: Arc<Trigger>,
+        signal: Arc<Signal>,
         active: AtomicBool,
     }
 
@@ -636,7 +1292,7 @@ mod platform {
                         }
                         if wait == WAIT_OBJECT_0 + 1 {
                             if ctx.active.load(Ordering::Acquire) {
-                                ctx.trigger.fire();
+                                ctx.signal.fire();
                             }
                             continue;
                         }
@@ -697,9 +1353,9 @@ mod platform {
     }
 
     impl PlatformWatcher {
-        pub(super) fn new(trigger: Arc<Trigger>) -> Self {
+        pub(super) fn new(signal: Arc<Signal>) -> Self {
             let shared_ctx = Arc::new(CallbackContext {
-                trigger,
+                signal,
                 active: AtomicBool::new(true),
             });
             let proxy_watch = ProxyWatch::new(shared_ctx.clone());
@@ -833,7 +1489,7 @@ mod platform {
         }
         let ctx = unsafe { &*caller_context.cast::<CallbackContext>() };
         if ctx.active.load(Ordering::Acquire) {
-            ctx.trigger.fire();
+            ctx.signal.fire();
         }
     }
 
@@ -869,7 +1525,7 @@ mod platform {
         if !context.is_null() && matches!(kind, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) {
             let ctx = unsafe { &*context.cast::<CallbackContext>() };
             if ctx.active.load(Ordering::Acquire) {
-                ctx.trigger.fire();
+                ctx.signal.fire();
             }
         }
         ERROR_SUCCESS
@@ -878,7 +1534,7 @@ mod platform {
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::Trigger;
+    use super::Signal;
     use std::{
         os::fd::{AsRawFd, FromRawFd, OwnedFd},
         sync::Arc,
@@ -889,7 +1545,7 @@ mod platform {
     }
 
     impl PlatformWatcher {
-        pub(super) fn new(trigger: Arc<Trigger>) -> Self {
+        pub(super) fn new(signal: Arc<Signal>) -> Self {
             let Ok(runtime) = tokio::runtime::Handle::try_current() else {
                 return Self { task: None };
             };
@@ -975,7 +1631,7 @@ mod platform {
                         }
                     }
                     if changed {
-                        trigger.fire();
+                        signal.fire();
                     }
                 }
             });
@@ -994,13 +1650,13 @@ mod platform {
 
 #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 mod platform {
-    use super::Trigger;
+    use super::Signal;
     use std::sync::Arc;
 
     pub(super) struct PlatformWatcher;
 
     impl PlatformWatcher {
-        pub(super) fn new(_: Arc<Trigger>) -> Self {
+        pub(super) fn new(_: Arc<Signal>) -> Self {
             Self
         }
     }
@@ -1060,8 +1716,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn debouncer_coalesces_rapid_burst_survives_cancellation_and_caps_wait() {
-        let trigger = Arc::new(Trigger::default());
-        let mut watcher = Watcher::new_with_trigger(trigger.clone(), false);
+        let trigger = Arc::new(Signal::default());
+        let mut watcher = Watcher::new_with_signal(trigger.clone(), false);
 
         trigger.fire();
         tokio::select! {
@@ -1097,8 +1753,8 @@ mod tests {
     #[tokio::test]
     async fn platform_watcher_creates_and_drops_cleanly_repeatedly() {
         for _ in 0..32 {
-            let trigger = Arc::new(Trigger::default());
-            let watcher = Watcher::new_with_trigger(trigger, true);
+            let trigger = Arc::new(Signal::default());
+            let watcher = Watcher::new_with_signal(trigger, true);
             drop(watcher);
         }
     }
@@ -1109,14 +1765,302 @@ mod tests {
         assert!(platform::STORE_KEYS.contains(&"State:/Network/Global/IPv4"));
         assert!(platform::STORE_KEYS.contains(&"State:/Network/Global/IPv6"));
         assert!(platform::STORE_KEYS.contains(&"State:/Network/Global/Proxies"));
+        assert_eq!(
+            platform::macos_system_is_full_wake(),
+            Some(true),
+            "IOPMrootDomain System Capabilities graphics bit must report awake runner as FullWake"
+        );
         for _ in 0..16 {
-            let trigger = Arc::new(Trigger::default());
-            let watcher = Watcher::new_with_trigger(trigger, true);
+            let trigger = Arc::new(Signal::default());
+            let watcher = Watcher::new_with_signal(trigger, true);
             assert!(
                 watcher.has_macos_store(),
                 "macOS SCDynamicStore registration with State:/Network/Global/Proxies must succeed"
             );
             drop(watcher);
         }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum AckEvent {
+        Allow(u32, isize),
+        Close(u32),
+    }
+
+    #[derive(Default)]
+    struct RecordingSink {
+        events: Mutex<Vec<AckEvent>>,
+    }
+
+    impl RecordingSink {
+        fn events(&self) -> Vec<AckEvent> {
+            self.events.lock().unwrap().clone()
+        }
+    }
+
+    impl AckSink for RecordingSink {
+        fn allow_power_change(&self, port: u32, notification_id: isize) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(AckEvent::Allow(port, notification_id));
+        }
+
+        fn close_service(&self, port: u32) {
+            self.events.lock().unwrap().push(AckEvent::Close(port));
+        }
+    }
+
+    #[test]
+    fn power_port_single_ack_across_complete_drop_fallback_supersession_and_close() {
+        let sink = Arc::new(RecordingSink::default());
+        let port = PowerPort::new(sink.clone());
+        port.set_root_port(42);
+        let signal = Arc::new(Signal::default());
+
+        // 1. Complete vs late fallback timer -> exactly one ack.
+        let mut fallback = None;
+        handle_power_message(
+            &signal,
+            &port,
+            true,
+            K_IO_MESSAGE_SYSTEM_WILL_SLEEP,
+            101,
+            |p, seq| fallback = Some((p, seq)),
+        );
+        let snap = *signal.subscribe_power().borrow();
+        assert!(snap.sleeping);
+        assert_eq!(snap.origin, Some(SleepOrigin::WillSleep));
+        signal.take_sleep_ack(snap.generation).unwrap().complete();
+        let (fb_port, fb_seq) = fallback.take().unwrap();
+        assert!(!fb_port.ack(fb_seq));
+        assert_eq!(sink.events(), vec![AckEvent::Allow(42, 101)]);
+
+        // 2. Fallback wins before SleepAck::drop -> still exactly one ack.
+        handle_power_message(
+            &signal,
+            &port,
+            true,
+            K_IO_MESSAGE_SYSTEM_WILL_SLEEP,
+            102,
+            |p, seq| fallback = Some((p, seq)),
+        );
+        let snap2 = *signal.subscribe_power().borrow();
+        let ack2 = signal.take_sleep_ack(snap2.generation).unwrap();
+        let (fb_port, fb_seq) = fallback.take().unwrap();
+        assert!(fb_port.ack(fb_seq));
+        drop(ack2);
+        assert_eq!(
+            sink.events(),
+            vec![AckEvent::Allow(42, 101), AckEvent::Allow(42, 102)]
+        );
+
+        // 3. Superseding Wake drops pending ack immediately -> exactly one ack.
+        handle_power_message(
+            &signal,
+            &port,
+            true,
+            K_IO_MESSAGE_SYSTEM_WILL_SLEEP,
+            103,
+            |p, seq| fallback = Some((p, seq)),
+        );
+        handle_power_message(
+            &signal,
+            &port,
+            true,
+            K_IO_MESSAGE_SYSTEM_HAS_POWERED_ON,
+            0,
+            |_, _| unreachable!(),
+        );
+        let (fb_port, fb_seq) = fallback.take().unwrap();
+        assert!(!fb_port.ack(fb_seq));
+        assert_eq!(
+            sink.events(),
+            vec![
+                AckEvent::Allow(42, 101),
+                AckEvent::Allow(42, 102),
+                AckEvent::Allow(42, 103),
+            ]
+        );
+
+        // 4. Superseding WillSleep acknowledges previous pending sleep before storing the new one.
+        handle_power_message(
+            &signal,
+            &port,
+            true,
+            K_IO_MESSAGE_SYSTEM_WILL_SLEEP,
+            104,
+            |_, _| {},
+        );
+        handle_power_message(
+            &signal,
+            &port,
+            true,
+            K_IO_MESSAGE_SYSTEM_WILL_SLEEP,
+            105,
+            |p, seq| fallback = Some((p, seq)),
+        );
+        // 5. PlatformWatcher::drop (`port.close()`) acks pending sleep strictly before IOServiceClose,
+        // and any later fallback or ack drop is a no-op.
+        let snap5 = *signal.subscribe_power().borrow();
+        let ack5 = signal.take_sleep_ack(snap5.generation).unwrap();
+        port.close();
+        let (fb_port, fb_seq) = fallback.take().unwrap();
+        assert!(!fb_port.ack(fb_seq));
+        ack5.complete();
+        assert_eq!(
+            sink.events(),
+            vec![
+                AckEvent::Allow(42, 101),
+                AckEvent::Allow(42, 102),
+                AckEvent::Allow(42, 103),
+                AckEvent::Allow(42, 104),
+                AckEvent::Allow(42, 105),
+                AckEvent::Close(42),
+            ]
+        );
+    }
+
+    #[test]
+    fn can_system_sleep_and_will_not_sleep_leave_power_snapshot_untouched() {
+        let sink = Arc::new(RecordingSink::default());
+        let port = PowerPort::new(sink.clone());
+        port.set_root_port(7);
+        let signal = Arc::new(Signal::default());
+
+        handle_power_message(
+            &signal,
+            &port,
+            true,
+            K_IO_MESSAGE_CAN_SYSTEM_SLEEP,
+            55,
+            |_, _| panic!("CanSystemSleep must not schedule sleep fallback"),
+        );
+        handle_power_message(
+            &signal,
+            &port,
+            true,
+            K_IO_MESSAGE_SYSTEM_WILL_NOT_SLEEP,
+            55,
+            |_, _| panic!("WillNotSleep must not schedule sleep fallback"),
+        );
+        let snap = *signal.subscribe_power().borrow();
+        assert_eq!(snap, PowerSnapshot::awake());
+        assert_eq!(sink.events(), vec![AckEvent::Allow(7, 55)]);
+
+        // Inactive WillSleep acks immediately without changing PowerSnapshot.
+        handle_power_message(
+            &signal,
+            &port,
+            false,
+            K_IO_MESSAGE_SYSTEM_WILL_SLEEP,
+            56,
+            |_, _| panic!("inactive WillSleep must not schedule sleep fallback"),
+        );
+        assert_eq!(*signal.subscribe_power().borrow(), PowerSnapshot::awake());
+        assert_eq!(
+            sink.events(),
+            vec![AckEvent::Allow(7, 55), AckEvent::Allow(7, 56)]
+        );
+    }
+
+    #[test]
+    fn startup_dark_wake_and_recheck_guard_generation_origin_and_unreadable_reads() {
+        let probe_value = Arc::new(Mutex::new(None::<bool>));
+        let probe_reader = probe_value.clone();
+        let signal = Arc::new(Signal::with_full_wake_probe(Arc::new(move || {
+            *probe_reader.lock().unwrap()
+        })));
+
+        // Unreadable sample fails open.
+        assert!(!signal.apply_startup_dark_wake(None));
+        assert_eq!(*signal.subscribe_power().borrow(), PowerSnapshot::awake());
+
+        // DarkWake sample at generation 0 sets StartupDarkWake with no deadline.
+        assert!(signal.apply_startup_dark_wake(Some(false)));
+        let snap = *signal.subscribe_power().borrow();
+        assert!(snap.sleeping);
+        assert_eq!(snap.generation, 1);
+        assert_eq!(snap.last_sleep_gen, 1);
+        assert_eq!(snap.origin, Some(SleepOrigin::StartupDarkWake));
+        assert_eq!(snap.last_sleep_deadline, None);
+
+        // Unreadable probe or DarkWake probe does not clear StartupDarkWake.
+        assert!(!signal.recheck_startup_dark_wake());
+        assert!(signal.is_sleeping());
+        *probe_value.lock().unwrap() = Some(false);
+        assert!(!signal.recheck_startup_dark_wake());
+        assert!(signal.is_sleeping());
+
+        // Generation-checked 500ms re-read recovers when generation matches and sample is Some(true).
+        assert!(!signal.recheck_startup_dark_wake_if_gen(99, Some(true)));
+        assert!(signal.recheck_startup_dark_wake_if_gen(1, Some(true)));
+        let woke = *signal.subscribe_power().borrow();
+        assert!(!woke.sleeping);
+        assert_eq!(woke.generation, 2);
+        assert_eq!(woke.origin, None);
+
+        // Startup DarkWake sample never overwrites a newer generation (> 0).
+        assert!(!signal.apply_startup_dark_wake(Some(false)));
+        assert!(!signal.is_sleeping());
+
+        // Explicit manual recheck never clears SleepOrigin::WillSleep, even when probe is Some(true).
+        *probe_value.lock().unwrap() = Some(true);
+        signal.enter_sleep(SleepOrigin::WillSleep, None, None);
+        assert!(signal.is_sleeping());
+        assert!(!signal.recheck_startup_dark_wake());
+        assert!(signal.is_sleeping());
+
+        // Fresh signal in StartupDarkWake recovers on manual recheck when probe returns Some(true).
+        let manual = Arc::new(Signal::with_full_wake_probe(Arc::new(|| Some(true))));
+        assert!(manual.apply_startup_dark_wake(Some(false)));
+        assert!(manual.recheck_startup_dark_wake());
+        assert!(!manual.is_sleeping());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sleep_clears_pending_probe_burst_and_suppresses_probes_until_wake() {
+        let signal = Arc::new(Signal::default());
+        let mut watcher = Watcher::new_with_signal(signal.clone(), false);
+
+        // Start a debounce burst, then enter Sleep before it settles.
+        signal.fire();
+        tokio::select! {
+            _ = watcher.next() => panic!("must wait for debounce window"),
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+        signal.enter_sleep(
+            SleepOrigin::WillSleep,
+            None,
+            Some(tokio::time::Instant::now() + SLEEP_CLOSE_BUDGET),
+        );
+        // Probes fired during sleep are suppressed; old pre-sleep burst must not fire either.
+        signal.fire();
+        tokio::select! {
+            _ = watcher.next() => panic!("sleep must clear pre-sleep burst and suppress probes"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+        }
+
+        // Wake alone must not resurrect the cleared pre-sleep burst.
+        signal.enter_wake();
+        tokio::select! {
+            _ = watcher.next() => panic!("pre-sleep burst must remain cleared after wake"),
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+
+        // Coalesced Sleep -> Wake after an unconsumed pre-sleep fire() must also clear it.
+        signal.fire();
+        signal.enter_sleep(SleepOrigin::WillSleep, None, None);
+        signal.enter_wake();
+        tokio::select! {
+            _ = watcher.next() => panic!("coalesced Sleep->Wake must clear pre-sleep probe"),
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+
+        // A fresh post-wake probe debounces and fires normally.
+        signal.fire();
+        tokio::time::timeout(Duration::from_millis(350), watcher.next())
+            .await
+            .expect("fresh post-wake probe must fire after debounce");
     }
 }

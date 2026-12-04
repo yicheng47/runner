@@ -350,7 +350,7 @@ async fn forget_ignores_a_cancelled_old_identity_beside_the_live_route() {
     stale.cancel = CancellationToken::new();
     stale.cancel.cancel();
     {
-        let mut routes = fixture.client.0.routes.lock().await;
+        let mut routes = fixture.client.0.routes.lock().unwrap();
         // Exercise the iteration order that used to choose the dead identity.
         for _ in 0..100 {
             *routes = HashMap::from([
@@ -368,7 +368,7 @@ async fn forget_ignores_a_cancelled_old_identity_beside_the_live_route() {
     let keys = fixture.client.keys().await.unwrap();
     assert!(!keys.0.contains_key(&live.fingerprint));
     assert!(keys.0.contains_key(&old_fingerprint));
-    let routes = fixture.client.0.routes.lock().await;
+    let routes = fixture.client.0.routes.lock().unwrap();
     assert!(!routes.contains_key(&live.fingerprint));
     assert!(routes.contains_key(&old_fingerprint));
 }

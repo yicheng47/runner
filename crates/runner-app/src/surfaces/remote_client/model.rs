@@ -1139,10 +1139,15 @@ pub(super) fn load(
     *generation += 1;
     let generation = *generation;
     let _ = updates.unbounded_send(Update::LoadStarted(computer.into(), generation));
-    let result = client
-        .remote_follow(computer.into(), true)
-        .and_then(|()| client.remote_overview(computer.into()));
-    match result {
+    if let Err(error) = client.remote_follow(computer.into(), true) {
+        let _ = updates.unbounded_send(Update::Connection(
+            computer.into(),
+            generation,
+            Connection::failure(&error.message),
+        ));
+        return;
+    }
+    match client.remote_overview(computer.into()) {
         Ok(overview) => {
             let _ =
                 updates.unbounded_send(Update::Overview(computer.into(), generation, overview.0));
@@ -1153,11 +1158,16 @@ pub(super) fn load(
             ));
         }
         Err(error) => {
-            let _ = updates.unbounded_send(Update::Connection(
-                computer.into(),
-                generation,
-                Connection::failure(&error.message),
-            ));
+            let connection = if error
+                .message
+                .contains("suspended while this computer is sleeping")
+            {
+                Connection::Reconnecting
+            } else {
+                Connection::failure(&error.message)
+            };
+            let _ =
+                updates.unbounded_send(Update::Connection(computer.into(), generation, connection));
         }
     }
 }

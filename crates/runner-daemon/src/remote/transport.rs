@@ -9,7 +9,7 @@ use tokio::sync::{watch, Mutex};
 use tokio_tungstenite::{
     tungstenite::{
         self,
-        protocol::{Role, WebSocketConfig},
+        protocol::{frame::coding::CloseCode, CloseFrame, Role, WebSocketConfig},
         Message,
     },
     WebSocketStream,
@@ -462,11 +462,10 @@ fn authorization(secret: &Secret) -> Result<reqwest::header::HeaderValue, Failur
     value.set_sensitive(true);
     Ok(value)
 }
-pub async fn connect(
+pub async fn connect_upgrade(
     http: &HttpClient,
     relay: &str,
     credential: &Secret,
-    host: &HostInfo,
 ) -> Result<(Socket, u64), Failure> {
     let mut url = reqwest::Url::parse(relay).map_err(|_| Failure::protocol())?;
     let scheme = if url.scheme() == "wss" {
@@ -547,20 +546,19 @@ pub async fn connect(
         http.invalidate_generation(generation);
         Failure::network()
     })?;
-    match socket(Box::new(upgraded), host).await {
-        Ok(socket) => Ok((socket, generation)),
-        Err(error) => {
-            http.invalidate_generation(generation);
-            Err(error)
-        }
-    }
-}
-
-pub async fn socket(upgraded: Box<dyn Connection>, host: &HostInfo) -> Result<Socket, Failure> {
     let config = WebSocketConfig::default()
         .max_message_size(Some(remote::MAX_RELAY_SIZE))
         .max_frame_size(Some(remote::MAX_RELAY_SIZE));
-    let mut socket = WebSocketStream::from_raw_socket(upgraded, Role::Client, Some(config)).await;
+    let ws = WebSocketStream::from_raw_socket(
+        Box::new(upgraded) as Box<dyn Connection>,
+        Role::Client,
+        Some(config),
+    )
+    .await;
+    Ok((ws, generation))
+}
+
+pub async fn send_hello(socket: &mut Socket, host: &HostInfo) -> Result<(), Failure> {
     let hello = serde_json::to_string(&Control::Hello {
         host: host.clone(),
         features: vec!["channels".into()],
@@ -572,7 +570,7 @@ pub async fn socket(upgraded: Box<dyn Connection>, host: &HostInfo) -> Result<So
     )
     .await
     {
-        Ok(Ok(())) => Ok(socket),
+        Ok(Ok(())) => Ok(()),
         Ok(Err(_)) => {
             log::warn!("remote upgrade: transport failure (websocket)");
             Err(Failure::network())
@@ -582,6 +580,57 @@ pub async fn socket(upgraded: Box<dyn Connection>, host: &HostInfo) -> Result<So
             Err(Failure::network())
         }
     }
+}
+
+pub(super) async fn close_raw_socket(
+    mut socket: Socket,
+    code: CloseCode,
+    deadline: tokio::time::Instant,
+) -> super::liveness::CloseOutcome {
+    if tokio::time::Instant::now() >= deadline {
+        return super::liveness::CloseOutcome::TimedOut;
+    }
+    let frame = CloseFrame {
+        code,
+        reason: "".into(),
+    };
+    match tokio::time::timeout_at(deadline, async {
+        socket.feed(Message::Close(Some(frame))).await?;
+        socket.flush().await
+    })
+    .await
+    {
+        Ok(Ok(())) => super::liveness::CloseOutcome::Sent,
+        Ok(Err(_)) => super::liveness::CloseOutcome::AlreadyClosed,
+        Err(_) => super::liveness::CloseOutcome::TimedOut,
+    }
+}
+
+#[cfg(test)]
+pub async fn connect(
+    http: &HttpClient,
+    relay: &str,
+    credential: &Secret,
+    host: &HostInfo,
+) -> Result<(Socket, u64), Failure> {
+    let (mut ws, generation) = connect_upgrade(http, relay, credential).await?;
+    match send_hello(&mut ws, host).await {
+        Ok(()) => Ok((ws, generation)),
+        Err(error) => {
+            http.invalidate_generation(generation);
+            Err(error)
+        }
+    }
+}
+
+#[cfg(test)]
+pub async fn socket(upgraded: Box<dyn Connection>, host: &HostInfo) -> Result<Socket, Failure> {
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(remote::MAX_RELAY_SIZE))
+        .max_frame_size(Some(remote::MAX_RELAY_SIZE));
+    let mut socket = WebSocketStream::from_raw_socket(upgraded, Role::Client, Some(config)).await;
+    send_hello(&mut socket, host).await?;
+    Ok(socket)
 }
 
 impl std::fmt::Debug for Failure {

@@ -65,6 +65,8 @@ pub enum Input {
     Frame,
     Probe,
     Deadline,
+    Sleep,
+    Wake,
 }
 #[derive(Debug)]
 pub enum Effect {
@@ -113,6 +115,9 @@ pub struct Machine {
     awaiting_pong: bool,
     poll_attempt: u32,
     pub shutting_down: bool,
+    pub sleeping: bool,
+    resume_on_wake: bool,
+    retry_after_until: Option<DateTime<Utc>>,
 }
 impl Machine {
     #[cfg(test)]
@@ -146,15 +151,44 @@ impl Machine {
         }
     }
 
+    pub fn wake_for_manual_command(&mut self) {
+        self.sleeping = false;
+        self.resume_on_wake = false;
+    }
+    pub fn poll_deadline(&self) -> Option<DateTime<Utc>> {
+        self.enrollment.as_ref().map(|e| e.recovery_end)
+    }
+
+    pub fn can_retry(&self) -> bool {
+        matches!(
+            self.status.state,
+            RemoteState::Reconnecting { .. }
+                | RemoteState::Stopped {
+                    reason: StopReason::Removed | StopReason::InUseElsewhere
+                }
+        ) && self.secrets.is_some()
+    }
+
+    #[cfg(test)]
     pub fn restore(
         saved: Option<Saved>,
         secrets: Option<Secrets>,
         now: DateTime<Utc>,
     ) -> (Self, Vec<Effect>) {
+        Self::restore_with_sleep(saved, secrets, now, false)
+    }
+
+    pub fn restore_with_sleep(
+        saved: Option<Saved>,
+        secrets: Option<Secrets>,
+        now: DateTime<Utc>,
+        sleeping: bool,
+    ) -> (Self, Vec<Effect>) {
         let mut m = Self {
             saved,
             secrets,
             pairing_generation: next_pairing_generation(),
+            sleeping,
             ..Self::default()
         };
         let mut effects = Vec::new();
@@ -193,6 +227,11 @@ impl Machine {
     ) -> Result<(Vec<Effect>, Option<DateTime<Utc>>), String> {
         let mut effects = Vec::new();
         let mut input = input;
+        match &input {
+            Input::Sleep => self.sleeping = true,
+            Input::Wake => self.sleeping = false,
+            _ => {}
+        }
         let failure = match &mut input {
             Input::Started(Err(f)) | Input::Polled(Err(f)) | Input::Failure(f) => Some(f),
             _ => None,
@@ -209,12 +248,7 @@ impl Machine {
         if matches!(input, Input::Started(_) | Input::Deadline | Input::Probe)
             && self.start_deadline().is_some_and(|at| now >= at)
         {
-            let host = reqwest::Url::parse(&self.status.origin)
-                .ok()
-                .and_then(|url| url.host_str().map(str::to_owned))
-                .unwrap_or_else(|| self.status.origin.clone());
-            self.off();
-            self.status.last_error = Some(format!("Couldn't reach {}.", remote::redact(&host)));
+            self.timeout_start();
             return Ok((effects, self.deadline));
         }
         if self
@@ -274,6 +308,9 @@ impl Machine {
                         confirm_account,
                         owner,
                     } => {
+                        if self.sleeping {
+                            return Err(super::SLEEPING_ERROR.into());
+                        }
                         if !matches!(
                             self.status.state,
                             RemoteState::Off
@@ -360,6 +397,7 @@ impl Machine {
                         effects.push(Effect::Save);
                         if paused {
                             self.pairing_generation = next_pairing_generation();
+                            self.resume_on_wake = false;
                             self.status.state = RemoteState::Paused;
                             self.awaiting_pong = false;
                             self.deadline = (!s.activated).then_some(s.claim_expires_at);
@@ -369,6 +407,9 @@ impl Machine {
                         }
                     }
                     Command::Retry => {
+                        if self.sleeping {
+                            return Err(super::SLEEPING_ERROR.into());
+                        }
                         if !matches!(
                             self.status.state,
                             RemoteState::Reconnecting { .. }
@@ -379,6 +420,7 @@ impl Machine {
                         {
                             return Err("Remote access cannot be retried in this state.".into());
                         }
+                        self.retry_after_until = None;
                         if let Some(s) = &mut self.saved {
                             s.stopped = None;
                             effects.push(Effect::Save);
@@ -430,6 +472,7 @@ impl Machine {
                     Command::Shutdown => {
                         effects.push(Effect::Close);
                         self.shutting_down = true;
+                        self.resume_on_wake = false;
                         self.deadline = None;
                     }
                 }
@@ -455,7 +498,11 @@ impl Machine {
                             verification_uri_complete: response.verification_uri_complete,
                             expires_at,
                         };
-                        self.deadline = Some(now + Duration::seconds(e.interval));
+                        self.deadline = Some(if self.sleeping {
+                            e.recovery_end
+                        } else {
+                            now + Duration::seconds(e.interval)
+                        });
                     }
                 }
                 Err(f) => {
@@ -467,11 +514,15 @@ impl Machine {
                         self.stop(StopReason::UpdateRequired, &mut effects);
                     } else {
                         self.status.last_error = Some(f.message);
-                        self.deadline = self.start_deadline().map(|at| {
-                            (now + Duration::milliseconds(backoff(self.poll_attempt, rng())))
-                                .min(at)
-                        });
-                        self.poll_attempt = self.poll_attempt.saturating_add(1);
+                        if self.sleeping {
+                            self.deadline = self.start_deadline();
+                        } else {
+                            self.deadline = self.start_deadline().map(|at| {
+                                (now + Duration::milliseconds(backoff(self.poll_attempt, rng())))
+                                    .min(at)
+                            });
+                            self.poll_attempt = self.poll_attempt.saturating_add(1);
+                        }
                     }
                 }
             },
@@ -565,36 +616,73 @@ impl Machine {
                     self.stop(reason, &mut effects);
                 } else {
                     effects.push(Effect::Close);
-                    if self
-                        .welcome_at
-                        .is_some_and(|at| now.signed_duration_since(at) >= Duration::seconds(60))
-                    {
+                    let retry_after_at = if let Retry::After(s) = f.retry {
+                        let delay = (s.min(i64::MAX as u64 / 1000) * 1000) as i64;
+                        let at = now
+                            .checked_add_signed(Duration::milliseconds(delay))
+                            .unwrap_or(DateTime::<Utc>::MAX_UTC);
+                        self.retry_after_until = Some(at);
+                        Some((delay, at))
+                    } else {
+                        if self.retry_after_until.is_some_and(|until| now >= until) {
+                            self.retry_after_until = None;
+                        }
+                        None
+                    };
+                    if self.sleeping {
+                        if self.secrets.is_some()
+                            && self
+                                .saved
+                                .as_ref()
+                                .is_some_and(|s| !s.paused && s.stopped.is_none())
+                        {
+                            self.resume_on_wake = true;
+                        }
                         self.attempt = 0;
+                        self.welcome_at = None;
+                        self.last_frame = None;
+                        self.awaiting_pong = false;
+                        self.status.state = RemoteState::Reconnecting {
+                            attempt: 0,
+                            next_retry_at: now,
+                        };
+                        self.deadline = None;
+                        self.bound_claim_deadline();
+                    } else {
+                        if self.welcome_at.is_some_and(|at| {
+                            now.signed_duration_since(at) >= Duration::seconds(60)
+                        }) {
+                            self.attempt = 0;
+                        }
+                        let (delay, at) = if let Some((delay, at)) = retry_after_at {
+                            (delay, at)
+                        } else {
+                            let delay = match f.retry {
+                                Retry::Restart => 1000 + (rng() % 9001) as i64,
+                                _ => backoff(self.attempt, rng()),
+                            };
+                            if f.retry == Retry::Backoff {
+                                self.attempt = self.attempt.saturating_add(1);
+                            }
+                            let at = now
+                                .checked_add_signed(Duration::milliseconds(delay))
+                                .unwrap_or(DateTime::<Utc>::MAX_UTC);
+                            (delay, at)
+                        };
+                        effects.push(Effect::Log(format!(
+                            "remote: retry in {delay} ms, attempt {}",
+                            self.attempt
+                        )));
+                        self.status.state = RemoteState::Reconnecting {
+                            attempt: self.attempt,
+                            next_retry_at: at,
+                        };
+                        self.deadline = Some(at);
+                        self.welcome_at = None;
+                        self.last_frame = None;
+                        self.awaiting_pong = false;
+                        self.bound_claim_deadline();
                     }
-                    let delay = match f.retry {
-                        Retry::After(s) => (s.min(i64::MAX as u64 / 1000) * 1000) as i64,
-                        Retry::Restart => 1000 + (rng() % 9001) as i64,
-                        _ => backoff(self.attempt, rng()),
-                    };
-                    if f.retry == Retry::Backoff {
-                        self.attempt = self.attempt.saturating_add(1);
-                    }
-                    let at = now
-                        .checked_add_signed(Duration::milliseconds(delay))
-                        .unwrap_or(DateTime::<Utc>::MAX_UTC);
-                    effects.push(Effect::Log(format!(
-                        "remote: retry in {delay} ms, attempt {}",
-                        self.attempt
-                    )));
-                    self.status.state = RemoteState::Reconnecting {
-                        attempt: self.attempt,
-                        next_retry_at: at,
-                    };
-                    self.deadline = Some(at);
-                    self.welcome_at = None;
-                    self.last_frame = None;
-                    self.awaiting_pong = false;
-                    self.bound_claim_deadline();
                 }
             }
             Input::Welcome {
@@ -612,6 +700,7 @@ impl Machine {
                     self.status.host_name = Some(s.host_name.clone());
                     self.status.account = Some(s.account.clone());
                 }
+                self.retry_after_until = None;
                 self.status.state = RemoteState::Connected { since: now };
                 self.status.last_error = None;
                 self.welcome_at = Some(now);
@@ -646,28 +735,150 @@ impl Machine {
                     self.deadline = Some(now + Duration::seconds(IDLE_PING_SECS));
                 }
             }
-            Input::Probe => match self.status.state {
-                RemoteState::Connected { .. } => {
-                    if self.awaiting_pong && self.deadline.is_some_and(|at| now >= at) {
-                        return self.step(Input::Failure(Failure::network()), now, rng);
+            Input::Probe => {
+                if !self.sleeping {
+                    match self.status.state {
+                        RemoteState::Connected { .. } => {
+                            if self.awaiting_pong && self.deadline.is_some_and(|at| now >= at) {
+                                return self.step(Input::Failure(Failure::network()), now, rng);
+                            }
+                            let probe_at = now + Duration::seconds(PROBE_TIMEOUT_SECS);
+                            self.deadline = Some(
+                                self.deadline
+                                    .filter(|_| self.awaiting_pong)
+                                    .map_or(probe_at, |at| at.min(probe_at)),
+                            );
+                            self.awaiting_pong = true;
+                            effects.push(Effect::Ping);
+                        }
+                        RemoteState::Reconnecting { .. } => {
+                            if self.retry_after_until.is_some_and(|until| now < until) {
+                                // Respect an unexpired server Retry-After cooldown across probes.
+                            } else {
+                                self.retry_after_until = None;
+                                self.attempt = 0;
+                                self.connect(now, &mut effects);
+                            }
+                        }
+                        _ => {}
                     }
-                    let probe_at = now + Duration::seconds(PROBE_TIMEOUT_SECS);
-                    self.deadline = Some(
-                        self.deadline
-                            .filter(|_| self.awaiting_pong)
-                            .map_or(probe_at, |at| at.min(probe_at)),
-                    );
-                    self.awaiting_pong = true;
-                    effects.push(Effect::Ping);
                 }
-                RemoteState::Reconnecting { .. } => {
-                    self.attempt = 0;
-                    self.connect(now, &mut effects);
-                }
-                _ => {}
-            },
+            }
             Input::Deadline => match self.status.state {
                 RemoteState::Enrolling { .. } => {
+                    if self
+                        .enrollment
+                        .as_ref()
+                        .is_some_and(|e| now >= e.recovery_end)
+                    {
+                        self.stop(StopReason::Expired, &mut effects);
+                    } else if !self.sleeping {
+                        if let Some(e) = &self.enrollment {
+                            effects.push(Effect::Poll(PollRequest {
+                                device_code: e.device.clone(),
+                            }));
+                            self.deadline = None;
+                        }
+                    }
+                }
+                RemoteState::Confirming { .. } => self.expire(&mut effects),
+                RemoteState::Reconnecting { .. } => {
+                    if !self.sleeping {
+                        if let Some(until) = self.retry_after_until.filter(|until| now < *until) {
+                            self.deadline = Some(until);
+                            self.bound_claim_deadline();
+                        } else {
+                            self.retry_after_until = None;
+                            self.connect(now, &mut effects);
+                        }
+                    }
+                }
+                RemoteState::Connecting { .. } => {
+                    if !self.sleeping {
+                        return self.step(Input::Failure(Failure::network()), now, rng);
+                    }
+                }
+                RemoteState::Connected { .. } => {
+                    if !self.sleeping {
+                        if self.awaiting_pong {
+                            return self.step(Input::Failure(Failure::network()), now, rng);
+                        }
+                        self.awaiting_pong = true;
+                        self.deadline = Some(now + Duration::seconds(PONG_TIMEOUT_SECS));
+                        effects.push(Effect::Ping);
+                    }
+                }
+                _ => {
+                    if !self.sleeping {
+                        if let Some(e) = &self.enrollment {
+                            if e.device.0.is_empty() {
+                                effects.push(Effect::Start(StartRequest {
+                                    host: self.host.clone(),
+                                    host_key: encode_key(&e.key.public),
+                                }));
+                                self.deadline = None;
+                            }
+                        }
+                    }
+                }
+            },
+            Input::Sleep => {
+                self.sleeping = true;
+                match self.status.state {
+                    RemoteState::Connected { .. }
+                    | RemoteState::Connecting { .. }
+                    | RemoteState::Reconnecting { .. } => {
+                        effects.push(Effect::Close);
+                        self.resume_on_wake = true;
+                        self.attempt = 0;
+                        self.awaiting_pong = false;
+                        self.welcome_at = None;
+                        self.last_frame = None;
+                        self.status.state = RemoteState::Reconnecting {
+                            attempt: 0,
+                            next_retry_at: now,
+                        };
+                        self.deadline = None;
+                        self.bound_claim_deadline();
+                    }
+                    RemoteState::Enrolling { .. } => {
+                        self.resume_on_wake = false;
+                        self.deadline = self.enrollment.as_ref().map(|e| e.recovery_end);
+                    }
+                    RemoteState::Off if self.start_deadline().is_some() => {
+                        self.resume_on_wake = false;
+                        self.deadline = self.start_deadline();
+                    }
+                    RemoteState::Confirming { .. } => {
+                        self.resume_on_wake = false;
+                    }
+                    RemoteState::Paused | RemoteState::Stopped { .. } | RemoteState::Off => {
+                        self.resume_on_wake = false;
+                    }
+                }
+            }
+            Input::Wake => {
+                self.sleeping = false;
+                if std::mem::take(&mut self.resume_on_wake)
+                    && self.secrets.is_some()
+                    && self
+                        .saved
+                        .as_ref()
+                        .is_some_and(|s| !s.paused && s.stopped.is_none())
+                {
+                    if let Some(until) = self.retry_after_until.filter(|until| now < *until) {
+                        self.status.state = RemoteState::Reconnecting {
+                            attempt: 0,
+                            next_retry_at: until,
+                        };
+                        self.deadline = Some(until);
+                        self.bound_claim_deadline();
+                    } else {
+                        self.retry_after_until = None;
+                        self.attempt = 0;
+                        self.connect(now, &mut effects);
+                    }
+                } else if matches!(self.status.state, RemoteState::Enrolling { .. }) {
                     if self
                         .enrollment
                         .as_ref()
@@ -680,34 +891,30 @@ impl Machine {
                         }));
                         self.deadline = None;
                     }
-                }
-                RemoteState::Confirming { .. } => self.expire(&mut effects),
-                RemoteState::Reconnecting { .. } => self.connect(now, &mut effects),
-                RemoteState::Connecting { .. } => {
-                    return self.step(Input::Failure(Failure::network()), now, rng)
-                }
-                RemoteState::Connected { .. } => {
-                    if self.awaiting_pong {
-                        return self.step(Input::Failure(Failure::network()), now, rng);
-                    }
-                    self.awaiting_pong = true;
-                    self.deadline = Some(now + Duration::seconds(PONG_TIMEOUT_SECS));
-                    effects.push(Effect::Ping);
-                }
-                _ => {
-                    if let Some(e) = &self.enrollment {
-                        if e.device.0.is_empty() {
-                            effects.push(Effect::Start(StartRequest {
-                                host: self.host.clone(),
-                                host_key: encode_key(&e.key.public),
-                            }));
-                            self.deadline = None;
-                        }
+                } else if matches!(self.status.state, RemoteState::Off)
+                    && self.start_deadline().is_some()
+                {
+                    if self.start_deadline().is_some_and(|at| now >= at) {
+                        self.timeout_start();
+                    } else if let Some(e) = &self.enrollment {
+                        effects.push(Effect::Start(StartRequest {
+                            host: self.host.clone(),
+                            host_key: encode_key(&e.key.public),
+                        }));
+                        self.deadline = None;
                     }
                 }
-            },
+            }
         }
         Ok((effects, self.deadline))
+    }
+    fn timeout_start(&mut self) {
+        let host = reqwest::Url::parse(&self.status.origin)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_else(|| self.status.origin.clone());
+        self.off();
+        self.status.last_error = Some(format!("Couldn't reach {}.", remote::redact(&host)));
     }
     pub fn start_deadline(&self) -> Option<DateTime<Utc>> {
         self.enrollment
@@ -717,13 +924,29 @@ impl Machine {
     }
     fn poll_later(&mut self, now: DateTime<Utc>, extra: i64) {
         if let Some(e) = &self.enrollment {
-            self.deadline = Some(
+            self.deadline = Some(if self.sleeping {
+                e.recovery_end
+            } else {
                 (now + Duration::seconds(e.interval) + Duration::milliseconds(extra))
-                    .min(e.recovery_end),
-            );
+                    .min(e.recovery_end)
+            });
         }
     }
     pub fn connect(&mut self, now: DateTime<Utc>, effects: &mut Vec<Effect>) {
+        if self.sleeping {
+            self.resume_on_wake = true;
+            self.attempt = 0;
+            self.awaiting_pong = false;
+            self.welcome_at = None;
+            self.last_frame = None;
+            self.status.state = RemoteState::Reconnecting {
+                attempt: 0,
+                next_retry_at: now,
+            };
+            self.deadline = None;
+            self.bound_claim_deadline();
+            return;
+        }
         self.status.state = RemoteState::Connecting {
             attempt: self.attempt,
         };
@@ -747,6 +970,8 @@ impl Machine {
         self.deadline = None;
         self.awaiting_pong = false;
         self.enrollment = None;
+        self.resume_on_wake = false;
+        self.retry_after_until = None;
         effects.push(Effect::Close);
         if let Some(s) = &mut self.saved {
             s.stopped = Some(reason);
@@ -774,29 +999,45 @@ impl Machine {
         self.welcome_at = None;
         self.last_frame = None;
         self.awaiting_pong = false;
+        self.resume_on_wake = false;
+        self.retry_after_until = None;
     }
     fn logout(&mut self, effects: &mut Vec<Effect>) {
         self.pairing_generation = next_pairing_generation();
         effects.push(Effect::Close);
-        if let Some(s) = &self.secrets {
+        let skipped_error = if let Some(s) = &self.secrets {
             effects.push(Effect::Delete(self.status.origin.clone()));
-            effects.push(Effect::SignOut {
-                origin: self.status.origin.clone(),
-                credential: s.credential.clone(),
-                name: self
-                    .status
-                    .host_name
-                    .clone()
-                    .unwrap_or_else(|| "This computer".into()),
-                account: self
-                    .status
-                    .account
-                    .as_ref()
-                    .map(|a| a.username.clone())
-                    .unwrap_or_default(),
-            });
-        }
+            let name = self
+                .status
+                .host_name
+                .clone()
+                .unwrap_or_else(|| "This computer".into());
+            let account = self
+                .status
+                .account
+                .as_ref()
+                .map(|a| a.username.clone())
+                .unwrap_or_default();
+            if self.sleeping {
+                Some(format!(
+                    "Couldn't reach the service, so \"{name}\" is still listed on @{account}'s account. Remove it in the web panel."
+                ))
+            } else {
+                effects.push(Effect::SignOut {
+                    origin: self.status.origin.clone(),
+                    credential: s.credential.clone(),
+                    name,
+                    account,
+                });
+                None
+            }
+        } else {
+            None
+        };
         self.off();
+        if let Some(error) = skipped_error {
+            self.status.last_error = Some(error);
+        }
     }
 }
 pub fn backoff(attempt: u32, random: u64) -> i64 {
@@ -1412,5 +1653,333 @@ mod review_tests {
             .0
             .is_empty());
         assert!(matches!(m.status.state, RemoteState::Paused));
+    }
+
+    #[test]
+    fn sleep_gates_connect_preserves_confirming_claim_deadline_and_respects_retry_after() {
+        let t0 = super::tests::now();
+
+        // 1. Expiring Confirming keeps its claim_expires_at deadline across sleep and expires cleanly.
+        let mut confirming = super::tests::begin(true);
+        super::tests::approve(&mut confirming);
+        let claim = confirming.deadline.unwrap();
+        assert!(matches!(
+            confirming.status.state,
+            RemoteState::Confirming { .. }
+        ));
+        let (effects, deadline) = confirming.step(Input::Sleep, t0, &mut || 0).unwrap();
+        assert!(effects.is_empty());
+        assert!(matches!(
+            confirming.status.state,
+            RemoteState::Confirming { .. }
+        ));
+        assert_eq!(deadline, Some(claim));
+        let (effects, deadline) = confirming.step(Input::Deadline, claim, &mut || 0).unwrap();
+        assert!(matches!(
+            confirming.status.state,
+            RemoteState::Stopped {
+                reason: StopReason::Expired
+            }
+        ));
+        assert!(effects.iter().any(|e| matches!(e, Effect::Delete(_))));
+        assert_eq!(deadline, None);
+
+        // 2. Confirm(true) while sleeping persists Store, parks without Connect, preserves claim
+        // deadline, and connects on Wake.
+        let mut confirming2 = super::tests::begin(true);
+        super::tests::approve(&mut confirming2);
+        let claim2 = confirming2.deadline.unwrap();
+        confirming2.step(Input::Sleep, t0, &mut || 0).unwrap();
+        let effects = super::tests::command(&mut confirming2, Command::Confirm(true), t0);
+        assert!(effects.iter().any(|e| matches!(e, Effect::Store)));
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Connect)));
+        assert!(matches!(
+            confirming2.status.state,
+            RemoteState::Reconnecting { attempt: 0, .. }
+        ));
+        assert_eq!(confirming2.deadline, Some(claim2));
+        let (effects, _) = confirming2
+            .step(Input::Wake, t0 + Duration::seconds(5), &mut || 0)
+            .unwrap();
+        assert!(matches!(effects.as_slice(), [Effect::Connect]));
+        assert!(matches!(
+            confirming2.status.state,
+            RemoteState::Connecting { attempt: 0 }
+        ));
+
+        // 3. Pre-sleep Retry::After is preserved across Sleep -> Wake and NOT bypassed by Probe.
+        let mut m = super::tests::begin(false);
+        super::tests::approve(&mut m);
+        m.step(
+            Input::Welcome {
+                host_id: "7383920468475904".into(),
+                name: "Mac Studio".into(),
+                account: Account {
+                    username: "jason".into(),
+                    display_name: "Jason".into(),
+                },
+            },
+            t0,
+            &mut || 0,
+        )
+        .unwrap();
+        let until = t0 + Duration::seconds(60);
+        m.step(
+            Input::Failure(Failure {
+                retry: Retry::After(60),
+                ..Failure::network()
+            }),
+            t0,
+            &mut || 0,
+        )
+        .unwrap();
+        assert_eq!(m.deadline, Some(until));
+        // Awake Probe before `until` must NOT bypass Retry::After.
+        let (effects, _) = m
+            .step(Input::Probe, t0 + Duration::seconds(10), &mut || 0)
+            .unwrap();
+        assert!(effects.is_empty());
+        assert!(matches!(m.status.state, RemoteState::Reconnecting { .. }));
+        // Sleep -> Wake while Retry::After is still unexpired preserves `until` and guards Probe.
+        let (effects, deadline) = m
+            .step(Input::Sleep, t0 + Duration::seconds(15), &mut || 0)
+            .unwrap();
+        assert!(matches!(effects.as_slice(), [Effect::Close]));
+        assert_eq!(deadline, None);
+        let (effects, deadline) = m
+            .step(Input::Wake, t0 + Duration::seconds(30), &mut || 0)
+            .unwrap();
+        assert!(effects.is_empty());
+        assert_eq!(deadline, Some(until));
+        assert!(matches!(
+            m.status.state,
+            RemoteState::Reconnecting {
+                attempt: 0,
+                next_retry_at
+            } if next_retry_at == until
+        ));
+        let (effects, _) = m
+            .step(Input::Probe, t0 + Duration::seconds(40), &mut || 0)
+            .unwrap();
+        assert!(effects.is_empty());
+        // Once `until` elapses, Deadline or Probe connects immediately.
+        let (effects, _) = m.step(Input::Deadline, until, &mut || 0).unwrap();
+        assert!(matches!(effects.as_slice(), [Effect::Connect]));
+
+        // 4. Retry::After failure arriving while already sleeping is also recorded for Wake.
+        m.step(Input::Sleep, until, &mut || 0).unwrap();
+        let late_until = until + Duration::seconds(45);
+        let (effects, deadline) = m
+            .step(
+                Input::Failure(Failure {
+                    retry: Retry::After(45),
+                    ..Failure::network()
+                }),
+                until,
+                &mut || 0,
+            )
+            .unwrap();
+        assert!(effects.iter().any(|e| matches!(e, Effect::Close)));
+        assert_eq!(deadline, None);
+        let (effects, deadline) = m
+            .step(Input::Wake, until + Duration::seconds(10), &mut || 0)
+            .unwrap();
+        assert!(effects.is_empty());
+        assert_eq!(deadline, Some(late_until));
+        // Explicit manual Retry while awake clears Retry::After immediately.
+        let effects = super::tests::command(&mut m, Command::Retry, until + Duration::seconds(11));
+        assert!(effects.iter().any(|e| matches!(e, Effect::Connect)));
+    }
+
+    #[test]
+    fn sleep_state_table_covers_restore_commands_enrollment_revocation_logout_reset_and_shutdown() {
+        let t0 = super::tests::now();
+
+        // Approved Poll while sleeping -> Store + park (no Connect), Wake connects.
+        let mut enrolling = super::tests::begin(false);
+        let recovery_end = enrolling.enrollment.as_ref().unwrap().recovery_end;
+        let (effects, deadline) = enrolling.step(Input::Sleep, t0, &mut || 0).unwrap();
+        assert!(effects.is_empty());
+        assert_eq!(deadline, Some(recovery_end));
+        // Deadline before recovery_end while sleeping does not poll.
+        assert!(enrolling
+            .step(Input::Deadline, t0 + Duration::seconds(30), &mut || 0)
+            .unwrap()
+            .0
+            .is_empty());
+        let effects = super::tests::approve(&mut enrolling);
+        assert!(effects.iter().any(|e| matches!(e, Effect::Store)));
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Connect)));
+        assert!(matches!(
+            enrolling.status.state,
+            RemoteState::Reconnecting { attempt: 0, .. }
+        ));
+
+        // Provisional restore_with_sleep(..., true) keeps claim_expires_at and parks without Connect.
+        let claim = enrolling.saved.as_ref().unwrap().claim_expires_at;
+        let (mut restored, effects) = Machine::restore_with_sleep(
+            enrolling.saved.clone(),
+            enrolling.secrets.clone(),
+            t0,
+            true,
+        );
+        assert!(effects.is_empty());
+        assert!(matches!(
+            restored.status.state,
+            RemoteState::Reconnecting { attempt: 0, .. }
+        ));
+        assert_eq!(restored.deadline, Some(claim));
+        // Start and Retry rejected with SLEEPING_ERROR while sleeping.
+        assert_eq!(
+            restored
+                .step(Input::Command(Command::Retry), t0, &mut || 0)
+                .unwrap_err(),
+            super::super::SLEEPING_ERROR
+        );
+        assert_eq!(
+            restored
+                .step(
+                    Input::Command(Command::Start {
+                        origin: None,
+                        confirm_account: false,
+                        owner: None,
+                    }),
+                    t0,
+                    &mut || 0
+                )
+                .unwrap_err(),
+            super::super::SLEEPING_ERROR
+        );
+        // Pause(true) while sleeping clears resume_on_wake; Wake stays Paused with zero Save/Connect.
+        let effects = super::tests::command(&mut restored, Command::Pause(true), t0);
+        assert!(effects.iter().any(|e| matches!(e, Effect::Save)));
+        assert!(matches!(restored.status.state, RemoteState::Paused));
+        let (effects, _) = restored.step(Input::Wake, t0, &mut || 0).unwrap();
+        assert!(effects.is_empty());
+        assert!(matches!(restored.status.state, RemoteState::Paused));
+        // Paused across Sleep -> Wake emits zero effects (zero Saved writes).
+        assert!(restored
+            .step(Input::Sleep, t0, &mut || 0)
+            .unwrap()
+            .0
+            .is_empty());
+        assert!(restored
+            .step(Input::Wake, t0, &mut || 0)
+            .unwrap()
+            .0
+            .is_empty());
+        // Pause(false) while sleeping saves and parks with resume_on_wake = true, no Connect until Wake.
+        restored.step(Input::Sleep, t0, &mut || 0).unwrap();
+        let effects = super::tests::command(&mut restored, Command::Pause(false), t0);
+        assert!(effects.iter().any(|e| matches!(e, Effect::Save)));
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Connect)));
+        let (effects, _) = restored.step(Input::Wake, t0, &mut || 0).unwrap();
+        assert!(matches!(effects.as_slice(), [Effect::Connect]));
+
+        // Fatal StopReason while sleeping applies immediately and Wake never revives.
+        restored.step(Input::Sleep, t0, &mut || 0).unwrap();
+        if let Some(s) = &mut restored.saved {
+            s.activated = true;
+        }
+        restored
+            .step(
+                Input::Failure(Failure {
+                    retry: Retry::Stop(StopReason::Removed),
+                    ..Failure::network()
+                }),
+                t0,
+                &mut || 0,
+            )
+            .unwrap();
+        assert!(matches!(
+            restored.status.state,
+            RemoteState::Stopped {
+                reason: StopReason::Removed
+            }
+        ));
+        assert!(restored
+            .step(Input::Wake, t0, &mut || 0)
+            .unwrap()
+            .0
+            .is_empty());
+        assert!(matches!(
+            restored.status.state,
+            RemoteState::Stopped {
+                reason: StopReason::Removed
+            }
+        ));
+
+        // Cancel and OwnerGone work normally while sleeping.
+        let mut cancelable = super::tests::begin(true);
+        cancelable.step(Input::Sleep, t0, &mut || 0).unwrap();
+        super::tests::command(&mut cancelable, Command::Cancel, t0);
+        assert!(matches!(cancelable.status.state, RemoteState::Off));
+        assert!(cancelable
+            .step(Input::Wake, t0, &mut || 0)
+            .unwrap()
+            .0
+            .is_empty());
+
+        let mut owned = super::tests::begin(true);
+        owned.step(Input::Sleep, t0, &mut || 0).unwrap();
+        super::tests::command(&mut owned, Command::OwnerGone(0), t0);
+        assert!(matches!(owned.status.state, RemoteState::Off));
+
+        // Logout while sleeping skips Effect::SignOut, deletes locally, and records still-listed error.
+        let mut logout_m = super::tests::begin(false);
+        super::tests::approve(&mut logout_m);
+        logout_m.step(Input::Sleep, t0, &mut || 0).unwrap();
+        let effects = super::tests::command(&mut logout_m, Command::Logout, t0);
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Close, Effect::Delete(_)]
+        ));
+        assert!(logout_m
+            .status
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("still listed")));
+        assert!(logout_m.secrets.is_none());
+        assert!(logout_m
+            .step(Input::Wake, t0, &mut || 0)
+            .unwrap()
+            .0
+            .is_empty());
+
+        // ResetIdentity while sleeping skips SignOut, replaces identity, clears trust, and saves both.
+        let mut reset_m = super::tests::begin(false);
+        super::tests::approve(&mut reset_m);
+        reset_m.step(Input::Sleep, t0, &mut || 0).unwrap();
+        let effects = super::tests::command(
+            &mut reset_m,
+            Command::ResetIdentity(Identity::generate().unwrap()),
+            t0,
+        );
+        assert!(matches!(
+            effects.as_slice(),
+            [
+                Effect::Close,
+                Effect::Delete(_),
+                Effect::SaveIdentity,
+                Effect::SaveTrust
+            ]
+        ));
+        assert!(reset_m
+            .status
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("still listed")));
+
+        // Shutdown while parked preserves saved, secrets, identity, and trust untouched.
+        let mut shut_m = super::tests::begin(false);
+        super::tests::approve(&mut shut_m);
+        shut_m.step(Input::Sleep, t0, &mut || 0).unwrap();
+        let effects = super::tests::command(&mut shut_m, Command::Shutdown, t0);
+        assert!(matches!(effects.as_slice(), [Effect::Close]));
+        assert!(shut_m.shutting_down);
+        assert!(shut_m.saved.is_some());
+        assert!(shut_m.secrets.is_some());
+        assert!(shut_m.identity.is_some());
+        assert_eq!(shut_m.deadline, None);
     }
 }
