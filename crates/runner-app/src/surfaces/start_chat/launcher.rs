@@ -299,14 +299,33 @@ impl ChatLauncher {
             let directory = self.default_directory(cx);
             self.cwd.update(cx, |input, cx| input.reset(directory, cx));
             self.sync_sample_prompt_to_cwd(cx);
+        } else if let Some(project_id) = project {
+            let is_unbound = self
+                .project
+                .choice(project_id)
+                .is_some_and(|choice| choice.path.is_none());
+            if is_unbound && !self.client.is_remote() {
+                let directory = self.unbound_project_seed_directory(project_id, cx);
+                self.cwd.update(cx, |input, cx| input.reset(directory, cx));
+                self.sync_sample_prompt_to_cwd(cx);
+            }
         }
         let project = project.unwrap_or_default();
         self.project
             .select()
             .update(cx, |select, cx| select.set_value(project, cx));
         self.choose_project(project, cx);
+        self.changed_directory = false;
         self.project.set_locked(self.page_project.is_some(), cx);
         self.redraw_page_row(cx);
+    }
+
+    fn unbound_project_seed_directory(&self, project_id: &str, cx: &App) -> String {
+        if self.client.is_remote() {
+            return String::new();
+        }
+        latest_project_tab_cwd(self.store.read(cx), project_id)
+            .unwrap_or_else(|| self.default_directory(cx))
     }
 
     /// Frees a page from a project's +: the row goes to Recents, and the picker
@@ -401,10 +420,15 @@ impl ChatLauncher {
             let cwd = if locked {
                 root.terminal_start_location(cx).1
             } else {
-                choices
-                    .iter()
-                    .find(|project| Some(&project.id) == scope.as_ref())
-                    .and_then(|project| project.path.clone())
+                scope
+                    .as_deref()
+                    .and_then(|project_id| {
+                        choices
+                            .iter()
+                            .find(|project| project.id == project_id)
+                            .and_then(|project| project.path.clone())
+                            .or_else(|| latest_project_tab_cwd(root.app_store.read(cx), project_id))
+                    })
                     .or_else(|| local_default_directory(root.settings(cx)))
             };
             (
@@ -1045,7 +1069,12 @@ impl ChatLauncher {
     fn choose_project(&mut self, id: &str, cx: &mut Context<Self>) {
         let current = self.cwd.read(cx).text().to_owned();
         let default = self.default_directory(cx);
-        let start = if default.is_empty() {
+        let is_unbound_project = !id.is_empty()
+            && self
+                .project
+                .choice(id)
+                .is_some_and(|choice| choice.path.is_none());
+        let start = if is_unbound_project || default.is_empty() {
             &current
         } else {
             &default
@@ -1060,7 +1089,9 @@ impl ChatLauncher {
             }
             self.refresh_checkout_details(cx);
         }
-        self.changed_directory = false;
+        if !is_unbound_project {
+            self.changed_directory = false;
+        }
         cx.notify();
     }
 
@@ -1116,6 +1147,74 @@ fn local_default_directory(settings: &AppSettings) -> Option<String> {
     normalized_value(&settings.default_working_dir).or_else(|| {
         runner_core::app_paths::home_dir().map(|path| path.to_string_lossy().into_owned())
     })
+}
+
+fn latest_project_tab_cwd(store: &AppStore, project_id: &str) -> Option<String> {
+    let parse_ts = |value: &str| {
+        chrono::DateTime::parse_from_rfc3339(value)
+            .ok()
+            .map(|dt| (dt.timestamp(), dt.timestamp_subsec_nanos()))
+    };
+    store
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| {
+            node.node_type == runner_core::protocol::node::NodeType::Tab
+                && crate::surfaces::sidebar::node_project_id(&store.nodes, *node).as_deref()
+                    == Some(project_id)
+        })
+        .filter_map(|(index, node)| {
+            let layout = PaneLayout::from_node_row(node).ok()?;
+            let mut session_ids = Vec::new();
+            if let Some(focused) = layout.focused_session_id() {
+                session_ids.push(focused);
+            }
+            for leaf in layout.root.leaves() {
+                if let Some(session_id) = leaf.session_id.as_deref() {
+                    if !session_ids.contains(&session_id) {
+                        session_ids.push(session_id);
+                    }
+                }
+            }
+            let (entry, cwd) = session_ids.into_iter().find_map(|session_id| {
+                let live = store
+                    .bridge
+                    .session(session_id)
+                    .and_then(|terminal| terminal.live_cwd());
+                let entry = store.session_details.get(session_id).or_else(|| {
+                    store
+                        .sessions
+                        .iter()
+                        .find(|entry| entry.session_id == session_id)
+                });
+                let cwd =
+                    super::shell_start_cwd(live, entry.and_then(|entry| entry.cwd.as_deref()))
+                        .and_then(|cwd| normalized_value(&cwd))?;
+                Some((entry, cwd))
+            })?;
+            let activity_ts = [
+                node.last_viewed_at.as_deref().and_then(parse_ts),
+                node.last_completed_at.as_deref().and_then(parse_ts),
+                entry.and_then(|entry| {
+                    entry
+                        .started_at
+                        .map(|dt| (dt.timestamp(), dt.timestamp_subsec_nanos()))
+                }),
+                entry.and_then(|entry| {
+                    entry
+                        .stopped_at
+                        .map(|dt| (dt.timestamp(), dt.timestamp_subsec_nanos()))
+                }),
+                parse_ts(&node.created_at),
+            ]
+            .into_iter()
+            .flatten()
+            .max();
+            Some(((activity_ts, node.position, index), cwd))
+        })
+        .max_by_key(|(key, _)| *key)
+        .map(|(_, cwd)| cwd)
 }
 
 fn claims_focus(root: &NativeRoot, pane: Option<&PaneKey>) -> bool {

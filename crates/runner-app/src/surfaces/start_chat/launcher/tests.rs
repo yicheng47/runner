@@ -4887,3 +4887,408 @@ fn selection_reset_supersedes_queued_scroll_to_item_before_draw() {
         .debug_bounds("LAUNCHER_FADE_BOTTOM")
         .is_some());
 }
+
+#[test]
+fn searchable_project_picker_filters_by_name_and_path_hides_no_project_and_keeps_unbound_cwd() {
+    let mut harness = modal_harness(1200., 1000., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let alpha_dir = tempfile::tempdir().unwrap();
+    let beta_dir = tempfile::tempdir().unwrap();
+    let default_dir = tempfile::tempdir().unwrap();
+    let alpha_path = alpha_dir.path().to_string_lossy().into_owned();
+    let beta_path = beta_dir.path().to_string_lossy().into_owned();
+    let default_path = default_dir.path().to_string_lossy().into_owned();
+    let alpha_leaf = alpha_dir
+        .path()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let mut alpha_id = String::new();
+    let mut beta_id = String::new();
+    let mut research_id = String::new();
+    let mut page = None;
+    harness.act(|root, _, cx| {
+        root.start_chat_modal = None;
+        root.app_store.update(cx, |store, _| {
+            store.settings.default_working_dir = default_path.clone();
+            store.revisions.settings += 1;
+        });
+        alpha_id = root
+            .core(cx)
+            .project_create_checked("Alpha App".into(), Some(alpha_path.clone()))
+            .unwrap()
+            .id;
+        beta_id = root
+            .core(cx)
+            .project_create_checked("Beta Service".into(), Some(beta_path.clone()))
+            .unwrap()
+            .id;
+        research_id = root
+            .core(cx)
+            .project_create_checked("Research".into(), None)
+            .unwrap()
+            .id;
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|root, cx| {
+                let projects = &root.app_store.read(cx).projects;
+                projects.iter().any(|project| project.id == alpha_id)
+                    && projects.iter().any(|project| project.id == beta_id)
+                    && projects.iter().any(|project| project.id == research_id)
+            })
+        },
+        "projects synced into store",
+    );
+    harness.act(|root, window, cx| {
+        root.open_launcher_page(ProjectScope::Root, Step::Start, false, window, cx);
+        page = Some(root.render_launcher(None, true, window, cx));
+    });
+    let launcher = page.unwrap();
+    harness.visual.run_until_parked();
+
+    let trigger = harness.bounds("STYLED_SELECT_launcher-project").unwrap();
+    harness
+        .visual
+        .simulate_click(trigger.center(), Default::default());
+    harness.visual.run_until_parked();
+    assert!(harness.bounds("STYLED_SELECT_SEARCH").is_some());
+    assert!(harness.bounds("STYLED_SELECT_FOOTER").is_some());
+    harness.act(|_, window, cx| {
+        let select = launcher.read(cx).project.select();
+        let search_input = select.read(cx).search_input().unwrap();
+        assert!(
+            search_input.read(cx).focus_handle().is_focused(window),
+            "opening the picker focuses Filter projects…"
+        );
+        assert_eq!(
+            select.read(cx).visible_option_values(),
+            vec![
+                String::new(),
+                alpha_id.clone(),
+                beta_id.clone(),
+                research_id.clone()
+            ]
+        );
+    });
+
+    // Filtering by bound path hides No project so Enter picks the top match immediately.
+    harness.visual.simulate_input(&alpha_leaf);
+    harness.visual.run_until_parked();
+    harness.act(|_, _, cx| {
+        let select = launcher.read(cx).project.select();
+        assert_eq!(
+            select.read(cx).visible_option_values(),
+            vec![alpha_id.clone()]
+        );
+    });
+    harness.visual.simulate_keystrokes("enter");
+    harness.visual.run_until_parked();
+    harness.act(|_, window, cx| {
+        let view = launcher.read(cx);
+        assert_eq!(view.scope(), ProjectScope::Project(alpha_id.clone()));
+        assert_eq!(view.cwd.read(cx).text(), alpha_path);
+        assert!(view.query.read(cx).focus_handle().is_focused(window));
+    });
+
+    // Zero matches (including "directory", which must not falsely match "No default directory").
+    let trigger = harness.bounds("STYLED_SELECT_launcher-project").unwrap();
+    harness
+        .visual
+        .simulate_click(trigger.center(), Default::default());
+    harness.visual.run_until_parked();
+    harness.visual.simulate_input("directory");
+    harness.visual.run_until_parked();
+    assert!(harness.bounds("STYLED_SELECT_EMPTY").is_some());
+    harness.act(|_, _, cx| {
+        let select = launcher.read(cx).project.select();
+        assert!(select.read(cx).visible_option_values().is_empty());
+    });
+    harness.visual.simulate_keystrokes("enter");
+    harness.visual.run_until_parked();
+    assert!(
+        harness.bounds("STYLED_SELECT_MENU").is_some(),
+        "Enter on zero matches keeps the picker open"
+    );
+    harness.visual.simulate_keystrokes("escape");
+    harness.visual.run_until_parked();
+    assert!(harness.bounds("STYLED_SELECT_MENU").is_none());
+    harness.act(|_, window, cx| {
+        let view = launcher.read(cx);
+        assert_eq!(view.scope(), ProjectScope::Project(alpha_id.clone()));
+        assert!(
+            view.query.read(cx).focus_handle().is_focused(window),
+            "Esc returns focus to launcher search"
+        );
+    });
+
+    // Selecting an unbound project keeps the launcher's current directory unchanged.
+    let trigger = harness.bounds("STYLED_SELECT_launcher-project").unwrap();
+    harness
+        .visual
+        .simulate_click(trigger.center(), Default::default());
+    harness.visual.run_until_parked();
+    harness.visual.simulate_input("Res");
+    harness.visual.run_until_parked();
+    harness.act(|_, _, cx| {
+        let select = launcher.read(cx).project.select();
+        assert_eq!(
+            select.read(cx).visible_option_values(),
+            vec![research_id.clone()]
+        );
+    });
+    harness.visual.simulate_keystrokes("enter");
+    harness.visual.run_until_parked();
+    harness.act(|_, window, cx| {
+        let view = launcher.read(cx);
+        assert_eq!(view.scope(), ProjectScope::Project(research_id.clone()));
+        assert_eq!(
+            view.cwd.read(cx).text(),
+            alpha_path,
+            "selecting an unbound project must keep current cwd unchanged"
+        );
+        assert!(view.query.read(cx).focus_handle().is_focused(window));
+    });
+
+    // Typing "no project" matches No project and restores Settings' default directory.
+    let trigger = harness.bounds("STYLED_SELECT_launcher-project").unwrap();
+    harness
+        .visual
+        .simulate_click(trigger.center(), Default::default());
+    harness.visual.run_until_parked();
+    harness.visual.simulate_input("no project");
+    harness.visual.run_until_parked();
+    harness.act(|_, _, cx| {
+        let select = launcher.read(cx).project.select();
+        assert_eq!(select.read(cx).visible_option_values(), vec![String::new()]);
+    });
+    harness.visual.simulate_keystrokes("enter");
+    harness.visual.run_until_parked();
+    harness.act(|_, window, cx| {
+        let view = launcher.read(cx);
+        assert_eq!(view.scope(), ProjectScope::Root);
+        assert_eq!(view.cwd.read(cx).text(), default_path);
+        assert!(view.query.read(cx).focus_handle().is_focused(window));
+    });
+
+    // Arrow keys (down / up) navigate filtered matches and Enter picks the highlighted row.
+    let trigger = harness.bounds("STYLED_SELECT_launcher-project").unwrap();
+    harness
+        .visual
+        .simulate_click(trigger.center(), Default::default());
+    harness.visual.run_until_parked();
+    harness.visual.simulate_input("a");
+    harness.visual.run_until_parked();
+    harness.act(|_, _, cx| {
+        let select = launcher.read(cx).project.select();
+        // Matches Alpha App, Beta Service, and Research (all contain 'a').
+        assert_eq!(
+            select.read(cx).visible_option_values(),
+            vec![alpha_id.clone(), beta_id.clone(), research_id.clone()]
+        );
+    });
+    harness.visual.simulate_keystrokes("down down up enter");
+    harness.visual.run_until_parked();
+    harness.act(|_, window, cx| {
+        let view = launcher.read(cx);
+        assert_eq!(view.scope(), ProjectScope::Project(beta_id.clone()));
+        assert_eq!(view.cwd.read(cx).text(), beta_path);
+        assert!(view.query.read(cx).focus_handle().is_focused(window));
+    });
+}
+
+#[test]
+fn locked_plus_on_unbound_project_seeds_cwd_from_most_recent_tab_then_default_dir() {
+    let mut harness = modal_harness(1200., 1000., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let default_dir = tempfile::tempdir().unwrap();
+    let bound_dir = tempfile::tempdir().unwrap();
+    let tab_a_dir = tempfile::tempdir().unwrap();
+    let tab_b_dir = tempfile::tempdir().unwrap();
+    let default_path = default_dir.path().to_string_lossy().into_owned();
+    let bound_path = bound_dir.path().to_string_lossy().into_owned();
+    let tab_a_path = tab_a_dir.path().to_string_lossy().into_owned();
+    let tab_b_path = tab_b_dir.path().to_string_lossy().into_owned();
+    let mut bound_id = String::new();
+    let mut research_id = String::new();
+    harness.act(|root, _, cx| {
+        root.start_chat_modal = None;
+        root.app_store.update(cx, |store, _| {
+            store.settings.default_working_dir = default_path.clone();
+            store.revisions.settings += 1;
+        });
+        bound_id = root
+            .core(cx)
+            .project_create_checked("Bound".into(), Some(bound_path.clone()))
+            .unwrap()
+            .id;
+        research_id = root
+            .core(cx)
+            .project_create_checked("Research".into(), None)
+            .unwrap()
+            .id;
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|root, cx| {
+                let store = root.app_store.read(cx);
+                store.projects.iter().any(|project| project.id == bound_id)
+                    && store
+                        .projects
+                        .iter()
+                        .any(|project| project.id == research_id)
+                    && store.nodes.iter().any(|node| {
+                        node.node_type == runner_core::protocol::node::NodeType::Project
+                            && node.ref_id.as_deref() == Some(research_id.as_str())
+                    })
+            })
+        },
+        "bound and unbound projects synced into store",
+    );
+    harness.act(|root, window, cx| {
+        // First open on the bound project so cwd is bound_path.
+        root.open_sidebar_chat_modal(ProjectScope::Project(bound_id.clone()), window, cx);
+        let view = root.render_launcher(None, true, window, cx);
+        assert_eq!(view.read(cx).cwd.read(cx).text(), bound_path);
+    });
+
+    // Clicking + on an empty unbound project falls back to Settings' default working directory.
+    harness.act(|root, window, cx| {
+        root.open_sidebar_chat_modal(ProjectScope::Project(research_id.clone()), window, cx);
+        let view = root.render_launcher(None, true, window, cx);
+        assert_eq!(
+            view.read(cx).scope(),
+            ProjectScope::Project(research_id.clone())
+        );
+        assert!(view.read(cx).project.select().read(cx).is_disabled());
+        assert_eq!(view.read(cx).cwd.read(cx).text(), default_path);
+    });
+
+    // With blank Settings default dir and no tabs, falls back to home directory.
+    let expected_home = runner_core::app_paths::home_dir()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    harness.act(|root, window, cx| {
+        root.app_store.update(cx, |store, _| {
+            store.settings.default_working_dir.clear();
+            store.revisions.settings += 1;
+        });
+        root.open_sidebar_chat_modal(ProjectScope::Project(research_id.clone()), window, cx);
+        let view = root.render_launcher(None, true, window, cx);
+        assert_eq!(view.read(cx).cwd.read(cx).text(), expected_home);
+    });
+
+    // Seed two tabs inside the unbound project with different cwds and timestamps.
+    harness.act(|root, window, cx| {
+        let project_node_id = root
+            .app_store
+            .read(cx)
+            .nodes
+            .iter()
+            .find(|node| {
+                node.node_type == runner_core::protocol::node::NodeType::Project
+                    && node.ref_id.as_deref() == Some(research_id.as_str())
+            })
+            .unwrap()
+            .id
+            .clone();
+        let make_tab = |tab_id: &str,
+                        session_id: &str,
+                        position: i64,
+                        created_at: &str,
+                        last_viewed_at: Option<&str>| {
+            let mut layout = PaneLayout::single(Some(session_id), &[]);
+            layout.id = tab_id.to_owned();
+            runner_core::protocol::node::NodeRow {
+                id: tab_id.to_owned(),
+                parent_id: Some(project_node_id.clone()),
+                position,
+                node_type: runner_core::protocol::node::NodeType::Tab,
+                name: Some(tab_id.to_owned()),
+                ref_id: None,
+                layout: Some(layout.serialize().unwrap()),
+                pinned_position: None,
+                last_completed_at: None,
+                last_viewed_at: last_viewed_at.map(str::to_owned),
+                created_at: created_at.to_owned(),
+            }
+        };
+        let make_session = |session_id: &str, cwd: &str, started_at: &str| {
+            runner_core::protocol::DirectSessionEntry {
+                claude_account: None,
+                session_id: session_id.to_owned(),
+                project_id: Some(research_id.clone()),
+                role_id: None,
+                handle: Some("codex".into()),
+                agent_runtime: "codex".into(),
+                agent_command: "codex".into(),
+                agent_model: None,
+                agent_effort: None,
+                display_name: "Codex".into(),
+                status: runner_core::protocol::SessionStatus::Stopped,
+                title: None,
+                live_title: None,
+                cwd: Some(cwd.to_owned()),
+                started_at: chrono::DateTime::parse_from_rfc3339(started_at)
+                    .ok()
+                    .map(|dt| dt.with_timezone(&chrono::Utc)),
+                stopped_at: None,
+                resumable: false,
+                native_fork: false,
+                forkable: false,
+                agent_session_key: None,
+                pinned: false,
+                archived_at: None,
+            }
+        };
+        root.app_store.update(cx, |store, _| {
+            store.nodes.push(make_tab(
+                "tab-older",
+                "sess-older",
+                0,
+                "2026-12-01T10:00:00Z",
+                None,
+            ));
+            store.nodes.push(make_tab(
+                "tab-newer",
+                "sess-newer",
+                1,
+                "2026-12-01T11:00:00Z",
+                None,
+            ));
+            store.sessions.push(make_session(
+                "sess-older",
+                &tab_a_path,
+                "2026-12-01T10:00:00Z",
+            ));
+            store.sessions.push(make_session(
+                "sess-newer",
+                &tab_b_path,
+                "2026-12-01T11:00:00Z",
+            ));
+        });
+        root.open_sidebar_chat_modal(ProjectScope::Project(research_id.clone()), window, cx);
+        let view = root.render_launcher(None, true, window, cx);
+        assert_eq!(
+            view.read(cx).cwd.read(cx).text(),
+            tab_b_path,
+            "newest created tab's cwd seeds locked + on unbound project"
+        );
+
+        // Once the older tab is viewed more recently, it becomes the seed directory.
+        root.app_store.update(cx, |store, _| {
+            let older = store
+                .nodes
+                .iter_mut()
+                .find(|node| node.id == "tab-older")
+                .unwrap();
+            older.last_viewed_at = Some("2026-12-01T12:00:00Z".into());
+        });
+        root.open_sidebar_chat_modal(ProjectScope::Project(research_id.clone()), window, cx);
+        let view = root.render_launcher(None, true, window, cx);
+        assert_eq!(
+            view.read(cx).cwd.read(cx).text(),
+            tab_a_path,
+            "most recently viewed tab's cwd supersedes older activity"
+        );
+    });
+}

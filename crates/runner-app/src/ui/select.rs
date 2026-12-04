@@ -66,6 +66,8 @@ pub struct SelectOption {
     pub description: Option<SharedString>,
     pub trigger_description: Option<SharedString>,
     pub trailing_hint: Option<SharedString>,
+    pub search_text: Option<String>,
+    pub mono_description: Option<bool>,
     pub separator_before: bool,
     pub danger: bool,
     pub disabled: bool,
@@ -91,6 +93,8 @@ impl SelectOption {
             description: None,
             trigger_description: None,
             trailing_hint: None,
+            search_text: None,
+            mono_description: None,
             separator_before: false,
             danger: false,
             disabled: false,
@@ -151,6 +155,16 @@ impl SelectOption {
         let source = hint.into();
         self.trailing_hint = Some(source.resolve());
         self.trailing_hint_source = Some(source);
+        self
+    }
+
+    pub fn search_text(mut self, text: impl Into<String>) -> Self {
+        self.search_text = Some(text.into());
+        self
+    }
+
+    pub fn mono_description(mut self, mono: bool) -> Self {
+        self.mono_description = Some(mono);
         self
     }
 
@@ -292,6 +306,9 @@ pub struct StyledSelect {
 struct SelectSearch {
     input: Entity<TextField>,
     query: String,
+    picker_style: bool,
+    empty_message_key: Option<&'static str>,
+    footer: Option<(crate::i18n::Text, crate::i18n::Text)>,
     _subscription: gpui::Subscription,
 }
 
@@ -347,10 +364,18 @@ impl StyledSelect {
             let mut input = TextField::new(cx.focus_handle(), "", placeholder, false)
                 .text_size(theme::text_ui())
                 .key_interceptor(Rc::new(move |event, window, cx| {
-                    if !matches!(
-                        event.keystroke.key.as_str(),
-                        "up" | "down" | "enter" | "escape"
-                    ) {
+                    let key = event.keystroke.key.as_str();
+                    let intercept = matches!(key, "up" | "down" | "enter" | "escape")
+                        || (matches!(key, "home" | "end")
+                            && owner
+                                .read_with(cx, |select, _| {
+                                    select
+                                        .search
+                                        .as_ref()
+                                        .is_some_and(|search| search.query.is_empty())
+                                })
+                                .unwrap_or(false));
+                    if !intercept {
                         return false;
                     }
                     owner
@@ -383,9 +408,50 @@ impl StyledSelect {
         self.search = Some(SelectSearch {
             input,
             query: String::new(),
+            picker_style: false,
+            empty_message_key: None,
+            footer: None,
             _subscription: subscription,
         });
         self
+    }
+
+    pub fn search_picker_style(mut self, picker_style: bool) -> Self {
+        if let Some(search) = &mut self.search {
+            search.picker_style = picker_style;
+        }
+        self
+    }
+
+    pub fn search_empty_message_key(mut self, key: &'static str) -> Self {
+        if let Some(search) = &mut self.search {
+            search.empty_message_key = Some(key);
+        }
+        self
+    }
+
+    pub fn search_footer(
+        mut self,
+        left: impl Into<crate::i18n::Text>,
+        right: impl Into<crate::i18n::Text>,
+    ) -> Self {
+        if let Some(search) = &mut self.search {
+            search.footer = Some((left.into(), right.into()));
+        }
+        self
+    }
+
+    #[cfg(test)]
+    pub fn search_input(&self) -> Option<Entity<TextField>> {
+        self.search.as_ref().map(|search| search.input.clone())
+    }
+
+    #[cfg(test)]
+    pub fn visible_option_values(&self) -> Vec<String> {
+        self.visible_options()
+            .into_iter()
+            .map(|(_, option)| option.value)
+            .collect()
     }
 
     fn visible_options(&self) -> Vec<(usize, SelectOption)> {
@@ -395,26 +461,34 @@ impl StyledSelect {
             .map_or("", |search| search.query.as_str());
         let mut section = None;
         let mut shown_section = None;
-        self.options
-            .iter()
-            .enumerate()
-            .filter_map(|(index, option)| {
-                if option.section.is_some() {
-                    section = option.section.clone();
+        let mut visible = Vec::new();
+        for (index, option) in self.options.iter().enumerate() {
+            if option.section.is_some() {
+                section = option.section.clone();
+            }
+            if !query.is_empty() {
+                let label_matches = option.label.to_lowercase().contains(query);
+                let search_matches = option
+                    .search_text
+                    .as_deref()
+                    .is_some_and(|text| text.to_lowercase().contains(query));
+                if !label_matches && !search_matches {
+                    continue;
                 }
-                if !option.label.to_lowercase().contains(query) {
-                    return None;
-                }
-                let mut option = option.clone();
-                option.section = if section != shown_section {
-                    section.clone()
-                } else {
-                    None
-                };
-                shown_section = section.clone();
-                Some((index, option))
-            })
-            .collect()
+            }
+            let mut option = option.clone();
+            if visible.is_empty() {
+                option.separator_before = false;
+            }
+            option.section = if section != shown_section {
+                section.clone()
+            } else {
+                None
+            };
+            shown_section = section.clone();
+            visible.push((index, option));
+        }
+        visible
     }
 
     pub fn runtime(
@@ -706,7 +780,7 @@ impl StyledSelect {
         }
     }
 
-    fn menu_content(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn menu_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.state.is_open() {
             return None;
         }
@@ -717,6 +791,10 @@ impl StyledSelect {
             .map(|(_, option)| option.clone())
             .collect::<Vec<_>>();
         let indices = visible.iter().map(|(index, _)| *index).collect::<Vec<_>>();
+        let picker_style = self
+            .search
+            .as_ref()
+            .is_some_and(|search| search.picker_style);
         let menu = option_menu(
             &options,
             &self.value,
@@ -729,6 +807,7 @@ impl StyledSelect {
                 mono_description: self.picker || self.mono_descriptions,
                 wrapped: self.wrapped_menu_width.is_some(),
                 searchable: self.search.is_some(),
+                picker_style,
             },
             &self.menu_scroll,
             self.menu_scrollbar.clone(),
@@ -738,42 +817,113 @@ impl StyledSelect {
             }),
         );
         Some(if let Some(search) = &self.search {
+            let empty_text: SharedString = if let Some(key) = search.empty_message_key {
+                let raw = search.input.read(cx).text().trim();
+                crate::i18n::tf(key, &[("query", raw.to_owned())]).into()
+            } else {
+                crate::i18n::text("ui.no_matches").into()
+            };
+            let search_header = if picker_style {
+                let input_focused = search.input.read(cx).focus_handle().is_focused(window);
+                div()
+                    .flex_none()
+                    .px(rems(8. / 16.))
+                    .pt(rems(8. / 16.))
+                    .pb(rems(6. / 16.))
+                    .border_b_1()
+                    .border_color(theme::border())
+                    .child(
+                        div()
+                            .debug_selector(|| "STYLED_SELECT_SEARCH".into())
+                            .h(rems(28. / 16.))
+                            .px(rems(8. / 16.))
+                            .flex()
+                            .items_center()
+                            .gap(rems(6. / 16.))
+                            .rounded(rems(6. / 16.))
+                            .border_1()
+                            .border_color(if input_focused {
+                                theme::accent()
+                            } else {
+                                theme::border()
+                            })
+                            .bg(theme::panel())
+                            .child(
+                                svg()
+                                    .flex_none()
+                                    .path("search.svg")
+                                    .size(rems(12. / 16.))
+                                    .text_color(theme::faint()),
+                            )
+                            .child(div().flex_1().min_w(px(0.)).child(search.input.clone())),
+                    )
+            } else {
+                div()
+                    .h(rems(36. / 16.))
+                    .px(rems(10. / 16.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(theme::border())
+                    .child(
+                        svg()
+                            .path("search.svg")
+                            .size(rems(13. / 16.))
+                            .text_color(theme::faint()),
+                    )
+                    .child(div().flex_1().min_w(px(0.)).child(search.input.clone()))
+            };
+            let footer = search.footer.as_ref().map(|(left, right)| {
+                div()
+                    .debug_selector(|| "STYLED_SELECT_FOOTER".into())
+                    .flex_none()
+                    .px(rems(10. / 16.))
+                    .py(rems(6. / 16.))
+                    .border_t_1()
+                    .border_color(theme::border())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .text_size(theme::text_caption())
+                    .text_color(theme::faint())
+                    .child(left.resolve())
+                    .child(right.resolve())
+            });
             div()
+                .debug_selector(|| "STYLED_SELECT_MENU".into())
                 .flex()
                 .flex_col()
                 .rounded(rems(8. / 16.))
                 .border_1()
-                .border_color(theme::border_strong())
-                .bg(theme::panel())
-                .shadow_xl()
-                .child(
-                    div()
-                        .h(rems(36. / 16.))
-                        .px(rems(10. / 16.))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .border_b_1()
-                        .border_color(theme::border())
-                        .child(
-                            svg()
-                                .path("search.svg")
-                                .size(rems(13. / 16.))
-                                .text_color(theme::faint()),
-                        )
-                        .child(div().flex_1().min_w(px(0.)).child(search.input.clone())),
-                )
-                .when(options.is_empty(), |menu| {
-                    menu.child(
+                .border_color(if picker_style {
+                    theme::border()
+                } else {
+                    theme::border_strong()
+                })
+                .bg(if picker_style {
+                    theme::raised()
+                } else {
+                    theme::panel()
+                })
+                .when(picker_style, |el| el.shadow_2xl())
+                .when(!picker_style, |el| el.shadow_xl())
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(search_header)
+                .when(options.is_empty(), |popover| {
+                    popover.child(
                         div()
-                            .px_3()
-                            .py_2()
+                            .debug_selector(|| "STYLED_SELECT_EMPTY".into())
+                            .px(rems(12. / 16.))
+                            .py(rems(if picker_style { 12. / 16. } else { 8. / 16. }))
                             .text_size(theme::text_ui())
                             .text_color(theme::faint())
-                            .child(crate::i18n::text("ui.no_matches")),
+                            .child(empty_text),
                     )
                 })
-                .child(menu)
+                .when(!options.is_empty(), |popover| popover.child(menu))
+                .children(footer)
                 .into_any_element()
         } else {
             menu
@@ -1101,6 +1251,7 @@ pub(crate) struct OptionMenuStyle {
     pub mono_description: bool,
     pub wrapped: bool,
     pub searchable: bool,
+    pub picker_style: bool,
 }
 
 pub(crate) type OptionHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
@@ -1176,20 +1327,31 @@ pub(crate) fn option_menu(
             )
             .when(style.compact, |row| row.line_height(rems(18. / 16.)))
             .opacity(if option.disabled { 0.5 } else { 1. })
-            .when(active || highlighted, |row| {
-                row.bg(if option.danger {
-                    theme::with_alpha(theme::danger(), 0.1)
+            .when(
+                if style.picker_style {
+                    highlighted
                 } else {
-                    theme::raised()
-                })
-            })
-            .when(option.separator_before, |row| {
+                    active || highlighted
+                },
+                |row| {
+                    row.bg(if option.danger {
+                        theme::with_alpha(theme::danger(), 0.1)
+                    } else if style.picker_style {
+                        theme::sidebar_selected()
+                    } else {
+                        theme::raised()
+                    })
+                },
+            )
+            .when(option.separator_before && !style.picker_style, |row| {
                 row.border_t_1().border_color(theme::border()).mt_1()
             })
             .when(!option.disabled, |row| {
                 row.cursor_pointer().hover(|row| {
                     if option.danger {
                         row.bg(theme::with_alpha(theme::danger(), 0.1))
+                    } else if style.picker_style {
+                        row.bg(theme::with_alpha(theme::sidebar_selected(), 0.6))
                     } else {
                         row.bg(theme::raised())
                     }
@@ -1250,7 +1412,7 @@ pub(crate) fn option_menu(
                             } else {
                                 theme::text_title()
                             })
-                            .font_weight(if style.searchable {
+                            .font_weight(if style.searchable && !style.picker_style {
                                 FontWeight::NORMAL
                             } else {
                                 FontWeight::MEDIUM
@@ -1262,13 +1424,13 @@ pub(crate) fn option_menu(
                             .child(label),
                     )
                     .children(option.description.map(|description| {
+                        let mono = option.mono_description.unwrap_or(style.mono_description);
                         div()
                             .debug_selector(|| format!("STYLED_SELECT_DESCRIPTION_{index}"))
                             .when(style.compact, |description| description.flex_none())
+                            .when(!style.wrapped && !style.compact, |line| line.truncate())
                             .text_size(theme::text_meta())
-                            .when(style.mono_description, |line| {
-                                line.font_family(theme::UI_MONOSPACE_FONT)
-                            })
+                            .when(mono, |line| line.font_family(theme::UI_MONOSPACE_FONT))
                             .text_color(if style.detailed {
                                 theme::muted()
                             } else {
@@ -1314,8 +1476,24 @@ pub(crate) fn option_menu(
                     on_choose(index, window, cx);
                 })
             });
+        let row = if option.separator_before && style.picker_style {
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .mx(rems(4. / 16.))
+                        .my(rems(4. / 16.))
+                        .h(px(1.))
+                        .bg(theme::border()),
+                )
+                .child(row)
+                .into_any_element()
+        } else {
+            row.into_any_element()
+        };
         let Some(section) = section else {
-            return row.into_any_element();
+            return row;
         };
         div()
             .child(
@@ -1342,7 +1520,9 @@ pub(crate) fn option_menu(
     });
     div()
         .id("styled-select-options")
-        .debug_selector(|| "STYLED_SELECT_MENU".into())
+        .when(!style.searchable, |menu| {
+            menu.debug_selector(|| "STYLED_SELECT_MENU".into())
+        })
         .relative()
         .max_h(max_height)
         .overflow_hidden()
@@ -1354,8 +1534,12 @@ pub(crate) fn option_menu(
                 theme::border_strong()
             })
         })
-        .bg(theme::panel())
-        .when(cfg!(test), |menu| {
+        .bg(if style.picker_style {
+            theme::raised()
+        } else {
+            theme::panel()
+        })
+        .when(cfg!(test) && !style.searchable, |menu| {
             #[cfg(test)]
             return crate::theme_snapshot::record_fill("STYLED_SELECT_MENU", menu);
             #[cfg(not(test))]
@@ -1370,11 +1554,12 @@ pub(crate) fn option_menu(
                 .overflow_y_scroll()
                 .scrollbar_width(px(0.))
                 .track_scroll(scroll)
-                .when(style.detailed || style.compact || style.wrapped, |menu| {
-                    menu.p_1()
-                })
                 .when(
-                    !style.detailed && !style.compact && !style.wrapped,
+                    style.detailed || style.compact || style.wrapped || style.picker_style,
+                    |menu| menu.p_1(),
+                )
+                .when(
+                    !style.detailed && !style.compact && !style.wrapped && !style.picker_style,
                     |menu| menu.py_1(),
                 )
                 .when(scrolls, |menu| menu.pr(app_scrollbar_gutter()))
