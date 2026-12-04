@@ -666,6 +666,58 @@ pub(super) fn handle_power_message(
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+const MACOS_GLOBAL_STORE_KEYS: &[&str] = &[
+    "State:/Network/Global/IPv4",
+    "State:/Network/Global/IPv6",
+    "State:/Network/Global/Proxies",
+];
+
+#[cfg(any(target_os = "macos", test))]
+const IGNORED_MACOS_INTERFACE_PREFIXES: &[&str] = &[
+    "awdl", "llw", "ap", "anpi", "lo", "bridge", "gif", "stf", "xhc", "pktap", "feth", "vmenet",
+];
+
+#[cfg(any(target_os = "macos", test))]
+fn starts_with_ascii_case(value: &str, prefix: &str) -> bool {
+    value
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_store_key_relevant(key: &str) -> bool {
+    if MACOS_GLOBAL_STORE_KEYS.contains(&key) {
+        return true;
+    }
+    let Some(rest) = key.strip_prefix("State:/Network/Interface/") else {
+        return false;
+    };
+    let Some((iface, kind)) = rest.split_once('/') else {
+        return false;
+    };
+    if iface.is_empty() || !matches!(kind, "Link" | "IPv4" | "IPv6") {
+        return false;
+    }
+    if starts_with_ascii_case(iface, "utun") {
+        return kind == "IPv4";
+    }
+    !IGNORED_MACOS_INTERFACE_PREFIXES
+        .iter()
+        .any(|prefix| starts_with_ascii_case(iface, prefix))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_store_keys_relevant<I, S>(keys: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    keys.into_iter()
+        .any(|key| macos_store_key_relevant(key.as_ref()))
+}
+
 #[cfg(target_os = "macos")]
 mod platform {
     use super::{
@@ -681,17 +733,21 @@ mod platform {
         },
     };
 
-    pub(super) const STORE_KEYS: &[&str] = &[
-        "State:/Network/Global/IPv4",
-        "State:/Network/Global/IPv6",
-        "State:/Network/Global/Proxies",
-    ];
+    pub(super) const STORE_KEYS: &[&str] = super::MACOS_GLOBAL_STORE_KEYS;
 
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const MAX_STORE_KEY_BYTES: usize = 4096;
     const K_CF_NUMBER_SINT64_TYPE: isize = 4;
     const K_IOPM_SYSTEM_CAPABILITY_GRAPHICS: i64 = 0x02;
     const QOS_CLASS_UTILITY: isize = 0x11;
     const DISPATCH_TIME_NOW: u64 = 0;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CFRange {
+        location: isize,
+        length: isize,
+    }
 
     #[repr(C)]
     struct CFArrayCallBacks([usize; 5]);
@@ -718,6 +774,9 @@ mod platform {
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         static kCFTypeArrayCallBacks: CFArrayCallBacks;
+        fn CFGetTypeID(cf: *const c_void) -> usize;
+        fn CFArrayGetTypeID() -> usize;
+        fn CFStringGetTypeID() -> usize;
         fn CFStringCreateWithBytes(
             alloc: *const c_void,
             bytes: *const u8,
@@ -725,13 +784,25 @@ mod platform {
             encoding: u32,
             is_external_representation: u8,
         ) -> *const c_void;
+        fn CFStringGetLength(the_string: *const c_void) -> isize;
+        fn CFStringGetBytes(
+            the_string: *const c_void,
+            range: CFRange,
+            encoding: u32,
+            loss_byte: u8,
+            is_external_representation: u8,
+            buffer: *mut u8,
+            max_buf_len: isize,
+            used_buf_len: *mut isize,
+        ) -> isize;
         fn CFArrayCreate(
             allocator: *const c_void,
             values: *const *const c_void,
             num_values: isize,
             callbacks: *const CFArrayCallBacks,
         ) -> *const c_void;
-        fn CFGetTypeID(cf: *const c_void) -> usize;
+        fn CFArrayGetCount(the_array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
         fn CFNumberGetTypeID() -> usize;
         fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> u8;
         fn CFRelease(cf: *const c_void);
@@ -1143,16 +1214,100 @@ mod platform {
         }
     }
 
+    unsafe fn cf_string_to_rust(cf_str: *const c_void) -> Option<String> {
+        if cf_str.is_null() || unsafe { CFGetTypeID(cf_str) != CFStringGetTypeID() } {
+            return None;
+        }
+        let len = unsafe { CFStringGetLength(cf_str) };
+        if len < 0 {
+            return None;
+        }
+        if len == 0 {
+            return Some(String::new());
+        }
+        let range = CFRange {
+            location: 0,
+            length: len,
+        };
+        let mut used_len: isize = 0;
+        let converted = unsafe {
+            CFStringGetBytes(
+                cf_str,
+                range,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+                0,
+                null_mut(),
+                0,
+                &mut used_len,
+            )
+        };
+        if converted != len || used_len < 0 {
+            return None;
+        }
+        let byte_len = usize::try_from(used_len).ok()?;
+        if byte_len == 0 {
+            return Some(String::new());
+        }
+        if byte_len > MAX_STORE_KEY_BYTES {
+            return None;
+        }
+        let mut buf = vec![0u8; byte_len];
+        let mut written: isize = 0;
+        let converted = unsafe {
+            CFStringGetBytes(
+                cf_str,
+                range,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+                0,
+                buf.as_mut_ptr(),
+                used_len,
+                &mut written,
+            )
+        };
+        if converted != len || written < 0 {
+            return None;
+        }
+        let written = usize::try_from(written).ok()?;
+        if written > buf.len() {
+            return None;
+        }
+        buf.truncate(written);
+        String::from_utf8(buf).ok()
+    }
+
+    unsafe fn changed_keys_should_fire(changed_keys: *const c_void) -> bool {
+        if changed_keys.is_null() || unsafe { CFGetTypeID(changed_keys) != CFArrayGetTypeID() } {
+            return false;
+        }
+        let count = unsafe { CFArrayGetCount(changed_keys) };
+        if count <= 0 {
+            return false;
+        }
+        let string_type = unsafe { CFStringGetTypeID() };
+        super::macos_store_keys_relevant((0..count).filter_map(|idx| {
+            let value = unsafe { CFArrayGetValueAtIndex(changed_keys, idx) };
+            if value.is_null() || unsafe { CFGetTypeID(value) != string_type } {
+                return None;
+            }
+            unsafe { cf_string_to_rust(value) }
+        }))
+    }
+
     unsafe extern "C" fn on_store_change(
         _store: *mut c_void,
-        _changed_keys: *const c_void,
+        changed_keys: *const c_void,
         info: *mut c_void,
     ) {
         if info.is_null() {
             return;
         }
         let ctx = unsafe { &*info.cast::<CallbackContext>() };
-        if ctx.active.load(Ordering::Acquire) && !ctx.signal.is_sleeping() {
+        if ctx.active.load(Ordering::Acquire)
+            && !ctx.signal.is_sleeping()
+            && unsafe { changed_keys_should_fire(changed_keys) }
+        {
             ctx.signal.fire();
         }
     }
@@ -1178,6 +1333,146 @@ mod platform {
     }
 
     unsafe extern "C" fn noop_dispatch(_: *mut c_void) {}
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn cf_string_and_changed_keys_helpers_filter_safely_with_nulls_and_non_strings() {
+            assert_eq!(unsafe { cf_string_to_rust(null()) }, None);
+
+            let empty = cf_string("").unwrap();
+            assert_eq!(unsafe { cf_string_to_rust(empty.0) }, Some(String::new()));
+
+            let unicode = cf_string("State:/Network/Interface/en0/测试").unwrap();
+            assert_eq!(
+                unsafe { cf_string_to_rust(unicode.0) },
+                Some("State:/Network/Interface/en0/测试".to_owned())
+            );
+
+            let empty_array = cf_array(&[]).unwrap();
+            assert_eq!(unsafe { cf_string_to_rust(empty_array.0) }, None);
+
+            assert!(!unsafe { changed_keys_should_fire(null()) });
+            assert!(!unsafe { changed_keys_should_fire(unicode.0) });
+            assert!(!unsafe { changed_keys_should_fire(empty_array.0) });
+
+            let ignored = cf_array(&[
+                "State:/Network/Interface/awdl0/Link",
+                "State:/Network/Interface/llw0/IPv6",
+                "State:/Network/Interface/utun3/IPv6",
+                "State:/Network/Interface/XHC20/Link",
+            ])
+            .unwrap();
+            assert!(!unsafe { changed_keys_should_fire(ignored.0) });
+
+            let mixed_global = cf_array(&[
+                "State:/Network/Interface/awdl0/Link",
+                "State:/Network/Global/Proxies",
+            ])
+            .unwrap();
+            assert!(unsafe { changed_keys_should_fire(mixed_global.0) });
+
+            let mixed_iface = cf_array(&[
+                "State:/Network/Interface/llw0/IPv6",
+                "State:/Network/Interface/en0/IPv4",
+            ])
+            .unwrap();
+            assert!(unsafe { changed_keys_should_fire(mixed_iface.0) });
+
+            let mixed_vpn = cf_array(&[
+                "State:/Network/Interface/utun0/IPv6",
+                "State:/Network/Interface/utun4/IPv4",
+            ])
+            .unwrap();
+            assert!(unsafe { changed_keys_should_fire(mixed_vpn.0) });
+
+            // Raw CFArray without CFType callbacks can hold NULL and mixed CFType items.
+            let nested = cf_array(&["State:/Network/Global/IPv4"]).unwrap();
+            let raw_only_bad = [null(), nested.0];
+            let bad_array = CfRef(unsafe {
+                CFArrayCreate(
+                    null(),
+                    raw_only_bad.as_ptr(),
+                    raw_only_bad.len() as isize,
+                    null(),
+                )
+            });
+            assert!(!bad_array.0.is_null());
+            assert!(!unsafe { changed_keys_should_fire(bad_array.0) });
+
+            let cellular = cf_string("State:/Network/Interface/pdp_ip0/IPv4").unwrap();
+            let raw_mixed_bad = [null(), nested.0, cellular.0];
+            let mixed_bad_array = CfRef(unsafe {
+                CFArrayCreate(
+                    null(),
+                    raw_mixed_bad.as_ptr(),
+                    raw_mixed_bad.len() as isize,
+                    null(),
+                )
+            });
+            assert!(!mixed_bad_array.0.is_null());
+            assert!(unsafe { changed_keys_should_fire(mixed_bad_array.0) });
+
+            let signal = Arc::new(Signal::default());
+            let ctx = CallbackContext {
+                signal: signal.clone(),
+                port: PowerPort::new(Arc::new(MacAckSink)),
+                active: AtomicBool::new(true),
+            };
+            let info = (&raw const ctx).cast_mut().cast::<c_void>();
+
+            unsafe {
+                on_store_change(null_mut(), mixed_global.0, null_mut());
+                assert_eq!(signal.probe_state().0, 0);
+
+                on_store_change(null_mut(), ignored.0, info);
+                assert_eq!(signal.probe_state().0, 0);
+
+                on_store_change(null_mut(), mixed_global.0, info);
+                assert_eq!(signal.probe_state().0, 1);
+
+                // WillSleep suppresses even relevant SCDynamicStore keys until full wake.
+                signal.enter_sleep(super::super::SleepOrigin::WillSleep, None, None);
+                on_store_change(null_mut(), mixed_global.0, info);
+                on_store_change(null_mut(), mixed_iface.0, info);
+                assert_eq!(signal.probe_state().0, 1);
+
+                // After wake, ignored keys stay filtered while relevant keys fire again.
+                signal.enter_wake();
+                on_store_change(null_mut(), ignored.0, info);
+                assert_eq!(signal.probe_state().0, 1);
+                on_store_change(null_mut(), mixed_iface.0, info);
+                assert_eq!(signal.probe_state().0, 2);
+
+                ctx.active.store(false, Ordering::Release);
+                on_store_change(null_mut(), mixed_global.0, info);
+                assert_eq!(signal.probe_state().0, 2);
+            }
+
+            // StartupDarkWake also suppresses relevant SCDynamicStore keys until full wake recheck clears it.
+            let dark_wake = Arc::new(Signal::with_full_wake_probe(Arc::new(|| Some(false))));
+            assert!(dark_wake.apply_startup_dark_wake(Some(false)));
+            let dark_ctx = CallbackContext {
+                signal: dark_wake.clone(),
+                port: PowerPort::new(Arc::new(MacAckSink)),
+                active: AtomicBool::new(true),
+            };
+            let dark_info = (&raw const dark_ctx).cast_mut().cast::<c_void>();
+            unsafe {
+                on_store_change(null_mut(), mixed_global.0, dark_info);
+                on_store_change(null_mut(), mixed_vpn.0, dark_info);
+                assert_eq!(dark_wake.probe_state().0, 0);
+
+                assert!(dark_wake.recheck_startup_dark_wake_if_gen(1, Some(true)));
+                on_store_change(null_mut(), ignored.0, dark_info);
+                assert_eq!(dark_wake.probe_state().0, 0);
+                on_store_change(null_mut(), mixed_vpn.0, dark_info);
+                assert_eq!(dark_wake.probe_state().0, 1);
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -1757,6 +2052,88 @@ mod tests {
             let watcher = Watcher::new_with_signal(trigger, true);
             drop(watcher);
         }
+    }
+
+    #[test]
+    fn macos_store_key_filter_matrix() {
+        for key in [
+            "State:/Network/Global/IPv4",
+            "State:/Network/Global/IPv6",
+            "State:/Network/Global/Proxies",
+            "State:/Network/Interface/en0/Link",
+            "State:/Network/Interface/en0/IPv4",
+            "State:/Network/Interface/en1/IPv6",
+            "State:/Network/Interface/en19/IPv4",
+            "State:/Network/Interface/pdp_ip0/Link",
+            "State:/Network/Interface/pdp_ip0/IPv4",
+            "State:/Network/Interface/pdp_ip0/IPv6",
+            "State:/Network/Interface/utun0/IPv4",
+            "State:/Network/Interface/utun4/IPv4",
+            "State:/Network/Interface/ipsec0/IPv4",
+            "State:/Network/Interface/ppp0/IPv4",
+        ] {
+            assert!(
+                macos_store_key_relevant(key),
+                "expected macOS store key to trigger probe: {key}"
+            );
+        }
+
+        for iface in [
+            "awdl0",
+            "llw0",
+            "ap1",
+            "anpi0",
+            "anpi5",
+            "lo0",
+            "bridge0",
+            "bridge100",
+            "gif0",
+            "stf0",
+            "XHC20",
+            "xhc0",
+            "pktap0",
+            "feth0",
+            "vmenet0",
+        ] {
+            for kind in ["Link", "IPv4", "IPv6"] {
+                let key = format!("State:/Network/Interface/{iface}/{kind}");
+                assert!(
+                    !macos_store_key_relevant(&key),
+                    "expected ephemeral/background macOS interface key to be ignored: {key}"
+                );
+            }
+        }
+
+        for key in [
+            "State:/Network/Interface/utun0/IPv6",
+            "State:/Network/Interface/utun7/IPv6",
+            "State:/Network/Interface/utun0/Link",
+            "State:/Network/Global/DNS",
+            "State:/Network/Interface",
+            "State:/Network/Interface/en0",
+            "State:/Network/Interface//IPv4",
+            "State:/Network/Interface/en0/LinkQuality",
+            "State:/Network/Interface/en0/AirPort",
+            "State:/Network/Interface/en0/IPv4/extra",
+            "State:/Network/mDNSResponder/DebugState",
+            "",
+        ] {
+            assert!(
+                !macos_store_key_relevant(key),
+                "expected non-routable or unrelated macOS store key to be ignored: {key}"
+            );
+        }
+
+        assert!(!macos_store_keys_relevant(std::iter::empty::<&str>()));
+        assert!(!macos_store_keys_relevant([
+            "State:/Network/Interface/awdl0/Link",
+            "State:/Network/Interface/llw0/IPv6",
+            "State:/Network/Interface/utun2/IPv6",
+        ]));
+        assert!(macos_store_keys_relevant([
+            "State:/Network/Interface/awdl0/Link",
+            "State:/Network/Global/Proxies",
+        ]));
     }
 
     #[cfg(target_os = "macos")]
