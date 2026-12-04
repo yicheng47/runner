@@ -813,9 +813,11 @@ impl FrontPageClient {
             return if keep_members {
                 self.daemon.project_delete_keep_members(project).map(drop)
             } else if force {
-                self.daemon.project_delete(project).map(drop)
+                self.daemon.project_delete(project, None).map(drop)
             } else {
-                self.daemon.project_delete_checked(project, false).map(drop)
+                self.daemon
+                    .project_delete_checked(project, false, None)
+                    .map(drop)
             };
         }
         self.action::<serde_json::Value>(

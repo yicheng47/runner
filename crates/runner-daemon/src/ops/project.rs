@@ -1123,6 +1123,52 @@ mod client_tests {
     }
 
     #[test]
+    fn project_delete_and_checked_wire_requests_honor_optional_keep_members() {
+        for raw_template in [
+            r#"{"project_delete_checked":{"id":"__ID__","force":false,"keep_members":true}}"#,
+            r#"{"project_delete":{"id":"__ID__","keep_members":true}}"#,
+        ] {
+            let handler = test_core();
+            let project = seed_members(&handler, "stopped", "aborted");
+            let wire = raw_template.replace("__ID__", &project.id);
+            let request: runner_core::protocol::Request = serde_json::from_str(&wire).unwrap();
+            let response = crate::daemon::dispatch(&handler, request);
+            match response {
+                runner_core::protocol::Response::project_delete_checked(Ok(outcome))
+                | runner_core::protocol::Response::project_delete(Ok(outcome)) => {
+                    assert!(
+                        outcome.archived_session_ids.is_empty()
+                            && outcome.archived_mission_ids.is_empty(),
+                        "keep_members=true must not archive stopped members: {outcome:?}"
+                    );
+                }
+                other => panic!("unexpected dispatch response for {raw_template}: {other:?}"),
+            }
+            let conn = handler.db.get().unwrap();
+            assert!(repo::project::get(&conn, &project.id).unwrap().is_none());
+            let session = repo::session::get_row(&conn, "chat").unwrap().unwrap();
+            assert!(
+                session.archived_at.is_none(),
+                "stopped chat must survive keep_members=true on {raw_template}"
+            );
+            assert!(session.project_id.is_none());
+            let mission = repo::mission::get(&conn, "mission").unwrap().unwrap();
+            assert!(
+                mission.archived_at.is_none(),
+                "stopped mission must survive keep_members=true on {raw_template}"
+            );
+            assert!(mission.project_id.is_none());
+            let nodes = repo::node::list(&conn).unwrap();
+            assert_eq!(
+                nodes.len(),
+                2,
+                "tab and mission nodes must survive in Recents"
+            );
+            assert!(nodes.iter().all(|node| node.parent_id.is_none()));
+        }
+    }
+
+    #[test]
     fn project_discovery_lists_and_gets_bound_cwd() {
         let pool = db::open_in_memory().unwrap();
         let conn = pool.get().unwrap();

@@ -1085,6 +1085,37 @@ impl ContextMenu {
         self.focus_handle.clone()
     }
 
+    pub fn replace_items(
+        &mut self,
+        items: Vec<MenuItem>,
+        on_activate: MenuHandler,
+        cx: &mut Context<Self>,
+    ) {
+        let preferred_label = self
+            .items
+            .get(self.state.highlighted)
+            .filter(|item| !item.disabled)
+            .map(|item| item.label.clone());
+        let preferred = preferred_label
+            .and_then(|label| {
+                items
+                    .iter()
+                    .position(|item| !item.disabled && item.label == label)
+            })
+            .unwrap_or(0);
+        self.items = items;
+        self.on_activate = on_activate;
+        if self.state.open {
+            self.state.open(&self.items, preferred);
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn items(&self) -> &[MenuItem] {
+        &self.items
+    }
+
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.close();
         if self.focus_handle.is_focused(window) {

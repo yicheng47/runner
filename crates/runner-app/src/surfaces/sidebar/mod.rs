@@ -256,6 +256,7 @@ pub(crate) struct Sidebar {
     remote_layouts: HashMap<String, PaneLayout>,
     remote_sessions: HashMap<String, SessionDisplay>,
     remote_project_paths: HashMap<String, Option<String>>,
+    remote_project_paths_refreshing: bool,
     remote_selection: Option<crate::surfaces::remote_client::RemoteItem>,
     store_revisions: StoreRevisions,
     scroll: ScrollHandle,

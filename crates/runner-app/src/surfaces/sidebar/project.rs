@@ -62,14 +62,16 @@ impl NativeRoot {
             return;
         }
         let remote_target = client.is_remote();
-        let keep_members = !remote_target || client.supports(&["keepProjectMembers"]);
+        if remote_target && !client.supports(&["keepProjectMembers"]) {
+            return;
+        }
         if remote_target {
             let deleting_id = project_id.clone();
             self.remote_client.remote_action(
                 format!("deleteProject:{deleting_id}"),
-                &["deleteProject"],
+                &["deleteProject", "keepProjectMembers"],
                 move |client| {
-                    client.delete_project(project_id, false, keep_members)?;
+                    client.delete_project(project_id, false, true)?;
                     Ok(Default::default())
                 },
                 cx,

@@ -1756,6 +1756,11 @@ fn project_row_cwd_is_optional_and_normalizes_blank_to_none() {
     round_trip(Request::project_delete_checked {
         id: "p1".into(),
         force: false,
+        keep_members: Some(true),
+    });
+    round_trip(Request::project_delete {
+        id: "p1".into(),
+        keep_members: Some(true),
     });
     round_trip(Request::project_delete_keep_members { id: "p1".into() });
 }
@@ -1781,7 +1786,50 @@ fn project_delete_keep_members_uses_a_distinct_wire_op_rejected_by_legacy_daemon
     let archive_wire = serde_json::to_string(&Request::project_delete_checked {
         id: "p1".into(),
         force: false,
+        keep_members: None,
     })
     .unwrap();
     assert!(serde_json::from_str::<LegacyProjectDeleteRequest>(&archive_wire).is_ok());
+
+    // Incoming requests on the new daemon still decode the optional `keep_members` flag
+    // on both `project_delete` and `project_delete_checked`, and default omitted to None.
+    match serde_json::from_str::<Request>(
+        r#"{"project_delete_checked":{"id":"p1","force":false,"keep_members":true}}"#,
+    )
+    .unwrap()
+    {
+        Request::project_delete_checked {
+            id,
+            force,
+            keep_members,
+        } => {
+            assert_eq!(id, "p1");
+            assert!(!force);
+            assert_eq!(keep_members, Some(true));
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
+    match serde_json::from_str::<Request>(r#"{"project_delete":{"id":"p1","keep_members":true}}"#)
+        .unwrap()
+    {
+        Request::project_delete { id, keep_members } => {
+            assert_eq!(id, "p1");
+            assert_eq!(keep_members, Some(true));
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
+    match serde_json::from_str::<Request>(r#"{"project_delete_checked":{"id":"p1","force":false}}"#)
+        .unwrap()
+    {
+        Request::project_delete_checked {
+            id,
+            force,
+            keep_members,
+        } => {
+            assert_eq!(id, "p1");
+            assert!(!force);
+            assert_eq!(keep_members, None);
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
 }

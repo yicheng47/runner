@@ -28,6 +28,7 @@ impl Sidebar {
             remote_layouts: HashMap::new(),
             remote_sessions: HashMap::new(),
             remote_project_paths: HashMap::new(),
+            remote_project_paths_refreshing: false,
             remote_selection: None,
             shell,
             app_store: app_store.clone(),

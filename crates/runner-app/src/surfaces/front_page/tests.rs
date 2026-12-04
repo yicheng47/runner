@@ -948,6 +948,7 @@ fn local_workspace_mutations_keep_daemon_requests_arguments_and_errors() {
         client.delete_project("project".into(), true, false),
         Request::project_delete {
             id: "project".into(),
+            keep_members: None,
         }
     );
     dispatch!(
@@ -961,6 +962,7 @@ fn local_workspace_mutations_keep_daemon_requests_arguments_and_errors() {
         Request::project_delete_checked {
             id: "project".into(),
             force: false,
+            keep_members: None,
         }
     );
     client.follow_feed("mission".into()).unwrap();

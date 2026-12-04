@@ -5470,7 +5470,92 @@ fn locked_plus_on_unbound_project_launches_role_in_seeded_tab_cwd_over_role_defa
         "locked + on unbound project must honor the displayed tab cwd over the role's configured working_dir"
     );
 
-    // 2. Ordinary unlocked launch from Recents still retains the role's configured working_dir.
+    // 2. Empty unbound project falls back to Settings default_working_dir and still honors it over role_path.
+    let mut empty_id = String::new();
+    harness.act(|root, _, cx| {
+        empty_id = root
+            .core(cx)
+            .project_create_checked("Empty Unbound".into(), None)
+            .unwrap()
+            .id;
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|root, cx| {
+                let store = root.app_store.read(cx);
+                store.projects.iter().any(|project| project.id == empty_id)
+                    && store.nodes.iter().any(|node| {
+                        node.node_type == runner_core::protocol::node::NodeType::Project
+                            && node.ref_id.as_deref() == Some(empty_id.as_str())
+                    })
+            })
+        },
+        "empty unbound project synced",
+    );
+    harness.act(|root, window, cx| {
+        root.open_sidebar_chat_modal(ProjectScope::Project(empty_id.clone()), window, cx);
+        let launcher = root.render_launcher(None, true, window, cx);
+        launcher.update(cx, |view, cx| {
+            view.pending = None;
+            view.runtimes = vec![agent()];
+            view.default_runtime = "codex".into();
+            assert_eq!(view.cwd.read(cx).text(), default_path);
+            view.start(
+                Choice::Chat(EntryKey::Role(role_id.clone())),
+                false,
+                window,
+                cx,
+            );
+        });
+    });
+    harness.wait(
+        |_| !recorded.lock().unwrap().is_empty(),
+        "empty unbound settings-default role launch recorded",
+    );
+    assert_eq!(
+        recorded.lock().unwrap().pop(),
+        Some((
+            ProjectScope::Project(empty_id.clone()),
+            Some(default_path.clone())
+        )),
+        "locked + on empty unbound project must honor Settings default over role working_dir"
+    );
+
+    // 3. Empty unbound project with blank Settings default falls back to home and honors home over role_path.
+    let expected_home = runner_core::app_paths::home_dir()
+        .map(|path| path.to_string_lossy().into_owned())
+        .expect("home dir available in test environment");
+    harness.act(|root, window, cx| {
+        root.app_store.update(cx, |store, _| {
+            store.settings.default_working_dir.clear();
+            store.revisions.settings += 1;
+        });
+        root.open_sidebar_chat_modal(ProjectScope::Project(empty_id.clone()), window, cx);
+        let launcher = root.render_launcher(None, true, window, cx);
+        launcher.update(cx, |view, cx| {
+            view.pending = None;
+            view.runtimes = vec![agent()];
+            view.default_runtime = "codex".into();
+            assert_eq!(view.cwd.read(cx).text(), expected_home);
+            view.start(
+                Choice::Chat(EntryKey::Role(role_id.clone())),
+                false,
+                window,
+                cx,
+            );
+        });
+    });
+    harness.wait(
+        |_| !recorded.lock().unwrap().is_empty(),
+        "empty unbound home-fallback role launch recorded",
+    );
+    assert_eq!(
+        recorded.lock().unwrap().pop(),
+        Some((ProjectScope::Project(empty_id.clone()), Some(expected_home))),
+        "locked + on empty unbound project must honor home fallback over role working_dir"
+    );
+
+    // 4. Ordinary unlocked launch from Recents still retains the role's configured working_dir.
     harness.act(|root, window, cx| {
         root.open_launcher_page(ProjectScope::Root, Step::Start, false, window, cx);
         let launcher = root.render_launcher(None, true, window, cx);

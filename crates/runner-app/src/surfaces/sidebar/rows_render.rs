@@ -640,6 +640,11 @@ impl Sidebar {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.toggle_project(&toggle_id, cx);
             }))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.refresh_remote_project_paths_on_hover(cx);
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {

@@ -312,10 +312,11 @@ impl ChatLauncher {
                 if self.client.is_remote() {
                     honors_displayed_cwd = locked && !self.cwd.read(cx).text().trim().is_empty();
                 } else {
-                    let (directory, from_tab) = self.unbound_project_seed_directory(project_id, cx);
-                    self.cwd.update(cx, |input, cx| input.reset(directory, cx));
+                    let directory = self.unbound_project_seed_directory(project_id, cx);
+                    self.cwd
+                        .update(cx, |input, cx| input.reset(directory.clone(), cx));
                     self.sync_sample_prompt_to_cwd(cx);
-                    honors_displayed_cwd = locked && from_tab;
+                    honors_displayed_cwd = locked && !directory.trim().is_empty();
                 }
             }
         }
@@ -330,14 +331,12 @@ impl ChatLauncher {
         self.redraw_page_row(cx);
     }
 
-    fn unbound_project_seed_directory(&self, project_id: &str, cx: &App) -> (String, bool) {
+    fn unbound_project_seed_directory(&self, project_id: &str, cx: &App) -> String {
         if self.client.is_remote() {
-            return (String::new(), false);
+            return String::new();
         }
-        match latest_project_tab_cwd(self.store.read(cx), project_id) {
-            Some(cwd) => (cwd, true),
-            None => (self.default_directory(cx), false),
-        }
+        latest_project_tab_cwd(self.store.read(cx), project_id)
+            .unwrap_or_else(|| self.default_directory(cx))
     }
 
     /// Frees a page from a project's +: the row goes to Recents, and the picker
@@ -726,6 +725,13 @@ impl ChatLauncher {
                             {
                                 this.cwd.update(cx, |input, cx| input.reset(path, cx));
                             }
+                        } else if this.page_project.is_some()
+                            && this
+                                .project
+                                .chosen()
+                                .is_some_and(|project| project.path.is_none())
+                        {
+                            this.honors_displayed_cwd = true;
                         }
                         this.roles = catalog.roles.clone().into_iter().map(Into::into).collect();
                         this.runtimes = catalog

@@ -23,6 +23,27 @@ impl Sidebar {
         self.open_sidebar_menu(MenuOrigin::Pointer(position), entries, window, cx);
     }
 
+    fn filter_sidebar_menu_entries(
+        &self,
+        entries: Vec<(UiMenuItem, SidebarMenuAction)>,
+        cx: &App,
+    ) -> Vec<(UiMenuItem, SidebarMenuAction)> {
+        let mut entries = entries
+            .into_iter()
+            .filter(|(_, action)| self.menu_action_supported(action, cx))
+            .collect::<Vec<_>>();
+        if entries
+            .iter()
+            .all(|(_, action)| matches!(action, SidebarMenuAction::Header))
+        {
+            return Vec::new();
+        }
+        if let Some((first, _)) = entries.first_mut() {
+            first.separator_before = false;
+        }
+        entries
+    }
+
     /// Opens a menu at `origin`. Pressing the button a menu is open under
     /// closes it instead.
     fn open_sidebar_menu(
@@ -32,18 +53,9 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut entries = entries
-            .into_iter()
-            .filter(|(_, action)| self.menu_action_supported(action, cx))
-            .collect::<Vec<_>>();
-        if entries
-            .iter()
-            .all(|(_, action)| matches!(action, SidebarMenuAction::Header))
-        {
+        let entries = self.filter_sidebar_menu_entries(entries, cx);
+        if entries.is_empty() {
             return;
-        }
-        if let Some((first, _)) = entries.first_mut() {
-            first.separator_before = false;
         }
 
         let (position, anchor) = match origin {
@@ -282,13 +294,54 @@ impl Sidebar {
         }
     }
 
+    pub(super) fn refresh_remote_project_paths_on_hover(&mut self, cx: &mut Context<Self>) {
+        if !self.front_page.is_remote()
+            || !self.front_page.supports(&["catalog"])
+            || self.remote_project_paths_refreshing
+        {
+            return;
+        }
+        self.remote_project_paths_refreshing = true;
+        let client = self.front_page.clone();
+        let guard = client.clone();
+        let task = cx.background_spawn(async move { client.catalog() });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.remote_project_paths_refreshing = false;
+                if !guard.valid() || this.front_page.target != guard.target {
+                    return;
+                }
+                if let Ok(catalog) = result {
+                    this.remote_project_paths = catalog
+                        .projects
+                        .iter()
+                        .map(|project| (project.id.clone(), project.path.clone()))
+                        .collect();
+                    if let Some(shell) = this.shell.upgrade() {
+                        shell.update(cx, |root, cx| {
+                            root.remote_client.apply_fresh_catalog(&guard, catalog, cx);
+                        });
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn open_project_menu(
         &mut self,
-        project: crate::surfaces::front_page::model::ProjectDisplay,
+        mut project: crate::surfaces::front_page::model::ProjectDisplay,
         origin: MenuOrigin,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.front_page.is_remote() {
+            if let Some(cached) = self.remote_project_paths.get(&project.id) {
+                project.cwd = cached.clone();
+            }
+        }
         let home = (!self.front_page.is_remote())
             .then(|| {
                 self.app_store
@@ -299,8 +352,88 @@ impl Sidebar {
                     .map(str::to_owned)
             })
             .flatten();
+        let project_id = project.id.clone();
+        let fallback_name = project.name.clone();
         let entries = project_menu_entries(project, home.as_deref());
         self.open_sidebar_menu(origin, entries, window, cx);
+        let Some(menu_handle) = self.context_menu.clone() else {
+            return;
+        };
+        if !self.front_page.is_remote() || !self.front_page.supports(&["catalog"]) {
+            return;
+        }
+        let client = self.front_page.clone();
+        let guard = client.clone();
+        let task = cx.background_spawn(async move { client.catalog() });
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update_in(cx, |this, _, cx| {
+                if !guard.valid() || this.front_page.target != guard.target {
+                    return;
+                }
+                let Ok(catalog) = result else {
+                    return;
+                };
+                this.remote_project_paths = catalog
+                    .projects
+                    .iter()
+                    .map(|project| (project.id.clone(), project.path.clone()))
+                    .collect();
+                let updated_project = crate::surfaces::front_page::model::ProjectDisplay {
+                    id: project_id.clone(),
+                    name: catalog
+                        .projects
+                        .iter()
+                        .find(|project| project.id == project_id)
+                        .map(|project| project.name.clone())
+                        .unwrap_or(fallback_name),
+                    cwd: this
+                        .remote_project_paths
+                        .get(&project_id)
+                        .cloned()
+                        .flatten(),
+                    local: None,
+                };
+                if let Some(shell) = this.shell.upgrade() {
+                    shell.update(cx, |root, cx| {
+                        root.remote_client.apply_fresh_catalog(&guard, catalog, cx);
+                    });
+                }
+                if this.context_menu.as_ref() == Some(&menu_handle) {
+                    let entries = this.filter_sidebar_menu_entries(
+                        project_menu_entries(updated_project, None),
+                        cx,
+                    );
+                    if !entries.is_empty() {
+                        let items = entries
+                            .iter()
+                            .map(|(item, _)| item.clone())
+                            .collect::<Vec<_>>();
+                        let actions = entries
+                            .into_iter()
+                            .map(|(_, action)| action)
+                            .collect::<Vec<_>>();
+                        let action_root = cx.entity();
+                        menu_handle.update(cx, |menu, cx| {
+                            menu.replace_items(
+                                items,
+                                Rc::new(move |index, window, cx| {
+                                    if let Some(action) = actions.get(index).cloned() {
+                                        action_root.update(cx, |this, cx| {
+                                            this.handle_sidebar_menu_action(action, window, cx)
+                                        });
+                                    }
+                                }),
+                                cx,
+                            );
+                        });
+                        this.schedule_shell_notify(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     #[cfg(test)]
@@ -311,6 +444,51 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) {
         self.handle_sidebar_menu_action(SidebarMenuAction::DeleteProject(project_id), window, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_open_project_menu(
+        &mut self,
+        project_id: &str,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cwd = if self.front_page.is_remote() {
+            self.remote_project_paths.get(project_id).cloned().flatten()
+        } else {
+            self.app_store
+                .read(cx)
+                .projects
+                .iter()
+                .find(|project| project.id == project_id)
+                .and_then(|project| project.cwd.clone())
+        };
+        self.open_project_menu(
+            crate::surfaces::front_page::model::ProjectDisplay {
+                id: project_id.to_owned(),
+                name: name.to_owned(),
+                cwd,
+                local: None,
+            },
+            MenuOrigin::Pointer(gpui::point(px(120.), px(160.))),
+            window,
+            cx,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_context_menu_items(&self, cx: &App) -> Option<Vec<UiMenuItem>> {
+        self.context_menu
+            .as_ref()
+            .map(|menu| menu.read(cx).items().to_vec())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_remote_project_path(&self, project_id: &str) -> Option<Option<&str>> {
+        self.remote_project_paths
+            .get(project_id)
+            .map(|cwd| cwd.as_deref())
     }
 
     pub(super) fn handle_sidebar_menu_action(
@@ -325,11 +503,14 @@ impl Sidebar {
         if self.front_page.is_remote() {
             match &action {
                 SidebarMenuAction::DeleteProject(id) => {
-                    let counts = self.project_member_counts(id, cx);
+                    let supports_keep = self.front_page.supports(&["keepProjectMembers"]);
+                    let counts = supports_keep
+                        .then(|| self.project_member_counts(id, cx))
+                        .flatten();
                     if let Some(shell) = self.shell.upgrade() {
                         let id = id.clone();
                         shell.update(cx, |root, cx| {
-                            if counts == Some((0, 0)) {
+                            if supports_keep && counts == Some((0, 0)) {
                                 root.delete_empty_project(id, cx);
                             } else {
                                 root.remote_client.open_delete_project(id, window, cx);
