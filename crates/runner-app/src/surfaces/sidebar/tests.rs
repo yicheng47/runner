@@ -6969,3 +6969,57 @@ fn project_delete_confirm_from_context_menu_handles_escape_and_enter_without_lea
         runner_core::protocol::model::SessionStatus::Running
     );
 }
+
+#[test]
+fn bound_project_editor_clear_button_paints_close_svg_in_dark_and_light() {
+    struct RecordingAssets {
+        loaded: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    impl gpui::AssetSource for RecordingAssets {
+        fn load(&self, path: &str) -> gpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+            let asset = runner_app::assets::Assets.load(path)?;
+            if asset.is_some() {
+                self.loaded.lock().unwrap().push(path.to_owned());
+            }
+            Ok(asset)
+        }
+        fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
+            runner_app::assets::Assets.list(path)
+        }
+    }
+    struct ClearIconHost;
+    impl gpui::Render for ClearIconHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .group("project-clear-btn")
+                .child(project_editor::project_editor_clear_icon(false))
+        }
+    }
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    for variant in [
+        theme::ThemeVariant::Carbon,
+        theme::ThemeVariant::RunnerLight,
+    ] {
+        theme::set_active_variant(variant);
+        let loaded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut app = gpui::TestApp::with_text_system_and_assets(
+            std::sync::Arc::new(gpui::NoopTextSystem),
+            std::sync::Arc::new(RecordingAssets {
+                loaded: loaded.clone(),
+            }),
+        );
+        let _window = app.open_window(|_, _| ClearIconHost);
+        app.run_until_parked();
+        assert!(
+            loaded
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|path| path == "close.svg"),
+            "bound editor clear icon must paint close.svg in {variant:?}: {:?}",
+            loaded.lock().unwrap()
+        );
+    }
+}

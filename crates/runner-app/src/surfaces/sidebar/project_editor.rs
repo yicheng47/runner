@@ -85,6 +85,17 @@ pub(super) fn compact_project_path_for_budget(
         .unwrap_or(last)
 }
 
+pub(super) fn project_editor_clear_icon(pending: bool) -> gpui::Svg {
+    svg()
+        .flex_none()
+        .path("close.svg")
+        .size(rems(10. / 16.))
+        .text_color(theme::muted())
+        .when(!pending, |icon| {
+            icon.group_hover("project-clear-btn", |el| el.text_color(theme::text()))
+        })
+}
+
 impl Sidebar {
     pub(crate) fn can_create_project(&self) -> bool {
         !self.front_page.is_remote()
@@ -1113,13 +1124,12 @@ impl Sidebar {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .text_color(theme::muted())
+                                        .group("project-clear-btn")
                                         .focus_visible(|style| {
                                             style.bg(theme::with_alpha(theme::accent(), 0.16))
                                         })
                                         .when(!pending, |btn| {
                                             btn.cursor_pointer()
-                                                .hover(|el| el.text_color(theme::text()))
                                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                     cx.stop_propagation();
                                                 })
@@ -1133,7 +1143,7 @@ impl Sidebar {
                                                 cx,
                                             )
                                         })
-                                        .child(svg().path("close.svg").size(rems(10. / 16.))),
+                                        .child(project_editor_clear_icon(pending)),
                                 ),
                         )
                         .into_any_element()
