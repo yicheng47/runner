@@ -163,7 +163,7 @@ impl Sidebar {
                         .map(|project| ProjectDisplay {
                             id: project.id,
                             name: project.name,
-                            cwd: String::new(),
+                            cwd: None,
                             local: None,
                         })
                         .collect()

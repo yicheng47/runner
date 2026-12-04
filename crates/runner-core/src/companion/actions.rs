@@ -194,12 +194,29 @@ pub enum ActionRequest {
     CreateProject {
         id: u64,
         name: String,
-        path: String,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::protocol::project::deserialize_optional_cwd"
+        )]
+        path: Option<String>,
+    },
+    UpdateProject {
+        id: u64,
+        project: String,
+        name: String,
+        #[serde(
+            default,
+            deserialize_with = "crate::protocol::project::deserialize_optional_cwd"
+        )]
+        path: Option<String>,
     },
     DeleteProject {
         id: u64,
         project: String,
         force: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_members: bool,
     },
     StartMission {
         id: u64,
@@ -323,8 +340,26 @@ impl ActionRequest {
                 fields!(target: ActionTarget => "an item target", project: Option<String> => "a string or null", order: Vec<ActionTarget> => "an array of item targets")
             }
             "reorderPinned" => fields!(order: Vec<ActionTarget> => "an array of item targets"),
-            "createProject" => fields!(name: String => "a string", path: String => "a string"),
-            "deleteProject" => fields!(project: String => "a string", force: bool => "a boolean"),
+            "createProject" => {
+                fields!(name: String => "a string", path: Option<String> => "a string or null")
+            }
+            "updateProject" => {
+                fields!(project: String => "a string", name: String => "a string", path: Option<String> => "a string or null")
+            }
+            "deleteProject" => fields!(project: String => "a string", force: bool => "a boolean")
+                .or_else(|| {
+                    value
+                        .get("keepMembers")
+                        .is_some()
+                        .then(|| {
+                            super::messages::field_problem::<bool>(
+                                value,
+                                "keepMembers",
+                                "a boolean",
+                            )
+                        })
+                        .flatten()
+                }),
             "startMission" => {
                 fields!(crew: String => "a string", project: Option<String> => "a string or null", title: String => "a string", goal: Option<String> => "a string or null", cwd: Option<String> => "a string or null", cols: u16 => "an unsigned 16-bit integer", rows: u16 => "an unsigned 16-bit integer")
             }
@@ -377,6 +412,7 @@ impl ActionRequest {
         "move",
         "reorderPinned",
         "createProject",
+        "updateProject",
         "deleteProject",
         "startMission",
         "stopMission",
@@ -419,6 +455,7 @@ impl ActionRequest {
             Self::Move { id, .. } => *id,
             Self::ReorderPinned { id, .. } => *id,
             Self::CreateProject { id, .. } => *id,
+            Self::UpdateProject { id, .. } => *id,
             Self::DeleteProject { id, .. } => *id,
             Self::StartMission { id, .. } => *id,
             Self::StopMission { id, .. } => *id,
@@ -462,6 +499,7 @@ impl ActionRequest {
             Self::Move { id, .. } => *id = value,
             Self::ReorderPinned { id, .. } => *id = value,
             Self::CreateProject { id, .. } => *id = value,
+            Self::UpdateProject { id, .. } => *id = value,
             Self::DeleteProject { id, .. } => *id = value,
             Self::StartMission { id, .. } => *id = value,
             Self::StopMission { id, .. } => *id = value,
@@ -631,7 +669,11 @@ pub struct CatalogSlot {
 pub struct CatalogProject {
     pub id: String,
     pub name: String,
-    pub path: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::protocol::project::deserialize_optional_cwd"
+    )]
+    pub path: Option<String>,
 }
 
 super::wire_enum!(RolePermissionMode, Default, {

@@ -215,11 +215,11 @@ fn git_aware_project_membership_and_precedence_across_chat_terminal_and_mission(
     let (role_id, crew_id) = seed_role_and_crew(&core);
     let main_project = {
         let conn = core.db.get().unwrap();
-        repo::project::create(&conn, "Main", &main_repo.to_string_lossy()).unwrap()
+        repo::project::create(&conn, "Main", Some(&main_repo.to_string_lossy())).unwrap()
     };
     let dedicated_project = {
         let conn = core.db.get().unwrap();
-        repo::project::create(&conn, "Dedicated", &dedicated_wt.to_string_lossy()).unwrap()
+        repo::project::create(&conn, "Dedicated", Some(&dedicated_wt.to_string_lossy())).unwrap()
     };
 
     // Containment & sibling non-git behavior.
@@ -344,7 +344,7 @@ fn create_and_start_idempotent_failed_add_and_spawn_failure_retention() {
     let (role_id, crew_id) = seed_role_and_crew(&core);
     let project = {
         let conn = core.db.get().unwrap();
-        repo::project::create(&conn, "Repo", &main_repo.to_string_lossy()).unwrap()
+        repo::project::create(&conn, "Repo", Some(&main_repo.to_string_lossy())).unwrap()
     };
 
     // Failed add records nothing and spawns nothing across chat, terminal, and mission.
@@ -498,7 +498,7 @@ fn create_and_start_idempotent_failed_add_and_spawn_failure_retention() {
     let _ = seed_role_and_crew(&failing);
     let fail_project = {
         let conn = failing.db.get().unwrap();
-        repo::project::create(&conn, "Repo", &main_repo.to_string_lossy()).unwrap()
+        repo::project::create(&conn, "Repo", Some(&main_repo.to_string_lossy())).unwrap()
     };
     let expected_fail_chat = normalize_checkout_path(&main_repo)
         .join(".worktrees")
@@ -600,7 +600,7 @@ fn restore_unarchive_resume_restart_add_role_and_boot_resume_on_missing_worktree
     let (role_id, crew_id) = seed_role_and_crew(&core);
     let project = {
         let conn = core.db.get().unwrap();
-        repo::project::create(&conn, "Repo", &main_repo.to_string_lossy()).unwrap()
+        repo::project::create(&conn, "Repo", Some(&main_repo.to_string_lossy())).unwrap()
     };
 
     // Start a chat, a terminal shell, and a mission in linked worktrees, then stop them.
@@ -844,7 +844,7 @@ fn worktree_remove_synchronizes_with_concurrent_starts_and_unarchive() {
     let (role_id, crew_id) = seed_role_and_crew(&core);
     let project = {
         let conn = core.db.get().unwrap();
-        repo::project::create(&conn, "Repo", &main_repo.to_string_lossy()).unwrap()
+        repo::project::create(&conn, "Repo", Some(&main_repo.to_string_lossy())).unwrap()
     };
 
     // 1. `--worktree` chat start holds gate until session row inserts; concurrent remove waits and refuses.
@@ -1114,7 +1114,7 @@ fn external_worktree_with_and_without_prunable_entry_restores_and_blocks_boot_re
     let (role_id, _crew_id) = seed_role_and_crew(&core);
     let project = {
         let conn = core.db.get().unwrap();
-        repo::project::create(&conn, "Repo", &main_repo.to_string_lossy()).unwrap()
+        repo::project::create(&conn, "Repo", Some(&main_repo.to_string_lossy())).unwrap()
     };
 
     let outside_str = outside_wt.to_string_lossy().into_owned();
@@ -1436,7 +1436,7 @@ fn restore_in_main_checkout_fallback_rewrites_cwd_preserving_existing_subfolder_
     let project = project::project_create_checked(
         &core,
         "Main Fallback".into(),
-        main_repo.to_string_lossy().into_owned(),
+        Some(main_repo.to_string_lossy().into_owned()),
     )
     .unwrap();
     let norm_main = normalize_checkout_path(&main_repo);
@@ -1740,7 +1740,7 @@ fn restore_in_main_synchronizes_with_worktree_gate() {
     let project = project::project_create_checked(
         &core,
         "Gate Fallback".into(),
-        main_repo.to_string_lossy().into_owned(),
+        Some(main_repo.to_string_lossy().into_owned()),
     )
     .unwrap();
     let chat = session::session_start_chat(
@@ -1842,7 +1842,7 @@ fn restore_in_main_refuses_while_sibling_running_or_resuming_and_relocates_once_
     let project = project::project_create_checked(
         &core,
         "R1 Mission".into(),
-        main_repo.to_string_lossy().into_owned(),
+        Some(main_repo.to_string_lossy().into_owned()),
     )
     .unwrap();
 

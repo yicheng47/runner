@@ -3046,7 +3046,8 @@ fn seed_worktree_tab_session(
     wt_dir: &std::path::Path,
 ) {
     let conn = core.db.get().unwrap();
-    let project = crate::repo::project::create(&conn, "Repo", repo_dir.to_str().unwrap()).unwrap();
+    let project =
+        crate::repo::project::create(&conn, "Repo", Some(repo_dir.to_str().unwrap())).unwrap();
     crate::test_support::insert_test_role(&conn, "role", "coder", "codex", "codex");
     let wt_str = runner_core::app_paths::normalize_checkout_path(wt_dir)
         .to_string_lossy()
@@ -3941,9 +3942,11 @@ async fn remote_overview_returns_at_deadline_with_none_for_stalled_project_and_w
     {
         let conn = core.db.get().unwrap();
         let healthy_project =
-            crate::repo::project::create(&conn, "Healthy", healthy_repo.to_str().unwrap()).unwrap();
+            crate::repo::project::create(&conn, "Healthy", Some(healthy_repo.to_str().unwrap()))
+                .unwrap();
         let stalled_project =
-            crate::repo::project::create(&conn, "Stalled", stalled_repo.to_str().unwrap()).unwrap();
+            crate::repo::project::create(&conn, "Stalled", Some(stalled_repo.to_str().unwrap()))
+                .unwrap();
         let healthy_parent =
             crate::repo::node::ensure_project_node(&conn, &healthy_project.id).unwrap();
         let stalled_parent =
@@ -4164,7 +4167,7 @@ async fn remote_overview_watch_and_unwatch_stay_in_order_per_channel_1507() {
     {
         let conn = core.db.get().unwrap();
         let project_a =
-            crate::repo::project::create(&conn, "Repo A", repo_a.to_str().unwrap()).unwrap();
+            crate::repo::project::create(&conn, "Repo A", Some(repo_a.to_str().unwrap())).unwrap();
         project_a_id = project_a.id.clone();
         let parent_a = crate::repo::node::ensure_project_node(&conn, &project_a.id).unwrap();
         let mut row = crate::test_support::test_session_row(
@@ -4306,7 +4309,7 @@ async fn remote_overview_watch_and_unwatch_stay_in_order_per_channel_1507() {
         crate::repo::session::archive(&conn, &session_a_id, chrono::Utc::now()).unwrap();
         let _ = project_a_id;
         let project_b =
-            crate::repo::project::create(&conn, "Repo B", repo_b.to_str().unwrap()).unwrap();
+            crate::repo::project::create(&conn, "Repo B", Some(repo_b.to_str().unwrap())).unwrap();
         let parent_b = crate::repo::node::ensure_project_node(&conn, &project_b.id).unwrap();
         let mut row = crate::test_support::test_session_row(
             "s-b-order-1507",
@@ -4377,11 +4380,11 @@ async fn stalled_folders_and_start_chat_actions_fail_at_lookup_deadline_and_next
         let conn = core.db.get().unwrap();
         crate::test_support::insert_test_role(&conn, "r-pi-1507", "pi", "pi", "pi");
         stalled_project_id =
-            crate::repo::project::create(&conn, "Stalled", stalled_dir.to_str().unwrap())
+            crate::repo::project::create(&conn, "Stalled", Some(stalled_dir.to_str().unwrap()))
                 .unwrap()
                 .id;
         healthy_project_id =
-            crate::repo::project::create(&conn, "Healthy", healthy_dir.to_str().unwrap())
+            crate::repo::project::create(&conn, "Healthy", Some(healthy_dir.to_str().unwrap()))
                 .unwrap()
                 .id;
     }
@@ -4626,9 +4629,10 @@ async fn remote_overview_auto_base_timeout_degrades_checkout_to_none_while_no_ba
     {
         let conn = core.db.get().unwrap();
         let p_orphan =
-            crate::repo::project::create(&conn, "Orphan", orphan_repo.to_str().unwrap()).unwrap();
+            crate::repo::project::create(&conn, "Orphan", Some(orphan_repo.to_str().unwrap()))
+                .unwrap();
         let p_main =
-            crate::repo::project::create(&conn, "Main", main_repo.to_str().unwrap()).unwrap();
+            crate::repo::project::create(&conn, "Main", Some(main_repo.to_str().unwrap())).unwrap();
         let n_orphan = crate::repo::node::ensure_project_node(&conn, &p_orphan.id).unwrap();
         let n_main = crate::repo::node::ensure_project_node(&conn, &p_main.id).unwrap();
         for (sid, parent, pid, cwd) in [
@@ -4751,7 +4755,7 @@ async fn create_project_bounds_trimmed_metadata_once_and_lets_next_action_run_15
             ActionRequest::CreateProject {
                 id: 1,
                 name: "Stalled Project".into(),
-                path: format!("  {}  ", stalled_dir.display()),
+                path: Some(format!("  {}  ", stalled_dir.display())),
             },
         )))
         .await
@@ -4761,7 +4765,7 @@ async fn create_project_bounds_trimmed_metadata_once_and_lets_next_action_run_15
             ActionRequest::CreateProject {
                 id: 2,
                 name: "Healthy Project".into(),
-                path: format!("  {}  ", healthy_dir.display()),
+                path: Some(format!("  {}  ", healthy_dir.display())),
             },
         )))
         .await
@@ -4797,7 +4801,10 @@ async fn create_project_bounds_trimmed_metadata_once_and_lets_next_action_run_15
             "stalled CreateProject must not insert a row"
         );
         assert_eq!(projects[0].id, healthy_id);
-        assert_eq!(projects[0].cwd, healthy_dir.to_string_lossy());
+        assert_eq!(
+            projects[0].cwd.as_deref(),
+            Some(healthy_dir.to_string_lossy().as_ref())
+        );
     }
 
     stalled_release.send(()).unwrap();
@@ -4825,7 +4832,7 @@ async fn create_project_bounds_trimmed_metadata_once_and_lets_next_action_run_15
                 ActionRequest::CreateProject {
                     id: 3,
                     name: "Exec Only".into(),
-                    path: format!(" {} ", exec_only.display()),
+                    path: Some(format!(" {} ", exec_only.display())),
                 },
             )))
             .await

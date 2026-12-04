@@ -597,17 +597,24 @@ impl Sidebar {
                     .group_hover("sidebar-row-actions", |icon| icon.text_color(theme::text())),
             )
             .child(sidebar_icon(project_header_icon(collapsed), live))
-            .child(
-                Tooltip::new(
+            .child(match project.cwd.clone() {
+                Some(cwd) => Tooltip::new(
                     SharedString::from(format!("project-cwd-{}", project.id)),
-                    project.cwd.clone(),
+                    cwd,
                     project_row_label(project.name.clone()).debug_selector({
                         let id = project.id.clone();
                         move || format!("SIDEBAR_PROJECT:{id}")
                     }),
                 )
-                .expand(),
-            )
+                .expand()
+                .into_any_element(),
+                None => project_row_label(project.name.clone())
+                    .debug_selector({
+                        let id = project.id.clone();
+                        move || format!("SIDEBAR_PROJECT:{id}")
+                    })
+                    .into_any_element(),
+            })
             .children(collapsed.then(|| {
                 self.render_status_attention(
                     &nested,

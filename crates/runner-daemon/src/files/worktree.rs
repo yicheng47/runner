@@ -1420,31 +1420,36 @@ pub(crate) fn worktree_checkout_with_deadline(
         .worktree_checkout_state_with_hint(cwd, deadline, move || {
             if let Some(id) = project_id.as_deref() {
                 let conn = db.get()?;
-                return Ok(repo::project::get(&conn, id)?.map(|p| PathBuf::from(p.cwd)));
+                return Ok(repo::project::get(&conn, id)?
+                    .and_then(|p| p.cwd)
+                    .map(PathBuf::from));
             }
-            let projects = {
+            let bound: Vec<String> = {
                 let conn = db.get()?;
                 repo::project::list(&conn)?
+                    .into_iter()
+                    .filter_map(|project| project.cwd)
+                    .collect()
             };
-            if projects.is_empty() {
+            if bound.is_empty() {
                 return Ok(None);
             }
             let raw_cwd = cwd_owned.to_string_lossy();
             if let Some(index) = runner_core::protocol::project::deepest_folder_of(
-                projects.iter().map(|project| project.cwd.as_str()),
+                bound.iter().map(String::as_str),
                 &raw_cwd,
                 false,
             ) {
-                return Ok(Some(PathBuf::from(&projects[index].cwd)));
+                return Ok(Some(PathBuf::from(&bound[index])));
             }
             let norm_cwd = normalize_checkout_path(&cwd_owned);
             let norm_cwd_str = norm_cwd.to_string_lossy();
             Ok(runner_core::protocol::project::deepest_folder_of(
-                projects.iter().map(|project| project.cwd.as_str()),
+                bound.iter().map(String::as_str),
                 &norm_cwd_str,
                 false,
             )
-            .map(|index| PathBuf::from(&projects[index].cwd)))
+            .map(|index| PathBuf::from(&bound[index])))
         })
 }
 

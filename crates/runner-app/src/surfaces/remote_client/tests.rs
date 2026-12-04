@@ -12247,7 +12247,7 @@ fn settings_archived_returns_to_this_computer_and_local_notification_keeps_remot
         let proj = runner_daemon::repo::project::create(
             &conn,
             "LocalProj",
-            temp.path().to_string_lossy().as_ref(),
+            Some(temp.path().to_string_lossy().as_ref()),
         )
         .unwrap();
         conn.execute(

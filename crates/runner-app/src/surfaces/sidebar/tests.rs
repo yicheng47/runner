@@ -2333,7 +2333,7 @@ fn location_strings_cover_every_sidebar_worktree_and_edge_case() {
     let project = runner_core::protocol::project::ProjectRow {
         id: "runner".into(),
         name: "Runner".into(),
-        cwd: "/home/j/repos/runner".into(),
+        cwd: Some("/home/j/repos/runner".into()),
         position: 0,
         created_at: String::new(),
     };
@@ -3845,7 +3845,7 @@ fn sidebar_shows_worktree_branches_in_both_views_and_tracks_git_switch_and_missi
     let project = runner_daemon::repo::project::create(
         &core.db.get().unwrap(),
         "Runner",
-        repo.to_str().unwrap(),
+        Some(repo.to_str().unwrap()),
     )
     .unwrap();
     let conn = core.db.get().unwrap();
@@ -4388,7 +4388,7 @@ fn views_first_projection_enforces_pinned_section_status_guardrail_links_and_sho
         .read_with(&cx, |store, _| {
             store
                 .client
-                .project_create("Alpha".into(), "/tmp/1330-alpha".into())
+                .project_create("Alpha".into(), Some("/tmp/1330-alpha".into()))
         })
         .unwrap();
     let conn = pool.get().unwrap();
@@ -4994,7 +4994,7 @@ fn projects_drag_with_pinned_section_off_and_status_filter_preserves_pins_and_hi
     let proj = runner_daemon::ops::project::project_create(
         &core,
         "Proj B".into(),
-        proj_dir.to_string_lossy().into_owned(),
+        Some(proj_dir.to_string_lossy().into_owned()),
     )
     .unwrap();
 
@@ -5204,7 +5204,7 @@ fn projects_drag_with_pinned_section_off_and_status_filter_preserves_pins_and_hi
     let proj_c = runner_daemon::ops::project::project_create(
         &core,
         "Proj C".into(),
-        proj_c_dir.to_string_lossy().into_owned(),
+        Some(proj_c_dir.to_string_lossy().into_owned()),
     )
     .unwrap();
     let p3_pinned_at = "2026-10-01T00:00:03Z";
@@ -5553,7 +5553,7 @@ fn projects_shortcuts_and_pills_follow_pinned_first_order_with_pinned_section_of
     let proj = runner_daemon::ops::project::project_create(
         &core,
         "Proj Shortcuts".into(),
-        proj_dir.to_string_lossy().into_owned(),
+        Some(proj_dir.to_string_lossy().into_owned()),
     )
     .unwrap();
 
@@ -5870,7 +5870,7 @@ fn empty_recents_container_highlight_causes_zero_vertical_shift() {
     let proj = runner_daemon::ops::project::project_create(
         &core,
         "Proj A".into(),
-        proj_dir.to_string_lossy().into_owned(),
+        Some(proj_dir.to_string_lossy().into_owned()),
     )
     .unwrap();
     let pin = {

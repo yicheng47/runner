@@ -449,8 +449,13 @@ impl ChangesView {
             .read(cx)
             .projects
             .iter()
-            .filter(|project| !project.cwd.trim().is_empty())
-            .map(|project| (project.name.clone(), PathBuf::from(&project.cwd)))
+            .filter_map(|project| {
+                let cwd = project
+                    .cwd
+                    .as_deref()
+                    .filter(|cwd| !cwd.trim().is_empty())?;
+                Some((project.name.clone(), PathBuf::from(cwd)))
+            })
             .collect()
     }
 
@@ -460,8 +465,16 @@ impl ChangesView {
             .read(cx)
             .projects
             .iter()
-            .find(|project| project.id == id && !project.cwd.trim().is_empty())
-            .map(|project| (project.name.clone(), PathBuf::from(&project.cwd)))
+            .find_map(|project| {
+                if project.id != id {
+                    return None;
+                }
+                let cwd = project
+                    .cwd
+                    .as_deref()
+                    .filter(|cwd| !cwd.trim().is_empty())?;
+                Some((project.name.clone(), PathBuf::from(cwd)))
+            })
     }
 
     pub(super) fn home(cx: &App) -> Option<PathBuf> {

@@ -104,7 +104,7 @@ fn claude_direct_chat_fork_spawns_tui_directly_with_copied_row() {
     let command = "claude-custom".to_string();
     let project_id = {
         let conn = pool.get().unwrap();
-        let project = crate::repo::project::create(&conn, "Runner", "/tmp").unwrap();
+        let project = crate::repo::project::create(&conn, "Runner", Some("/tmp")).unwrap();
         let mut persisted_role = role(
             &command,
             &[

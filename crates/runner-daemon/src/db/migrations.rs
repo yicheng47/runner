@@ -72,6 +72,8 @@ use crate::error::Result;
 // 0028: optional mission crew provenance and explicit dependent-row cleanup.
 // 0029: a mission's linked chat and whether it reports there (#748).
 // 0030: the Files view's saved root on sessions and missions (#634).
+// 0031: records first-launch onboarding completion in `_app_state`.
+// 0032: makes `projects.cwd` nullable for lightweight directory-optional projects (#1590).
 pub(super) const MIGRATIONS: &[(i64, &str, bool)] = &[
     (1, include_str!("../../migrations/0001_init.sql"), false),
     (
@@ -215,6 +217,11 @@ pub(super) const MIGRATIONS: &[(i64, &str, bool)] = &[
         31,
         include_str!("../../migrations/0031_onboarding_completed.sql"),
         false,
+    ),
+    (
+        32,
+        include_str!("../../migrations/0032_optional_project_cwd.sql"),
+        true,
     ),
 ];
 

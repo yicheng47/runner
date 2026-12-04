@@ -370,7 +370,23 @@ pub fn call_daemon(
             argument::<Option<String>>(&args, "project_id")?.as_deref(),
         )),
         "project_create" => response(
-            client.project_create_checked(argument(&args, "name")?, argument(&args, "cwd")?),
+            client.project_create_checked(
+                argument(&args, "name")?,
+                args.get("cwd")
+                    .map(|v| parse::<Option<String>>(v.clone()))
+                    .transpose()?
+                    .flatten(),
+            ),
+        ),
+        "project_update" => response(
+            client.project_update_checked(
+                argument(&args, "id")?,
+                argument(&args, "name")?,
+                args.get("cwd")
+                    .map(|v| parse::<Option<String>>(v.clone()))
+                    .transpose()?
+                    .flatten(),
+            ),
         ),
         "project_rename" => {
             response(client.project_rename(argument(&args, "id")?, argument(&args, "name")?))
@@ -379,6 +395,10 @@ pub fn call_daemon(
             client.project_delete_checked(
                 argument(&args, "id")?,
                 args.get("force")
+                    .map(|v| parse(v.clone()))
+                    .transpose()?
+                    .unwrap_or(false),
+                args.get("keep_members")
                     .map(|v| parse(v.clone()))
                     .transpose()?
                     .unwrap_or(false),

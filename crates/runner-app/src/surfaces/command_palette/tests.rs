@@ -816,7 +816,7 @@ fn search_pill_is_strictly_places_only_and_preserves_runtime_icons_and_context()
     let project = ProjectRow {
         id: "proj-1".into(),
         name: "runner".into(),
-        cwd: "/Users/jason/repos/runner".into(),
+        cwd: Some("/Users/jason/repos/runner".into()),
         position: 0,
         created_at: "2026-12-02T00:00:00Z".into(),
     };

@@ -54,7 +54,7 @@ impl RemoteClient {
                 "createProject".into(),
                 &["createProject"],
                 move |client| {
-                    client.create_project(name, path)?;
+                    client.create_project(name, Some(path))?;
                     Ok(Default::default())
                 },
                 cx,

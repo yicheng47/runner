@@ -123,7 +123,7 @@ impl NativeRoot {
         }
         modal.submitting = true;
         modal.error = None;
-        match self.front_page_client(cx).create_project(name, cwd) {
+        match self.front_page_client(cx).create_project(name, Some(cwd)) {
             Ok(project) => {
                 self.project_modal = None;
                 self._project_cwd_subscription = None;
@@ -200,7 +200,7 @@ impl NativeRoot {
         let guard = client.clone();
         let id = project_id.clone();
         let deleting_project_id = project_id.clone();
-        let operation = move || client.delete_project(project_id, force);
+        let operation = move || client.delete_project(project_id, force, false);
         if remote_target {
             let work = cx.background_spawn(async move { operation() });
             cx.spawn(async move |weak, cx| {

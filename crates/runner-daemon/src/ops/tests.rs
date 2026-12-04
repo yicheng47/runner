@@ -48,7 +48,7 @@ fn every_delete_leaves_foreign_key_check_empty_on_a_real_database() {
 
     insert_test_role(&conn, "r-doomed", "doomed", "shell", "sh");
     insert_test_role(&conn, "r-kept", "kept", "shell", "sh");
-    let project = crate::repo::project::create(&conn, "P", "/tmp/p").unwrap();
+    let project = crate::repo::project::create(&conn, "P", Some("/tmp/p")).unwrap();
     crate::repo::node::ensure_project_node(&conn, &project.id).unwrap();
     conn.execute_batch(&format!(
         "INSERT INTO crews (id, name, created_at, updated_at)
@@ -141,6 +141,7 @@ fn every_delete_leaves_foreign_key_check_empty_on_a_real_database() {
         .block_on(crate::ops::project::project_delete(
             &core,
             project.id.clone(),
+            false,
         ));
     check("project", project_deleted.map(|_| ()));
     check("crew", crate::ops::crew::crew_delete(&core, "c-doomed"));

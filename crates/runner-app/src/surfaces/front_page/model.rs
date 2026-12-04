@@ -489,7 +489,7 @@ impl From<runner_core::companion::SidebarNode> for SidebarNodeDisplay {
 pub(crate) struct ProjectDisplay {
     pub(crate) id: String,
     pub(crate) name: String,
-    pub(crate) cwd: String,
+    pub(crate) cwd: Option<String>,
     pub(crate) local: Option<runner_core::protocol::project::ProjectRow>,
 }
 impl From<runner_core::protocol::project::ProjectRow> for ProjectDisplay {

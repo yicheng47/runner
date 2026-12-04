@@ -1022,7 +1022,10 @@ fn new_chat_entries_show_a_page_without_saving_a_tab() {
             launcher.read(cx).scope(),
             ProjectScope::Project(projects[0].id.clone())
         );
-        assert_eq!(launcher.read(cx).cwd.read(cx).text(), projects[0].cwd);
+        assert_eq!(
+            launcher.read(cx).cwd.read(cx).text(),
+            projects[0].cwd.as_deref().unwrap()
+        );
         assert!(root.tabs.tabs().is_empty());
     });
 }
@@ -1042,7 +1045,10 @@ fn launcher_page_row_stays_where_the_page_opened_and_plus_reveals_it() {
     let mut harness = modal_harness(1200., 1000., Vec::new(), Vec::new(), ChatMode::Runtime);
     let projects = project_fixture(&mut harness);
     let (alpha, beta) = (projects[0].id.clone(), projects[1].id.clone());
-    let (alpha_path, beta_path) = (projects[0].cwd.clone(), projects[1].cwd.clone());
+    let (alpha_path, beta_path) = (
+        projects[0].cwd.clone().unwrap(),
+        projects[1].cwd.clone().unwrap(),
+    );
     harness.act(|root, _, cx| {
         root.start_chat_modal = None;
         let nodes = root.core(cx).node_list().unwrap();
@@ -1180,7 +1186,10 @@ fn new_tab_entries_use_the_recent_tabs_project_and_mission_entries_keep_the_acti
                     page_picker(&mut harness),
                     (ProjectScope::Project(alpha.clone()), true)
                 );
-                assert_eq!(page_directory(&mut harness), projects[0].cwd);
+                assert_eq!(
+                    page_directory(&mut harness),
+                    projects[0].cwd.as_deref().unwrap()
+                );
                 harness.act(|root, window, cx| root.open_new_tab_modal(&NewTab, window, cx));
             }
         }
@@ -1195,7 +1204,7 @@ fn new_tab_entries_use_the_recent_tabs_project_and_mission_entries_keep_the_acti
         assert_eq!(
             page_directory(&mut harness),
             if project.is_some() {
-                projects[0].cwd.clone()
+                projects[0].cwd.clone().unwrap()
             } else {
                 default_directory
             },
@@ -1284,7 +1293,10 @@ fn new_tab_uses_the_opening_tab_instead_of_the_pickers_project_and_falls_back_if
         page_picker(&mut harness),
         (ProjectScope::Project(alpha), false)
     );
-    assert_eq!(page_directory(&mut harness), projects[0].cwd);
+    assert_eq!(
+        page_directory(&mut harness),
+        projects[0].cwd.as_deref().unwrap()
+    );
     harness.act(move |root, window, cx| {
         root.front_page_client(cx)
             .archive(runner_core::companion::ActionTarget {
@@ -1300,7 +1312,10 @@ fn new_tab_uses_the_opening_tab_instead_of_the_pickers_project_and_falls_back_if
         page_picker(&mut harness),
         (ProjectScope::Project(beta), false)
     );
-    assert_eq!(page_directory(&mut harness), projects[1].cwd);
+    assert_eq!(
+        page_directory(&mut harness),
+        projects[1].cwd.as_deref().unwrap()
+    );
 
     open_tab_in(&mut harness, None);
     harness.act(|root, window, cx| root.open_new_tab_modal(&NewTab, window, cx));
@@ -1595,7 +1610,11 @@ fn with_no_tab_left_the_launcher_is_recents_with_no_project_and_nothing_to_close
             (ProjectScope::Root, false),
             "{path}"
         );
-        assert_ne!(page_directory(&mut harness), projects[0].cwd, "{path}");
+        assert_ne!(
+            page_directory(&mut harness),
+            projects[0].cwd.as_deref().unwrap(),
+            "{path}"
+        );
         assert!(harness.bounds("LAUNCHER_PAGE_CLOSE").is_none(), "{path}");
         assert!(
             harness.bounds("SIDEBAR_LAUNCHER_TAB_CLOSE").is_none(),
@@ -1676,7 +1695,10 @@ fn a_locked_page_files_under_its_project_retargets_and_falls_back_when_it_is_del
         page_picker(&mut harness),
         (ProjectScope::Project(beta.clone()), true)
     );
-    assert_eq!(page_directory(&mut harness), projects[1].cwd);
+    assert_eq!(
+        page_directory(&mut harness),
+        projects[1].cwd.as_deref().unwrap()
+    );
 
     // A deleted project gives the page back.
     let deleted = beta.clone();
@@ -1689,7 +1711,10 @@ fn a_locked_page_files_under_its_project_retargets_and_falls_back_when_it_is_del
     harness.act(|_, _, _| {});
     assert_row_in_recents(&mut harness);
     assert_eq!(page_picker(&mut harness), (ProjectScope::Root, false));
-    assert_ne!(page_directory(&mut harness), projects[1].cwd);
+    assert_ne!(
+        page_directory(&mut harness),
+        projects[1].cwd.as_deref().unwrap()
+    );
 }
 
 #[cfg(unix)]
@@ -1800,6 +1825,8 @@ fn sidebar_plus_keeps_reused_page_project_picker_and_start_scope_in_sync() {
                         .find(|entry| &entry.id == project)
                         .unwrap()
                         .cwd
+                        .as_deref()
+                        .unwrap()
                 );
             }
             assert!(root.tabs.tabs().is_empty());
@@ -2016,7 +2043,7 @@ fn cli_project_create_and_rename_update_an_open_launcher_picker() {
             .core(cx)
             .project_create_checked(
                 "CLI project".into(),
-                directory.path().to_string_lossy().into_owned(),
+                Some(directory.path().to_string_lossy().into_owned()),
             )
             .unwrap()
             .id;
@@ -2230,7 +2257,7 @@ fn cmd_t_starts_new_tab_at_home_and_split_launcher_at_tab_cwd() {
         root.start_chat_modal = None;
         project_id = root
             .core(cx)
-            .project_create_checked("Repo".into(), project_str.clone())
+            .project_create_checked("Repo".into(), Some(project_str.clone()))
             .unwrap()
             .id;
         root.app_store.update(cx, |store, _| {
@@ -2582,7 +2609,7 @@ fn project_trigger_is_inline_with_one_location_icon_and_keeps_its_menu() {
         root.core(cx)
             .project_create_checked(
                 "Zeta destination with a long project name and directory preview".into(),
-                long_path.to_string_lossy().into_owned(),
+                Some(long_path.to_string_lossy().into_owned()),
             )
             .unwrap();
         root.open_launcher_page(
@@ -4000,10 +4027,13 @@ fn choosing_no_project_returns_to_the_default_directory() {
     let projects = project_fixture(&mut harness);
     open_tab_in(&mut harness, Some(&projects[0].id));
     harness.act(|root, window, cx| root.open_new_tab_modal(&NewTab, window, cx));
-    assert_eq!(page_directory(&mut harness), projects[0].cwd);
+    assert_eq!(
+        page_directory(&mut harness),
+        projects[0].cwd.as_deref().unwrap()
+    );
     let default_directory =
         harness.read_root(|root, cx| local_default_directory(root.settings(cx)).unwrap());
-    assert_ne!(default_directory, projects[0].cwd);
+    assert_ne!(default_directory, projects[0].cwd.as_deref().unwrap());
     harness.act(|root, window, cx| {
         let launcher = root.render_launcher(None, true, window, cx);
         launcher.update(cx, |launcher, cx| {
@@ -4033,7 +4063,7 @@ fn choosing_a_project_clears_a_new_worktree_draft_when_the_folder_stays() {
     harness.act(|root, _, cx| {
         project_id = root
             .core(cx)
-            .project_create_checked("Repo".into(), repo_str.clone())
+            .project_create_checked("Repo".into(), Some(repo_str.clone()))
             .unwrap()
             .id;
         root.app_store.update(cx, |store, _| {
@@ -4162,7 +4192,7 @@ fn choosing_no_project_stays_no_project_when_the_default_is_a_linked_worktree() 
     harness.act(|root, _, cx| {
         project_id = root
             .core(cx)
-            .project_create_checked("Repo".into(), repo_str.clone())
+            .project_create_checked("Repo".into(), Some(repo_str.clone()))
             .unwrap()
             .id;
         root.app_store.update(cx, |store, _| {

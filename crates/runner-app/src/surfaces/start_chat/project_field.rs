@@ -13,7 +13,7 @@ use crate::theme;
 pub(crate) struct ProjectChoice {
     pub(crate) id: String,
     pub(crate) name: String,
-    pub(crate) path: String,
+    pub(crate) path: Option<String>,
 }
 
 impl ProjectChoice {
@@ -82,7 +82,7 @@ impl ProjectField {
         let committed_directory = chosen
             .as_ref()
             .and_then(|id| choices.iter().find(|choice| &choice.id == id))
-            .map(|choice| choice.path.clone())
+            .and_then(|choice| choice.path.clone())
             .unwrap_or_default();
         Self {
             choices,
@@ -122,7 +122,8 @@ impl ProjectField {
         self.chosen = (!id.is_empty()).then(|| id.to_owned());
         let start = self
             .chosen()
-            .map_or(directory, |project| project.path.as_str())
+            .and_then(|project| project.path.as_deref())
+            .unwrap_or(directory)
             .trim()
             .to_owned();
         self.committed_directory = start.clone();
@@ -141,14 +142,19 @@ impl ProjectField {
         if self.locked || directory.is_empty() {
             return false;
         }
+        let bound: Vec<&ProjectChoice> = self
+            .choices
+            .iter()
+            .filter(|choice| choice.path.is_some())
+            .collect();
         let Some(index) = deepest_folder_of(
-            self.choices.iter().map(|choice| choice.path.as_str()),
+            bound.iter().map(|choice| choice.path.as_deref().unwrap()),
             directory,
             self.local,
         ) else {
             return false;
         };
-        let id = self.choices[index].id.clone();
+        let id = bound[index].id.clone();
         if self.chosen.as_ref() == Some(&id) {
             return false;
         }
@@ -174,7 +180,9 @@ impl ProjectField {
             return;
         }
         if deepest_folder_of(
-            self.choices.iter().map(|choice| choice.path.as_str()),
+            self.choices
+                .iter()
+                .filter_map(|choice| choice.path.as_deref()),
             directory.trim(),
             self.local,
         )
@@ -218,10 +226,13 @@ fn project_options(choices: &[ProjectChoice]) -> Vec<SelectOption> {
             .leading(icon_leading("clock.svg")),
     )
     .chain(choices.iter().enumerate().map(|(index, choice)| {
-        SelectOption::new(choice.id.clone(), choice.name.clone())
+        let mut option = SelectOption::new(choice.id.clone(), choice.name.clone())
             .separator_before(index == 0)
-            .description(choice.path.clone())
-            .leading(icon_leading("folder.svg"))
+            .leading(icon_leading("folder.svg"));
+        if let Some(path) = &choice.path {
+            option = option.description(path.clone());
+        }
+        option
     }))
     .collect()
 }
@@ -259,7 +270,7 @@ mod tests {
         .map(|(id, name, path)| ProjectChoice {
             id: id.into(),
             name: name.into(),
-            path: path.into(),
+            path: Some(path.into()),
         })
         .collect()
     }

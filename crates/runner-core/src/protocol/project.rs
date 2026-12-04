@@ -35,11 +35,28 @@ impl ProjectScope {
         }
     }
 }
+pub fn normalize_optional_cwd(cwd: Option<String>) -> Option<String> {
+    cwd.and_then(|value| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
+pub fn deserialize_optional_cwd<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(normalize_optional_cwd(Option::<String>::deserialize(
+        deserializer,
+    )?))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectRow {
     pub id: String,
     pub name: String,
-    pub cwd: String,
+    #[serde(default, deserialize_with = "deserialize_optional_cwd")]
+    pub cwd: Option<String>,
     pub position: i64,
     pub created_at: String,
 }

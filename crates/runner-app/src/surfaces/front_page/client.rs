@@ -752,7 +752,11 @@ impl FrontPageClient {
         .map(|()| None)
     }
 
-    pub(crate) fn create_project(&self, name: String, path: String) -> ClientResult<String> {
+    pub(crate) fn create_project(
+        &self,
+        name: String,
+        path: Option<String>,
+    ) -> ClientResult<String> {
         if !self.is_remote() {
             return self
                 .daemon
@@ -770,12 +774,21 @@ impl FrontPageClient {
         .map(|result| result.project)
     }
 
-    pub(crate) fn delete_project(&self, project: String, force: bool) -> ClientResult<()> {
+    pub(crate) fn delete_project(
+        &self,
+        project: String,
+        force: bool,
+        keep_members: bool,
+    ) -> ClientResult<()> {
         if !self.is_remote() {
-            return if force {
-                self.daemon.project_delete(project).map(drop)
+            return if keep_members {
+                self.daemon.project_delete(project, true).map(drop)
+            } else if force {
+                self.daemon.project_delete(project, false).map(drop)
             } else {
-                self.daemon.project_delete_checked(project, false).map(drop)
+                self.daemon
+                    .project_delete_checked(project, false, false)
+                    .map(drop)
             };
         }
         self.action::<serde_json::Value>(
@@ -784,6 +797,7 @@ impl FrontPageClient {
                 id: 0,
                 project,
                 force,
+                keep_members,
             },
         )
         .map(drop)

@@ -19,18 +19,15 @@ pub(super) async fn run_chat(
         Some(role) => Some(resolve_role(client, role).await?.id),
         None => None,
     };
-    let project_id = match project {
-        Some(project) => Some(
-            resolve_named(client, "project", "project_list", project)
-                .await?
-                .id,
-        ),
+    let resolved_project = match project {
+        Some(project) => Some(resolve_project(client, project).await?),
         None => None,
     };
-    let cwd = if project_id.is_none() {
-        Some(absolute_path(cwd.as_deref().unwrap_or(Path::new(".")))?)
-    } else {
-        None
+    let project_id = resolved_project.as_ref().map(|project| project.id.clone());
+    let cwd = match resolved_project {
+        Some(project) if project.cwd.is_some() => None,
+        Some(_) => Some(absolute_path(Path::new("."))?),
+        None => Some(absolute_path(cwd.as_deref().unwrap_or(Path::new(".")))?),
     };
     let mut args = json!({
         "role_id": role_id,

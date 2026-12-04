@@ -3064,19 +3064,19 @@ fn settings_sidebar_preview_reuses_real_projection_and_respects_unbound_shortcut
     let zeta = runner_daemon::ops::project::project_create(
         &core,
         "Zeta".into(),
-        zeta_dir.to_string_lossy().into_owned(),
+        Some(zeta_dir.to_string_lossy().into_owned()),
     )
     .unwrap();
     let alpha = runner_daemon::ops::project::project_create(
         &core,
         "Alpha".into(),
-        alpha_dir.to_string_lossy().into_owned(),
+        Some(alpha_dir.to_string_lossy().into_owned()),
     )
     .unwrap();
     let pinned_only = runner_daemon::ops::project::project_create(
         &core,
         "PinnedOnly".into(),
-        pinned_only_dir.to_string_lossy().into_owned(),
+        Some(pinned_only_dir.to_string_lossy().into_owned()),
     )
     .unwrap();
 

@@ -404,7 +404,7 @@ impl ChatLauncher {
                 choices
                     .iter()
                     .find(|project| Some(&project.id) == scope.as_ref())
-                    .map(|project| project.path.clone())
+                    .and_then(|project| project.path.clone())
                     .or_else(|| local_default_directory(root.settings(cx)))
             };
             (
@@ -682,8 +682,11 @@ impl ChatLauncher {
                             this.retarget_page(None, false, cx);
                         }
                         if this.cwd.read(cx).text().is_empty() {
-                            if let Some(project) = this.project.chosen() {
-                                let path = project.path.clone();
+                            if let Some(path) = this
+                                .project
+                                .chosen()
+                                .and_then(|project| project.path.clone())
+                            {
                                 this.cwd.update(cx, |input, cx| input.reset(path, cx));
                             }
                         }

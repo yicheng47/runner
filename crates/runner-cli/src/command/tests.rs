@@ -70,7 +70,10 @@ impl Caller for RecordingClient {
             .unwrap()
             .push((name.to_owned(), arguments));
         let value = match name {
-            "project_list" => json!([{"id": "project-id", "name": "Runner"}]),
+            "project_list" => json!([
+                {"id": "project-id", "name": "Runner", "cwd": "/tmp/project"},
+                {"id": "unbound-id", "name": "Research", "cwd": null}
+            ]),
             "role_list" => json!([{"id": "role-id", "handle": "coder"}]),
             "crew_list" => json!([{"id": "crew-id", "name": "Peer"}]),
             "slot_list" => json!([
@@ -83,7 +86,21 @@ impl Caller for RecordingClient {
             "mission_get" | "mission_status" | "crew_get" | "role_get" => {
                 json!({"id": "object-id"})
             }
-            "project_get" => json!({"id": "project-id", "cwd": "/tmp/project"}),
+            "project_get" => {
+                let id = self
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .and_then(|(_, args)| args.get("id").and_then(Value::as_str))
+                    .unwrap_or("project-id")
+                    .to_owned();
+                if id == "unbound-id" {
+                    json!({"id": "unbound-id", "name": "Research", "cwd": null})
+                } else {
+                    json!({"id": "project-id", "name": "Runner", "cwd": "/tmp/project"})
+                }
+            }
             "template_export_crew" => json!({
                 "filename": "peer.crew.toml",
                 "toml": "version = 1\nkind = \"crew\"\n"
@@ -1732,7 +1749,24 @@ async fn every_remote_command_builds_the_expected_tool_calls_without_a_socket() 
         (
             vec!["project", "create", "New"],
             vec!["project_create"],
-            json!({"name": "New", "cwd": cwd}),
+            json!({"name": "New", "cwd": null}),
+        ),
+        (
+            vec!["project", "create", "Bound", "--path", "."],
+            vec!["project_create"],
+            json!({"name": "Bound", "cwd": cwd}),
+        ),
+        (
+            vec![
+                "project", "update", "Runner", "--name", "Renamed", "--path", ".",
+            ],
+            vec!["project_list", "project_update"],
+            json!({"id": "project-id", "name": "Renamed", "cwd": cwd}),
+        ),
+        (
+            vec!["project", "update", "Runner", "--clear-path"],
+            vec!["project_list", "project_update"],
+            json!({"id": "project-id", "name": "Runner", "cwd": null}),
         ),
         (
             vec!["project", "rename", "Runner", "New"],
@@ -1743,6 +1777,11 @@ async fn every_remote_command_builds_the_expected_tool_calls_without_a_socket() 
             vec!["project", "delete", "Runner", "--force"],
             vec!["project_list", "project_delete"],
             json!({"id": "project-id", "force": true}),
+        ),
+        (
+            vec!["project", "delete", "Runner", "--keep-members"],
+            vec!["project_list", "project_delete"],
+            json!({"id": "project-id", "force": false, "keep_members": true}),
         ),
         (
             vec![
@@ -2113,6 +2152,40 @@ async fn every_remote_command_builds_the_expected_tool_calls_without_a_socket() 
                 "cwd": cwd,
             }),
         ),
+        (
+            vec!["chat", "start", "coder", "--project", "Research"],
+            vec!["role_list", "project_list", "session_start_direct"],
+            json!({
+                "role_id": "role-id",
+                "runtime": null,
+                "model": null,
+                "effort": null,
+                "project_id": "unbound-id",
+                "cwd": cwd,
+            }),
+        ),
+        (
+            vec![
+                "mission",
+                "start",
+                "--crew",
+                "Peer",
+                "--title",
+                "Research mission",
+                "--project",
+                "Research",
+            ],
+            vec!["crew_list", "project_list", "mission_start"],
+            json!({
+                "crew_id": "crew-id",
+                "project_id": "unbound-id",
+                "title": "Research mission",
+                "goal_override": null,
+                "cwd": cwd,
+                "started_by_session_id": null,
+                "no_report": false,
+            }),
+        ),
         (vec!["session", "list"], vec!["session_list"], json!({})),
         (
             vec!["session", "show", "01S"],
@@ -2275,6 +2348,7 @@ async fn every_remote_command_builds_the_expected_tool_calls_without_a_socket() 
         "project_list",
         "project_get",
         "project_create_checked",
+        "project_update_checked",
         "project_rename",
         "project_delete_checked",
         "worktree_create",
@@ -2321,8 +2395,11 @@ fn every_command_leaf_parses_without_a_socket() {
         &["project", "list"],
         &["project", "show", "Runner"],
         &["project", "create", "Runner", "--path", "."],
+        &["project", "update", "Runner", "--name", "Renamed"],
+        &["project", "update", "Runner", "--clear-path"],
         &["project", "rename", "Runner", "New"],
         &["project", "delete", "Runner", "--force"],
+        &["project", "delete", "Runner", "--keep-members"],
         &["worktree", "create", "feat/x"],
         &["worktree", "list"],
         &["worktree", "remove", "feat/x"],
@@ -2607,4 +2684,57 @@ async fn worktree_remove_preserves_relative_branch_names_and_resolves_deleted_ab
             json!({ "dir": expected_dir, "target": missing_str }),
         )]
     );
+}
+
+#[tokio::test]
+async fn project_update_and_unbound_worktree_validate_flags() {
+    let client = RecordingClient::default();
+
+    let missing_flags = Cli::try_parse_from(["runner", "project", "update", "Runner"]).unwrap();
+    let err = run_connected(&client, &missing_flags, &BusContext::OffBus, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, 2);
+    assert!(err.message.contains("--name"), "{}", err.message);
+
+    assert!(Cli::try_parse_from([
+        "runner",
+        "project",
+        "update",
+        "Runner",
+        "--path",
+        ".",
+        "--clear-path",
+    ])
+    .is_err());
+
+    for argv in [
+        vec!["runner", "worktree", "list", "--project", "Research"],
+        vec![
+            "runner",
+            "worktree",
+            "create",
+            "feat/x",
+            "--project",
+            "Research",
+        ],
+        vec![
+            "runner",
+            "worktree",
+            "remove",
+            "feat/x",
+            "--project",
+            "Research",
+        ],
+    ] {
+        let cli = Cli::try_parse_from(argv).unwrap();
+        let err = run_connected(&client, &cli, &BusContext::OffBus, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, 2);
+        assert_eq!(
+            err.message,
+            "project \"Research\" has no default directory; pass --cwd instead"
+        );
+    }
 }

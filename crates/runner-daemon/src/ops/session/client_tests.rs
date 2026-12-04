@@ -159,8 +159,12 @@ fn role_direct_start_infers_project_from_working_dir_for_the_row_and_tab() {
             rusqlite::params!["role", cwd.to_string_lossy().as_ref()],
         )
         .unwrap();
-        crate::repo::project::create(&conn, "Runner", project_cwd.to_string_lossy().as_ref())
-            .unwrap()
+        crate::repo::project::create(
+            &conn,
+            "Runner",
+            Some(project_cwd.to_string_lossy().as_ref()),
+        )
+        .unwrap()
     };
 
     let output = result_json(
@@ -191,8 +195,12 @@ fn runtime_direct_request_infers_project_for_the_session_row_and_tab() {
     let handler = tracking_handler(app_data_dir);
     let project = {
         let conn = handler.db.get().unwrap();
-        crate::repo::project::create(&conn, "Runner", project_cwd.to_string_lossy().as_ref())
-            .unwrap()
+        crate::repo::project::create(
+            &conn,
+            "Runner",
+            Some(project_cwd.to_string_lossy().as_ref()),
+        )
+        .unwrap()
     };
 
     let output = result_json(
@@ -425,8 +433,12 @@ fn shell_start_infers_project_for_the_session_row_and_tab() {
     let handler = tracking_handler(app_data_dir);
     let project = {
         let conn = handler.db.get().unwrap();
-        crate::repo::project::create(&conn, "Runner", project_cwd.to_string_lossy().as_ref())
-            .unwrap()
+        crate::repo::project::create(
+            &conn,
+            "Runner",
+            Some(project_cwd.to_string_lossy().as_ref()),
+        )
+        .unwrap()
     };
 
     let spawned = session::session_start_shell(
@@ -462,7 +474,12 @@ fn project_with_nested_cwd(handler: &AppCore, root: &std::path::Path) -> String 
     let cwd = project_cwd.join(".worktrees/fix-718");
     std::fs::create_dir_all(&cwd).unwrap();
     let conn = handler.db.get().unwrap();
-    crate::repo::project::create(&conn, "Runner", project_cwd.to_string_lossy().as_ref()).unwrap();
+    crate::repo::project::create(
+        &conn,
+        "Runner",
+        Some(project_cwd.to_string_lossy().as_ref()),
+    )
+    .unwrap();
     cwd.to_string_lossy().into_owned()
 }
 
@@ -918,8 +935,12 @@ fn session_start_chat_honors_root_scope_and_initial_pty_size_for_role_and_runtim
 
     {
         let conn = core.db.get().unwrap();
-        crate::repo::project::create(&conn, "Registered", project_dir.to_string_lossy().as_ref())
-            .unwrap();
+        crate::repo::project::create(
+            &conn,
+            "Registered",
+            Some(project_dir.to_string_lossy().as_ref()),
+        )
+        .unwrap();
         crate::test_support::insert_test_role(&conn, "role-codex", "coder", "codex", "codex");
     }
 

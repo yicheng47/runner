@@ -1711,3 +1711,40 @@ fn session_row_round_trips_and_defaults_missing_model_and_effort() {
     assert_eq!(decoded_unset.agent_model, None);
     assert_eq!(decoded_unset.agent_effort, None);
 }
+
+#[test]
+fn project_row_cwd_is_optional_and_normalizes_blank_to_none() {
+    for raw in [
+        serde_json::json!({"id":"p1","name":"Research","cwd":null,"position":0,"created_at":"2026-12-04T00:00:00Z"}),
+        serde_json::json!({"id":"p1","name":"Research","position":0,"created_at":"2026-12-04T00:00:00Z"}),
+        serde_json::json!({"id":"p1","name":"Research","cwd":"","position":0,"created_at":"2026-12-04T00:00:00Z"}),
+        serde_json::json!({"id":"p1","name":"Research","cwd":"   ","position":0,"created_at":"2026-12-04T00:00:00Z"}),
+    ] {
+        let row: ProjectRow = serde_json::from_value(raw).unwrap();
+        assert_eq!(row.cwd, None);
+    }
+    let bound: ProjectRow = serde_json::from_value(serde_json::json!({
+        "id": "p2",
+        "name": "Runner",
+        "cwd": "  /tmp/runner  ",
+        "position": 1,
+        "created_at": "2026-12-04T00:00:00Z"
+    }))
+    .unwrap();
+    assert_eq!(bound.cwd.as_deref(), Some("/tmp/runner"));
+    round_trip(bound);
+    round_trip(Request::project_create {
+        name: "Research".into(),
+        cwd: None,
+    });
+    round_trip(Request::project_update_checked {
+        id: "p1".into(),
+        name: "Research".into(),
+        cwd: Some("/tmp/research".into()),
+    });
+    round_trip(Request::project_delete_checked {
+        id: "p1".into(),
+        force: false,
+        keep_members: Some(true),
+    });
+}

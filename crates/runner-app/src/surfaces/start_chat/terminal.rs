@@ -116,7 +116,7 @@ impl NativeRoot {
                 .projects
                 .iter()
                 .find(|project| project.id == project_id)
-                .map(|project| project.cwd.as_str())
+                .and_then(|project| project.cwd.as_deref())
         });
         let cwd = cwd_override.or_else(|| {
             (!remote)
@@ -271,7 +271,7 @@ impl NativeRoot {
                 .projects
                 .iter()
                 .find(|project| project.id == project_id)
-                .map(|project| project.cwd.as_str())
+                .and_then(|project| project.cwd.as_deref())
         });
         let cwd = terminal_working_dir(
             sibling_cwd.as_deref(),

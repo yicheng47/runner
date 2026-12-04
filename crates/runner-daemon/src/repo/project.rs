@@ -29,16 +29,19 @@ pub fn get(conn: &Connection, id: &str) -> rusqlite::Result<Option<ProjectRow>> 
 }
 
 pub fn find_for_path(conn: &Connection, cwd: &str) -> rusqlite::Result<Option<ProjectRow>> {
-    let mut projects = list(conn)?;
+    let mut bound: Vec<ProjectRow> = list(conn)?
+        .into_iter()
+        .filter(|project| project.cwd.is_some())
+        .collect();
     Ok(deepest_folder_of(
-        projects.iter().map(|project| project.cwd.as_str()),
+        bound.iter().map(|project| project.cwd.as_deref().unwrap()),
         cwd,
         true,
     )
-    .map(|index| projects.swap_remove(index)))
+    .map(|index| bound.swap_remove(index)))
 }
 
-pub fn create(conn: &Connection, name: &str, cwd: &str) -> rusqlite::Result<ProjectRow> {
+pub fn create(conn: &Connection, name: &str, cwd: Option<&str>) -> rusqlite::Result<ProjectRow> {
     let id = ulid::Ulid::new().to_string();
     let position: i64 = conn.query_row(
         "SELECT COALESCE(MAX(position) + 1, 0) FROM projects",
@@ -51,6 +54,18 @@ pub fn create(conn: &Connection, name: &str, cwd: &str) -> rusqlite::Result<Proj
         rusqlite::params![id, name, cwd, position, Utc::now().to_rfc3339()],
     )?;
     get(conn, &id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+}
+
+pub fn update(
+    conn: &Connection,
+    id: &str,
+    name: &str,
+    cwd: Option<&str>,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE projects SET name = ?2, cwd = ?3 WHERE id = ?1",
+        rusqlite::params![id, name, cwd],
+    )
 }
 
 pub fn rename(conn: &Connection, id: &str, name: &str) -> rusqlite::Result<usize> {
@@ -72,7 +87,7 @@ mod tests {
     fn delete_unbinds_sessions_and_missions() {
         let pool = db::open_in_memory().unwrap();
         let conn = pool.get().unwrap();
-        let project = super::create(&conn, "A", "/tmp/a").unwrap();
+        let project = super::create(&conn, "A", Some("/tmp/a")).unwrap();
         let now = "2026-07-14T00:00:00Z";
         conn.execute(
             "INSERT INTO crews (id, name, created_at, updated_at)

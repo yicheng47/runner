@@ -1066,7 +1066,8 @@ fn unbound_worktree_checkout_never_probes_unrelated_registered_projects_1510() {
         .unwrap();
     {
         let conn = core.db.get().unwrap();
-        crate::repo::project::create(&conn, "Stalled", &stalled_project.to_string_lossy()).unwrap();
+        crate::repo::project::create(&conn, "Stalled", Some(&stalled_project.to_string_lossy()))
+            .unwrap();
     }
 
     assert_no_fs_syscalls_under(&stalled_project, || {
@@ -1289,8 +1290,8 @@ fn files_root_and_set_root_bound_stalled_path_name_path_and_recover_1511() {
     let healthy_str = healthy.to_string_lossy().into_owned();
     {
         let conn = core.db.get().unwrap();
-        let p_stalled = crate::repo::project::create(&conn, "stalled", &stalled_str).unwrap();
-        let p_healthy = crate::repo::project::create(&conn, "healthy", &healthy_str).unwrap();
+        let p_stalled = crate::repo::project::create(&conn, "stalled", Some(&stalled_str)).unwrap();
+        let p_healthy = crate::repo::project::create(&conn, "healthy", Some(&healthy_str)).unwrap();
         for (id, pid, cwd) in [
             ("sess-stalled", p_stalled.id.as_str(), stalled_str.as_str()),
             ("sess-healthy", p_healthy.id.as_str(), healthy_str.as_str()),

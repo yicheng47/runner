@@ -197,11 +197,16 @@ fn collect_checkout_session_labels_for(
     let store = crate::app_store::global_app_store(cx).read(cx);
     let project_cwd = |project_id: Option<&str>| -> Option<PathBuf> {
         let id = project_id?;
-        store
-            .projects
-            .iter()
-            .find(|project| project.id == id && !project.cwd.trim().is_empty())
-            .map(|project| PathBuf::from(&project.cwd))
+        store.projects.iter().find_map(|project| {
+            if project.id != id {
+                return None;
+            }
+            let cwd = project
+                .cwd
+                .as_deref()
+                .filter(|cwd| !cwd.trim().is_empty())?;
+            Some(PathBuf::from(cwd))
+        })
     };
 
     let mut candidates = Vec::new();

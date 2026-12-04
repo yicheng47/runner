@@ -22,10 +22,13 @@ pub(crate) fn choices(catalog: &Catalog) -> Vec<FolderChoice> {
     catalog
         .projects
         .iter()
-        .map(|project| FolderChoice {
-            name: project.name.clone(),
-            path: project.path.clone(),
-            project: true,
+        .filter_map(|project| {
+            let path = project.path.as_ref()?;
+            Some(FolderChoice {
+                name: project.name.clone(),
+                path: path.clone(),
+                project: true,
+            })
         })
         .chain(catalog.recent_folders.iter().map(|path| {
             FolderChoice {

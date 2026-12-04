@@ -339,7 +339,18 @@ fn start_cwd(
     role: Option<&str>,
     cwd: Option<String>,
 ) -> Result<Option<String>> {
-    let cwd = if project.is_none() && cwd.is_none() {
+    let project_cwd = if cwd.is_none() {
+        match project {
+            Some(project) => {
+                let conn = core.db.get().map_err(failed)?;
+                ops::project::get(&conn, project).map_err(failed)?.cwd
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    let role_cwd = if cwd.is_none() && project_cwd.is_none() {
         let conn = core.db.get().map_err(failed)?;
         role.map(|id| {
             ops::role::get(&conn, id)
@@ -349,18 +360,14 @@ fn start_cwd(
         .transpose()?
         .flatten()
     } else {
-        cwd
+        None
     };
-    let effective = if let Some(cwd) = cwd.as_deref() {
-        cwd.to_owned()
-    } else if let Some(project) = project {
-        let conn = core.db.get().map_err(failed)?;
-        ops::project::get(&conn, project).map_err(failed)?.cwd
-    } else {
-        runner_core::app_paths::home_dir()
+    let effective = match cwd.or(project_cwd).or(role_cwd) {
+        Some(cwd) => cwd,
+        None => runner_core::app_paths::home_dir()
             .ok_or_else(bad_request)?
             .to_string_lossy()
-            .into_owned()
+            .into_owned(),
     };
     usable_folder(core, &effective)?;
     Ok(Some(effective))
@@ -890,9 +897,34 @@ impl DaemonCore {
                     .map_err(launch_failed)?;
                 Ok(json!({"project":row.id}))
             }
-            DeleteProject { project, force, .. } => {
+            UpdateProject {
+                project,
+                name,
+                path,
+                ..
+            } => {
+                let row = ops::project::project_update_checked(core, project, name, path).map_err(
+                    |error| {
+                        if error.to_string().starts_with("project not found:") {
+                            Failure(ErrorCode::NotFound, "Project not found.", None)
+                        } else {
+                            launch_failed(error)
+                        }
+                    },
+                )?;
+                Ok(json!({"project":row.id}))
+            }
+            DeleteProject {
+                project,
+                force,
+                keep_members,
+                ..
+            } => {
                 let result = crate::daemon::block_on(ops::project::project_delete_checked(
-                    core, project, force,
+                    core,
+                    project,
+                    force,
+                    keep_members,
                 ))
                 .map_err(|error| {
                     if error.to_string() == "project has running members" {
@@ -1282,7 +1314,7 @@ fn catalog(core: &AppCore) -> Result<Catalog> {
         .map(|p| CatalogProject {
             id: p.id,
             name: p.name,
-            path: shown_path(p.cwd),
+            path: p.cwd.map(shown_path),
         })
         .collect();
     let mut recent_folders = vec![];
@@ -1362,7 +1394,7 @@ mod tests {
         {
             let conn = core.db.get().unwrap();
             for cwd in saved {
-                crate::repo::project::create(&conn, "project", cwd).unwrap();
+                crate::repo::project::create(&conn, "project", Some(cwd)).unwrap();
             }
         }
         let paths: Vec<_> = catalog(&core)
@@ -1372,9 +1404,22 @@ mod tests {
             .map(|project| project.path)
             .collect();
         if cfg!(windows) {
-            assert_eq!(paths, [r"C:\Work", r"\\nas\share\repo", r"C:\Plain"]);
+            assert_eq!(
+                paths,
+                [
+                    Some(r"C:\Work".to_owned()),
+                    Some(r"\\nas\share\repo".to_owned()),
+                    Some(r"C:\Plain".to_owned()),
+                ]
+            );
         } else {
-            assert_eq!(paths, saved);
+            assert_eq!(
+                paths,
+                saved
+                    .into_iter()
+                    .map(|s| Some(s.to_owned()))
+                    .collect::<Vec<_>>()
+            );
         }
     }
 
@@ -2050,5 +2095,124 @@ mod tests {
                     .as_str()
                     .is_some_and(|text| text.starts_with("@coder left the mission."))
         }));
+    }
+
+    #[test]
+    fn lightweight_project_companion_actions_and_capabilities() {
+        use crate::companion::core::DaemonCore;
+        use std::sync::Arc;
+
+        for capability in ["optionalProjectPath", "updateProject", "keepProjectMembers"] {
+            assert!(
+                crate::companion::FEATURES.contains(&capability),
+                "missing capability {capability}"
+            );
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir_a = temp.path().join("alpha");
+        let dir_b = temp.path().join("beta");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let core = Arc::new(crate::test_support::test_core_in(temp.path().to_owned()));
+        crate::test_support::isolate_runtime_path(&core, None);
+        let daemon = DaemonCore(Arc::downgrade(&core));
+
+        // Create unbound project.
+        let created = daemon
+            .action(ActionRequest::CreateProject {
+                id: 1,
+                name: "Research".into(),
+                path: None,
+            })
+            .unwrap();
+        let project_id = created["project"].as_str().unwrap().to_owned();
+        let cat = catalog(&core).unwrap();
+        let entry = cat
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .expect("created project in catalog");
+        assert_eq!(entry.name, "Research");
+        assert_eq!(entry.path, None);
+
+        // Bind a directory via UpdateProject, then switch, then clear.
+        daemon
+            .action(ActionRequest::UpdateProject {
+                id: 2,
+                project: project_id.clone(),
+                name: "Research A".into(),
+                path: Some(dir_a.to_string_lossy().into_owned()),
+            })
+            .unwrap();
+        let cat = catalog(&core).unwrap();
+        let entry = cat.projects.iter().find(|p| p.id == project_id).unwrap();
+        assert_eq!(entry.name, "Research A");
+        assert_eq!(
+            entry.path.as_deref(),
+            Some(dir_a.to_string_lossy().as_ref())
+        );
+
+        daemon
+            .action(ActionRequest::UpdateProject {
+                id: 3,
+                project: project_id.clone(),
+                name: "Research B".into(),
+                path: Some(dir_b.to_string_lossy().into_owned()),
+            })
+            .unwrap();
+        daemon
+            .action(ActionRequest::UpdateProject {
+                id: 4,
+                project: project_id.clone(),
+                name: "Research Clear".into(),
+                path: None,
+            })
+            .unwrap();
+        let cat = catalog(&core).unwrap();
+        let entry = cat.projects.iter().find(|p| p.id == project_id).unwrap();
+        assert_eq!(entry.name, "Research Clear");
+        assert_eq!(entry.path, None);
+
+        // Seed a running chat inside the project and delete with keepMembers = true.
+        let tab_id = {
+            let conn = core.db.get().unwrap();
+            let pnode = repo::node::ensure_project_node(&conn, &project_id).unwrap();
+            conn.execute(
+                "INSERT INTO sessions (id, status, project_id) VALUES ('chat-1', 'running', ?1)",
+                [&project_id],
+            )
+            .unwrap();
+            repo::node::create_tab(
+                &conn,
+                Some(&pnode.id),
+                "Running chat",
+                0,
+                r#"{"preset":"single","slots":["chat-1"],"sizes":{}}"#,
+            )
+            .unwrap()
+            .id
+        };
+
+        let deleted = daemon
+            .action(ActionRequest::DeleteProject {
+                id: 5,
+                project: project_id.clone(),
+                force: false,
+                keep_members: true,
+            })
+            .unwrap();
+        assert_eq!(deleted["archivedSessions"], json!([]));
+        assert_eq!(deleted["archivedMissions"], json!([]));
+
+        let conn = core.db.get().unwrap();
+        assert!(repo::project::get(&conn, &project_id).unwrap().is_none());
+        let tab = repo::node::get(&conn, &tab_id).unwrap().unwrap();
+        assert_eq!(tab.parent_id, None);
+        let session = repo::session::get_row(&conn, "chat-1").unwrap().unwrap();
+        assert_eq!(session.project_id, None);
+        assert_eq!(session.status, crate::model::SessionStatus::Running);
+        assert!(session.archived_at.is_none());
     }
 }

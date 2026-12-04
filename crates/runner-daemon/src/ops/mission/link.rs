@@ -206,7 +206,8 @@ mod tests {
         let core = test_core_in(dir.path().to_path_buf());
         let project = {
             let conn = core.db.get().unwrap();
-            let project = repo::project::create(&conn, "Project", "/tmp/link-project").unwrap();
+            let project =
+                repo::project::create(&conn, "Project", Some("/tmp/link-project")).unwrap();
             repo::node::ensure_project_node(&conn, &project.id).unwrap();
             project.id
         };
@@ -472,7 +473,7 @@ mod tests {
         let f = fixture();
         let other = {
             let conn = f.core.db.get().unwrap();
-            repo::project::create(&conn, "Other", "/tmp/link-other")
+            repo::project::create(&conn, "Other", Some("/tmp/link-other"))
                 .unwrap()
                 .id
         };

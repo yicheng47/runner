@@ -69,6 +69,7 @@ pub(super) fn output_view(command: &Command) -> output::View {
             ProjectCommand::List => View::ProjectList,
             ProjectCommand::Show { .. }
             | ProjectCommand::Create { .. }
+            | ProjectCommand::Update { .. }
             | ProjectCommand::Rename { .. } => View::Project,
             ProjectCommand::Delete { .. } => View::Confirmation("Deleted project"),
         },
@@ -230,6 +231,33 @@ pub(super) async fn resolve_mission(
 pub(super) struct Resolved {
     pub(super) id: String,
     pub(super) name: String,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ResolvedProject {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) cwd: Option<String>,
+}
+
+pub(super) async fn resolve_project(
+    client: &impl Caller,
+    target: &str,
+) -> Result<ResolvedProject, CliError> {
+    let rows = list(client, "project_list", json!({})).await?;
+    let resolved = resolve_named_rows(&rows, "project", target)?;
+    let cwd = rows
+        .iter()
+        .find(|row| field(row, "id") == Some(resolved.id.as_str()))
+        .and_then(|row| field(row, "cwd"))
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned);
+    Ok(ResolvedProject {
+        id: resolved.id,
+        name: resolved.name,
+        cwd,
+    })
 }
 
 pub(super) async fn resolve_named(
