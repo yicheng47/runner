@@ -784,6 +784,7 @@ fn launch_switches_cover_chat_resume_mission_and_role_permissions() {
                     }
                     let mut spec = SpawnSpec {
                         session_id: "launch-options".into(),
+                        cwd: Some(root.path().to_path_buf()),
                         command: role.command.clone(),
                         args: role.args.clone(),
                         mission,
@@ -827,7 +828,10 @@ fn launch_switches_cover_chat_resume_mission_and_role_permissions() {
                 if mission
                     || !matches!(
                         runtime,
-                        Runtime::Codex | Runtime::ClaudeCode | Runtime::Antigravity
+                        Runtime::Codex
+                            | Runtime::ClaudeCode
+                            | Runtime::Antigravity
+                            | Runtime::Devin
                     )
                 {
                     assert_eq!(baseline.args, bypass.args, "{runtime} mission={mission}");
@@ -927,7 +931,12 @@ fn launch_switches_cover_chat_resume_mission_and_role_permissions() {
             }
         }
     }
-    for runtime in [Runtime::Codex, Runtime::ClaudeCode, Runtime::Antigravity] {
+    for runtime in [
+        Runtime::Codex,
+        Runtime::ClaudeCode,
+        Runtime::Antigravity,
+        Runtime::Devin,
+    ] {
         let adapter = crate::runtimes::adapter(runtime);
         for mode in adapter
             .permissions()
@@ -1122,7 +1131,7 @@ fn claude_account_metadata_records_effective_chat_bypass() {
 #[test]
 fn chat_bypass_switch_applies_to_roles_with_stored_permission_modes() {
     use runner_core::protocol::runtime::RuntimeLaunchOption;
-    for runtime in [Runtime::Codex, Runtime::ClaudeCode] {
+    for runtime in [Runtime::Codex, Runtime::ClaudeCode, Runtime::Devin] {
         for mode in [
             router::runtime::PermissionMode::Auto,
             router::runtime::PermissionMode::Bypass,

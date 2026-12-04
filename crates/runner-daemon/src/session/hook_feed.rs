@@ -147,7 +147,8 @@ mod tests {
                             | Runtime::Copilot
                             | Runtime::Pi
                             | Runtime::OpenCode
-                    ) || (matches!(runtime, Runtime::Cursor | Runtime::Grok) && !windows),
+                    ) || (matches!(runtime, Runtime::Cursor | Runtime::Grok | Runtime::Devin)
+                        && !windows),
                     "{runtime:?} windows={windows}"
                 );
             }

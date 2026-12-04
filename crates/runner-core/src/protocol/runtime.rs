@@ -39,7 +39,7 @@ impl RuntimeLaunchOption {
         match self {
             Self::Bypass => matches!(
                 runtime,
-                Runtime::Codex | Runtime::ClaudeCode | Runtime::Antigravity
+                Runtime::Codex | Runtime::ClaudeCode | Runtime::Antigravity | Runtime::Devin
             ),
             Self::RemotePluginCatalog | Self::TuiWorkspace => runtime == Runtime::Codex,
             Self::StatusHooks => runtime == Runtime::Copilot,
@@ -81,6 +81,7 @@ pub enum RuntimeCommandNote {
     CodexBypass,
     ClaudeBypass,
     AntigravityBypass,
+    DevinBypass,
     CatalogOff,
     TuiWorkspaceOff,
     CustomFlags,

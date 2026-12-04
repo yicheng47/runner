@@ -2,7 +2,7 @@ use super::*;
 use crate::runtimes::test_support::*;
 
 #[test]
-fn opencode_optional_extensions_keep_existing_agents_on_baseline() {
+fn optional_extensions_keep_agents_without_them_on_baseline() {
     let directory = tempfile::tempdir().unwrap();
     let env = std::collections::BTreeMap::from([
         ("XDG_DATA_HOME".into(), "alternate-data".into()),
@@ -11,7 +11,7 @@ fn opencode_optional_extensions_keep_existing_agents_on_baseline() {
     ]);
     for runtime in Runtime::ALL
         .into_iter()
-        .filter(|runtime| *runtime != Runtime::OpenCode)
+        .filter(|runtime| !matches!(runtime, Runtime::OpenCode | Runtime::Devin))
     {
         let adapter = adapter(runtime);
         assert!(adapter.mcp_json_parser().is_none(), "{runtime:?}");
@@ -55,6 +55,25 @@ fn opencode_optional_extensions_keep_existing_agents_on_baseline() {
             );
         }
     }
+}
+
+#[test]
+fn devin_skill_roots_follow_platform_config_and_the_shared_agents_root() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config");
+    #[cfg(windows)]
+    let config_var = "APPDATA";
+    #[cfg(not(windows))]
+    let config_var = "XDG_CONFIG_HOME";
+    let env =
+        std::collections::BTreeMap::from([(config_var.to_string(), config.display().to_string())]);
+    assert_eq!(
+        adapter(Runtime::Devin).skill_roots_with_env(directory.path(), None, &env),
+        Some(vec![
+            config.join("devin/skills"),
+            directory.path().join(".agents/skills"),
+        ])
+    );
 }
 
 #[test]
@@ -235,6 +254,10 @@ fn mission_permission_args_per_runtime() {
         mission_permission_args(Runtime::Antigravity.key()),
         vec!["--dangerously-skip-permissions"],
     );
+    assert_eq!(
+        mission_permission_args(Runtime::Devin.key()),
+        vec!["--permission-mode", "bypass"],
+    );
     assert!(mission_permission_args(Runtime::Shell.key()).is_empty());
     assert!(mission_permission_args("unknown").is_empty());
     // The role-level Codex Bypass mapping is untouched.
@@ -289,6 +312,7 @@ fn first_turn_rides_trailing_argv_on_fresh_spawn_for_supported_runtimes() {
         "copilot",
         "pi",
         "antigravity",
+        "devin",
     ] {
         let body = "You are the architect. Goal: ship 0007.";
         let args = trailing_runtime_args(
@@ -320,6 +344,7 @@ fn first_turn_suppressed_on_resume_for_supported_runtimes() {
         "copilot",
         "pi",
         "antigravity",
+        "devin",
     ] {
         let body = "You are the architect. Goal: ship 0007.";
         let args = trailing_runtime_args(

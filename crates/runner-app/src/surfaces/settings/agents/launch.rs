@@ -19,6 +19,11 @@ fn switch_copy(
             "ui.launch_antigravity_bypass_description",
             "On: --dangerously-skip-permissions",
         )),
+        RuntimeLaunchOption::Bypass if runtime == Runtime::Devin => Some((
+            "ui.launch_devin_bypass",
+            "ui.launch_devin_bypass_description",
+            "On: --permission-mode bypass",
+        )),
         RuntimeLaunchOption::Bypass => Some((
             "ui.launch_claude_bypass",
             "ui.launch_claude_bypass_description",
@@ -488,6 +493,7 @@ pub(super) fn preview_note(note: &RuntimeCommandNote) -> SharedString {
         Note::CodexBypass => "ui.launch_codex_bypass",
         Note::ClaudeBypass => "ui.launch_claude_bypass",
         Note::AntigravityBypass => "ui.launch_antigravity_bypass",
+        Note::DevinBypass => "ui.launch_devin_bypass",
         Note::CatalogOff => "ui.launch_catalog_off",
         Note::TuiWorkspaceOff => "ui.launch_tui_workspace_off",
         Note::CustomFlags => "ui.launch_custom_flags_note",

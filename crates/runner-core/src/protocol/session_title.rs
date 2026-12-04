@@ -176,6 +176,8 @@ fn decoration(text: &str, cwd: Option<&str>) -> bool {
             | "trae cli"
             | "trae cli 2.0"
             | "traecli"
+            | "devin"
+            | "devin cli"
             | "pi"
             | "π"
             | "new chat"
@@ -497,6 +499,17 @@ mod tests {
             assert_eq!(
                 osc_provider_title(raw, Runtime::Trae, cwd).as_deref(),
                 Some(expected),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn devin_brand_titles_carry_no_topic() {
+        for raw in ["devin", "Devin CLI", "⠋ Devin"] {
+            assert_eq!(
+                osc_provider_title(raw, Runtime::Devin, Some("/repos/runner")),
+                None,
                 "{raw}"
             );
         }

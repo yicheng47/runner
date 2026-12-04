@@ -685,5 +685,26 @@
         "description": "Use the agent's own default effort; no flag passed."
       }
     ]
+  },
+  {
+    "min_version": "3000.13.4",
+    "name": "devin",
+    "display_name": "Devin CLI",
+    "command": "devin",
+    "native_fork": false,
+    "description": "Cognition Devin CLI",
+    "install_url": "https://docs.devin.ai/cli",
+    "default_enabled": true,
+    "available": false,
+    "default_model": null,
+    "default_effort": null,
+    "models": [
+      {
+        "value": "",
+        "label": "default",
+        "description": "Use the agent's own default model."
+      }
+    ],
+    "efforts": []
   }
 ]
