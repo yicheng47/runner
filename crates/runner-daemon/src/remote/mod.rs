@@ -24,6 +24,468 @@ use tokio_tungstenite::tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 
+pub(in crate::remote) const SLEEPING_ERROR: &str =
+    "Remote access is suspended while this computer is sleeping.";
+
+#[cfg(test)]
+pub(in crate::remote) struct TestGate {
+    entered_tx: watch::Sender<bool>,
+    release_tx: watch::Sender<bool>,
+}
+
+#[cfg(test)]
+impl TestGate {
+    pub(in crate::remote) fn new() -> Arc<Self> {
+        let (entered_tx, _) = watch::channel(false);
+        let (release_tx, _) = watch::channel(false);
+        Arc::new(Self {
+            entered_tx,
+            release_tx,
+        })
+    }
+
+    pub(in crate::remote) async fn wait(&self) {
+        self.entered_tx.send_replace(true);
+        let mut rx = self.release_tx.subscribe();
+        let _ = rx.wait_for(|&released| released).await;
+    }
+
+    pub(in crate::remote) async fn entered(&self) {
+        let mut rx = self.entered_tx.subscribe();
+        let _ = rx.wait_for(|&entered| entered).await;
+    }
+
+    pub(in crate::remote) fn release(&self) {
+        self.release_tx.send_replace(true);
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+struct TestHooks {
+    save_trust_gate: Arc<std::sync::Mutex<Option<Arc<TestGate>>>>,
+    hello_gate: Arc<std::sync::Mutex<Option<Arc<TestGate>>>>,
+    post_hello_before_install_gate: Arc<std::sync::Mutex<Option<Arc<TestGate>>>>,
+    pre_step_reconcile_gate: Arc<std::sync::Mutex<Option<Arc<TestGate>>>>,
+    delete_gate: Arc<std::sync::Mutex<Option<Arc<TestGate>>>>,
+    store_gate: Arc<std::sync::Mutex<Option<Arc<TestGate>>>>,
+    identity_save_gate: Arc<std::sync::Mutex<Option<Arc<TestGate>>>>,
+    poll_gate: Arc<std::sync::Mutex<Option<Arc<TestGate>>>>,
+    retry_before_release_wait_gate: Arc<std::sync::Mutex<Option<Arc<TestGate>>>>,
+    wake_refresh_gate: Arc<std::sync::Mutex<Option<Arc<TestGate>>>>,
+    preparation_gate: Arc<std::sync::Mutex<Option<Arc<TestGate>>>>,
+    last_host_sleep_outcome: Arc<std::sync::Mutex<Option<Option<liveness::CloseOutcome>>>>,
+}
+
+#[cfg(test)]
+impl TestHooks {
+    fn take(slot: &std::sync::Mutex<Option<Arc<TestGate>>>) -> Option<Arc<TestGate>> {
+        slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+pub(in crate::remote) struct CloseRequest {
+    pub(in crate::remote) frame: CloseFrame,
+    pub(in crate::remote) deadline: tokio::time::Instant,
+    pub(in crate::remote) sleep_gen: Option<u64>,
+    pub(in crate::remote) on_done: Option<Box<dyn FnOnce(liveness::CloseOutcome) + Send>>,
+}
+
+pub(in crate::remote) struct DoneGuard {
+    done_tx: watch::Sender<Option<liveness::CloseOutcome>>,
+}
+
+impl DoneGuard {
+    pub(in crate::remote) fn new(done_tx: watch::Sender<Option<liveness::CloseOutcome>>) -> Self {
+        Self { done_tx }
+    }
+
+    pub(in crate::remote) fn finish(&self, outcome: liveness::CloseOutcome) {
+        self.done_tx.send_if_modified(|slot| {
+            if slot.is_none() {
+                *slot = Some(outcome);
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        self.finish(liveness::CloseOutcome::AlreadyClosed);
+    }
+}
+
+struct WriterCloseInner {
+    close_tx: std::sync::Mutex<Option<oneshot::Sender<CloseRequest>>>,
+    sleep_gen: std::sync::atomic::AtomicU64,
+    abort: tokio::task::AbortHandle,
+    done_tx: watch::Sender<Option<liveness::CloseOutcome>>,
+}
+
+#[derive(Clone)]
+pub(in crate::remote) struct WriterCloseHandle {
+    inner: Arc<WriterCloseInner>,
+}
+
+impl WriterCloseHandle {
+    pub(in crate::remote) fn new(
+        close_tx: oneshot::Sender<CloseRequest>,
+        abort: tokio::task::AbortHandle,
+        done_tx: watch::Sender<Option<liveness::CloseOutcome>>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(WriterCloseInner {
+                close_tx: std::sync::Mutex::new(Some(close_tx)),
+                sleep_gen: std::sync::atomic::AtomicU64::new(0),
+                abort,
+                done_tx,
+            }),
+        }
+    }
+
+    pub(in crate::remote) fn sleep_gen(&self) -> u64 {
+        self.inner
+            .sleep_gen
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(in crate::remote) fn is_sleep_closed(&self) -> bool {
+        self.sleep_gen() > 0
+    }
+
+    pub(in crate::remote) fn outcome(&self) -> Option<liveness::CloseOutcome> {
+        *self.inner.done_tx.borrow()
+    }
+
+    pub(in crate::remote) fn trigger_close(
+        &self,
+        sleep_gen: Option<u64>,
+        code: CloseCode,
+        deadline: tokio::time::Instant,
+        on_done: Option<Box<dyn FnOnce(liveness::CloseOutcome) + Send>>,
+    ) {
+        if let Some(g) = sleep_gen {
+            self.inner
+                .sleep_gen
+                .fetch_max(g, std::sync::atomic::Ordering::AcqRel);
+        }
+        let tx = self
+            .inner
+            .close_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(tx) = tx {
+            let req = CloseRequest {
+                frame: CloseFrame {
+                    code,
+                    reason: "".into(),
+                },
+                deadline,
+                sleep_gen,
+                on_done,
+            };
+            if let Err(req) = tx.send(req) {
+                let outcome = self
+                    .inner
+                    .done_tx
+                    .borrow()
+                    .unwrap_or(liveness::CloseOutcome::AlreadyClosed);
+                self.inner.done_tx.send_if_modified(|slot| {
+                    if slot.is_none() {
+                        *slot = Some(outcome);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if let Some(on_done) = req.on_done {
+                    on_done(outcome);
+                }
+            }
+        } else if let Some(on_done) = on_done {
+            if let Some(outcome) = *self.inner.done_tx.borrow() {
+                on_done(outcome);
+            }
+        }
+    }
+
+    pub(in crate::remote) fn abort_timeout(&self) -> liveness::CloseOutcome {
+        let mut outcome = liveness::CloseOutcome::TimedOut;
+        self.inner.done_tx.send_if_modified(|slot| {
+            if let Some(existing) = *slot {
+                outcome = existing;
+                false
+            } else {
+                *slot = Some(liveness::CloseOutcome::TimedOut);
+                true
+            }
+        });
+        if outcome == liveness::CloseOutcome::TimedOut {
+            self.inner.abort.abort();
+        }
+        outcome
+    }
+
+    pub(in crate::remote) async fn wait_done(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> liveness::CloseOutcome {
+        let mut rx = self.inner.done_tx.subscribe();
+        if let Some(outcome) = *rx.borrow_and_update() {
+            return outcome;
+        }
+        match tokio::time::timeout_at(deadline, rx.wait_for(|v| v.is_some())).await {
+            Ok(Ok(guard)) => guard.unwrap_or(liveness::CloseOutcome::AlreadyClosed),
+            Ok(Err(_)) => liveness::CloseOutcome::AlreadyClosed,
+            Err(_) => self.abort_timeout(),
+        }
+    }
+}
+
+struct HostGateState {
+    active_close: Option<WriterCloseHandle>,
+    sleep_requested: Option<(u64, tokio::time::Instant)>,
+    dialing: bool,
+    last_sleep_outcome: Option<(u64, Option<liveness::CloseOutcome>)>,
+}
+
+struct HostSleepGate {
+    state: std::sync::Mutex<HostGateState>,
+    parked_tx: watch::Sender<u64>,
+}
+
+struct HostSleepSnapshot {
+    active_close: Option<WriterCloseHandle>,
+    dialing: bool,
+    parked_rx: watch::Receiver<u64>,
+}
+
+struct DialGuard<'a> {
+    gate: &'a HostSleepGate,
+    disarmed: bool,
+}
+
+impl<'a> DialGuard<'a> {
+    fn finish_install(
+        mut self,
+        admitted_sleep_gen: u64,
+        handle: WriterCloseHandle,
+        power_rx: &watch::Receiver<liveness::PowerSnapshot>,
+        wake_released_rx: &watch::Receiver<u64>,
+    ) -> Result<(), (Self, u64, tokio::time::Instant)> {
+        let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((req_gen, deadline)) = state
+            .sleep_requested
+            .filter(|(req_gen, _)| *req_gen > admitted_sleep_gen)
+        {
+            state.active_close = Some(handle);
+            drop(state);
+            return Err((self, req_gen, deadline));
+        }
+        let snap = *power_rx.borrow();
+        if snap.sleeping
+            || snap.last_sleep_gen > admitted_sleep_gen
+            || *wake_released_rx.borrow() < snap.generation
+        {
+            state.active_close = Some(handle);
+            drop(state);
+            return Err((self, snap.last_sleep_gen, snap.close_deadline()));
+        }
+        state.dialing = false;
+        state.active_close = Some(handle);
+        self.disarmed = true;
+        Ok(())
+    }
+
+    fn finish_park(
+        mut self,
+        completed_sleep_gen: Option<u64>,
+        park_gen: u64,
+        outcome: Option<liveness::CloseOutcome>,
+        clear_active: bool,
+    ) {
+        self.disarmed = true;
+        {
+            let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            if clear_active {
+                state.active_close = None;
+                if let Some(g) = completed_sleep_gen {
+                    if state
+                        .sleep_requested
+                        .is_some_and(|(req_gen, _)| req_gen <= g)
+                    {
+                        state.sleep_requested = None;
+                    }
+                }
+            }
+            state.dialing = false;
+            if outcome.is_some()
+                || state
+                    .last_sleep_outcome
+                    .is_none_or(|(prev_gen, _)| park_gen > prev_gen)
+            {
+                state.last_sleep_outcome = Some((park_gen, outcome));
+            }
+        }
+        self.gate.mark_parked(park_gen);
+    }
+}
+
+impl Drop for DialGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.dialing = false;
+        }
+    }
+}
+
+impl HostSleepGate {
+    fn new() -> Arc<Self> {
+        let (parked_tx, _) = watch::channel(0u64);
+        Arc::new(Self {
+            state: std::sync::Mutex::new(HostGateState {
+                active_close: None,
+                sleep_requested: None,
+                dialing: false,
+                last_sleep_outcome: None,
+            }),
+            parked_tx,
+        })
+    }
+
+    fn try_begin_dial(
+        &self,
+        power_rx: &watch::Receiver<liveness::PowerSnapshot>,
+        wake_released_rx: &watch::Receiver<u64>,
+        applied_sleep_gen: u64,
+    ) -> Option<(DialGuard<'_>, u64, u64)> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let snap = *power_rx.borrow();
+        if snap.sleeping
+            || snap.last_sleep_gen > applied_sleep_gen
+            || *wake_released_rx.borrow() < snap.generation
+        {
+            return None;
+        }
+        state.dialing = true;
+        Some((
+            DialGuard {
+                gate: self,
+                disarmed: false,
+            },
+            snap.generation,
+            snap.last_sleep_gen,
+        ))
+    }
+
+    #[cfg(test)]
+    fn install_active_for_test(&self, handle: WriterCloseHandle) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active_close = Some(handle);
+    }
+
+    fn clear_active(
+        &self,
+        completed_sleep_gen: Option<u64>,
+        outcome: Option<liveness::CloseOutcome>,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active_close = None;
+        if let Some(g) = completed_sleep_gen {
+            if state
+                .sleep_requested
+                .is_some_and(|(req_gen, _)| req_gen <= g)
+            {
+                state.sleep_requested = None;
+            }
+            if let Some(close_outcome) = outcome {
+                if state.last_sleep_outcome.is_none_or(|(prev_gen, prev)| {
+                    g > prev_gen || (g == prev_gen && prev.is_none())
+                }) {
+                    state.last_sleep_outcome = Some((g, Some(close_outcome)));
+                }
+            }
+        }
+    }
+
+    fn mark_parked(&self, generation: u64) {
+        self.parked_tx.send_if_modified(|parked| {
+            if generation > *parked {
+                *parked = generation;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn begin_sleep(&self, generation: u64, deadline: tokio::time::Instant) -> HostSleepSnapshot {
+        let (active_close, dialing) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.sleep_requested = Some((generation, deadline));
+            (state.active_close.clone(), state.dialing)
+        };
+        if let Some(handle) = &active_close {
+            handle.trigger_close(Some(generation), CloseCode::Away, deadline, None);
+        }
+        HostSleepSnapshot {
+            active_close,
+            dialing,
+            parked_rx: self.parked_tx.subscribe(),
+        }
+    }
+
+    async fn wait_parked(
+        &self,
+        mut snapshot: HostSleepSnapshot,
+        generation: u64,
+        deadline: tokio::time::Instant,
+    ) -> Option<liveness::CloseOutcome> {
+        let mut outcome = None;
+        if let Some(handle) = snapshot.active_close {
+            let close_outcome = handle.wait_done(deadline).await;
+            if close_outcome == liveness::CloseOutcome::TimedOut {
+                log::warn!("remote: host relay close timed out on sleep (gen={generation})");
+            }
+            outcome = Some(close_outcome);
+        }
+        if snapshot.dialing {
+            let timed_out = tokio::time::timeout_at(
+                deadline,
+                snapshot.parked_rx.wait_for(|&parked| parked >= generation),
+            )
+            .await
+            .is_err();
+            if timed_out {
+                let late_handle = {
+                    let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.active_close.clone()
+                };
+                if let Some(handle) = late_handle {
+                    outcome = Some(handle.abort_timeout());
+                } else if outcome.is_none() {
+                    outcome = Some(liveness::CloseOutcome::TimedOut);
+                }
+                log::warn!("remote: host dial park timed out on sleep (gen={generation})");
+            }
+        }
+        if outcome.is_none() {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((gen_recorded, recorded_outcome)) = state.last_sleep_outcome {
+                if gen_recorded >= generation {
+                    outcome = recorded_outcome;
+                }
+            }
+        }
+        outcome
+    }
+}
+
 struct Envelope {
     command: Command,
     reply: oneshot::Sender<Result<Reply, String>>,
@@ -33,6 +495,11 @@ struct Inbox {
     watcher: Mutex<liveness::Watcher>,
     trust_writes: std::sync::OnceLock<Arc<channels::TrustWrites>>,
     companion: Arc<std::sync::OnceLock<Arc<dyn crate::companion::core::Core>>>,
+    signal: Arc<liveness::Signal>,
+    host_gate: Arc<HostSleepGate>,
+    wake_released_rx: watch::Receiver<u64>,
+    #[cfg(test)]
+    hooks: TestHooks,
 }
 pub enum Reply {
     Status(Box<RemoteStatus>),
@@ -51,9 +518,15 @@ pub struct RemoteHandle {
     #[cfg(test)]
     restarts: watch::Receiver<u32>,
     #[cfg(test)]
-    signal: Arc<liveness::Trigger>,
+    signal: Arc<liveness::Signal>,
+    #[cfg(test)]
+    wake_released: watch::Receiver<u64>,
     #[cfg(test)]
     http: transport::HttpClient,
+    #[cfg(test)]
+    hooks: TestHooks,
+    #[cfg(test)]
+    host_gate: Arc<HostSleepGate>,
 }
 impl Default for RemoteHandle {
     fn default() -> Self {
@@ -73,7 +546,13 @@ impl Default for RemoteHandle {
             #[cfg(test)]
             signal: Default::default(),
             #[cfg(test)]
+            wake_released: watch::channel(0).1,
+            #[cfg(test)]
             http: transport::HttpClient::new(),
+            #[cfg(test)]
+            hooks: TestHooks::default(),
+            #[cfg(test)]
+            host_gate: HostSleepGate::new(),
         }
     }
 }
@@ -321,7 +800,39 @@ fn spawn_with_http(
     clock: Clock,
     http: transport::HttpClient,
 ) -> RemoteHandle {
+    spawn_with_signal(
+        root,
+        store,
+        events,
+        clock,
+        http,
+        Arc::new(liveness::Signal::default()),
+        #[cfg(test)]
+        TestHooks::default(),
+    )
+}
+
+fn spawn_with_signal(
+    root: PathBuf,
+    store: Arc<dyn SecretStore>,
+    events: crate::events::EventChannel,
+    clock: Clock,
+    http: transport::HttpClient,
+    signal: Arc<liveness::Signal>,
+    #[cfg(test)] hooks: TestHooks,
+) -> RemoteHandle {
     let (tx, rx) = mpsc::channel(16);
+    // Register the OS/liveness watcher before reading the initial power snapshot or exposing the
+    // shared HTTP client so startup-in-DarkWake and early proxy/power signals are never lost.
+    let watcher = liveness::Watcher::new_with_signal(signal.clone(), clock.native_watch());
+    let mut coord_power_rx = signal.subscribe_power();
+    let initial_power = *coord_power_rx.borrow_and_update();
+    let initial_released = if initial_power.sleeping {
+        0
+    } else {
+        initial_power.generation
+    };
+    let (wake_released_tx, wake_released_rx) = watch::channel(initial_released);
     let initial_status = Saved::load(&root)
         .ok()
         .flatten()
@@ -330,6 +841,11 @@ fn spawn_with_http(
                 remote::RemoteState::Stopped { reason }
             } else if saved.paused {
                 remote::RemoteState::Paused
+            } else if initial_power.sleeping {
+                remote::RemoteState::Reconnecting {
+                    attempt: 0,
+                    next_retry_at: clock.now(),
+                }
             } else {
                 remote::RemoteState::Connecting { attempt: 0 }
             },
@@ -348,15 +864,17 @@ fn spawn_with_http(
         trust: trust_tx,
     };
     let companion = Arc::new(std::sync::OnceLock::new());
-    let signal = Arc::new(liveness::Trigger::default());
-    // Register the OS/liveness watcher before exposing or using the shared HTTP client so proxy
-    // changes arriving during restore or the initial upgrade are never lost.
-    let watcher = liveness::Watcher::new_with_trigger(signal.clone(), clock.native_watch());
+    let host_gate = HostSleepGate::new();
     let rx = Arc::new(Inbox {
         companion: companion.clone(),
         commands: Mutex::new(rx),
         watcher: Mutex::new(watcher),
         trust_writes: std::sync::OnceLock::new(),
+        signal: signal.clone(),
+        host_gate: host_gate.clone(),
+        wake_released_rx: wake_released_rx.clone(),
+        #[cfg(test)]
+        hooks: hooks.clone(),
     });
     let cancel = CancellationToken::new();
     let stop = cancel.clone();
@@ -368,6 +886,40 @@ fn spawn_with_http(
     let client_events = events.clone();
     let worker_http = http.clone();
     let client_http = http.clone();
+    let client = client::Client::new(
+        client_root,
+        client_store,
+        status.clone(),
+        client_events,
+        cancel.clone(),
+        client_http,
+        signal.subscribe_power(),
+        wake_released_rx.clone(),
+        clock.clone(),
+    );
+    let coord_signal = signal.clone();
+    let coord_http = http.clone();
+    let coord_host_gate = host_gate.clone();
+    let coord_client = client.clone();
+    let coord_cancel = cancel.clone();
+    #[cfg(test)]
+    let coord_hooks = hooks.clone();
+    tokio::spawn(async move {
+        power_coordinator(
+            coord_signal,
+            coord_power_rx,
+            initial_power,
+            wake_released_tx,
+            coord_http,
+            coord_host_gate,
+            coord_client,
+            coord_cancel,
+            #[cfg(test)]
+            coord_hooks,
+        )
+        .await;
+    });
+    let supervisor_signal = signal.clone();
     tokio::spawn(async move {
         let mut attempt = 0;
         loop {
@@ -396,7 +948,9 @@ fn spawn_with_http(
             log::error!(
                 "remote task ended unexpectedly: {error}; restarting independently of sessions"
             );
-            worker_http.refresh();
+            if !supervisor_signal.is_sleeping() {
+                worker_http.refresh();
+            }
             let mut status = status_tx.status.borrow().clone();
             status.last_error = Some(error.clone());
             status_tx.status.send_replace(status.clone());
@@ -426,14 +980,6 @@ fn spawn_with_http(
         drop(rx);
         stopped_tx.send_replace(true);
     });
-    let client = client::Client::new(
-        client_root,
-        client_store,
-        status.clone(),
-        client_events,
-        cancel.clone(),
-        client_http,
-    );
     RemoteHandle {
         client: Some(client),
         companion,
@@ -447,7 +993,115 @@ fn spawn_with_http(
         #[cfg(test)]
         signal,
         #[cfg(test)]
+        wake_released: wake_released_rx,
+        #[cfg(test)]
         http,
+        #[cfg(test)]
+        hooks,
+        #[cfg(test)]
+        host_gate,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn power_coordinator(
+    signal: Arc<liveness::Signal>,
+    mut power_rx: watch::Receiver<liveness::PowerSnapshot>,
+    initial: liveness::PowerSnapshot,
+    wake_released_tx: watch::Sender<u64>,
+    http: transport::HttpClient,
+    host_gate: Arc<HostSleepGate>,
+    client: client::Client,
+    cancel: CancellationToken,
+    #[cfg(test)] hooks: TestHooks,
+) {
+    let mut last_processed_gen = initial.generation;
+    if initial.sleeping {
+        handle_coordinator_sleep(
+            initial,
+            &signal,
+            &host_gate,
+            &client,
+            #[cfg(test)]
+            &hooks,
+        )
+        .await;
+    }
+    loop {
+        let snap = *power_rx.borrow_and_update();
+        if snap.generation <= last_processed_gen {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                changed = power_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        last_processed_gen = snap.generation;
+        if snap.sleeping {
+            handle_coordinator_sleep(
+                snap,
+                &signal,
+                &host_gate,
+                &client,
+                #[cfg(test)]
+                &hooks,
+            )
+            .await;
+        } else {
+            signal.drop_ack_before(snap.generation);
+            http.refresh();
+            #[cfg(test)]
+            if let Some(gate) = TestHooks::take(&hooks.wake_refresh_gate) {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = gate.wait() => {}
+                }
+            }
+            let current = *power_rx.borrow();
+            if !current.sleeping && current.generation == snap.generation {
+                wake_released_tx.send_if_modified(|released| {
+                    if snap.generation > *released {
+                        *released = snap.generation;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+        }
+    }
+}
+
+async fn handle_coordinator_sleep(
+    snap: liveness::PowerSnapshot,
+    signal: &liveness::Signal,
+    host_gate: &HostSleepGate,
+    client: &client::Client,
+    #[cfg(test)] hooks: &TestHooks,
+) {
+    let deadline = snap.close_deadline();
+    let host_snap = host_gate.begin_sleep(snap.generation, deadline);
+    let client_snap = client.begin_sleep(snap.generation, deadline);
+    let (host_outcome, client_summary) = tokio::join!(
+        host_gate.wait_parked(host_snap, snap.generation, deadline),
+        client.wait_parked(client_snap, snap.generation, deadline),
+    );
+    #[cfg(test)]
+    {
+        *hooks.last_host_sleep_outcome.lock().unwrap() = Some(host_outcome);
+    }
+    log::info!(
+        "remote: sleep close completed (gen={}, host={host_outcome:?}, clients_sent={}, clients_timed_out={})",
+        snap.generation,
+        client_summary.sent,
+        client_summary.timed_out,
+    );
+    if let Some(ack) = signal.take_sleep_ack(snap.generation) {
+        ack.complete();
     }
 }
 
@@ -491,6 +1145,11 @@ async fn apply_input(
     Ok(effects)
 }
 
+enum PerformOutcome {
+    Done(RemoteLogout),
+    PowerChanged,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run(
     root: PathBuf,
@@ -505,6 +1164,16 @@ async fn run(
     let startup_error = status_tx.status.borrow().last_error.clone();
     let mut rx = inbox.commands.lock().await;
     let mut watcher = inbox.watcher.lock().await;
+    let mut power_rx = inbox.signal.subscribe_power();
+    let mut wake_released_rx = inbox.wake_released_rx.clone();
+    let host_gate = inbox.host_gate.clone();
+    #[cfg(test)]
+    if let Some(gate) = TestHooks::take(&inbox.hooks.preparation_gate) {
+        tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            _ = gate.wait() => {}
+        }
+    }
     let prepare_root = root.clone();
     let prepare_store = store.clone();
     let mut preparation = tokio::task::spawn_blocking(move || -> Result<_, &'static str> {
@@ -526,7 +1195,33 @@ async fn run(
             }
         }
     };
-    let (mut machine, initial) = Machine::restore(saved, secrets, clock.now());
+    let mut initial_snap = *power_rx.borrow_and_update();
+    while !initial_snap.sleeping && *wake_released_rx.borrow_and_update() < initial_snap.generation
+    {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(()),
+            changed = power_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                initial_snap = *power_rx.borrow_and_update();
+            }
+            changed = wake_released_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                initial_snap = *power_rx.borrow_and_update();
+            }
+        }
+    }
+    let mut applied_gen = initial_snap.generation;
+    let mut applied_sleep_gen = initial_snap.last_sleep_gen;
+    if initial_snap.sleeping {
+        host_gate.mark_parked(initial_snap.generation);
+    }
+    let (mut machine, initial) =
+        Machine::restore_with_sleep(saved, secrets, clock.now(), initial_snap.sleeping);
     machine.set_identity(identity);
     machine.trust = trust;
     machine.host = remote::HostInfo::current();
@@ -544,6 +1239,13 @@ async fn run(
             &status_tx,
             &clock,
             trust_writes,
+            &host_gate,
+            &mut power_rx,
+            &wake_released_rx,
+            applied_sleep_gen,
+            None,
+            #[cfg(test)]
+            &inbox.hooks,
         );
         tokio::pin!(initialization);
         loop {
@@ -559,10 +1261,16 @@ async fn run(
     };
     match initialized {
         Some(result) => {
-            result?;
+            let _ = result?;
         }
         None => {
-            close(&mut socket).await;
+            close_relay(
+                &mut socket,
+                &host_gate,
+                None,
+                tokio::time::Instant::now() + Duration::from_secs(1),
+            )
+            .await;
             return Ok(());
         }
     }
@@ -576,10 +1284,38 @@ async fn run(
     let mut last_clock: Option<(chrono::DateTime<Utc>, tokio::time::Instant)> = None;
     publish(&machine, &events, &status_tx);
     loop {
-        let watch_clock = matches!(
-            machine.status.state,
-            remote::RemoteState::Connected { .. } | remote::RemoteState::Reconnecting { .. }
-        );
+        if !reconcile_power(
+            &mut machine,
+            &mut socket,
+            &mut channels,
+            &mut applied_gen,
+            &mut applied_sleep_gen,
+            &mut last_clock,
+            &mut power_rx,
+            &mut wake_released_rx,
+            &host_gate,
+            &client,
+            &store,
+            &root,
+            &events,
+            &status_tx,
+            &clock,
+            trust_writes,
+            &cancel,
+            #[cfg(test)]
+            &inbox.hooks,
+        )
+        .await?
+        {
+            return Ok(());
+        }
+        resolve_pending_start(&machine, &mut pending_start);
+        let watch_clock = !machine.sleeping
+            && !power_rx.borrow().sleeping
+            && matches!(
+                machine.status.state,
+                remote::RemoteState::Connected { .. } | remote::RemoteState::Reconnecting { .. }
+            );
         let wait_wall = clock.now();
         let wait_mono = clock.monotonic();
         if watch_clock {
@@ -613,6 +1349,7 @@ async fn run(
         let writer_ready = writer
             .as_ref()
             .is_some_and(|tx| tx.capacity() > CONTROL_HEADROOM);
+        let socket_close_handle = socket.as_ref().map(|s| s.close_handle.clone());
         let (stream, task) = match socket.as_mut() {
             Some(s) => (Some(&mut s.stream), Some(&mut s.task)),
             None => (None, None),
@@ -626,6 +1363,7 @@ async fn run(
         enum Wake {
             Step(Input, Option<oneshot::Sender<Result<Reply, String>>>),
             SocketLost(transport::Failure),
+            PowerChanged,
             Probe,
             Trust(channels::Completion),
             Channel(channels::Event),
@@ -634,6 +1372,13 @@ async fn run(
         }
         let wake = tokio::select! {
             _ = cancel.cancelled() => Wake::Step(Input::Command(Command::Shutdown), None),
+            changed = power_rx.changed() => {
+                if changed.is_err() {
+                    Wake::Closed
+                } else {
+                    Wake::PowerChanged
+                }
+            }
             envelope = rx.recv() => match envelope {
                 Some(e) => Wake::Step(Input::Command(e.command), Some(e.reply)),
                 None => Wake::Closed,
@@ -642,7 +1387,15 @@ async fn run(
             _ = watcher.next() => Wake::Probe,
             _ = clock_tick => Wake::Continue,
             _ = async { match task { Some(task) => { let _ = task.await; }, None => std::future::pending().await } } => {
-                Wake::SocketLost(transport::Failure::network())
+                let snap = *power_rx.borrow();
+                if socket_close_handle.as_ref().is_some_and(|h| h.sleep_gen() > applied_sleep_gen)
+                    || snap.sleeping
+                    || snap.last_sleep_gen > applied_sleep_gen
+                {
+                    Wake::PowerChanged
+                } else {
+                    Wake::SocketLost(transport::Failure::network())
+                }
             },
             _ = async { match &writer { Some(tx) => { let _ = tx.reserve_many(CONTROL_HEADROOM + 1).await; }, None => std::future::pending().await } }, if !writer_ready => Wake::Continue,
             completion = async {
@@ -652,6 +1405,12 @@ async fn run(
                 match &mut channels { Some(routes) => routes.next().await, None => std::future::pending().await }
             }, if writer_ready => Wake::Channel(event),
             frame = read => {
+                let power_interrupted = || {
+                    let snap = *power_rx.borrow();
+                    socket_close_handle.as_ref().is_some_and(|h| h.sleep_gen() > applied_sleep_gen)
+                        || snap.sleeping
+                        || snap.last_sleep_gen > applied_sleep_gen
+                };
                 match frame {
                     Some(Ok(Message::Text(text))) => {
                         let mut failure = None;
@@ -672,18 +1431,29 @@ async fn run(
                             }
                         }
                         match failure {
+                            Some(_) if power_interrupted() => Wake::PowerChanged,
                             Some(failure) => Wake::SocketLost(failure),
                             None => Wake::Step(Input::Text(text.to_string()), None),
                         }
                     },
                     Some(Ok(Message::Close(frame))) => {
                         let code = frame.map(|f| u16::from(f.code)).unwrap_or(1006);
-                        log::info!("remote close: {code}");
-                        let failure = transport::Failure { retry: remote::close_action(code), message: format!("Remote connection closed ({code})."), code: "unknown".into() };
-                        if code == 1006 {
-                            Wake::SocketLost(failure)
+                        let retry = remote::close_action(code);
+                        let authoritative_stop = matches!(retry, remote::Retry::Stop(_));
+                        if !authoritative_stop && power_interrupted() {
+                            Wake::PowerChanged
                         } else {
-                            Wake::Step(Input::Failure(failure), None)
+                            log::info!("remote close: {code}");
+                            let failure = transport::Failure {
+                                retry,
+                                message: format!("Remote connection closed ({code})."),
+                                code: "unknown".into(),
+                            };
+                            if code == 1006 {
+                                Wake::SocketLost(failure)
+                            } else {
+                                Wake::Step(Input::Failure(failure), None)
+                            }
                         }
                     }
                     Some(Ok(Message::Ping(_))) => {
@@ -701,18 +1471,25 @@ async fn run(
                             }
                         }
                         match lost {
+                            Some(_) if power_interrupted() => Wake::PowerChanged,
                             Some(failure) => Wake::SocketLost(failure),
                             None => Wake::Step(Input::Frame, None),
                         }
                     }
                     Some(Ok(_)) => Wake::Step(Input::Frame, None),
-                    _ => Wake::SocketLost(transport::Failure::network()),
+                    _ => {
+                        if power_interrupted() {
+                            Wake::PowerChanged
+                        } else {
+                            Wake::SocketLost(transport::Failure::network())
+                        }
+                    }
                 }
             }
         };
         let after_wall = clock.now();
         let after_mono = clock.monotonic();
-        if watch_clock {
+        if watch_clock && !machine.sleeping && !power_rx.borrow().sleeping {
             if liveness::clock_jumped(wait_wall, after_wall, wait_mono, after_mono, true) {
                 watcher.fire();
             }
@@ -720,15 +1497,24 @@ async fn run(
         }
         let (input, reply) = match wake {
             Wake::Closed => {
-                close(&mut socket).await;
+                close_relay(
+                    &mut socket,
+                    &host_gate,
+                    None,
+                    tokio::time::Instant::now() + Duration::from_secs(1),
+                )
+                .await;
                 return Ok(());
             }
-            Wake::Continue => continue,
+            Wake::Continue | Wake::PowerChanged => continue,
             Wake::SocketLost(failure) => {
                 invalidate_socket(&client, &socket);
                 (Input::Failure(failure), None)
             }
             Wake::Probe => {
+                if machine.sleeping || power_rx.borrow().sleeping {
+                    continue;
+                }
                 log::info!("remote: network or proxy change detected; refreshing HTTP clients");
                 client.refresh();
                 (Input::Probe, None)
@@ -760,6 +1546,15 @@ async fn run(
                 }
                 match output.map(|frame| send_frames(&socket, [frame])) {
                     Some(Err(f)) => {
+                        let snap = *power_rx.borrow();
+                        if socket
+                            .as_ref()
+                            .is_some_and(|s| s.close_handle.sleep_gen() > applied_sleep_gen)
+                            || snap.sleeping
+                            || snap.last_sleep_gen > applied_sleep_gen
+                        {
+                            continue;
+                        }
                         invalidate_socket(&client, &socket);
                         (Input::Failure(f), None)
                     }
@@ -771,7 +1566,16 @@ async fn run(
         let quiet_frame = matches!(&input, Input::Frame);
         #[cfg(test)]
         if let Input::Command(Command::TestSocket(test)) = input {
-            socket = Some(Relay::new(*test.0, None));
+            close_relay(
+                &mut socket,
+                &host_gate,
+                None,
+                tokio::time::Instant::now() + Duration::from_secs(1),
+            )
+            .await;
+            let relay = Relay::new(*test.0, None);
+            host_gate.install_active_for_test(relay.close_handle());
+            socket = Some(relay);
             machine.mark_connected_for_test(clock.now());
             last_clock = None;
             if let Some(reply) = reply {
@@ -780,7 +1584,210 @@ async fn run(
             publish(&machine, &events, &status_tx);
             continue;
         }
+        #[cfg(test)]
+        if matches!(&input, Input::Text(_) | Input::Failure(_)) {
+            if let Some(gate) = TestHooks::take(&inbox.hooks.pre_step_reconcile_gate) {
+                gate.wait().await;
+            }
+        }
+        if matches!(
+            &input,
+            Input::Command(Command::Retry | Command::Start { .. } | Command::Pause(false))
+        ) {
+            inbox.signal.recheck_startup_dark_wake();
+        }
+        let is_command = matches!(&input, Input::Command(_));
+        let is_authoritative_stop = matches!(
+            &input,
+            Input::Failure(f) if matches!(f.retry, remote::Retry::Stop(_))
+        );
+        let is_transport_input =
+            !is_command && !is_authoritative_stop && !matches!(&input, Input::Deadline);
+        if !matches!(&input, Input::Command(Command::Shutdown)) && !is_authoritative_stop {
+            let sleep_gen_before = applied_sleep_gen;
+            let initial_snap = *power_rx.borrow();
+            let retry_fast_path = matches!(&input, Input::Command(Command::Retry))
+                && machine.can_retry()
+                && !initial_snap.sleeping
+                && initial_snap.generation != applied_gen;
+            if retry_fast_path {
+                #[cfg(test)]
+                if let Some(gate) = TestHooks::take(&inbox.hooks.retry_before_release_wait_gate) {
+                    gate.wait().await;
+                }
+                let mut ready = *wake_released_rx.borrow_and_update() >= initial_snap.generation;
+                loop {
+                    let cur = *power_rx.borrow_and_update();
+                    if cur.sleeping || cur.generation != initial_snap.generation || ready {
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            close_relay(
+                                &mut socket,
+                                &host_gate,
+                                None,
+                                tokio::time::Instant::now() + Duration::from_secs(1),
+                            )
+                            .await;
+                            return Ok(());
+                        }
+                        changed = power_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                        changed = wake_released_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                            ready = *wake_released_rx.borrow_and_update() >= initial_snap.generation;
+                        }
+                    }
+                }
+                let cur = *power_rx.borrow_and_update();
+                if !cur.sleeping && cur.generation == initial_snap.generation && ready {
+                    if cur.last_sleep_gen > applied_sleep_gen {
+                        if !step_power_input(
+                            Input::Sleep,
+                            Some((cur.last_sleep_gen, cur.close_deadline())),
+                            applied_sleep_gen,
+                            &mut machine,
+                            &mut socket,
+                            &mut channels,
+                            &mut power_rx,
+                            &wake_released_rx,
+                            &host_gate,
+                            &client,
+                            &store,
+                            &root,
+                            &events,
+                            &status_tx,
+                            &clock,
+                            trust_writes,
+                            &cancel,
+                            #[cfg(test)]
+                            &inbox.hooks,
+                        )
+                        .await?
+                        {
+                            return Ok(());
+                        }
+                        if socket.is_some() {
+                            close_relay(
+                                &mut socket,
+                                &host_gate,
+                                Some(cur.last_sleep_gen),
+                                cur.close_deadline(),
+                            )
+                            .await;
+                        } else {
+                            host_gate.clear_active(Some(cur.last_sleep_gen), None);
+                        }
+                        applied_sleep_gen = cur.last_sleep_gen;
+                        resolve_pending_start(&machine, &mut pending_start);
+                    }
+                    if machine.can_retry() {
+                        applied_gen = cur.generation;
+                        applied_sleep_gen = cur.last_sleep_gen;
+                        last_clock = None;
+                        machine.wake_for_manual_command();
+                    } else if !reconcile_power(
+                        &mut machine,
+                        &mut socket,
+                        &mut channels,
+                        &mut applied_gen,
+                        &mut applied_sleep_gen,
+                        &mut last_clock,
+                        &mut power_rx,
+                        &mut wake_released_rx,
+                        &host_gate,
+                        &client,
+                        &store,
+                        &root,
+                        &events,
+                        &status_tx,
+                        &clock,
+                        trust_writes,
+                        &cancel,
+                        #[cfg(test)]
+                        &inbox.hooks,
+                    )
+                    .await?
+                    {
+                        return Ok(());
+                    } else {
+                        resolve_pending_start(&machine, &mut pending_start);
+                    }
+                } else if !reconcile_power(
+                    &mut machine,
+                    &mut socket,
+                    &mut channels,
+                    &mut applied_gen,
+                    &mut applied_sleep_gen,
+                    &mut last_clock,
+                    &mut power_rx,
+                    &mut wake_released_rx,
+                    &host_gate,
+                    &client,
+                    &store,
+                    &root,
+                    &events,
+                    &status_tx,
+                    &clock,
+                    trust_writes,
+                    &cancel,
+                    #[cfg(test)]
+                    &inbox.hooks,
+                )
+                .await?
+                {
+                    return Ok(());
+                } else {
+                    resolve_pending_start(&machine, &mut pending_start);
+                }
+            } else if power_rx.borrow().generation != applied_gen
+                || power_rx.borrow().last_sleep_gen > applied_sleep_gen
+                || power_rx.borrow().sleeping != machine.sleeping
+            {
+                if !reconcile_power(
+                    &mut machine,
+                    &mut socket,
+                    &mut channels,
+                    &mut applied_gen,
+                    &mut applied_sleep_gen,
+                    &mut last_clock,
+                    &mut power_rx,
+                    &mut wake_released_rx,
+                    &host_gate,
+                    &client,
+                    &store,
+                    &root,
+                    &events,
+                    &status_tx,
+                    &clock,
+                    trust_writes,
+                    &cancel,
+                    #[cfg(test)]
+                    &inbox.hooks,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
+                resolve_pending_start(&machine, &mut pending_start);
+            }
+            let retired_transport = applied_sleep_gen > sleep_gen_before;
+            if (is_transport_input
+                && (retired_transport || machine.sleeping || power_rx.borrow().sleeping))
+                || (matches!(&input, Input::Deadline) && retired_transport)
+            {
+                continue;
+            }
+        }
         let logout = matches!(&input, Input::Command(Command::Logout));
+        let had_secrets_before = machine.secrets.is_some();
         let starting = matches!(&input, Input::Command(Command::Start { .. }));
         let retrying = matches!(&input, Input::Command(Command::Retry));
         #[cfg(test)]
@@ -801,12 +1808,17 @@ async fn run(
                     | Command::RecordPaired { .. }
             )
         );
-        let needs_identity = starting || matches!(&input, Input::Command(Command::SetPin(_)));
+        let needs_identity =
+            (starting && !machine.sleeping) || matches!(&input, Input::Command(Command::SetPin(_)));
         if needs_identity && machine.identity.is_none() {
-            let store = store.clone();
+            #[cfg(test)]
+            if let Some(gate) = TestHooks::take(&inbox.hooks.identity_save_gate) {
+                gate.wait().await;
+            }
+            let id_store = store.clone();
             let identity = tokio::task::spawn_blocking(move || {
                 let identity = Identity::generate()?;
-                identity.save(store.as_ref())?;
+                identity.save(id_store.as_ref())?;
                 Ok::<_, &'static str>(identity)
             })
             .await
@@ -819,6 +1831,38 @@ async fn run(
                     }
                     continue;
                 }
+            }
+            if starting
+                && (power_rx.borrow().generation != applied_gen
+                    || power_rx.borrow().last_sleep_gen > applied_sleep_gen
+                    || power_rx.borrow().sleeping != machine.sleeping)
+            {
+                if !reconcile_power(
+                    &mut machine,
+                    &mut socket,
+                    &mut channels,
+                    &mut applied_gen,
+                    &mut applied_sleep_gen,
+                    &mut last_clock,
+                    &mut power_rx,
+                    &mut wake_released_rx,
+                    &host_gate,
+                    &client,
+                    &store,
+                    &root,
+                    &events,
+                    &status_tx,
+                    &clock,
+                    trust_writes,
+                    &cancel,
+                    #[cfg(test)]
+                    &inbox.hooks,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
+                resolve_pending_start(&machine, &mut pending_start);
             }
         }
         let revoke = match &input {
@@ -841,6 +1885,7 @@ async fn run(
                 return Err(error.into());
             }
         };
+        let has_signout_effect = effects.iter().any(|e| matches!(e, Effect::SignOut { .. }));
         if retrying {
             client.refresh();
         }
@@ -857,19 +1902,27 @@ async fn run(
         let frames = channels::transition(&mut channels, &mut machine, &effects, revoke.as_deref());
         if !frames.is_empty() {
             if let Err(failure) = send_frames(&socket, frames) {
-                invalidate_socket(&client, &socket);
-                effects.extend(
-                    apply_input(
-                        &mut machine,
-                        Input::Failure(failure),
-                        &clock,
-                        &root,
-                        trust_writes,
-                    )
-                    .await
-                    .map_err(|_| "Invalid remote transition")?,
-                );
-                channels::transition(&mut channels, &mut machine, &effects, None);
+                let snap = *power_rx.borrow();
+                let power_closed = socket
+                    .as_ref()
+                    .is_some_and(|s| s.close_handle.sleep_gen() > applied_sleep_gen)
+                    || snap.sleeping
+                    || snap.last_sleep_gen > applied_sleep_gen;
+                if !power_closed {
+                    invalidate_socket(&client, &socket);
+                    effects.extend(
+                        apply_input(
+                            &mut machine,
+                            Input::Failure(failure),
+                            &clock,
+                            &root,
+                            trust_writes,
+                        )
+                        .await
+                        .map_err(|_| "Invalid remote transition")?,
+                    );
+                    channels::transition(&mut channels, &mut machine, &effects, None);
+                }
             }
         }
         if starting {
@@ -877,28 +1930,84 @@ async fn run(
                 let _ = previous.send(Err("Enrollment replaced.".into()));
             }
         }
+        let stop_sleep_close = if is_authoritative_stop {
+            let snap = *power_rx.borrow();
+            (snap.sleeping || snap.last_sleep_gen > applied_sleep_gen)
+                .then(|| (snap.last_sleep_gen, snap.close_deadline()))
+        } else {
+            None
+        };
         let completed = tokio::select! {
             result = perform(
-            &mut machine,
-            effects,
-            &mut socket,
-            &client,
-            &store,
-            &root,
-            &events,
-            &status_tx,
-            &clock,
-            trust_writes,
-        )
-         => Some(result),
+                &mut machine,
+                effects,
+                &mut socket,
+                &client,
+                &store,
+                &root,
+                &events,
+                &status_tx,
+                &clock,
+                trust_writes,
+                &host_gate,
+                &mut power_rx,
+                &wake_released_rx,
+                applied_sleep_gen,
+                stop_sleep_close,
+                #[cfg(test)]
+                &inbox.hooks,
+            ) => Some(result),
             _ = cancel.cancelled() => None,
         };
         let outcome = match completed {
-            Some(result) => result?,
+            Some(Ok(PerformOutcome::Done(outcome))) => outcome,
+            Some(Ok(PerformOutcome::PowerChanged)) => {
+                if !reconcile_power(
+                    &mut machine,
+                    &mut socket,
+                    &mut channels,
+                    &mut applied_gen,
+                    &mut applied_sleep_gen,
+                    &mut last_clock,
+                    &mut power_rx,
+                    &mut wake_released_rx,
+                    &host_gate,
+                    &client,
+                    &store,
+                    &root,
+                    &events,
+                    &status_tx,
+                    &clock,
+                    trust_writes,
+                    &cancel,
+                    #[cfg(test)]
+                    &inbox.hooks,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
+                resolve_pending_start(&machine, &mut pending_start);
+                RemoteLogout::Removed
+            }
+            Some(Err(err)) => return Err(err.into()),
             None => {
-                close(&mut socket).await;
+                close_relay(
+                    &mut socket,
+                    &host_gate,
+                    None,
+                    tokio::time::Instant::now() + Duration::from_secs(1),
+                )
+                .await;
                 return Ok(());
             }
+        };
+        let outcome = if logout && had_secrets_before && !has_signout_effect {
+            RemoteLogout::StillListed {
+                error: machine.status.last_error.clone().unwrap_or_default(),
+            }
+        } else {
+            outcome
         };
         if socket.is_none() {
             channels = None;
@@ -916,6 +2025,38 @@ async fn run(
         if changed {
             publish(&machine, &events, &status_tx);
         }
+        if is_authoritative_stop
+            && (power_rx.borrow().generation != applied_gen
+                || power_rx.borrow().last_sleep_gen > applied_sleep_gen
+                || power_rx.borrow().sleeping != machine.sleeping)
+        {
+            if !reconcile_power(
+                &mut machine,
+                &mut socket,
+                &mut channels,
+                &mut applied_gen,
+                &mut applied_sleep_gen,
+                &mut last_clock,
+                &mut power_rx,
+                &mut wake_released_rx,
+                &host_gate,
+                &client,
+                &store,
+                &root,
+                &events,
+                &status_tx,
+                &clock,
+                trust_writes,
+                &cancel,
+                #[cfg(test)]
+                &inbox.hooks,
+            )
+            .await?
+            {
+                return Ok(());
+            }
+            resolve_pending_start(&machine, &mut pending_start);
+        }
         let waiting_for_code =
             matches!(machine.status.state, remote::RemoteState::Off) && machine.deadline.is_some();
         if starting && waiting_for_code {
@@ -924,11 +2065,7 @@ async fn run(
             }
             pending_start = reply;
         } else {
-            if !waiting_for_code {
-                if let Some(pending) = pending_start.take() {
-                    let _ = pending.send(Ok(Reply::Status(Box::new(machine.status.clone()))));
-                }
-            }
+            resolve_pending_start(&machine, &mut pending_start);
             if let Some(reply) = reply {
                 let _ = reply.send(Ok(if logout {
                     Reply::Logout(outcome)
@@ -945,6 +2082,282 @@ async fn run(
         }
     }
 }
+
+fn resolve_pending_start(
+    machine: &Machine,
+    pending_start: &mut Option<oneshot::Sender<Result<Reply, String>>>,
+) {
+    let waiting_for_code =
+        matches!(machine.status.state, remote::RemoteState::Off) && machine.deadline.is_some();
+    if !waiting_for_code {
+        if let Some(pending) = pending_start.take() {
+            let _ = pending.send(Ok(Reply::Status(Box::new(machine.status.clone()))));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_power(
+    machine: &mut Machine,
+    socket: &mut Option<Relay>,
+    channels: &mut Option<channels::Channels>,
+    applied_gen: &mut u64,
+    applied_sleep_gen: &mut u64,
+    last_clock: &mut Option<(chrono::DateTime<Utc>, tokio::time::Instant)>,
+    power_rx: &mut watch::Receiver<liveness::PowerSnapshot>,
+    wake_released_rx: &mut watch::Receiver<u64>,
+    host_gate: &HostSleepGate,
+    client: &transport::HttpClient,
+    store: &Arc<dyn SecretStore>,
+    root: &std::path::Path,
+    events: &crate::events::EventChannel,
+    status_tx: &Snapshots,
+    clock: &Clock,
+    trust_writes: &std::sync::OnceLock<Arc<channels::TrustWrites>>,
+    cancel: &CancellationToken,
+    #[cfg(test)] hooks: &TestHooks,
+) -> Result<bool, String> {
+    loop {
+        let snap = *power_rx.borrow_and_update();
+        if snap.sleeping {
+            if *applied_gen != snap.generation
+                || *applied_sleep_gen < snap.last_sleep_gen
+                || !machine.sleeping
+                || socket.is_some()
+            {
+                if !step_power_input(
+                    Input::Sleep,
+                    Some((snap.last_sleep_gen, snap.close_deadline())),
+                    *applied_sleep_gen,
+                    machine,
+                    socket,
+                    channels,
+                    power_rx,
+                    wake_released_rx,
+                    host_gate,
+                    client,
+                    store,
+                    root,
+                    events,
+                    status_tx,
+                    clock,
+                    trust_writes,
+                    cancel,
+                    #[cfg(test)]
+                    hooks,
+                )
+                .await?
+                {
+                    return Ok(false);
+                }
+                if socket.is_some() {
+                    close_relay(
+                        socket,
+                        host_gate,
+                        Some(snap.last_sleep_gen),
+                        snap.close_deadline(),
+                    )
+                    .await;
+                } else {
+                    host_gate.clear_active(Some(snap.last_sleep_gen), None);
+                }
+                *applied_gen = snap.generation;
+                *applied_sleep_gen = snap.last_sleep_gen;
+                *last_clock = None;
+                host_gate.mark_parked(snap.generation);
+                continue;
+            }
+            host_gate.mark_parked(snap.generation);
+            return Ok(true);
+        } else if snap.generation != *applied_gen
+            || snap.last_sleep_gen > *applied_sleep_gen
+            || machine.sleeping
+        {
+            if *wake_released_rx.borrow_and_update() < snap.generation {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        close_relay(
+                            socket,
+                            host_gate,
+                            None,
+                            tokio::time::Instant::now() + Duration::from_secs(1),
+                        )
+                        .await;
+                        return Ok(false);
+                    }
+                    changed = power_rx.changed() => {
+                        if changed.is_err() {
+                            return Ok(true);
+                        }
+                        continue;
+                    }
+                    changed = wake_released_rx.changed() => {
+                        if changed.is_err() {
+                            return Ok(true);
+                        }
+                        continue;
+                    }
+                }
+            }
+            let current = *power_rx.borrow_and_update();
+            if current.sleeping || current.generation != snap.generation {
+                continue;
+            }
+            if snap.last_sleep_gen > *applied_sleep_gen {
+                if !step_power_input(
+                    Input::Sleep,
+                    Some((snap.last_sleep_gen, snap.close_deadline())),
+                    *applied_sleep_gen,
+                    machine,
+                    socket,
+                    channels,
+                    power_rx,
+                    wake_released_rx,
+                    host_gate,
+                    client,
+                    store,
+                    root,
+                    events,
+                    status_tx,
+                    clock,
+                    trust_writes,
+                    cancel,
+                    #[cfg(test)]
+                    hooks,
+                )
+                .await?
+                {
+                    return Ok(false);
+                }
+                if socket.is_some() {
+                    close_relay(
+                        socket,
+                        host_gate,
+                        Some(snap.last_sleep_gen),
+                        snap.close_deadline(),
+                    )
+                    .await;
+                } else {
+                    host_gate.clear_active(Some(snap.last_sleep_gen), None);
+                }
+                *applied_sleep_gen = snap.last_sleep_gen;
+            }
+            if !step_power_input(
+                Input::Wake,
+                None,
+                *applied_sleep_gen,
+                machine,
+                socket,
+                channels,
+                power_rx,
+                wake_released_rx,
+                host_gate,
+                client,
+                store,
+                root,
+                events,
+                status_tx,
+                clock,
+                trust_writes,
+                cancel,
+                #[cfg(test)]
+                hooks,
+            )
+            .await?
+            {
+                return Ok(false);
+            }
+            *applied_gen = snap.generation;
+            *applied_sleep_gen = snap.last_sleep_gen;
+            *last_clock = None;
+            continue;
+        } else {
+            return Ok(true);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn step_power_input(
+    input: Input,
+    sleep_close: Option<(u64, tokio::time::Instant)>,
+    applied_sleep_gen: u64,
+    machine: &mut Machine,
+    socket: &mut Option<Relay>,
+    channels: &mut Option<channels::Channels>,
+    power_rx: &mut watch::Receiver<liveness::PowerSnapshot>,
+    wake_released_rx: &watch::Receiver<u64>,
+    host_gate: &HostSleepGate,
+    client: &transport::HttpClient,
+    store: &Arc<dyn SecretStore>,
+    root: &std::path::Path,
+    events: &crate::events::EventChannel,
+    status_tx: &Snapshots,
+    clock: &Clock,
+    trust_writes: &std::sync::OnceLock<Arc<channels::TrustWrites>>,
+    cancel: &CancellationToken,
+    #[cfg(test)] hooks: &TestHooks,
+) -> Result<bool, String> {
+    let effects = apply_input(machine, input, clock, root, trust_writes)
+        .await
+        .map_err(|error| match error {
+            ApplyError::Command(error) => error,
+            ApplyError::Persistence(error) => error.into(),
+        })?;
+    let _ = channels::transition(channels, machine, &effects, None);
+    let completed = tokio::select! {
+        result = perform(
+            machine,
+            effects,
+            socket,
+            client,
+            store,
+            root,
+            events,
+            status_tx,
+            clock,
+            trust_writes,
+            host_gate,
+            power_rx,
+            wake_released_rx,
+            applied_sleep_gen,
+            sleep_close,
+            #[cfg(test)]
+            hooks,
+        ) => Some(result),
+        _ = cancel.cancelled() => None,
+    };
+    match completed {
+        Some(Ok(_)) => {}
+        Some(Err(err)) => return Err(err.into()),
+        None => {
+            close_relay(
+                socket,
+                host_gate,
+                sleep_close.map(|(g, _)| g),
+                sleep_close
+                    .map(|(_, d)| d)
+                    .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(1)),
+            )
+            .await;
+            return Ok(false);
+        }
+    }
+    if socket.is_none() {
+        *channels = None;
+    }
+    if let Some(routes) = channels.as_ref() {
+        routes.sync(machine);
+    } else {
+        for device in &mut machine.trust.devices {
+            device.connected = false;
+        }
+    }
+    publish(machine, events, status_tx);
+    Ok(true)
+}
+
 fn publish(machine: &Machine, events: &crate::events::EventChannel, tx: &Snapshots) {
     let trust = machine.trust();
     if *tx.trust.borrow() != trust {
@@ -973,6 +2386,35 @@ fn publish_status(machine: &Machine, events: &crate::events::EventChannel, tx: &
         events.emit("remote/status", &machine.status);
     }
 }
+async fn wait_for_rpc_fence(
+    power_rx: &mut watch::Receiver<liveness::PowerSnapshot>,
+    wake_released_rx: &watch::Receiver<u64>,
+) -> Option<liveness::PowerSnapshot> {
+    let mut released_rx = wake_released_rx.clone();
+    loop {
+        let snap = *power_rx.borrow_and_update();
+        if snap.sleeping {
+            return None;
+        }
+        if *released_rx.borrow_and_update() >= snap.generation {
+            return Some(snap);
+        }
+        tokio::select! {
+            biased;
+            changed = power_rx.changed() => {
+                if changed.is_err() {
+                    return None;
+                }
+            }
+            changed = released_rx.changed() => {
+                if changed.is_err() {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn perform(
     machine: &mut Machine,
@@ -985,7 +2427,13 @@ async fn perform(
     tx: &Snapshots,
     clock: &Clock,
     trust_writes: &std::sync::OnceLock<Arc<channels::TrustWrites>>,
-) -> Result<RemoteLogout, &'static str> {
+    host_gate: &HostSleepGate,
+    power_rx: &mut watch::Receiver<liveness::PowerSnapshot>,
+    wake_released_rx: &watch::Receiver<u64>,
+    applied_sleep_gen: u64,
+    sleep_close: Option<(u64, tokio::time::Instant)>,
+    #[cfg(test)] hooks: &TestHooks,
+) -> Result<PerformOutcome, &'static str> {
     let mut queue: std::collections::VecDeque<_> = effects.into();
     let mut outcome = RemoteLogout::Removed;
     while let Some(effect) = queue.pop_front() {
@@ -995,66 +2443,277 @@ async fn perform(
                 None
             }
             Effect::Start(request) => {
+                if power_rx.borrow().sleeping {
+                    return Ok(PerformOutcome::PowerChanged);
+                }
                 let remaining = machine
                     .start_deadline()
                     .and_then(|at| at.signed_duration_since(clock.now()).to_std().ok())
                     .unwrap_or_default();
-                let generation = client.generation();
-                Some(Input::Started(
-                    tokio::time::timeout(
-                        remaining,
-                        transport::rpc(
+                match tokio::time::timeout(
+                    remaining,
+                    wait_for_rpc_fence(power_rx, wake_released_rx),
+                )
+                .await
+                {
+                    Ok(None) => return Ok(PerformOutcome::PowerChanged),
+                    Err(_) => {
+                        log::warn!("remote RPC StartEnrollment: transport failure (timeout)");
+                        Some(Input::Started(Err(transport::Failure::network())))
+                    }
+                    Ok(Some(_admitted)) => {
+                        let remaining = machine
+                            .start_deadline()
+                            .and_then(|at| at.signed_duration_since(clock.now()).to_std().ok())
+                            .unwrap_or_default();
+                        let generation = client.generation();
+                        let res = tokio::time::timeout(
+                            remaining,
+                            transport::rpc(
+                                client,
+                                &machine.status.origin,
+                                "StartEnrollment",
+                                None,
+                                &request,
+                            ),
+                        )
+                        .await
+                        .unwrap_or_else(|_| {
+                            log::warn!("remote RPC StartEnrollment: transport failure (timeout)");
+                            client.invalidate_generation(generation);
+                            Err(transport::Failure::network())
+                        });
+                        if power_rx.borrow().sleeping {
+                            machine.sleeping = true;
+                        }
+                        Some(Input::Started(res))
+                    }
+                }
+            }
+            Effect::Poll(request) => {
+                #[cfg(test)]
+                if let Some(gate) = TestHooks::take(&hooks.poll_gate) {
+                    gate.wait().await;
+                }
+                if power_rx.borrow().sleeping {
+                    return Ok(PerformOutcome::PowerChanged);
+                }
+                let fence = if let Some(deadline) = machine.poll_deadline() {
+                    let remaining = deadline
+                        .signed_duration_since(clock.now())
+                        .to_std()
+                        .unwrap_or_default();
+                    tokio::time::timeout(remaining, wait_for_rpc_fence(power_rx, wake_released_rx))
+                        .await
+                } else {
+                    Ok(wait_for_rpc_fence(power_rx, wake_released_rx).await)
+                };
+                match fence {
+                    Ok(None) => return Ok(PerformOutcome::PowerChanged),
+                    Err(_) => Some(Input::Deadline),
+                    Ok(Some(_admitted)) => {
+                        let res = transport::rpc(
                             client,
                             &machine.status.origin,
-                            "StartEnrollment",
+                            "PollEnrollment",
                             None,
                             &request,
-                        ),
-                    )
-                    .await
-                    .unwrap_or_else(|_| {
-                        log::warn!("remote RPC StartEnrollment: transport failure (timeout)");
-                        client.invalidate_generation(generation);
-                        Err(transport::Failure::network())
-                    }),
-                ))
+                        )
+                        .await;
+                        if power_rx.borrow().sleeping {
+                            machine.sleeping = true;
+                        }
+                        Some(Input::Polled(res))
+                    }
+                }
             }
-            Effect::Poll(request) => Some(Input::Polled(
-                transport::rpc(
-                    client,
-                    &machine.status.origin,
-                    "PollEnrollment",
-                    None,
-                    &request,
-                )
-                .await,
-            )),
             Effect::Connect => {
                 publish_status(machine, events, tx);
-                close(socket).await;
+                close_relay(
+                    socket,
+                    host_gate,
+                    None,
+                    tokio::time::Instant::now() + Duration::from_secs(1),
+                )
+                .await;
+                let Some((dial_guard, dial_gen, admitted_sleep_gen)) =
+                    host_gate.try_begin_dial(power_rx, wake_released_rx, applied_sleep_gen)
+                else {
+                    return Ok(PerformOutcome::PowerChanged);
+                };
                 if let (Some(s), Some(secrets)) = (&machine.saved, &machine.secrets) {
-                    match transport::connect(
-                        client,
-                        &s.relay_url,
-                        &secrets.credential,
-                        &remote::HostInfo::current(),
-                    )
-                    .await
-                    {
-                        Ok((connection, generation)) => {
-                            *socket = Some(Relay::new(connection, Some(generation)));
-                            machine.deadline = Some(
-                                (clock.now() + chrono::Duration::seconds(10)).min(if s.activated {
-                                    chrono::DateTime::<Utc>::MAX_UTC
-                                } else {
-                                    s.claim_expires_at
-                                }),
-                            );
-                            None
+                    let relay_url = s.relay_url.clone();
+                    let credential = secrets.credential.clone();
+                    let activated = s.activated;
+                    let claim_expires_at = s.claim_expires_at;
+                    let host_info = remote::HostInfo::current();
+                    let pre_http_gen = client.generation();
+                    enum DialAbort {
+                        Power(liveness::PowerSnapshot),
+                        Failure(transport::Failure),
+                    }
+                    let upgrade_res = {
+                        let upgrade = transport::connect_upgrade(client, &relay_url, &credential);
+                        tokio::pin!(upgrade);
+                        loop {
+                            let snap = *power_rx.borrow_and_update();
+                            if snap.sleeping
+                                || snap.last_sleep_gen > admitted_sleep_gen
+                                || snap.generation != dial_gen
+                            {
+                                break Err(DialAbort::Power(snap));
+                            }
+                            tokio::select! {
+                                biased;
+                                changed = power_rx.changed() => {
+                                    if changed.is_err() {
+                                        break Err(DialAbort::Failure(transport::Failure::network()));
+                                    }
+                                }
+                                res = &mut upgrade => break match res {
+                                    Ok(upgraded) => Ok(upgraded),
+                                    Err(f) => Err(DialAbort::Failure(f)),
+                                },
+                            }
                         }
-                        Err(f) => Some(Input::Failure(f)),
+                    };
+                    let (mut ws, generation) = match upgrade_res {
+                        Ok(upgraded) => upgraded,
+                        Err(DialAbort::Power(snap)) => {
+                            client.invalidate_generation(pre_http_gen);
+                            let park_gen = if snap.sleeping {
+                                snap.generation
+                            } else {
+                                snap.last_sleep_gen
+                            };
+                            dial_guard.finish_park(None, park_gen, None, false);
+                            return Ok(PerformOutcome::PowerChanged);
+                        }
+                        Err(DialAbort::Failure(f)) => {
+                            drop(dial_guard);
+                            queue.extend(
+                                apply_input(machine, Input::Failure(f), clock, root, trust_writes)
+                                    .await
+                                    .map_err(|error| match error {
+                                        ApplyError::Command(_) => "Invalid remote transition",
+                                        ApplyError::Persistence(error) => error,
+                                    })?,
+                            );
+                            continue;
+                        }
+                    };
+                    let hello_res = {
+                        #[cfg(test)]
+                        let hello_gate = TestHooks::take(&hooks.hello_gate);
+                        let hello = async {
+                            #[cfg(test)]
+                            if let Some(gate) = hello_gate {
+                                gate.wait().await;
+                            }
+                            transport::send_hello(&mut ws, &host_info).await
+                        };
+                        tokio::pin!(hello);
+                        loop {
+                            let snap = *power_rx.borrow_and_update();
+                            if snap.sleeping
+                                || snap.last_sleep_gen > admitted_sleep_gen
+                                || snap.generation != dial_gen
+                            {
+                                break Err(DialAbort::Power(snap));
+                            }
+                            tokio::select! {
+                                biased;
+                                changed = power_rx.changed() => {
+                                    if changed.is_err() {
+                                        break Err(DialAbort::Failure(transport::Failure::network()));
+                                    }
+                                }
+                                res = &mut hello => break match res {
+                                    Ok(()) => Ok(()),
+                                    Err(f) => Err(DialAbort::Failure(f)),
+                                },
+                            }
+                        }
+                    };
+                    match hello_res {
+                        Ok(()) => {
+                            #[cfg(test)]
+                            if let Some(gate) =
+                                TestHooks::take(&hooks.post_hello_before_install_gate)
+                            {
+                                gate.wait().await;
+                            }
+                            let relay = Relay::new(ws, Some(generation));
+                            match dial_guard.finish_install(
+                                admitted_sleep_gen,
+                                relay.close_handle(),
+                                power_rx,
+                                wake_released_rx,
+                            ) {
+                                Ok(()) => {
+                                    *socket = Some(relay);
+                                    machine.deadline =
+                                        Some((clock.now() + chrono::Duration::seconds(10)).min(
+                                            if activated {
+                                                chrono::DateTime::<Utc>::MAX_UTC
+                                            } else {
+                                                claim_expires_at
+                                            },
+                                        ));
+                                    None
+                                }
+                                Err((dial_guard, sleep_gen, deadline)) => {
+                                    relay.close_handle.trigger_close(
+                                        Some(sleep_gen),
+                                        CloseCode::Away,
+                                        deadline,
+                                        None,
+                                    );
+                                    let close_outcome =
+                                        relay.close_handle.wait_done(deadline).await;
+                                    drop(relay);
+                                    client.invalidate_generation(generation);
+                                    let snap = *power_rx.borrow();
+                                    let park_gen = if snap.sleeping {
+                                        snap.generation.max(sleep_gen)
+                                    } else {
+                                        sleep_gen
+                                    };
+                                    dial_guard.finish_park(
+                                        Some(sleep_gen),
+                                        park_gen,
+                                        Some(close_outcome),
+                                        true,
+                                    );
+                                    return Ok(PerformOutcome::PowerChanged);
+                                }
+                            }
+                        }
+                        Err(DialAbort::Power(snap)) => {
+                            let close_outcome = transport::close_raw_socket(
+                                ws,
+                                CloseCode::Away,
+                                snap.close_deadline(),
+                            )
+                            .await;
+                            client.invalidate_generation(generation);
+                            let park_gen = if snap.sleeping {
+                                snap.generation
+                            } else {
+                                snap.last_sleep_gen
+                            };
+                            dial_guard.finish_park(None, park_gen, Some(close_outcome), false);
+                            return Ok(PerformOutcome::PowerChanged);
+                        }
+                        Err(DialAbort::Failure(f)) => {
+                            drop(ws);
+                            client.invalidate_generation(generation);
+                            drop(dial_guard);
+                            Some(Input::Failure(f))
+                        }
                     }
                 } else {
+                    drop(dial_guard);
                     Some(Input::Failure(transport::Failure::protocol()))
                 }
             }
@@ -1066,10 +2725,18 @@ async fn perform(
                 }
             },
             Effect::Close => {
-                close(socket).await;
+                let (completed_sleep_gen, deadline) = match sleep_close {
+                    Some((g, d)) => (Some(g), d),
+                    None => (None, tokio::time::Instant::now() + Duration::from_secs(1)),
+                };
+                close_relay(socket, host_gate, completed_sleep_gen, deadline).await;
                 None
             }
             Effect::Store => {
+                #[cfg(test)]
+                if let Some(gate) = TestHooks::take(&hooks.store_gate) {
+                    gate.wait().await;
+                }
                 let store = store.clone();
                 let origin = machine.status.origin.clone();
                 let secrets = machine.secrets.clone();
@@ -1091,6 +2758,10 @@ async fn perform(
                 None
             }
             Effect::SaveTrust => {
+                #[cfg(test)]
+                if let Some(gate) = TestHooks::take(&hooks.save_trust_gate) {
+                    gate.wait().await;
+                }
                 let trust = machine.trust.clone();
                 let root = root.to_path_buf();
                 if let Some(writes) = trust_writes.get() {
@@ -1124,6 +2795,10 @@ async fn perform(
                 None
             }
             Effect::Delete(origin) => {
+                #[cfg(test)]
+                if let Some(gate) = TestHooks::take(&hooks.delete_gate) {
+                    gate.wait().await;
+                }
                 let store = store.clone();
                 let root = root.to_path_buf();
                 tokio::task::spawn_blocking(move || {
@@ -1141,19 +2816,28 @@ async fn perform(
                 account,
             } => {
                 publish_status(machine, events, tx);
-                let result: Result<remote::Empty, _> = transport::rpc(
-                    client,
-                    &origin,
-                    "SignOutHost",
-                    Some(&credential),
-                    &remote::Empty {},
-                )
-                .await;
-                if let Err(f) = result {
-                    if f.code != "unauthenticated" {
-                        let error = format!("Couldn't reach the service, so \"{name}\" is still listed on @{account}'s account. Remove it in the web panel.");
-                        machine.status.last_error = Some(error.clone());
-                        outcome = RemoteLogout::StillListed { error };
+                let can_send = wait_for_rpc_fence(power_rx, wake_released_rx)
+                    .await
+                    .is_some();
+                if !can_send {
+                    let error = format!("Couldn't reach the service, so \"{name}\" is still listed on @{account}'s account. Remove it in the web panel.");
+                    machine.status.last_error = Some(error.clone());
+                    outcome = RemoteLogout::StillListed { error };
+                } else {
+                    let result: Result<remote::Empty, _> = transport::rpc(
+                        client,
+                        &origin,
+                        "SignOutHost",
+                        Some(&credential),
+                        &remote::Empty {},
+                    )
+                    .await;
+                    if let Err(f) = result {
+                        if f.code != "unauthenticated" {
+                            let error = format!("Couldn't reach the service, so \"{name}\" is still listed on @{account}'s account. Remove it in the web panel.");
+                            machine.status.last_error = Some(error.clone());
+                            outcome = RemoteLogout::StillListed { error };
+                        }
                     }
                 }
                 None
@@ -1169,7 +2853,7 @@ async fn perform(
             queue.extend(effects);
         }
     }
-    Ok(outcome)
+    Ok(PerformOutcome::Done(outcome))
 }
 const WRITER_CAPACITY: usize = 64;
 const CONTROL_HEADROOM: usize = channels::MAX_CHANNELS + 4;
@@ -1181,27 +2865,83 @@ enum Write {
 struct Relay {
     stream: futures_util::stream::SplitStream<transport::Socket>,
     tx: mpsc::Sender<Write>,
+    close_handle: WriterCloseHandle,
     task: tokio::task::JoinHandle<()>,
     generation: Option<u64>,
 }
+async fn finish_relay_close(
+    req: CloseRequest,
+    sink: &mut futures_util::stream::SplitSink<transport::Socket, Message>,
+    done: &DoneGuard,
+) {
+    let outcome = if tokio::time::Instant::now() >= req.deadline {
+        liveness::CloseOutcome::TimedOut
+    } else {
+        match tokio::time::timeout_at(req.deadline, async {
+            sink.feed(Message::Close(Some(req.frame))).await?;
+            sink.flush().await
+        })
+        .await
+        {
+            Ok(Ok(())) => liveness::CloseOutcome::Sent,
+            Ok(Err(_)) => liveness::CloseOutcome::AlreadyClosed,
+            Err(_) => liveness::CloseOutcome::TimedOut,
+        }
+    };
+    done.finish(outcome);
+    if let Some(on_done) = req.on_done {
+        on_done(outcome);
+    }
+}
+
 impl Relay {
     fn new(socket: transport::Socket, generation: Option<u64>) -> Self {
         let (mut sink, stream) = socket.split();
         let (tx, mut rx) = mpsc::channel::<Write>(WRITER_CAPACITY);
+        let (close_tx, mut close_rx) = oneshot::channel::<CloseRequest>();
+        let (done_tx, _) = watch::channel(None);
+        let task_done = done_tx.clone();
         let task = tokio::spawn(async move {
-            while let Some(first) = rx.recv().await {
+            let done = DoneGuard::new(task_done);
+            loop {
+                let first = tokio::select! {
+                    biased;
+                    req = &mut close_rx => {
+                        if let Ok(req) = req {
+                            finish_relay_close(req, &mut sink, &done).await;
+                        }
+                        return;
+                    }
+                    item = rx.recv() => match item {
+                        Some(item) => item,
+                        None => return,
+                    }
+                };
                 let mut next = Some(first);
                 let mut closing = false;
                 for index in 0..WRITER_CAPACITY {
+                    if let Ok(req) = close_rx.try_recv() {
+                        finish_relay_close(req, &mut sink, &done).await;
+                        return;
+                    }
                     let Some(frame) = next.take() else {
                         break;
                     };
                     if let Write::Frame(frame) = frame {
                         closing = matches!(frame, Message::Close(_));
-                        if !matches!(
-                            tokio::time::timeout(Duration::from_secs(10), sink.feed(frame)).await,
-                            Ok(Ok(()))
-                        ) {
+                        let feed = sink.feed(frame);
+                        tokio::pin!(feed);
+                        let fed = tokio::select! {
+                            biased;
+                            req = &mut close_rx => {
+                                if let Ok(req) = req {
+                                    finish_relay_close(req, &mut sink, &done).await;
+                                }
+                                return;
+                            }
+                            res = tokio::time::timeout(Duration::from_secs(10), &mut feed) => res,
+                        };
+                        if !matches!(fed, Ok(Ok(()))) {
                             return;
                         }
                     }
@@ -1210,21 +2950,39 @@ impl Relay {
                     }
                     next = rx.try_recv().ok();
                 }
-                if !matches!(
-                    tokio::time::timeout(Duration::from_secs(10), sink.flush()).await,
-                    Ok(Ok(()))
-                ) || closing
-                {
+                if let Ok(req) = close_rx.try_recv() {
+                    finish_relay_close(req, &mut sink, &done).await;
+                    return;
+                }
+                let flush = sink.flush();
+                tokio::pin!(flush);
+                let flushed = tokio::select! {
+                    biased;
+                    req = &mut close_rx => {
+                        if let Ok(req) = req {
+                            finish_relay_close(req, &mut sink, &done).await;
+                        }
+                        return;
+                    }
+                    res = tokio::time::timeout(Duration::from_secs(10), &mut flush) => res,
+                };
+                if !matches!(flushed, Ok(Ok(()))) || closing {
                     return;
                 }
             }
         });
+        let close_handle = WriterCloseHandle::new(close_tx, task.abort_handle(), done_tx);
         Self {
             stream,
             tx,
+            close_handle,
             task,
             generation,
         }
+    }
+
+    fn close_handle(&self) -> WriterCloseHandle {
+        self.close_handle.clone()
     }
 }
 fn invalidate_socket(client: &transport::HttpClient, socket: &Option<Relay>) {
@@ -1250,16 +3008,26 @@ fn send_frames(
     }
     Ok(())
 }
-async fn close(socket: &mut Option<Relay>) {
-    if let Some(mut s) = socket.take() {
-        let _ = s.tx.try_send(Write::Frame(Message::Close(Some(CloseFrame {
-            code: CloseCode::Away,
-            reason: "".into(),
-        }))));
-        if !s.task.is_finished() {
-            let _ = tokio::time::timeout(Duration::from_secs(1), &mut s.task).await;
+async fn close_relay(
+    socket: &mut Option<Relay>,
+    host_gate: &HostSleepGate,
+    completed_sleep_gen: Option<u64>,
+    deadline: tokio::time::Instant,
+) -> Option<liveness::CloseOutcome> {
+    let outcome = if let Some(s) = socket.take() {
+        s.close_handle
+            .trigger_close(completed_sleep_gen, CloseCode::Away, deadline, None);
+        let outcome = s.close_handle.wait_done(deadline).await;
+        if outcome == liveness::CloseOutcome::TimedOut {
+            log::warn!("remote: host relay close timed out; aborting writer");
         }
-    }
+        drop(s);
+        Some(outcome)
+    } else {
+        None
+    };
+    host_gate.clear_active(completed_sleep_gen, outcome);
+    outcome
 }
 
 #[cfg(test)]

@@ -90,6 +90,8 @@ pub(crate) struct Fake {
     fail_take: AtomicBool,
     fail_claim: AtomicBool,
     fail_directory: AtomicBool,
+    fail_follow_error: Mutex<Option<String>>,
+    fail_overview_error: Mutex<Option<String>>,
     overview_gates: Mutex<HashMap<String, mpsc::Receiver<()>>>,
     overview_started: Mutex<Option<mpsc::Sender<String>>>,
     directory_gate: Mutex<Option<mpsc::Receiver<()>>>,
@@ -286,13 +288,21 @@ impl Transport for Fake {
                     .lock()
                     .unwrap()
                     .push((computer.clone(), follow));
-                if follow && self.follow_push.load(Ordering::SeqCst) {
-                    self.emit("remote/overview", serde_json::json!({"computer":computer,"overview":self.overview.lock().unwrap().clone()}));
+                if follow {
+                    if let Some(err) = self.fail_follow_error.lock().unwrap().clone() {
+                        return Ok(Response::remote_follow(Err(ClientError::msg(err))));
+                    }
+                    if self.follow_push.load(Ordering::SeqCst) {
+                        self.emit("remote/overview", serde_json::json!({"computer":computer,"overview":self.overview.lock().unwrap().clone()}));
+                    }
                 }
                 Response::remote_follow(Ok(()))
             }
             Request::remote_overview { computer } => {
                 self.overview_calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(err) = self.fail_overview_error.lock().unwrap().clone() {
+                    return Ok(Response::remote_overview(Err(ClientError::msg(err))));
+                }
                 let overview = self.overview.lock().unwrap().clone();
                 let gate = self.overview_gates.lock().unwrap().remove(&computer);
                 if let Some(gate) = gate {
@@ -673,6 +683,8 @@ pub(crate) fn fixture(
         fail_take: AtomicBool::new(false),
         fail_claim: AtomicBool::new(false),
         fail_directory: AtomicBool::new(false),
+        fail_follow_error: Mutex::default(),
+        fail_overview_error: Mutex::default(),
         overview_gates: Mutex::default(),
         overview_started: Mutex::default(),
         directory_gate: Mutex::default(),
@@ -14249,4 +14261,74 @@ fn remote_auto_take_recovers_after_occupied_and_release_frames_coalesced_in_same
     assert_eq!(typed, b"ok");
     assert_eq!(fake.claims.lock().unwrap().len(), 3);
     assert!(fake.takes.lock().unwrap().is_empty());
+}
+
+#[test]
+fn load_maps_sleep_suspended_overview_after_follow_to_reconnecting_and_recovers_on_wake() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (_store, fake, clients) = fixture(&mut cx, temp.path());
+
+    // Part 1: remote_follow succeeds (parked route seeded from cache) while remote_overview fails
+    // with the daemon's sleep-suspended error -> stays Reconnecting (not Unreachable), then
+    // recovers to Connected + fresh overview when Wake emits remote/connection and remote/overview.
+    // Use a computer id not already attention-followed by `fixture()` so `Acquire` triggers `load()`.
+    fake.follows.lock().unwrap().clear();
+    let overview_before = fake.overview_calls.load(Ordering::SeqCst);
+    *fake.fail_overview_error.lock().unwrap() =
+        Some("Remote access is suspended while this computer is sleeping.".into());
+    let lease = clients.read_with(&cx, |clients, _| clients.follow("sleep-host".into()));
+    cx.run_until_parked();
+    assert_eq!(
+        *fake.follows.lock().unwrap(),
+        vec![("sleep-host".into(), true)]
+    );
+    assert_eq!(
+        fake.overview_calls.load(Ordering::SeqCst),
+        overview_before + 1
+    );
+    assert!(
+        clients.read_with(&cx, |clients, _| clients.connection("sleep-host"))
+            == Connection::Reconnecting,
+        "follow succeeded + overview sleep error must report Reconnecting, not Unreachable"
+    );
+
+    // Wake pushes remote/connection connected + fresh overview.
+    *fake.fail_overview_error.lock().unwrap() = None;
+    let mut fresh = fake.overview.lock().unwrap().clone();
+    fresh.sessions.get_mut("s").unwrap().title = "After Wake".into();
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer": "sleep-host", "state": "connected"}),
+    );
+    fake.emit(
+        "remote/overview",
+        serde_json::json!({"computer": "sleep-host", "overview": fresh}),
+    );
+    cx.run_until_parked();
+    assert!(
+        clients.read_with(&cx, |clients, _| clients.connection("sleep-host"))
+            == Connection::Connected
+    );
+    assert_eq!(
+        clients.read_with(&cx, |clients, _| clients.overviews["sleep-host"].sessions
+            ["s"]
+            .title
+            .clone()),
+        "After Wake"
+    );
+    drop(lease);
+    cx.run_until_parked();
+
+    // Part 2: remote_follow itself fails (cold with no cached route while sleeping) -> Unreachable.
+    *fake.fail_follow_error.lock().unwrap() =
+        Some("Remote access is suspended while this computer is sleeping.".into());
+    let cold_lease = clients.read_with(&cx, |clients, _| clients.follow("cold".into()));
+    cx.run_until_parked();
+    assert!(
+        clients.read_with(&cx, |clients, _| clients.connection("cold")) == Connection::Unreachable,
+        "failed remote_follow while sleeping must map to Unreachable"
+    );
+    drop(cold_lease);
 }

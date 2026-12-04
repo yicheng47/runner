@@ -1,10 +1,13 @@
 mod route;
 mod terminal;
 
+#[cfg(test)]
+use super::TestGate;
 use super::{
+    liveness,
     persistence::Saved,
     store::{ClientKey, ClientKeys, SecretStore, Secrets},
-    transport,
+    transport, Clock, WriterCloseHandle, SLEEPING_ERROR,
 };
 use futures_util::future::BoxFuture;
 use runner_core::{
@@ -12,11 +15,19 @@ use runner_core::{
     protocol::terminal::TerminalAttachment,
     remote::{self, Computer, RemoteState, RemoteStatus, RemoteTerminal, Secret},
 };
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex as StdMutex,
+    },
+};
 use tokio::{
     sync::{mpsc, oneshot, watch, Mutex},
     time::{Duration, Instant},
 };
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_util::sync::CancellationToken;
 
 type Result<T> = std::result::Result<T, String>;
@@ -97,23 +108,108 @@ impl Cached {
         true
     }
 }
+struct PairState {
+    close_handle: Option<WriterCloseHandle>,
+    transport_closed: bool,
+    sleep_requested: Option<(u64, tokio::time::Instant)>,
+    close_outcome: Option<(u64, Option<liveness::CloseOutcome>)>,
+    snapshotted_gen: Option<u64>,
+}
+
+struct PairEntry {
+    state: StdMutex<PairState>,
+    parked_tx: Arc<watch::Sender<u64>>,
+}
+
+#[derive(Default)]
+struct ActivePairs {
+    entries: HashMap<u64, Arc<PairEntry>>,
+    early_outcomes: Vec<(u64, liveness::CloseOutcome)>,
+}
+
+struct SnapshottedTarget {
+    parked_rx: watch::Receiver<u64>,
+    close_handle: Option<WriterCloseHandle>,
+    route_handoff: Option<Arc<StdMutex<route::RouteHandoff>>>,
+    pair_entry: Option<Arc<PairEntry>>,
+}
+
+pub(super) struct ClientSleepSnapshot {
+    targets: Vec<SnapshottedTarget>,
+    pre_recorded: Vec<liveness::CloseOutcome>,
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ClientSleepSummary {
+    pub sent: usize,
+    pub timed_out: usize,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct ClientTestHooks {
+    pub pair_before_install_gate: StdMutex<Option<Arc<TestGate>>>,
+    pub update_key_gate: StdMutex<Option<Arc<TestGate>>>,
+    pub defer_session_power_rx: std::sync::atomic::AtomicBool,
+    pub route_before_power_gate: StdMutex<Option<Arc<TestGate>>>,
+    pub before_list_gate: StdMutex<Option<Arc<TestGate>>>,
+    pub before_pair_open_gate: StdMutex<Option<Arc<TestGate>>>,
+    pub before_connect_open_gate: StdMutex<Option<Arc<TestGate>>>,
+    pub wake_release_wait_entered: StdMutex<Option<Arc<tokio::sync::Notify>>>,
+    pub after_route_spawn_gate: StdMutex<Option<Arc<TestGate>>>,
+    pub before_route_run_gate: StdMutex<Option<Arc<TestGate>>>,
+    pub pair_before_raw_close_gate: StdMutex<Option<Arc<TestGate>>>,
+    pub wait_parked_after_wait_for_gate: StdMutex<Option<Arc<TestGate>>>,
+}
+
+pub(super) async fn wait_for_power_change(power_rx: &mut watch::Receiver<liveness::PowerSnapshot>) {
+    if power_rx.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+pub(super) async fn wait_for_u64_change(rx: &mut watch::Receiver<u64>) {
+    if rx.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+pub(super) fn advance_parked(tx: &watch::Sender<u64>, generation: u64) {
+    tx.send_if_modified(|parked| {
+        if generation > *parked {
+            *parked = generation;
+            true
+        } else {
+            false
+        }
+    });
+}
+
 struct Inner {
     root: PathBuf,
     store: Arc<dyn SecretStore>,
     writes: Arc<std::sync::Mutex<()>>,
     status: watch::Receiver<RemoteStatus>,
     http: transport::HttpClient,
+    power_rx: watch::Receiver<liveness::PowerSnapshot>,
+    wake_released_rx: watch::Receiver<u64>,
+    clock: Clock,
     service: tokio::sync::OnceCell<Arc<dyn Service>>,
     directory: Mutex<Option<Directory>>,
     cached: Mutex<Cached>,
-    routes: Mutex<HashMap<String, route::Handle>>,
+    routes: StdMutex<HashMap<String, route::Handle>>,
+    active_pairs: StdMutex<ActivePairs>,
+    next_pair_id: AtomicU64,
     pairing: Mutex<()>,
     events: crate::events::EventChannel,
     cancel: CancellationToken,
+    #[cfg(test)]
+    hooks: ClientTestHooks,
 }
 #[derive(Clone)]
 pub(super) struct Client(Arc<Inner>);
 impl Client {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         root: PathBuf,
         store: Arc<dyn SecretStore>,
@@ -121,20 +217,30 @@ impl Client {
         events: crate::events::EventChannel,
         cancel: CancellationToken,
         http: transport::HttpClient,
+        power_rx: watch::Receiver<liveness::PowerSnapshot>,
+        wake_released_rx: watch::Receiver<u64>,
+        clock: Clock,
     ) -> Self {
         let client = Self(Arc::new(Inner {
             root,
             store,
             status,
             http,
+            power_rx,
+            wake_released_rx,
+            clock,
             events,
             cancel,
             writes: Default::default(),
             service: Default::default(),
             directory: Mutex::new(None),
             cached: Default::default(),
-            routes: Mutex::new(HashMap::new()),
+            routes: StdMutex::new(HashMap::new()),
+            active_pairs: StdMutex::new(ActivePairs::default()),
+            next_pair_id: AtomicU64::new(0),
             pairing: Mutex::new(()),
+            #[cfg(test)]
+            hooks: ClientTestHooks::default(),
         }));
         let weak = Arc::downgrade(&client.0);
         let mut status = client.0.status.clone();
@@ -151,7 +257,13 @@ impl Client {
                 let current = status.borrow_and_update().clone();
                 let changed = inner.cached.lock().await.synchronize(&current);
                 if changed {
-                    for (_, route) in inner.routes.lock().await.drain() {
+                    let drained: Vec<_> = inner
+                        .routes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .drain()
+                        .collect();
+                    for (_, route) in drained {
                         route.cancel.cancel();
                     }
                     *inner.directory.lock().await = None;
@@ -160,11 +272,321 @@ impl Client {
         });
         client
     }
+
+    pub(super) fn is_sleeping(&self) -> bool {
+        self.0.power_rx.borrow().sleeping
+    }
+
+    pub(super) fn is_fenced(&self) -> bool {
+        let snap = *self.0.power_rx.borrow();
+        snap.sleeping || *self.0.wake_released_rx.borrow() < snap.generation
+    }
+
+    pub(super) fn subscribe_power(&self) -> watch::Receiver<liveness::PowerSnapshot> {
+        self.0.power_rx.clone()
+    }
+
+    pub(super) fn subscribe_wake_released(&self) -> watch::Receiver<u64> {
+        self.0.wake_released_rx.clone()
+    }
+
+    async fn wait_for_wake_release(&self) -> Result<()> {
+        let mut power_rx = self.subscribe_power();
+        let mut wake_released_rx = self.subscribe_wake_released();
+        loop {
+            let snap = *power_rx.borrow_and_update();
+            if snap.sleeping {
+                return Err(SLEEPING_ERROR.into());
+            }
+            if *wake_released_rx.borrow_and_update() >= snap.generation {
+                return Ok(());
+            }
+            #[cfg(test)]
+            if let Some(notify) = self
+                .0
+                .hooks
+                .wake_release_wait_entered
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                notify.notify_one();
+            }
+            tokio::select! {
+                biased;
+                _ = self.0.cancel.cancelled() => return Err("Remote channel closed".into()),
+                _ = wait_for_power_change(&mut power_rx) => {}
+                _ = wait_for_u64_change(&mut wake_released_rx) => {}
+            }
+        }
+    }
+
+    pub(super) fn begin_sleep(
+        &self,
+        generation: u64,
+        deadline: tokio::time::Instant,
+    ) -> ClientSleepSnapshot {
+        let mut targets = Vec::new();
+        let mut pre_recorded = Vec::new();
+        {
+            let routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
+            for route in routes.values() {
+                if route.cancel.is_cancelled() {
+                    let mut handoff = route.handoff.lock().unwrap_or_else(|e| e.into_inner());
+                    if handoff.snapshotted_gen.is_none_or(|sg| sg < generation) {
+                        if let Some((g, Some(outcome))) = handoff.close_outcome {
+                            if g >= generation {
+                                handoff.snapshotted_gen = Some(generation);
+                                pre_recorded.push(outcome);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let close_handle = {
+                    let mut handoff = route.handoff.lock().unwrap_or_else(|e| e.into_inner());
+                    handoff.sleep_requested = Some((generation, deadline));
+                    handoff.snapshotted_gen = Some(generation);
+                    handoff.close_handle.clone()
+                };
+                let parked_rx = route.parked_rx();
+                let parked_tx = route.parked_tx();
+                let handoff_ref = route.handoff.clone();
+                if let Some(handle) = &close_handle {
+                    let handoff_for_done = handoff_ref.clone();
+                    handle.trigger_close(
+                        Some(generation),
+                        CloseCode::Away,
+                        deadline,
+                        Some(Box::new(move |outcome| {
+                            let latest = {
+                                let mut handoff =
+                                    handoff_for_done.lock().unwrap_or_else(|e| e.into_inner());
+                                let latest = handoff
+                                    .sleep_requested
+                                    .map_or(generation, |(req_gen, _)| req_gen.max(generation));
+                                handoff.close_outcome = Some((latest, Some(outcome)));
+                                latest
+                            };
+                            advance_parked(&parked_tx, latest);
+                        })),
+                    );
+                }
+                targets.push(SnapshottedTarget {
+                    parked_rx,
+                    close_handle,
+                    route_handoff: Some(handoff_ref),
+                    pair_entry: None,
+                });
+            }
+        }
+        let mut to_advance = Vec::new();
+        {
+            let mut active_pairs = self
+                .0
+                .active_pairs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (g, outcome) in active_pairs.early_outcomes.drain(..) {
+                if g >= generation {
+                    pre_recorded.push(outcome);
+                }
+            }
+            for entry in active_pairs.entries.values() {
+                let (close_handle, pre_outcome) = {
+                    let mut state = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.sleep_requested = Some((generation, deadline));
+                    state.snapshotted_gen = Some(generation);
+                    if state.transport_closed {
+                        to_advance.push((entry.parked_tx.clone(), generation));
+                        let pre = state
+                            .close_outcome
+                            .filter(|(g, _)| *g >= generation)
+                            .and_then(|(_, outcome)| outcome);
+                        (None, Some(pre))
+                    } else {
+                        (state.close_handle.clone(), None)
+                    }
+                };
+                if let Some(pre) = pre_outcome {
+                    if let Some(outcome) = pre {
+                        pre_recorded.push(outcome);
+                    }
+                    continue;
+                }
+                let parked_rx = entry.parked_tx.subscribe();
+                if let Some(handle) = &close_handle {
+                    let entry_for_done = entry.clone();
+                    handle.trigger_close(
+                        Some(generation),
+                        CloseCode::Away,
+                        deadline,
+                        Some(Box::new(move |outcome| {
+                            let latest = {
+                                let mut state = entry_for_done
+                                    .state
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                let latest = state
+                                    .sleep_requested
+                                    .map_or(generation, |(req_gen, _)| req_gen.max(generation));
+                                state.close_outcome = Some((latest, Some(outcome)));
+                                state.transport_closed = true;
+                                state.close_handle = None;
+                                latest
+                            };
+                            advance_parked(&entry_for_done.parked_tx, latest);
+                        })),
+                    );
+                }
+                targets.push(SnapshottedTarget {
+                    parked_rx,
+                    close_handle,
+                    route_handoff: None,
+                    pair_entry: Some(entry.clone()),
+                });
+            }
+        }
+        for (parked_tx, gen_to_publish) in to_advance {
+            advance_parked(&parked_tx, gen_to_publish);
+        }
+        ClientSleepSnapshot {
+            targets,
+            pre_recorded,
+        }
+    }
+
+    pub(super) async fn wait_parked(
+        &self,
+        snapshot: ClientSleepSnapshot,
+        generation: u64,
+        deadline: tokio::time::Instant,
+    ) -> ClientSleepSummary {
+        let futures = snapshot.targets.into_iter().map(|mut target| {
+            #[cfg(test)]
+            let after_wait_for_gate = self
+                .0
+                .hooks
+                .wait_parked_after_wait_for_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            async move {
+            let waited_ok = tokio::time::timeout_at(
+                deadline,
+                target.parked_rx.wait_for(|&parked| parked >= generation),
+            )
+            .await
+            .is_ok();
+            #[cfg(test)]
+            if waited_ok {
+                if let Some(gate) = after_wait_for_gate {
+                    gate.wait().await;
+                }
+            }
+            if waited_ok {
+                target
+                    .close_handle
+                    .as_ref()
+                    .and_then(|h| h.outcome())
+                    .or_else(|| {
+                        target.pair_entry.as_ref().and_then(|e| {
+                            let state = e.state.lock().unwrap_or_else(|e| e.into_inner());
+                            state
+                                .close_outcome
+                                .filter(|(g, _)| *g >= generation)
+                                .and_then(|(_, outcome)| outcome)
+                                .or_else(|| state.close_handle.as_ref().and_then(|h| h.outcome()))
+                        })
+                    })
+                    .or_else(|| {
+                        target.route_handoff.as_ref().and_then(|h| {
+                            let state = h.lock().unwrap_or_else(|e| e.into_inner());
+                            state
+                                .close_outcome
+                                .filter(|(g, _)| *g >= generation)
+                                .and_then(|(_, outcome)| outcome)
+                                .or_else(|| state.close_handle.as_ref().and_then(|h| h.outcome()))
+                        })
+                    })
+            } else {
+                let handle = target
+                    .close_handle
+                    .or_else(|| {
+                        target.route_handoff.as_ref().and_then(|h| {
+                            h.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .close_handle
+                                .clone()
+                        })
+                    })
+                    .or_else(|| {
+                        target.pair_entry.as_ref().and_then(|e| {
+                            e.state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .close_handle
+                                .clone()
+                        })
+                    });
+                let outcome = handle.map_or(liveness::CloseOutcome::TimedOut, |h| {
+                    h.abort_timeout()
+                });
+                if let Some(entry) = target.pair_entry {
+                    let latest = {
+                        let mut state = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let latest = state
+                            .sleep_requested
+                            .map_or(generation, |(req_gen, _)| req_gen.max(generation));
+                        state.close_outcome = Some((latest, Some(outcome)));
+                        state.transport_closed = true;
+                        state.close_handle = None;
+                        latest
+                    };
+                    advance_parked(&entry.parked_tx, latest);
+                }
+                if let Some(handoff) = target.route_handoff {
+                    let mut state = handoff.lock().unwrap_or_else(|e| e.into_inner());
+                    let latest = state
+                        .sleep_requested
+                        .map_or(generation, |(req_gen, _)| req_gen.max(generation));
+                    state.close_outcome = Some((latest, Some(outcome)));
+                }
+                log::warn!(
+                    "remote: client transport close timed out on sleep (gen={generation}, outcome={outcome:?})"
+                );
+                Some(outcome)
+            }
+            }
+        });
+        let outcomes = futures_util::future::join_all(futures).await;
+        let mut summary = ClientSleepSummary::default();
+        for outcome in snapshot
+            .pre_recorded
+            .into_iter()
+            .chain(outcomes.into_iter().flatten())
+        {
+            match outcome {
+                liveness::CloseOutcome::Sent => summary.sent += 1,
+                liveness::CloseOutcome::TimedOut => summary.timed_out += 1,
+                liveness::CloseOutcome::AlreadyClosed => {}
+            }
+        }
+        summary
+    }
+
     async fn cached(&self) -> tokio::sync::MutexGuard<'_, Cached> {
         let mut cached = self.0.cached.lock().await;
         let current = self.0.status.borrow().clone();
         if cached.synchronize(&current) {
-            for (_, route) in self.0.routes.lock().await.drain() {
+            let drained: Vec<_> = self
+                .0
+                .routes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain()
+                .collect();
+            for (_, route) in drained {
                 route.cancel.cancel();
             }
         }
@@ -236,6 +658,19 @@ impl Client {
         Ok(keys)
     }
     async fn update_key(&self, fingerprint: String, key: Option<ClientKey>) -> Result<()> {
+        #[cfg(test)]
+        {
+            let gate = self
+                .0
+                .hooks
+                .update_key_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(gate) = gate {
+                gate.wait().await;
+            }
+        }
         let mut cached = self.cached().await;
         let store = self.0.store.clone();
         let writes = self.0.writes.clone();
@@ -262,6 +697,10 @@ impl Client {
     }
 
     pub async fn computers(&self) -> Result<Vec<Computer>> {
+        if self.is_sleeping() {
+            return Err(SLEEPING_ERROR.into());
+        }
+        self.wait_for_wake_release().await?;
         let context = self.context().await?;
         let mut cache = self.0.directory.lock().await;
         let generation = self.0.http.generation();
@@ -276,7 +715,23 @@ impl Client {
         let mut computers = match cached {
             Some(entry) => entry.computers.clone()?,
             None => {
-                let computers = self.service().await?.list(&context).await;
+                #[cfg(test)]
+                {
+                    let gate = self
+                        .0
+                        .hooks
+                        .before_list_gate
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if let Some(gate) = gate {
+                        gate.wait().await;
+                    }
+                }
+                let service = self.service().await?;
+                self.wait_for_wake_release().await?;
+                let generation = self.0.http.generation();
+                let computers = service.list(&context).await;
                 let after_generation = self.0.http.generation();
                 let rate_limited = is_rate_limited(&computers);
                 let delay = if rate_limited { 60 } else { 5 };
@@ -314,7 +769,7 @@ impl Client {
             .0
             .routes
             .lock()
-            .await
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .find(|route| route.computer == id && !route.cancel.is_cancelled())
             .map(|route| route.fingerprint.clone());
@@ -322,14 +777,27 @@ impl Client {
             Some(fingerprint) => fingerprint,
             None => self.computer(&id).await?.fingerprint,
         };
-        if let Some(route) = self.0.routes.lock().await.remove(&fingerprint) {
+        if let Some(route) = self
+            .0
+            .routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&fingerprint)
+        {
             route.cancel.cancel();
         }
         self.update_key(fingerprint, None).await
     }
     pub async fn reset(&self) -> Result<()> {
         let _pairing = self.0.pairing.lock().await;
-        for (_, route) in self.0.routes.lock().await.drain() {
+        let drained: Vec<_> = self
+            .0
+            .routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .collect();
+        for (_, route) in drained {
             route.cancel.cancel();
         }
         let mut cached = self.cached().await;
@@ -347,39 +815,286 @@ impl Client {
     }
     pub async fn pair(&self, id: String, pin: Secret) -> Result<()> {
         remote::validate_pin_format(&pin.0).map_err(|error| error.message())?;
+        if self.is_fenced() {
+            return Err(SLEEPING_ERROR.into());
+        }
         let computer = self.computer(&id).await?;
         let _pairing = self.0.pairing.lock().await;
         if self.keys().await?.0.contains_key(&computer.fingerprint) {
             return Err("This computer is already paired; Forget it before pairing again.".into());
         }
-        if let Some(route) = self.0.routes.lock().await.get(&computer.fingerprint) {
+        if let Some(route) = self
+            .0
+            .routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&computer.fingerprint)
+        {
             if !route.cancel.is_cancelled() {
                 return Err("A channel to this computer is already open.".into());
             }
         }
         let context = self.context().await?;
         let key = remote::HostKey::generate().map_err(|_| "Could not generate a client key")?;
-        let (socket, http_generation) = self
-            .service()
-            .await?
-            .open(&context, &id)
-            .await
-            .map_err(|f| f.message)?;
-        let (socket, records, public, welcome) =
-            match route::pair(socket, &key, &pin, pairing_label(&context.name)).await {
-                Ok(paired) => paired,
-                Err(error) => {
-                    if error.transport {
-                        if let Some(generation) = http_generation {
-                            self.0.http.invalidate_generation(generation);
+
+        let service = self.service().await?;
+        #[cfg(test)]
+        {
+            let gate = self
+                .0
+                .hooks
+                .before_pair_open_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(gate) = gate {
+                gate.wait().await;
+            }
+        }
+        self.wait_for_wake_release().await?;
+        let pair_id = self.0.next_pair_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let (parked_tx, _) = watch::channel(0u64);
+        let entry = Arc::new(PairEntry {
+            state: StdMutex::new(PairState {
+                close_handle: None,
+                transport_closed: false,
+                sleep_requested: None,
+                close_outcome: None,
+                snapshotted_gen: None,
+            }),
+            parked_tx: Arc::new(parked_tx),
+        });
+        let pair_start_sleep_gen = {
+            let mut active = self
+                .0
+                .active_pairs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let snap = *self.0.power_rx.borrow();
+            if snap.sleeping || *self.0.wake_released_rx.borrow() < snap.generation {
+                return Err(SLEEPING_ERROR.into());
+            }
+            active.entries.insert(pair_id, entry.clone());
+            snap.last_sleep_gen
+        };
+
+        struct PairGuard {
+            client: Client,
+            pair_id: u64,
+            entry: Arc<PairEntry>,
+            disarmed: bool,
+        }
+        impl Drop for PairGuard {
+            fn drop(&mut self) {
+                if !self.disarmed {
+                    let req_gen = {
+                        let mut active = self
+                            .client
+                            .0
+                            .active_pairs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        active.entries.remove(&self.pair_id);
+                        let state = self.entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some((g, Some(outcome))) = state.close_outcome {
+                            if state.snapshotted_gen.is_none_or(|sg| sg < g) {
+                                active.early_outcomes.push((g, outcome));
+                            }
                         }
+                        state.sleep_requested.map(|(g, _)| g)
+                    };
+                    if let Some(g) = req_gen {
+                        advance_parked(&self.entry.parked_tx, g);
                     }
-                    return Err(error.message);
                 }
-            };
+            }
+        }
+        let mut pair_guard = PairGuard {
+            client: self.clone(),
+            pair_id,
+            entry: entry.clone(),
+            disarmed: false,
+        };
+
+        let mut power_rx = self.subscribe_power();
+        let pre_http_gen = self.0.http.generation();
+        enum OpenOutcome {
+            Opened(Box<(transport::Socket, Option<u64>)>),
+            Power(liveness::PowerSnapshot),
+            Failed(String),
+        }
+        let open_res = {
+            let open_fut = service.open(&context, &id);
+            tokio::pin!(open_fut);
+            loop {
+                let snap = *power_rx.borrow_and_update();
+                if snap.sleeping
+                    || snap.last_sleep_gen > pair_start_sleep_gen
+                    || *self.0.wake_released_rx.borrow() < snap.generation
+                {
+                    break OpenOutcome::Power(snap);
+                }
+                tokio::select! {
+                    biased;
+                    _ = wait_for_power_change(&mut power_rx) => {}
+                    res = &mut open_fut => break match res {
+                        Ok(opened) => OpenOutcome::Opened(Box::new(opened)),
+                        Err(f) => OpenOutcome::Failed(f.message),
+                    },
+                }
+            }
+        };
+        let (mut socket, http_generation) = match open_res {
+            OpenOutcome::Opened(opened) => *opened,
+            OpenOutcome::Power(snap) => {
+                self.0.http.invalidate_generation(pre_http_gen);
+                let park_gen = if snap.sleeping {
+                    snap.generation
+                } else {
+                    snap.last_sleep_gen
+                };
+                {
+                    let mut state = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.close_outcome = Some((park_gen, None));
+                    state.transport_closed = true;
+                }
+                advance_parked(&entry.parked_tx, park_gen);
+                return Err(SLEEPING_ERROR.into());
+            }
+            OpenOutcome::Failed(message) => return Err(message),
+        };
+
+        enum PairStep {
+            Paired(
+                Box<(
+                    runner_core::companion::channel::Records,
+                    Vec<u8>,
+                    c::Welcome,
+                )>,
+            ),
+            Power(liveness::PowerSnapshot),
+            Failed(route::RouteError),
+        }
+        let label = pairing_label(&context.name);
+        let pair_res = {
+            let pair_fut = route::pair(&mut socket, &key, &pin, label);
+            tokio::pin!(pair_fut);
+            loop {
+                let snap = *power_rx.borrow_and_update();
+                if snap.sleeping || snap.last_sleep_gen > pair_start_sleep_gen {
+                    break PairStep::Power(snap);
+                }
+                tokio::select! {
+                    biased;
+                    _ = wait_for_power_change(&mut power_rx) => {}
+                    res = &mut pair_fut => break match res {
+                        Ok(paired) => PairStep::Paired(Box::new(paired)),
+                        Err(err) => PairStep::Failed(err),
+                    },
+                }
+            }
+        };
+        let (records, public, welcome) = match pair_res {
+            PairStep::Paired(paired) => *paired,
+            PairStep::Power(snap) => {
+                #[cfg(test)]
+                {
+                    let gate = self
+                        .0
+                        .hooks
+                        .pair_before_raw_close_gate
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if let Some(gate) = gate {
+                        gate.wait().await;
+                    }
+                }
+                let close_outcome =
+                    transport::close_raw_socket(socket, CloseCode::Away, snap.close_deadline())
+                        .await;
+                if let Some(generation) = http_generation {
+                    self.0.http.invalidate_generation(generation);
+                }
+                let park_gen = if snap.sleeping {
+                    snap.generation
+                } else {
+                    snap.last_sleep_gen
+                };
+                {
+                    let mut state = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.close_outcome = Some((park_gen, Some(close_outcome)));
+                    state.transport_closed = true;
+                }
+                advance_parked(&entry.parked_tx, park_gen);
+                return Err(SLEEPING_ERROR.into());
+            }
+            PairStep::Failed(error) => {
+                if error.transport {
+                    if let Some(generation) = http_generation {
+                        self.0.http.invalidate_generation(generation);
+                    }
+                }
+                return Err(error.message);
+            }
+        };
         if remote::fingerprint(&public) != computer.fingerprint {
             return Err("The computer's identity does not match the account listing.".into());
         }
+
+        #[cfg(test)]
+        {
+            let gate = self
+                .0
+                .hooks
+                .pair_before_install_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(gate) = gate {
+                gate.wait().await;
+            }
+        }
+
+        let (mut writer, incoming) = route::Writer::new(socket);
+        let close_handle = writer.close_handle();
+        let trigger_target = {
+            let mut state = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.close_handle = Some(close_handle.clone());
+            let snap = *self.0.power_rx.borrow();
+            state
+                .sleep_requested
+                .filter(|(req_gen, _)| *req_gen > pair_start_sleep_gen)
+                .or_else(|| {
+                    (snap.sleeping || snap.last_sleep_gen > pair_start_sleep_gen)
+                        .then(|| (snap.last_sleep_gen, snap.close_deadline()))
+                })
+        };
+        if let Some((sleep_gen, deadline)) = trigger_target {
+            let entry_for_done = entry.clone();
+            close_handle.trigger_close(
+                Some(sleep_gen),
+                CloseCode::Away,
+                deadline,
+                Some(Box::new(move |outcome| {
+                    let latest = {
+                        let mut state = entry_for_done
+                            .state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let latest = state
+                            .sleep_requested
+                            .map_or(sleep_gen, |(req_gen, _)| req_gen.max(sleep_gen));
+                        state.close_outcome = Some((latest, Some(outcome)));
+                        state.transport_closed = true;
+                        state.close_handle = None;
+                        latest
+                    };
+                    advance_parked(&entry_for_done.parked_tx, latest);
+                })),
+            );
+        }
+
         self.update_key(
             computer.fingerprint.clone(),
             Some(ClientKey {
@@ -390,17 +1105,72 @@ impl Client {
             }),
         )
         .await?;
-        let handle = route::spawn(
-            self.clone(),
-            computer,
-            context,
-            Some((socket, records, welcome, http_generation)),
-        );
-        self.0
-            .routes
-            .lock()
-            .await
-            .insert(handle.fingerprint.clone(), handle);
+
+        let dispose_deadline = {
+            let mut routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
+            let mut active = self
+                .0
+                .active_pairs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let state = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            let snap = *self.0.power_rx.borrow();
+            let released = *self.0.wake_released_rx.borrow();
+            let can_install = !snap.sleeping
+                && released >= snap.generation
+                && snap.last_sleep_gen == pair_start_sleep_gen
+                && !state.transport_closed
+                && state
+                    .sleep_requested
+                    .is_none_or(|(req_gen, _)| req_gen <= pair_start_sleep_gen)
+                && !close_handle.is_sleep_closed();
+            if can_install {
+                let handle = route::spawn(
+                    self.clone(),
+                    computer,
+                    context,
+                    Some(route::InitialRoute {
+                        writer,
+                        incoming,
+                        records,
+                        welcome,
+                        http_generation,
+                        admitted_sleep_gen: pair_start_sleep_gen,
+                    }),
+                    None,
+                );
+                routes.insert(handle.fingerprint.clone(), handle);
+                drop(state);
+                active.entries.remove(&pair_id);
+                pair_guard.disarmed = true;
+                return Ok(());
+            }
+            let deadline = state
+                .sleep_requested
+                .filter(|(req_gen, _)| *req_gen > pair_start_sleep_gen)
+                .map_or_else(|| snap.close_deadline(), |(_, d)| d);
+            (snap.last_sleep_gen, deadline)
+        };
+
+        let close_outcome = writer.close(CloseCode::Away, dispose_deadline.1).await;
+        drop((writer, incoming));
+        let latest = {
+            let mut state = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.transport_closed = true;
+            state.close_handle = None;
+            let latest = state
+                .sleep_requested
+                .map_or(dispose_deadline.0, |(req_gen, _)| {
+                    req_gen.max(dispose_deadline.0)
+                });
+            if state.close_outcome.is_none_or(|(prev_gen, prev)| {
+                latest > prev_gen || (latest == prev_gen && prev.is_none())
+            }) {
+                state.close_outcome = Some((latest, Some(close_outcome)));
+            }
+            latest
+        };
+        advance_parked(&entry.parked_tx, latest);
         Ok(())
     }
     async fn route(&self, id: &str) -> Result<route::Handle> {
@@ -410,30 +1180,52 @@ impl Client {
                 .0
                 .routes
                 .lock()
-                .await
+                .unwrap_or_else(|e| e.into_inner())
                 .values()
                 .find(|r| r.computer == id && !r.cancel.is_cancelled())
             {
                 return Ok(route.clone());
             }
         }
+        if self.is_sleeping() {
+            return Err(SLEEPING_ERROR.into());
+        }
         let computer = self.computer(id).await?;
         let context = self.context().await?;
-        let mut routes = self.0.routes.lock().await;
-        if let Some(route) = routes
-            .get(&computer.fingerprint)
-            .filter(|r| !r.cancel.is_cancelled() && r.computer == computer.id)
+        let route = {
+            let mut routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(route) = routes
+                .get(&computer.fingerprint)
+                .filter(|r| !r.cancel.is_cancelled() && r.computer == computer.id)
+            {
+                return Ok(route.clone());
+            }
+            if let Some(old) = routes.remove(&computer.fingerprint) {
+                old.cancel.cancel();
+            }
+            if !computer.paired {
+                return Err("Pair with this computer first.".into());
+            }
+            if self.is_fenced() {
+                return Err(SLEEPING_ERROR.into());
+            }
+            let route = route::spawn(self.clone(), computer, context, None, None);
+            routes.insert(route.fingerprint.clone(), route.clone());
+            route
+        };
+        #[cfg(test)]
         {
-            return Ok(route.clone());
+            let gate = self
+                .0
+                .hooks
+                .after_route_spawn_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(gate) = gate {
+                gate.wait().await;
+            }
         }
-        if let Some(old) = routes.remove(&computer.fingerprint) {
-            old.cancel.cancel();
-        }
-        if !computer.paired {
-            return Err("Pair with this computer first.".into());
-        }
-        let route = route::spawn(self.clone(), computer, context, None);
-        routes.insert(route.fingerprint.clone(), route.clone());
         Ok(route)
     }
     pub async fn request(
@@ -472,23 +1264,81 @@ impl Client {
         serde_json::from_value(value).map_err(|_| "Invalid remote overview".into())
     }
     pub async fn follow(&self, id: String, owner: u64, follow: bool) -> Result<()> {
-        let route = if follow {
-            self.route(&id).await?
-        } else {
-            let routes = self.0.routes.lock().await;
-            let Some(route) = routes
-                .values()
-                .find(|r| r.computer == id && !r.cancel.is_cancelled())
-                .cloned()
-            else {
+        if !follow {
+            let route = {
+                let routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
+                routes
+                    .values()
+                    .find(|r| r.computer == id && !r.cancel.is_cancelled())
+                    .cloned()
+            };
+            let Some(route) = route else {
                 return Ok(());
             };
-            route
-        };
-        route.send(route::Command::Follow(owner, follow)).await
+            return route.send(route::Command::Follow(owner, false)).await;
+        }
+        drop(self.cached().await);
+        if signed_in(&self.0.status.borrow()) {
+            let existing = {
+                let routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
+                routes
+                    .values()
+                    .find(|r| r.computer == id && !r.cancel.is_cancelled())
+                    .cloned()
+            };
+            if let Some(route) = existing {
+                return route.send(route::Command::Follow(owner, true)).await;
+            }
+        }
+        if self.is_sleeping() {
+            let context = self.context().await?;
+            let mut computer = {
+                let cache = self.0.directory.lock().await;
+                cache
+                    .as_ref()
+                    .filter(|entry| entry.origin == context.origin && entry.host == context.host_id)
+                    .and_then(|entry| entry.computers.as_ref().ok())
+                    .and_then(|list| list.iter().find(|c| c.id == id && !c.is_self).cloned())
+            }
+            .ok_or_else(|| SLEEPING_ERROR.to_owned())?;
+            let keys = self.keys().await?;
+            if !keys.0.contains_key(&computer.fingerprint) {
+                return Err("Pair with this computer first.".into());
+            }
+            computer.paired = true;
+            let existing = {
+                let mut routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(route) = routes
+                    .get(&computer.fingerprint)
+                    .filter(|r| !r.cancel.is_cancelled() && r.computer == computer.id)
+                {
+                    Some(route.clone())
+                } else {
+                    if let Some(old) = routes.remove(&computer.fingerprint) {
+                        old.cancel.cancel();
+                    }
+                    let route = route::spawn(self.clone(), computer, context, None, Some(owner));
+                    routes.insert(route.fingerprint.clone(), route);
+                    None
+                }
+            };
+            if let Some(route) = existing {
+                return route.send(route::Command::Follow(owner, true)).await;
+            }
+            return Ok(());
+        }
+        let route = self.route(&id).await?;
+        route.send(route::Command::Follow(owner, true)).await
     }
     pub async fn owner_gone(&self, owner: u64) {
-        let routes: Vec<_> = self.0.routes.lock().await.values().cloned().collect();
+        let routes: Vec<_> = self
+            .0
+            .routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
         for route in routes {
             let _ = route.send(route::Command::Follow(owner, false)).await;
         }
@@ -511,17 +1361,19 @@ impl Client {
     }
     pub async fn input(&self, computer: String, session: String, bytes: Vec<u8>) -> Result<()> {
         // Input uses an existing ready route only. Opening or reconnecting must never queue keystrokes.
-        let routes = self.0.routes.lock().await;
-        let route = routes
-            .values()
-            .find(|r| r.computer == computer)
-            .ok_or("Remote computer is disconnected; input was discarded.")?
-            .clone();
-        let generation = route.generation();
-        if !route.ready.load(std::sync::atomic::Ordering::Acquire) {
-            return Err("Remote computer is reconnecting; input was discarded.".into());
-        }
-        drop(routes);
+        let (route, generation) = {
+            let routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
+            let route = routes
+                .values()
+                .find(|r| r.computer == computer)
+                .ok_or("Remote computer is disconnected; input was discarded.")?
+                .clone();
+            let generation = route.generation();
+            if !route.ready.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("Remote computer is reconnecting; input was discarded.".into());
+            }
+            (route, generation)
+        };
         route.input(generation, session, bytes).await
     }
 
@@ -535,7 +1387,7 @@ impl Client {
         cell_width: u16,
         cell_height: u16,
     ) -> Result<()> {
-        let routes = self.0.routes.lock().await;
+        let routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
         let route = routes
             .values()
             .find(|r| r.computer == computer && r.ready.load(std::sync::atomic::Ordering::Acquire))

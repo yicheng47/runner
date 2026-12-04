@@ -41,6 +41,11 @@ impl Relay {
             status: tokio::sync::watch::channel(self.machine.status.clone()).0,
             trust: tokio::sync::watch::channel(self.machine.trust()).0,
         };
+        let host_gate = super::super::HostSleepGate::new();
+        let (_, mut power_rx) =
+            tokio::sync::watch::channel(super::super::liveness::PowerSnapshot::awake());
+        let (_, wake_released_rx) = tokio::sync::watch::channel(0u64);
+        let hooks = super::super::TestHooks::default();
         super::super::perform(
             &mut self.machine,
             effects,
@@ -52,6 +57,12 @@ impl Relay {
             &tx,
             &clock,
             &writes,
+            &host_gate,
+            &mut power_rx,
+            &wake_released_rx,
+            0,
+            None,
+            &hooks,
         )
         .await
         .map_err(str::to_owned)?;

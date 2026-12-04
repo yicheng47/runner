@@ -654,7 +654,7 @@ impl Stream {
                 queue.close();
             }
             let cancel_queue = queue.clone();
-            let tx = handle.tx.clone();
+            let route = handle.clone();
             let target = self.config.session.clone();
             let runtime = tokio::runtime::Handle::current();
             let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -663,10 +663,10 @@ impl Stream {
                     return;
                 }
                 cancel_queue.close();
-                let tx = tx.clone();
+                let route = route.clone();
                 let target = target.clone();
                 runtime.spawn(async move {
-                    let _ = tx.send(route::Command::Detach(target, subscriber)).await;
+                    let _ = route.send(route::Command::Detach(target, subscriber)).await;
                 });
             });
             self.listeners.insert(subscriber, queue.clone());

@@ -1,3 +1,4 @@
+use super::super::{CloseRequest, DoneGuard};
 use super::*;
 use futures_util::{SinkExt, StreamExt};
 use runner_core::companion::channel::{
@@ -13,7 +14,7 @@ const PING_INTERVAL: Duration = Duration::from_secs(5);
 const PING_TIMEOUT: Duration = Duration::from_secs(10);
 const LATENCY_SAMPLES: usize = 3;
 const ROUTE_TIMEOUT: Duration = Duration::from_secs(15);
-const WRITER_CAPACITY: usize = 8;
+pub(super) const WRITER_CAPACITY: usize = 8;
 const ECHO_SAMPLES: usize = 5;
 
 struct Input {
@@ -52,7 +53,7 @@ pub(super) struct RouteError {
     pub transport: bool,
 }
 impl RouteError {
-    fn transport(message: impl Into<String>) -> Self {
+    pub(super) fn transport(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             transport: true,
@@ -76,9 +77,48 @@ impl From<&str> for RouteError {
     }
 }
 
-struct Writer {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WriterExit {
+    ChannelClosed,
+    SleepClosed {
+        generation: u64,
+        outcome: liveness::CloseOutcome,
+    },
+}
+
+async fn finish_writer_close(
+    req: CloseRequest,
+    sink: &mut futures_util::stream::SplitSink<transport::Socket, Message>,
+    done: &DoneGuard,
+) -> WriterExit {
+    let outcome = if tokio::time::Instant::now() >= req.deadline {
+        liveness::CloseOutcome::TimedOut
+    } else {
+        match tokio::time::timeout_at(req.deadline, async {
+            sink.feed(Message::Close(Some(req.frame))).await?;
+            sink.flush().await
+        })
+        .await
+        {
+            Ok(Ok(())) => liveness::CloseOutcome::Sent,
+            Ok(Err(_)) => liveness::CloseOutcome::AlreadyClosed,
+            Err(_) => liveness::CloseOutcome::TimedOut,
+        }
+    };
+    done.finish(outcome);
+    if let Some(on_done) = req.on_done {
+        on_done(outcome);
+    }
+    WriterExit::SleepClosed {
+        generation: req.sleep_gen.unwrap_or(0),
+        outcome,
+    }
+}
+
+pub(super) struct Writer {
     tx: mpsc::Sender<Frame>,
-    task: tokio::task::JoinHandle<std::result::Result<(), RouteError>>,
+    close_handle: WriterCloseHandle,
+    task: tokio::task::JoinHandle<std::result::Result<WriterExit, RouteError>>,
     sent: mpsc::UnboundedReceiver<(String, Instant)>,
 }
 impl Drop for Writer {
@@ -87,34 +127,102 @@ impl Drop for Writer {
     }
 }
 impl Writer {
-    fn new(
+    pub(super) fn new(
         socket: transport::Socket,
     ) -> (Self, futures_util::stream::SplitStream<transport::Socket>) {
         let (mut sink, stream) = socket.split();
         let (tx, mut rx) = mpsc::channel::<Frame>(WRITER_CAPACITY);
         let (sent, received) = mpsc::unbounded_channel();
+        let (close_tx, mut close_rx) = oneshot::channel::<CloseRequest>();
+        let (done_tx, _) = watch::channel(None);
+        let task_done = done_tx.clone();
         let task = tokio::spawn(async move {
-            while let Some(mut frame) = rx.recv().await {
-                tokio::time::timeout(Duration::from_secs(10), sink.send(frame.message))
-                    .await
-                    .map_err(|_| RouteError::transport("Remote route write timed out"))?
-                    .map_err(|_| RouteError::transport("Remote route closed"))?;
+            let done = DoneGuard::new(task_done);
+            loop {
+                let mut frame = tokio::select! {
+                    biased;
+                    req = &mut close_rx => {
+                        return Ok(match req {
+                            Ok(req) => finish_writer_close(req, &mut sink, &done).await,
+                            Err(_) => WriterExit::ChannelClosed,
+                        });
+                    }
+                    frame = rx.recv() => match frame {
+                        Some(frame) => frame,
+                        None => return Ok(WriterExit::ChannelClosed),
+                    }
+                };
+                let send_fut = sink.send(frame.message);
+                tokio::pin!(send_fut);
+                tokio::select! {
+                    biased;
+                    req = &mut close_rx => {
+                        return Ok(match req {
+                            Ok(req) => finish_writer_close(req, &mut sink, &done).await,
+                            Err(_) => WriterExit::ChannelClosed,
+                        });
+                    }
+                    res = tokio::time::timeout(Duration::from_secs(10), &mut send_fut) => {
+                        res.map_err(|_| RouteError::transport("Remote route write timed out"))?
+                            .map_err(|_| RouteError::transport("Remote route closed"))?;
+                    }
+                }
                 if let Some(input) = &mut frame.input {
                     input.delivered = true;
                     let _ = sent.send((input.target.clone(), input.queued));
                 }
             }
-            Ok(())
         });
+        let close_handle = WriterCloseHandle::new(close_tx, task.abort_handle(), done_tx);
         (
             Self {
                 tx,
+                close_handle,
                 task,
                 sent: received,
             },
             stream,
         )
     }
+
+    pub(super) fn close_handle(&self) -> WriterCloseHandle {
+        self.close_handle.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn try_send_test_text(&self, text: String) -> bool {
+        self.tx
+            .try_send(Frame {
+                message: Message::Text(text.into()),
+                input: None,
+            })
+            .is_ok()
+    }
+
+    pub(super) async fn close(
+        &mut self,
+        code: CloseCode,
+        deadline: tokio::time::Instant,
+    ) -> liveness::CloseOutcome {
+        self.close_handle.trigger_close(None, code, deadline, None);
+        self.close_handle.wait_done(deadline).await
+    }
+}
+
+pub(super) struct RouteHandoff {
+    pub close_handle: Option<WriterCloseHandle>,
+    pub sleep_requested: Option<(u64, tokio::time::Instant)>,
+    pub close_outcome: Option<(u64, Option<liveness::CloseOutcome>)>,
+    pub snapshotted_gen: Option<u64>,
+}
+
+pub(super) struct InitialRoute {
+    pub writer: Writer,
+    pub incoming: futures_util::stream::SplitStream<transport::Socket>,
+    pub records: Records,
+    pub welcome: c::Welcome,
+    pub http_generation: Option<u64>,
+    pub admitted_sleep_gen: u64,
 }
 fn reconnect_delay(attempt: u32) -> Duration {
     let step = (1u64 << attempt.min(5)).min(30) * 1000;
@@ -138,14 +246,23 @@ pub(super) enum Command {
     Attach(RemoteTerminal, oneshot::Sender<Result<TerminalAttachment>>),
     Detach(String, u64),
 }
+pub(super) struct QueuedCommand {
+    pub command: Command,
+    pub admitted_sleep_gen: u64,
+}
+
 #[derive(Clone)]
 pub(super) struct Handle {
     pub fingerprint: String,
     pub computer: String,
-    pub tx: mpsc::Sender<Command>,
+    pub tx: mpsc::Sender<QueuedCommand>,
     pub cancel: CancellationToken,
     pub ready: Arc<AtomicBool>,
     pub features: Arc<std::sync::Mutex<Vec<String>>>,
+    pub handoff: Arc<StdMutex<RouteHandoff>>,
+    parked_tx: Arc<watch::Sender<u64>>,
+    power_rx: watch::Receiver<liveness::PowerSnapshot>,
+    wake_released_rx: watch::Receiver<u64>,
     viewports: Arc<std::sync::Mutex<std::collections::BTreeMap<String, c::ViewportRequest>>>,
     viewport_ready: Arc<tokio::sync::Notify>,
     generation: Arc<AtomicU64>,
@@ -156,6 +273,93 @@ pub(super) struct Handle {
     events: crate::events::EventChannel,
 }
 impl Handle {
+    pub(super) fn parked_rx(&self) -> watch::Receiver<u64> {
+        self.parked_tx.subscribe()
+    }
+
+    pub(super) fn parked_tx(&self) -> Arc<watch::Sender<u64>> {
+        self.parked_tx.clone()
+    }
+
+    fn mark_parked(&self, generation: u64) {
+        advance_parked(&self.parked_tx, generation);
+    }
+
+    fn mark_parked_with_outcome(&self, generation: u64, outcome: Option<liveness::CloseOutcome>) {
+        {
+            let mut state = self.handoff.lock().unwrap_or_else(|e| e.into_inner());
+            let should_write = match state.close_outcome {
+                None => true,
+                Some((prev_gen, prev_outcome)) => {
+                    generation > prev_gen
+                        || (generation == prev_gen && (outcome.is_some() || prev_outcome.is_none()))
+                }
+            };
+            if should_write {
+                state.close_outcome = Some((generation, outcome));
+            }
+        }
+        advance_parked(&self.parked_tx, generation);
+    }
+
+    fn install_writer(
+        &self,
+        admitted_sleep_gen: u64,
+        handle: WriterCloseHandle,
+        power_rx: &watch::Receiver<liveness::PowerSnapshot>,
+        wake_released_rx: &watch::Receiver<u64>,
+    ) -> std::result::Result<(), (u64, tokio::time::Instant)> {
+        let trigger_target = {
+            let mut state = self.handoff.lock().unwrap_or_else(|e| e.into_inner());
+            state.close_handle = Some(handle.clone());
+            let snap = *power_rx.borrow();
+            state
+                .sleep_requested
+                .filter(|(req_gen, _)| *req_gen > admitted_sleep_gen)
+                .or_else(|| {
+                    (snap.sleeping
+                        || snap.last_sleep_gen > admitted_sleep_gen
+                        || *wake_released_rx.borrow() < snap.generation)
+                        .then(|| (snap.last_sleep_gen, snap.close_deadline()))
+                })
+        };
+        if let Some((sleep_gen, deadline)) = trigger_target {
+            let parked_tx = self.parked_tx.clone();
+            let handoff_for_done = self.handoff.clone();
+            handle.trigger_close(
+                Some(sleep_gen),
+                CloseCode::Away,
+                deadline,
+                Some(Box::new(move |outcome| {
+                    let latest = {
+                        let mut handoff =
+                            handoff_for_done.lock().unwrap_or_else(|e| e.into_inner());
+                        let latest = handoff
+                            .sleep_requested
+                            .map_or(sleep_gen, |(req_gen, _)| req_gen.max(sleep_gen));
+                        handoff.close_outcome = Some((latest, Some(outcome)));
+                        latest
+                    };
+                    advance_parked(&parked_tx, latest);
+                })),
+            );
+            return Err((sleep_gen, deadline));
+        }
+        Ok(())
+    }
+
+    fn clear_writer(&self, completed_sleep_gen: Option<u64>) {
+        let mut state = self.handoff.lock().unwrap_or_else(|e| e.into_inner());
+        state.close_handle = None;
+        if let Some(g) = completed_sleep_gen {
+            if state
+                .sleep_requested
+                .is_some_and(|(req_gen, _)| req_gen <= g)
+            {
+                state.sleep_requested = None;
+            }
+        }
+    }
     pub fn viewport(
         &self,
         session: String,
@@ -196,6 +400,41 @@ impl Handle {
         self.next.fetch_add(1, Ordering::Relaxed)
     }
     pub async fn send(&self, command: Command) -> Result<()> {
+        let is_local = matches!(command, Command::Follow(..) | Command::Detach(..));
+        let initial_snap = *self.power_rx.borrow();
+        let initially_fenced =
+            initial_snap.sleeping || *self.wake_released_rx.borrow() < initial_snap.generation;
+        if !is_local && initially_fenced {
+            if let Command::Request(
+                c::ClientMessage::Viewport(viewport) | c::ClientMessage::TakeControl(viewport),
+                _,
+            ) = command
+            {
+                self.viewports
+                    .lock()
+                    .unwrap()
+                    .insert(viewport.session.clone(), viewport);
+            }
+            return Err(SLEEPING_ERROR.into());
+        }
+        let permit = self.tx.reserve().await.map_err(|_| self.failure())?;
+        let snap = *self.power_rx.borrow();
+        let fenced_after_reserve = snap.sleeping
+            || *self.wake_released_rx.borrow() < snap.generation
+            || snap.last_sleep_gen > initial_snap.last_sleep_gen;
+        if !is_local && fenced_after_reserve {
+            if let Command::Request(
+                c::ClientMessage::Viewport(viewport) | c::ClientMessage::TakeControl(viewport),
+                _,
+            ) = command
+            {
+                self.viewports
+                    .lock()
+                    .unwrap()
+                    .insert(viewport.session.clone(), viewport);
+            }
+            return Err(SLEEPING_ERROR.into());
+        }
         match &command {
             Command::Request(
                 c::ClientMessage::TakeControl(request) | c::ClientMessage::Viewport(request),
@@ -211,7 +450,11 @@ impl Handle {
             }
             _ => {}
         }
-        self.tx.send(command).await.map_err(|_| self.failure())
+        permit.send(QueuedCommand {
+            command,
+            admitted_sleep_gen: initial_snap.last_sleep_gen,
+        });
+        Ok(())
     }
     pub async fn request(
         &self,
@@ -399,10 +642,17 @@ pub(super) fn spawn(
     client: Client,
     computer: Computer,
     context: Context,
-    initial: Option<(transport::Socket, Records, c::Welcome, Option<u64>)>,
+    initial: Option<InitialRoute>,
+    initial_follower: Option<u64>,
 ) -> Handle {
     let (tx, rx) = mpsc::channel(32);
     let (input, inputs) = mpsc::unbounded_channel();
+    let (parked_tx, _) = watch::channel(0u64);
+    let initial_close = initial.as_ref().map(|init| init.writer.close_handle());
+    let mut followers = HashSet::new();
+    if let Some(owner) = initial_follower {
+        followers.insert(owner);
+    }
     let handle = Handle {
         fingerprint: computer.fingerprint.clone(),
         computer: computer.id.clone(),
@@ -410,6 +660,15 @@ pub(super) fn spawn(
         cancel: client.0.cancel.child_token(),
         ready: Arc::new(AtomicBool::new(false)),
         features: Default::default(),
+        handoff: Arc::new(StdMutex::new(RouteHandoff {
+            close_handle: initial_close,
+            sleep_requested: None,
+            close_outcome: None,
+            snapshotted_gen: None,
+        })),
+        parked_tx: Arc::new(parked_tx),
+        power_rx: client.subscribe_power(),
+        wake_released_rx: client.subscribe_wake_released(),
         viewports: Default::default(),
         viewport_ready: Default::default(),
         generation: Arc::new(AtomicU64::new(0)),
@@ -421,7 +680,17 @@ pub(super) fn spawn(
     };
     let task = handle.clone();
     tokio::spawn(async move {
-        run(client, computer, context, task.clone(), rx, inputs, initial).await;
+        run(
+            client,
+            computer,
+            context,
+            task.clone(),
+            rx,
+            inputs,
+            initial,
+            followers,
+        )
+        .await;
         task.ready.store(false, Ordering::Release);
         task.cancel.cancel();
     });
@@ -565,22 +834,22 @@ async fn welcome(
     }
 }
 pub(super) async fn pair(
-    mut socket: transport::Socket,
+    socket: &mut transport::Socket,
     key: &remote::HostKey,
     pin: &Secret,
     name: &str,
-) -> std::result::Result<(transport::Socket, Records, Vec<u8>, c::Welcome), RouteError> {
+) -> std::result::Result<(Records, Vec<u8>, c::Welcome), RouteError> {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (pair, first) = BrowserPair::start(keys(key), &pin.0, rand::random(), rand::random())
             .map_err(bad_handshake)?;
-        send(&mut socket, first).await?;
+        send(socket, first).await?;
         let (transport, finish, public) = pair
-            .finish(&read(&mut socket).await?, name)
+            .finish(&read(socket).await?, name)
             .map_err(bad_handshake)?;
-        send(&mut socket, finish).await?;
+        send(socket, finish).await?;
         let mut records = Records::new(transport);
-        let welcome = welcome(&mut socket, &mut records).await?;
-        Ok((socket, records, public, welcome))
+        let welcome = welcome(socket, &mut records).await?;
+        Ok((records, public, welcome))
     })
     .await
     .map_err(|_| RouteError::transport("Pairing timed out; enter the PIN again to retry."))?
@@ -607,61 +876,172 @@ impl From<&str> for ConnectFailure {
         message.to_owned().into()
     }
 }
+
+enum ConnectOutcome {
+    Connected(Box<InitialRoute>),
+    Failed(ConnectFailure),
+    Power(liveness::PowerSnapshot, Option<liveness::CloseOutcome>),
+    Cancelled,
+}
+
+async fn connect_handshake(
+    socket: &mut transport::Socket,
+    private: &remote::HostKey,
+    public: &[u8],
+) -> std::result::Result<(Records, c::Welcome), RouteError> {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (connect, first) =
+            BrowserConnect::start(self::keys(private), public).map_err(bad_handshake)?;
+        send(socket, first).await?;
+        let mut records = Records::new(
+            connect
+                .accept(&read(socket).await?)
+                .map_err(bad_handshake)?,
+        );
+        let welcome = welcome(socket, &mut records).await?;
+        Ok::<_, RouteError>((records, welcome))
+    })
+    .await
+    .map_err(|_| RouteError::transport("Remote connect timed out"))?
+}
+
 async fn connect(
     client: &Client,
     computer: &Computer,
     context: &Context,
-) -> std::result::Result<(transport::Socket, Records, c::Welcome, Option<u64>), ConnectFailure> {
-    let keys = client.keys().await?;
-    let key = keys
-        .0
-        .get(&computer.fingerprint)
-        .ok_or("Pair with this computer first.")?;
-    if remote::fingerprint(&key.public) != computer.fingerprint {
-        return Err("The pinned computer key does not match.".into());
-    }
-    let private = remote::HostKey::from_private(&key.private.0)?;
-    let (mut socket, http_generation) = client
-        .service()
-        .await?
-        .open(context, &computer.id)
-        .await
-        .map_err(|f| ConnectFailure {
-        after: if let remote::Retry::After(seconds) = f.retry {
-            Some(Duration::from_secs(seconds))
-        } else {
-            None
-        },
-        fatal: matches!(f.retry, remote::Retry::Stop(_)) || f.code == "not_found",
-        message: f.message,
-    })?;
-    let result = tokio::time::timeout(Duration::from_secs(20), async {
-        let (connect, first) =
-            BrowserConnect::start(self::keys(&private), &key.public).map_err(bad_handshake)?;
-        send(&mut socket, first).await?;
-        let mut records = Records::new(
-            connect
-                .accept(&read(&mut socket).await?)
-                .map_err(bad_handshake)?,
-        );
-        let welcome = welcome(&mut socket, &mut records).await?;
-        Ok::<_, RouteError>((socket, records, welcome, http_generation))
-    })
-    .await
-    .map_err(|_| RouteError::transport("Remote connect timed out"));
-    let result = match result {
-        Ok(inner) => inner,
-        Err(timeout) => Err(timeout),
+    cancel: &CancellationToken,
+    power_rx: &mut watch::Receiver<liveness::PowerSnapshot>,
+    wake_released_rx: &watch::Receiver<u64>,
+    admitted_sleep_gen: u64,
+) -> ConnectOutcome {
+    let keys = match client.keys().await {
+        Ok(keys) => keys,
+        Err(err) => return ConnectOutcome::Failed(err.into()),
     };
-    match result {
-        Ok(connected) => Ok(connected),
-        Err(error) => {
+    let Some(key) = keys.0.get(&computer.fingerprint) else {
+        return ConnectOutcome::Failed("Pair with this computer first.".into());
+    };
+    if remote::fingerprint(&key.public) != computer.fingerprint {
+        return ConnectOutcome::Failed("The pinned computer key does not match.".into());
+    }
+    let private = match remote::HostKey::from_private(&key.private.0) {
+        Ok(private) => private,
+        Err(err) => return ConnectOutcome::Failed(err.into()),
+    };
+    let service = match client.service().await {
+        Ok(service) => service,
+        Err(err) => return ConnectOutcome::Failed(err.into()),
+    };
+    #[cfg(test)]
+    {
+        let gate = client
+            .0
+            .hooks
+            .before_connect_open_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(gate) = gate {
+            tokio::select! {
+                _ = cancel.cancelled() => return ConnectOutcome::Cancelled,
+                _ = gate.wait() => {}
+            }
+        }
+    }
+    let pre_open_snap = *power_rx.borrow_and_update();
+    if pre_open_snap.sleeping
+        || pre_open_snap.last_sleep_gen > admitted_sleep_gen
+        || *wake_released_rx.borrow() < pre_open_snap.generation
+    {
+        return ConnectOutcome::Power(pre_open_snap, None);
+    }
+    let pre_http_gen = client.0.http.generation();
+    let opened = {
+        let open_fut = service.open(context, &computer.id);
+        tokio::pin!(open_fut);
+        loop {
+            let snap = *power_rx.borrow_and_update();
+            if snap.sleeping
+                || snap.last_sleep_gen > admitted_sleep_gen
+                || *wake_released_rx.borrow() < snap.generation
+            {
+                break Err(Some(snap));
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return ConnectOutcome::Cancelled,
+                _ = wait_for_power_change(power_rx) => {}
+                res = &mut open_fut => break Ok(res),
+            }
+        }
+    };
+    let (mut socket, http_generation) = match opened {
+        Ok(Ok(opened)) => opened,
+        Ok(Err(f)) => {
+            return ConnectOutcome::Failed(ConnectFailure {
+                after: if let remote::Retry::After(seconds) = f.retry {
+                    Some(Duration::from_secs(seconds))
+                } else {
+                    None
+                },
+                fatal: matches!(f.retry, remote::Retry::Stop(_)) || f.code == "not_found",
+                message: f.message,
+            });
+        }
+        Err(Some(snap)) => {
+            client.0.http.invalidate_generation(pre_http_gen);
+            return ConnectOutcome::Power(snap, None);
+        }
+        Err(None) => return ConnectOutcome::Cancelled,
+    };
+    let handshake_res = {
+        let handshake = connect_handshake(&mut socket, &private, &key.public);
+        tokio::pin!(handshake);
+        loop {
+            let snap = *power_rx.borrow_and_update();
+            if snap.sleeping || snap.last_sleep_gen > admitted_sleep_gen {
+                break Err(Some(snap));
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break Err(None),
+                _ = wait_for_power_change(power_rx) => {}
+                res = &mut handshake => break Ok(res),
+            }
+        }
+    };
+    match handshake_res {
+        Ok(Ok((records, welcome))) => {
+            let (writer, incoming) = Writer::new(socket);
+            ConnectOutcome::Connected(Box::new(InitialRoute {
+                writer,
+                incoming,
+                records,
+                welcome,
+                http_generation,
+                admitted_sleep_gen,
+            }))
+        }
+        Ok(Err(error)) => {
+            drop(socket);
             if error.transport {
                 if let Some(generation) = http_generation {
                     client.0.http.invalidate_generation(generation);
                 }
             }
-            Err(ConnectFailure::from(error.message))
+            ConnectOutcome::Failed(ConnectFailure::from(error.message))
+        }
+        Err(Some(snap)) => {
+            let close_outcome =
+                transport::close_raw_socket(socket, CloseCode::Away, snap.close_deadline()).await;
+            if let Some(generation) = http_generation {
+                client.0.http.invalidate_generation(generation);
+            }
+            ConnectOutcome::Power(snap, Some(close_outcome))
+        }
+        Err(None) => {
+            drop(socket);
+            ConnectOutcome::Cancelled
         }
     }
 }
@@ -701,7 +1081,7 @@ impl Session {
         &mut self,
         handle: &Handle,
         terminals: &mut terminal::Terminals,
-        commands: &mpsc::Receiver<Command>,
+        commands: &mpsc::Receiver<QueuedCommand>,
     ) -> Result<()> {
         if commands.is_empty()
             && !self.records.sending()
@@ -867,91 +1247,597 @@ async fn wait_for_refresh(network: &mut watch::Receiver<u64>) {
     }
 }
 
+enum SessionOutcome {
+    IdleExit,
+    Lost(RouteError),
+    Power(liveness::PowerSnapshot),
+}
+
+fn drain_commands_with_error(
+    pending: &mut VecDeque<QueuedCommand>,
+    commands: &mut mpsc::Receiver<QueuedCommand>,
+    followers: &mut HashSet<u64>,
+    terminals: &mut terminal::Terminals,
+    request_error: &str,
+    attach_error: &str,
+) {
+    let mut handle_cmd = |command: Command| match command {
+        Command::Request(message, reply) => {
+            terminals.viewport(&message);
+            let _ = reply.send(Err(request_error.to_owned().into()));
+        }
+        Command::Claim { reply, .. } => {
+            let _ = reply.send(Err(request_error.to_owned().into()));
+        }
+        Command::Attach(_, reply) => {
+            let _ = reply.send(Err(attach_error.to_owned()));
+        }
+        Command::Follow(owner, follow) => {
+            if follow {
+                followers.insert(owner);
+            } else {
+                followers.remove(&owner);
+            }
+        }
+        Command::Detach(target, subscriber) => terminals.remove(&target, subscriber),
+    };
+    while let Some(queued) = pending.pop_front() {
+        handle_cmd(queued.command);
+    }
+    while let Ok(queued) = commands.try_recv() {
+        handle_cmd(queued.command);
+    }
+}
+
+fn drain_park_commands_on_wake(
+    commands: &mut mpsc::Receiver<QueuedCommand>,
+    followers: &mut HashSet<u64>,
+    terminals: &mut terminal::Terminals,
+    pending: &mut VecDeque<QueuedCommand>,
+    applied_sleep_gen: u64,
+) {
+    while let Ok(queued) = commands.try_recv() {
+        let admitted_sleep_gen = queued.admitted_sleep_gen;
+        match queued.command {
+            Command::Follow(owner, follow) => {
+                if follow {
+                    followers.insert(owner);
+                } else {
+                    followers.remove(&owner);
+                }
+            }
+            Command::Detach(target, subscriber) => {
+                terminals.remove(&target, subscriber);
+            }
+            Command::Request(message, reply) => {
+                if admitted_sleep_gen < applied_sleep_gen {
+                    terminals.viewport(&message);
+                    let _ = reply.send(Err(SLEEPING_ERROR.to_owned().into()));
+                } else {
+                    pending.push_back(QueuedCommand {
+                        command: Command::Request(message, reply),
+                        admitted_sleep_gen,
+                    });
+                }
+            }
+            Command::Claim {
+                session,
+                cols,
+                rows,
+                cell_width,
+                cell_height,
+                reply,
+            } => {
+                if admitted_sleep_gen < applied_sleep_gen {
+                    let _ = reply.send(Err(SLEEPING_ERROR.to_owned().into()));
+                } else {
+                    pending.push_back(QueuedCommand {
+                        command: Command::Claim {
+                            session,
+                            cols,
+                            rows,
+                            cell_width,
+                            cell_height,
+                            reply,
+                        },
+                        admitted_sleep_gen,
+                    });
+                }
+            }
+            Command::Attach(config, reply) => {
+                if admitted_sleep_gen < applied_sleep_gen {
+                    let _ = reply.send(Err(SLEEPING_ERROR.to_owned()));
+                } else {
+                    pending.push_back(QueuedCommand {
+                        command: Command::Attach(config, reply),
+                        admitted_sleep_gen,
+                    });
+                }
+            }
+        }
+    }
+}
+
+async fn next_command(
+    pending: &mut VecDeque<QueuedCommand>,
+    commands: &mut mpsc::Receiver<QueuedCommand>,
+) -> Option<QueuedCommand> {
+    if let Some(queued) = pending.pop_front() {
+        Some(queued)
+    } else {
+        commands.recv().await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run(
     client: Client,
     computer: Computer,
     context: Context,
     handle: Handle,
-    mut commands: mpsc::Receiver<Command>,
+    mut commands: mpsc::Receiver<QueuedCommand>,
     mut inputs: mpsc::UnboundedReceiver<Input>,
-    mut initial: Option<(transport::Socket, Records, c::Welcome, Option<u64>)>,
+    mut initial: Option<InitialRoute>,
+    mut followers: HashSet<u64>,
 ) {
-    let mut followers = HashSet::new();
+    #[cfg(test)]
+    {
+        let gate = client
+            .0
+            .hooks
+            .before_route_run_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(gate) = gate {
+            gate.wait().await;
+        }
+    }
     let mut feeds = HashSet::new();
     let mut terminals = terminal::Terminals::default();
     let mut status = client.0.status.clone();
     let mut network = client.0.http.subscribe_refresh();
+    let mut power_rx = client.subscribe_power();
+    let mut wake_released_rx = client.subscribe_wake_released();
+    let mut applied_sleep_gen = initial.as_ref().map_or_else(
+        || power_rx.borrow().last_sleep_gen,
+        |i| i.admitted_sleep_gen,
+    );
+    let mut retry_after_until: Option<(chrono::DateTime<chrono::Utc>, Duration)> = None;
+    let mut pending_wake_commands = VecDeque::<QueuedCommand>::new();
     let mut attempt = 0u32;
     let mut last_use = Instant::now();
-    loop {
+    'outer: loop {
         let _ = network.borrow_and_update();
         let current = status.borrow().clone();
         if !signed_in(&current)
             || current.origin != context.origin
             || current.host_id.as_ref() != Some(&context.host_id)
         {
+            if let Some(mut init) = initial.take() {
+                let _ = init
+                    .writer
+                    .close(CloseCode::Away, Instant::now() + Duration::from_secs(1))
+                    .await;
+                handle.clear_writer(None);
+                drop(init);
+            }
             break;
         }
-        let connecting = async {
-            match initial.take() {
-                Some(connection) => Ok(connection),
-                None => connect(&client, &computer, &context).await,
+        let mut exited_park = false;
+        let mut snap = *power_rx.borrow_and_update();
+        if initial.is_some() && (snap.sleeping || snap.last_sleep_gen > applied_sleep_gen) {
+            let mut close_outcome = None;
+            if let Some(mut init) = initial.take() {
+                close_outcome = Some(
+                    init.writer
+                        .close(CloseCode::Away, snap.close_deadline())
+                        .await,
+                );
+                handle.clear_writer(Some(snap.last_sleep_gen));
+                drop(init);
             }
-        };
-        let result = tokio::select! {
-            biased;
-            _ = handle.cancel.cancelled() => break,
-            result = connecting => result,
-        };
-        let (socket, records, welcome, http_generation) = match result {
-            Ok(connection) => connection,
-            Err(error) => {
-                *handle.failure.lock().unwrap() = Some(error.message.clone());
-                while let Ok(command) = commands.try_recv() {
-                    match command {
-                        Command::Request(message, reply) => {
-                            terminals.viewport(&message);
-                            let _ = reply.send(Err(error.message.clone().into()));
+            applied_sleep_gen = snap.last_sleep_gen;
+            if snap.sleeping {
+                handle.mark_parked_with_outcome(snap.generation, close_outcome);
+            }
+            exited_park = true;
+        }
+        if snap.sleeping || *wake_released_rx.borrow_and_update() < snap.generation {
+            drain_commands_with_error(
+                &mut pending_wake_commands,
+                &mut commands,
+                &mut followers,
+                &mut terminals,
+                SLEEPING_ERROR,
+                SLEEPING_ERROR,
+            );
+            loop {
+                let released = *wake_released_rx.borrow_and_update();
+                if snap.sleeping {
+                    if !pending_wake_commands.is_empty() {
+                        drain_commands_with_error(
+                            &mut pending_wake_commands,
+                            &mut commands,
+                            &mut followers,
+                            &mut terminals,
+                            SLEEPING_ERROR,
+                            SLEEPING_ERROR,
+                        );
+                    }
+                    handle.mark_parked(snap.generation);
+                } else if released >= snap.generation {
+                    applied_sleep_gen = snap.last_sleep_gen;
+                    handle.remember_viewports(&mut terminals);
+                    drain_park_commands_on_wake(
+                        &mut commands,
+                        &mut followers,
+                        &mut terminals,
+                        &mut pending_wake_commands,
+                        applied_sleep_gen,
+                    );
+                    if followers.is_empty()
+                        && terminals.is_empty()
+                        && pending_wake_commands.is_empty()
+                    {
+                        break 'outer;
+                    }
+                    attempt = 0;
+                    let _ = network.borrow_and_update();
+                    exited_park = true;
+                    break;
+                } else if !pending_wake_commands.is_empty() {
+                    drain_commands_with_error(
+                        &mut pending_wake_commands,
+                        &mut commands,
+                        &mut followers,
+                        &mut terminals,
+                        SLEEPING_ERROR,
+                        SLEEPING_ERROR,
+                    );
+                }
+                if followers.is_empty()
+                    && terminals.is_empty()
+                    && pending_wake_commands.is_empty()
+                    && commands.is_empty()
+                {
+                    break 'outer;
+                }
+                #[cfg(test)]
+                if !snap.sleeping && released < snap.generation {
+                    if let Some(notify) = client
+                        .0
+                        .hooks
+                        .wake_release_wait_entered
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
+                        notify.notify_one();
+                    }
+                }
+                tokio::select! {
+                    biased;
+                    _ = handle.cancel.cancelled() => break 'outer,
+                    changed = status.changed() => {
+                        let current = status.borrow_and_update();
+                        if changed.is_err()
+                            || !signed_in(&current)
+                            || current.origin != context.origin
+                            || current.host_id.as_ref() != Some(&context.host_id)
+                        {
+                            break 'outer;
                         }
-                        Command::Claim { reply, .. } => {
-                            let _ = reply.send(Err(error.message.clone().into()));
-                        }
-                        Command::Attach(_, reply) => {
-                            let _ = reply.send(Err(error.message.clone()));
-                        }
-                        Command::Follow(owner, follow) => {
-                            if follow {
-                                followers.insert(owner);
-                            } else {
-                                followers.remove(&owner);
+                    }
+                    _ = wait_for_power_change(&mut power_rx) => {
+                        snap = *power_rx.borrow_and_update();
+                    }
+                    _ = wait_for_u64_change(&mut wake_released_rx), if !snap.sleeping => {
+                        snap = *power_rx.borrow_and_update();
+                    }
+                    queued = commands.recv() => {
+                        let Some(queued) = queued else {
+                            break 'outer;
+                        };
+                        snap = *power_rx.borrow_and_update();
+                        let released = *wake_released_rx.borrow_and_update();
+                        let fenced = snap.sleeping
+                            || released < snap.generation
+                            || queued.admitted_sleep_gen < snap.last_sleep_gen;
+                        let admitted_sleep_gen = queued.admitted_sleep_gen;
+                        match queued.command {
+                            Command::Follow(owner, follow) => {
+                                if follow {
+                                    followers.insert(owner);
+                                } else {
+                                    followers.remove(&owner);
+                                }
+                            }
+                            Command::Detach(target, subscriber) => {
+                                terminals.remove(&target, subscriber);
+                            }
+                            Command::Request(message, reply) => {
+                                if fenced {
+                                    terminals.viewport(&message);
+                                    let _ = reply.send(Err(SLEEPING_ERROR.to_owned().into()));
+                                } else {
+                                    pending_wake_commands.push_back(QueuedCommand {
+                                        command: Command::Request(message, reply),
+                                        admitted_sleep_gen,
+                                    });
+                                }
+                            }
+                            Command::Claim { session, cols, rows, cell_width, cell_height, reply } => {
+                                if fenced {
+                                    let _ = reply.send(Err(SLEEPING_ERROR.to_owned().into()));
+                                } else {
+                                    pending_wake_commands.push_back(QueuedCommand {
+                                        command: Command::Claim { session, cols, rows, cell_width, cell_height, reply },
+                                        admitted_sleep_gen,
+                                    });
+                                }
+                            }
+                            Command::Attach(config, reply) => {
+                                if fenced {
+                                    let _ = reply.send(Err(SLEEPING_ERROR.to_owned()));
+                                } else {
+                                    pending_wake_commands.push_back(QueuedCommand {
+                                        command: Command::Attach(config, reply),
+                                        admitted_sleep_gen,
+                                    });
+                                }
                             }
                         }
-                        Command::Detach(target, subscriber) => {
-                            terminals.remove(&target, subscriber)
+                        if followers.is_empty()
+                            && terminals.is_empty()
+                            && pending_wake_commands.is_empty()
+                            && commands.is_empty()
+                        {
+                            break 'outer;
+                        }
+                    }
+                    input = inputs.recv() => {
+                        if input.is_none() {
+                            break 'outer;
                         }
                     }
                 }
-                client.0.events.emit("remote/connection", &serde_json::json!({"computer":computer.id,"state":"reconnecting","error":error.message}));
-                if error.fatal {
-                    break;
-                }
-                if followers.is_empty() && terminals.is_empty() && commands.is_empty() {
-                    break;
-                }
-                while inputs.try_recv().is_ok() {}
-                handle.remember_viewports(&mut terminals);
-                let delay = error.after.unwrap_or_else(|| reconnect_delay(attempt));
-                attempt = attempt.saturating_add(1);
-                tokio::select! {
-                    _ = handle.cancel.cancelled() => break,
-                    _ = tokio::time::sleep(delay) => {}
-                    _ = wait_for_refresh(&mut network), if error.after.is_none() => {
-                        attempt = 0;
+            }
+        }
+        if let Some((until, cap)) = retry_after_until {
+            let now = client.0.clock.now();
+            if now < until {
+                let remaining = (until - now).to_std().unwrap_or_default().min(cap);
+                let sleep = tokio::time::sleep(remaining);
+                tokio::pin!(sleep);
+                let mut interrupted_by_power = false;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = handle.cancel.cancelled() => break 'outer,
+                        changed = status.changed() => {
+                            let current = status.borrow_and_update();
+                            if changed.is_err()
+                                || !signed_in(&current)
+                                || current.origin != context.origin
+                                || current.host_id.as_ref() != Some(&context.host_id)
+                            {
+                                break 'outer;
+                            }
+                        }
+                        _ = wait_for_power_change(&mut power_rx) => {
+                            let cur = *power_rx.borrow_and_update();
+                            if cur.sleeping || cur.last_sleep_gen > applied_sleep_gen {
+                                interrupted_by_power = true;
+                                break;
+                            }
+                        }
+                        _ = &mut sleep => {
+                            retry_after_until = None;
+                            break;
+                        }
                     }
                 }
-                continue;
+                if interrupted_by_power {
+                    drain_commands_with_error(
+                        &mut pending_wake_commands,
+                        &mut commands,
+                        &mut followers,
+                        &mut terminals,
+                        SLEEPING_ERROR,
+                        SLEEPING_ERROR,
+                    );
+                    continue 'outer;
+                }
+            } else {
+                retry_after_until = None;
+            }
+        }
+        let admitted_sleep_gen = applied_sleep_gen;
+        let conn = if let Some(init) = initial.take() {
+            init
+        } else {
+            if exited_park {
+                handle.remember_viewports(&mut terminals);
+                drain_park_commands_on_wake(
+                    &mut commands,
+                    &mut followers,
+                    &mut terminals,
+                    &mut pending_wake_commands,
+                    applied_sleep_gen,
+                );
+                if followers.is_empty() && terminals.is_empty() && pending_wake_commands.is_empty()
+                {
+                    break;
+                }
+            }
+            match connect(
+                &client,
+                &computer,
+                &context,
+                &handle.cancel,
+                &mut power_rx,
+                &wake_released_rx,
+                admitted_sleep_gen,
+            )
+            .await
+            {
+                ConnectOutcome::Connected(conn) => *conn,
+                ConnectOutcome::Cancelled => break,
+                ConnectOutcome::Power(snap, close_outcome) => {
+                    *handle.failure.lock().unwrap() = Some(SLEEPING_ERROR.into());
+                    drain_commands_with_error(
+                        &mut pending_wake_commands,
+                        &mut commands,
+                        &mut followers,
+                        &mut terminals,
+                        SLEEPING_ERROR,
+                        SLEEPING_ERROR,
+                    );
+                    while inputs.try_recv().is_ok() {}
+                    handle.remember_viewports(&mut terminals);
+                    if !followers.is_empty() || !terminals.is_empty() {
+                        client.0.events.emit(
+                            "remote/connection",
+                            &serde_json::json!({"computer": computer.id, "state": "reconnecting"}),
+                        );
+                    }
+                    applied_sleep_gen = snap.last_sleep_gen;
+                    if snap.sleeping {
+                        handle.mark_parked_with_outcome(snap.generation, close_outcome);
+                    }
+                    if followers.is_empty()
+                        && terminals.is_empty()
+                        && pending_wake_commands.is_empty()
+                        && commands.is_empty()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                ConnectOutcome::Failed(error) => {
+                    *handle.failure.lock().unwrap() = Some(error.message.clone());
+                    drain_commands_with_error(
+                        &mut pending_wake_commands,
+                        &mut commands,
+                        &mut followers,
+                        &mut terminals,
+                        &error.message,
+                        &error.message,
+                    );
+                    client.0.events.emit("remote/connection", &serde_json::json!({"computer":computer.id,"state":"reconnecting","error":error.message}));
+                    if error.fatal {
+                        break;
+                    }
+                    if followers.is_empty()
+                        && terminals.is_empty()
+                        && pending_wake_commands.is_empty()
+                        && commands.is_empty()
+                    {
+                        break;
+                    }
+                    while inputs.try_recv().is_ok() {}
+                    handle.remember_viewports(&mut terminals);
+                    if let Some(after) = error.after {
+                        let until = client
+                            .0
+                            .clock
+                            .now()
+                            .checked_add_signed(
+                                chrono::Duration::from_std(after).unwrap_or(chrono::Duration::MAX),
+                            )
+                            .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
+                        retry_after_until = Some((until, after));
+                    }
+                    let delay = error.after.unwrap_or_else(|| reconnect_delay(attempt));
+                    attempt = attempt.saturating_add(1);
+                    let sleep = tokio::time::sleep(delay);
+                    tokio::pin!(sleep);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = handle.cancel.cancelled() => break 'outer,
+                            changed = status.changed() => {
+                                let current = status.borrow_and_update();
+                                if changed.is_err()
+                                    || !signed_in(&current)
+                                    || current.origin != context.origin
+                                    || current.host_id.as_ref() != Some(&context.host_id)
+                                {
+                                    break 'outer;
+                                }
+                            }
+                            _ = wait_for_power_change(&mut power_rx) => {
+                                let cur = *power_rx.borrow_and_update();
+                                if cur.sleeping || cur.last_sleep_gen > applied_sleep_gen {
+                                    break;
+                                }
+                            }
+                            _ = &mut sleep => {
+                                if error.after.is_some() {
+                                    retry_after_until = None;
+                                }
+                                break;
+                            }
+                            _ = wait_for_refresh(&mut network), if error.after.is_none() => {
+                                attempt = 0;
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
             }
         };
+        let InitialRoute {
+            mut writer,
+            mut incoming,
+            records,
+            welcome,
+            http_generation,
+            admitted_sleep_gen: conn_sleep_gen,
+        } = conn;
+        if let Err((sleep_gen, deadline)) = handle.install_writer(
+            conn_sleep_gen,
+            writer.close_handle(),
+            &power_rx,
+            &wake_released_rx,
+        ) {
+            let close_outcome = writer.close(CloseCode::Away, deadline).await;
+            handle.clear_writer(Some(sleep_gen));
+            drop((writer, incoming));
+            let snap = *power_rx.borrow_and_update();
+            drain_commands_with_error(
+                &mut pending_wake_commands,
+                &mut commands,
+                &mut followers,
+                &mut terminals,
+                SLEEPING_ERROR,
+                SLEEPING_ERROR,
+            );
+            while inputs.try_recv().is_ok() {}
+            handle.remember_viewports(&mut terminals);
+            if !followers.is_empty() || !terminals.is_empty() {
+                client.0.events.emit(
+                    "remote/connection",
+                    &serde_json::json!({"computer": computer.id, "state": "reconnecting"}),
+                );
+            }
+            applied_sleep_gen = snap.last_sleep_gen.max(sleep_gen);
+            if snap.sleeping {
+                handle
+                    .mark_parked_with_outcome(snap.generation.max(sleep_gen), Some(close_outcome));
+            }
+            if followers.is_empty()
+                && terminals.is_empty()
+                && pending_wake_commands.is_empty()
+                && commands.is_empty()
+            {
+                break;
+            }
+            continue;
+        }
+        retry_after_until = None;
         let answers_ping = welcome.features.iter().any(|feature| feature == "ping");
         *handle.features.lock().unwrap() = welcome.features;
         handle.generation.fetch_add(1, Ordering::AcqRel);
@@ -960,8 +1846,8 @@ async fn run(
             "remote/connection",
             &serde_json::json!({"computer":computer.id,"state":"connected"}),
         );
-        let (writer, mut incoming) = Writer::new(socket);
         let tx = writer.tx.clone();
+        let writer_close = writer.close_handle();
         let mut session = Session {
             writer,
             records,
@@ -976,6 +1862,9 @@ async fn run(
             ping_ms: None,
         };
         if terminals.reattach(&mut session, &handle).is_err() {
+            drop(tx);
+            handle.clear_writer(None);
+            drop((session, incoming));
             break;
         }
         if !followers.is_empty() {
@@ -987,38 +1876,156 @@ async fn run(
         let mut last_received = Instant::now();
         let mut relay_ping = Instant::now();
         let mut next_log = Instant::now() + Duration::from_secs(60);
-        let outcome: std::result::Result<(), RouteError> = async {
+        let outcome: SessionOutcome = async {
             loop {
-                while let Ok((target, sent)) = session.writer.sent.try_recv() { session.echo.input(&target, sent); }
+                #[cfg(test)]
+                {
+                    let gate = client
+                        .0
+                        .hooks
+                        .route_before_power_gate
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if let Some(gate) = gate {
+                        gate.wait().await;
+                    }
+                }
+                #[cfg(test)]
+                let defer_power = client.0.hooks.defer_session_power_rx.load(Ordering::Acquire);
+                #[cfg(not(test))]
+                let defer_power = false;
+                if !defer_power {
+                    let snap = *power_rx.borrow_and_update();
+                    if snap.sleeping || snap.last_sleep_gen > applied_sleep_gen {
+                        return SessionOutcome::Power(snap);
+                    }
+                }
+                while let Ok((target, sent)) = session.writer.sent.try_recv() {
+                    session.echo.input(&target, sent);
+                }
                 let writer_full = loop {
                     match tx.try_reserve() {
-                        Ok(permit) => { session.viewport(&handle, &mut terminals, &commands)?; match session.frame()? {
-                            Some(frame) => { permit.send(frame); }
-                            None => break false,
-                        } },
+                        Ok(permit) => {
+                            if let Err(err) = session.viewport(&handle, &mut terminals, &commands) {
+                                return SessionOutcome::Lost(err.into());
+                            }
+                            match session.frame() {
+                                Ok(Some(frame)) => {
+                                    permit.send(frame);
+                                }
+                                Ok(None) => break false,
+                                Err(err) => return SessionOutcome::Lost(err.into()),
+                            }
+                        }
                         Err(mpsc::error::TrySendError::Full(_)) => break true,
-                        Err(_) => return Err(RouteError::transport("Remote route closed")),
+                        Err(_) => {
+                            let snap = *power_rx.borrow_and_update();
+                            if writer_close.sleep_gen() > applied_sleep_gen
+                                || snap.sleeping
+                                || snap.last_sleep_gen > applied_sleep_gen
+                            {
+                                return SessionOutcome::Power(snap);
+                            }
+                            return SessionOutcome::Lost(RouteError::transport(
+                                "Remote route closed",
+                            ));
+                        }
                     }
                 };
                 let deadline = session.deadline();
                 tokio::select! {
-                    _ = handle.cancel.cancelled() => return Err(RouteError::protocol("Remote channel closed")),
+                    _ = handle.cancel.cancelled() => return SessionOutcome::Lost(RouteError::protocol("Remote channel closed")),
+                    _ = wait_for_power_change(&mut power_rx), if !defer_power => {
+                        let snap = *power_rx.borrow_and_update();
+                        if snap.sleeping || snap.last_sleep_gen > applied_sleep_gen {
+                            return SessionOutcome::Power(snap);
+                        }
+                    }
                     changed = status.changed() => {
                         let current = status.borrow_and_update();
-                        if changed.is_err() || !signed_in(&current) || current.origin != context.origin || current.host_id.as_ref() != Some(&context.host_id) { return Err(RouteError::protocol("Remote account changed")); }
+                        if changed.is_err() || !signed_in(&current) || current.origin != context.origin || current.host_id.as_ref() != Some(&context.host_id) {
+                            return SessionOutcome::Lost(RouteError::protocol("Remote account changed"));
+                        }
                     }
-                    _ = tokio::time::sleep_until(last_use + Duration::from_secs(60)), if followers.is_empty() && feeds.is_empty() && terminals.is_empty() && session.pending.is_empty() => { handle.cancel.cancel(); return Ok(()); }
-                    _ = tokio::time::sleep_until(last_received + ROUTE_TIMEOUT) => return Err(RouteError::transport("Remote route timed out")),
+                    _ = tokio::time::sleep_until(last_use + Duration::from_secs(60)), if followers.is_empty() && feeds.is_empty() && terminals.is_empty() && session.pending.is_empty() => {
+                        handle.cancel.cancel();
+                        return SessionOutcome::IdleExit;
+                    }
+                    _ = tokio::time::sleep_until(last_received + ROUTE_TIMEOUT) => return SessionOutcome::Lost(RouteError::transport("Remote route timed out")),
                     Some((target, sent)) = session.writer.sent.recv() => session.echo.input(&target, sent),
-                    result = &mut session.writer.task => return result.map_err(|_| RouteError::transport("Remote route writer stopped"))?,
+                    result = &mut session.writer.task => {
+                        match result {
+                            Ok(Ok(WriterExit::SleepClosed { .. })) => {
+                                return SessionOutcome::Power(*power_rx.borrow_and_update());
+                            }
+                            Ok(Ok(WriterExit::ChannelClosed)) => {
+                                let snap = *power_rx.borrow_and_update();
+                                if writer_close.sleep_gen() > applied_sleep_gen
+                                    || snap.sleeping
+                                    || snap.last_sleep_gen > applied_sleep_gen
+                                {
+                                    return SessionOutcome::Power(snap);
+                                }
+                                return SessionOutcome::Lost(RouteError::transport("Remote route closed"));
+                            }
+                            Ok(Err(err)) => {
+                                let snap = *power_rx.borrow_and_update();
+                                if writer_close.sleep_gen() > applied_sleep_gen
+                                    || snap.sleeping
+                                    || snap.last_sleep_gen > applied_sleep_gen
+                                {
+                                    return SessionOutcome::Power(snap);
+                                }
+                                return SessionOutcome::Lost(err);
+                            }
+                            Err(_) => {
+                                let snap = *power_rx.borrow_and_update();
+                                if writer_close.sleep_gen() > applied_sleep_gen
+                                    || snap.sleeping
+                                    || snap.last_sleep_gen > applied_sleep_gen
+                                {
+                                    return SessionOutcome::Power(snap);
+                                }
+                                return SessionOutcome::Lost(RouteError::transport("Remote route writer stopped"));
+                            }
+                        }
+                    }
                     permit = tx.reserve(), if writer_full => {
-                        let permit = permit.map_err(|_| RouteError::transport("Remote route closed"))?;
-                        session.viewport(&handle, &mut terminals, &commands)?;
-                        if let Some(frame) = session.frame()? { permit.send(frame); }
+                        let permit = match permit {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                let snap = *power_rx.borrow_and_update();
+                                if writer_close.sleep_gen() > applied_sleep_gen
+                                    || snap.sleeping
+                                    || snap.last_sleep_gen > applied_sleep_gen
+                                {
+                                    return SessionOutcome::Power(snap);
+                                }
+                                return SessionOutcome::Lost(RouteError::transport("Remote route closed"));
+                            }
+                        };
+                        if let Err(err) = session.viewport(&handle, &mut terminals, &commands) {
+                            return SessionOutcome::Lost(err.into());
+                        }
+                        match session.frame() {
+                            Ok(Some(frame)) => permit.send(frame),
+                            Ok(None) => {}
+                            Err(err) => return SessionOutcome::Lost(err.into()),
+                        }
                     }
                     _ = tokio::time::sleep_until(deadline) => session.expire(&mut terminals, Instant::now()),
                     _ = tokio::time::sleep_until(relay_ping), if !answers_ping && !writer_full => {
-                        tx.try_send(Frame { message: Message::Ping(Vec::new().into()), input: None }).map_err(|_| RouteError::transport("Remote route closed"))?;
+                        if tx.try_send(Frame { message: Message::Ping(Vec::new().into()), input: None }).is_err() {
+                            let snap = *power_rx.borrow_and_update();
+                            if writer_close.sleep_gen() > applied_sleep_gen
+                                || snap.sleeping
+                                || snap.last_sleep_gen > applied_sleep_gen
+                            {
+                                return SessionOutcome::Power(snap);
+                            }
+                            return SessionOutcome::Lost(RouteError::transport("Remote route closed"));
+                        }
                         relay_ping = Instant::now() + PING_INTERVAL;
                     }
                     _ = tokio::time::sleep_until(next_log) => {
@@ -1038,10 +2045,21 @@ async fn run(
                         }
                     }
                     _ = handle.viewport_ready.notified() => {},
-                    command = commands.recv() => {
+                    queued = next_command(&mut pending_wake_commands, &mut commands) => {
                         last_use = Instant::now();
-                        match command.ok_or("Remote channel closed")? {
-                            Command::Request(message, reply) => { terminals.viewport(&message); session.request(message, reply); },
+                        let Some(queued) = queued else {
+                            return SessionOutcome::Lost(RouteError::protocol("Remote channel closed"));
+                        };
+                        let stale_sleep = queued.admitted_sleep_gen < admitted_sleep_gen;
+                        match queued.command {
+                            Command::Request(message, reply) => {
+                                terminals.viewport(&message);
+                                if stale_sleep {
+                                    let _ = reply.send(Err(SLEEPING_ERROR.to_owned().into()));
+                                } else {
+                                    session.request(message, reply);
+                                }
+                            }
                             Command::Claim {
                                 session: target,
                                 cols,
@@ -1050,45 +2068,90 @@ async fn run(
                                 cell_height,
                                 reply,
                             } => {
-                                terminals.claim(
-                                    target,
-                                    cols,
-                                    rows,
-                                    cell_width,
-                                    cell_height,
-                                    reply,
-                                    &mut session,
-                                    &handle,
-                                );
+                                if stale_sleep {
+                                    let _ = reply.send(Err(SLEEPING_ERROR.to_owned().into()));
+                                } else {
+                                    terminals.claim(
+                                        target,
+                                        cols,
+                                        rows,
+                                        cell_width,
+                                        cell_height,
+                                        reply,
+                                        &mut session,
+                                        &handle,
+                                    );
+                                }
                             }
                             Command::Follow(owner, follow) => {
                                 if follow {
-                                    if followers.insert(owner) { session.overview(handle.next_id())?; }
+                                    if followers.insert(owner) {
+                                        if let Err(err) = session.overview(handle.next_id()) {
+                                            return SessionOutcome::Lost(err.into());
+                                        }
+                                    }
                                 } else { followers.remove(&owner); }
                             }
-                            Command::Attach(config, reply) => terminals.attach(config, reply, &mut session, &handle)?,
-                            Command::Detach(target, subscriber) => terminals.detach(&target, subscriber, &mut session, &handle)?,
+                            Command::Attach(config, reply) => {
+                                if stale_sleep {
+                                    let _ = reply.send(Err(SLEEPING_ERROR.to_owned()));
+                                } else if let Err(err) = terminals.attach(config, reply, &mut session, &handle) {
+                                    return SessionOutcome::Lost(err.into());
+                                }
+                            }
+                            Command::Detach(target, subscriber) => {
+                                if let Err(err) = terminals.detach(&target, subscriber, &mut session, &handle) {
+                                    return SessionOutcome::Lost(err.into());
+                                }
+                            }
                         }
                     }
                     input = inputs.recv() => {
                         last_use = Instant::now();
-                        let input = input.ok_or("Remote input queue closed")?;
+                        let Some(input) = input else {
+                            return SessionOutcome::Lost(RouteError::protocol("Remote input queue closed"));
+                        };
                         if input.generation == handle.generation() { let _ = session.input(input, &handle); }
                     }
                     message = incoming.next() => {
                         last_received = Instant::now();
+                        let power_interrupted = || {
+                            let snap = *power_rx.borrow();
+                            writer_close.sleep_gen() > applied_sleep_gen
+                                || snap.sleeping
+                                || snap.last_sleep_gen > applied_sleep_gen
+                        };
                         let bytes = match message {
                             Some(Ok(Message::Binary(bytes))) => {
-                                if let Some(reason) = rejection(&bytes) { return Err(RouteError::protocol(format!("Remote channel: {reason}."))); }
+                                if let Some(reason) = rejection(&bytes) {
+                                    return SessionOutcome::Lost(RouteError::protocol(format!("Remote channel: {reason}.")));
+                                }
                                 bytes
                             },
-                            Some(Ok(Message::Close(frame))) => return Err(close_error(frame.map(|f| f.code.into()).unwrap_or(1006))),
+                            Some(Ok(Message::Close(frame))) => {
+                                if power_interrupted() {
+                                    return SessionOutcome::Power(*power_rx.borrow_and_update());
+                                }
+                                return SessionOutcome::Lost(close_error(frame.map(|f| f.code.into()).unwrap_or(1006)));
+                            }
                             Some(Ok(_)) => continue,
-                            _ => return Err(RouteError::transport("Remote route closed")),
+                            _ => {
+                                if power_interrupted() {
+                                    return SessionOutcome::Power(*power_rx.borrow_and_update());
+                                }
+                                return SessionOutcome::Lost(RouteError::transport("Remote route closed"));
+                            }
                         };
                         while let Ok((target, sent)) = session.writer.sent.try_recv() { session.echo.input(&target, sent); }
-                        if let Some(bytes) = session.records.receive(&bytes).map_err(bad_handshake)? {
-                            let message: c::HostMessage = serde_json::from_slice(&bytes).map_err(|_| "Invalid companion message")?;
+                        let received = match session.records.receive(&bytes).map_err(bad_handshake) {
+                            Ok(received) => received,
+                            Err(err) => return SessionOutcome::Lost(err.into()),
+                        };
+                        if let Some(bytes) = received {
+                            let message: c::HostMessage = match serde_json::from_slice(&bytes) {
+                                Ok(message) => message,
+                                Err(_) => return SessionOutcome::Lost(RouteError::protocol("Invalid companion message")),
+                            };
                             match message {
                                 c::HostMessage::Result(result) => {
                                     if session.pending.contains_key(&result.id) { last_use = Instant::now(); }
@@ -1102,7 +2165,7 @@ async fn run(
                                         session.attachments.remove(&id);
                                         session.overviews.remove(&id);
                                         terminals.refused(id, "The remote computer refused terminal attachment.");
-                                    } else { return Err(RouteError::protocol("The remote computer refused the channel.")); }
+                                    } else { return SessionOutcome::Lost(RouteError::protocol("The remote computer refused the channel.")); }
                                 }
                                 c::HostMessage::FeedAppended(feed) => { client.0.events.emit("remote/feed", &serde_json::json!({"computer":computer.id,"feed":feed})); }
                                 c::HostMessage::Overview(overview) => { if !followers.is_empty() { client.0.events.emit("remote/overview", &serde_json::json!({"computer":computer.id,"overview":overview})); } }
@@ -1117,7 +2180,9 @@ async fn run(
                                     if let c::HostMessage::Output(output) = &message {
                                         session.echo.output(&output.session, Instant::now());
                                     }
-                                    terminals.message(message, &handle)?;
+                                    if let Err(err) = terminals.message(message, &handle) {
+                                        return SessionOutcome::Lost(err.into());
+                                    }
                                 }
                             }
                             session.records.handled();
@@ -1125,78 +2190,143 @@ async fn run(
                     }
                 }
             }
-        }.await;
+        }
+        .await;
         handle.ready.store(false, Ordering::Release);
         handle.generation.fetch_add(1, Ordering::AcqRel);
-        terminals.disconnected(
-            outcome
-                .as_ref()
-                .err()
-                .map(|error| error.message.as_str())
-                .unwrap_or("Remote route closed"),
-        );
-        if let Err(error) = &outcome {
-            if error.transport {
-                if let Some(generation) = http_generation {
-                    client.0.http.invalidate_generation(generation);
+        match outcome {
+            SessionOutcome::Power(snap) => {
+                terminals.disconnected(SLEEPING_ERROR);
+                drop(tx);
+                let close_outcome = session
+                    .writer
+                    .close(CloseCode::Away, snap.close_deadline())
+                    .await;
+                handle.clear_writer(Some(snap.last_sleep_gen));
+                *handle.failure.lock().unwrap() = Some(SLEEPING_ERROR.into());
+                for (_, pending) in session.pending.drain() {
+                    let _ = pending
+                        .reply
+                        .send(Err("Remote route dropped; request was not replayed.".into()));
                 }
+                drop((session, incoming));
+                while inputs.try_recv().is_ok() {}
+                feeds.clear();
+                drain_commands_with_error(
+                    &mut pending_wake_commands,
+                    &mut commands,
+                    &mut followers,
+                    &mut terminals,
+                    SLEEPING_ERROR,
+                    SLEEPING_ERROR,
+                );
+                handle.remember_viewports(&mut terminals);
+                if handle.cancel.is_cancelled() || !signed_in(&status.borrow()) {
+                    break;
+                }
+                if !followers.is_empty() || !terminals.is_empty() {
+                    client.0.events.emit(
+                        "remote/connection",
+                        &serde_json::json!({"computer": computer.id, "state": "reconnecting"}),
+                    );
+                }
+                applied_sleep_gen = snap.last_sleep_gen;
+                if snap.sleeping {
+                    handle.mark_parked_with_outcome(snap.generation, Some(close_outcome));
+                }
+                if followers.is_empty() && terminals.is_empty() {
+                    break;
+                }
+                continue;
             }
-            *handle.failure.lock().unwrap() = Some(error.message.clone());
-            for (_, pending) in session.pending.drain() {
-                let _ = pending.reply.send(Err(error.message.clone().into()));
+            SessionOutcome::IdleExit => {
+                terminals.disconnected("Remote route closed");
+                drop(tx);
+                handle.clear_writer(None);
+                drop((session, incoming));
+                while inputs.try_recv().is_ok() {}
+                feeds.clear();
+                drain_commands_with_error(
+                    &mut pending_wake_commands,
+                    &mut commands,
+                    &mut followers,
+                    &mut terminals,
+                    "Remote route dropped; request was not replayed.",
+                    "Remote route dropped; attach again.",
+                );
+                handle.remember_viewports(&mut terminals);
+                break;
             }
-        }
-        drop(session);
-        while inputs.try_recv().is_ok() {}
-        feeds.clear();
-        // Commands already queued against the old route must fail, particularly input.
-        while let Ok(command) = commands.try_recv() {
-            match command {
-                Command::Request(message, reply) => {
-                    terminals.viewport(&message);
-                    let _ =
-                        reply.send(Err("Remote route dropped; request was not replayed.".into()));
-                }
-                Command::Claim { reply, .. } => {
-                    let _ =
-                        reply.send(Err("Remote route dropped; request was not replayed.".into()));
-                }
-                Command::Attach(_, reply) => {
-                    let _ = reply.send(Err("Remote route dropped; attach again.".into()));
-                }
-                Command::Follow(owner, follow) => {
-                    if follow {
-                        followers.insert(owner);
-                    } else {
-                        followers.remove(&owner);
+            SessionOutcome::Lost(error) => {
+                terminals.disconnected(&error.message);
+                if error.transport {
+                    if let Some(generation) = http_generation {
+                        client.0.http.invalidate_generation(generation);
                     }
                 }
-                Command::Detach(target, subscriber) => terminals.remove(&target, subscriber),
-            }
-        }
-        handle.remember_viewports(&mut terminals);
-        if handle.cancel.is_cancelled() || outcome.is_ok() || !signed_in(&status.borrow()) {
-            break;
-        }
-        if connected_at.elapsed() >= Duration::from_secs(60) {
-            attempt = 0;
-        }
-        if let Err(error) = outcome {
-            client.0.events.emit(
-                "remote/connection",
-                &serde_json::json!({"computer":computer.id,"state":"reconnecting","error":error.message}),
-            );
-        }
-        if followers.is_empty() && terminals.is_empty() {
-            break;
-        }
-        let delay = reconnect_delay(attempt);
-        attempt = attempt.saturating_add(1);
-        tokio::select! {
-            _ = handle.cancel.cancelled() => break,
-            _ = tokio::time::sleep(delay) => {}
-            _ = wait_for_refresh(&mut network) => {
-                attempt = 0;
+                *handle.failure.lock().unwrap() = Some(error.message.clone());
+                for (_, pending) in session.pending.drain() {
+                    let _ = pending.reply.send(Err(error.message.clone().into()));
+                }
+                drop(tx);
+                handle.clear_writer(None);
+                drop((session, incoming));
+                while inputs.try_recv().is_ok() {}
+                feeds.clear();
+                // Commands already queued against the old route must fail, particularly input.
+                drain_commands_with_error(
+                    &mut pending_wake_commands,
+                    &mut commands,
+                    &mut followers,
+                    &mut terminals,
+                    "Remote route dropped; request was not replayed.",
+                    "Remote route dropped; attach again.",
+                );
+                handle.remember_viewports(&mut terminals);
+                if handle.cancel.is_cancelled() || !signed_in(&status.borrow()) {
+                    break;
+                }
+                if connected_at.elapsed() >= Duration::from_secs(60) {
+                    attempt = 0;
+                }
+                client.0.events.emit(
+                    "remote/connection",
+                    &serde_json::json!({"computer":computer.id,"state":"reconnecting","error":error.message}),
+                );
+                if followers.is_empty() && terminals.is_empty() {
+                    break;
+                }
+                let delay = reconnect_delay(attempt);
+                attempt = attempt.saturating_add(1);
+                let sleep = tokio::time::sleep(delay);
+                tokio::pin!(sleep);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = handle.cancel.cancelled() => break 'outer,
+                        changed = status.changed() => {
+                            let current = status.borrow_and_update();
+                            if changed.is_err()
+                                || !signed_in(&current)
+                                || current.origin != context.origin
+                                || current.host_id.as_ref() != Some(&context.host_id)
+                            {
+                                break 'outer;
+                            }
+                        }
+                        _ = wait_for_power_change(&mut power_rx) => {
+                            let cur = *power_rx.borrow_and_update();
+                            if cur.sleeping || cur.last_sleep_gen > applied_sleep_gen {
+                                break;
+                            }
+                        }
+                        _ = &mut sleep => break,
+                        _ = wait_for_refresh(&mut network) => {
+                            attempt = 0;
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
@@ -1231,6 +2361,9 @@ mod tests {
         let (writer, _) = Writer::new(socket);
         let (tx, _) = mpsc::channel(32);
         let (input, _) = mpsc::unbounded_channel();
+        let (parked_tx, _) = watch::channel(0u64);
+        let (_, power_rx) = watch::channel(liveness::PowerSnapshot::awake());
+        let (_, wake_released_rx) = watch::channel(0u64);
         let handle = Handle {
             fingerprint: "host".into(),
             computer: "2".into(),
@@ -1238,6 +2371,15 @@ mod tests {
             cancel: CancellationToken::new(),
             ready: Arc::new(AtomicBool::new(true)),
             features: Default::default(),
+            handoff: Arc::new(StdMutex::new(RouteHandoff {
+                close_handle: Some(writer.close_handle()),
+                sleep_requested: None,
+                close_outcome: None,
+                snapshotted_gen: None,
+            })),
+            parked_tx: Arc::new(parked_tx),
+            power_rx,
+            wake_released_rx,
             viewports: Default::default(),
             viewport_ready: Default::default(),
             generation: Arc::new(AtomicU64::new(1)),
@@ -1523,7 +2665,7 @@ mod tests {
                 .unwrap();
             assert!(session.outgoing.is_empty());
             assert_eq!(handle.viewports.lock().unwrap().len(), 1);
-            match commands.try_recv().unwrap() {
+            match commands.try_recv().unwrap().command {
                 Command::Request(message, reply) => {
                     terminals.viewport(&message);
                     session.request(message, reply);

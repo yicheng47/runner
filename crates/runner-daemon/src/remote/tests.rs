@@ -7,6 +7,7 @@ use tokio_tungstenite::tungstenite::protocol::Role;
 struct Service {
     origin: String,
     task: tokio::task::JoinHandle<()>,
+    starts: Arc<AtomicUsize>,
     polls: Arc<AtomicUsize>,
     signouts: Arc<AtomicUsize>,
     connections: Arc<AtomicUsize>,
@@ -16,11 +17,15 @@ struct Service {
     refusal: Arc<AtomicUsize>,
     welcome: Arc<std::sync::atomic::AtomicBool>,
     start_gate: Arc<std::sync::Mutex<Option<Arc<CallGate>>>>,
+    poll_response_gate: Arc<std::sync::Mutex<Option<Arc<CallGate>>>>,
     start_status: Arc<AtomicUsize>,
     upgrade_gate: Arc<std::sync::Mutex<Option<Arc<CallGate>>>>,
     signout_gate: Arc<std::sync::Mutex<Option<Arc<CallGate>>>>,
     signout_status: Arc<AtomicUsize>,
     list_status: Arc<AtomicUsize>,
+    host_closes: Arc<std::sync::Mutex<Vec<u16>>>,
+    client_closes: Arc<std::sync::Mutex<Vec<u16>>>,
+    close_notify: Arc<tokio::sync::Notify>,
 }
 
 struct HeartbeatWriter {
@@ -162,6 +167,7 @@ impl Service {
     async fn new(outcomes: Vec<&'static str>) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
+        let starts = Arc::new(AtomicUsize::new(0));
         let polls = Arc::new(AtomicUsize::new(0));
         let signouts = Arc::new(AtomicUsize::new(0));
         let connections = Arc::new(AtomicUsize::new(0));
@@ -170,6 +176,7 @@ impl Service {
         let close_code = Arc::new(AtomicUsize::new(0));
         let refusal = Arc::new(AtomicUsize::new(0));
         let welcome = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let starts_rx = starts.clone();
         let (o, p, s, c, l, cu, close, refuse, send_welcome) = (
             origin.clone(),
             polls.clone(),
@@ -182,18 +189,36 @@ impl Service {
             welcome.clone(),
         );
         let start_gate = Arc::new(std::sync::Mutex::new(None::<Arc<CallGate>>));
+        let poll_response_gate = Arc::new(std::sync::Mutex::new(None::<Arc<CallGate>>));
         let start_status = Arc::new(AtomicUsize::new(200));
         let upgrade_gate = Arc::new(std::sync::Mutex::new(None::<Arc<CallGate>>));
         let signout_gate = Arc::new(std::sync::Mutex::new(None::<Arc<CallGate>>));
         let signout_status = Arc::new(AtomicUsize::new(200));
         let list_status = Arc::new(AtomicUsize::new(200));
-        let (start_hold, start_code, upgrade_hold, signout_hold, signout_code, list_code) = (
+        let host_closes = Arc::new(std::sync::Mutex::new(Vec::<u16>::new()));
+        let client_closes = Arc::new(std::sync::Mutex::new(Vec::<u16>::new()));
+        let close_notify = Arc::new(tokio::sync::Notify::new());
+        let poll_response_hold = poll_response_gate.clone();
+        let (
+            start_hold,
+            start_code,
+            upgrade_hold,
+            signout_hold,
+            signout_code,
+            list_code,
+            host_closes_rx,
+            client_closes_rx,
+            close_notify_rx,
+        ) = (
             start_gate.clone(),
             start_status.clone(),
             upgrade_gate.clone(),
             signout_gate.clone(),
             signout_status.clone(),
             list_status.clone(),
+            host_closes.clone(),
+            client_closes.clone(),
+            close_notify.clone(),
         );
         let claim_deadline = (Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
         let task = tokio::spawn(async move {
@@ -201,6 +226,7 @@ impl Service {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
+                let starts = starts_rx.clone();
                 let (
                     origin,
                     polls,
@@ -224,13 +250,27 @@ impl Service {
                 );
                 let claim_deadline = claim_deadline.clone();
                 let send_welcome = send_welcome.clone();
-                let (start_hold, start_code, upgrade_hold, signout_hold, signout_code, list_code) = (
+                let poll_response_hold = poll_response_hold.clone();
+                let (
+                    start_hold,
+                    start_code,
+                    upgrade_hold,
+                    signout_hold,
+                    signout_code,
+                    list_code,
+                    host_closes,
+                    client_closes,
+                    close_notify,
+                ) = (
                     start_hold.clone(),
                     start_code.clone(),
                     upgrade_hold.clone(),
                     signout_hold.clone(),
                     signout_code.clone(),
                     list_code.clone(),
+                    host_closes_rx.clone(),
+                    client_closes_rx.clone(),
+                    close_notify_rx.clone(),
                 );
                 tokio::spawn(async move {
                     let mut bytes = Vec::new();
@@ -294,9 +334,17 @@ impl Service {
                                 None,
                             )
                             .await;
-                            let hello = socket.next().await.unwrap().unwrap();
+                            let Some(Ok(first)) = socket.next().await else {
+                                return;
+                            };
+                            if let Message::Close(frame) = first {
+                                let code = frame.map(|f| u16::from(f.code)).unwrap_or(1005);
+                                host_closes.lock().unwrap().push(code);
+                                close_notify.notify_waiters();
+                                return;
+                            }
                             let value: serde_json::Value =
-                                serde_json::from_str(hello.to_text().unwrap()).unwrap();
+                                serde_json::from_str(first.to_text().unwrap()).unwrap();
                             assert_eq!(value["type"], "hello");
                             if will_welcome {
                                 socket.send(Message::Text(r#"{"type":"welcome","hostId":"7383920468475904","name":"Mac Studio","account":{"username":"jason","displayName":"Jason"}}"#.into())).await.unwrap();
@@ -311,7 +359,10 @@ impl Service {
                                     .await;
                             } else {
                                 while let Some(Ok(message)) = socket.next().await {
-                                    if message.is_close() {
+                                    if let Message::Close(frame) = message {
+                                        let code = frame.map(|f| u16::from(f.code)).unwrap_or(1005);
+                                        host_closes.lock().unwrap().push(code);
+                                        close_notify.notify_waiters();
                                         break;
                                     }
                                 }
@@ -321,6 +372,7 @@ impl Service {
                     } else if headers.starts_with(
                         "POST /api/runner_server.v1.HostEnrollmentService/StartEnrollment ",
                     ) {
+                        starts.fetch_add(1, Ordering::SeqCst);
                         let gate = start_hold.lock().unwrap().clone();
                         if let Some(gate) = gate {
                             gate.wait().await;
@@ -337,6 +389,10 @@ impl Service {
                     } else if headers.starts_with(
                         "POST /api/runner_server.v1.HostEnrollmentService/PollEnrollment ",
                     ) {
+                        let gate = poll_response_hold.lock().unwrap().take();
+                        if let Some(gate) = gate {
+                            gate.wait().await;
+                        }
                         let request: remote::PollRequest = serde_json::from_slice(&body).unwrap();
                         assert_eq!(request.device_code.0, "test-device-code");
                         let at = polls.fetch_add(1, Ordering::SeqCst);
@@ -411,7 +467,10 @@ impl Service {
                         )
                         .await;
                         while let Some(Ok(message)) = socket.next().await {
-                            if message.is_close() {
+                            if let Message::Close(frame) = message {
+                                let code = frame.map(|f| u16::from(f.code)).unwrap_or(1005);
+                                client_closes.lock().unwrap().push(code);
+                                close_notify.notify_waiters();
                                 break;
                             }
                         }
@@ -427,6 +486,7 @@ impl Service {
         Self {
             origin,
             task,
+            starts,
             polls,
             signouts,
             connections,
@@ -436,11 +496,15 @@ impl Service {
             refusal,
             welcome,
             start_gate,
+            poll_response_gate,
             start_status,
             upgrade_gate,
             signout_gate,
             signout_status,
             list_status,
+            host_closes,
+            client_closes,
+            close_notify,
         }
     }
 }
@@ -3184,4 +3248,2655 @@ async fn restored_host_preserves_proxy_signal_during_gated_initial_upgrade_while
     handle.shutdown().await;
     proxy_a.shutdown().await;
     proxy_b.shutdown().await;
+}
+
+struct AckRecorder {
+    acked: watch::Sender<bool>,
+    events: std::sync::Mutex<Vec<(u32, isize)>>,
+}
+
+impl liveness::AckSink for AckRecorder {
+    fn allow_power_change(&self, port: u32, notification_id: isize) {
+        self.events.lock().unwrap().push((port, notification_id));
+        self.acked.send_replace(true);
+    }
+
+    fn close_service(&self, _port: u32) {}
+}
+
+fn make_sleep_ack(
+    notification_id: isize,
+) -> (
+    liveness::SleepAck,
+    watch::Receiver<bool>,
+    Arc<liveness::PowerPort>,
+) {
+    let (acked, acked_rx) = watch::channel(false);
+    let recorder = Arc::new(AckRecorder {
+        acked,
+        events: std::sync::Mutex::new(Vec::new()),
+    });
+    let port = liveness::PowerPort::new(recorder);
+    port.set_root_port(1);
+    let (ack, _) = port.begin_sleep(notification_id).unwrap();
+    (ack, acked_rx, port)
+}
+
+async fn wait_for_ack(acked: &mut watch::Receiver<bool>, limit: Duration) {
+    tokio::time::timeout(limit, acked.wait_for(|&done| done))
+        .await
+        .expect("SleepAck did not complete in time")
+        .unwrap();
+}
+
+struct ToggleWriteIo {
+    io: tokio::io::DuplexStream,
+    blocked: Arc<std::sync::atomic::AtomicBool>,
+    entered: Arc<tokio::sync::Notify>,
+    waker: Arc<futures_util::task::AtomicWaker>,
+    _closed: Option<oneshot::Sender<()>>,
+}
+
+impl tokio::io::AsyncRead for ToggleWriteIo {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for ToggleWriteIo {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.waker.register(cx.waker());
+        if self.blocked.load(Ordering::Acquire) {
+            self.entered.notify_one();
+            return std::task::Poll::Pending;
+        }
+        std::pin::Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.waker.register(cx.waker());
+        if self.blocked.load(Ordering::Acquire) {
+            self.entered.notify_one();
+            return std::task::Poll::Pending;
+        }
+        std::pin::Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+async fn wait_status(
+    handle: &RemoteHandle,
+    predicate: impl Fn(&RemoteStatus) -> bool,
+) -> RemoteStatus {
+    let mut status = handle.status.clone();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let value = status.borrow_and_update().clone();
+            if predicate(&value) {
+                return value;
+            }
+            status.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "remote handle did not reach expected state: {:?}",
+            handle.status()
+        )
+    })
+}
+
+#[tokio::test]
+async fn host_sleep_sends_close_away_before_ack_including_full_queue_and_blocked_save_trust() {
+    // Part 1: Priority Close(Away) preempts a full 64-item Relay writer queue.
+    let (host_io, peer_io) = tokio::io::duplex(64 * 1024);
+    let blocked = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let waker = Arc::new(futures_util::task::AtomicWaker::new());
+    let ws_host = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        Box::new(ToggleWriteIo {
+            io: host_io,
+            blocked: blocked.clone(),
+            entered: entered.clone(),
+            waker: waker.clone(),
+            _closed: None,
+        }) as Box<dyn transport::Connection>,
+        Role::Client,
+        None,
+    )
+    .await;
+    let mut ws_peer =
+        tokio_tungstenite::WebSocketStream::from_raw_socket(peer_io, Role::Server, None).await;
+    let relay = Relay::new(ws_host, None);
+    // Block the writer inside sink.flush() after one frame, then completely fill the 64-item queue.
+    relay
+        .tx
+        .try_send(Write::Frame(Message::Text("first".into())))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("writer must enter blocked flush");
+    for i in 0..WRITER_CAPACITY {
+        relay
+            .tx
+            .try_send(Write::Frame(Message::Text(format!("queued-{i}").into())))
+            .unwrap();
+    }
+    assert!(relay
+        .tx
+        .try_send(Write::Frame(Message::Text("overflow".into())))
+        .is_err());
+
+    let deadline = tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET;
+    relay
+        .close_handle
+        .trigger_close(Some(1), CloseCode::Away, deadline, None);
+    blocked.store(false, Ordering::Release);
+    waker.wake();
+    assert_eq!(
+        relay.close_handle.wait_done(deadline).await,
+        liveness::CloseOutcome::Sent
+    );
+    let mut saw_close_away = false;
+    let mut text_frames = 0usize;
+    while let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_secs(5), ws_peer.next()).await
+    {
+        match msg {
+            Message::Text(_) => text_frames += 1,
+            Message::Close(Some(frame)) if frame.code == CloseCode::Away => {
+                saw_close_away = true;
+                break;
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+    assert!(saw_close_away, "peer must receive Close(Away)");
+    assert!(
+        text_frames <= 1,
+        "priority Close(Away) must preempt the 64 queued frames (saw {text_frames} text frames)"
+    );
+    drop(relay);
+
+    // Part 2: End-to-end host sleep while blocked inside Effect::SaveTrust holds SleepAck until
+    // the gated Close(Away) flush completes (proving close precedes ack), records Sent, and
+    // completes SleepAck BEFORE SaveTrust returns.
+    let service = Service::new(vec![]).await;
+    let root = tempfile::tempdir().unwrap();
+    let handle = spawn_with_clock(
+        root.path().into(),
+        Arc::new(store::MemoryStore::default()),
+        crate::events::EventChannel::new(),
+        Clock {
+            disable_native_watch: true,
+            ..Clock::default()
+        },
+    );
+    handle
+        .start(Some(service.origin.clone()), false)
+        .await
+        .unwrap();
+    until(&handle, |s| {
+        matches!(s.state, RemoteState::Connected { .. })
+    })
+    .await;
+    handle
+        .set_pin(remote::Secret("012345".into()))
+        .await
+        .unwrap();
+
+    let (host_io, peer_io) = tokio::io::duplex(64 * 1024);
+    let close_blocked = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let close_entered = Arc::new(tokio::sync::Notify::new());
+    let close_waker = Arc::new(futures_util::task::AtomicWaker::new());
+    let gated_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        Box::new(ToggleWriteIo {
+            io: host_io,
+            blocked: close_blocked.clone(),
+            entered: close_entered.clone(),
+            waker: close_waker.clone(),
+            _closed: None,
+        }) as Box<dyn transport::Connection>,
+        Role::Client,
+        None,
+    )
+    .await;
+    let mut gated_peer =
+        tokio_tungstenite::WebSocketStream::from_raw_socket(peer_io, Role::Server, None).await;
+    handle
+        .request(Command::TestSocket(transport::TestSocket(Box::new(
+            gated_ws,
+        ))))
+        .await
+        .unwrap();
+
+    let trust_gate = TestGate::new();
+    *handle.hooks.save_trust_gate.lock().unwrap() = Some(trust_gate.clone());
+    let caller = handle.clone();
+    let pair_save =
+        tokio::spawn(async move { caller.record_paired(vec![9; 32], "peer".into()).await });
+    tokio::time::timeout(Duration::from_secs(5), trust_gate.entered())
+        .await
+        .expect("host worker must enter blocked SaveTrust");
+
+    let (ack, mut acked, _port) = make_sleep_ack(201);
+    handle.signal.enter_sleep(
+        liveness::SleepOrigin::WillSleep,
+        Some(ack),
+        Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+    );
+    // Coordinator must reach the gated Close(Away) flush and hold SleepAck until the flush finishes.
+    tokio::time::timeout(Duration::from_secs(5), close_entered.notified())
+        .await
+        .expect("Relay writer must attempt gated Close(Away) flush while SaveTrust is blocked");
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !*acked.borrow(),
+        "SleepAck must NOT complete while Close(Away) flush is still gated"
+    );
+
+    // Release the flush: peer receives Close(Away), SleepAck completes with Sent, SaveTrust still held.
+    close_blocked.store(false, Ordering::Release);
+    close_waker.wake();
+    let peer_msg = tokio::time::timeout(Duration::from_secs(5), gated_peer.next())
+        .await
+        .expect("peer must observe Close(Away) as soon as flush unblocks")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        peer_msg,
+        Message::Close(Some(frame)) if frame.code == CloseCode::Away
+    ));
+    wait_for_ack(&mut acked, Duration::from_secs(5)).await;
+    assert_eq!(
+        *handle.hooks.last_host_sleep_outcome.lock().unwrap(),
+        Some(Some(liveness::CloseOutcome::Sent))
+    );
+    assert!(
+        !pair_save.is_finished(),
+        "SleepAck must complete independently without waiting for SaveTrust"
+    );
+    trust_gate.release();
+    pair_save.await.unwrap().unwrap();
+    wait_status(&handle, |s| {
+        matches!(s.state, RemoteState::Reconnecting { attempt: 0, .. })
+    })
+    .await;
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn host_sleep_stalled_flush_with_blocked_save_trust_distinguishes_ack_disposal_and_close() {
+    let service = Service::new(vec![]).await;
+    let root = tempfile::tempdir().unwrap();
+    let handle = spawn_with_clock(
+        root.path().into(),
+        Arc::new(store::MemoryStore::default()),
+        crate::events::EventChannel::new(),
+        Clock {
+            disable_native_watch: true,
+            ..Clock::default()
+        },
+    );
+    handle
+        .start(Some(service.origin.clone()), false)
+        .await
+        .unwrap();
+    until(&handle, |s| {
+        matches!(s.state, RemoteState::Connected { .. })
+    })
+    .await;
+    handle
+        .set_pin(remote::Secret("012345".into()))
+        .await
+        .unwrap();
+
+    // Inject a permanently stalled writer socket with a drop detector covering BOTH split halves.
+    let (host_io, _peer_io) = tokio::io::duplex(1024);
+    let (closed_tx, mut closed_rx) = oneshot::channel::<()>();
+    let stalled_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        Box::new(ToggleWriteIo {
+            io: host_io,
+            blocked: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            entered: Arc::new(tokio::sync::Notify::new()),
+            waker: Arc::new(futures_util::task::AtomicWaker::new()),
+            _closed: Some(closed_tx),
+        }) as Box<dyn transport::Connection>,
+        Role::Client,
+        None,
+    )
+    .await;
+    handle
+        .request(Command::TestSocket(transport::TestSocket(Box::new(
+            stalled_ws,
+        ))))
+        .await
+        .unwrap();
+
+    let trust_gate = TestGate::new();
+    *handle.hooks.save_trust_gate.lock().unwrap() = Some(trust_gate.clone());
+    let caller = handle.clone();
+    let save_task =
+        tokio::spawn(async move { caller.record_paired(vec![5; 32], "blocked".into()).await });
+    tokio::time::timeout(Duration::from_secs(5), trust_gate.entered())
+        .await
+        .expect("worker must enter SaveTrust");
+
+    let conns_before = service.connections.load(Ordering::SeqCst);
+    tokio::time::pause();
+    let (ack, mut acked, _port) = make_sleep_ack(202);
+    handle.signal.enter_sleep(
+        liveness::SleepOrigin::WillSleep,
+        Some(ack),
+        Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+    );
+
+    // Before 1.2s deadline, SleepAck is still waiting on the stalled flush.
+    tokio::time::advance(Duration::from_millis(1100)).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !*acked.borrow(),
+        "SleepAck must wait up to the 1.2s receipt budget while stalled flush is pending"
+    );
+
+    // (a) Past 1.2s deadline, SleepAck completes promptly without waiting on SaveTrust.
+    tokio::time::advance(Duration::from_millis(150)).await;
+    wait_for_ack(&mut acked, Duration::from_secs(2)).await;
+    assert!(!save_task.is_finished());
+    // Relay.stream is still owned by run() inside SaveTrust, so full disposal awaits SaveTrust return.
+    assert!(
+        matches!(
+            closed_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ),
+        "SplitStream remains owned until SaveTrust returns"
+    );
+
+    // (b) Releasing SaveTrust immediately completes full disposal without dialing a new socket.
+    trust_gate.release();
+    tokio::time::resume();
+    save_task.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), closed_rx)
+        .await
+        .expect("run() must drop Relay.stream as soon as SaveTrust returns")
+        .unwrap_err();
+    assert_eq!(
+        service.connections.load(Ordering::SeqCst),
+        conns_before,
+        "must not dial any new host socket after SaveTrust returns while sleeping"
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn host_held_dial_and_post_upgrade_hello_block_sleep_ack_until_closed_and_never_connect() {
+    let service = Service::new(vec![]).await;
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::MemoryStore::default());
+    let identity = store::Identity::generate().unwrap();
+    identity.save(store.as_ref()).unwrap();
+    let saved = Saved {
+        version: 1,
+        origin: service.origin.clone(),
+        host_id: "7383920468475904".into(),
+        relay_url: format!("{}/relay/host", service.origin.replacen("http:", "ws:", 1)),
+        account: remote::RemoteAccount {
+            username: "jason".into(),
+            display_name: "Jason".into(),
+        },
+        host_name: "MacBook".into(),
+        fingerprint: remote::fingerprint(&identity.host_key().unwrap().public),
+        activated: true,
+        claim_expires_at: Utc::now() + chrono::Duration::minutes(5),
+        paused: false,
+        stopped: None,
+    };
+    saved.save(root.path()).unwrap();
+    store
+        .put(
+            &saved.origin,
+            &serde_json::to_vec(&store::Secrets {
+                v: 2,
+                key: None,
+                credential: remote::Secret(format!("rhc_{}", "x".repeat(43))),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+    // Part A: Held HTTP upgrade is cancelled on Sleep, SleepAck completes, host never connects.
+    let upgrade_gate = CallGate::new();
+    *service.upgrade_gate.lock().unwrap() = Some(upgrade_gate.clone());
+    let handle = spawn_with_clock(
+        root.path().into(),
+        store,
+        crate::events::EventChannel::new(),
+        Clock {
+            disable_native_watch: true,
+            ..Clock::default()
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(5), upgrade_gate.entered.notified())
+        .await
+        .expect("host must enter initial /relay/host upgrade");
+    let (ack1, mut acked1, _port1) = make_sleep_ack(301);
+    handle.signal.enter_sleep(
+        liveness::SleepOrigin::WillSleep,
+        Some(ack1),
+        Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+    );
+    wait_for_ack(&mut acked1, Duration::from_secs(5)).await;
+    assert_eq!(
+        *handle.hooks.last_host_sleep_outcome.lock().unwrap(),
+        Some(None),
+        "pre-upgrade cancelled dial has no open socket to close"
+    );
+    assert_eq!(
+        service.connections.load(Ordering::SeqCst),
+        0,
+        "held HTTP upgrade must be cancelled before completing"
+    );
+    wait_status(&handle, |s| {
+        matches!(s.state, RemoteState::Reconnecting { attempt: 0, .. })
+    })
+    .await;
+
+    // Part B: Post-upgrade Hello write held via hello_gate -> Sleep cancels send_hello, closes the
+    // still-owned raw socket with Close(Away) (without sending Hello), completes SleepAck, and
+    // stays Reconnecting until Wake. Keep Part A's abandoned server task parked on upgrade_gate
+    // until teardown so its post-release cleanup never races Part B's connection counter.
+    let hello_gate = TestGate::new();
+    *handle.hooks.hello_gate.lock().unwrap() = Some(hello_gate.clone());
+    handle.signal.enter_wake();
+    tokio::time::timeout(Duration::from_secs(5), hello_gate.entered())
+        .await
+        .expect("host must complete HTTP 101 upgrade and pause before send_hello");
+    assert_eq!(service.connections.load(Ordering::SeqCst), 1);
+
+    let (ack2, mut acked2, _port2) = make_sleep_ack(302);
+    handle.signal.enter_sleep(
+        liveness::SleepOrigin::WillSleep,
+        Some(ack2),
+        Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+    );
+    wait_for_ack(&mut acked2, Duration::from_secs(5)).await;
+    assert_eq!(
+        *handle.hooks.last_host_sleep_outcome.lock().unwrap(),
+        Some(Some(liveness::CloseOutcome::Sent)),
+        "post-upgrade close_raw_socket must propagate Sent outcome to coordinator"
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if service
+                .host_closes
+                .lock()
+                .unwrap()
+                .contains(&u16::from(CloseCode::Away))
+            {
+                break;
+            }
+            service.close_notify.notified().await;
+        }
+    })
+    .await
+    .expect("post-upgrade socket interrupted before Hello must send Close(Away)");
+    wait_status(&handle, |s| {
+        matches!(s.state, RemoteState::Reconnecting { attempt: 0, .. })
+    })
+    .await;
+    assert!(!matches!(
+        handle.status().state,
+        RemoteState::Connected { .. }
+    ));
+
+    // Final Wake reconnects cleanly.
+    handle.signal.enter_wake();
+    wait_status(&handle, |s| {
+        matches!(s.state, RemoteState::Connected { .. })
+    })
+    .await;
+    assert_eq!(service.connections.load(Ordering::SeqCst), 2);
+    upgrade_gate.release.add_permits(1);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn delayed_wake_release_after_newer_sleep_never_admits_host_or_client_dial() {
+    let service = Service::new(vec![]).await;
+    let root = tempfile::tempdir().unwrap();
+    let handle = spawn_with_clock(
+        root.path().into(),
+        Arc::new(store::MemoryStore::default()),
+        crate::events::EventChannel::new(),
+        Clock {
+            disable_native_watch: true,
+            ..Clock::default()
+        },
+    );
+    handle
+        .start(Some(service.origin.clone()), false)
+        .await
+        .unwrap();
+    until(&handle, |s| {
+        matches!(s.state, RemoteState::Connected { .. })
+    })
+    .await;
+
+    let (ack1, mut acked1, _port1) = make_sleep_ack(401);
+    handle.signal.enter_sleep(
+        liveness::SleepOrigin::WillSleep,
+        Some(ack1),
+        Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+    );
+    wait_for_ack(&mut acked1, Duration::from_secs(5)).await;
+    wait_status(&handle, |s| {
+        matches!(s.state, RemoteState::Reconnecting { attempt: 0, .. })
+    })
+    .await;
+
+    let conns_before = service.connections.load(Ordering::SeqCst);
+    let listings_before = service.listings.load(Ordering::SeqCst);
+
+    // Hold power_coordinator inside Wake(g) right before publishing wake_released = g.
+    let wake_gate = TestGate::new();
+    *handle.hooks.wake_refresh_gate.lock().unwrap() = Some(wake_gate.clone());
+    let wake_snap = handle.signal.enter_wake();
+    tokio::time::timeout(Duration::from_secs(5), wake_gate.entered())
+        .await
+        .expect("power_coordinator must reach wake_refresh_gate");
+
+    // Publish Sleep(g + 1) BEFORE the coordinator releases wake_released = g.
+    let (ack2, mut acked2, _port2) = make_sleep_ack(402);
+    let sleep2 = handle.signal.enter_sleep(
+        liveness::SleepOrigin::WillSleep,
+        Some(ack2),
+        Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+    );
+    assert_eq!(sleep2.generation, wake_snap.generation + 1);
+    wake_gate.release();
+    wait_for_ack(&mut acked2, Duration::from_secs(5)).await;
+
+    assert!(
+        *handle.wake_released.borrow() < wake_snap.generation,
+        "delayed Wake(g) must not advance wake_released after Sleep(g + 1)"
+    );
+    assert_eq!(service.connections.load(Ordering::SeqCst), conns_before);
+    assert_eq!(
+        handle.computers().await.unwrap_err(),
+        SLEEPING_ERROR,
+        "client directory must be fenced during Sleep(g + 1)"
+    );
+    assert_eq!(service.listings.load(Ordering::SeqCst), listings_before);
+
+    // Direct universal fence check: even if wake_released == g, Sleep(g + 1) never admits a dial.
+    let (_, power_rx) = watch::channel(sleep2);
+    let (_, released_rx) = watch::channel(wake_snap.generation);
+    let gate = HostSleepGate::new();
+    assert!(gate
+        .try_begin_dial(&power_rx, &released_rx, sleep2.last_sleep_gen)
+        .is_none());
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn host_zero_dials_during_sleep_despite_probes_clock_jumps_timers_and_http_refresh() {
+    let service = Service::new(vec![]).await;
+    let wall = Arc::new(std::sync::Mutex::new(Utc::now()));
+    let root = tempfile::tempdir().unwrap();
+    let handle = spawn_with_clock(
+        root.path().into(),
+        Arc::new(store::MemoryStore::default()),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: Some(wall.clone()),
+            disable_native_watch: true,
+        },
+    );
+    handle
+        .start(Some(service.origin.clone()), false)
+        .await
+        .unwrap();
+    until(&handle, |s| {
+        matches!(s.state, RemoteState::Connected { .. })
+    })
+    .await;
+
+    let (ack, mut acked, _port) = make_sleep_ack(501);
+    handle.signal.enter_sleep(
+        liveness::SleepOrigin::WillSleep,
+        Some(ack),
+        Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+    );
+    wait_for_ack(&mut acked, Duration::from_secs(5)).await;
+    wait_status(&handle, |s| {
+        matches!(s.state, RemoteState::Reconnecting { attempt: 0, .. })
+    })
+    .await;
+
+    let conns_before = service.connections.load(Ordering::SeqCst);
+    tokio::time::pause();
+    for _ in 0..5 {
+        handle.signal.fire();
+        handle.http.refresh();
+        *wall.lock().unwrap() += chrono::Duration::seconds(120);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+    }
+    assert_eq!(
+        service.connections.load(Ordering::SeqCst),
+        conns_before,
+        "sleeping host must perform zero /relay/host dials despite probes, clock jumps, timers, and http.refresh()"
+    );
+    assert!(matches!(
+        handle.status().state,
+        RemoteState::Reconnecting { attempt: 0, .. }
+    ));
+
+    tokio::time::resume();
+    handle.signal.enter_wake();
+    wait_status(&handle, |s| {
+        matches!(s.state, RemoteState::Connected { .. })
+    })
+    .await;
+    assert_eq!(service.connections.load(Ordering::SeqCst), conns_before + 1);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn host_coalesced_sleep_wake_and_expired_deadline_refresh_before_dial_and_never_strand() {
+    let service = Service::new(vec![]).await;
+    let root = tempfile::tempdir().unwrap();
+    let handle = spawn_with_clock(
+        root.path().into(),
+        Arc::new(store::MemoryStore::default()),
+        crate::events::EventChannel::new(),
+        Clock {
+            disable_native_watch: true,
+            ..Clock::default()
+        },
+    );
+    handle
+        .start(Some(service.origin.clone()), false)
+        .await
+        .unwrap();
+    until(&handle, |s| {
+        matches!(s.state, RemoteState::Connected { .. })
+    })
+    .await;
+    handle
+        .set_pin(remote::Secret("012345".into()))
+        .await
+        .unwrap();
+
+    // Part A: Coalesced Sleep -> Wake while worker is blocked in SaveTrust AND after the 1.2s
+    // last_sleep_deadline has already elapsed.
+    let (host_io, _peer_io) = tokio::io::duplex(1024);
+    let (closed_tx, closed_rx) = oneshot::channel::<()>();
+    let stale_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        Box::new(ToggleWriteIo {
+            io: host_io,
+            blocked: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            entered: Arc::new(tokio::sync::Notify::new()),
+            waker: Arc::new(futures_util::task::AtomicWaker::new()),
+            _closed: Some(closed_tx),
+        }) as Box<dyn transport::Connection>,
+        Role::Client,
+        None,
+    )
+    .await;
+    handle
+        .request(Command::TestSocket(transport::TestSocket(Box::new(
+            stale_ws,
+        ))))
+        .await
+        .unwrap();
+
+    let trust_gate = TestGate::new();
+    *handle.hooks.save_trust_gate.lock().unwrap() = Some(trust_gate.clone());
+    let caller = handle.clone();
+    let save_task =
+        tokio::spawn(async move { caller.record_paired(vec![3; 32], "coalesced".into()).await });
+    tokio::time::timeout(Duration::from_secs(5), trust_gate.entered())
+        .await
+        .expect("worker must enter SaveTrust");
+
+    let http_gen_before = handle.http.generation();
+    let conns_before = service.connections.load(Ordering::SeqCst);
+    tokio::time::pause();
+    handle.signal.enter_sleep(
+        liveness::SleepOrigin::WillSleep,
+        None,
+        Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+    );
+    tokio::time::advance(Duration::from_millis(1500)).await;
+    let wake_snap = handle.signal.enter_wake();
+    let mut released_rx = handle.wake_released.clone();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        released_rx.wait_for(|&r| r >= wake_snap.generation),
+    )
+    .await
+    .expect("coordinator must refresh HttpClient and release Wake")
+    .unwrap();
+    assert!(
+        handle.http.generation() > http_gen_before,
+        "Wake must refresh HttpClient before releasing dialers"
+    );
+
+    // Release worker AFTER both notifications AND past the expired 1.2s deadline: must dispose
+    // stale socket immediately without extending the budget, then reconnect cleanly.
+    trust_gate.release();
+    tokio::time::resume();
+    save_task.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), closed_rx)
+        .await
+        .expect("stale pre-sleep socket must be disposed immediately on coalesced Sleep->Wake")
+        .unwrap_err();
+    wait_status(&handle, |s| {
+        matches!(s.state, RemoteState::Connected { .. })
+    })
+    .await;
+    assert!(service.connections.load(Ordering::SeqCst) > conns_before);
+
+    // Part B: Coalesced Sleep -> Wake -> Sleep during an in-flight Effect::Connect must never
+    // strand Connecting without a socket.
+    let (ack_s1, mut acked_s1, _p1) = make_sleep_ack(601);
+    handle.signal.enter_sleep(
+        liveness::SleepOrigin::WillSleep,
+        Some(ack_s1),
+        Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+    );
+    wait_for_ack(&mut acked_s1, Duration::from_secs(5)).await;
+
+    let upgrade_gate = CallGate::new();
+    *service.upgrade_gate.lock().unwrap() = Some(upgrade_gate.clone());
+    handle.signal.enter_wake();
+    tokio::time::timeout(Duration::from_secs(5), upgrade_gate.entered.notified())
+        .await
+        .expect("host must enter upgrade after Wake");
+
+    let (ack_s2, mut acked_s2, _p2) = make_sleep_ack(602);
+    handle.signal.enter_sleep(
+        liveness::SleepOrigin::WillSleep,
+        Some(ack_s2),
+        Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+    );
+    handle.signal.enter_wake();
+    let (ack_s3, mut acked_s3, _p3) = make_sleep_ack(603);
+    handle.signal.enter_sleep(
+        liveness::SleepOrigin::WillSleep,
+        Some(ack_s3),
+        Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+    );
+    wait_for_ack(&mut acked_s2, Duration::from_secs(5)).await;
+    wait_for_ack(&mut acked_s3, Duration::from_secs(5)).await;
+    wait_status(&handle, |s| {
+        matches!(s.state, RemoteState::Reconnecting { attempt: 0, .. })
+    })
+    .await;
+
+    // Final Wake reconnects cleanly (never stranded in Connecting).
+    handle.signal.enter_wake();
+    wait_status(&handle, |s| {
+        matches!(s.state, RemoteState::Connected { .. })
+    })
+    .await;
+    upgrade_gate.release.add_permits(1);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn host_sleep_logout_reset_shutdown_restart_and_startup_dark_wake_recheck() {
+    let service = Service::new(vec![]).await;
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::MemoryStore::default());
+    let handle = spawn_with_clock(
+        root.path().into(),
+        store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            disable_native_watch: true,
+            ..Clock::default()
+        },
+    );
+    handle
+        .start(Some(service.origin.clone()), false)
+        .await
+        .unwrap();
+    until(&handle, |s| {
+        matches!(s.state, RemoteState::Connected { .. })
+    })
+    .await;
+    handle
+        .set_pin(remote::Secret("012345".into()))
+        .await
+        .unwrap();
+    handle
+        .record_paired(vec![4; 32], "kept".into())
+        .await
+        .unwrap();
+    let original_fp = handle.trust().fingerprint.clone();
+
+    // Shutdown while parked in sleep preserves credentials, identity, remote.json, and trust.
+    let (ack, mut acked, _p) = make_sleep_ack(701);
+    handle.signal.enter_sleep(
+        liveness::SleepOrigin::WillSleep,
+        Some(ack),
+        Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+    );
+    wait_for_ack(&mut acked, Duration::from_secs(5)).await;
+    wait_status(&handle, |s| {
+        matches!(s.state, RemoteState::Reconnecting { attempt: 0, .. })
+    })
+    .await;
+    handle.shutdown().await;
+
+    // Restart into StartupDarkWake -> stays parked with zero dials; manual Retry after probe turns
+    // Some(true) promotes via recheck_startup_dark_wake() and restores Connected with trust intact.
+    let probe = Arc::new(std::sync::Mutex::new(Some(false)));
+    let probe_reader = probe.clone();
+    let dark_signal = Arc::new(liveness::Signal::with_full_wake_probe(Arc::new(
+        move || *probe_reader.lock().unwrap(),
+    )));
+    assert!(dark_signal.apply_startup_dark_wake(Some(false)));
+    let conns_before = service.connections.load(Ordering::SeqCst);
+    let handle = spawn_with_signal(
+        root.path().into(),
+        store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            disable_native_watch: true,
+            ..Clock::default()
+        },
+        transport::HttpClient::new(),
+        dark_signal,
+        TestHooks::default(),
+    );
+    wait_status(&handle, |s| {
+        matches!(s.state, RemoteState::Reconnecting { attempt: 0, .. })
+    })
+    .await;
+    assert_eq!(service.connections.load(Ordering::SeqCst), conns_before);
+    assert_eq!(handle.retry().await.unwrap_err(), SLEEPING_ERROR);
+
+    *probe.lock().unwrap() = Some(true);
+    handle.retry().await.unwrap();
+    wait_status(&handle, |s| {
+        matches!(s.state, RemoteState::Connected { .. })
+    })
+    .await;
+    assert_eq!(handle.trust().fingerprint, original_fp);
+    assert_eq!(handle.trust().devices.len(), 1);
+
+    // Logout while sleeping returns StillListed with zero SignOutHost RPC calls.
+    let signouts_before = service.signouts.load(Ordering::SeqCst);
+    let (ack2, mut acked2, _p2) = make_sleep_ack(702);
+    handle.signal.enter_sleep(
+        liveness::SleepOrigin::WillSleep,
+        Some(ack2),
+        Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+    );
+    wait_for_ack(&mut acked2, Duration::from_secs(5)).await;
+    wait_status(&handle, |s| {
+        matches!(s.state, RemoteState::Reconnecting { attempt: 0, .. })
+    })
+    .await;
+    match handle.logout().await.unwrap() {
+        RemoteLogout::StillListed { error } => assert!(error.contains("still listed")),
+        other => panic!("expected StillListed while sleeping, got {other:?}"),
+    }
+    assert_eq!(service.signouts.load(Ordering::SeqCst), signouts_before);
+
+    // Wake, re-enroll, sleep again, then ResetIdentity while sleeping returns Reply::Trust with
+    // zero SignOutHost RPC calls and a fresh fingerprint.
+    handle.signal.enter_wake();
+    handle
+        .start(Some(service.origin.clone()), false)
+        .await
+        .unwrap();
+    until(&handle, |s| {
+        matches!(s.state, RemoteState::Connected { .. })
+    })
+    .await;
+    let (ack3, mut acked3, _p3) = make_sleep_ack(703);
+    handle.signal.enter_sleep(
+        liveness::SleepOrigin::WillSleep,
+        Some(ack3),
+        Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+    );
+    wait_for_ack(&mut acked3, Duration::from_secs(5)).await;
+    let trust = handle.reset_identity().await.unwrap();
+    assert_ne!(trust.fingerprint, original_fp);
+    assert!(trust.devices.is_empty());
+    assert_eq!(service.signouts.load(Ordering::SeqCst), signouts_before);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn independent_client_suspension_completes_while_host_is_in_preparation_and_signout() {
+    let service = Service::new(vec![]).await;
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::MemoryStore::default());
+
+    // Part A: Host worker blocked in `preparation` -> SleepAck completes immediately without
+    // waiting for `preparation_gate`.
+    let prep_gate = TestGate::new();
+    let hooks = TestHooks::default();
+    *hooks.preparation_gate.lock().unwrap() = Some(prep_gate.clone());
+    let handle = spawn_with_signal(
+        root.path().into(),
+        store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            disable_native_watch: true,
+            ..Clock::default()
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        hooks,
+    );
+    tokio::time::timeout(Duration::from_secs(5), prep_gate.entered())
+        .await
+        .expect("host worker must pause in preparation");
+
+    let (ack_prep, mut acked_prep, _p1) = make_sleep_ack(801);
+    handle.signal.enter_sleep(
+        liveness::SleepOrigin::WillSleep,
+        Some(ack_prep),
+        Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+    );
+    wait_for_ack(&mut acked_prep, Duration::from_secs(5)).await;
+    prep_gate.release();
+    handle.signal.enter_wake();
+
+    // Part B: Host blocked in in-flight `SignOut` while an active client `/relay/client` pairing
+    // socket is open -> coordinator closes the client socket with `Close(Away)` and completes
+    // `SleepAck` promptly while `SignOut` remains blocked, then `SignOut` finishes cleanly.
+    handle
+        .start(Some(service.origin.clone()), false)
+        .await
+        .unwrap();
+    until(&handle, |s| {
+        matches!(s.state, RemoteState::Connected { .. })
+    })
+    .await;
+    assert_eq!(handle.computers().await.unwrap().len(), 1);
+    let pair_handle = handle.clone();
+    let pair_task = tokio::spawn(async move {
+        pair_handle
+            .pair("2".into(), remote::Secret("012345".into()))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while service.client_upgrades.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("client pair must open /relay/client socket");
+
+    let signout_gate = CallGate::new();
+    *service.signout_gate.lock().unwrap() = Some(signout_gate.clone());
+    let caller = handle.clone();
+    let logout_task = tokio::spawn(async move { caller.logout().await });
+    tokio::time::timeout(Duration::from_secs(5), signout_gate.entered.notified())
+        .await
+        .expect("SignOutHost RPC must be in flight");
+
+    let (ack_signout, mut acked_signout, _p2) = make_sleep_ack(802);
+    handle.signal.enter_sleep(
+        liveness::SleepOrigin::WillSleep,
+        Some(ack_signout),
+        Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+    );
+    wait_for_ack(&mut acked_signout, Duration::from_secs(5)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if service
+                .client_closes
+                .lock()
+                .unwrap()
+                .contains(&u16::from(CloseCode::Away))
+            {
+                break;
+            }
+            service.close_notify.notified().await;
+        }
+    })
+    .await
+    .expect("client socket must receive Close(Away) independently while host is in SignOut");
+    assert_eq!(
+        *service.client_closes.lock().unwrap(),
+        vec![u16::from(CloseCode::Away)]
+    );
+    assert_eq!(pair_task.await.unwrap().unwrap_err(), SLEEPING_ERROR);
+    assert!(!logout_task.is_finished());
+    signout_gate.release.add_permits(1);
+    assert!(matches!(
+        logout_task.await.unwrap().unwrap(),
+        RemoteLogout::Removed
+    ));
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn host_post_hello_will_sleep_holds_ack_until_close_flushes_or_times_out_with_exact_outcome()
+{
+    // Part A: Direct HostSleepGate interleaving where WillSleep publishes AFTER Hello and
+    // BEFORE coordinator calls begin_sleep: finish_install rejects while keeping dialing=true and
+    // active_close=Some(handle), so coordinator's wait_parked MUST wait for the blocked Close(Away)
+    // flush and return Sent (never returning early with None).
+    {
+        let gate = HostSleepGate::new();
+        let signal = Arc::new(liveness::Signal::default());
+        let power_rx = signal.subscribe_power();
+        let (_released_tx, released_rx) = watch::channel(0u64);
+        let (dial_guard, _dial_gen, admitted_sleep_gen) = gate
+            .try_begin_dial(&power_rx, &released_rx, power_rx.borrow().last_sleep_gen)
+            .unwrap();
+
+        let (host_io, peer_io) = tokio::io::duplex(64 * 1024);
+        let blocked = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let waker = Arc::new(futures_util::task::AtomicWaker::new());
+        let ws_host = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            Box::new(ToggleWriteIo {
+                io: host_io,
+                blocked: blocked.clone(),
+                entered: entered.clone(),
+                waker: waker.clone(),
+                _closed: None,
+            }) as Box<dyn transport::Connection>,
+            Role::Client,
+            None,
+        )
+        .await;
+        let mut ws_peer =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(peer_io, Role::Server, None).await;
+        let relay = Relay::new(ws_host, None);
+
+        // WillSleep publishes BEFORE coordinator runs begin_sleep.
+        let deadline = tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET;
+        let snap = signal.enter_sleep(liveness::SleepOrigin::WillSleep, None, Some(deadline));
+        let (dial_guard, sleep_gen, close_deadline) = dial_guard
+            .finish_install(
+                admitted_sleep_gen,
+                relay.close_handle(),
+                &power_rx,
+                &released_rx,
+            )
+            .expect_err("finish_install must reject after WillSleep");
+        assert_eq!(sleep_gen, snap.generation);
+
+        // Coordinator now runs begin_sleep + wait_parked while worker is still closing the socket.
+        let host_snap = gate.begin_sleep(snap.generation, close_deadline);
+        let coord_gate = gate.clone();
+        let coord_task = tokio::spawn(async move {
+            coord_gate
+                .wait_parked(host_snap, snap.generation, close_deadline)
+                .await
+        });
+        relay
+            .close_handle
+            .trigger_close(Some(sleep_gen), CloseCode::Away, close_deadline, None);
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("writer must block on gated Close(Away) flush");
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !coord_task.is_finished(),
+            "wait_parked must NOT return early while rejected post-Hello socket flush is blocked"
+        );
+
+        blocked.store(false, Ordering::Release);
+        waker.wake();
+        let peer_msg = tokio::time::timeout(Duration::from_secs(5), ws_peer.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            peer_msg,
+            Message::Close(Some(frame)) if frame.code == CloseCode::Away
+        ));
+        let outcome = relay.close_handle.wait_done(close_deadline).await;
+        drop(relay);
+        dial_guard.finish_park(Some(sleep_gen), sleep_gen, Some(outcome), true);
+        assert_eq!(outcome, liveness::CloseOutcome::Sent);
+        assert_eq!(
+            coord_task.await.unwrap(),
+            Some(liveness::CloseOutcome::Sent)
+        );
+    }
+
+    // Part B: Same interleaving with a permanently stalled flush holds wait_parked until the
+    // original 1.2s deadline and propagates TimedOut (never falsely reporting Sent).
+    {
+        let gate = HostSleepGate::new();
+        let signal = Arc::new(liveness::Signal::default());
+        let power_rx = signal.subscribe_power();
+        let (_released_tx, released_rx) = watch::channel(0u64);
+        let (dial_guard, _dial_gen, admitted_sleep_gen) = gate
+            .try_begin_dial(&power_rx, &released_rx, power_rx.borrow().last_sleep_gen)
+            .unwrap();
+
+        let (host_io, _peer_io) = tokio::io::duplex(1024);
+        let ws_host = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            Box::new(ToggleWriteIo {
+                io: host_io,
+                blocked: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                entered: Arc::new(tokio::sync::Notify::new()),
+                waker: Arc::new(futures_util::task::AtomicWaker::new()),
+                _closed: None,
+            }) as Box<dyn transport::Connection>,
+            Role::Client,
+            None,
+        )
+        .await;
+        let relay = Relay::new(ws_host, None);
+
+        tokio::time::pause();
+        let deadline = tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET;
+        let snap = signal.enter_sleep(liveness::SleepOrigin::WillSleep, None, Some(deadline));
+        let (dial_guard, sleep_gen, close_deadline) = dial_guard
+            .finish_install(
+                admitted_sleep_gen,
+                relay.close_handle(),
+                &power_rx,
+                &released_rx,
+            )
+            .expect_err("finish_install must reject after WillSleep");
+        let host_snap = gate.begin_sleep(snap.generation, close_deadline);
+        let coord_gate = gate.clone();
+        let coord_task = tokio::spawn(async move {
+            coord_gate
+                .wait_parked(host_snap, snap.generation, close_deadline)
+                .await
+        });
+        relay
+            .close_handle
+            .trigger_close(Some(sleep_gen), CloseCode::Away, close_deadline, None);
+
+        tokio::time::advance(Duration::from_millis(1100)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !coord_task.is_finished(),
+            "wait_parked must hold up to the 1.2s receipt deadline"
+        );
+        tokio::time::advance(Duration::from_millis(150)).await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), coord_task)
+                .await
+                .unwrap()
+                .unwrap(),
+            Some(liveness::CloseOutcome::TimedOut),
+            "stalled post-Hello dial close must report TimedOut, not Sent"
+        );
+        let outcome = relay.close_handle.wait_done(close_deadline).await;
+        drop(relay);
+        dial_guard.finish_park(Some(sleep_gen), sleep_gen, Some(outcome), true);
+        assert_eq!(outcome, liveness::CloseOutcome::TimedOut);
+        tokio::time::resume();
+    }
+
+    // Part C: End-to-end host connect paused via post_hello_before_install_gate -> WillSleep
+    // rejects install, flushes Close(Away), records Sent, and completes SleepAck.
+    {
+        let service = Service::new(vec![]).await;
+        // Avoid leaving an unread Welcome frame in the loopback receive buffer when the rejected
+        // post-Hello socket drops, which triggers TCP RST on Windows before the peer reads Close(Away).
+        service.welcome.store(false, Ordering::SeqCst);
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(store::MemoryStore::default());
+        let identity = store::Identity::generate().unwrap();
+        identity.save(store.as_ref()).unwrap();
+        let saved = Saved {
+            version: 1,
+            origin: service.origin.clone(),
+            host_id: "7383920468475904".into(),
+            relay_url: format!("{}/relay/host", service.origin.replacen("http:", "ws:", 1)),
+            account: remote::RemoteAccount {
+                username: "jason".into(),
+                display_name: "Jason".into(),
+            },
+            host_name: "MacBook".into(),
+            fingerprint: remote::fingerprint(&identity.host_key().unwrap().public),
+            activated: true,
+            claim_expires_at: Utc::now() + chrono::Duration::minutes(5),
+            paused: false,
+            stopped: None,
+        };
+        saved.save(root.path()).unwrap();
+        store
+            .put(
+                &saved.origin,
+                &serde_json::to_vec(&store::Secrets {
+                    v: 2,
+                    key: None,
+                    credential: remote::Secret(format!("rhc_{}", "x".repeat(43))),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let hooks = TestHooks::default();
+        let post_hello_gate = TestGate::new();
+        *hooks.post_hello_before_install_gate.lock().unwrap() = Some(post_hello_gate.clone());
+        let handle = spawn_with_signal(
+            root.path().into(),
+            store,
+            crate::events::EventChannel::new(),
+            Clock {
+                disable_native_watch: true,
+                ..Clock::default()
+            },
+            transport::HttpClient::new(),
+            Arc::new(liveness::Signal::default()),
+            hooks,
+        );
+        tokio::time::timeout(Duration::from_secs(5), post_hello_gate.entered())
+            .await
+            .expect("host must pause right after Hello before finish_install");
+
+        let (ack, mut acked, _port) = make_sleep_ack(901);
+        handle.signal.enter_sleep(
+            liveness::SleepOrigin::WillSleep,
+            Some(ack),
+            Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+        );
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !*acked.borrow(),
+            "SleepAck must wait while post-Hello finish_install is still pending"
+        );
+        post_hello_gate.release();
+        wait_for_ack(&mut acked, Duration::from_secs(5)).await;
+        assert_eq!(
+            *handle.hooks.last_host_sleep_outcome.lock().unwrap(),
+            Some(Some(liveness::CloseOutcome::Sent))
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if service
+                    .host_closes
+                    .lock()
+                    .unwrap()
+                    .contains(&u16::from(CloseCode::Away))
+                {
+                    break;
+                }
+                service.close_notify.notified().await;
+            }
+        })
+        .await
+        .expect("peer must observe Close(Away) from rejected post-Hello socket");
+        wait_status(&handle, |s| {
+            matches!(s.state, RemoteState::Reconnecting { attempt: 0, .. })
+        })
+        .await;
+        handle.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn host_sleep_discards_pre_sleep_welcome_and_preserves_authoritative_stop_close() {
+    // Part A: Unactivated host selects pre-sleep Welcome, pauses at pre_step_reconcile_gate while
+    // WillSleep publishes -> stale Welcome is discarded, host stays Reconnecting (not Connected),
+    // and Saved::load still has activated == false.
+    {
+        let service = Service::new(vec![]).await;
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(store::MemoryStore::default());
+        let identity = store::Identity::generate().unwrap();
+        identity.save(store.as_ref()).unwrap();
+        let saved = Saved {
+            version: 1,
+            origin: service.origin.clone(),
+            host_id: "7383920468475904".into(),
+            relay_url: format!("{}/relay/host", service.origin.replacen("http:", "ws:", 1)),
+            account: remote::RemoteAccount {
+                username: "jason".into(),
+                display_name: "Jason".into(),
+            },
+            host_name: String::new(),
+            fingerprint: remote::fingerprint(&identity.host_key().unwrap().public),
+            activated: false,
+            claim_expires_at: Utc::now() + chrono::Duration::minutes(5),
+            paused: false,
+            stopped: None,
+        };
+        saved.save(root.path()).unwrap();
+        store
+            .put(
+                &saved.origin,
+                &serde_json::to_vec(&store::Secrets {
+                    v: 2,
+                    key: None,
+                    credential: remote::Secret(format!("rhc_{}", "x".repeat(43))),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+
+        let hooks = TestHooks::default();
+        let reconcile_gate = TestGate::new();
+        *hooks.pre_step_reconcile_gate.lock().unwrap() = Some(reconcile_gate.clone());
+        let handle = spawn_with_signal(
+            root.path().into(),
+            store,
+            crate::events::EventChannel::new(),
+            Clock {
+                disable_native_watch: true,
+                ..Clock::default()
+            },
+            transport::HttpClient::new(),
+            Arc::new(liveness::Signal::default()),
+            hooks,
+        );
+        tokio::time::timeout(Duration::from_secs(5), reconcile_gate.entered())
+            .await
+            .expect("host must select Welcome and pause before pre-step reconciliation");
+
+        let (ack, mut acked, _port) = make_sleep_ack(911);
+        handle.signal.enter_sleep(
+            liveness::SleepOrigin::WillSleep,
+            Some(ack),
+            Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+        );
+        wait_for_ack(&mut acked, Duration::from_secs(5)).await;
+        reconcile_gate.release();
+
+        wait_status(&handle, |s| {
+            matches!(s.state, RemoteState::Reconnecting { attempt: 0, .. })
+        })
+        .await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            matches!(
+                handle.status().state,
+                RemoteState::Reconnecting { attempt: 0, .. }
+            ),
+            "stale pre-sleep Welcome must never transition a sleeping host to Connected"
+        );
+        assert!(
+            !Saved::load(root.path()).unwrap().unwrap().activated,
+            "stale pre-sleep Welcome must not persist activation while sleeping"
+        );
+        handle.shutdown().await;
+    }
+
+    // Part B (Order 1): Close(4001) selected before WillSleep -> preserved across pre-step
+    // reconciliation so host enters Stopped(InUseElsewhere) and Wake does NOT reconnect.
+    {
+        let service = Service::new(vec![]).await;
+        let root = tempfile::tempdir().unwrap();
+        let handle = spawn_with_clock(
+            root.path().into(),
+            Arc::new(store::MemoryStore::default()),
+            crate::events::EventChannel::new(),
+            Clock {
+                disable_native_watch: true,
+                ..Clock::default()
+            },
+        );
+        handle
+            .start(Some(service.origin.clone()), false)
+            .await
+            .unwrap();
+        until(&handle, |s| {
+            matches!(s.state, RemoteState::Connected { .. })
+        })
+        .await;
+
+        let (host_io, peer_io) = tokio::io::duplex(64 * 1024);
+        let ws_host = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            Box::new(host_io) as Box<dyn transport::Connection>,
+            Role::Client,
+            None,
+        )
+        .await;
+        let mut ws_peer =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(peer_io, Role::Server, None).await;
+        handle
+            .request(Command::TestSocket(transport::TestSocket(Box::new(
+                ws_host,
+            ))))
+            .await
+            .unwrap();
+
+        let reconcile_gate = TestGate::new();
+        *handle.hooks.pre_step_reconcile_gate.lock().unwrap() = Some(reconcile_gate.clone());
+        ws_peer
+            .send(Message::Close(Some(CloseFrame {
+                code: CloseCode::from(4001),
+                reason: "".into(),
+            })))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), reconcile_gate.entered())
+            .await
+            .expect("host must select authoritative Close(4001) before sleep");
+
+        let (ack, mut acked, _port) = make_sleep_ack(912);
+        handle.signal.enter_sleep(
+            liveness::SleepOrigin::WillSleep,
+            Some(ack),
+            Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+        );
+        wait_for_ack(&mut acked, Duration::from_secs(5)).await;
+        reconcile_gate.release();
+
+        wait_status(&handle, |s| {
+            matches!(
+                s.state,
+                RemoteState::Stopped {
+                    reason: StopReason::InUseElsewhere
+                }
+            )
+        })
+        .await;
+        let conns_before = service.connections.load(Ordering::SeqCst);
+        handle.signal.enter_wake();
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            service.connections.load(Ordering::SeqCst),
+            conns_before,
+            "InUseElsewhere host must NOT reconnect on Wake"
+        );
+        handle.shutdown().await;
+    }
+
+    // Part C (Order 2): Authoritative Close(4003) read from stream AFTER WillSleep already fired
+    // (power_interrupted() is true when select! matches Message::Close(4003)) -> still preserved
+    // as Stopped(Removed) and Wake does NOT reconnect.
+    {
+        let service = Service::new(vec![]).await;
+        let root = tempfile::tempdir().unwrap();
+        let handle = spawn_with_clock(
+            root.path().into(),
+            Arc::new(store::MemoryStore::default()),
+            crate::events::EventChannel::new(),
+            Clock {
+                disable_native_watch: true,
+                ..Clock::default()
+            },
+        );
+        handle
+            .start(Some(service.origin.clone()), false)
+            .await
+            .unwrap();
+        until(&handle, |s| {
+            matches!(s.state, RemoteState::Connected { .. })
+        })
+        .await;
+
+        let (host_io, peer_io) = tokio::io::duplex(64 * 1024);
+        let blocked = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let waker = Arc::new(futures_util::task::AtomicWaker::new());
+        let ws_host = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            Box::new(ToggleWriteIo {
+                io: host_io,
+                blocked: blocked.clone(),
+                entered: entered.clone(),
+                waker: waker.clone(),
+                _closed: None,
+            }) as Box<dyn transport::Connection>,
+            Role::Client,
+            None,
+        )
+        .await;
+        let mut ws_peer =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(peer_io, Role::Server, None).await;
+        handle
+            .request(Command::TestSocket(transport::TestSocket(Box::new(
+                ws_host,
+            ))))
+            .await
+            .unwrap();
+
+        // Trigger the writer's sleep close while its flush is blocked so `socket_close_handle.sleep_gen() > applied_sleep_gen`
+        // (making `power_interrupted() == true`) while neither `task.await` nor `power_rx.changed()` is ready.
+        // Then deliver Close(4003): `select!` MUST match `Message::Close(4003)` while `power_interrupted()` is true
+        // and still emit `Wake::Step(Input::Failure(Stop(Removed)))` instead of swallowing it as `Wake::PowerChanged`.
+        let reconcile_gate = TestGate::new();
+        *handle.hooks.pre_step_reconcile_gate.lock().unwrap() = Some(reconcile_gate.clone());
+        let _gate_snap = handle.host_gate.begin_sleep(
+            1,
+            tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET,
+        );
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("host writer must enter blocked close flush with sleep_gen == 1");
+        ws_peer
+            .send(Message::Close(Some(CloseFrame {
+                code: CloseCode::from(4003),
+                reason: "".into(),
+            })))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), reconcile_gate.entered())
+            .await
+            .expect("select! must keep authoritative Close(4003) as Wake::Step even when power_interrupted() is true");
+
+        let (ack, mut acked, _port) = make_sleep_ack(913);
+        handle.signal.enter_sleep(
+            liveness::SleepOrigin::WillSleep,
+            Some(ack),
+            Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+        );
+        blocked.store(false, Ordering::Release);
+        waker.wake();
+        reconcile_gate.release();
+        wait_for_ack(&mut acked, Duration::from_secs(5)).await;
+        wait_status(&handle, |s| {
+            matches!(
+                s.state,
+                RemoteState::Stopped {
+                    reason: StopReason::Removed
+                }
+            )
+        })
+        .await;
+        let conns_before = service.connections.load(Ordering::SeqCst);
+        handle.signal.enter_wake();
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            service.connections.load(Ordering::SeqCst),
+            conns_before,
+            "Removed host must NOT reconnect on Wake"
+        );
+        handle.shutdown().await;
+    }
+
+    // Part D: Authoritative Close(4001) held at pre_step_reconcile_gate while Sleep AND a
+    // released Wake both coalesce before the worker resumes -> authoritative stop is applied
+    // BEFORE Wake so the host enters Stopped(InUseElsewhere) with ZERO additional /relay/host opens.
+    {
+        let service = Service::new(vec![]).await;
+        let root = tempfile::tempdir().unwrap();
+        let handle = spawn_with_clock(
+            root.path().into(),
+            Arc::new(store::MemoryStore::default()),
+            crate::events::EventChannel::new(),
+            Clock {
+                disable_native_watch: true,
+                ..Clock::default()
+            },
+        );
+        handle
+            .start(Some(service.origin.clone()), false)
+            .await
+            .unwrap();
+        until(&handle, |s| {
+            matches!(s.state, RemoteState::Connected { .. })
+        })
+        .await;
+
+        let (host_io, peer_io) = tokio::io::duplex(64 * 1024);
+        let ws_host = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            Box::new(host_io) as Box<dyn transport::Connection>,
+            Role::Client,
+            None,
+        )
+        .await;
+        let mut ws_peer =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(peer_io, Role::Server, None).await;
+        handle
+            .request(Command::TestSocket(transport::TestSocket(Box::new(
+                ws_host,
+            ))))
+            .await
+            .unwrap();
+
+        let reconcile_gate = TestGate::new();
+        *handle.hooks.pre_step_reconcile_gate.lock().unwrap() = Some(reconcile_gate.clone());
+        ws_peer
+            .send(Message::Close(Some(CloseFrame {
+                code: CloseCode::from(4001),
+                reason: "".into(),
+            })))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), reconcile_gate.entered())
+            .await
+            .expect("host must select authoritative Close(4001) and pause before reconciliation");
+
+        let conns_before = service.connections.load(Ordering::SeqCst);
+        let (ack, mut acked, _port) = make_sleep_ack(914);
+        handle.signal.enter_sleep(
+            liveness::SleepOrigin::WillSleep,
+            Some(ack),
+            Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+        );
+        wait_for_ack(&mut acked, Duration::from_secs(5)).await;
+        let wake_snap = handle.signal.enter_wake();
+        let mut released_rx = handle.wake_released.clone();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            released_rx.wait_for(|&r| r >= wake_snap.generation),
+        )
+        .await
+        .expect(
+            "coordinator must release Wake while worker is still paused at pre_step_reconcile_gate",
+        )
+        .unwrap();
+
+        reconcile_gate.release();
+        wait_status(&handle, |s| {
+            matches!(
+                s.state,
+                RemoteState::Stopped {
+                    reason: StopReason::InUseElsewhere
+                }
+            )
+        })
+        .await;
+        // Synchronize with the worker loop via a status/command round-trip to prove post-stop
+        // reconciliation completed with zero additional /relay/host opens.
+        let err = handle.pause(true).await.unwrap_err();
+        assert!(err.contains("cannot be paused"));
+        assert_eq!(
+            service.connections.load(Ordering::SeqCst),
+            conns_before,
+            "coalesced Sleep->released Wake after selected Close(4001) must open zero /relay/host connections"
+        );
+        handle.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn host_wake_completes_pending_start_and_manual_startup_recheck_never_strands() {
+    // Part A: Pending Start whose 30s deadline expires during sleep completes immediately on Wake.
+    {
+        let service = Service::new(vec![]).await;
+        service.start_status.store(503, Ordering::SeqCst);
+        let wall = Arc::new(std::sync::Mutex::new(Utc::now()));
+        let root = tempfile::tempdir().unwrap();
+        let handle = spawn_with_clock(
+            root.path().into(),
+            Arc::new(store::MemoryStore::default()),
+            crate::events::EventChannel::new(),
+            Clock {
+                wall: Some(wall.clone()),
+                disable_native_watch: true,
+            },
+        );
+        let caller = handle.clone();
+        let origin = service.origin.clone();
+        let start_task = tokio::spawn(async move { caller.start(Some(origin), false).await });
+        wait_status(&handle, |s| s.last_error.is_some()).await;
+        assert!(!start_task.is_finished());
+
+        let (ack, mut acked, _port) = make_sleep_ack(921);
+        handle.signal.enter_sleep(
+            liveness::SleepOrigin::WillSleep,
+            Some(ack),
+            Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+        );
+        wait_for_ack(&mut acked, Duration::from_secs(5)).await;
+
+        // Advance fake wall clock past the 30s start deadline, then Wake: pending Start must
+        // resolve immediately without waiting for another command.
+        *wall.lock().unwrap() += chrono::Duration::seconds(45);
+        handle.signal.enter_wake();
+        let status = tokio::time::timeout(Duration::from_secs(5), start_task)
+            .await
+            .expect("FullWake must complete expired pending_start without another command")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(status.state, RemoteState::Off));
+        assert!(status.last_error.is_some());
+        handle.shutdown().await;
+    }
+
+    // Part B: Pending Start that recovers after Wake completes immediately with Enrolling.
+    {
+        let service = Service::new(vec![]).await;
+        service.start_status.store(503, Ordering::SeqCst);
+        let root = tempfile::tempdir().unwrap();
+        let handle = spawn_with_clock(
+            root.path().into(),
+            Arc::new(store::MemoryStore::default()),
+            crate::events::EventChannel::new(),
+            Clock {
+                disable_native_watch: true,
+                ..Clock::default()
+            },
+        );
+        let caller = handle.clone();
+        let origin = service.origin.clone();
+        let start_task = tokio::spawn(async move { caller.start(Some(origin), false).await });
+        wait_status(&handle, |s| s.last_error.is_some()).await;
+        assert!(!start_task.is_finished());
+
+        let (ack, mut acked, _port) = make_sleep_ack(922);
+        handle.signal.enter_sleep(
+            liveness::SleepOrigin::WillSleep,
+            Some(ack),
+            Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+        );
+        wait_for_ack(&mut acked, Duration::from_secs(5)).await;
+
+        service.start_status.store(200, Ordering::SeqCst);
+        handle.signal.enter_wake();
+        let status = tokio::time::timeout(Duration::from_secs(5), start_task)
+            .await
+            .expect("FullWake must complete recovered pending_start with Enrolling")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(status.state, RemoteState::Enrolling { .. }));
+        handle.shutdown().await;
+    }
+
+    // Part C: Manual Start on an already-enrolled StartupDarkWake host returns "already connected"
+    // AND still processes Wake so the host connects instead of stranding in Reconnecting.
+    {
+        let service = Service::new(vec![]).await;
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(store::MemoryStore::default());
+        let identity = store::Identity::generate().unwrap();
+        identity.save(store.as_ref()).unwrap();
+        let saved = Saved {
+            version: 1,
+            origin: service.origin.clone(),
+            host_id: "7383920468475904".into(),
+            relay_url: format!("{}/relay/host", service.origin.replacen("http:", "ws:", 1)),
+            account: remote::RemoteAccount {
+                username: "jason".into(),
+                display_name: "Jason".into(),
+            },
+            host_name: "MacBook".into(),
+            fingerprint: remote::fingerprint(&identity.host_key().unwrap().public),
+            activated: true,
+            claim_expires_at: Utc::now() + chrono::Duration::minutes(5),
+            paused: false,
+            stopped: None,
+        };
+        saved.save(root.path()).unwrap();
+        store
+            .put(
+                &saved.origin,
+                &serde_json::to_vec(&store::Secrets {
+                    v: 2,
+                    key: None,
+                    credential: remote::Secret(format!("rhc_{}", "x".repeat(43))),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+
+        let probe = Arc::new(std::sync::Mutex::new(Some(false)));
+        let probe_reader = probe.clone();
+        let dark_signal = Arc::new(liveness::Signal::with_full_wake_probe(Arc::new(
+            move || *probe_reader.lock().unwrap(),
+        )));
+        assert!(dark_signal.apply_startup_dark_wake(Some(false)));
+        let handle = spawn_with_signal(
+            root.path().into(),
+            store,
+            crate::events::EventChannel::new(),
+            Clock {
+                disable_native_watch: true,
+                ..Clock::default()
+            },
+            transport::HttpClient::new(),
+            dark_signal,
+            TestHooks::default(),
+        );
+        wait_status(&handle, |s| {
+            matches!(s.state, RemoteState::Reconnecting { attempt: 0, .. })
+        })
+        .await;
+
+        *probe.lock().unwrap() = Some(true);
+        let err = handle
+            .start(Some(service.origin.clone()), false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("already connected"),
+            "expected already-connected error, got: {err}"
+        );
+        wait_status(&handle, |s| {
+            matches!(s.state, RemoteState::Connected { .. })
+        })
+        .await;
+        handle.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn host_sleep_during_delete_skips_signout_rpc_and_returns_still_listed() {
+    let service = Service::new(vec![]).await;
+    let root = tempfile::tempdir().unwrap();
+    let handle = spawn_with_clock(
+        root.path().into(),
+        Arc::new(store::MemoryStore::default()),
+        crate::events::EventChannel::new(),
+        Clock {
+            disable_native_watch: true,
+            ..Clock::default()
+        },
+    );
+    handle
+        .start(Some(service.origin.clone()), false)
+        .await
+        .unwrap();
+    until(&handle, |s| {
+        matches!(s.state, RemoteState::Connected { .. })
+    })
+    .await;
+
+    let delete_gate = TestGate::new();
+    *handle.hooks.delete_gate.lock().unwrap() = Some(delete_gate.clone());
+    let signouts_before = service.signouts.load(Ordering::SeqCst);
+    let caller = handle.clone();
+    let logout_task = tokio::spawn(async move { caller.logout().await });
+    tokio::time::timeout(Duration::from_secs(5), delete_gate.entered())
+        .await
+        .expect("logout must pause inside Effect::Delete");
+
+    let (ack, mut acked, _port) = make_sleep_ack(931);
+    handle.signal.enter_sleep(
+        liveness::SleepOrigin::WillSleep,
+        Some(ack),
+        Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+    );
+    wait_for_ack(&mut acked, Duration::from_secs(5)).await;
+    delete_gate.release();
+
+    match logout_task.await.unwrap().unwrap() {
+        RemoteLogout::StillListed { error } => assert!(error.contains("still listed")),
+        other => panic!("expected StillListed when sleep started during Delete, got {other:?}"),
+    }
+    assert_eq!(
+        service.signouts.load(Ordering::SeqCst),
+        signouts_before,
+        "SignOutHost RPC must not start after sleep began during Effect::Delete"
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn host_deferred_enrollment_start_and_poll_fenced_across_sleep() {
+    // Part A: First-use identity persistence held across WillSleep -> Start rejects with
+    // SLEEPING_ERROR and sends ZERO StartEnrollment RPCs.
+    {
+        let service = Service::new(vec![]).await;
+        let root = tempfile::tempdir().unwrap();
+        let handle = spawn_with_clock(
+            root.path().into(),
+            Arc::new(store::MemoryStore::default()),
+            crate::events::EventChannel::new(),
+            Clock {
+                disable_native_watch: true,
+                ..Clock::default()
+            },
+        );
+        let id_gate = TestGate::new();
+        *handle.hooks.identity_save_gate.lock().unwrap() = Some(id_gate.clone());
+        let starts_before = service.starts.load(Ordering::SeqCst);
+        let caller = handle.clone();
+        let origin = service.origin.clone();
+        let start_task = tokio::spawn(async move { caller.start(Some(origin), false).await });
+        tokio::time::timeout(Duration::from_secs(5), id_gate.entered())
+            .await
+            .expect("first-use Start must pause inside identity persistence");
+
+        let (ack, mut acked, _port) = make_sleep_ack(941);
+        handle.signal.enter_sleep(
+            liveness::SleepOrigin::WillSleep,
+            Some(ack),
+            Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+        );
+        wait_for_ack(&mut acked, Duration::from_secs(5)).await;
+        id_gate.release();
+
+        let err = tokio::time::timeout(Duration::from_secs(5), start_task)
+            .await
+            .expect("Start must resolve immediately after identity save while sleeping")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err, SLEEPING_ERROR);
+        assert_eq!(
+            service.starts.load(Ordering::SeqCst),
+            starts_before,
+            "StartEnrollment RPC must not run when WillSleep occurred during identity persistence"
+        );
+        handle.shutdown().await;
+    }
+
+    // Part B1: Starting over from an enrolled Stopped(Removed) host holds Effect::Delete across
+    // WillSleep -> skips SignOutHost AND skips StartEnrollment while sleeping, preserves pending
+    // caller & 30s expiry, and completes to Enrolling on Wake.
+    {
+        let service = Service::new(vec!["pending"]).await;
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(store::MemoryStore::default());
+        let identity = store::Identity::generate().unwrap();
+        identity.save(store.as_ref()).unwrap();
+        let saved = Saved {
+            version: 1,
+            origin: service.origin.clone(),
+            host_id: "7383920468475904".into(),
+            relay_url: format!("{}/relay/host", service.origin.replacen("http:", "ws:", 1)),
+            account: remote::RemoteAccount {
+                username: "jason".into(),
+                display_name: "Jason".into(),
+            },
+            host_name: "MacBook".into(),
+            fingerprint: remote::fingerprint(&identity.host_key().unwrap().public),
+            activated: true,
+            claim_expires_at: Utc::now() + chrono::Duration::minutes(5),
+            paused: false,
+            stopped: Some(StopReason::Removed),
+        };
+        saved.save(root.path()).unwrap();
+        store
+            .put(
+                &saved.origin,
+                &serde_json::to_vec(&store::Secrets {
+                    v: 2,
+                    key: None,
+                    credential: remote::Secret(format!("rhc_{}", "x".repeat(43))),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+
+        let handle = spawn_with_clock(
+            root.path().into(),
+            store,
+            crate::events::EventChannel::new(),
+            Clock {
+                disable_native_watch: true,
+                ..Clock::default()
+            },
+        );
+        wait_status(&handle, |s| {
+            matches!(
+                s.state,
+                RemoteState::Stopped {
+                    reason: StopReason::Removed
+                }
+            )
+        })
+        .await;
+
+        let delete_gate = TestGate::new();
+        *handle.hooks.delete_gate.lock().unwrap() = Some(delete_gate.clone());
+        let signouts_before = service.signouts.load(Ordering::SeqCst);
+        let starts_before = service.starts.load(Ordering::SeqCst);
+        let caller = handle.clone();
+        let origin = service.origin.clone();
+        let start_task = tokio::spawn(async move { caller.start(Some(origin), false).await });
+        tokio::time::timeout(Duration::from_secs(5), delete_gate.entered())
+            .await
+            .expect("Start over from Stopped host must pause in Effect::Delete");
+
+        let (ack, mut acked, _port) = make_sleep_ack(942);
+        handle.signal.enter_sleep(
+            liveness::SleepOrigin::WillSleep,
+            Some(ack),
+            Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+        );
+        wait_for_ack(&mut acked, Duration::from_secs(5)).await;
+        delete_gate.release();
+
+        wait_status(&handle, |s| matches!(s.state, RemoteState::Off)).await;
+        // Synchronize with worker via a sleeping Retry rejection so any non-fenced StartEnrollment
+        // would already have executed.
+        assert_eq!(handle.retry().await.unwrap_err(), SLEEPING_ERROR);
+        assert_eq!(
+            service.signouts.load(Ordering::SeqCst),
+            signouts_before,
+            "SignOutHost must be skipped while sleeping"
+        );
+        assert_eq!(
+            service.starts.load(Ordering::SeqCst),
+            starts_before,
+            "StartEnrollment must not run while sleeping after Effect::Delete"
+        );
+        assert!(
+            !start_task.is_finished(),
+            "pending Start caller must remain parked until Wake or 30s expiry"
+        );
+
+        handle.signal.enter_wake();
+        let status = tokio::time::timeout(Duration::from_secs(5), start_task)
+            .await
+            .expect("parked Start caller must finish on Wake")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(status.state, RemoteState::Enrolling { .. }));
+        assert_eq!(service.starts.load(Ordering::SeqCst), starts_before + 1);
+        handle.shutdown().await;
+    }
+
+    // Part B2: Same enrolled Stopped(Removed) Start over where the 30s start_deadline expires
+    // while sleeping -> pending Start resolves to Off with timeout error and zero StartEnrollment.
+    {
+        let service = Service::new(vec![]).await;
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(store::MemoryStore::default());
+        let identity = store::Identity::generate().unwrap();
+        identity.save(store.as_ref()).unwrap();
+        let wall = Arc::new(std::sync::Mutex::new(Utc::now()));
+        let saved = Saved {
+            version: 1,
+            origin: service.origin.clone(),
+            host_id: "7383920468475904".into(),
+            relay_url: format!("{}/relay/host", service.origin.replacen("http:", "ws:", 1)),
+            account: remote::RemoteAccount {
+                username: "jason".into(),
+                display_name: "Jason".into(),
+            },
+            host_name: "MacBook".into(),
+            fingerprint: remote::fingerprint(&identity.host_key().unwrap().public),
+            activated: true,
+            claim_expires_at: *wall.lock().unwrap() + chrono::Duration::minutes(5),
+            paused: false,
+            stopped: Some(StopReason::Removed),
+        };
+        saved.save(root.path()).unwrap();
+        store
+            .put(
+                &saved.origin,
+                &serde_json::to_vec(&store::Secrets {
+                    v: 2,
+                    key: None,
+                    credential: remote::Secret(format!("rhc_{}", "x".repeat(43))),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+
+        let handle = spawn_with_clock(
+            root.path().into(),
+            store,
+            crate::events::EventChannel::new(),
+            Clock {
+                wall: Some(wall.clone()),
+                disable_native_watch: true,
+            },
+        );
+        wait_status(&handle, |s| {
+            matches!(
+                s.state,
+                RemoteState::Stopped {
+                    reason: StopReason::Removed
+                }
+            )
+        })
+        .await;
+
+        let delete_gate = TestGate::new();
+        *handle.hooks.delete_gate.lock().unwrap() = Some(delete_gate.clone());
+        let starts_before = service.starts.load(Ordering::SeqCst);
+        let caller = handle.clone();
+        let origin = service.origin.clone();
+        let start_task = tokio::spawn(async move { caller.start(Some(origin), false).await });
+        tokio::time::timeout(Duration::from_secs(5), delete_gate.entered())
+            .await
+            .expect("Start over must pause in Effect::Delete");
+
+        let (ack, mut acked, _port) = make_sleep_ack(943);
+        handle.signal.enter_sleep(
+            liveness::SleepOrigin::WillSleep,
+            Some(ack),
+            Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+        );
+        wait_for_ack(&mut acked, Duration::from_secs(5)).await;
+        delete_gate.release();
+
+        wait_status(&handle, |s| matches!(s.state, RemoteState::Off)).await;
+        assert_eq!(service.starts.load(Ordering::SeqCst), starts_before);
+
+        *wall.lock().unwrap() += chrono::Duration::seconds(31);
+        handle.request(Command::TestDeadline).await.unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(5), start_task)
+            .await
+            .expect("expired Start caller must resolve even while sleeping")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(status.state, RemoteState::Off));
+        assert!(status.last_error.is_some());
+        assert_eq!(
+            service.starts.load(Ordering::SeqCst),
+            starts_before,
+            "expired parked Start must never send StartEnrollment"
+        );
+        handle.shutdown().await;
+    }
+
+    // Part C: Effect::Poll fenced at network boundary across WillSleep -> zero PollEnrollment
+    // while sleeping, resumes polling and connects on Wake.
+    {
+        let service = Service::new(vec!["approved"]).await;
+        let root = tempfile::tempdir().unwrap();
+        let handle = spawn_with_clock(
+            root.path().into(),
+            Arc::new(store::MemoryStore::default()),
+            crate::events::EventChannel::new(),
+            Clock {
+                disable_native_watch: true,
+                ..Clock::default()
+            },
+        );
+        let poll_gate = TestGate::new();
+        *handle.hooks.poll_gate.lock().unwrap() = Some(poll_gate.clone());
+        let status = handle
+            .start(Some(service.origin.clone()), false)
+            .await
+            .unwrap();
+        assert!(matches!(status.state, RemoteState::Enrolling { .. }));
+
+        let polls_before = service.polls.load(Ordering::SeqCst);
+        let caller = handle.clone();
+        let poll_trigger = tokio::spawn(async move { caller.request(Command::TestDeadline).await });
+        tokio::time::timeout(Duration::from_secs(5), poll_gate.entered())
+            .await
+            .expect("Enrolling deadline must reach Effect::Poll gate");
+
+        let (ack, mut acked, _port) = make_sleep_ack(944);
+        handle.signal.enter_sleep(
+            liveness::SleepOrigin::WillSleep,
+            Some(ack),
+            Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+        );
+        wait_for_ack(&mut acked, Duration::from_secs(5)).await;
+        poll_gate.release();
+        tokio::time::timeout(Duration::from_secs(5), poll_trigger)
+            .await
+            .expect("TestDeadline must finish after Effect::Poll returns PowerChanged")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            service.polls.load(Ordering::SeqCst),
+            polls_before,
+            "PollEnrollment must not run while sleeping"
+        );
+        assert!(matches!(
+            handle.status().state,
+            RemoteState::Enrolling { .. }
+        ));
+
+        handle.signal.enter_wake();
+        wait_status(&handle, |s| {
+            matches!(s.state, RemoteState::Connected { .. })
+        })
+        .await;
+        assert_eq!(service.polls.load(Ordering::SeqCst), polls_before + 1);
+        handle.shutdown().await;
+    }
+
+    // Part D: Already-issued StartEnrollment held on server start_gate while WillSleep arrives ->
+    // completes with its first code (Enrolling), zero DarkWake polls, and Wake sends PollEnrollment
+    // without issuing a second StartEnrollment RPC.
+    {
+        let service = Service::new(vec!["approved"]).await;
+        let root = tempfile::tempdir().unwrap();
+        let handle = spawn_with_clock(
+            root.path().into(),
+            Arc::new(store::MemoryStore::default()),
+            crate::events::EventChannel::new(),
+            Clock {
+                disable_native_watch: true,
+                ..Clock::default()
+            },
+        );
+        let start_gate = CallGate::new();
+        *service.start_gate.lock().unwrap() = Some(start_gate.clone());
+        let caller = handle.clone();
+        let origin = service.origin.clone();
+        let start_task = tokio::spawn(async move { caller.start(Some(origin), false).await });
+        tokio::time::timeout(Duration::from_secs(5), start_gate.entered.notified())
+            .await
+            .expect("StartEnrollment RPC must reach server start_gate");
+
+        let (ack, mut acked, _port) = make_sleep_ack(945);
+        handle.signal.enter_sleep(
+            liveness::SleepOrigin::WillSleep,
+            Some(ack),
+            Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+        );
+        wait_for_ack(&mut acked, Duration::from_secs(5)).await;
+        *service.start_gate.lock().unwrap() = None;
+        start_gate.release.add_permits(1);
+
+        let status = tokio::time::timeout(Duration::from_secs(5), start_task)
+            .await
+            .expect("admitted StartEnrollment must finish and apply its response across sleep")
+            .unwrap()
+            .unwrap();
+        match status.state {
+            RemoteState::Enrolling { user_code, .. } => assert_eq!(user_code, "BCDF-GHJK"),
+            other => panic!("expected Enrolling with first code, got {other:?}"),
+        }
+        assert_eq!(service.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(service.polls.load(Ordering::SeqCst), 0);
+
+        handle.signal.enter_wake();
+        wait_status(&handle, |s| {
+            matches!(s.state, RemoteState::Connected { .. })
+        })
+        .await;
+        assert_eq!(
+            service.starts.load(Ordering::SeqCst),
+            1,
+            "Wake must reuse the first enrollment code instead of issuing a second StartEnrollment"
+        );
+        assert_eq!(service.polls.load(Ordering::SeqCst), 1);
+        handle.shutdown().await;
+    }
+
+    // Part E1: Already-issued approved PollEnrollment (confirm_account = true) held on server
+    // poll_response_gate while WillSleep arrives -> transitions to Confirming while asleep with
+    // zero /relay/host opens.
+    {
+        let service = Service::new(vec!["approved"]).await;
+        let root = tempfile::tempdir().unwrap();
+        let handle = spawn_with_clock(
+            root.path().into(),
+            Arc::new(store::MemoryStore::default()),
+            crate::events::EventChannel::new(),
+            Clock {
+                disable_native_watch: true,
+                ..Clock::default()
+            },
+        );
+        let status = handle
+            .start(Some(service.origin.clone()), true)
+            .await
+            .unwrap();
+        assert!(matches!(status.state, RemoteState::Enrolling { .. }));
+
+        let poll_resp_gate = CallGate::new();
+        *service.poll_response_gate.lock().unwrap() = Some(poll_resp_gate.clone());
+        let caller = handle.clone();
+        let poll_trigger = tokio::spawn(async move { caller.request(Command::TestDeadline).await });
+        tokio::time::timeout(Duration::from_secs(5), poll_resp_gate.entered.notified())
+            .await
+            .expect("PollEnrollment RPC must reach server poll_response_gate");
+
+        let (ack, mut acked, _port) = make_sleep_ack(946);
+        handle.signal.enter_sleep(
+            liveness::SleepOrigin::WillSleep,
+            Some(ack),
+            Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+        );
+        wait_for_ack(&mut acked, Duration::from_secs(5)).await;
+        poll_resp_gate.release.add_permits(1);
+
+        tokio::time::timeout(Duration::from_secs(5), poll_trigger)
+            .await
+            .expect("admitted PollEnrollment must complete")
+            .unwrap()
+            .unwrap();
+        wait_status(&handle, |s| {
+            matches!(s.state, RemoteState::Confirming { .. })
+        })
+        .await;
+        assert_eq!(
+            service.connections.load(Ordering::SeqCst),
+            0,
+            "Confirming host while asleep must open zero /relay/host connections"
+        );
+        handle.shutdown().await;
+    }
+
+    // Part E2: Already-issued approved PollEnrollment (confirm_account = false) held on server
+    // poll_response_gate while WillSleep arrives -> stores credential & Saved while asleep,
+    // parks in Reconnecting with zero /relay/host opens before Wake, and connects on Wake.
+    {
+        let service = Service::new(vec!["approved"]).await;
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(store::MemoryStore::default());
+        let handle = spawn_with_clock(
+            root.path().into(),
+            store.clone(),
+            crate::events::EventChannel::new(),
+            Clock {
+                disable_native_watch: true,
+                ..Clock::default()
+            },
+        );
+        let status = handle
+            .start(Some(service.origin.clone()), false)
+            .await
+            .unwrap();
+        assert!(matches!(status.state, RemoteState::Enrolling { .. }));
+
+        let poll_resp_gate = CallGate::new();
+        *service.poll_response_gate.lock().unwrap() = Some(poll_resp_gate.clone());
+        let caller = handle.clone();
+        let poll_trigger = tokio::spawn(async move { caller.request(Command::TestDeadline).await });
+        tokio::time::timeout(Duration::from_secs(5), poll_resp_gate.entered.notified())
+            .await
+            .expect("PollEnrollment RPC must reach server poll_response_gate");
+
+        let (ack, mut acked, _port) = make_sleep_ack(947);
+        handle.signal.enter_sleep(
+            liveness::SleepOrigin::WillSleep,
+            Some(ack),
+            Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+        );
+        wait_for_ack(&mut acked, Duration::from_secs(5)).await;
+        poll_resp_gate.release.add_permits(1);
+
+        tokio::time::timeout(Duration::from_secs(5), poll_trigger)
+            .await
+            .expect("admitted approved PollEnrollment must finish")
+            .unwrap()
+            .unwrap();
+        wait_status(&handle, |s| {
+            matches!(s.state, RemoteState::Reconnecting { attempt: 0, .. })
+        })
+        .await;
+        assert!(
+            Saved::load(root.path()).unwrap().is_some(),
+            "approved PollEnrollment during sleep must persist Saved state"
+        );
+        assert!(
+            store.get(&service.origin).unwrap().is_some(),
+            "approved PollEnrollment during sleep must persist host credential"
+        );
+        assert_eq!(
+            service.connections.load(Ordering::SeqCst),
+            0,
+            "approved PollEnrollment during sleep must open zero /relay/host connections before Wake"
+        );
+
+        handle.signal.enter_wake();
+        wait_status(&handle, |s| {
+            matches!(s.state, RemoteState::Connected { .. })
+        })
+        .await;
+        assert_eq!(service.connections.load(Ordering::SeqCst), 1);
+        handle.shutdown().await;
+    }
+
+    // Part E2b: Coalesced WillSleep -> SleepAck -> Wake -> wake_released while approved
+    // PollEnrollment is held on server poll_response_gate -> persists credentials & Saved and
+    // connects with EXACTLY ONE /relay/host open (never dialing pre-reconcile then redialing).
+    {
+        let service = Service::new(vec!["approved"]).await;
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(store::MemoryStore::default());
+        let handle = spawn_with_clock(
+            root.path().into(),
+            store.clone(),
+            crate::events::EventChannel::new(),
+            Clock {
+                disable_native_watch: true,
+                ..Clock::default()
+            },
+        );
+        let status = handle
+            .start(Some(service.origin.clone()), false)
+            .await
+            .unwrap();
+        assert!(matches!(status.state, RemoteState::Enrolling { .. }));
+
+        let poll_resp_gate = CallGate::new();
+        *service.poll_response_gate.lock().unwrap() = Some(poll_resp_gate.clone());
+        let caller = handle.clone();
+        let poll_trigger = tokio::spawn(async move { caller.request(Command::TestDeadline).await });
+        tokio::time::timeout(Duration::from_secs(5), poll_resp_gate.entered.notified())
+            .await
+            .expect("PollEnrollment must reach poll_response_gate");
+
+        let (ack, mut acked, _port) = make_sleep_ack(948);
+        handle.signal.enter_sleep(
+            liveness::SleepOrigin::WillSleep,
+            Some(ack),
+            Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+        );
+        wait_for_ack(&mut acked, Duration::from_secs(5)).await;
+        let wake_snap = handle.signal.enter_wake();
+        let mut released_rx = handle.wake_released.clone();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            released_rx.wait_for(|&r| r >= wake_snap.generation),
+        )
+        .await
+        .expect("coordinator must release Wake before poll_response_gate releases")
+        .unwrap();
+
+        poll_resp_gate.release.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(5), poll_trigger)
+            .await
+            .expect("PollEnrollment step must finish")
+            .unwrap()
+            .unwrap();
+        wait_status(&handle, |s| {
+            matches!(s.state, RemoteState::Connected { .. })
+        })
+        .await;
+        // Synchronize via a command round-trip so any stray post-step reconcile_power would have
+        // already executed before checking the connection count.
+        let _ = handle.status();
+        let err = handle.retry().await.unwrap_err();
+        assert!(err.contains("cannot be retried"));
+        assert!(Saved::load(root.path()).unwrap().is_some());
+        assert!(store.get(&service.origin).unwrap().is_some());
+        assert_eq!(
+            service.connections.load(Ordering::SeqCst),
+            1,
+            "coalesced Sleep->released Wake during approved PollEnrollment must open /relay/host exactly once"
+        );
+        handle.shutdown().await;
+    }
+
+    // Part E3: Coalesced WillSleep -> SleepAck -> Wake -> wake_released while Effect::Store
+    // persistence is blocked after approved PollEnrollment -> persists credentials & Saved and
+    // opens /relay/host EXACTLY ONCE.
+    {
+        let service = Service::new(vec!["approved"]).await;
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(store::MemoryStore::default());
+        let handle = spawn_with_clock(
+            root.path().into(),
+            store.clone(),
+            crate::events::EventChannel::new(),
+            Clock {
+                disable_native_watch: true,
+                ..Clock::default()
+            },
+        );
+        let status = handle
+            .start(Some(service.origin.clone()), false)
+            .await
+            .unwrap();
+        assert!(matches!(status.state, RemoteState::Enrolling { .. }));
+
+        let store_gate = TestGate::new();
+        *handle.hooks.store_gate.lock().unwrap() = Some(store_gate.clone());
+        let caller = handle.clone();
+        let poll_trigger = tokio::spawn(async move { caller.request(Command::TestDeadline).await });
+        tokio::time::timeout(Duration::from_secs(5), store_gate.entered())
+            .await
+            .expect("approved PollEnrollment must pause inside Effect::Store");
+
+        let (ack, mut acked, _port) = make_sleep_ack(949);
+        handle.signal.enter_sleep(
+            liveness::SleepOrigin::WillSleep,
+            Some(ack),
+            Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+        );
+        wait_for_ack(&mut acked, Duration::from_secs(5)).await;
+        let wake_snap = handle.signal.enter_wake();
+        let mut released_rx = handle.wake_released.clone();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            released_rx.wait_for(|&r| r >= wake_snap.generation),
+        )
+        .await
+        .expect("coordinator must release Wake while Effect::Store is blocked")
+        .unwrap();
+
+        store_gate.release();
+        tokio::time::timeout(Duration::from_secs(5), poll_trigger)
+            .await
+            .expect("PollEnrollment + Effect::Store step must finish")
+            .unwrap()
+            .unwrap();
+        wait_status(&handle, |s| {
+            matches!(s.state, RemoteState::Connected { .. })
+        })
+        .await;
+        let err = handle.retry().await.unwrap_err();
+        assert!(err.contains("cannot be retried"));
+        assert!(Saved::load(root.path()).unwrap().is_some());
+        assert!(store.get(&service.origin).unwrap().is_some());
+        assert_eq!(
+            service.connections.load(Ordering::SeqCst),
+            1,
+            "coalesced Sleep->released Wake during blocked Effect::Store must open /relay/host exactly once"
+        );
+        handle.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn host_manual_retry_re_sleep_before_release_wait_returns_sleeping_error_immediately() {
+    let service = Service::new(vec![]).await;
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::MemoryStore::default());
+    let identity = store::Identity::generate().unwrap();
+    identity.save(store.as_ref()).unwrap();
+    let saved = Saved {
+        version: 1,
+        origin: service.origin.clone(),
+        host_id: "7383920468475904".into(),
+        relay_url: format!("{}/relay/host", service.origin.replacen("http:", "ws:", 1)),
+        account: remote::RemoteAccount {
+            username: "jason".into(),
+            display_name: "Jason".into(),
+        },
+        host_name: "MacBook".into(),
+        fingerprint: remote::fingerprint(&identity.host_key().unwrap().public),
+        activated: true,
+        claim_expires_at: Utc::now() + chrono::Duration::minutes(5),
+        paused: false,
+        stopped: None,
+    };
+    saved.save(root.path()).unwrap();
+    store
+        .put(
+            &saved.origin,
+            &serde_json::to_vec(&store::Secrets {
+                v: 2,
+                key: None,
+                credential: remote::Secret(format!("rhc_{}", "x".repeat(43))),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+    // Start in StartupDarkWake with a FullWakeProbe returning true so manual Retry flips Signal
+    // to awake (gen = 2). Hold wake_refresh_gate so wake_released stays behind, and hold
+    // retry_before_release_wait_gate right between snapshot decision and release wait.
+    let signal = Arc::new(liveness::Signal::with_full_wake_probe(Arc::new(|| {
+        Some(true)
+    })));
+    signal.enter_sleep(liveness::SleepOrigin::StartupDarkWake, None, None);
+
+    let hooks = TestHooks::default();
+    let wake_refresh_gate = TestGate::new();
+    let retry_gate = TestGate::new();
+    *hooks.wake_refresh_gate.lock().unwrap() = Some(wake_refresh_gate.clone());
+    *hooks.retry_before_release_wait_gate.lock().unwrap() = Some(retry_gate.clone());
+
+    let handle = spawn_with_signal(
+        root.path().into(),
+        store,
+        crate::events::EventChannel::new(),
+        Clock {
+            disable_native_watch: true,
+            ..Clock::default()
+        },
+        transport::HttpClient::new(),
+        signal,
+        hooks,
+    );
+    wait_status(&handle, |s| {
+        matches!(s.state, RemoteState::Reconnecting { attempt: 0, .. })
+    })
+    .await;
+
+    let conns_before = service.connections.load(Ordering::SeqCst);
+    let caller = handle.clone();
+    let retry_task = tokio::spawn(async move { caller.retry().await });
+    tokio::time::timeout(Duration::from_secs(5), retry_gate.entered())
+        .await
+        .expect("Retry must enter fast path after StartupDarkWake recheck");
+    tokio::time::timeout(Duration::from_secs(5), wake_refresh_gate.entered())
+        .await
+        .expect("coordinator must hold wake release on wake_refresh_gate");
+
+    // Inject a NEW WillSleep right between Retry's awake decision and its release wait.
+    let (ack, mut acked, _port) = make_sleep_ack(951);
+    handle.signal.enter_sleep(
+        liveness::SleepOrigin::WillSleep,
+        Some(ack),
+        Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+    );
+    wake_refresh_gate.release();
+    wait_for_ack(&mut acked, Duration::from_secs(5)).await;
+    retry_gate.release();
+
+    // Retry must immediately return SLEEPING_ERROR while STILL asleep — never hanging for an
+    // unreleased sleep generation.
+    let err = tokio::time::timeout(Duration::from_secs(5), retry_task)
+        .await
+        .expect("Retry must not wait on an intervening sleep generation")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err, SLEEPING_ERROR);
+    assert!(handle.signal.is_sleeping());
+    assert_eq!(
+        service.connections.load(Ordering::SeqCst),
+        conns_before,
+        "Retry interrupted by re-sleep must open zero /relay/host connections"
+    );
+    handle.shutdown().await;
 }
