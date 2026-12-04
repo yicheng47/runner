@@ -85,6 +85,17 @@ impl Sidebar {
         self.remote_selection = selection;
         cx.notify();
     }
+
+    pub(crate) fn set_remote_project_paths(
+        &mut self,
+        paths: HashMap<String, Option<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remote_project_paths != paths {
+            self.remote_project_paths = paths;
+            cx.notify();
+        }
+    }
     pub(crate) fn sidebar_selection(&self, cx: &App) -> crate::app_settings::SidebarSelection {
         self.settings(cx).sidebar.current
     }
@@ -160,11 +171,18 @@ impl Sidebar {
                     overview
                         .projects
                         .into_iter()
-                        .map(|project| ProjectDisplay {
-                            id: project.id,
-                            name: project.name,
-                            cwd: None,
-                            local: None,
+                        .map(|project| {
+                            let cwd = self
+                                .remote_project_paths
+                                .get(&project.id)
+                                .cloned()
+                                .flatten();
+                            ProjectDisplay {
+                                id: project.id,
+                                name: project.name,
+                                cwd,
+                                local: None,
+                            }
                         })
                         .collect()
                 })
@@ -341,9 +359,11 @@ impl Sidebar {
             return true;
         }
         match action {
+            SidebarMenuAction::Header => true,
             SidebarMenuAction::NewChat(_) => self.front_page.supports(&["layout"]),
             SidebarMenuAction::TogglePin { .. } => self.front_page.supports(&["pin"]),
             SidebarMenuAction::Rename(_) => self.front_page.supports(&["rename"]),
+            SidebarMenuAction::EditProject { .. } => self.front_page.supports(&["updateProject"]),
             SidebarMenuAction::ForkChat(id) => {
                 self.front_page.supports(&["catalog", "fork"])
                     && self

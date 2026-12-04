@@ -335,6 +335,7 @@ impl Transport for Fake {
                     "removeMissionRole" => serde_json::json!({"mission":value["mission"],"handle":value["handle"],"session":"member"}),
                     "layout" => serde_json::json!({"target":value["target"]}),
                     "createProject" => serde_json::json!({"project":"new-project"}),
+                    "updateProject" => serde_json::json!({"project":value["project"]}),
                     "deleteProject" => serde_json::json!({"archivedMissions":[],"archivedSessions":[]}),
                     _ => serde_json::Value::Null,
                 }) });
@@ -1419,11 +1420,11 @@ fn shared_remote_sidebar_controls_do_not_open_local_creation_or_change_local_sta
     ] {
         assert!(visual.debug_bounds(selector).is_none());
         window
-            .read_with(&visual, |root, _| {
+            .read_with(&visual, |root, cx| {
                 assert!(root.remote_client.is_active());
                 assert!(root.route == original.0);
                 assert!(root.start_chat_modal.is_none());
-                assert!(root.project_modal.is_none());
+                assert!(!root.front_page_sidebar().read(cx).has_project_editor());
                 assert_eq!(
                     root.tabs
                         .tabs()
@@ -14331,4 +14332,136 @@ fn load_maps_sleep_suspended_overview_after_follow_to_reconnecting_and_recovers_
         "failed remote_follow while sleeping must map to Unreachable"
     );
     drop(cold_lease);
+}
+
+#[test]
+fn remote_lightweight_projects_capability_gating_and_keep_members() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+
+    // 1. Older host (lacks optionalProjectPath, updateProject, keepProjectMembers).
+    enable_front_page(&fake);
+    let window = add_window(&mut cx, &store, temp.path(), "remote-proj-compat");
+    window.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(size(px(1440.), px(900.)));
+    visual.run_until_parked();
+
+    let plus = visual.debug_bounds("SIDEBAR_NEW_PROJECT").unwrap();
+    visual.simulate_click(plus.center(), Default::default());
+    visual.run_until_parked();
+    visual.simulate_input("RequiresDir");
+    visual.simulate_keystrokes("enter");
+    visual.run_until_parked();
+    assert!(
+        action_trace(&fake, "createProject").is_empty(),
+        "older host lacking optionalProjectPath must not send createProject without path"
+    );
+    assert!(
+        visual.debug_bounds("HOST_FOLDER_MENU").is_some(),
+        "pressing Enter without a directory on an older host opens FolderPicker"
+    );
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+
+    // Older host delete popup omits Archive tabs secondary button (legacy 2-action dialog).
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.remote_client.open_delete_project("p".into(), cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("CONFIRM_DIALOG_PANEL").is_some());
+    assert!(visual.debug_bounds("confirm-archive-tabs").is_none());
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.remote_client.cancel_delete_project(cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    // 2. Modern host with optionalProjectPath, updateProject, and keepProjectMembers.
+    let temp2 = tempfile::tempdir().unwrap();
+    let mut cx2 = TestAppContext::single();
+    let (store2, fake2, _) = fixture(&mut cx2, temp2.path());
+    enable_front_page(&fake2);
+    {
+        let mut features = fake2.features.lock().unwrap();
+        features.push("optionalProjectPath".into());
+        features.push("updateProject".into());
+        features.push("keepProjectMembers".into());
+    }
+    let window2 = add_window(&mut cx2, &store2, temp2.path(), "remote-proj-modern");
+    window2.update(&mut cx2, choose_host).unwrap();
+    cx2.run_until_parked();
+    let mut visual2 = VisualTestContext::from_window(window2.into(), &cx2);
+    visual2.simulate_resize(size(px(1440.), px(900.)));
+    visual2.run_until_parked();
+
+    // Unbound inline create sends createProject with path: null.
+    let plus = visual2.debug_bounds("SIDEBAR_NEW_PROJECT").unwrap();
+    visual2.simulate_click(plus.center(), Default::default());
+    visual2.run_until_parked();
+    visual2.simulate_input("Remote Notes");
+    visual2.simulate_keystrokes("enter");
+    wait_until(&mut visual2, "remote createProject sent", |_| {
+        !action_trace(&fake2, "createProject").is_empty()
+    });
+    let create_req = action_trace(&fake2, "createProject").pop().unwrap();
+    assert_eq!(create_req["name"], "Remote Notes");
+    assert!(create_req.get("path").is_none() || create_req["path"].is_null());
+
+    // Inline edit sends updateProject with cleared path: null.
+    let sidebar2 = window2
+        .read_with(&visual2, |root, _| root.front_page_sidebar())
+        .unwrap();
+    visual2.update(|window, cx| {
+        sidebar2.update(cx, |sidebar, cx| {
+            sidebar.start_edit_project(
+                "p".into(),
+                "Remote project".into(),
+                Some("C:\\work".into()),
+                window,
+                cx,
+            );
+        });
+    });
+    visual2.run_until_parked();
+    let clear = visual2
+        .debug_bounds("SIDEBAR_PROJECT_EDITOR_CLEAR")
+        .unwrap();
+    visual2.simulate_click(clear.center(), Default::default());
+    visual2.run_until_parked();
+    visual2.simulate_keystrokes("tab");
+    visual2.simulate_keystrokes("enter");
+    wait_until(&mut visual2, "remote updateProject sent", |_| {
+        !action_trace(&fake2, "updateProject").is_empty()
+    });
+    let update_req = action_trace(&fake2, "updateProject").pop().unwrap();
+    assert_eq!(update_req["project"], "p");
+    assert_eq!(update_req["name"], "Remote project");
+    assert!(update_req["path"].is_null());
+
+    // 3-action delete popup -> Keep in Recents sends keepMembers: true, force: false.
+    window2
+        .update(&mut visual2, |root, _, cx| {
+            root.remote_client.open_delete_project("p".into(), cx);
+        })
+        .unwrap();
+    visual2.run_until_parked();
+    assert!(visual2.debug_bounds("confirm-archive-tabs").is_some());
+    let keep = visual2.debug_bounds("confirm-submit").unwrap();
+    visual2.simulate_click(keep.center(), Default::default());
+    wait_until(&mut visual2, "remote deleteProject sent", |_| {
+        !action_trace(&fake2, "deleteProject").is_empty()
+    });
+    let delete_req = action_trace(&fake2, "deleteProject").pop().unwrap();
+    assert_eq!(delete_req["project"], "p");
+    assert_eq!(delete_req["force"], false);
+    assert_eq!(delete_req["keepMembers"], true);
 }

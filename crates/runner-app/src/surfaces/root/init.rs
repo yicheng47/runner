@@ -341,9 +341,9 @@ impl NativeRoot {
             template_import_generation: 0,
             #[cfg(test)]
             template_import_in_flight: 0,
-            project_modal: None,
             project_delete_confirm: None,
             project_delete_busy: false,
+            project_delete_keep_members: false,
             chat_lifecycle: surfaces::chat::ChatLifecycleState::default(),
             chat_error: None,
             chat_restore_fallback: None,
@@ -422,7 +422,6 @@ impl NativeRoot {
             _activation_subscription: None,
             _visibility_subscription: None,
             _bounds_subscription: None,
-            _project_cwd_subscription: None,
             _updater_subscription: cx.observe_in(&updater, window, |root, _, window, cx| {
                 root.handle_updater_change(window, cx);
             }),

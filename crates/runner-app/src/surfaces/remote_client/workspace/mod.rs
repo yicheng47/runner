@@ -79,11 +79,9 @@ pub(crate) struct RemoteWindow {
     pub(crate) role_surfaces: crate::surfaces::roles::RoleSurfaces,
     pub(crate) crew_surfaces: crate::surfaces::crews::CrewSurfaces,
     catalog_target: Option<crate::surfaces::front_page::FrontPageTarget>,
-    pub(crate) project_picker:
-        Option<Entity<crate::surfaces::front_page::folder_picker::FolderPicker>>,
-    pub(crate) project_picker_subscription: Option<Subscription>,
     pub(crate) delete_project: Option<String>,
     pub(crate) delete_project_busy: bool,
+    pub(crate) delete_project_keep_members: bool,
     pub(crate) delete_project_force: bool,
     pub(crate) delete_project_error: Option<String>,
     pub(crate) navigation_generation: u64,
@@ -493,10 +491,9 @@ impl RemoteClient {
                 cx,
             ),
             catalog_target: None,
-            project_picker: None,
-            project_picker_subscription: None,
             delete_project: None,
             delete_project_busy: false,
+            delete_project_keep_members: false,
             delete_project_force: false,
             delete_project_error: None,
             navigation_generation: 0,
@@ -585,6 +582,15 @@ impl RemoteClient {
         self.workspace
             .as_ref()
             .map(|remote| remote.computer.name.as_str())
+    }
+
+    pub(crate) fn active_host_identity(&self) -> Option<(String, String)> {
+        self.workspace.as_ref().map(|remote| {
+            (
+                remote.computer.name.clone(),
+                remote.computer.info.platform.clone(),
+            )
+        })
     }
 
     pub(crate) fn remote_catalog(&self) -> Option<&runner_core::companion::Catalog> {
@@ -684,7 +690,7 @@ impl RemoteClient {
         let Some(remote) = self.workspace.as_ref() else {
             return false;
         };
-        if remote.project_picker.is_some() || remote.delete_project.is_some() {
+        if remote.delete_project.is_some() {
             return false;
         }
         focused.is_none_or(|handle| remote.dropped_terminal_focuses.contains(handle))

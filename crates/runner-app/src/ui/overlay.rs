@@ -422,6 +422,15 @@ impl RenderOnce for Drawer {
     }
 }
 
+struct ConfirmSecondaryAction {
+    id: &'static str,
+    label: SharedString,
+    busy_label: SharedString,
+    variant: ButtonVariant,
+    busy: bool,
+    on_press: PressHandler,
+}
+
 #[derive(IntoElement)]
 pub struct ConfirmDialog {
     title: SharedString,
@@ -429,10 +438,12 @@ pub struct ConfirmDialog {
     note: Option<AnyElement>,
     detail: Option<SharedString>,
     icon: SharedString,
+    icon_color: Option<gpui::Hsla>,
     variant: ButtonVariant,
     confirm_label: SharedString,
     busy_label: SharedString,
     busy: bool,
+    secondary_action: Option<ConfirmSecondaryAction>,
     focus_handle: Option<FocusHandle>,
     on_confirm: PressHandler,
     on_cancel: PressHandler,
@@ -498,10 +509,12 @@ impl ConfirmDialog {
             note: None,
             detail: None,
             icon: "trash.svg".into(),
+            icon_color: None,
             variant: ButtonVariant::Danger,
             confirm_label: confirm_label.into(),
             busy_label: busy_label.into(),
             busy,
+            secondary_action: None,
             focus_handle: None,
             on_confirm,
             on_cancel,
@@ -510,6 +523,31 @@ impl ConfirmDialog {
 
     pub fn icon(mut self, icon: impl Into<SharedString>) -> Self {
         self.icon = icon.into();
+        self
+    }
+
+    pub fn icon_color(mut self, color: gpui::Hsla) -> Self {
+        self.icon_color = Some(color);
+        self
+    }
+
+    pub fn secondary_action(
+        mut self,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        busy_label: impl Into<SharedString>,
+        variant: ButtonVariant,
+        busy: bool,
+        on_press: PressHandler,
+    ) -> Self {
+        self.secondary_action = Some(ConfirmSecondaryAction {
+            id,
+            label: label.into(),
+            busy_label: busy_label.into(),
+            variant,
+            busy,
+            on_press,
+        });
         self
     }
 
@@ -540,8 +578,12 @@ impl RenderOnce for ConfirmDialog {
         let cancel_key = Rc::clone(&self.on_cancel);
         let confirm = Rc::clone(&self.on_confirm);
         let confirm_key = Rc::clone(&self.on_confirm);
-        let busy = self.busy;
-        let icon_color = match self.variant {
+        let any_busy = self.busy
+            || self
+                .secondary_action
+                .as_ref()
+                .is_some_and(|action| action.busy);
+        let icon_color = self.icon_color.unwrap_or_else(|| match self.variant {
             ButtonVariant::Danger => theme::danger(),
             ButtonVariant::Primary => theme::accent(),
             ButtonVariant::Warning => theme::warning(),
@@ -549,7 +591,7 @@ impl RenderOnce for ConfirmDialog {
             | ButtonVariant::Outline
             | ButtonVariant::Tinted
             | ButtonVariant::Ghost => theme::text(),
-        };
+        });
         div()
             .when_some(self.focus_handle, |dialog, focus| {
                 dialog.track_focus(&focus)
@@ -563,12 +605,12 @@ impl RenderOnce for ConfirmDialog {
             .bg(gpui::rgba(0x0000008c))
             .occlude()
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                if !busy {
+                if !any_busy {
                     cancel(window, cx);
                 }
             })
             .on_key_down(move |event: &KeyDownEvent, window, cx| {
-                if !busy {
+                if !any_busy {
                     match event.keystroke.key.as_str() {
                         "escape" => {
                             cx.stop_propagation();
@@ -666,18 +708,31 @@ impl RenderOnce for ConfirmDialog {
                                 "confirm-cancel",
                                 crate::i18n::text("ui.cancel").into(),
                                 ButtonVariant::Secondary,
-                                busy,
+                                any_busy,
                                 self.on_cancel,
                             ))
+                            .children(self.secondary_action.map(|action| {
+                                confirm_action_button(
+                                    action.id,
+                                    if action.busy {
+                                        action.busy_label
+                                    } else {
+                                        action.label
+                                    },
+                                    action.variant,
+                                    any_busy,
+                                    action.on_press,
+                                )
+                            }))
                             .child(confirm_action_button(
                                 "confirm-submit",
-                                if busy {
+                                if self.busy {
                                     self.busy_label
                                 } else {
                                     self.confirm_label
                                 },
                                 self.variant,
-                                busy,
+                                any_busy,
                                 confirm,
                             )),
                     ),
@@ -725,6 +780,7 @@ fn confirm_action_button(
     };
     let mut button = div()
         .id(id)
+        .when(cfg!(test), |el| el.debug_selector(move || id.to_owned()))
         .tab_index(0)
         .tab_stop(!disabled)
         .flex()

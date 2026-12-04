@@ -92,10 +92,9 @@ impl NativeRoot {
                 sidebar.dismiss_transients(sidebar_cx)
             });
         }
-        self.project_modal = None;
-        self._project_cwd_subscription = None;
         self.project_delete_confirm = None;
         self.project_delete_busy = false;
+        self.project_delete_keep_members = false;
         cx.notify();
     }
 

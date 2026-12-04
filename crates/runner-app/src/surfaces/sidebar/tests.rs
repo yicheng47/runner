@@ -1142,12 +1142,41 @@ fn tab_shortcut_pills_expand_horizontally_within_sidebar_rows() {
 }
 
 #[test]
-fn project_menu_has_rename_and_delete() {
-    let project_entries = project_menu_entries("project-1".into(), "Runner".into());
-    assert_eq!(
-        menu_labels(&project_entries),
-        ["Rename project", "Delete project"]
+fn project_menu_has_edit_and_delete_with_optional_path_header() {
+    let bound = project_menu_entries(
+        crate::surfaces::front_page::model::ProjectDisplay {
+            id: "project-1".into(),
+            name: "Runner".into(),
+            cwd: Some("/Users/me/repos/runner".into()),
+            local: None,
+        },
+        Some("/Users/me"),
     );
+    assert_eq!(bound.len(), 3);
+    assert!(bound[0].0.is_header());
+    assert_eq!(bound[0].0.label.as_ref(), "~/repos/runner");
+    assert_eq!(
+        bound[0].0.tooltip.as_deref(),
+        Some("/Users/me/repos/runner")
+    );
+    assert_eq!(bound[1].0.label.as_ref(), "Edit project");
+    assert!(bound[1].0.separator_before);
+    assert_eq!(bound[2].0.label.as_ref(), "Delete project");
+    assert!(bound[2].0.separator_before);
+
+    let unbound = project_menu_entries(
+        crate::surfaces::front_page::model::ProjectDisplay {
+            id: "project-2".into(),
+            name: "Research".into(),
+            cwd: None,
+            local: None,
+        },
+        Some("/Users/me"),
+    );
+    assert_eq!(menu_labels(&unbound), ["Edit project", "Delete project"]);
+    assert!(!unbound[0].0.is_header());
+    assert!(!unbound[0].0.separator_before);
+    assert!(unbound[1].0.separator_before);
 }
 
 #[test]
@@ -6003,4 +6032,494 @@ fn empty_recents_container_highlight_causes_zero_vertical_shift() {
         .unwrap();
     assert_eq!(persisted.parent_id, None);
     assert!(persisted.pinned_position.is_some());
+}
+
+#[test]
+fn inline_project_editor_create_autofill_clear_tab_cancel_and_palette() {
+    use crate::app_settings::{PresetKind, SidebarSelection};
+    use crate::theme_snapshot::ThemeGuard;
+    use gpui::{px, size, TestAppContext, VisualTestContext};
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let bound_dir = temp.path().join("api-server");
+    std::fs::create_dir_all(&bound_dir).unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+
+    let host = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "inline-project-create".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1440.), px(900.)));
+    visual.run_until_parked();
+
+    // 1. Click PROJECTS + -> opens 2-line inline editor, Enter creates unbound project.
+    let plus = visual
+        .debug_bounds("SIDEBAR_NEW_PROJECT")
+        .expect("PROJECTS + rendered");
+    visual.simulate_click(plus.center(), Default::default());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("SIDEBAR_PROJECT_EDITOR").is_some());
+    assert!(visual
+        .debug_bounds("SIDEBAR_PROJECT_EDITOR_BROWSE")
+        .is_some());
+
+    visual.simulate_input("Research");
+    visual.simulate_keystrokes("enter");
+    visual.run_until_parked();
+
+    assert!(visual.debug_bounds("SIDEBAR_PROJECT_EDITOR").is_none());
+    let projects = runner_daemon::repo::project::list(&core.db.get().unwrap()).unwrap();
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].name, "Research");
+    assert_eq!(projects[0].cwd, None);
+
+    // 2. Open again -> apply dir auto-fills blank name, Tab cycles focus, Space on x clears, Esc cancels.
+    let plus = visual.debug_bounds("SIDEBAR_NEW_PROJECT").unwrap();
+    visual.simulate_click(plus.center(), Default::default());
+    visual.run_until_parked();
+    let sidebar = host
+        .read_with(&visual, |root, _| root.front_page_sidebar())
+        .unwrap();
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.test_apply_project_editor_dir(
+                bound_dir.to_string_lossy().into_owned(),
+                window,
+                cx,
+            );
+        });
+    });
+    visual.run_until_parked();
+
+    assert_eq!(
+        visual.read(|cx| sidebar.read(cx).project_editor_name(cx)),
+        Some("api-server".into())
+    );
+    assert_eq!(
+        visual.read(|cx| sidebar
+            .read(cx)
+            .project_editor_cwd()
+            .flatten()
+            .map(str::to_owned)),
+        Some(bound_dir.to_string_lossy().into_owned())
+    );
+    assert!(visual
+        .debug_bounds("SIDEBAR_PROJECT_EDITOR_CLEAR")
+        .is_some());
+
+    // Tab: name -> browse -> clear; Space on clear removes cwd back to None.
+    let (name_focus, browse_focus, clear_focus) = visual
+        .read(|cx| sidebar.read(cx).project_editor_focus_handles(cx))
+        .unwrap();
+    assert!(visual.update(|window, _| name_focus.is_focused(window)));
+    visual.simulate_keystrokes("tab");
+    visual.run_until_parked();
+    assert!(visual.update(|window, _| browse_focus.is_focused(window)));
+    visual.simulate_keystrokes("tab");
+    visual.run_until_parked();
+    assert!(visual.update(|window, _| clear_focus.is_focused(window)));
+    visual.simulate_keystrokes("space");
+    visual.run_until_parked();
+    assert_eq!(
+        visual.read(|cx| {
+            sidebar
+                .read(cx)
+                .project_editor_cwd()
+                .map(|cwd| cwd.map(str::to_owned))
+        }),
+        Some(None)
+    );
+    assert!(visual
+        .debug_bounds("SIDEBAR_PROJECT_EDITOR_CLEAR")
+        .is_none());
+
+    // Esc cancels without creating a second project.
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("SIDEBAR_PROJECT_EDITOR").is_none());
+    assert_eq!(
+        runner_daemon::repo::project::list(&core.db.get().unwrap())
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 3. Command palette New project switches from Active -> Projects, expands sidebar/PROJECTS, opens editor.
+    host.update(&mut visual, |root, window, cx| {
+        root.update_app_settings(cx, true, |settings| {
+            settings
+                .sidebar
+                .select(SidebarSelection::View(PresetKind::Active));
+            settings.sidebar_collapsed = true;
+            settings.sidebar_projects_open = false;
+            true
+        });
+        root.open_new_project_inline(true, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    host.read_with(&visual, |root, cx| {
+        assert!(!root.settings(cx).sidebar_collapsed);
+        assert!(root.settings(cx).sidebar_projects_open);
+        assert_eq!(
+            root.front_page_sidebar().read(cx).active_session_preset(cx),
+            PresetKind::Projects
+        );
+        assert!(root.front_page_sidebar().read(cx).is_creating_project());
+    })
+    .unwrap();
+}
+
+#[test]
+fn inline_project_editor_edit_in_place_binds_clears_and_discards_on_escape() {
+    use crate::theme_snapshot::ThemeGuard;
+    use gpui::{px, size, TestAppContext, VisualTestContext};
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("research-dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+
+    let project =
+        runner_daemon::ops::project::project_create(&core, "Research".into(), None).unwrap();
+    store.update(&mut cx, |store, cx| {
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+    });
+    cx.run_until_parked();
+
+    let host = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "inline-project-edit".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1440.), px(900.)));
+    visual.run_until_parked();
+
+    let sidebar = host
+        .read_with(&visual, |root, _| root.front_page_sidebar())
+        .unwrap();
+
+    // Edit unbound project -> bind directory and rename -> Enter saves both.
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.start_edit_project(project.id.clone(), "Research".into(), None, window, cx);
+        });
+    });
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("SIDEBAR_PROJECT_EDITOR").is_some());
+    assert!(visual.read(|cx| sidebar.read(cx).is_editing_project(&project.id)));
+
+    visual.simulate_input("Research Lab");
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.test_apply_project_editor_dir(dir.to_string_lossy().into_owned(), window, cx);
+        });
+    });
+    visual.run_until_parked();
+    assert_eq!(
+        visual.read(|cx| sidebar.read(cx).project_editor_name(cx)),
+        Some("Research Lab".into()),
+        "choosing a directory must not overwrite a manually entered name"
+    );
+    visual.simulate_keystrokes("enter");
+    visual.run_until_parked();
+
+    let updated = runner_daemon::repo::project::get(&core.db.get().unwrap(), &project.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.name, "Research Lab");
+    assert_eq!(updated.cwd.as_deref(), Some(dir.to_string_lossy().as_ref()));
+
+    // Edit bound project -> click x to clear directory -> Enter saves cwd = None.
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.start_edit_project(
+                project.id.clone(),
+                updated.name.clone(),
+                updated.cwd.clone(),
+                window,
+                cx,
+            );
+        });
+    });
+    visual.run_until_parked();
+    let clear = visual
+        .debug_bounds("SIDEBAR_PROJECT_EDITOR_CLEAR")
+        .expect("clear button visible for bound project");
+    visual.simulate_click(clear.center(), Default::default());
+    visual.run_until_parked();
+    visual.simulate_keystrokes("tab");
+    visual.simulate_keystrokes("enter");
+    visual.run_until_parked();
+
+    let cleared = runner_daemon::repo::project::get(&core.db.get().unwrap(), &project.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cleared.name, "Research Lab");
+    assert_eq!(cleared.cwd, None);
+
+    // Edit -> modify name -> Esc discards.
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.start_edit_project(project.id.clone(), "Research Lab".into(), None, window, cx);
+        });
+    });
+    visual.run_until_parked();
+    visual.simulate_input("Discarded");
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+
+    let unchanged = runner_daemon::repo::project::get(&core.db.get().unwrap(), &project.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(unchanged.name, "Research Lab");
+}
+
+#[test]
+fn empty_project_deletes_immediately_and_non_empty_offers_keep_in_recents_or_archive() {
+    use crate::theme_snapshot::ThemeGuard;
+    use gpui::{px, size, TestAppContext, VisualTestContext};
+    use runner_app::pane_layout::PaneLayout;
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+
+    let empty = runner_daemon::ops::project::project_create(&core, "Empty".into(), None).unwrap();
+    let kept = runner_daemon::ops::project::project_create(&core, "KeepMe".into(), None).unwrap();
+    let archived =
+        runner_daemon::ops::project::project_create(&core, "ArchiveMe".into(), None).unwrap();
+    {
+        let conn = core.db.get().unwrap();
+        let kept_node = runner_daemon::repo::node::ensure_project_node(&conn, &kept.id).unwrap();
+        let arch_node =
+            runner_daemon::repo::node::ensure_project_node(&conn, &archived.id).unwrap();
+        conn.execute(
+            "INSERT INTO crews (id, name, created_at, updated_at)
+             VALUES ('c-del', 'Crew', '2026-10-15T00:00:00Z', '2026-10-15T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, status, agent_runtime, agent_command, title, project_id, started_at)
+             VALUES ('s-keep', 'running', 'codex', 'codex', 'Kept chat', ?1, '2026-10-15T00:01:00Z'),
+                    ('s-arch', 'stopped', 'codex', 'codex', 'Archived chat', ?2, '2026-10-15T00:02:00Z')",
+            [kept.id.as_str(), archived.id.as_str()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO missions (id, crew_id, title, status, started_at, project_id, linked_session_id)
+             VALUES ('m-keep', 'c-del', 'Linked mission', 'running', '2026-10-15T00:03:00Z', ?1, 's-keep')",
+            [kept.id.as_str()],
+        )
+        .unwrap();
+        runner_daemon::repo::node::create_tab(
+            &conn,
+            Some(&kept_node.id),
+            "Kept chat",
+            0,
+            &PaneLayout::single(Some("s-keep"), &["s-keep".into()])
+                .serialize()
+                .unwrap(),
+        )
+        .unwrap();
+        runner_daemon::repo::node::ensure_mission_node(&conn, "m-keep", Some(&kept.id)).unwrap();
+        runner_daemon::repo::node::create_tab(
+            &conn,
+            Some(&arch_node.id),
+            "Archived chat",
+            0,
+            &PaneLayout::single(Some("s-arch"), &["s-arch".into()])
+                .serialize()
+                .unwrap(),
+        )
+        .unwrap();
+    }
+    store.update(&mut cx, |store, cx| {
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+    });
+    cx.run_until_parked();
+
+    let host = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "project-delete-modes".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1440.), px(900.)));
+    visual.run_until_parked();
+
+    let sidebar = host
+        .read_with(&visual, |root, _| root.front_page_sidebar())
+        .unwrap();
+
+    // 1. Empty project deletes immediately with zero popup.
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.handle_sidebar_menu_action(
+                SidebarMenuAction::DeleteProject(empty.id.clone()),
+                window,
+                cx,
+            );
+        });
+    });
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("CONFIRM_DIALOG_PANEL").is_none());
+    assert!(
+        runner_daemon::repo::project::get(&core.db.get().unwrap(), &empty.id)
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. Non-empty project -> Keep in Recents preserves running chat + #748 linked mission intact.
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.handle_sidebar_menu_action(
+                SidebarMenuAction::DeleteProject(kept.id.clone()),
+                window,
+                cx,
+            );
+        });
+    });
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("CONFIRM_DIALOG_PANEL").is_some());
+    assert!(visual.debug_bounds("confirm-archive-tabs").is_some());
+    let keep_btn = visual
+        .debug_bounds("confirm-submit")
+        .expect("Keep in Recents primary button");
+    visual.simulate_click(keep_btn.center(), Default::default());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("CONFIRM_DIALOG_PANEL").is_none());
+    {
+        let conn = core.db.get().unwrap();
+        assert!(runner_daemon::repo::project::get(&conn, &kept.id)
+            .unwrap()
+            .is_none());
+        let session = runner_daemon::repo::session::get_row(&conn, "s-keep")
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.project_id, None);
+        assert!(session.archived_at.is_none());
+        assert_eq!(
+            session.status,
+            runner_core::protocol::model::SessionStatus::Running
+        );
+        let mission = runner_daemon::repo::mission::get(&conn, "m-keep")
+            .unwrap()
+            .unwrap();
+        assert_eq!(mission.project_id, None);
+        assert_eq!(
+            mission
+                .linked_chat
+                .as_ref()
+                .map(|chat| chat.session_id.as_str()),
+            Some("s-keep")
+        );
+    }
+
+    // 3. Non-empty project -> Archive tabs archives member chat and deletes project.
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.handle_sidebar_menu_action(
+                SidebarMenuAction::DeleteProject(archived.id.clone()),
+                window,
+                cx,
+            );
+        });
+    });
+    visual.run_until_parked();
+    let archive_btn = visual
+        .debug_bounds("confirm-archive-tabs")
+        .expect("Archive tabs danger button");
+    visual.simulate_click(archive_btn.center(), Default::default());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("CONFIRM_DIALOG_PANEL").is_none());
+    {
+        let conn = core.db.get().unwrap();
+        assert!(runner_daemon::repo::project::get(&conn, &archived.id)
+            .unwrap()
+            .is_none());
+        let session = runner_daemon::repo::session::get_row(&conn, "s-arch")
+            .unwrap()
+            .unwrap();
+        assert!(session.archived_at.is_some());
+    }
+}
+
+#[test]
+fn unbound_project_active_location_labels_use_project_name_without_cwd() {
+    use runner_core::protocol::files::WorktreeKind;
+    use runner_core::protocol::worktree::WorktreeCheckout;
+
+    let unbound = runner_core::protocol::project::ProjectRow {
+        id: "proj-research".into(),
+        name: "Research".into(),
+        cwd: None,
+        position: 0,
+        created_at: String::new(),
+    };
+    let plain = location::resolve_row_location(
+        Some(&unbound),
+        &[PaneLocationInput {
+            label: "Chat",
+            cwd: Some("/Users/me/notes"),
+            checkout: Some(&WorktreeCheckout::Plain { missing: false }),
+        }],
+        Some("/Users/me"),
+        LocationMode::Local,
+    );
+    assert_eq!(plain.active_line, "Research");
+    assert_eq!(plain.projects_line, None);
+
+    let linked = location::resolve_row_location(
+        Some(&unbound),
+        &[PaneLocationInput {
+            label: "API",
+            cwd: Some("/Users/me/api/.worktrees/feat-draft"),
+            checkout: Some(&WorktreeCheckout::Git {
+                top: std::path::PathBuf::from("/Users/me/api/.worktrees/feat-draft"),
+                main_checkout: std::path::PathBuf::from("/Users/me/api"),
+                kind: WorktreeKind::Linked,
+                branch: Some("feat/draft".into()),
+                commit: Some("abc1234".into()),
+                managed: true,
+                missing: false,
+                missing_branch: None,
+                candidate_branches: Vec::new(),
+            }),
+        }],
+        Some("/Users/me"),
+        LocationMode::Local,
+    );
+    assert_eq!(linked.active_line, "Research › feat/draft");
+    assert_eq!(linked.projects_line.as_deref(), Some("feat/draft"));
 }

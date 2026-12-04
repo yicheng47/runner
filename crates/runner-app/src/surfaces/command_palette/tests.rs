@@ -391,9 +391,10 @@ fn root_catalog_lists_every_non_system_keymap_entry_with_live_rebound_shortcuts(
     assert_eq!(zoom_in.shortcut, None);
     assert_eq!(zoom_in.context.as_deref(), Some("100%"));
 
-    // Verify all 46 max-visible local entries on macOS (45 on Windows/Linux without window material).
-    let expected_count = if cfg!(target_os = "macos") { 46 } else { 45 };
+    // Verify all 47 max-visible local entries on macOS (46 on Windows/Linux without window material).
+    let expected_count = if cfg!(target_os = "macos") { 47 } else { 46 };
     assert_eq!(items.len(), expected_count);
+    assert!(items.iter().any(|item| item.id == "new-project"));
 
     // Show update carries its version context.
     let show_update = items.iter().find(|item| item.id == "show-update").unwrap();

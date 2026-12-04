@@ -14,6 +14,7 @@ mod logic;
 mod menus;
 mod model;
 mod project;
+mod project_editor;
 mod rows;
 mod rows_render;
 mod shortcuts;
@@ -137,10 +138,6 @@ enum SidebarRenameTarget {
         // header renames them; grouped tabs name the tab node.
         session_id: Option<String>,
     },
-    Project {
-        project_id: String,
-        original: String,
-    },
     Mission {
         mission_id: String,
         original: String,
@@ -151,7 +148,6 @@ impl SidebarRenameTarget {
     fn matches(&self, kind: NodeType, id: &str) -> bool {
         match (self, kind) {
             (Self::Tab { node_id, .. }, NodeType::Tab) => node_id == id,
-            (Self::Project { project_id, .. }, NodeType::Project) => project_id == id,
             (Self::Mission { mission_id, .. }, NodeType::Mission) => mission_id == id,
             _ => false,
         }
@@ -162,17 +158,6 @@ pub(crate) struct SidebarRename {
     pending: bool,
     target: SidebarRenameTarget,
     input: Entity<TextField>,
-}
-
-pub(crate) struct ProjectModal {
-    cwd: Entity<TextField>,
-    name: Entity<TextField>,
-    browse_focus: FocusHandle,
-    close_focus: FocusHandle,
-    cancel_focus: FocusHandle,
-    submit_focus: FocusHandle,
-    error: Option<String>,
-    submitting: bool,
 }
 
 #[derive(Clone)]
@@ -232,12 +217,18 @@ impl Render for SidebarNodeDrag {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum SidebarMenuAction {
+    Header,
     NewChat(ProjectScope),
     TogglePin {
         node_id: String,
         pinned: bool,
     },
     Rename(SidebarRenameTarget),
+    EditProject {
+        project_id: String,
+        name: String,
+        cwd: Option<String>,
+    },
     ForkChat(String),
     ArchiveTab {
         tab_id: String,
@@ -264,12 +255,14 @@ pub(crate) struct Sidebar {
     remote_sidebar_seed_pending: bool,
     remote_layouts: HashMap<String, PaneLayout>,
     remote_sessions: HashMap<String, SessionDisplay>,
+    remote_project_paths: HashMap<String, Option<String>>,
     remote_selection: Option<crate::surfaces::remote_client::RemoteItem>,
     store_revisions: StoreRevisions,
     scroll: ScrollHandle,
     scrollbar: Entity<Scrollbar>,
     context_menu: Option<Entity<ContextMenu>>,
     rename: Option<SidebarRename>,
+    project_editor: Option<project_editor::SidebarProjectEditor>,
     live_titles: HashMap<String, String>,
     archiving_sessions: HashSet<String>,
     archiving_missions: HashSet<String>,

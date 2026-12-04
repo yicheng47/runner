@@ -32,12 +32,18 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let entries = entries
+        let mut entries = entries
             .into_iter()
             .filter(|(_, action)| self.menu_action_supported(action, cx))
             .collect::<Vec<_>>();
-        if entries.is_empty() {
+        if entries
+            .iter()
+            .all(|(_, action)| matches!(action, SidebarMenuAction::Header))
+        {
             return;
+        }
+        if let Some((first, _)) = entries.first_mut() {
+            first.separator_before = false;
         }
 
         let (position, anchor) = match origin {
@@ -283,7 +289,17 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let entries = project_menu_entries(project.id, project.name);
+        let home = (!self.front_page.is_remote())
+            .then(|| {
+                self.app_store
+                    .read(cx)
+                    .home_dir
+                    .as_deref()
+                    .and_then(|path| path.to_str())
+                    .map(str::to_owned)
+            })
+            .flatten();
+        let entries = project_menu_entries(project, home.as_deref());
         self.open_sidebar_menu(origin, entries, window, cx);
     }
 
@@ -299,10 +315,15 @@ impl Sidebar {
         if self.front_page.is_remote() {
             match &action {
                 SidebarMenuAction::DeleteProject(id) => {
+                    let (tabs, missions) = self.project_member_counts(id, cx);
                     if let Some(shell) = self.shell.upgrade() {
                         let id = id.clone();
                         shell.update(cx, |root, cx| {
-                            root.remote_client.open_delete_project(id, cx);
+                            if tabs == 0 && missions == 0 {
+                                root.delete_empty_project(id, cx);
+                            } else {
+                                root.remote_client.open_delete_project(id, cx);
+                            }
                         });
                     }
                     return;
@@ -346,6 +367,14 @@ impl Sidebar {
         }
 
         match action {
+            SidebarMenuAction::Header => {}
+            SidebarMenuAction::EditProject {
+                project_id,
+                name,
+                cwd,
+            } => {
+                self.start_edit_project(project_id, name, cwd, window, cx);
+            }
             SidebarMenuAction::NewChat(scope) => {
                 self.set_active_project(scope.project_id().map(str::to_owned), cx);
                 if let Some(shell) = self.shell.upgrade() {
@@ -413,8 +442,7 @@ impl Sidebar {
                             .unwrap_or_else(|| crate::i18n::message("ui.chat_tab"));
                         (original.clone(), placeholder)
                     }
-                    SidebarRenameTarget::Project { original, .. }
-                    | SidebarRenameTarget::Mission { original, .. } => {
+                    SidebarRenameTarget::Mission { original, .. } => {
                         (original.clone(), crate::i18n::Text::from(original.clone()))
                     }
                 };
@@ -541,10 +569,15 @@ impl Sidebar {
             }
             SidebarMenuAction::StopMission(_) | SidebarMenuAction::ResumeMission(_) => {}
             SidebarMenuAction::DeleteProject(project_id) => {
+                let (tabs, missions) = self.project_member_counts(&project_id, cx);
                 if let Some(shell) = self.shell.upgrade() {
                     shell.update(cx, |shell, shell_cx| {
-                        shell.project_delete_confirm = Some(project_id);
-                        shell_cx.notify();
+                        if tabs == 0 && missions == 0 {
+                            shell.delete_empty_project(project_id, shell_cx);
+                        } else {
+                            shell.project_delete_confirm = Some(project_id);
+                            shell_cx.notify();
+                        }
                     });
                 }
             }
@@ -707,23 +740,37 @@ pub(super) fn mission_menu_entries(
 }
 
 pub(super) fn project_menu_entries(
-    project_id: String,
-    project_name: String,
+    project: crate::surfaces::front_page::model::ProjectDisplay,
+    home: Option<&str>,
 ) -> Vec<(UiMenuItem, SidebarMenuAction)> {
-    vec![
-        (
-            UiMenuItem::new(crate::i18n::message("ui.rename_project")).icon("pencil.svg"),
-            SidebarMenuAction::Rename(SidebarRenameTarget::Project {
-                project_id: project_id.clone(),
-                original: project_name,
-            }),
-        ),
-        (
-            UiMenuItem::new(crate::i18n::message("ui.delete_project"))
-                .icon("trash.svg")
-                .separator_before(true)
-                .destructive(true),
-            SidebarMenuAction::DeleteProject(project_id),
-        ),
-    ]
+    let mut entries = Vec::new();
+    let has_path = project.cwd.is_some();
+    if let Some(cwd) = project.cwd.as_deref() {
+        let compact = super::project_editor::compact_project_path(cwd, home);
+        entries.push((
+            UiMenuItem::new(compact)
+                .icon("folder-open.svg")
+                .tooltip(cwd.to_owned())
+                .header(),
+            SidebarMenuAction::Header,
+        ));
+    }
+    entries.push((
+        UiMenuItem::new(crate::i18n::message("projects.edit_project"))
+            .icon("pencil.svg")
+            .separator_before(has_path),
+        SidebarMenuAction::EditProject {
+            project_id: project.id.clone(),
+            name: project.name,
+            cwd: project.cwd,
+        },
+    ));
+    entries.push((
+        UiMenuItem::new(crate::i18n::message("ui.delete_project"))
+            .icon("trash.svg")
+            .separator_before(true)
+            .destructive(true),
+        SidebarMenuAction::DeleteProject(project.id),
+    ));
+    entries
 }

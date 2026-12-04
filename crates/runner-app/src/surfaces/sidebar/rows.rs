@@ -7,7 +7,9 @@ use runner_core::protocol::node::NodeType;
 
 impl Sidebar {
     pub(super) fn dismiss_transients(&mut self, cx: &mut Context<Self>) {
-        let had_transient = self.context_menu.take().is_some() | self.link_picker.take().is_some();
+        let had_transient = self.context_menu.take().is_some()
+            | self.link_picker.take().is_some()
+            | self.project_editor.take().is_some();
         self.rename = None;
         self._rename_focus_subscription = None;
         self.clear_sidebar_drag("dismiss", cx);
@@ -66,15 +68,41 @@ impl Sidebar {
         }
     }
 
-    pub(super) fn open_project_modal(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(shell) = self.shell.upgrade() else {
-            return;
-        };
-        window.defer(cx, move |window, cx| {
-            shell.update(cx, |shell, shell_cx| {
-                shell.open_project_modal(window, shell_cx)
-            });
-        });
+    pub(crate) fn project_member_counts(&self, project_id: &str, cx: &App) -> (usize, usize) {
+        self.project_member_counts_in(project_id, self.resolved_sidebar_rows(cx), cx)
+    }
+
+    pub(crate) fn project_member_counts_for_tabs(
+        &self,
+        project_id: &str,
+        tabs: &TabSet,
+        cx: &App,
+    ) -> (usize, usize) {
+        self.project_member_counts_in(
+            project_id,
+            self.resolved_sidebar_rows_for_tabs(tabs, cx),
+            cx,
+        )
+    }
+
+    fn project_member_counts_in(
+        &self,
+        project_id: &str,
+        rows: Vec<SidebarRow>,
+        cx: &App,
+    ) -> (usize, usize) {
+        let nodes = self.source_nodes(cx);
+        let mut tabs = 0usize;
+        let mut missions = 0usize;
+        for row in rows {
+            if node_project_id(&nodes, row.node()).as_deref() == Some(project_id) {
+                match row {
+                    SidebarRow::Tab { .. } => tabs += 1,
+                    SidebarRow::Mission { .. } => missions += 1,
+                }
+            }
+        }
+        (tabs, missions)
     }
 
     pub(super) fn open_mission(
@@ -597,25 +625,11 @@ impl Sidebar {
                 },
                 original,
             ),
-            SidebarRenameTarget::Project {
-                project_id,
-                original,
-            } => (
-                runner_core::companion::ActionTarget {
-                    kind: runner_core::companion::ActionKind::Project,
-                    id: project_id.clone(),
-                },
-                original,
-            ),
         };
         let unchanged = !remote
             && (name == original.trim()
                 || (name.is_empty()
-                    && matches!(
-                        target.kind,
-                        runner_core::companion::ActionKind::Mission
-                            | runner_core::companion::ActionKind::Project
-                    )));
+                    && matches!(target.kind, runner_core::companion::ActionKind::Mission)));
         let guard = client.clone();
         let operation = move || {
             if unchanged {

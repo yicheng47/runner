@@ -1,5 +1,4 @@
 use runner_core::protocol::model::Runtime;
-use std::path::Path;
 
 use super::*;
 use crate::surfaces::sidebar::logic::AttentionState;
@@ -7,14 +6,6 @@ use crate::surfaces::*;
 use crate::*;
 use gpui::{radians, svg, FontWeight, Hsla, Transformation};
 use runner_app::ui::{focus_ring, Tooltip};
-
-pub(super) fn project_name_from_path(path: &str) -> String {
-    Path::new(path.trim())
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default()
-        .to_owned()
-}
 
 pub(crate) fn section_title(label: &'static str) -> gpui::Div {
     div()

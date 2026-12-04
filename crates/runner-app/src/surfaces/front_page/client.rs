@@ -774,6 +774,30 @@ impl FrontPageClient {
         .map(|result| result.project)
     }
 
+    pub(crate) fn update_project(
+        &self,
+        project: String,
+        name: String,
+        path: Option<String>,
+    ) -> ClientResult<()> {
+        if !self.is_remote() {
+            return self
+                .daemon
+                .project_update_checked(project, name, path)
+                .map(drop);
+        }
+        self.action::<serde_json::Value>(
+            "updateProject",
+            ActionRequest::UpdateProject {
+                id: 0,
+                project,
+                name,
+                path,
+            },
+        )
+        .map(drop)
+    }
+
     pub(crate) fn delete_project(
         &self,
         project: String,

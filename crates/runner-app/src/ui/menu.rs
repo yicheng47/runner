@@ -135,6 +135,10 @@ impl MenuItem {
         self.disabled = true;
         self
     }
+
+    pub fn is_header(&self) -> bool {
+        self.header
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1179,102 +1183,157 @@ impl ContextMenu {
                 let separator_before = item.separator_before;
                 let submenu = item.submenu;
                 let measured = Rc::clone(&self.row_bounds);
-                let row = div()
-                    .id(("context-menu-item", index))
-                    .relative()
-                    .child(
-                        canvas(
-                            move |bounds, _, _| {
-                                measured.borrow_mut().insert(index, bounds);
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .inset_0(),
-                    )
-                    .when(cfg!(test), |row| {
-                        row.debug_selector(move || format!("CONTEXT_MENU_ITEM_{index}"))
-                    })
-                    .w_full()
-                    .px(rems(10. / 16.))
-                    .py(rems(if item.description.is_some() {
-                        8. / 16.
-                    } else {
-                        6. / 16.
-                    }))
-                    .flex()
-                    .items_center()
-                    .gap(rems(10. / 16.))
-                    .rounded(rems(4. / 16.))
-                    .opacity(if item.disabled { 0.5 } else { 1. })
-                    .when(active, |row| row.bg(theme::sidebar_selected()))
-                    .when(!item.disabled, |row| {
-                        row.cursor_pointer()
-                            .hover(|row| row.bg(theme::sidebar_selected()))
-                            .on_hover(move |hovered, _, cx| {
-                                if *hovered {
-                                    let _ = hover_entity.update(cx, |menu, cx| {
-                                        if menu.state.highlighted != index {
-                                            menu.state.highlighted = index;
-                                            cx.notify();
-                                        }
-                                    });
-                                }
-                            })
-                    })
-                    .children(item.icon.map(|icon| {
-                        svg()
-                            .flex_none()
-                            .path(icon)
-                            .size(rems(14. / 16.))
-                            .text_color(foreground)
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_size(theme::text_body())
-                                    .font_weight(FontWeight::NORMAL)
-                                    .text_color(foreground)
-                                    .child(item.label),
-                            )
-                            .children(item.description.map(|description| {
-                                div()
-                                    .text_size(theme::text_meta())
-                                    .text_color(theme::faint())
-                                    .child(description)
-                            })),
-                    )
-                    .children(item.shortcut.map(|shortcut| {
-                        div()
-                            .flex_none()
-                            .pl(rems(12. / 16.))
-                            .text_size(theme::text_meta())
-                            .text_color(theme::faint())
-                            .child(shortcut)
-                    }))
-                    .when(submenu, |row| {
-                        row.child(
+                let row = if item.header {
+                    div()
+                        .id(("context-menu-header", index))
+                        .when(cfg!(test), |row| {
+                            row.debug_selector(move || format!("CONTEXT_MENU_HEADER_{index}"))
+                        })
+                        .w_full()
+                        .px(rems(10. / 16.))
+                        .py(rems(5. / 16.))
+                        .flex()
+                        .items_center()
+                        .gap(rems(6. / 16.))
+                        .children(item.icon.map(|icon| {
                             svg()
                                 .flex_none()
-                                .path("chevron-right.svg")
+                                .path(icon)
                                 .size(rems(12. / 16.))
-                                .text_color(theme::faint()),
-                        )
-                    })
-                    .when_some(item.tooltip, |row, tooltip| {
-                        row.tooltip(move |_, cx| tooltip_view(tooltip.clone(), cx))
-                    })
-                    .when(!item.disabled, |row| {
-                        row.on_click(move |_, window, cx| {
-                            let _ = click_entity
-                                .update(cx, |menu, cx| menu.activate(index, window, cx));
+                                .text_color(theme::muted())
+                        }))
+                        .child(if let Some(description) = item.description {
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(theme::text_meta())
+                                        .text_color(theme::faint())
+                                        .child(item.label),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_family(theme::UI_MONOSPACE_FONT)
+                                        .text_size(theme::text_meta())
+                                        .text_color(theme::muted())
+                                        .child(description),
+                                )
+                        } else {
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .font_family(theme::UI_MONOSPACE_FONT)
+                                .text_size(theme::text_meta())
+                                .text_color(theme::muted())
+                                .child(item.label)
                         })
-                    });
+                        .when_some(item.tooltip, |row, tooltip| {
+                            row.tooltip(move |_, cx| tooltip_view(tooltip.clone(), cx))
+                        })
+                } else {
+                    div()
+                        .id(("context-menu-item", index))
+                        .relative()
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    measured.borrow_mut().insert(index, bounds);
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .when(cfg!(test), |row| {
+                            row.debug_selector(move || format!("CONTEXT_MENU_ITEM_{index}"))
+                        })
+                        .w_full()
+                        .px(rems(10. / 16.))
+                        .py(rems(if item.description.is_some() {
+                            8. / 16.
+                        } else {
+                            6. / 16.
+                        }))
+                        .flex()
+                        .items_center()
+                        .gap(rems(10. / 16.))
+                        .rounded(rems(4. / 16.))
+                        .opacity(if item.disabled { 0.5 } else { 1. })
+                        .when(active, |row| row.bg(theme::sidebar_selected()))
+                        .when(!item.disabled, |row| {
+                            row.cursor_pointer()
+                                .hover(|row| row.bg(theme::sidebar_selected()))
+                                .on_hover(move |hovered, _, cx| {
+                                    if *hovered {
+                                        let _ = hover_entity.update(cx, |menu, cx| {
+                                            if menu.state.highlighted != index {
+                                                menu.state.highlighted = index;
+                                                cx.notify();
+                                            }
+                                        });
+                                    }
+                                })
+                        })
+                        .children(item.icon.map(|icon| {
+                            svg()
+                                .flex_none()
+                                .path(icon)
+                                .size(rems(14. / 16.))
+                                .text_color(foreground)
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(theme::text_body())
+                                        .font_weight(FontWeight::NORMAL)
+                                        .text_color(foreground)
+                                        .child(item.label),
+                                )
+                                .children(item.description.map(|description| {
+                                    div()
+                                        .text_size(theme::text_meta())
+                                        .text_color(theme::faint())
+                                        .child(description)
+                                })),
+                        )
+                        .children(item.shortcut.map(|shortcut| {
+                            div()
+                                .flex_none()
+                                .pl(rems(12. / 16.))
+                                .text_size(theme::text_meta())
+                                .text_color(theme::faint())
+                                .child(shortcut)
+                        }))
+                        .when(submenu, |row| {
+                            row.child(
+                                svg()
+                                    .flex_none()
+                                    .path("chevron-right.svg")
+                                    .size(rems(12. / 16.))
+                                    .text_color(theme::faint()),
+                            )
+                        })
+                        .when_some(item.tooltip, |row, tooltip| {
+                            row.tooltip(move |_, cx| tooltip_view(tooltip.clone(), cx))
+                        })
+                        .when(!item.disabled, |row| {
+                            row.on_click(move |_, window, cx| {
+                                let _ = click_entity
+                                    .update(cx, |menu, cx| menu.activate(index, window, cx));
+                            })
+                        })
+                };
                 div()
                     .w_full()
                     .when(separator_before, |wrapper| {

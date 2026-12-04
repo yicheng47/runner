@@ -216,9 +216,9 @@ pub(crate) struct NativeRoot {
     pub(crate) template_import_generation: u64,
     #[cfg(test)]
     pub(crate) template_import_in_flight: usize,
-    pub(crate) project_modal: Option<ProjectModal>,
     pub(crate) project_delete_confirm: Option<String>,
     pub(crate) project_delete_busy: bool,
+    pub(crate) project_delete_keep_members: bool,
     pub(crate) chat_lifecycle: surfaces::chat::ChatLifecycleState,
     pub(crate) chat_error: Option<crate::i18n::Text>,
     pub(crate) chat_restore_fallback: Option<ChatRestoreFallback>,
@@ -273,7 +273,6 @@ pub(crate) struct NativeRoot {
     pub(crate) _activation_subscription: Option<Subscription>,
     pub(crate) _visibility_subscription: Option<Subscription>,
     pub(crate) _bounds_subscription: Option<Subscription>,
-    pub(crate) _project_cwd_subscription: Option<Subscription>,
     pub(crate) _updater_subscription: Subscription,
     pub(crate) _store_subscription: Subscription,
     pub(crate) _focus_map_tasks: Option<[gpui::Task<()>; 2]>,

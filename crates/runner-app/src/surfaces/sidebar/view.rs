@@ -259,8 +259,9 @@ impl Sidebar {
                             cx.notify();
                         },
                         move |window, cx| {
-                            project_add_root
-                                .update(cx, |this, cx| this.open_project_modal(window, cx));
+                            project_add_root.update(cx, |this, cx| {
+                                this.start_create_project(false, window, cx)
+                            });
                         },
                         cx,
                     ))
@@ -270,6 +271,7 @@ impl Sidebar {
                             .map(|node| node.id.clone())
                             .collect::<Vec<_>>();
                         let has_projects = !project_nodes.is_empty();
+                        let creating_project = self.is_creating_project();
                         let dragging_project = self.dragged_id.as_deref().is_some_and(|id| {
                             self.source_nodes(cx)
                                 .iter()
@@ -282,7 +284,7 @@ impl Sidebar {
                             .flex()
                             .flex_col()
                             .gap(rems(2. / 16.))
-                            .children(if project_nodes.is_empty() {
+                            .children(if project_nodes.is_empty() && !creating_project {
                                 vec![empty_sidebar_label(crate::i18n::text("ui.no_projects_yet"))]
                             } else {
                                 project_nodes
@@ -318,6 +320,7 @@ impl Sidebar {
                                     })
                                     .collect()
                             })
+                            .children(creating_project.then(|| self.render_project_editor(cx)))
                             .children((has_projects && dragging_project).then(|| {
                                 self.render_end_drop_divider(
                                     DropKind::Project,
@@ -518,13 +521,13 @@ impl Sidebar {
         G: Fn(&mut Window, &mut App) + 'static,
     {
         let project_section = label == crate::i18n::text("heading.projects");
-        let can_add = !self.front_page.is_remote()
-            || if project_section {
-                self.front_page.supports(&["folders", "createProject"])
-            } else {
-                self.front_page.supports(&["catalog", "startChat"])
-                    || self.front_page.supports(&["startShell", "layout"])
-            };
+        let can_add = if project_section {
+            self.can_create_project()
+        } else {
+            !self.front_page.is_remote()
+                || self.front_page.supports(&["catalog", "startChat"])
+                || self.front_page.supports(&["startShell", "layout"])
+        };
         let root = cx.weak_entity();
         sidebar_section_header(
             format!("toggle-{label}").into(),
@@ -542,7 +545,7 @@ impl Sidebar {
                             .tooltip(plus_title)
                             .on_press(on_plus)
                             .into_any_element();
-                    if self.front_page.is_remote() && project_section {
+                    if project_section {
                         div()
                             .debug_selector(|| "SIDEBAR_NEW_PROJECT".into())
                             .relative()

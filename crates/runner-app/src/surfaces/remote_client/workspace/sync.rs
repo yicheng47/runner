@@ -297,9 +297,8 @@ impl RemoteClient {
             remote.role_surfaces.invalidate_library();
             remote.crew_surfaces.invalidate_library();
             remote.catalog_target = None;
-            remote.project_picker = None;
-            remote.project_picker_subscription = None;
             remote.delete_project = None;
+            remote.delete_project_keep_members = false;
             *remote.shell_placement.lock().unwrap() = None;
             remote.actions_pending.clear();
             remote.closing_layouts.clear();
@@ -371,8 +370,21 @@ impl RemoteClient {
                     .collect()
             })
             .unwrap_or_default();
+        let project_paths: HashMap<String, Option<String>> = remote
+            .library_catalog
+            .as_ref()
+            .or(remote.catalog.as_ref())
+            .map(|catalog| {
+                catalog
+                    .projects
+                    .iter()
+                    .map(|project| (project.id.clone(), project.path.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
         remote.sidebar.update(cx, |sidebar, cx| {
             sidebar.set_front_page_target(remote.front_page.clone(), cx);
+            sidebar.set_remote_project_paths(project_paths, cx);
             sidebar.set_remote_presentation(
                 remote.layouts.clone(),
                 sessions,
