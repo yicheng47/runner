@@ -933,25 +933,27 @@ fn local_workspace_mutations_keep_daemon_requests_arguments_and_errors() {
         }
     );
     dispatch!(
-        client.update_project("project".into(), "Renamed".into(), None),
+        client.update_project(
+            "project".into(),
+            Some("Renamed".into()),
+            runner_core::protocol::project::ProjectCwdUpdate::Keep,
+        ),
         Request::project_update_checked {
             id: "project".into(),
-            name: "Renamed".into(),
-            cwd: None,
+            name: Some("Renamed".into()),
+            cwd: runner_core::protocol::project::ProjectCwdUpdate::Keep,
         }
     );
     dispatch!(
         client.delete_project("project".into(), true, false),
         Request::project_delete {
             id: "project".into(),
-            keep_members: None,
         }
     );
     dispatch!(
         client.delete_project("project".into(), false, true),
-        Request::project_delete {
+        Request::project_delete_keep_members {
             id: "project".into(),
-            keep_members: Some(true),
         }
     );
     dispatch!(
@@ -959,7 +961,6 @@ fn local_workspace_mutations_keep_daemon_requests_arguments_and_errors() {
         Request::project_delete_checked {
             id: "project".into(),
             force: false,
-            keep_members: None,
         }
     );
     client.follow_feed("mission".into()).unwrap();

@@ -6523,3 +6523,449 @@ fn unbound_project_active_location_labels_use_project_name_without_cwd() {
     assert_eq!(linked.active_line, "Research › feat/draft");
     assert_eq!(linked.projects_line.as_deref(), Some("feat/draft"));
 }
+
+#[test]
+fn compact_project_path_preserves_distinguishing_folder_name_at_narrow_sidebar() {
+    let a = "/Users/alice/workspace/company/monorepo/service-a";
+    let b = "/Users/alice/workspace/company/monorepo/service-b";
+    let compact_a = project_editor::compact_project_path_for_budget(a, Some("/Users/alice"), 21);
+    let compact_b = project_editor::compact_project_path_for_budget(b, Some("/Users/alice"), 21);
+    assert_ne!(compact_a, compact_b);
+    assert!(compact_a.ends_with("service-a"), "{compact_a}");
+    assert!(compact_b.ends_with("service-b"), "{compact_b}");
+    assert!(compact_a.contains('…'), "{compact_a}");
+    assert!(compact_a.chars().count() <= 21, "{compact_a}");
+
+    let menu_a = menus::project_menu_entries(
+        crate::surfaces::front_page::model::ProjectDisplay {
+            id: "pa".into(),
+            name: "Service A".into(),
+            cwd: Some(a.into()),
+            local: None,
+        },
+        Some("/Users/alice"),
+    );
+    let menu_b = menus::project_menu_entries(
+        crate::surfaces::front_page::model::ProjectDisplay {
+            id: "pb".into(),
+            name: "Service B".into(),
+            cwd: Some(b.into()),
+            local: None,
+        },
+        Some("/Users/alice"),
+    );
+    assert_ne!(menu_a[0].0.label, menu_b[0].0.label);
+    assert!(
+        menu_a[0].0.label.ends_with("service-a"),
+        "{}",
+        menu_a[0].0.label
+    );
+    assert!(
+        menu_b[0].0.label.ends_with("service-b"),
+        "{}",
+        menu_b[0].0.label
+    );
+    assert_eq!(menu_a[0].0.tooltip.as_deref(), Some(a));
+    assert_eq!(menu_b[0].0.tooltip.as_deref(), Some(b));
+}
+
+#[test]
+fn inline_project_edit_renames_project_with_unplugged_directory() {
+    use crate::theme_snapshot::ThemeGuard;
+    use gpui::{px, size, TestAppContext, VisualTestContext};
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let unplugged_dir = tempfile::tempdir().unwrap();
+    let unplugged_path = unplugged_dir.path().to_string_lossy().into_owned();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+    let project = runner_daemon::ops::project::project_create_checked(
+        &core,
+        "External Disk".into(),
+        Some(unplugged_path.clone()),
+    )
+    .unwrap();
+    // Simulate unplugging/removing the bound directory on disk.
+    drop(unplugged_dir);
+    assert!(!std::path::Path::new(&unplugged_path).exists());
+
+    let host = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "edit-unplugged".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1440.), px(900.)));
+    visual.run_until_parked();
+
+    let sidebar = host
+        .read_with(&visual, |root, _| root.front_page_sidebar())
+        .unwrap();
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.start_edit_project(
+                project.id.clone(),
+                "External Disk".into(),
+                Some(unplugged_path.clone()),
+                window,
+                cx,
+            );
+        });
+    });
+    visual.run_until_parked();
+    visual.simulate_input("Still Renameable");
+    visual.simulate_keystrokes("enter");
+    visual.run_until_parked();
+
+    let updated = runner_daemon::repo::project::get(&core.db.get().unwrap(), &project.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.name, "Still Renameable");
+    assert_eq!(updated.cwd.as_deref(), Some(unplugged_path.as_str()));
+}
+
+#[test]
+fn delete_counts_unhydrated_tab_nodes_and_prompts_instead_of_immediate_delete() {
+    use crate::theme_snapshot::ThemeGuard;
+    use gpui::{px, size, TestAppContext, VisualTestContext};
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+    let project =
+        runner_daemon::ops::project::project_create_checked(&core, "Unhydrated".into(), None)
+            .unwrap();
+    {
+        let conn = core.db.get().unwrap();
+        let pnode = runner_daemon::repo::node::ensure_project_node(&conn, &project.id).unwrap();
+        // Tab node whose layout references a session not hydrated in the UI's TabSet.
+        runner_daemon::repo::node::create_tab(
+            &conn,
+            Some(&pnode.id),
+            "Unhydrated tab",
+            0,
+            r#"{"preset":"single","slots":["missing-session"],"sizes":{}}"#,
+        )
+        .unwrap();
+    }
+    store.update(&mut cx, |store, cx| {
+        store.refresh(StoreRefreshKind::All, cx);
+    });
+    cx.run_until_parked();
+
+    let host = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "unhydrated-delete".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1440.), px(900.)));
+    visual.run_until_parked();
+
+    let sidebar = host
+        .read_with(&visual, |root, _| root.front_page_sidebar())
+        .unwrap();
+    // Clear loaded tabs to simulate an unhydrated tab node dropped by resolved_sidebar_rows.
+    host.update(&mut visual, |root, _, cx| {
+        root.tabs = Default::default();
+        assert_eq!(
+            sidebar.read(cx).project_member_counts(&project.id, cx),
+            Some((1, 0))
+        );
+    })
+    .unwrap();
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.handle_sidebar_menu_action(
+                SidebarMenuAction::DeleteProject(project.id.clone()),
+                window,
+                cx,
+            );
+        });
+    });
+    visual.run_until_parked();
+
+    assert!(
+        visual.debug_bounds("CONFIRM_DIALOG_PANEL").is_some(),
+        "unhydrated child tab must trigger confirmation instead of immediate delete"
+    );
+    assert!(
+        runner_daemon::repo::project::get(&core.db.get().unwrap(), &project.id)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn palette_new_project_enables_disabled_projects_view_and_reveals_overflowing_editor() {
+    use crate::theme_snapshot::ThemeGuard;
+    use gpui::{px, size, TestAppContext, VisualTestContext};
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+    for idx in 0..24 {
+        runner_daemon::ops::project::project_create_checked(
+            &core,
+            format!("Overflow Project {idx:02}"),
+            None,
+        )
+        .unwrap();
+    }
+    store.update(&mut cx, |store, cx| {
+        store.refresh(StoreRefreshKind::All, cx);
+    });
+    cx.run_until_parked();
+
+    let host = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "palette-disabled-overflow".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1200.), px(420.)));
+    visual.run_until_parked();
+
+    // Disable Projects preset in Settings (Active only).
+    visual.update(|_, cx| {
+        store.update(cx, |store, _| {
+            if let Some(view) = store
+                .settings
+                .sidebar
+                .view_mut(crate::app_settings::PresetKind::Projects)
+            {
+                view.enabled = false;
+            }
+            if let Some(view) = store
+                .settings
+                .sidebar
+                .view_mut(crate::app_settings::PresetKind::Active)
+            {
+                view.enabled = true;
+            }
+            store.settings.sidebar.current = crate::app_settings::SidebarSelection::View(
+                crate::app_settings::PresetKind::Active,
+            );
+            store.settings.sidebar.normalize();
+            store.revisions.settings += 1;
+        });
+    });
+    visual.run_until_parked();
+
+    // Invoking Cmd+K -> New project re-enables Projects, switches to it, and scrolls editor into view.
+    host.update(&mut visual, |root, window, cx| {
+        root.open_new_project_inline(true, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.run_until_parked();
+
+    let sidebar = host
+        .read_with(&visual, |root, _| root.front_page_sidebar())
+        .unwrap();
+    let (projects_enabled, current_view, viewport) = visual.update(|_, cx| {
+        let settings = &store.read(cx).settings.sidebar;
+        (
+            settings.is_preset_enabled(crate::app_settings::PresetKind::Projects),
+            settings.current,
+            sidebar.read(cx).scroll.bounds(),
+        )
+    });
+    assert!(projects_enabled);
+    assert_eq!(
+        current_view,
+        crate::app_settings::SidebarSelection::View(crate::app_settings::PresetKind::Projects)
+    );
+    let editor = visual
+        .debug_bounds("SIDEBAR_PROJECT_EDITOR")
+        .expect("inline editor must be visible after palette invocation");
+    assert!(
+        editor.top() >= viewport.top() - px(1.) && editor.bottom() <= viewport.bottom() + px(1.),
+        "overflowing editor must scroll into viewport: editor={editor:?}, viewport={viewport:?}"
+    );
+
+    // Cancel, scroll back to top, then trigger PROJECTS + and verify it also reveals the editor.
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.scroll.set_offset(gpui::point(px(0.), px(0.)));
+            cx.notify();
+        });
+    });
+    visual.run_until_parked();
+    let plus = visual.debug_bounds("SIDEBAR_NEW_PROJECT").unwrap();
+    visual.simulate_click(plus.center(), Default::default());
+    visual.run_until_parked();
+    visual.run_until_parked();
+    let editor = visual
+        .debug_bounds("SIDEBAR_PROJECT_EDITOR")
+        .expect("inline editor visible after PROJECTS +");
+    let viewport = visual.update(|_, cx| sidebar.read(cx).scroll.bounds());
+    assert!(
+        editor.top() >= viewport.top() - px(1.) && editor.bottom() <= viewport.bottom() + px(1.),
+        "PROJECTS + editor must scroll into viewport: editor={editor:?}, viewport={viewport:?}"
+    );
+}
+
+#[test]
+fn project_delete_confirm_from_context_menu_handles_escape_and_enter_without_leaking_to_session() {
+    use crate::theme_snapshot::ThemeGuard;
+    use gpui::{px, size, TestAppContext, VisualTestContext};
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+    let project =
+        runner_daemon::ops::project::project_create_checked(&core, "Keyboard Project".into(), None)
+            .unwrap();
+    {
+        let conn = core.db.get().unwrap();
+        let pnode = runner_daemon::repo::node::ensure_project_node(&conn, &project.id).unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, status, project_id) VALUES ('s-kbd', 'running', ?1)",
+            [&project.id],
+        )
+        .unwrap();
+        runner_daemon::repo::node::create_tab(
+            &conn,
+            Some(&pnode.id),
+            "Live chat",
+            0,
+            r#"{"preset":"single","slots":["s-kbd"],"sizes":{}}"#,
+        )
+        .unwrap();
+    }
+    store.update(&mut cx, |store, cx| {
+        store.refresh(StoreRefreshKind::All, cx);
+    });
+    cx.run_until_parked();
+
+    let host = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "delete-confirm-kbd".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1440.), px(900.)));
+    visual.run_until_parked();
+
+    let sidebar = host
+        .read_with(&visual, |root, _| root.front_page_sidebar())
+        .unwrap();
+    let previous_focus = host
+        .update(&mut visual, |root, window, cx| {
+            let focus = root.chat_focus.clone();
+            focus.focus(window, cx);
+            focus
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    let open_delete_via_menu = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| {
+            sidebar.update(cx, |sidebar, cx| {
+                sidebar.open_project_menu(
+                    crate::surfaces::front_page::model::ProjectDisplay {
+                        id: project.id.clone(),
+                        name: "Keyboard Project".into(),
+                        cwd: None,
+                        local: None,
+                    },
+                    menus::MenuOrigin::Pointer(gpui::point(px(120.), px(160.))),
+                    window,
+                    cx,
+                );
+            });
+        });
+        visual.run_until_parked();
+        // Menu items for unbound project: [0] Edit project (initially highlighted), [1] Delete project.
+        visual.simulate_keystrokes("down enter");
+        visual.run_until_parked();
+    };
+
+    // 1. Escape cancels the popup and restores focus to the prior control.
+    open_delete_via_menu(&mut visual);
+    assert!(visual.debug_bounds("CONFIRM_DIALOG_PANEL").is_some());
+    host.update(&mut visual, |root, window, _| {
+        let confirm = root.project_delete_confirm.as_ref().expect("confirm open");
+        assert!(
+            confirm.focus.is_focused(window),
+            "delete confirm dialog must hold keyboard focus"
+        );
+        assert!(!previous_focus.is_focused(window));
+    })
+    .unwrap();
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("CONFIRM_DIALOG_PANEL").is_none());
+    visual.update(|window, _| {
+        assert!(
+            previous_focus.is_focused(window),
+            "Escape restores focus to previous control"
+        );
+    });
+    assert!(
+        runner_daemon::repo::project::get(&core.db.get().unwrap(), &project.id)
+            .unwrap()
+            .is_some()
+    );
+
+    // 2. Enter invokes Keep in Recents, preserving the running session in Recents.
+    open_delete_via_menu(&mut visual);
+    assert!(visual.debug_bounds("CONFIRM_DIALOG_PANEL").is_some());
+    visual.simulate_keystrokes("enter");
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("CONFIRM_DIALOG_PANEL").is_none());
+    visual.update(|window, _| {
+        assert!(
+            previous_focus.is_focused(window),
+            "Keep in Recents restores focus to previous control"
+        );
+    });
+    let conn = core.db.get().unwrap();
+    assert!(runner_daemon::repo::project::get(&conn, &project.id)
+        .unwrap()
+        .is_none());
+    let session = runner_daemon::repo::session::get_row(&conn, "s-kbd")
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.project_id, None);
+    assert!(session.archived_at.is_none());
+    assert_eq!(
+        session.status,
+        runner_core::protocol::model::SessionStatus::Running
+    );
+}

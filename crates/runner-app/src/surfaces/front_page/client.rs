@@ -777,15 +777,20 @@ impl FrontPageClient {
     pub(crate) fn update_project(
         &self,
         project: String,
-        name: String,
-        path: Option<String>,
+        name: Option<String>,
+        cwd: runner_core::protocol::project::ProjectCwdUpdate,
     ) -> ClientResult<()> {
         if !self.is_remote() {
             return self
                 .daemon
-                .project_update_checked(project, name, path)
+                .project_update_checked(project, name, cwd)
                 .map(drop);
         }
+        let path = match cwd.normalize() {
+            runner_core::protocol::project::ProjectCwdUpdate::Keep => None,
+            runner_core::protocol::project::ProjectCwdUpdate::Clear => Some(None),
+            runner_core::protocol::project::ProjectCwdUpdate::Set(path) => Some(Some(path)),
+        };
         self.action::<serde_json::Value>(
             "updateProject",
             ActionRequest::UpdateProject {
@@ -806,13 +811,11 @@ impl FrontPageClient {
     ) -> ClientResult<()> {
         if !self.is_remote() {
             return if keep_members {
-                self.daemon.project_delete(project, true).map(drop)
+                self.daemon.project_delete_keep_members(project).map(drop)
             } else if force {
-                self.daemon.project_delete(project, false).map(drop)
+                self.daemon.project_delete(project).map(drop)
             } else {
-                self.daemon
-                    .project_delete_checked(project, false, false)
-                    .map(drop)
+                self.daemon.project_delete_checked(project, false).map(drop)
             };
         }
         self.action::<serde_json::Value>(

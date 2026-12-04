@@ -153,6 +153,7 @@ record!(AgentUsage {
 });
 record!(AutoResumeReport { resumed, errors });
 variant!(CodexSpeed => Self::Standard);
+variant!(ProjectCwdUpdate => Self::Set(Sample::sample()));
 variant!(CommandActionOutcome => Self::Installed(Sample::sample()));
 record!(CommandInstallInputs {
     home,
@@ -1739,12 +1740,48 @@ fn project_row_cwd_is_optional_and_normalizes_blank_to_none() {
     });
     round_trip(Request::project_update_checked {
         id: "p1".into(),
-        name: "Research".into(),
-        cwd: Some("/tmp/research".into()),
+        name: Some("Research".into()),
+        cwd: ProjectCwdUpdate::Set("/tmp/research".into()),
+    });
+    round_trip(Request::project_update_checked {
+        id: "p1".into(),
+        name: Some("Renamed".into()),
+        cwd: ProjectCwdUpdate::Keep,
+    });
+    round_trip(Request::project_update_checked {
+        id: "p1".into(),
+        name: None,
+        cwd: ProjectCwdUpdate::Clear,
     });
     round_trip(Request::project_delete_checked {
         id: "p1".into(),
         force: false,
-        keep_members: Some(true),
     });
+    round_trip(Request::project_delete_keep_members { id: "p1".into() });
+}
+
+#[test]
+fn project_delete_keep_members_uses_a_distinct_wire_op_rejected_by_legacy_daemons() {
+    // Mirrors the pre-#1590 daemon Request decoder, which only knew the archive
+    // variants `project_delete` and `project_delete_checked` and ignored unknown fields.
+    #[derive(Debug, serde::Deserialize)]
+    #[allow(non_camel_case_types, dead_code)]
+    enum LegacyProjectDeleteRequest {
+        project_delete { id: String },
+        project_delete_checked { id: String, force: bool },
+    }
+
+    let keep_wire =
+        serde_json::to_string(&Request::project_delete_keep_members { id: "p1".into() }).unwrap();
+    assert!(
+        serde_json::from_str::<LegacyProjectDeleteRequest>(&keep_wire).is_err(),
+        "an older runnerd must reject keep-members delete instead of running archive delete: {keep_wire}"
+    );
+
+    let archive_wire = serde_json::to_string(&Request::project_delete_checked {
+        id: "p1".into(),
+        force: false,
+    })
+    .unwrap();
+    assert!(serde_json::from_str::<LegacyProjectDeleteRequest>(&archive_wire).is_ok());
 }

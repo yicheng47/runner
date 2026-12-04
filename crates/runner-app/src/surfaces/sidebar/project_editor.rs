@@ -23,6 +23,15 @@ pub(crate) struct SidebarProjectEditor {
     mode: ProjectEditorMode,
     name: Entity<TextField>,
     cwd: Option<String>,
+    /// Whether `cwd` reflects known host metadata (always `true` for Create and
+    /// local Edit; `false` on remote Edit while awaiting catalog metadata for a
+    /// project absent from the cached catalog).
+    cwd_known: bool,
+    /// Only set when the user explicitly picks or clears a directory in this
+    /// editor session, so name-only edits send `ProjectCwdUpdate::Keep`.
+    cwd_dirty: bool,
+    resolving_cwd: bool,
+    needs_reveal: Rc<Cell<bool>>,
     auto_fill_name: bool,
     last_auto_filled_name: Option<String>,
     container_focus: FocusHandle,
@@ -47,7 +56,7 @@ impl SidebarProjectEditor {
                 original_name,
                 original_cwd,
                 ..
-            } => name == original_name.trim() && self.cwd == *original_cwd,
+            } => name == original_name.trim() && (!self.cwd_dirty || self.cwd == *original_cwd),
         }
     }
 }
@@ -60,11 +69,20 @@ pub(super) fn project_basename(path: &str) -> String {
         .to_owned()
 }
 
-pub(super) fn compact_project_path(path: &str, home: Option<&str>) -> String {
-    runner_app::ui::field::compact_path_candidates(path, home)
+pub(super) fn compact_project_path_for_budget(
+    path: &str,
+    home: Option<&str>,
+    max_chars: usize,
+) -> String {
+    let candidates = runner_app::ui::field::compact_path_candidates(path, home);
+    let last = candidates
+        .last()
+        .cloned()
+        .unwrap_or_else(|| path.to_owned());
+    candidates
         .into_iter()
-        .next()
-        .unwrap_or_else(|| path.to_owned())
+        .find(|candidate| candidate.chars().count() <= max_chars)
+        .unwrap_or(last)
 }
 
 impl Sidebar {
@@ -159,19 +177,48 @@ impl Sidebar {
         self._rename_focus_subscription = None;
         self.context_menu = None;
         if from_palette {
-            self.select_sidebar_view(
-                crate::app_settings::SidebarSelection::View(
+            self.update_app_settings(cx, true, |settings| {
+                let mut changed = !settings.sidebar_projects_open;
+                if let Some(view) = settings
+                    .sidebar
+                    .view_mut(crate::app_settings::PresetKind::Projects)
+                {
+                    if !view.enabled {
+                        view.enabled = true;
+                        changed = true;
+                    }
+                }
+                let projects_selection = crate::app_settings::SidebarSelection::View(
                     crate::app_settings::PresetKind::Projects,
-                ),
-                cx,
-            );
+                );
+                if settings.sidebar.current != projects_selection {
+                    settings.sidebar.current = projects_selection;
+                    changed = true;
+                }
+                if settings.sidebar.last_view != crate::app_settings::PresetKind::Projects {
+                    settings.sidebar.last_view = crate::app_settings::PresetKind::Projects;
+                    changed = true;
+                }
+                settings.sidebar.normalize();
+                settings.sidebar_projects_open = true;
+                changed
+            });
+        } else {
+            self.update_app_settings(cx, true, |settings| {
+                let changed = !settings.sidebar_projects_open;
+                settings.sidebar_projects_open = true;
+                changed
+            });
         }
-        self.update_app_settings(cx, true, |settings| {
-            let changed = !settings.sidebar_projects_open;
-            settings.sidebar_projects_open = true;
-            changed
-        });
-        self.open_project_editor(ProjectEditorMode::Create, String::new(), None, window, cx);
+        self.open_project_editor(
+            ProjectEditorMode::Create,
+            String::new(),
+            None,
+            true,
+            false,
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn start_edit_project(
@@ -188,19 +235,100 @@ impl Sidebar {
         self.rename = None;
         self._rename_focus_subscription = None;
         self.context_menu = None;
-        let mode = ProjectEditorMode::Edit {
-            project_id,
-            original_name: name.clone(),
-            original_cwd: cwd.clone(),
+        let (initial_cwd, cwd_known, should_fetch_catalog) = if self.front_page.is_remote() {
+            let known = self.remote_project_paths.get(&project_id).cloned();
+            let has_catalog = self.front_page.supports(&["catalog"]);
+            match known {
+                Some(path) => (path, true, has_catalog),
+                None => (None, false, has_catalog),
+            }
+        } else {
+            (cwd, true, false)
         };
-        self.open_project_editor(mode, name, cwd, window, cx);
+        let mode = ProjectEditorMode::Edit {
+            project_id: project_id.clone(),
+            original_name: name.clone(),
+            original_cwd: initial_cwd.clone(),
+        };
+        self.open_project_editor(
+            mode,
+            name,
+            initial_cwd,
+            cwd_known,
+            should_fetch_catalog,
+            window,
+            cx,
+        );
+        if should_fetch_catalog {
+            let client = self.front_page.clone();
+            let guard = client.clone();
+            let editor_name = self.project_editor.as_ref().map(|e| e.name.clone());
+            let task = cx.background_spawn(async move { client.catalog() });
+            cx.spawn_in(window, async move |weak, cx| {
+                let result = task.await;
+                let _ = weak.update_in(cx, |this, _, cx| {
+                    if !guard.valid() || this.front_page.target != guard.target {
+                        return;
+                    }
+                    if let Ok(catalog) = result {
+                        let paths = catalog
+                            .projects
+                            .iter()
+                            .map(|project| (project.id.clone(), project.path.clone()))
+                            .collect::<HashMap<_, _>>();
+                        this.remote_project_paths = paths;
+                        if let Some(shell) = this.shell.upgrade() {
+                            let catalog_for_shell = catalog.clone();
+                            shell.update(cx, |root, cx| {
+                                root.remote_client.apply_fresh_catalog(
+                                    &guard,
+                                    catalog_for_shell,
+                                    cx,
+                                );
+                            });
+                        }
+                        if let Some(editor) = this
+                            .project_editor
+                            .as_mut()
+                            .filter(|editor| editor_name.as_ref() == Some(&editor.name))
+                        {
+                            if let Some(found) =
+                                catalog.projects.iter().find(|p| p.id == project_id)
+                            {
+                                if !editor.cwd_dirty {
+                                    editor.cwd = found.path.clone();
+                                    if let ProjectEditorMode::Edit { original_cwd, .. } =
+                                        &mut editor.mode
+                                    {
+                                        *original_cwd = found.path.clone();
+                                    }
+                                }
+                                editor.cwd_known = true;
+                            }
+                            editor.resolving_cwd = false;
+                        }
+                    } else if let Some(editor) = this
+                        .project_editor
+                        .as_mut()
+                        .filter(|editor| editor_name.as_ref() == Some(&editor.name))
+                    {
+                        editor.resolving_cwd = false;
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_project_editor(
         &mut self,
         mode: ProjectEditorMode,
         initial_name: String,
         initial_cwd: Option<String>,
+        cwd_known: bool,
+        resolving_cwd: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -253,6 +381,10 @@ impl Sidebar {
             mode,
             name,
             cwd: initial_cwd,
+            cwd_known,
+            cwd_dirty: false,
+            resolving_cwd,
+            needs_reveal: Rc::new(Cell::new(true)),
             auto_fill_name: !is_edit,
             last_auto_filled_name: None,
             container_focus,
@@ -323,6 +455,8 @@ impl Sidebar {
             return;
         }
         editor.cwd = Some(path.clone());
+        editor.cwd_known = true;
+        editor.cwd_dirty = true;
         editor.error = None;
         let should_auto_fill =
             editor.auto_fill_name || editor.name.read(cx).text().trim().is_empty();
@@ -349,6 +483,8 @@ impl Sidebar {
             return;
         }
         editor.cwd = None;
+        editor.cwd_known = true;
+        editor.cwd_dirty = true;
         editor.error = None;
         let browse_focus = editor.browse_focus.clone();
         browse_focus.focus(window, cx);
@@ -506,23 +642,51 @@ impl Sidebar {
             return;
         }
         let cwd = editor.cwd.clone();
+        let cwd_dirty = editor.cwd_dirty;
         if requires_path && cwd.is_none() {
             self.browse_project_editor_dir(window, cx);
             return;
         }
-        if let ProjectEditorMode::Edit {
-            original_name,
-            original_cwd,
-            ..
-        } = &editor.mode
-        {
-            if name == original_name.trim() && cwd == *original_cwd {
-                self.cancel_project_editor(refocus_terminal, window, cx);
-                return;
-            }
+        enum EditorSubmission {
+            Create {
+                name: String,
+                cwd: Option<String>,
+            },
+            Update {
+                project_id: String,
+                name: Option<String>,
+                cwd: runner_core::protocol::project::ProjectCwdUpdate,
+            },
         }
+        let submission = match &editor.mode {
+            ProjectEditorMode::Create => EditorSubmission::Create { name, cwd },
+            ProjectEditorMode::Edit {
+                project_id,
+                original_name,
+                original_cwd,
+            } => {
+                let name_patch = (name != original_name.trim()).then_some(name);
+                let cwd_patch = if !cwd_dirty || cwd == *original_cwd {
+                    runner_core::protocol::project::ProjectCwdUpdate::Keep
+                } else if let Some(path) = cwd {
+                    runner_core::protocol::project::ProjectCwdUpdate::Set(path)
+                } else {
+                    runner_core::protocol::project::ProjectCwdUpdate::Clear
+                };
+                if name_patch.is_none()
+                    && cwd_patch == runner_core::protocol::project::ProjectCwdUpdate::Keep
+                {
+                    self.cancel_project_editor(refocus_terminal, window, cx);
+                    return;
+                }
+                EditorSubmission::Update {
+                    project_id: project_id.clone(),
+                    name: name_patch,
+                    cwd: cwd_patch,
+                }
+            }
+        };
 
-        let mode = editor.mode.clone();
         let client = self.front_page.clone();
         if client.is_remote() {
             let name_entity = editor.name.clone();
@@ -530,11 +694,15 @@ impl Sidebar {
             self.project_editor.as_mut().unwrap().pending = true;
             self.project_editor.as_mut().unwrap().error = None;
             let work = cx.background_spawn(async move {
-                match mode {
-                    ProjectEditorMode::Create => client.create_project(name, cwd).map(Some),
-                    ProjectEditorMode::Edit { project_id, .. } => {
-                        client.update_project(project_id, name, cwd).map(|()| None)
+                match submission {
+                    EditorSubmission::Create { name, cwd } => {
+                        client.create_project(name, cwd).map(Some)
                     }
+                    EditorSubmission::Update {
+                        project_id,
+                        name,
+                        cwd,
+                    } => client.update_project(project_id, name, cwd).map(|()| None),
                 }
             });
             cx.spawn_in(window, async move |weak, cx| {
@@ -580,11 +748,13 @@ impl Sidebar {
             return;
         }
 
-        let result = match mode {
-            ProjectEditorMode::Create => client.create_project(name, cwd).map(Some),
-            ProjectEditorMode::Edit { project_id, .. } => {
-                client.update_project(project_id, name, cwd).map(|()| None)
-            }
+        let result = match submission {
+            EditorSubmission::Create { name, cwd } => client.create_project(name, cwd).map(Some),
+            EditorSubmission::Update {
+                project_id,
+                name,
+                cwd,
+            } => client.update_project(project_id, name, cwd).map(|()| None),
         };
         match result {
             Ok(created_id) => {
@@ -736,21 +906,14 @@ impl Sidebar {
         .absolute()
         .inset_0();
 
-        let dir_row: AnyElement = match &editor.cwd {
-            None => div()
+        let dir_row: AnyElement = if !editor.cwd_known && editor.resolving_cwd {
+            div()
                 .relative()
                 .w_full()
                 .min_w(px(0.))
                 .child(measure_bounds)
                 .child(
                     div()
-                        .id("sidebar-project-editor-browse")
-                        .when(cfg!(test), |el| {
-                            el.debug_selector(|| "SIDEBAR_PROJECT_EDITOR_BROWSE".into())
-                        })
-                        .track_focus(&editor.browse_focus)
-                        .tab_index(0)
-                        .tab_stop(can_browse && !pending)
                         .w_full()
                         .min_w(px(0.))
                         .px(rems(6. / 16.))
@@ -760,18 +923,9 @@ impl Sidebar {
                         .border_1()
                         .border_dashed()
                         .border_color(theme::sidebar_selected_border())
-                        .focus_visible(|style| style.border_color(theme::accent()))
                         .flex()
                         .items_center()
                         .gap(rems(5. / 16.))
-                        .group("project-browse-row")
-                        .when(can_browse && !pending, |row| {
-                            row.cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.browse_project_editor_dir(window, cx);
-                                }))
-                        })
                         .child(
                             svg()
                                 .path("folder-open.svg")
@@ -786,36 +940,26 @@ impl Sidebar {
                                 .truncate()
                                 .text_size(theme::text_meta())
                                 .text_color(theme::muted())
-                                .child(if requires_path {
-                                    crate::i18n::text("projects.directory_required")
-                                } else {
-                                    crate::i18n::text("projects.directory_optional")
-                                }),
-                        )
-                        .when(can_browse, |row| {
-                            row.child(
-                                div()
-                                    .flex_none()
-                                    .text_size(theme::text_meta())
-                                    .text_color(theme::muted())
-                                    .group_hover("project-browse-row", |el| {
-                                        el.text_color(theme::text())
-                                    })
-                                    .child(crate::i18n::text("projects.browse")),
-                            )
-                        }),
+                                .child(crate::i18n::text("ui.loading")),
+                        ),
                 )
-                .into_any_element(),
-            Some(path) => {
-                let compact = compact_project_path(path, home.as_deref());
-                let full_path = path.clone();
-                div()
+                .into_any_element()
+        } else {
+            match &editor.cwd {
+                None => div()
                     .relative()
                     .w_full()
                     .min_w(px(0.))
                     .child(measure_bounds)
                     .child(
                         div()
+                            .id("sidebar-project-editor-browse")
+                            .when(cfg!(test), |el| {
+                                el.debug_selector(|| "SIDEBAR_PROJECT_EDITOR_BROWSE".into())
+                            })
+                            .track_focus(&editor.browse_focus)
+                            .tab_index(0)
+                            .tab_stop(can_browse && !pending)
                             .w_full()
                             .min_w(px(0.))
                             .px(rems(6. / 16.))
@@ -823,103 +967,224 @@ impl Sidebar {
                             .rounded(rems(4. / 16.))
                             .bg(theme::panel())
                             .border_1()
-                            .border_color(theme::border())
+                            .border_dashed()
+                            .border_color(theme::sidebar_selected_border())
+                            .focus_visible(|style| style.border_color(theme::accent()))
                             .flex()
                             .items_center()
                             .gap(rems(5. / 16.))
+                            .group("project-browse-row")
+                            .when(can_browse && !pending, |row| {
+                                row.cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.browse_project_editor_dir(window, cx);
+                                    }))
+                            })
                             .child(
-                                div()
-                                    .id("sidebar-project-editor-browse")
-                                    .when(cfg!(test), |el| {
-                                        el.debug_selector(|| "SIDEBAR_PROJECT_EDITOR_BROWSE".into())
-                                    })
-                                    .track_focus(&editor.browse_focus)
-                                    .tab_index(0)
-                                    .tab_stop(can_browse && !pending)
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .rounded(rems(3. / 16.))
-                                    .focus_visible(|style| {
-                                        style.bg(theme::with_alpha(theme::accent(), 0.12))
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .gap(rems(5. / 16.))
-                                    .when(can_browse && !pending, |row| {
-                                        row.cursor_pointer()
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation();
-                                            })
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.browse_project_editor_dir(window, cx);
-                                            }))
-                                    })
-                                    .tooltip(move |_, cx| tooltip_view(full_path.clone(), cx))
-                                    .child(
-                                        svg()
-                                            .path("folder-open.svg")
-                                            .size(rems(10. / 16.))
-                                            .flex_none()
-                                            .text_color(theme::muted()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .truncate()
-                                            .font_family(theme::UI_MONOSPACE_FONT)
-                                            .text_size(theme::text_meta())
-                                            .text_color(theme::text())
-                                            .child(compact),
-                                    ),
+                                svg()
+                                    .path("folder-open.svg")
+                                    .size(rems(10. / 16.))
+                                    .flex_none()
+                                    .text_color(theme::muted()),
                             )
                             .child(
                                 div()
-                                    .id("sidebar-project-editor-clear")
-                                    .when(cfg!(test), |el| {
-                                        el.debug_selector(|| "SIDEBAR_PROJECT_EDITOR_CLEAR".into())
-                                    })
-                                    .track_focus(&editor.clear_focus)
-                                    .tab_index(0)
-                                    .tab_stop(!pending)
-                                    .flex_none()
-                                    .size(rems(1.))
-                                    .rounded(rems(3. / 16.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(theme::text_meta())
                                     .text_color(theme::muted())
-                                    .focus_visible(|style| {
-                                        style.bg(theme::with_alpha(theme::accent(), 0.16))
-                                    })
-                                    .when(!pending, |btn| {
-                                        btn.cursor_pointer()
-                                            .hover(|el| el.text_color(theme::text()))
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation();
-                                            })
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.clear_project_editor_dir(window, cx);
-                                            }))
-                                    })
-                                    .tooltip(move |_, cx| {
-                                        tooltip_view(
-                                            crate::i18n::text("projects.clear_directory"),
-                                            cx,
-                                        )
-                                    })
-                                    .child(svg().path("close.svg").size(rems(10. / 16.))),
-                            ),
+                                    .child(if requires_path {
+                                        crate::i18n::text("projects.directory_required")
+                                    } else {
+                                        crate::i18n::text("projects.directory_optional")
+                                    }),
+                            )
+                            .when(can_browse, |row| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(theme::text_meta())
+                                        .text_color(theme::muted())
+                                        .group_hover("project-browse-row", |el| {
+                                            el.text_color(theme::text())
+                                        })
+                                        .child(crate::i18n::text("projects.browse")),
+                                )
+                            }),
                     )
-                    .into_any_element()
+                    .into_any_element(),
+                Some(path) => {
+                    let zoom = self.settings(cx).app_zoom.max(0.5);
+                    let row_width = editor
+                        .browse_bounds
+                        .get()
+                        .map(|bounds| f32::from(bounds.size.width))
+                        .filter(|width| *width > 0.)
+                        .unwrap_or_else(|| (self.settings(cx).sidebar_width - 36.) * zoom);
+                    let max_chars = ((row_width - 54. * zoom).max(60. * zoom) / (6.6 * zoom))
+                        .floor()
+                        .max(8.) as usize;
+                    let compact = compact_project_path_for_budget(path, home.as_deref(), max_chars);
+                    let full_path = path.clone();
+                    div()
+                        .relative()
+                        .w_full()
+                        .min_w(px(0.))
+                        .child(measure_bounds)
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w(px(0.))
+                                .px(rems(6. / 16.))
+                                .py(rems(4. / 16.))
+                                .rounded(rems(4. / 16.))
+                                .bg(theme::panel())
+                                .border_1()
+                                .border_color(theme::border())
+                                .flex()
+                                .items_center()
+                                .gap(rems(5. / 16.))
+                                .child(
+                                    div()
+                                        .id("sidebar-project-editor-browse")
+                                        .when(cfg!(test), |el| {
+                                            el.debug_selector(|| {
+                                                "SIDEBAR_PROJECT_EDITOR_BROWSE".into()
+                                            })
+                                        })
+                                        .track_focus(&editor.browse_focus)
+                                        .tab_index(0)
+                                        .tab_stop(can_browse && !pending)
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .rounded(rems(3. / 16.))
+                                        .focus_visible(|style| {
+                                            style.bg(theme::with_alpha(theme::accent(), 0.12))
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap(rems(5. / 16.))
+                                        .when(can_browse && !pending, |row| {
+                                            row.cursor_pointer()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.browse_project_editor_dir(window, cx);
+                                                }))
+                                        })
+                                        .tooltip(move |_, cx| tooltip_view(full_path.clone(), cx))
+                                        .child(
+                                            svg()
+                                                .path("folder-open.svg")
+                                                .size(rems(10. / 16.))
+                                                .flex_none()
+                                                .text_color(theme::muted()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .truncate()
+                                                .font_family(theme::UI_MONOSPACE_FONT)
+                                                .text_size(theme::text_meta())
+                                                .text_color(theme::text())
+                                                .child(compact),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("sidebar-project-editor-clear")
+                                        .when(cfg!(test), |el| {
+                                            el.debug_selector(|| {
+                                                "SIDEBAR_PROJECT_EDITOR_CLEAR".into()
+                                            })
+                                        })
+                                        .track_focus(&editor.clear_focus)
+                                        .tab_index(0)
+                                        .tab_stop(!pending)
+                                        .flex_none()
+                                        .size(rems(1.))
+                                        .rounded(rems(3. / 16.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_color(theme::muted())
+                                        .focus_visible(|style| {
+                                            style.bg(theme::with_alpha(theme::accent(), 0.16))
+                                        })
+                                        .when(!pending, |btn| {
+                                            btn.cursor_pointer()
+                                                .hover(|el| el.text_color(theme::text()))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.clear_project_editor_dir(window, cx);
+                                                }))
+                                        })
+                                        .tooltip(move |_, cx| {
+                                            tooltip_view(
+                                                crate::i18n::text("projects.clear_directory"),
+                                                cx,
+                                            )
+                                        })
+                                        .child(svg().path("close.svg").size(rems(10. / 16.))),
+                                ),
+                        )
+                        .into_any_element()
+                }
             }
         };
+
+        let scroll_handle = self.scroll.clone();
+        let needs_reveal = editor.needs_reveal.clone();
+        let reveal_sidebar = cx.weak_entity();
+        let reveal_probe = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                if !needs_reveal.get() {
+                    return;
+                }
+                let viewport = scroll_handle.bounds();
+                if viewport.size.height <= px(0.) || bounds.size.height <= px(0.) {
+                    return;
+                }
+                needs_reveal.set(false);
+                let margin = px(8.);
+                let mut offset = scroll_handle.offset();
+                let mut moved = false;
+                if bounds.bottom() > viewport.bottom() - margin {
+                    offset.y -= bounds.bottom() - (viewport.bottom() - margin);
+                    moved = true;
+                } else if bounds.top() < viewport.top() + margin {
+                    offset.y += (viewport.top() + margin) - bounds.top();
+                    moved = true;
+                }
+                if moved {
+                    let min_y = -scroll_handle.max_offset().y;
+                    offset.y = offset.y.clamp(min_y, px(0.));
+                    scroll_handle.set_offset(offset);
+                    let weak = reveal_sidebar.clone();
+                    window.defer(cx, move |_, cx| {
+                        let _ = weak.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
 
         div()
             .id("sidebar-project-editor")
             .when(cfg!(test), |el| {
                 el.debug_selector(|| "SIDEBAR_PROJECT_EDITOR".into())
             })
+            .relative()
             .track_focus(&editor.container_focus)
             .w_full()
             .min_w(px(0.))
@@ -935,6 +1200,7 @@ impl Sidebar {
             .gap(rems(4. / 16.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_key_down(cx.listener(Self::on_project_editor_key_down))
+            .child(reveal_probe)
             .child(name_row)
             .child(dir_row)
             .children(editor.error.as_ref().map(|error| {

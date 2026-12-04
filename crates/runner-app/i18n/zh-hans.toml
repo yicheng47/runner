@@ -2250,6 +2250,7 @@
 "projects.new_project" = "新建项目"
 "projects.delete_title" = "删除“{project}”？"
 "projects.delete_body" = "此项目包含 {items}。移除项目会将其移至「最近」且不会停止运行中的会话，你也可以归档其中的全部对话和任务。磁盘上的目录和文件不会被修改。"
+"projects.delete_body_unknown" = "移除项目会将其中的标签页和任务移至「最近」且不会停止运行中的会话，你也可以归档其中的全部对话和任务。磁盘上的目录和文件不会被修改。"
 "projects.count_tabs.one" = "{count} 个标签页"
 "projects.count_tabs.other" = "{count} 个标签页"
 "projects.count_missions.one" = "{count} 个任务"

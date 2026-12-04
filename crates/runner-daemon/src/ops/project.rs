@@ -231,13 +231,13 @@ pub fn project_create(state: &AppCore, name: String, cwd: Option<String>) -> Res
 pub fn project_update(
     state: &AppCore,
     id: String,
-    name: String,
-    cwd: Option<String>,
+    name: Option<String>,
+    cwd: runner_core::protocol::project::ProjectCwdUpdate,
 ) -> Result<ProjectRow> {
     let conn = state.db.get()?;
-    let name = clean_value(name, "name")?;
-    let cwd = runner_core::protocol::project::normalize_optional_cwd(cwd);
-    if repo::project::update(&conn, &id, &name, cwd.as_deref())? == 0 {
+    let name = name.map(|value| clean_value(value, "name")).transpose()?;
+    let cwd = cwd.normalize();
+    if repo::project::update(&conn, &id, name.as_deref(), &cwd)? == 0 {
         return Err(Error::msg(format!("project not found: {id}")));
     }
     let row = repo::project::get(&conn, &id)?.ok_or_else(|| Error::msg("project disappeared"))?;
@@ -340,21 +340,18 @@ pub(crate) async fn project_delete_impl(state: &AppCore, id: &str) -> Result<Pro
     })
 }
 
-pub async fn project_delete(
-    state: &AppCore,
-    id: String,
-    keep_members: bool,
-) -> Result<ProjectDeleteOutcome> {
-    if keep_members {
-        let outcome = project_delete_keep_members_impl(state, &id)?;
-        emit_changed(state);
-        state.events.emit("mission/changed", &serde_json::json!({}));
-        state.events.emit("session/updated", &serde_json::json!({}));
-        state
-            .events
-            .emit("chat/layout-changed", &serde_json::json!({}));
-        return Ok(outcome);
-    }
+pub fn project_delete_keep_members(state: &AppCore, id: String) -> Result<ProjectDeleteOutcome> {
+    let outcome = project_delete_keep_members_impl(state, &id)?;
+    emit_changed(state);
+    state.events.emit("mission/changed", &serde_json::json!({}));
+    state.events.emit("session/updated", &serde_json::json!({}));
+    state
+        .events
+        .emit("chat/layout-changed", &serde_json::json!({}));
+    Ok(outcome)
+}
+
+pub async fn project_delete(state: &AppCore, id: String) -> Result<ProjectDeleteOutcome> {
     let result = project_delete_impl(state, &id).await;
     // Mission archives commit one by one BEFORE the final transaction,
     // so even a failed delete may have durably archived children —
@@ -387,10 +384,23 @@ pub fn project_create_checked(
 pub fn project_update_checked(
     state: &AppCore,
     id: String,
-    name: String,
-    cwd: Option<String>,
+    name: Option<String>,
+    cwd: runner_core::protocol::project::ProjectCwdUpdate,
 ) -> Result<ProjectRow> {
-    let cwd = validate_optional_cwd(state, cwd)?;
+    let cwd = match cwd.normalize() {
+        runner_core::protocol::project::ProjectCwdUpdate::Keep => {
+            runner_core::protocol::project::ProjectCwdUpdate::Keep
+        }
+        runner_core::protocol::project::ProjectCwdUpdate::Clear => {
+            runner_core::protocol::project::ProjectCwdUpdate::Clear
+        }
+        runner_core::protocol::project::ProjectCwdUpdate::Set(path) => {
+            match validate_optional_cwd(state, Some(path))? {
+                Some(valid) => runner_core::protocol::project::ProjectCwdUpdate::Set(valid),
+                None => runner_core::protocol::project::ProjectCwdUpdate::Clear,
+            }
+        }
+    };
     project_update(state, id, name, cwd)
 }
 
@@ -398,16 +408,15 @@ pub async fn project_delete_checked(
     state: &AppCore,
     id: String,
     force: bool,
-    keep_members: bool,
 ) -> Result<ProjectDeleteOutcome> {
-    if !keep_members && !force {
+    if !force {
         let conn = state.db.get()?;
         let live = live_members(&conn, &id)?;
         if !live.session_ids.is_empty() || !live.mission_ids.is_empty() {
             return Err(Error::msg("project has running members"));
         }
     }
-    project_delete(state, id, keep_members).await
+    project_delete(state, id).await
 }
 
 #[cfg(test)]
@@ -805,17 +814,21 @@ mod client_tests {
 
     #[tokio::test]
     async fn project_update_checked_updates_name_and_optional_directory() {
+        use runner_core::protocol::project::ProjectCwdUpdate;
+
         let handler = test_core();
         let dir_a = tempfile::tempdir().unwrap();
         let dir_b = tempfile::tempdir().unwrap();
+        let dir_a_path = dir_a.path().to_string_lossy().into_owned();
+        let dir_b_path = dir_b.path().to_string_lossy().into_owned();
         let created = project::project_create_checked(&handler, "Research".into(), None).unwrap();
         assert_eq!(created.cwd, None);
 
         let err = project::project_update_checked(
             &handler,
             created.id.clone(),
-            "Research".into(),
-            Some("relative/path".into()),
+            Some("Research".into()),
+            ProjectCwdUpdate::Set("relative/path".into()),
         )
         .unwrap_err();
         assert_eq!(
@@ -827,41 +840,55 @@ mod client_tests {
         let bound = project::project_update_checked(
             &handler,
             created.id.clone(),
-            "  Research A ".into(),
-            Some(dir_a.path().to_string_lossy().into_owned()),
+            Some("  Research A ".into()),
+            ProjectCwdUpdate::Set(dir_a_path.clone()),
         )
         .unwrap();
         assert_eq!(bound.name, "Research A");
-        assert_eq!(
-            bound.cwd.as_deref(),
-            Some(dir_a.path().to_string_lossy().as_ref())
-        );
+        assert_eq!(bound.cwd.as_deref(), Some(dir_a_path.as_str()));
         assert_eq!(events.try_recv().unwrap().name, "project/changed");
 
-        let changed = project::project_update_checked(
+        // Name-only update does not re-validate an unavailable/unplugged original directory.
+        drop(dir_a);
+        assert!(!std::path::Path::new(&dir_a_path).exists());
+        let renamed_unplugged = project::project_update_checked(
             &handler,
             created.id.clone(),
-            "Research B".into(),
-            Some(dir_b.path().to_string_lossy().into_owned()),
+            Some("Research Unplugged".into()),
+            ProjectCwdUpdate::Keep,
         )
         .unwrap();
-        assert_eq!(changed.name, "Research B");
-        assert_eq!(
-            changed.cwd.as_deref(),
-            Some(dir_b.path().to_string_lossy().as_ref())
-        );
+        assert_eq!(renamed_unplugged.name, "Research Unplugged");
+        assert_eq!(renamed_unplugged.cwd.as_deref(), Some(dir_a_path.as_str()));
+
+        // Path-only update preserves the updated name without clobbering it.
+        let path_only = project::project_update_checked(
+            &handler,
+            created.id.clone(),
+            None,
+            ProjectCwdUpdate::Set(dir_b_path.clone()),
+        )
+        .unwrap();
+        assert_eq!(path_only.name, "Research Unplugged");
+        assert_eq!(path_only.cwd.as_deref(), Some(dir_b_path.as_str()));
 
         let cleared = project::project_update_checked(
             &handler,
             created.id.clone(),
-            "Research B".into(),
             None,
+            ProjectCwdUpdate::Clear,
         )
         .unwrap();
+        assert_eq!(cleared.name, "Research Unplugged");
         assert_eq!(cleared.cwd, None);
 
-        let missing = project::project_update_checked(&handler, "missing".into(), "X".into(), None)
-            .unwrap_err();
+        let missing = project::project_update_checked(
+            &handler,
+            "missing".into(),
+            Some("X".into()),
+            ProjectCwdUpdate::Keep,
+        )
+        .unwrap_err();
         assert_eq!(missing.to_string(), "project not found: missing");
     }
 
@@ -892,7 +919,7 @@ mod client_tests {
             let handler = test_core();
             let project = seed_members(&handler, session_status, mission_status);
             let mut events = handler.events.subscribe();
-            let error = project::project_delete_checked(&handler, project.id.clone(), false, false)
+            let error = project::project_delete_checked(&handler, project.id.clone(), false)
                 .await
                 .unwrap_err();
 
@@ -974,9 +1001,7 @@ mod client_tests {
         };
 
         let mut events = handler.events.subscribe();
-        let outcome = project::project_delete_checked(&handler, project.id.clone(), false, true)
-            .await
-            .unwrap();
+        let outcome = project::project_delete_keep_members(&handler, project.id.clone()).unwrap();
         assert!(outcome.archived_session_ids.is_empty());
         assert!(outcome.archived_mission_ids.is_empty());
 
@@ -1033,7 +1058,7 @@ mod client_tests {
         let project = seed_members(&handler, "stopped", "aborted");
         let mut events = handler.events.subscribe();
         let outcome = result_json(
-            project::project_delete_checked(&handler, project.id.clone(), false, false)
+            project::project_delete_checked(&handler, project.id.clone(), false)
                 .await
                 .unwrap(),
         );
@@ -1070,7 +1095,7 @@ mod client_tests {
     async fn project_delete_force_bypasses_guard_and_reaches_running_row_check() {
         let handler = test_core();
         let project = seed_members(&handler, "running", "aborted");
-        let error = project::project_delete_checked(&handler, project.id.clone(), true, false)
+        let error = project::project_delete_checked(&handler, project.id.clone(), true)
             .await
             .unwrap_err();
         assert!(
@@ -1086,14 +1111,15 @@ mod client_tests {
     #[tokio::test]
     async fn project_delete_rejects_unknown_id_with_or_without_force() {
         let handler = test_core();
-        for (force, keep_members) in [(false, false), (true, false), (false, true)] {
-            let error =
-                project::project_delete_checked(&handler, "missing".into(), force, keep_members)
-                    .await
-                    .unwrap_err();
+        for force in [false, true] {
+            let error = project::project_delete_checked(&handler, "missing".into(), force)
+                .await
+                .unwrap_err();
 
             assert_eq!(error.to_string(), "project not found: missing");
         }
+        let error = project::project_delete_keep_members(&handler, "missing".into()).unwrap_err();
+        assert_eq!(error.to_string(), "project not found: missing");
     }
 
     #[test]

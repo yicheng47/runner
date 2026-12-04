@@ -2250,6 +2250,7 @@
 "projects.new_project" = "New project"
 "projects.delete_title" = "Delete \"{project}\"?"
 "projects.delete_body" = "This project has {items}. Removing it moves them to Recents without stopping anything — or archive every chat and mission inside it. Directories on disk are never touched."
+"projects.delete_body_unknown" = "Removing this project moves any tabs and missions inside it to Recents without stopping anything — or archive every chat and mission inside it. Directories on disk are never touched."
 "projects.count_tabs.one" = "{count} tab"
 "projects.count_tabs.other" = "{count} tabs"
 "projects.count_missions.one" = "{count} mission"

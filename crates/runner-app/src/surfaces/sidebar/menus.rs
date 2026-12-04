@@ -303,6 +303,16 @@ impl Sidebar {
         self.open_sidebar_menu(origin, entries, window, cx);
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_delete_project_menu_action(
+        &mut self,
+        project_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_sidebar_menu_action(SidebarMenuAction::DeleteProject(project_id), window, cx);
+    }
+
     pub(super) fn handle_sidebar_menu_action(
         &mut self,
         action: SidebarMenuAction,
@@ -315,14 +325,14 @@ impl Sidebar {
         if self.front_page.is_remote() {
             match &action {
                 SidebarMenuAction::DeleteProject(id) => {
-                    let (tabs, missions) = self.project_member_counts(id, cx);
+                    let counts = self.project_member_counts(id, cx);
                     if let Some(shell) = self.shell.upgrade() {
                         let id = id.clone();
                         shell.update(cx, |root, cx| {
-                            if tabs == 0 && missions == 0 {
+                            if counts == Some((0, 0)) {
                                 root.delete_empty_project(id, cx);
                             } else {
-                                root.remote_client.open_delete_project(id, cx);
+                                root.remote_client.open_delete_project(id, window, cx);
                             }
                         });
                     }
@@ -569,14 +579,13 @@ impl Sidebar {
             }
             SidebarMenuAction::StopMission(_) | SidebarMenuAction::ResumeMission(_) => {}
             SidebarMenuAction::DeleteProject(project_id) => {
-                let (tabs, missions) = self.project_member_counts(&project_id, cx);
+                let counts = self.project_member_counts(&project_id, cx);
                 if let Some(shell) = self.shell.upgrade() {
                     shell.update(cx, |shell, shell_cx| {
-                        if tabs == 0 && missions == 0 {
+                        if counts == Some((0, 0)) {
                             shell.delete_empty_project(project_id, shell_cx);
                         } else {
-                            shell.project_delete_confirm = Some(project_id);
-                            shell_cx.notify();
+                            shell.open_delete_project_confirm(project_id, window, shell_cx);
                         }
                     });
                 }
@@ -746,7 +755,7 @@ pub(super) fn project_menu_entries(
     let mut entries = Vec::new();
     let has_path = project.cwd.is_some();
     if let Some(cwd) = project.cwd.as_deref() {
-        let compact = super::project_editor::compact_project_path(cwd, home);
+        let compact = super::project_editor::compact_project_path_for_budget(cwd, home, 24);
         entries.push((
             UiMenuItem::new(compact)
                 .icon("folder-open.svg")

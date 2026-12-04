@@ -194,6 +194,32 @@ impl SidebarVisibilityTransition {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct ProjectDeleteConfirm {
+    pub(crate) project_id: String,
+    pub(crate) focus: FocusHandle,
+    pub(crate) return_focus: Option<FocusHandle>,
+}
+
+impl ProjectDeleteConfirm {
+    pub(crate) fn new(project_id: String, window: &mut Window, cx: &mut App) -> Self {
+        let return_focus = window.focused(cx);
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        Self {
+            project_id,
+            focus,
+            return_focus,
+        }
+    }
+
+    pub(crate) fn restore_focus(self, window: &mut Window, cx: &mut App) {
+        if let Some(focus) = self.return_focus {
+            focus.focus(window, cx);
+        }
+    }
+}
+
 pub(crate) struct NativeRoot {
     pub(crate) composition: Entity<surfaces::render_cache::ShellComposition>,
     pub(crate) remote_client: surfaces::remote_client::RemoteClient,
@@ -216,7 +242,7 @@ pub(crate) struct NativeRoot {
     pub(crate) template_import_generation: u64,
     #[cfg(test)]
     pub(crate) template_import_in_flight: usize,
-    pub(crate) project_delete_confirm: Option<String>,
+    pub(crate) project_delete_confirm: Option<ProjectDeleteConfirm>,
     pub(crate) project_delete_busy: bool,
     pub(crate) project_delete_keep_members: bool,
     pub(crate) chat_lifecycle: surfaces::chat::ChatLifecycleState,

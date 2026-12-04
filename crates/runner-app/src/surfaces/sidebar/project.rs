@@ -44,6 +44,18 @@ impl NativeRoot {
         cx.notify();
     }
 
+    pub(crate) fn open_delete_project_confirm(
+        &mut self,
+        project_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.project_delete_confirm = Some(crate::surfaces::root::ProjectDeleteConfirm::new(
+            project_id, window, cx,
+        ));
+        cx.notify();
+    }
+
     pub(crate) fn delete_empty_project(&mut self, project_id: String, cx: &mut Context<Self>) {
         let client = self.front_page_client(cx);
         if !client.supports(&["deleteProject"]) {
@@ -115,7 +127,11 @@ impl NativeRoot {
             };
             (prepared.0, force)
         } else {
-            let Some(project) = self.project_delete_confirm.clone() else {
+            let Some(project) = self
+                .project_delete_confirm
+                .as_ref()
+                .map(|confirm| confirm.project_id.clone())
+            else {
                 return;
             };
             if self.project_delete_busy {
@@ -123,6 +139,7 @@ impl NativeRoot {
             }
             (project, !keep_members)
         };
+        let mut left_active_chat = false;
         if !remote_target {
             if !keep_members {
                 let deleting_active_chat = self
@@ -139,6 +156,7 @@ impl NativeRoot {
                     .as_deref()
                     == Some(project_id.as_str());
                 if deleting_active_chat {
+                    left_active_chat = true;
                     self.set_route(AppRoute::Launcher, cx);
                     window.focus(&self.root_focus, cx);
                 }
@@ -153,12 +171,12 @@ impl NativeRoot {
         let operation = move || client.delete_project(project_id, force, keep_members);
         if remote_target {
             let work = cx.background_spawn(async move { operation() });
-            cx.spawn(async move |weak, cx| {
+            cx.spawn_in(window, async move |weak, cx| {
                 let result = work.await;
-                let _ = weak.update(cx, |root, cx| {
+                let _ = weak.update_in(cx, |root, window, cx| {
                     let succeeded = result.is_ok();
                     root.remote_client
-                        .complete_delete_project(&guard, epoch, &id, result, cx);
+                        .complete_delete_project(&guard, epoch, &id, result, window, cx);
                     if succeeded {
                         root.remote_client.refresh_remote_catalog(cx);
                     }
@@ -167,15 +185,19 @@ impl NativeRoot {
             .detach();
             cx.notify();
         } else {
-            cx.spawn(async move |weak, cx| {
+            cx.spawn_in(window, async move |weak, cx| {
                 let result = operation();
-                let _ = weak.update(cx, |this, cx| {
+                let _ = weak.update_in(cx, |this, window, cx| {
                     this.project_delete_busy = false;
                     this.project_delete_keep_members = false;
                     if let Err(error) = result {
                         this.error = Some(error.to_string().into());
                     } else {
-                        this.project_delete_confirm = None;
+                        if let Some(confirm) = this.project_delete_confirm.take() {
+                            if !left_active_chat {
+                                confirm.restore_focus(window, cx);
+                            }
+                        }
                         this.sidebar.update(cx, |sidebar, sidebar_cx| {
                             if sidebar.active_project_id.as_deref()
                                 == Some(deleting_project_id.as_str())
@@ -208,42 +230,46 @@ impl NativeRoot {
         let deletion = if self.remote_client.is_active() {
             self.remote_client.project_deletion(cx)
         } else {
-            self.project_delete_confirm.as_ref().and_then(|id| {
+            self.project_delete_confirm.as_ref().and_then(|confirm| {
                 self.app_store
                     .read(cx)
                     .projects
                     .iter()
-                    .find(|project| &project.id == id)
+                    .find(|project| project.id == confirm.project_id)
                     .map(|project| {
                         (
                             project.id.clone(),
                             project.name.clone(),
+                            confirm.focus.clone(),
                             self.project_delete_busy,
                             self.project_delete_keep_members,
                         )
                     })
             })
         };
-        if let Some((project_id, project_name, busy, busy_keep)) = deletion {
+        if let Some((project_id, project_name, dialog_focus, busy, busy_keep)) = deletion {
             let client = self.front_page_client(cx);
             let supports_keep = !client.is_remote() || client.supports(&["keepProjectMembers"]);
             let cancel_root = cx.entity();
-            let cancel_handler: runner_app::ui::PressHandler = Rc::new(move |_, cx| {
+            let cancel_handler: runner_app::ui::PressHandler = Rc::new(move |window, cx| {
                 cancel_root.update(cx, |this, cx| {
                     if this.remote_client.is_active() {
-                        this.remote_client.cancel_delete_project(cx);
+                        this.remote_client.cancel_delete_project(window, cx);
                     } else if !this.project_delete_busy {
-                        this.project_delete_confirm = None;
+                        if let Some(confirm) = this.project_delete_confirm.take() {
+                            confirm.restore_focus(window, cx);
+                        }
                         cx.notify();
                     }
                 });
             });
             if supports_keep {
-                let (tabs, missions) =
-                    sidebar
-                        .read(cx)
-                        .project_member_counts_for_tabs(&project_id, &self.tabs, cx);
-                let base_body = project_delete_body(tabs.max(usize::from(missions == 0)), missions);
+                let base_body = match sidebar.read(cx).project_member_counts(&project_id, cx) {
+                    Some((tabs, missions)) if tabs + missions > 0 => {
+                        project_delete_body(tabs, missions)
+                    }
+                    _ => crate::i18n::text("projects.delete_body_unknown").to_owned(),
+                };
                 let body = self
                     .remote_client
                     .project_deletion_error()
@@ -265,6 +291,7 @@ impl NativeRoot {
                         }),
                         cancel_handler,
                     )
+                    .focus_handle(dialog_focus)
                     .icon("trash.svg")
                     .icon_color(theme::muted())
                     .variant(ButtonVariant::Primary)
@@ -306,6 +333,7 @@ impl NativeRoot {
                         }),
                         cancel_handler,
                     )
+                    .focus_handle(dialog_focus)
                     .into_any_element(),
                 );
             }

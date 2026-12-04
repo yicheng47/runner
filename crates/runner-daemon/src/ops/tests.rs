@@ -141,7 +141,6 @@ fn every_delete_leaves_foreign_key_check_empty_on_a_real_database() {
         .block_on(crate::ops::project::project_delete(
             &core,
             project.id.clone(),
-            false,
         ));
     check("project", project_deleted.map(|_| ()));
     check("crew", crate::ops::crew::crew_delete(&core, "c-doomed"));

@@ -903,7 +903,12 @@ impl DaemonCore {
                 path,
                 ..
             } => {
-                let row = ops::project::project_update_checked(core, project, name, path).map_err(
+                let cwd = match path {
+                    None => runner_core::protocol::project::ProjectCwdUpdate::Keep,
+                    Some(None) => runner_core::protocol::project::ProjectCwdUpdate::Clear,
+                    Some(Some(path)) => runner_core::protocol::project::ProjectCwdUpdate::Set(path),
+                };
+                let row = ops::project::project_update_checked(core, project, name, cwd).map_err(
                     |error| {
                         if error.to_string().starts_with("project not found:") {
                             Failure(ErrorCode::NotFound, "Project not found.", None)
@@ -920,12 +925,13 @@ impl DaemonCore {
                 keep_members,
                 ..
             } => {
-                let result = crate::daemon::block_on(ops::project::project_delete_checked(
-                    core,
-                    project,
-                    force,
-                    keep_members,
-                ))
+                let result = if keep_members {
+                    ops::project::project_delete_keep_members(core, project)
+                } else {
+                    crate::daemon::block_on(ops::project::project_delete_checked(
+                        core, project, force,
+                    ))
+                }
                 .map_err(|error| {
                     if error.to_string() == "project has running members" {
                         Failure(
@@ -2137,13 +2143,13 @@ mod tests {
         assert_eq!(entry.name, "Research");
         assert_eq!(entry.path, None);
 
-        // Bind a directory via UpdateProject, then switch, then clear.
+        // Bind a directory via UpdateProject, rename without touching path, then switch, then clear.
         daemon
             .action(ActionRequest::UpdateProject {
                 id: 2,
                 project: project_id.clone(),
-                name: "Research A".into(),
-                path: Some(dir_a.to_string_lossy().into_owned()),
+                name: Some("Research A".into()),
+                path: Some(Some(dir_a.to_string_lossy().into_owned())),
             })
             .unwrap();
         let cat = catalog(&core).unwrap();
@@ -2154,20 +2160,46 @@ mod tests {
             Some(dir_a.to_string_lossy().as_ref())
         );
 
+        // Name-only update with omitted path preserves the existing bound directory.
+        daemon
+            .action(ActionRequest::UpdateProject {
+                id: 20,
+                project: project_id.clone(),
+                name: Some("Research Renamed".into()),
+                path: None,
+            })
+            .unwrap();
+        let cat = catalog(&core).unwrap();
+        let entry = cat.projects.iter().find(|p| p.id == project_id).unwrap();
+        assert_eq!(entry.name, "Research Renamed");
+        assert_eq!(
+            entry.path.as_deref(),
+            Some(dir_a.to_string_lossy().as_ref())
+        );
+
+        // Path-only update with omitted name preserves the current name.
         daemon
             .action(ActionRequest::UpdateProject {
                 id: 3,
                 project: project_id.clone(),
-                name: "Research B".into(),
-                path: Some(dir_b.to_string_lossy().into_owned()),
+                name: None,
+                path: Some(Some(dir_b.to_string_lossy().into_owned())),
             })
             .unwrap();
+        let cat = catalog(&core).unwrap();
+        let entry = cat.projects.iter().find(|p| p.id == project_id).unwrap();
+        assert_eq!(entry.name, "Research Renamed");
+        assert_eq!(
+            entry.path.as_deref(),
+            Some(dir_b.to_string_lossy().as_ref())
+        );
+
         daemon
             .action(ActionRequest::UpdateProject {
                 id: 4,
                 project: project_id.clone(),
-                name: "Research Clear".into(),
-                path: None,
+                name: Some("Research Clear".into()),
+                path: Some(None),
             })
             .unwrap();
         let cat = catalog(&core).unwrap();

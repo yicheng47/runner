@@ -204,12 +204,14 @@ pub enum ActionRequest {
     UpdateProject {
         id: u64,
         project: String,
-        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
         #[serde(
             default,
-            deserialize_with = "crate::protocol::project::deserialize_optional_cwd"
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::protocol::project::deserialize_patch_optional_cwd"
         )]
-        path: Option<String>,
+        path: Option<Option<String>>,
     },
     DeleteProject {
         id: u64,
@@ -343,9 +345,33 @@ impl ActionRequest {
             "createProject" => {
                 fields!(name: String => "a string", path: Option<String> => "a string or null")
             }
-            "updateProject" => {
-                fields!(project: String => "a string", name: String => "a string", path: Option<String> => "a string or null")
-            }
+            "updateProject" => fields!(project: String => "a string")
+                .or_else(|| {
+                    value
+                        .get("name")
+                        .is_some()
+                        .then(|| {
+                            super::messages::field_problem::<Option<String>>(
+                                value,
+                                "name",
+                                "a string or null",
+                            )
+                        })
+                        .flatten()
+                })
+                .or_else(|| {
+                    value
+                        .get("path")
+                        .is_some()
+                        .then(|| {
+                            super::messages::field_problem::<Option<String>>(
+                                value,
+                                "path",
+                                "a string or null",
+                            )
+                        })
+                        .flatten()
+                }),
             "deleteProject" => fields!(project: String => "a string", force: bool => "a boolean")
                 .or_else(|| {
                     value
@@ -671,6 +697,7 @@ pub struct CatalogProject {
     pub name: String,
     #[serde(
         default,
+        serialize_with = "crate::protocol::project::serialize_optional_cwd_as_string",
         deserialize_with = "crate::protocol::project::deserialize_optional_cwd"
     )]
     pub path: Option<String>,

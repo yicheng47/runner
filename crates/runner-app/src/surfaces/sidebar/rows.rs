@@ -68,41 +68,78 @@ impl Sidebar {
         }
     }
 
-    pub(crate) fn project_member_counts(&self, project_id: &str, cx: &App) -> (usize, usize) {
-        self.project_member_counts_in(project_id, self.resolved_sidebar_rows(cx), cx)
-    }
-
-    pub(crate) fn project_member_counts_for_tabs(
+    /// Authoritative direct child counts `(tabs, missions)` for `project_id`
+    /// from the backing node tree (local) or host overview (remote), without
+    /// depending on hydrated UI rows. Returns `None` whenever emptiness cannot
+    /// be established safely (e.g. missing snapshot or an older archive-only
+    /// remote host without an authoritative sidebar tree).
+    pub(crate) fn project_member_counts(
         &self,
         project_id: &str,
-        tabs: &TabSet,
         cx: &App,
-    ) -> (usize, usize) {
-        self.project_member_counts_in(
-            project_id,
-            self.resolved_sidebar_rows_for_tabs(tabs, cx),
-            cx,
-        )
-    }
-
-    fn project_member_counts_in(
-        &self,
-        project_id: &str,
-        rows: Vec<SidebarRow>,
-        cx: &App,
-    ) -> (usize, usize) {
-        let nodes = self.source_nodes(cx);
+    ) -> Option<(usize, usize)> {
+        if self.front_page.is_remote() {
+            let overview = self.remote_overview(cx)?;
+            if !overview
+                .projects
+                .iter()
+                .any(|project| project.id == project_id)
+            {
+                return None;
+            }
+            if !self.front_page.supports(&["keepProjectMembers"]) && overview.sidebar.is_none() {
+                return None;
+            }
+            let mut tab_ids = std::collections::BTreeSet::new();
+            let mut mission_ids = std::collections::BTreeSet::new();
+            for tab in &overview.tabs {
+                if tab.project.as_deref() == Some(project_id) {
+                    tab_ids.insert(tab.id.as_str());
+                }
+            }
+            for mission in &overview.missions {
+                if mission.project.as_deref() == Some(project_id) {
+                    mission_ids.insert(mission.id.as_str());
+                }
+            }
+            if let Some(sidebar_nodes) = &overview.sidebar {
+                for node in sidebar_nodes {
+                    if node.parent.as_deref() == Some(project_id) {
+                        match node.kind {
+                            runner_core::companion::SidebarNodeKind::Tab => {
+                                tab_ids.insert(node.id.as_str());
+                            }
+                            runner_core::companion::SidebarNodeKind::Mission => {
+                                mission_ids.insert(node.id.as_str());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            return Some((tab_ids.len(), mission_ids.len()));
+        }
+        let store = self.app_store.read(cx);
+        let project_node_id = store
+            .nodes
+            .iter()
+            .find(|node| {
+                node.node_type == NodeType::Project && node.ref_id.as_deref() == Some(project_id)
+            })?
+            .id
+            .as_str();
         let mut tabs = 0usize;
         let mut missions = 0usize;
-        for row in rows {
-            if node_project_id(&nodes, row.node()).as_deref() == Some(project_id) {
-                match row {
-                    SidebarRow::Tab { .. } => tabs += 1,
-                    SidebarRow::Mission { .. } => missions += 1,
+        for node in &store.nodes {
+            if node.parent_id.as_deref() == Some(project_node_id) {
+                match node.node_type {
+                    NodeType::Tab => tabs += 1,
+                    NodeType::Mission => missions += 1,
+                    NodeType::Project => {}
                 }
             }
         }
-        (tabs, missions)
+        Some((tabs, missions))
     }
 
     pub(super) fn open_mission(

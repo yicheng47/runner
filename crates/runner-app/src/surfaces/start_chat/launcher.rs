@@ -101,6 +101,9 @@ pub(crate) struct ChatLauncher {
     page_project: Option<String>,
     cwd: Entity<TextField>,
     changed_directory: bool,
+    /// True when locked `+` on an unbound project seeded (or kept) an explicit
+    /// displayed directory that should take precedence over a role's default.
+    honors_displayed_cwd: bool,
     height: Option<f32>,
     query: Entity<TextField>,
     selected: usize,
@@ -295,6 +298,7 @@ impl ChatLauncher {
         self.initial_project = project.map(str::to_owned);
         self.page_project = project.filter(|_| locked).map(str::to_owned);
         self.project.set_locked(false, cx);
+        let mut honors_displayed_cwd = false;
         if project.is_none() {
             let directory = self.default_directory(cx);
             self.cwd.update(cx, |input, cx| input.reset(directory, cx));
@@ -304,10 +308,15 @@ impl ChatLauncher {
                 .project
                 .choice(project_id)
                 .is_some_and(|choice| choice.path.is_none());
-            if is_unbound && !self.client.is_remote() {
-                let directory = self.unbound_project_seed_directory(project_id, cx);
-                self.cwd.update(cx, |input, cx| input.reset(directory, cx));
-                self.sync_sample_prompt_to_cwd(cx);
+            if is_unbound {
+                if self.client.is_remote() {
+                    honors_displayed_cwd = locked && !self.cwd.read(cx).text().trim().is_empty();
+                } else {
+                    let (directory, from_tab) = self.unbound_project_seed_directory(project_id, cx);
+                    self.cwd.update(cx, |input, cx| input.reset(directory, cx));
+                    self.sync_sample_prompt_to_cwd(cx);
+                    honors_displayed_cwd = locked && from_tab;
+                }
             }
         }
         let project = project.unwrap_or_default();
@@ -316,16 +325,19 @@ impl ChatLauncher {
             .update(cx, |select, cx| select.set_value(project, cx));
         self.choose_project(project, cx);
         self.changed_directory = false;
+        self.honors_displayed_cwd = honors_displayed_cwd;
         self.project.set_locked(self.page_project.is_some(), cx);
         self.redraw_page_row(cx);
     }
 
-    fn unbound_project_seed_directory(&self, project_id: &str, cx: &App) -> String {
+    fn unbound_project_seed_directory(&self, project_id: &str, cx: &App) -> (String, bool) {
         if self.client.is_remote() {
-            return String::new();
+            return (String::new(), false);
         }
-        latest_project_tab_cwd(self.store.read(cx), project_id)
-            .unwrap_or_else(|| self.default_directory(cx))
+        match latest_project_tab_cwd(self.store.read(cx), project_id) {
+            Some(cwd) => (cwd, true),
+            None => (self.default_directory(cx), false),
+        }
     }
 
     /// Frees a page from a project's +: the row goes to Recents, and the picker
@@ -519,6 +531,7 @@ impl ChatLauncher {
             page_project: None,
             cwd,
             changed_directory: false,
+            honors_displayed_cwd: false,
             height: None,
             query,
             selected: 0,
@@ -1046,7 +1059,11 @@ impl ChatLauncher {
                 let cwd = if worktree.is_some() {
                     worktree_cwd.or(path)
                 } else {
-                    launcher_directory(role, path, self.changed_directory)
+                    launcher_directory(
+                        role,
+                        path,
+                        self.changed_directory || self.honors_displayed_cwd,
+                    )
                 };
                 let request = LaunchRequest {
                     key: Some(key),
@@ -1091,6 +1108,7 @@ impl ChatLauncher {
         }
         if !is_unbound_project {
             self.changed_directory = false;
+            self.honors_displayed_cwd = false;
         }
         cx.notify();
     }
@@ -1150,6 +1168,15 @@ fn local_default_directory(settings: &AppSettings) -> Option<String> {
 }
 
 fn latest_project_tab_cwd(store: &AppStore, project_id: &str) -> Option<String> {
+    let project_node_id = store
+        .nodes
+        .iter()
+        .find(|node| {
+            node.node_type == runner_core::protocol::node::NodeType::Project
+                && node.ref_id.as_deref() == Some(project_id)
+        })?
+        .id
+        .as_str();
     let parse_ts = |value: &str| {
         chrono::DateTime::parse_from_rfc3339(value)
             .ok()
@@ -1161,8 +1188,7 @@ fn latest_project_tab_cwd(store: &AppStore, project_id: &str) -> Option<String> 
         .enumerate()
         .filter(|(_, node)| {
             node.node_type == runner_core::protocol::node::NodeType::Tab
-                && crate::surfaces::sidebar::node_project_id(&store.nodes, *node).as_deref()
-                    == Some(project_id)
+                && node.parent_id.as_deref() == Some(project_node_id)
         })
         .filter_map(|(index, node)| {
             let layout = PaneLayout::from_node_row(node).ok()?;
@@ -3281,6 +3307,7 @@ impl NativeRoot {
         let directory = self.app_store.read(cx).app_data_dir.clone();
         let use_role_directory = client.is_remote()
             && !launcher.read(cx).changed_directory
+            && !launcher.read(cx).honors_displayed_cwd
             && client.supports(&["role"]);
         let completion_target = client.target.clone();
         let task = spawn_chat_launch_task(

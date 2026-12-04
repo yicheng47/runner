@@ -5292,3 +5292,207 @@ fn locked_plus_on_unbound_project_seeds_cwd_from_most_recent_tab_then_default_di
         );
     });
 }
+
+#[test]
+fn locked_plus_on_unbound_project_launches_role_in_seeded_tab_cwd_over_role_default() {
+    type RecordedStartCalls = std::sync::Arc<std::sync::Mutex<Vec<(ProjectScope, Option<String>)>>>;
+    struct RecordStartCwd {
+        inner: runner_daemon::daemon::InProcessTransport,
+        calls: RecordedStartCalls,
+    }
+    impl runner_core::protocol::Transport for RecordStartCwd {
+        fn call(
+            &self,
+            request: runner_core::protocol::Request,
+        ) -> runner_core::protocol::ClientResult<runner_core::protocol::Response> {
+            if let runner_core::protocol::Request::session_start_chat { args } = &request {
+                self.calls.lock().unwrap().push((
+                    args.scope.clone().unwrap_or(ProjectScope::Infer),
+                    args.cwd.clone(),
+                ));
+                return Ok(runner_core::protocol::Response::session_start_chat(Err(
+                    runner_core::protocol::ClientError::msg("recorded launch"),
+                )));
+            }
+            if let runner_core::protocol::Request::session_start_direct_with_speed {
+                scope,
+                cwd,
+                ..
+            } = &request
+            {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((scope.clone(), cwd.clone()));
+                return Ok(
+                    runner_core::protocol::Response::session_start_direct_with_speed(Err(
+                        runner_core::protocol::ClientError::msg("recorded launch"),
+                    )),
+                );
+            }
+            self.inner.call(request)
+        }
+        fn subscribe(&self) -> Box<dyn runner_core::protocol::EventSubscription> {
+            self.inner.subscribe()
+        }
+    }
+
+    let mut harness = modal_harness(1200., 1000., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let tab_dir = tempfile::tempdir().unwrap();
+    let role_dir = tempfile::tempdir().unwrap();
+    let default_dir = tempfile::tempdir().unwrap();
+    let tab_path = tab_dir.path().to_string_lossy().into_owned();
+    let role_path = role_dir.path().to_string_lossy().into_owned();
+    let default_path = default_dir.path().to_string_lossy().into_owned();
+    let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut research_id = String::new();
+    let mut configured_role = crate::surfaces::start_chat::tests::test_role("coder", "codex");
+    configured_role.working_dir = Some(role_path.clone());
+    let role_id = configured_role.id.clone();
+
+    harness.act(|root, _, cx| {
+        root.start_chat_modal = None;
+        root.app_store.update(cx, |store, cx| {
+            store.settings.default_working_dir = default_path.clone();
+            store.revisions.settings += 1;
+            store.client =
+                runner_core::protocol::DaemonClient::new(std::sync::Arc::new(RecordStartCwd {
+                    inner: runner_daemon::daemon::InProcessTransport(store.test_core.clone()),
+                    calls: recorded.clone(),
+                }));
+            store.replace_roles(vec![configured_role.clone()], cx);
+        });
+        research_id = root
+            .core(cx)
+            .project_create_checked("Research".into(), None)
+            .unwrap()
+            .id;
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|root, cx| {
+                let store = root.app_store.read(cx);
+                store
+                    .projects
+                    .iter()
+                    .any(|project| project.id == research_id)
+                    && store.nodes.iter().any(|node| {
+                        node.node_type == runner_core::protocol::node::NodeType::Project
+                            && node.ref_id.as_deref() == Some(research_id.as_str())
+                    })
+            })
+        },
+        "unbound project synced",
+    );
+
+    // Seed a tab with tab_path inside the unbound project.
+    harness.act(|root, window, cx| {
+        let project_node_id = root
+            .app_store
+            .read(cx)
+            .nodes
+            .iter()
+            .find(|node| {
+                node.node_type == runner_core::protocol::node::NodeType::Project
+                    && node.ref_id.as_deref() == Some(research_id.as_str())
+            })
+            .unwrap()
+            .id
+            .clone();
+        let mut layout = PaneLayout::single(Some("sess-tab"), &[]);
+        layout.id = "tab-1".into();
+        root.app_store.update(cx, |store, _| {
+            store.nodes.push(runner_core::protocol::node::NodeRow {
+                id: "tab-1".into(),
+                parent_id: Some(project_node_id),
+                position: 0,
+                node_type: runner_core::protocol::node::NodeType::Tab,
+                name: Some("Existing tab".into()),
+                ref_id: None,
+                layout: Some(layout.serialize().unwrap()),
+                pinned_position: None,
+                last_completed_at: None,
+                last_viewed_at: Some("2026-12-01T12:00:00Z".into()),
+                created_at: "2026-12-01T10:00:00Z".into(),
+            });
+            store
+                .sessions
+                .push(runner_core::protocol::DirectSessionEntry {
+                    claude_account: None,
+                    session_id: "sess-tab".into(),
+                    project_id: Some(research_id.clone()),
+                    role_id: None,
+                    handle: Some("codex".into()),
+                    agent_runtime: "codex".into(),
+                    agent_command: "codex".into(),
+                    agent_model: None,
+                    agent_effort: None,
+                    display_name: "Codex".into(),
+                    status: runner_core::protocol::SessionStatus::Stopped,
+                    title: None,
+                    live_title: None,
+                    cwd: Some(tab_path.clone()),
+                    started_at: None,
+                    stopped_at: None,
+                    resumable: false,
+                    native_fork: false,
+                    forkable: false,
+                    agent_session_key: None,
+                    pinned: false,
+                    archived_at: None,
+                });
+        });
+        // 1. Locked + on unbound project seeds tab_path and submits tab_path even for a role with role_path.
+        root.open_sidebar_chat_modal(ProjectScope::Project(research_id.clone()), window, cx);
+        let launcher = root.render_launcher(None, true, window, cx);
+        launcher.update(cx, |view, cx| {
+            view.runtimes = vec![agent()];
+            view.default_runtime = "codex".into();
+            assert_eq!(view.cwd.read(cx).text(), tab_path);
+            view.start(
+                Choice::Chat(EntryKey::Role(role_id.clone())),
+                false,
+                window,
+                cx,
+            );
+        });
+    });
+    harness.wait(
+        |_| !recorded.lock().unwrap().is_empty(),
+        "locked unbound role launch recorded",
+    );
+    assert_eq!(
+        recorded.lock().unwrap().pop(),
+        Some((
+            ProjectScope::Project(research_id.clone()),
+            Some(tab_path.clone())
+        )),
+        "locked + on unbound project must honor the displayed tab cwd over the role's configured working_dir"
+    );
+
+    // 2. Ordinary unlocked launch from Recents still retains the role's configured working_dir.
+    harness.act(|root, window, cx| {
+        root.open_launcher_page(ProjectScope::Root, Step::Start, false, window, cx);
+        let launcher = root.render_launcher(None, true, window, cx);
+        launcher.update(cx, |view, cx| {
+            view.pending = None;
+            view.runtimes = vec![agent()];
+            view.default_runtime = "codex".into();
+            view.start(
+                Choice::Chat(EntryKey::Role(role_id.clone())),
+                false,
+                window,
+                cx,
+            );
+        });
+    });
+    harness.wait(
+        |_| !recorded.lock().unwrap().is_empty(),
+        "unlocked recents role launch recorded",
+    );
+    assert_eq!(
+        recorded.lock().unwrap().pop(),
+        Some((ProjectScope::Root, Some(role_path))),
+        "ordinary Recents launch must keep the role's configured working_dir"
+    );
+}

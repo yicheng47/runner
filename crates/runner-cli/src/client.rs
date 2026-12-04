@@ -381,11 +381,14 @@ pub fn call_daemon(
         "project_update" => response(
             client.project_update_checked(
                 argument(&args, "id")?,
-                argument(&args, "name")?,
-                args.get("cwd")
+                args.get("name")
                     .map(|v| parse::<Option<String>>(v.clone()))
                     .transpose()?
                     .flatten(),
+                args.get("cwd")
+                    .map(|v| parse(v.clone()))
+                    .transpose()?
+                    .unwrap_or(runner_core::protocol::project::ProjectCwdUpdate::Keep),
             ),
         ),
         "project_rename" => {
@@ -398,12 +401,11 @@ pub fn call_daemon(
                     .map(|v| parse(v.clone()))
                     .transpose()?
                     .unwrap_or(false),
-                args.get("keep_members")
-                    .map(|v| parse(v.clone()))
-                    .transpose()?
-                    .unwrap_or(false),
             ),
         ),
+        "project_delete_keep_members" => {
+            response(client.project_delete_keep_members(argument(&args, "id")?))
+        }
         "mission_list" => response(client.mission_list(argument(&args, "crew_id")?)),
         "mission_list_summary" => {
             response(client.mission_list_summary_impl(argument(&args, "crew_id")?))

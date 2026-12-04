@@ -4,8 +4,8 @@ use serde_rusqlite::from_row;
 
 use super::{de_err, select_list};
 
-use runner_core::protocol::project::deepest_folder_of;
 pub use runner_core::protocol::project::ProjectRow;
+use runner_core::protocol::project::{deepest_folder_of, ProjectCwdUpdate};
 
 const COLUMNS: &[&str] = &["id", "name", "cwd", "position", "created_at"];
 
@@ -59,12 +59,20 @@ pub fn create(conn: &Connection, name: &str, cwd: Option<&str>) -> rusqlite::Res
 pub fn update(
     conn: &Connection,
     id: &str,
-    name: &str,
-    cwd: Option<&str>,
+    name: Option<&str>,
+    cwd: &ProjectCwdUpdate,
 ) -> rusqlite::Result<usize> {
+    let (cwd_mode, cwd_value): (i64, Option<&str>) = match cwd {
+        ProjectCwdUpdate::Keep => (0, None),
+        ProjectCwdUpdate::Set(path) => (1, Some(path.as_str())),
+        ProjectCwdUpdate::Clear => (2, None),
+    };
     conn.execute(
-        "UPDATE projects SET name = ?2, cwd = ?3 WHERE id = ?1",
-        rusqlite::params![id, name, cwd],
+        "UPDATE projects
+         SET name = COALESCE(?2, name),
+             cwd = CASE ?3 WHEN 0 THEN cwd WHEN 1 THEN ?4 ELSE NULL END
+         WHERE id = ?1",
+        rusqlite::params![id, name, cwd_mode, cwd_value],
     )
 }
 

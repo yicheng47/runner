@@ -812,11 +812,11 @@ pub fn request_path(request: &Request) -> Option<String> {
         | Request::worktree_list { dir }
         | Request::worktree_remove { dir, .. } => Some(dir.display().to_string()),
         Request::worktree_checkout { cwd, .. } => Some(cwd.display().to_string()),
-        Request::project_create { cwd, .. }
-        | Request::project_create_checked { cwd, .. }
-        | Request::project_update { cwd, .. }
-        | Request::project_update_checked { cwd, .. } => {
+        Request::project_create { cwd, .. } | Request::project_create_checked { cwd, .. } => {
             crate::protocol::project::normalize_optional_cwd(cwd.clone())
+        }
+        Request::project_update { cwd, .. } | Request::project_update_checked { cwd, .. } => {
+            crate::protocol::project::normalize_optional_cwd(cwd.set_path().map(str::to_owned))
         }
         Request::session_start_direct { cwd: Some(cwd), .. }
         | Request::session_start_direct_with_speed { cwd: Some(cwd), .. }

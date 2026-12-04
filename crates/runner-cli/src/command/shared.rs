@@ -236,7 +236,6 @@ pub(super) struct Resolved {
 #[derive(Debug, Clone)]
 pub(super) struct ResolvedProject {
     pub(super) id: String,
-    pub(super) name: String,
     pub(super) cwd: Option<String>,
 }
 
@@ -255,7 +254,6 @@ pub(super) async fn resolve_project(
         .map(str::to_owned);
     Ok(ResolvedProject {
         id: resolved.id,
-        name: resolved.name,
         cwd,
     })
 }

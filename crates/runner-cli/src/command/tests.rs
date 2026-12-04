@@ -1761,12 +1761,22 @@ async fn every_remote_command_builds_the_expected_tool_calls_without_a_socket() 
                 "project", "update", "Runner", "--name", "Renamed", "--path", ".",
             ],
             vec!["project_list", "project_update"],
-            json!({"id": "project-id", "name": "Renamed", "cwd": cwd}),
+            json!({"id": "project-id", "name": "Renamed", "cwd": {"mode": "set", "path": cwd}}),
+        ),
+        (
+            vec!["project", "update", "Runner", "--name", "NameOnly"],
+            vec!["project_list", "project_update"],
+            json!({"id": "project-id", "name": "NameOnly", "cwd": {"mode": "keep"}}),
+        ),
+        (
+            vec!["project", "update", "Runner", "--path", "."],
+            vec!["project_list", "project_update"],
+            json!({"id": "project-id", "name": null, "cwd": {"mode": "set", "path": cwd}}),
         ),
         (
             vec!["project", "update", "Runner", "--clear-path"],
             vec!["project_list", "project_update"],
-            json!({"id": "project-id", "name": "Runner", "cwd": null}),
+            json!({"id": "project-id", "name": null, "cwd": {"mode": "clear"}}),
         ),
         (
             vec!["project", "rename", "Runner", "New"],
@@ -1780,8 +1790,8 @@ async fn every_remote_command_builds_the_expected_tool_calls_without_a_socket() 
         ),
         (
             vec!["project", "delete", "Runner", "--keep-members"],
-            vec!["project_list", "project_delete"],
-            json!({"id": "project-id", "force": false, "keep_members": true}),
+            vec!["project_list", "project_delete_keep_members"],
+            json!({"id": "project-id"}),
         ),
         (
             vec![
@@ -2351,6 +2361,7 @@ async fn every_remote_command_builds_the_expected_tool_calls_without_a_socket() 
         "project_update_checked",
         "project_rename",
         "project_delete_checked",
+        "project_delete_keep_members",
         "worktree_create",
         "worktree_list",
         "worktree_remove",

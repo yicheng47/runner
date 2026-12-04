@@ -14371,16 +14371,17 @@ fn remote_lightweight_projects_capability_gating_and_keep_members() {
 
     // Older host delete popup omits Archive tabs secondary button (legacy 2-action dialog).
     window
-        .update(&mut visual, |root, _, cx| {
-            root.remote_client.open_delete_project("p".into(), cx);
+        .update(&mut visual, |root, window, cx| {
+            root.remote_client
+                .open_delete_project("p".into(), window, cx);
         })
         .unwrap();
     visual.run_until_parked();
     assert!(visual.debug_bounds("CONFIRM_DIALOG_PANEL").is_some());
     assert!(visual.debug_bounds("confirm-archive-tabs").is_none());
     window
-        .update(&mut visual, |root, _, cx| {
-            root.remote_client.cancel_delete_project(cx);
+        .update(&mut visual, |root, window, cx| {
+            root.remote_client.cancel_delete_project(window, cx);
         })
         .unwrap();
     visual.run_until_parked();
@@ -14397,6 +14398,20 @@ fn remote_lightweight_projects_capability_gating_and_keep_members() {
         features.push("keepProjectMembers".into());
     }
     let window2 = add_window(&mut cx2, &store2, temp2.path(), "remote-proj-modern");
+    let modern_catalog = || {
+        serde_json::json!({
+            "roles": [],
+            "runtimes": [],
+            "accounts": [],
+            "activeAccount": "",
+            "crews": [],
+            "projects": [{"id": "p", "name": "Remote project", "path": "C:\\work"}],
+            "recentFolders": ["C:\\work"]
+        })
+    };
+    fake2.queue_result("catalog", Ok(modern_catalog()));
+    fake2.queue_result("catalog", Ok(modern_catalog()));
+    fake2.queue_result("catalog", Ok(modern_catalog()));
     window2.update(&mut cx2, choose_host).unwrap();
     cx2.run_until_parked();
     let mut visual2 = VisualTestContext::from_window(window2.into(), &cx2);
@@ -14444,13 +14459,17 @@ fn remote_lightweight_projects_capability_gating_and_keep_members() {
     });
     let update_req = action_trace(&fake2, "updateProject").pop().unwrap();
     assert_eq!(update_req["project"], "p");
-    assert_eq!(update_req["name"], "Remote project");
+    assert!(
+        update_req.get("name").is_none(),
+        "path-only edit omits unchanged name: {update_req}"
+    );
     assert!(update_req["path"].is_null());
 
     // 3-action delete popup -> Keep in Recents sends keepMembers: true, force: false.
     window2
-        .update(&mut visual2, |root, _, cx| {
-            root.remote_client.open_delete_project("p".into(), cx);
+        .update(&mut visual2, |root, window, cx| {
+            root.remote_client
+                .open_delete_project("p".into(), window, cx);
         })
         .unwrap();
     visual2.run_until_parked();
@@ -14464,4 +14483,201 @@ fn remote_lightweight_projects_capability_gating_and_keep_members() {
     assert_eq!(delete_req["project"], "p");
     assert_eq!(delete_req["force"], false);
     assert_eq!(delete_req["keepMembers"], true);
+}
+
+#[test]
+fn remote_edit_fetches_live_catalog_for_delayed_and_host_updated_projects_without_wiping_path() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+    {
+        let mut features = fake.features.lock().unwrap();
+        features.push("optionalProjectPath".into());
+        features.push("updateProject".into());
+        features.push("keepProjectMembers".into());
+    }
+    // Initial connection: simulate delayed/unavailable catalog so overview arrives with "p"
+    // missing from cached catalog paths.
+    fake.queue_result("catalog", Err(ClientError::msg("catalog delayed")));
+    let window = add_window(&mut cx, &store, temp.path(), "remote-edit-fresh-catalog");
+    window.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(size(px(1440.), px(900.)));
+    visual.run_until_parked();
+
+    let sidebar = window
+        .read_with(&visual, |root, _| root.front_page_sidebar())
+        .unwrap();
+
+    // 1. Delayed catalog: opening Edit fetches fresh catalog revealing C:\host-bound,
+    // and renaming without touching directory omits `path` (never clears it).
+    fake.queue_result(
+        "catalog",
+        Ok(serde_json::json!({
+            "roles": [],
+            "runtimes": [],
+            "accounts": [],
+            "activeAccount": "",
+            "crews": [],
+            "projects": [{"id": "p", "name": "Remote project", "path": "C:\\host-bound"}],
+            "recentFolders": ["C:\\host-bound"]
+        })),
+    );
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.start_edit_project("p".into(), "Remote project".into(), None, window, cx);
+        });
+    });
+    wait_until(
+        &mut visual,
+        "fresh catalog resolved into editor",
+        |visual| {
+            visual.read(|cx| sidebar.read(cx).project_editor_cwd() == Some(Some("C:\\host-bound")))
+        },
+    );
+    visual.simulate_input("Renamed Remote");
+    visual.simulate_keystrokes("enter");
+    wait_until(&mut visual, "name-only remote updateProject sent", |_| {
+        !action_trace(&fake, "updateProject").is_empty()
+    });
+    let req1 = action_trace(&fake, "updateProject").pop().unwrap();
+    assert_eq!(req1["project"], "p");
+    assert_eq!(req1["name"], "Renamed Remote");
+    assert!(
+        req1.get("path").is_none(),
+        "name-only remote edit must omit path so host cwd is preserved: {req1}"
+    );
+
+    // 2. Host-side update: host changes project's directory out-of-band to C:\host-rebound.
+    // Opening Edit again refreshes catalog and shows the new path instead of the stale one.
+    fake.queue_result(
+        "catalog",
+        Ok(serde_json::json!({
+            "roles": [],
+            "runtimes": [],
+            "accounts": [],
+            "activeAccount": "",
+            "crews": [],
+            "projects": [{"id": "p", "name": "Renamed Remote", "path": "C:\\host-rebound"}],
+            "recentFolders": ["C:\\host-rebound"]
+        })),
+    );
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.start_edit_project("p".into(), "Renamed Remote".into(), None, window, cx);
+        });
+    });
+    wait_until(
+        &mut visual,
+        "host-side path update reflected in editor",
+        |visual| {
+            visual
+                .read(|cx| sidebar.read(cx).project_editor_cwd() == Some(Some("C:\\host-rebound")))
+        },
+    );
+}
+
+#[test]
+fn remote_delete_prompts_for_unhydrated_tab_and_unknown_older_host_emptiness() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+    // Older archive-only host (no keepProjectMembers).
+    let window = add_window(&mut cx, &store, temp.path(), "remote-delete-conservative");
+    window.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(size(px(1440.), px(900.)));
+    visual.run_until_parked();
+
+    let sidebar = window
+        .read_with(&visual, |root, _| root.front_page_sidebar())
+        .unwrap();
+
+    // Case A: Overview has a real child tab under "p", but UI presentation is unhydrated.
+    let mut with_unhydrated = fake.overview.lock().unwrap().clone();
+    with_unhydrated.tabs.push(runner_core::companion::Tab {
+        id: "unhydrated-tab".into(),
+        project: Some("p".into()),
+        name: "Stopped tab".into(),
+        pinned: false,
+        panes: runner_core::companion::Pane::Leaf {
+            session: Some("unhydrated-session".into()),
+        },
+        shells: Vec::new(),
+    });
+    with_unhydrated.sidebar = Some(vec![
+        runner_core::companion::SidebarNode {
+            kind: runner_core::companion::SidebarNodeKind::Project,
+            id: "p".into(),
+            parent: None,
+            position: 0,
+            pinned_position: None,
+        },
+        runner_core::companion::SidebarNode {
+            kind: runner_core::companion::SidebarNodeKind::Tab,
+            id: "unhydrated-tab".into(),
+            parent: Some("p".into()),
+            position: 0,
+            pinned_position: None,
+        },
+    ]);
+    *fake.overview.lock().unwrap() = with_unhydrated.clone();
+    visual.update(|_, cx| {
+        let remote_clients = store.read(cx).remote_clients.clone();
+        remote_clients.update(cx, |clients, cx| {
+            clients.overviews.insert("host".into(), with_unhydrated);
+            cx.notify();
+        });
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_remote_presentation(HashMap::new(), HashMap::new(), None, cx);
+        });
+    });
+    visual.run_until_parked();
+
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.test_delete_project_menu_action("p".into(), window, cx);
+        });
+    });
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("CONFIRM_DIALOG_PANEL").is_some(),
+        "unhydrated remote child tab must open confirmation instead of immediate delete"
+    );
+    assert!(action_trace(&fake, "deleteProject").is_empty());
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("CONFIRM_DIALOG_PANEL").is_none());
+
+    // Case B: Older archive-only host with sidebar == None cannot prove emptiness safely.
+    let mut no_sidebar = fake.overview.lock().unwrap().clone();
+    no_sidebar.tabs.clear();
+    no_sidebar.missions.clear();
+    no_sidebar.sidebar = None;
+    *fake.overview.lock().unwrap() = no_sidebar.clone();
+    visual.update(|_, cx| {
+        let remote_clients = store.read(cx).remote_clients.clone();
+        remote_clients.update(cx, |clients, cx| {
+            clients.overviews.insert("host".into(), no_sidebar);
+            cx.notify();
+        });
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.test_delete_project_menu_action("p".into(), window, cx);
+        });
+    });
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("CONFIRM_DIALOG_PANEL").is_some(),
+        "older archive-only host without sidebar tree must keep confirmation dialog"
+    );
+    assert!(action_trace(&fake, "deleteProject").is_empty());
 }
