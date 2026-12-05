@@ -572,10 +572,10 @@ impl MissionWorkspace {
         }
         if key != "rename" {
             if let Err(error) = result {
-                self.error = Some(action_failure(
-                    crate::i18n::message("mission.update_action"),
-                    error,
-                ));
+                self.report_error(
+                    action_failure(crate::i18n::message("mission.update_action"), error),
+                    cx,
+                );
             }
         }
 

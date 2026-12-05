@@ -1140,7 +1140,7 @@ pub(crate) fn open(tag: &str, cx: &mut App) {
                             Ok(()) => {
                                 root.open_chat_session(&id, window, cx);
                             }
-                            Err(error) => root.chat_error = Some(error.to_string().into()),
+                            Err(error) => root.show_chat_error(error.to_string(), cx),
                         }
                     }
                 }

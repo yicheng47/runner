@@ -133,7 +133,6 @@ impl MissionWorkspace {
                         this.scroll_feed_to_bottom();
                         this.loading = false;
                         this.schedule_mission_grid_hint(window, cx);
-                        this.error = None;
                         if archived {
                             this.mission_node_id = None;
                             this.layout = MissionLayout::default();
@@ -153,10 +152,10 @@ impl MissionWorkspace {
                             {
                                 Ok(()) => {
                                     if let Err(error) = this.load_mission_layout(cx) {
-                                        this.error = Some(error.to_string().into());
+                                        this.report_error(error.to_string(), cx);
                                     }
                                 }
-                                Err(error) => this.error = Some(error.to_string().into()),
+                                Err(error) => this.report_error(error.to_string(), cx),
                             }
                             this.open_tabs = this
                                 .sessions
@@ -173,7 +172,7 @@ impl MissionWorkspace {
                         this.mark_active_session_viewed(window, cx);
                         if active && !this.secondary {
                             if let Err(error) = this.ensure_mission_terminals_attached(window, cx) {
-                                this.error = Some(error.to_string().into());
+                                this.report_error(error.to_string(), cx);
                             }
                         }
                         if active {
@@ -183,10 +182,10 @@ impl MissionWorkspace {
                     }
                     Err(error) => {
                         this.loading = false;
-                        this.error = Some(action_failure(
-                            crate::i18n::message("action.load_mission"),
-                            error,
-                        ));
+                        this.report_error(
+                            action_failure(crate::i18n::message("action.load_mission"), error),
+                            cx,
+                        );
                     }
                 }
                 cx.notify();
@@ -506,7 +505,7 @@ impl MissionWorkspace {
                             .any(|session| session.session.id == input_session_id)
                             || this.layout.drawer.shells().contains(&input_session_id));
                     if visible {
-                        this.error = Some(error.into());
+                        this.report_error(error, cx);
                     }
                 }
             },
@@ -626,7 +625,7 @@ impl MissionWorkspace {
                 self.attached.clear();
                 window.focus(&self.root_focus, cx);
             } else if let Err(error) = self.ensure_mission_terminals_attached(window, cx) {
-                self.error = Some(error.to_string().into());
+                self.report_error(error.to_string(), cx);
             }
             cx.notify();
         } else {

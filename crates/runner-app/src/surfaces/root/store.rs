@@ -124,10 +124,6 @@ impl NativeRoot {
                 self.panes.clear_maximized();
                 self.side_panel.clear_all_maximized();
                 self.dismiss_toast(cx);
-            } else if store.daemon_notice.is_some() || store.error.is_none() {
-                self.chat_error = None;
-                self.mission_workspace
-                    .update(cx, |workspace, cx| workspace.clear_connection_error(cx));
             }
         }
         if let Some(message) = recovery_toast {

@@ -1434,7 +1434,10 @@ impl MissionWorkspace {
                 this.invalidate_feed_ask(&question_id);
                 if let Err(error) = result {
                     this.pending_ask_choices.remove(&question_id);
-                    this.error = Some(action_failure(crate::i18n::message("action.answer"), error));
+                    this.report_error(
+                        action_failure(crate::i18n::message("action.answer"), error),
+                        cx,
+                    );
                 }
                 cx.notify();
             });

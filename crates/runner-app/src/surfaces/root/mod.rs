@@ -246,7 +246,7 @@ pub(crate) struct NativeRoot {
     pub(crate) project_delete_busy: bool,
     pub(crate) project_delete_keep_members: bool,
     pub(crate) chat_lifecycle: surfaces::chat::ChatLifecycleState,
-    pub(crate) chat_error: Option<crate::i18n::Text>,
+    pub(crate) last_chat_attach_error: Option<String>,
     pub(crate) chat_restore_fallback: Option<ChatRestoreFallback>,
     pub(crate) daemon_retrying: bool,
     pub(crate) chat_warning: Option<String>,

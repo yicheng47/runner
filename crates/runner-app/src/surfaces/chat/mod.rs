@@ -402,7 +402,6 @@ impl NativeRoot {
                 "format.fork",
                 &[("chat", session_label(entry).to_string())],
             ));
-            self.chat_error = None;
             (id, title, (INITIAL_COLS, INITIAL_ROWS))
         };
         let request = ForkRequest {
@@ -530,7 +529,7 @@ impl NativeRoot {
                             Ok(())
                         })();
                         if let Err(error) = placement {
-                            this.chat_error = Some(error.to_string().into());
+                            this.show_chat_error(error.to_string(), cx);
                         }
                     }
                     Err(error) => {
@@ -554,7 +553,7 @@ impl NativeRoot {
                         if let Some(gate) = gate {
                             this.show_fork_update(gate, retry_request, launcher, window, cx);
                         } else {
-                            this.chat_error = Some(error.into());
+                            this.show_chat_error(error, cx);
                         }
                     }
                 }
@@ -592,8 +591,7 @@ impl NativeRoot {
                     .get("message")
                     .and_then(serde_json::Value::as_str)
                 {
-                    self.remote_client
-                        .report_remote_input_error(address, message.to_owned(), cx);
+                    self.report_remote_input_error(address, message.to_owned(), cx);
                 }
                 return;
             }
@@ -617,11 +615,13 @@ impl NativeRoot {
                         })
                     })
                 {
-                    self.chat_error = event
+                    if let Some(message) = event
                         .payload
                         .get("message")
                         .and_then(serde_json::Value::as_str)
-                        .map(|message| message.to_owned().into());
+                    {
+                        self.show_chat_error(message.to_owned(), cx);
+                    }
                 }
             }
             "session/exit" => {
@@ -703,7 +703,7 @@ impl NativeRoot {
                         layout.all_session_ids().iter().any(|id| id == &session_id)
                     }) {
                         if let Err(error) = self.ensure_attached(&layout, &session_id, window, cx) {
-                            self.chat_error = Some(error.to_string().into());
+                            self.show_chat_error(error.to_string(), cx);
                         }
                     }
                     self.sync_active_chat_detail(cx);
@@ -733,7 +733,7 @@ impl NativeRoot {
                             Ok(())
                         })();
                         if let Err(error) = placement {
-                            self.chat_error = Some(error.to_string().into());
+                            self.show_chat_error(error.to_string(), cx);
                         }
                     }
                 }
@@ -1012,10 +1012,10 @@ mod tests {
             loop {
                 let mut visible = false;
                 harness.act(|root, _, _| {
-                    visible = root
-                        .chat_error
-                        .as_ref()
-                        .is_some_and(|error| error.resolve().contains("session not found"));
+                    visible = root.toasts.active().is_some_and(|toast| {
+                        toast.tone == crate::toast::ToastTone::Error
+                            && toast.message.contains("session not found")
+                    });
                 });
                 if id == "other-session" {
                     assert!(!visible);
@@ -1137,7 +1137,7 @@ mod tests {
                         .stopping_sessions
                         .contains("exited-shell");
                     if finished {
-                        assert!(root.chat_error.is_none(), "{:?}", root.chat_error);
+                        assert!(root.toasts.active().is_none(), "{:?}", root.toasts.active());
                         root.reload_tabs(cx).unwrap();
                         assert!(root.session_entry("exited-shell", cx).is_none());
                         assert!(root.session_entry("other-tab-shell", cx).is_some());

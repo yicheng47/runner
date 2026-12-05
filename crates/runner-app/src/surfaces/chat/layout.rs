@@ -54,8 +54,7 @@ impl NativeRoot {
         }
         if let Err(error) = draft.move_to(pane_id, target_id, side) {
             if !remote {
-                self.chat_error = Some(error.to_string().into());
-                cx.notify();
+                self.show_chat_error(error.to_string(), cx);
             }
             return;
         }
@@ -71,12 +70,11 @@ impl NativeRoot {
             .and_then(|_| self.ensure_active_tab_attached(window, cx));
         match result {
             Ok(()) => {
-                self.chat_error = None;
                 self.remember_active_role(cx);
                 self.mark_active_tab_viewed(window, cx);
                 self.focus_active_terminal(window, cx);
             }
-            Err(error) => self.chat_error = Some(error.to_string().into()),
+            Err(error) => self.show_chat_error(error.to_string(), cx),
         }
         cx.notify();
     }
@@ -107,8 +105,7 @@ impl NativeRoot {
             SplitDecision::Allowed
         ) {
             if !remote {
-                self.chat_error = Some(crate::i18n::message("ui.too_small_to_split"));
-                cx.notify();
+                self.show_chat_error(crate::i18n::message("ui.too_small_to_split"), cx);
             }
             return;
         }
@@ -147,8 +144,7 @@ impl NativeRoot {
             Ok(next) => next,
             Err(error) => {
                 if !remote {
-                    self.chat_error = Some(error.to_string().into());
-                    cx.notify();
+                    self.show_chat_error(error.to_string(), cx);
                 }
                 return;
             }
@@ -176,12 +172,11 @@ impl NativeRoot {
             .and_then(|_| self.ensure_active_tab_attached(window, cx));
         match result {
             Ok(()) => {
-                self.chat_error = None;
                 self.remember_active_role(cx);
                 self.mark_active_tab_viewed(window, cx);
                 self.focus_active_terminal(window, cx);
             }
-            Err(error) => self.chat_error = Some(error.to_string().into()),
+            Err(error) => self.show_chat_error(error.to_string(), cx),
         }
         cx.notify();
     }
@@ -361,7 +356,7 @@ impl NativeRoot {
             return;
         }
         if let Err(error) = self.persist_active_tab(cx) {
-            self.chat_error = Some(error.to_string().into());
+            self.show_chat_error(error.to_string(), cx);
         }
     }
 
@@ -376,7 +371,7 @@ impl NativeRoot {
         }
         self.drawer_resizing = false;
         if let Err(error) = self.persist_active_tab(cx) {
-            self.chat_error = Some(error.to_string().into());
+            self.show_chat_error(error.to_string(), cx);
         }
         cx.notify();
     }

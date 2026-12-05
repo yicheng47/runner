@@ -174,7 +174,7 @@ impl Sidebar {
         cx.defer(move |cx| {
             shell.update(cx, |shell, shell_cx| {
                 if shell.remote_client.is_active() {
-                    shell.remote_client.set_error(error);
+                    shell.show_remote_action_error(error, None, shell_cx);
                 } else {
                     shell.error = Some(error.into());
                 }

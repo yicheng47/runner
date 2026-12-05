@@ -217,7 +217,7 @@ impl NativeRoot {
                     ))
                     .then(|| self.render_daemon_banner(cx))
                     .flatten()
-                    .map(|banner| div().flex_none().pt(rems(44. / 16.)).child(banner)),
+                    .and_then(|banner| runner_app::ui::inset_banner_stack(vec![banner], 44.)),
                 )
                 .child(workspace),
             )

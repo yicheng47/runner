@@ -1240,18 +1240,11 @@ fn chat_lifecycle_entry_points_dispatch_once_for_local_and_remote_targets() {
             );
             window
                 .read_with(&cx, |root, _| {
-                    let error = if remote {
-                        root.remote_client
-                            .workspace()
-                            .unwrap()
-                            .action_error
-                            .as_deref()
-                            .map(str::to_owned)
-                    } else {
-                        root.chat_error
-                            .as_ref()
-                            .map(|error| error.resolve().to_string())
-                    };
+                    let error = root
+                        .toasts
+                        .active()
+                        .filter(|toast| toast.tone == crate::toast::ToastTone::Error)
+                        .map(|toast| toast.message.clone());
                     assert_eq!(
                         error.as_deref(),
                         Some("entry dispatch failure"),
@@ -1411,8 +1404,7 @@ fn remote_actions_publish_pending_and_clear_errors_before_held_requests_complete
         cx.run_until_parked();
         window
             .update(&mut cx, |root, _, cx| {
-                root.remote_client.workspace_mut().unwrap().action_error = Some("old error".into());
-                cx.notify();
+                root.show_remote_action_error("old error".into(), None, cx);
             })
             .unwrap();
         cx.run_until_parked();
@@ -1430,7 +1422,10 @@ fn remote_actions_publish_pending_and_clear_errors_before_held_requests_complete
                 let remote = root.remote_client.workspace().unwrap();
                 let _ = observed.send((
                     remote.actions_pending.contains(key),
-                    remote.action_error.clone(),
+                    root.toasts
+                        .active()
+                        .filter(|toast| toast.tone == crate::toast::ToastTone::Error)
+                        .map(|toast| toast.message.clone()),
                     root.session_lifecycle_disabled("s", cx),
                     pending_trace.completed.load(Ordering::SeqCst),
                 ));

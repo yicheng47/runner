@@ -208,7 +208,7 @@ impl NativeRoot {
         }
         if self.route == AppRoute::Chat {
             if let Err(error) = self.ensure_owned_active_tab_attached(window, cx) {
-                self.chat_error = Some(error.to_string().into());
+                self.show_chat_error(error.to_string(), cx);
             }
         } else {
             self.refresh_chat_secondaries(cx);

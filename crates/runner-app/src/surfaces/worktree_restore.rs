@@ -1,7 +1,7 @@
 use std::path::Path;
 
-use gpui::{div, prelude::*, px, rems, svg, AnyElement, FontWeight, SharedString, Window};
-use runner_app::ui::{Button, ButtonSize, ButtonVariant};
+use gpui::{AnyElement, IntoElement, SharedString, Window};
+use runner_app::ui::{Button, ButtonSize, ButtonVariant, InlineAlert, Tone, WorkspaceBanner};
 use runner_core::app_paths::is_existing_dir;
 use runner_core::protocol::worktree::{MissingWorktreeBranchState, WorktreeCheckout};
 use runner_core::protocol::DaemonClient;
@@ -83,77 +83,60 @@ pub(crate) fn render_restore_fallback_banner(
     on_restore_in_main: impl Fn(&mut Window, &mut gpui::App) + 'static,
     on_dismiss: impl Fn(&mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
-    let color = crate::theme::danger();
-    div()
-        .id(SharedString::from(format!("{id_prefix}-restore-fallback")))
-        .debug_selector(|| "RESTORE_FALLBACK_BANNER".into())
-        .w_full()
-        .flex_none()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(rems(10. / 16.))
-        .px(rems(14. / 16.))
-        .py(rems(10. / 16.))
-        .bg(gpui::rgb(0x22161a))
-        .border_b_1()
-        .border_color(gpui::rgb(0x4a2226))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(220.))
-                .flex()
-                .items_start()
-                .gap(rems(10. / 16.))
-                .child(
-                    svg()
-                        .mt(rems(2. / 16.))
-                        .path("triangle-alert.svg")
-                        .size(rems(14. / 16.))
-                        .flex_none()
-                        .text_color(color),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .whitespace_normal()
-                        .text_size(crate::theme::text_ui())
-                        .line_height(rems(18. / 16.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(gpui::rgb(0xd8d8dc))
-                        .child(prompt.message.resolve()),
-                ),
+    WorkspaceBanner::new(
+        SharedString::from(format!("{id_prefix}-restore-fallback")),
+        Tone::Danger,
+        prompt.message.resolve(),
+    )
+    .icon("triangle-alert.svg")
+    .debug_selector("RESTORE_FALLBACK_BANNER")
+    .action(
+        Button::new(
+            SharedString::from(format!("{id_prefix}-restore-in-main")),
+            crate::i18n::text("restore.in_main_checkout"),
         )
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(rems(6. / 16.))
-                .child(
-                    Button::new(
-                        SharedString::from(format!("{id_prefix}-restore-in-main")),
-                        crate::i18n::text("restore.in_main_checkout"),
-                    )
-                    .debug_selector("RESTORE_IN_MAIN_BUTTON")
-                    .size(ButtonSize::Sm)
-                    .variant(ButtonVariant::Secondary)
-                    .disabled(busy)
-                    .on_press(on_restore_in_main),
-                )
-                .child(
-                    Button::new(
-                        SharedString::from(format!("{id_prefix}-dismiss-restore-fallback")),
-                        crate::i18n::text("ui.dismiss"),
-                    )
-                    .size(ButtonSize::Sm)
-                    .variant(ButtonVariant::Ghost)
-                    .disabled(busy)
-                    .on_press(on_dismiss),
-                ),
+        .debug_selector("RESTORE_IN_MAIN_BUTTON")
+        .size(ButtonSize::Sm)
+        .radius(6.)
+        .variant(ButtonVariant::Secondary)
+        .disabled(busy)
+        .on_press(on_restore_in_main),
+    )
+    .on_dismiss(
+        SharedString::from(format!("{id_prefix}-dismiss-restore-fallback")),
+        on_dismiss,
+    )
+    .dismiss_disabled(busy)
+    .into_any_element()
+}
+
+pub(crate) fn render_restore_fallback_alert(
+    id_prefix: &'static str,
+    prompt: &RestoreFallbackPrompt,
+    busy: bool,
+    on_restore_in_main: impl Fn(&mut Window, &mut gpui::App) + 'static,
+    on_dismiss: impl Fn(&mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    InlineAlert::new(Tone::Danger, prompt.message.resolve())
+        .icon("triangle-alert.svg")
+        .debug_selector("RESTORE_FALLBACK_BANNER")
+        .action(
+            Button::new(
+                SharedString::from(format!("{id_prefix}-restore-in-main")),
+                crate::i18n::text("restore.in_main_checkout"),
+            )
+            .debug_selector("RESTORE_IN_MAIN_BUTTON")
+            .size(ButtonSize::Sm)
+            .radius(6.)
+            .variant(ButtonVariant::Secondary)
+            .disabled(busy)
+            .on_press(on_restore_in_main),
         )
+        .on_dismiss(
+            SharedString::from(format!("{id_prefix}-dismiss-restore-fallback")),
+            on_dismiss,
+        )
+        .dismiss_disabled(busy)
         .into_any_element()
 }
 

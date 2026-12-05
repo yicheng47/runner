@@ -3528,7 +3528,7 @@ fn start_surface_and_split_pane_variants_render_in_their_own_contexts() {
             root.tabs = TabSet::from_rows(&rows);
             root.route = AppRoute::Chat;
             if variant.ends_with("error") {
-                root.chat_error = Some("Shell launch failed".into());
+                root.show_chat_error("Shell launch failed", cx);
             }
             root
         });
@@ -3550,8 +3550,12 @@ fn start_surface_and_split_pane_variants_render_in_their_own_contexts() {
             variant == "split-empty",
             "{variant}"
         );
+        assert!(
+            visual.debug_bounds("CHAT_ERROR_BANNER").is_none(),
+            "{variant}: transient chat error must float as a toast, not a banner"
+        );
         assert_eq!(
-            visual.debug_bounds("CHAT_ERROR_BANNER").is_some(),
+            visual.debug_bounds("GLOBAL_TOAST").is_some(),
             variant.ends_with("error"),
             "{variant}"
         );
@@ -3872,7 +3876,7 @@ fn dropped_files_focus_the_pane_they_land_on() {
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while host
-        .read_with(&cx, |root, _| root.chat_error.is_none())
+        .read_with(&cx, |root, _| root.toasts.active().is_none())
         .unwrap()
     {
         assert!(
@@ -3890,10 +3894,9 @@ fn dropped_files_focus_the_pane_they_land_on() {
             .is_focused(window));
         // No process backs the test session, so the daemon refuses the
         // write; the refusal names the terminal the paths were sent to.
-        assert_eq!(
-            root.chat_error,
-            Some("session not found: direct-agent".into())
-        );
+        let toast = root.toasts.active().unwrap();
+        assert_eq!(toast.tone, crate::toast::ToastTone::Error);
+        assert_eq!(toast.message, "session not found: direct-agent");
     })
     .unwrap();
 }

@@ -51,7 +51,13 @@ impl WorkspaceAction {
         cx: &mut Context<NativeRoot>,
     ) -> Option<WorkspaceAction> {
         let client = root.front_page_client(cx);
-        root.remote_client.prepare_action(client, key, required, cx)
+        let action = root
+            .remote_client
+            .prepare_action(client, key, required, cx)?;
+        if action.remote.is_some() {
+            root.dismiss_error_toast(cx);
+        }
+        Some(action)
     }
 
     pub(crate) fn complete<T>(
@@ -81,10 +87,15 @@ impl WorkspaceAction {
             observe(root, &client, succeeded, cx);
             return Some(result);
         }
-        if root
-            .remote_client
-            .complete_action(action, result, remote_completion, cx)
+        if let Some(remote_error) =
+            root.remote_client
+                .complete_action(action, result, remote_completion, cx)
         {
+            if let Some(error) = remote_error {
+                root.show_remote_action_error(error.message, error.retry, cx);
+            } else if succeeded {
+                root.dismiss_error_toast(cx);
+            }
             observe(root, &client, succeeded, cx);
             root.sync_remote_state(cx);
             cx.notify();
@@ -631,7 +642,7 @@ impl NativeRoot {
                 if !remote {
                     self.refresh_sessions(cx);
                     if let Err(error) = self.reload_tabs(cx) {
-                        self.chat_error = Some(error.to_string().into());
+                        self.show_chat_error(error.to_string(), cx);
                     }
                     self.sync_active_chat_detail(cx);
                 }
@@ -641,9 +652,9 @@ impl NativeRoot {
             }
             Err(error) => {
                 if remote {
-                    self.remote_client.set_error(error);
+                    self.show_remote_action_error(error, None, cx);
                 } else {
-                    self.chat_error = Some(error.into());
+                    self.show_chat_error(error, cx);
                     if let Some(rename) = self.panes.rename.as_ref().filter(|_| kept_focus) {
                         rename.input.read(cx).focus_handle().focus(window, cx);
                     }

@@ -5,6 +5,11 @@ use crate::surfaces::front_page::{
 };
 use runner_core::protocol::ClientResult;
 
+pub(crate) struct RemoteActionError {
+    pub(crate) message: String,
+    pub(crate) retry: Option<(String, PaneLayout)>,
+}
+
 impl RemoteClient {
     pub(crate) fn prepare_action(
         &mut self,
@@ -27,7 +32,6 @@ impl RemoteClient {
             if !remote.actions_pending.insert(key.clone()) {
                 return None;
             }
-            remote.action_error = None;
             cx.notify();
             Some((remote.layouts.clone(), remote.navigation_generation))
         } else {
@@ -47,34 +51,28 @@ impl RemoteClient {
         result: Result<T, String>,
         remote_completion: impl FnOnce(T) -> Completion,
         cx: &mut Context<NativeRoot>,
-    ) -> bool {
-        let Some((before, navigation_generation)) = action.remote else {
-            return false;
-        };
-        let Some(current) = self.workspace.as_ref() else {
-            return false;
-        };
+    ) -> Option<Option<RemoteActionError>> {
+        let (before, navigation_generation) = action.remote?;
+        let current = self.workspace.as_ref()?;
         if self.ui.epoch != action.epoch
             || current.front_page.target != action.client.target
             || !action.client.valid()
         {
-            return false;
+            return None;
         }
-        let Some(remote) = self.workspace.as_mut() else {
-            return false;
-        };
+        let remote = self.workspace.as_mut()?;
         remote.actions_pending.remove(&action.key);
-        match result {
-            Ok(done) => self.apply_remote_completion(
-                remote_completion(done),
-                &before,
-                navigation_generation,
-                cx,
-            ),
+        let error = match result {
+            Ok(done) => {
+                self.apply_remote_completion(
+                    remote_completion(done),
+                    &before,
+                    navigation_generation,
+                    cx,
+                );
+                None
+            }
             Err(error) => {
-                if remote.navigation_generation == navigation_generation {
-                    remote.action_error = Some(error);
-                }
                 if let Some(tab) = action.key.strip_prefix("layout:") {
                     remote.closing_layouts.remove(tab);
                     remote.layout_hints.remove(tab);
@@ -85,9 +83,24 @@ impl RemoteClient {
                         }
                     }
                 }
+                if remote.navigation_generation == navigation_generation {
+                    let retry = remote
+                        .shell_placement
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .filter(|_| remote.front_page.supports(&["layout"]))
+                        .map(|(_, draft)| (remote.computer.id.clone(), draft.clone()));
+                    Some(RemoteActionError {
+                        message: error,
+                        retry,
+                    })
+                } else {
+                    None
+                }
             }
-        }
-        true
+        };
+        Some(error)
     }
     pub(crate) fn remote_action(
         &mut self,

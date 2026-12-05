@@ -2770,7 +2770,7 @@ fn remote_window_and_picker_render_all_connection_states_and_preserve_local_tabs
                     crate::theme_snapshot::assert_border(
                         &mut visual,
                         "REMOTE_RECONNECTING_PILL",
-                        theme::with_alpha(theme::warning(), 0.4),
+                        theme::surface_border(theme::warning()),
                     );
                 } else {
                     assert!(visual.debug_bounds("REMOTE_RECONNECTING_PILL").is_none());
@@ -4788,19 +4788,18 @@ fn input_error_events_render_for_current_remote_chat_mission_and_drawer_during_r
             }
             window
                 .read_with(&cx, |root, _| {
-                    assert_eq!(
-                        root.remote_client
-                            .workspace()
-                            .unwrap()
-                            .action_error
-                            .as_deref(),
-                        Some("Paste was discarded")
-                    )
+                    let toast = root.toasts.active().expect("error toast should be active");
+                    assert_eq!(toast.tone, crate::toast::ToastTone::Error);
+                    assert_eq!(toast.message, "Paste was discarded");
                 })
                 .unwrap();
             let mut visual = VisualTestContext::from_window(window.into(), &cx);
             assert!(
-                visual.debug_bounds("REMOTE_ACTION_ERROR").is_some(),
+                visual.debug_bounds("GLOBAL_TOAST").is_some(),
+                "{surface}/{order}"
+            );
+            assert!(
+                visual.debug_bounds("REMOTE_ACTION_ERROR").is_none(),
                 "{surface}/{order}"
             );
         }
@@ -4832,12 +4831,7 @@ fn remote_input_errors_and_late_write_callbacks_do_not_leak_to_other_targets() {
         cx.run_until_parked();
         window
             .read_with(&cx, |root, _| {
-                assert!(root
-                    .remote_client
-                    .workspace()
-                    .unwrap()
-                    .action_error
-                    .is_none())
+                assert!(root.toasts.active().is_none());
             })
             .unwrap();
     }
@@ -4861,11 +4855,10 @@ fn remote_input_errors_and_late_write_callbacks_do_not_leak_to_other_targets() {
     window
         .read_with(&cx, |root, _| {
             assert_eq!(
-                root.remote_client
-                    .workspace()
-                    .unwrap()
-                    .action_error
-                    .as_deref(),
+                root.toasts
+                    .active()
+                    .filter(|toast| toast.tone == crate::toast::ToastTone::Error)
+                    .map(|toast| toast.message.as_str()),
                 Some("input was discarded")
             )
         })
@@ -4881,7 +4874,7 @@ fn remote_input_errors_and_late_write_callbacks_do_not_leak_to_other_targets() {
     window
         .read_with(&cx, |root, _| {
             assert!(root.remote_client.is_local());
-            assert!(root.chat_error.is_none());
+            assert!(root.toasts.active().is_none());
         })
         .unwrap();
     window
@@ -4900,12 +4893,7 @@ fn remote_input_errors_and_late_write_callbacks_do_not_leak_to_other_targets() {
     cx.run_until_parked();
     window
         .read_with(&cx, |root, _| {
-            assert!(root
-                .remote_client
-                .workspace()
-                .unwrap()
-                .action_error
-                .is_none())
+            assert!(root.toasts.active().is_none());
         })
         .unwrap();
 }
@@ -5604,7 +5592,27 @@ fn take_control_failure_is_visible_and_reselecting_current_computer_preserves_th
                 .unwrap();
             cx.run_until_parked();
             let mut visual = VisualTestContext::from_window(window.into(), &cx);
-            assert!(visual.debug_bounds("REMOTE_CONTROL_FAILED").is_some());
+            assert!(visual.debug_bounds("REMOTE_CONTROL_FAILED").is_none());
+            assert!(visual.debug_bounds("GLOBAL_TOAST").is_some());
+            assert!(visual.debug_bounds("TOAST_ACTION").is_some());
+            window
+                .read_with(&visual, |root, _| {
+                    assert!(root.remote_client.workspace().unwrap().terminals["s"].control_failed);
+                    let toast = root.toasts.active().expect("control-failed toast");
+                    assert_eq!(toast.tone, crate::toast::ToastTone::Error);
+                    assert_eq!(
+                        toast.message,
+                        crate::i18n::text("client.take_control_failed")
+                    );
+                    assert_eq!(
+                        toast.action,
+                        Some(crate::toast::ToastAction::retry_remote_control(
+                            "host".into(),
+                            "s".into(),
+                        ))
+                    );
+                })
+                .unwrap();
             fake.fail_take.store(false, Ordering::SeqCst);
             window
                 .update(&mut cx, |root, _, cx| {
@@ -5614,6 +5622,12 @@ fn take_control_failure_is_visible_and_reselecting_current_computer_preserves_th
             cx.run_until_parked();
             let mut visual = VisualTestContext::from_window(window.into(), &cx);
             assert!(visual.debug_bounds("REMOTE_CONTROL_FAILED").is_none());
+            assert!(visual.debug_bounds("GLOBAL_TOAST").is_none());
+            window
+                .read_with(&visual, |root, _| {
+                    assert!(!root.remote_client.workspace().unwrap().terminals["s"].control_failed);
+                })
+                .unwrap();
             assert_eq!(fake.takes.lock().unwrap().len(), 2);
             fake.fail_take.store(true, Ordering::SeqCst);
             window
@@ -5623,7 +5637,13 @@ fn take_control_failure_is_visible_and_reselecting_current_computer_preserves_th
                 .unwrap();
             cx.run_until_parked();
             let mut visual = VisualTestContext::from_window(window.into(), &cx);
-            assert!(visual.debug_bounds("REMOTE_CONTROL_FAILED").is_some());
+            assert!(visual.debug_bounds("REMOTE_CONTROL_FAILED").is_none());
+            assert!(visual.debug_bounds("GLOBAL_TOAST").is_some());
+            window
+                .read_with(&visual, |root, _| {
+                    assert!(root.remote_client.workspace().unwrap().terminals["s"].control_failed);
+                })
+                .unwrap();
             let attaches = fake.attaches.lock().unwrap().len();
             window
                 .update(&mut cx, |root, _, cx| {
@@ -5639,10 +5659,15 @@ fn take_control_failure_is_visible_and_reselecting_current_computer_preserves_th
                 .unwrap();
             cx.run_until_parked();
             let mut visual = VisualTestContext::from_window(window.into(), &cx);
-            assert!(
-                visual.debug_bounds("REMOTE_CONTROL_FAILED").is_some(),
-                "a chat hidden by a mission keeps its pane"
-            );
+            assert!(visual.debug_bounds("REMOTE_CONTROL_FAILED").is_none());
+            window
+                .read_with(&visual, |root, _| {
+                    assert!(
+                        root.remote_client.workspace().unwrap().terminals["s"].control_failed,
+                        "a chat hidden by a mission keeps its pane"
+                    );
+                })
+                .unwrap();
             assert!(
                 visual.debug_bounds("REMOTE_TAKEN_BACK").is_some(),
                 "switching back does not take control from the host desktop"
@@ -7193,9 +7218,9 @@ fn last_member_removal_relies_on_host_tab_deletion_and_empty_tabs_archive_explic
             .read_with(&cx, |root, _| {
                 let remote = root.remote_client.workspace().unwrap();
                 assert!(
-                    remote.action_error.is_none(),
+                    root.toasts.active().is_none(),
                     "{case}: {:?}",
-                    remote.action_error
+                    root.toasts.active().map(|toast| &toast.message)
                 );
                 assert!(remote.actions_pending.is_empty());
                 assert!(
@@ -7212,7 +7237,7 @@ fn last_member_removal_relies_on_host_tab_deletion_and_empty_tabs_archive_explic
             .read_with(&cx, |root, _| {
                 let remote = root.remote_client.workspace().unwrap();
                 assert!(!remote.layouts.contains_key("remote-tab"));
-                assert!(remote.action_error.is_none());
+                assert!(root.toasts.active().is_none());
                 assert!(remote.layout_hints.is_empty());
                 if case == "batch" {
                     assert_eq!(remote.layouts["surviving-tab"].all_session_ids(), ["keep"]);
@@ -7329,7 +7354,7 @@ fn navigating_before_results_or_confirming_pushes_cancels_remote_activation() {
                     assert!(remote.activate_placement.is_none());
                     assert!(remote.activate_tab.is_none());
                     assert!(remote.actions_pending.is_empty());
-                    assert!(remote.action_error.is_none());
+                    assert!(root.toasts.active().is_none());
                     assert!(remote.shell_placement.lock().unwrap().is_none());
                 })
                 .unwrap();
@@ -7401,7 +7426,7 @@ fn late_shell_placement_failure_settles_without_showing_errors_or_retrying_in_an
         .update(&mut cx, |root, _, cx| {
             let remote = root.remote_client.workspace().unwrap();
             assert!(remote.actions_pending.is_empty());
-            assert!(remote.action_error.is_none());
+            assert!(root.toasts.active().is_none());
             assert!(remote.shell_placement.lock().unwrap().is_none());
             let draft = root.front_page_layout().unwrap().clone();
             root.remote_start_shell(draft, None, (80, 24), cx);
@@ -9004,7 +9029,12 @@ fn remote_resume_and_fork_refusals_offer_host_scoped_update_recovery() {
             click_drawn(&mut visual, "LAUNCHER_UPDATE_ACTION");
         }
         let chat_error = window
-            .read_with(&visual, |root, _| root.chat_error.clone())
+            .read_with(&visual, |root, _| {
+                root.toasts
+                    .active()
+                    .filter(|toast| toast.tone == crate::toast::ToastTone::Error)
+                    .map(|toast| toast.message.clone())
+            })
             .unwrap();
         assert_eq!(
             fake.request_count("runtimeTaskStart"),
@@ -9530,11 +9560,9 @@ fn remote_chat_archive_tracks_linked_mission_pending_state_across_hosts_and_erro
     window
         .read_with(&cx, |root, cx| {
             assert!(root
-                .remote_client
-                .workspace()
-                .unwrap()
-                .action_error
-                .is_some());
+                .toasts
+                .active()
+                .is_some_and(|toast| toast.tone == crate::toast::ToastTone::Error));
             assert!(!root.sidebar_archiving_session("s", cx));
             assert!(!root.sidebar_archiving_mission("remote-mission", cx));
             let attentions = root.front_page_sidebar().read(cx).remote_row_attentions(cx);
@@ -10610,12 +10638,24 @@ fn free_remote_terminal_auto_takes_once_per_uncontrolled_episode_and_never_steal
     cx.run_until_parked();
 
     // Auto-claim uses `remote_claim_control` (`IfFree`), never force `remote_take_control`.
-    // When the claim fails, `REMOTE_CONTROL_FAILED` appears and passive syncs do not loop.
+    // When the claim fails, a control-failed error toast appears (never the retired strip) and
+    // passive syncs do not loop.
     assert_eq!(fake.claims.lock().unwrap().len(), 1);
     assert!(fake.takes.lock().unwrap().is_empty());
     let mut visual = VisualTestContext::from_window(window.into(), &cx);
     assert!(visual.debug_bounds("REMOTE_TAKEN_BACK").is_none());
-    assert!(visual.debug_bounds("REMOTE_CONTROL_FAILED").is_some());
+    assert!(visual.debug_bounds("REMOTE_CONTROL_FAILED").is_none());
+    assert!(visual.debug_bounds("GLOBAL_TOAST").is_some());
+    assert!(visual.debug_bounds("TOAST_ACTION").is_some());
+    window
+        .read_with(&visual, |root, _| {
+            assert!(root.remote_client.workspace().unwrap().terminals["s"].control_failed);
+            assert_eq!(
+                root.toasts.active().map(|toast| toast.message.as_str()),
+                Some(crate::i18n::text("client.take_control_failed"))
+            );
+        })
+        .unwrap();
     window
         .update(&mut visual, |root, _, cx| root.sync_remote_state(cx))
         .unwrap();
@@ -10673,7 +10713,13 @@ fn free_remote_terminal_auto_takes_once_per_uncontrolled_episode_and_never_steal
     }
     assert!(mirror.control().desktop());
     assert!(visual.debug_bounds("REMOTE_CONTROL_FAILED").is_none());
+    assert!(visual.debug_bounds("GLOBAL_TOAST").is_none());
     assert!(visual.debug_bounds("REMOTE_TAKEN_BACK").is_none());
+    window
+        .read_with(&visual, |root, _| {
+            assert!(!root.remote_client.workspace().unwrap().terminals["s"].control_failed);
+        })
+        .unwrap();
 
     // Deterministic race: client observes `None` and queues automatic `IfFree` claim, but before
     // the request applies on the host, `Host desktop` or another `Browser` takes ownership.
@@ -14059,13 +14105,14 @@ fn remote_auto_take_recovers_after_occupied_and_release_frames_coalesced_in_same
         visual.executor().advance_clock(Duration::from_millis(4));
         visual.run_until_parked();
         fake.claims.lock().unwrap().len() == 1
-            && visual.debug_bounds("REMOTE_CONTROL_FAILED").is_some()
+            && visual.debug_bounds("REMOTE_CONTROL_FAILED").is_none()
+            && visual.debug_bounds("GLOBAL_TOAST").is_some()
             && window
                 .read_with(visual, |root, _| {
                     root.remote_client
                         .workspace()
                         .and_then(|ws| ws.terminals.get("s"))
-                        .is_some_and(|pane| pane.auto_taken)
+                        .is_some_and(|pane| pane.auto_taken && pane.control_failed)
                 })
                 .unwrap()
     });
@@ -14212,10 +14259,12 @@ fn remote_auto_take_recovers_after_occupied_and_release_frames_coalesced_in_same
     assert_eq!(fake.claims.lock().unwrap().len(), 2);
     assert!(window
         .read_with(&visual, |root, _| {
-            root.remote_client.workspace().unwrap().terminals["s"].auto_taken
+            let pane = &root.remote_client.workspace().unwrap().terminals["s"];
+            pane.auto_taken && !pane.control_failed
         })
         .unwrap());
     assert!(visual.debug_bounds("REMOTE_CONTROL_FAILED").is_none());
+    assert!(visual.debug_bounds("GLOBAL_TOAST").is_none());
     assert!(visual.debug_bounds("REMOTE_TAKEN_BACK").is_none());
 
     // Advancing the 4 ms wake timer must recognize the intervening occupied episode, issue
@@ -14230,9 +14279,12 @@ fn remote_auto_take_recovers_after_occupied_and_release_frames_coalesced_in_same
                 && mirror.control().desktop()
                 && visual.debug_bounds("REMOTE_TAKEN_BACK").is_none()
                 && visual.debug_bounds("REMOTE_CONTROL_FAILED").is_none()
+                && visual.debug_bounds("GLOBAL_TOAST").is_none()
                 && window
                     .read_with(visual, |root, cx| {
-                        !root.remote_client.workspace().unwrap().terminals["s"].auto_taken
+                        let pane = &root.remote_client.workspace().unwrap().terminals["s"];
+                        !pane.auto_taken
+                            && !pane.control_failed
                             && root.session_is_interactive("s", cx)
                     })
                     .unwrap()

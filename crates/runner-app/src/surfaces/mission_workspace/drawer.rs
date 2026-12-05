@@ -138,11 +138,10 @@ impl MissionWorkspace {
         }
         match self.persist_mission_layout(cx) {
             Ok(()) => {
-                self.error = None;
                 let layout = self.layout.clone();
                 if let Err(error) = self.resume_visible_drawer_shell_on_launch(&layout, window, cx)
                 {
-                    self.error = Some(error.to_string().into());
+                    self.report_error(error.to_string(), cx);
                 }
                 if self.layout.drawer.open() {
                     if let Some(session_id) = self.layout.drawer.active_shell() {
@@ -155,7 +154,7 @@ impl MissionWorkspace {
             }
             Err(error) => {
                 self.layout = original;
-                self.error = Some(error.to_string().into());
+                self.report_error(error.to_string(), cx);
             }
         }
         cx.notify();
@@ -176,18 +175,17 @@ impl MissionWorkspace {
         }
         match self.persist_mission_layout(cx) {
             Ok(()) => {
-                self.error = None;
                 let layout = self.layout.clone();
                 if let Err(error) = self.resume_visible_drawer_shell_on_launch(&layout, window, cx)
                 {
-                    self.error = Some(error.to_string().into());
+                    self.report_error(error.to_string(), cx);
                 }
                 self.drawer_was_focused = true;
                 self.focus_mission_drawer_terminal(session_id, window, cx);
             }
             Err(error) => {
                 self.layout = original;
-                self.error = Some(error.to_string().into());
+                self.report_error(error.to_string(), cx);
             }
         }
         cx.notify();
@@ -287,14 +285,16 @@ impl MissionWorkspace {
                     };
                     match result {
                         Ok(()) => {
-                            this.error = None;
                             this.remote_navigation_changed(cx);
                         }
                         Err(error) => {
-                            this.error = Some(action_failure(
-                                crate::i18n::message("mission.shell_action"),
-                                error.to_string(),
-                            ))
+                            this.report_shell_error(
+                                action_failure(
+                                    crate::i18n::message("mission.shell_action"),
+                                    error.to_string(),
+                                ),
+                                cx,
+                            );
                         }
                     }
                     cx.notify();
@@ -324,7 +324,6 @@ impl MissionWorkspace {
 
             match result {
                 Ok(session_id) => {
-                    this.error = None;
                     this.drawer_exit_codes.remove(&session_id);
                     this.begin_mission_transition(
                         &session_id,
@@ -342,7 +341,7 @@ impl MissionWorkspace {
                     this.layout = original;
                     let _ = this.persist_mission_layout(cx);
                     this.refresh_store(StoreRefreshKind::All, cx);
-                    this.error = Some(error.to_string().into());
+                    this.report_error(error.to_string(), cx);
                 }
             }
             cx.notify();
@@ -395,7 +394,6 @@ impl MissionWorkspace {
                 window,
                 cx,
             );
-            self.error = None;
             self.drawer_exit_codes.remove(session_id);
         }
         let Some(operation) =
@@ -429,13 +427,13 @@ impl MissionWorkspace {
                             cx,
                         ) {
                             this.transitions.remove(&target);
-                            this.error = Some(error.to_string().into());
+                            this.report_error(error.to_string(), cx);
                         }
                         this.focus_mission_drawer_terminal(&target, window, cx);
                     }
                     Err(error) => {
                         this.transitions.remove(&target);
-                        this.error = Some(error.into());
+                        this.report_error(error, cx);
                         this.refresh_store(StoreRefreshKind::All, cx);
                     }
                 }
@@ -486,7 +484,6 @@ impl MissionWorkspace {
         };
         if !remote {
             self.closing_drawer_shells.insert(session_id.to_owned());
-            self.error = None;
         }
         let origin_focus = window.focused(cx);
         let origin_in_drawer = self.drawer_focused(window, cx);
@@ -541,7 +538,7 @@ impl MissionWorkspace {
                         if let Err(error) =
                             this.resume_visible_drawer_shell_on_launch(&layout, window, cx)
                         {
-                            this.error = Some(error.to_string().into());
+                            this.report_error(error.to_string(), cx);
                         }
                         if !this.layout.drawer.open() || this.layout.drawer.active_shell().is_none()
                         {
@@ -575,7 +572,7 @@ impl MissionWorkspace {
                             }
                         }
                     }
-                    Err(error) => this.error = Some(error.into()),
+                    Err(error) => this.report_error(error, cx),
                 }
                 cx.notify();
             });
@@ -611,7 +608,7 @@ impl MissionWorkspace {
         }
         self.drawer_resizing = false;
         if let Err(error) = self.persist_mission_layout(cx) {
-            self.error = Some(error.to_string().into());
+            self.report_error(error.to_string(), cx);
         }
         cx.notify();
     }

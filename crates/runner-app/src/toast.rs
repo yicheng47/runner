@@ -1,5 +1,7 @@
 use std::time::Instant;
 
+use runner_app::pane_layout::PaneLayout;
+
 pub const DEFAULT_TOAST_DURATION_MS: u64 = 4_000;
 pub const ERROR_TOAST_DURATION_MS: u64 = 6_000;
 
@@ -35,6 +37,18 @@ impl ToastTone {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToastActionKind {
     OpenRemote,
+    RetryRemoteShell {
+        computer_id: String,
+        draft: PaneLayout,
+    },
+    RetryMissionShell {
+        remote: bool,
+        mission_id: String,
+    },
+    RetryRemoteControl {
+        computer_id: String,
+        session_id: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -58,6 +72,30 @@ impl ToastAction {
         Self::new(
             runner_app::i18n::message("remote.open_remote"),
             ToastActionKind::OpenRemote,
+        )
+    }
+
+    pub fn retry_remote_shell(computer_id: String, draft: PaneLayout) -> Self {
+        Self::new(
+            runner_app::i18n::message("ui.retry"),
+            ToastActionKind::RetryRemoteShell { computer_id, draft },
+        )
+    }
+
+    pub fn retry_mission_shell(remote: bool, mission_id: String) -> Self {
+        Self::new(
+            runner_app::i18n::message("ui.retry"),
+            ToastActionKind::RetryMissionShell { remote, mission_id },
+        )
+    }
+
+    pub fn retry_remote_control(computer_id: String, session_id: String) -> Self {
+        Self::new(
+            runner_app::i18n::message("ui.retry"),
+            ToastActionKind::RetryRemoteControl {
+                computer_id,
+                session_id,
+            },
         )
     }
 

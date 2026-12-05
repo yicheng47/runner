@@ -23,7 +23,6 @@ impl NativeRoot {
             if !self.chat_lifecycle.begin_stopping(session_id) {
                 return;
             }
-            self.chat_error = None;
             self.app_store.update(cx, |store, store_cx| {
                 store.remove_session_activity(session_id, store_cx)
             });
@@ -66,7 +65,7 @@ impl NativeRoot {
                 this.sync_active_chat_detail(cx);
                 match result {
                     Ok(()) => {}
-                    Err(error) => this.chat_error = Some(error.into()),
+                    Err(error) => this.show_chat_error(error, cx),
                 }
                 if this.route == AppRoute::Chat
                     && this.active_focused_session_id().as_deref() == Some(target.as_str())

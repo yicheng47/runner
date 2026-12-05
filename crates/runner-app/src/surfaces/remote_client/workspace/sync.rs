@@ -515,7 +515,6 @@ impl RemoteClient {
                     }
                 }
                 *remote.shell_placement.lock().unwrap() = None;
-                remote.action_error = None;
             }
             remote.active = Some(item);
             if changed {
@@ -953,11 +952,7 @@ impl RemoteClient {
                                         })
                                 });
                             if current {
-                                root.remote_client.report_remote_input_error(
-                                    &input_address,
-                                    error,
-                                    cx,
-                                );
+                                root.report_remote_input_error(&input_address, error, cx);
                             }
                         }
                     });
@@ -994,7 +989,9 @@ impl RemoteClient {
         };
         let mut changed = false;
         let mut has_unclaimed = false;
-        for pane in remote.terminals.values_mut() {
+        let mut cleared_control_failed = Vec::new();
+        let computer_id = remote.computer.id.clone();
+        for (session_id, pane) in remote.terminals.iter_mut() {
             let control = pane.attachment.terminal.control();
             let occupied_epoch = pane.occupied_epoch.load(Ordering::Acquire);
             if pane.auto_taken
@@ -1006,11 +1003,22 @@ impl RemoteClient {
             }
             if control.desktop() && pane.control_failed {
                 pane.control_failed = false;
+                cleared_control_failed.push(session_id.clone());
                 changed = true;
             }
             if control.controller == TerminalController::None && !pane.auto_taken {
                 has_unclaimed = true;
             }
+        }
+        if !cleared_control_failed.is_empty() {
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |root, cx| {
+                    for session_id in &cleared_control_failed {
+                        root.dismiss_remote_control_failed_toast(&computer_id, session_id, cx);
+                    }
+                });
+            });
         }
         if !has_unclaimed || remote.connection != Connection::Connected {
             return changed;

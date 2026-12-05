@@ -562,9 +562,16 @@ fn remote_answers_use_question_ids_and_posts_preserve_failed_drafts_without_synt
     cx.run_until_parked();
     workspace.read_with(&cx, |workspace, cx| {
         assert_eq!(workspace.composer_input.read(cx).text(), "Keep draft");
-        assert!(workspace.error.is_some());
         assert_eq!(workspace.events.len(), 1);
     });
+    window
+        .read_with(&cx, |root, _| {
+            assert!(root
+                .toasts
+                .active()
+                .is_some_and(|toast| toast.tone == crate::toast::ToastTone::Error));
+        })
+        .unwrap();
     assert_eq!(
         remote_test::action_trace(&fake, "post")[0]["to"],
         serde_json::json!(["coder"])
@@ -664,7 +671,6 @@ fn remote_mission_shell_retry_keeps_successful_start_and_waits_for_drawer_push()
     cx.run_until_parked();
     workspace.read_with(&cx, |workspace, _| {
         assert!(workspace.layout.drawer.shells().is_empty());
-        assert!(workspace.error.is_some());
         assert_eq!(
             workspace
                 .presentation
@@ -677,6 +683,23 @@ fn remote_mission_shell_retry_keeps_successful_start_and_waits_for_drawer_push()
             Some("started-session")
         );
     });
+    window
+        .read_with(&cx, |root, _| {
+            let toast = root
+                .toasts
+                .active()
+                .expect("shell placement refusal should emit an error toast");
+            assert_eq!(toast.tone, crate::toast::ToastTone::Error);
+            assert!(toast.message.contains("Placement refused"));
+            assert_eq!(
+                toast.action,
+                Some(crate::toast::ToastAction::retry_mission_shell(
+                    true,
+                    "remote-mission".into(),
+                ))
+            );
+        })
+        .unwrap();
     let start = &remote_test::action_trace(&fake, "startShell")[0];
     assert_eq!(start["cwd"], "C:\\host\\work");
     assert!(start["project"].is_null());
@@ -834,12 +857,14 @@ fn mission_lifecycle_waits_for_pushes_and_navigation_discards_late_errors() {
             .unwrap();
         cx.run_until_parked();
         assert_eq!(fake.request_count("stop"), 1);
-        workspace.read_with(&cx, |workspace, _| {
-            assert!(!workspace
-                .error
-                .as_ref()
-                .is_some_and(|error| error.resolve().contains("Old target failure")))
-        });
+        window
+            .read_with(&cx, |root, _| {
+                assert!(!root
+                    .toasts
+                    .active()
+                    .is_some_and(|toast| toast.message.contains("Old target failure")));
+            })
+            .unwrap();
     }
 }
 
@@ -1191,8 +1216,12 @@ fn pending_mission_rename_is_dismissed_on_connection_generation_change_without_r
         assert!(workspace.generation > generation);
         assert!(workspace.rename_modal.is_none());
         assert!(workspace.render_mission_overlays(cx).is_empty());
-        assert!(workspace.error.is_none());
     });
+    window
+        .read_with(&cx, |root, _| {
+            assert!(root.toasts.active().is_none());
+        })
+        .unwrap();
     let mut visual = VisualTestContext::from_window(window.into(), &cx);
     visual.update(|window, cx| assert!(workspace.read(cx).root_focus.is_focused(window)));
     assert_eq!(fake.request_count("rename"), 1);
@@ -3709,18 +3738,23 @@ fn remote_remove_role_confirms_handles_rejection_dismisses_on_disappear_and_upda
         "rejected removeMissionRole completion",
     );
     ws.read_with(&visual, |ws, _| {
-        assert!(ws
-            .error
-            .as_ref()
-            .is_some_and(|e| e.resolve().contains("resumed or restarted")));
         assert_eq!(ws.members().len(), 2);
     });
+    window
+        .read_with(&visual, |root, _| {
+            assert!(root
+                .toasts
+                .active()
+                .is_some_and(|toast| toast.tone == crate::toast::ToastTone::Error
+                    && toast.message.contains("resumed or restarted")));
+        })
+        .unwrap();
 
     // Successful removal dispatches removeMissionRole; pushed Overview removes card, closes active tab to Feed, and records removedHandles.
     window
-        .update(&mut visual, |_, window, cx| {
+        .update(&mut visual, |root, window, cx| {
+            root.dismiss_toast(cx);
             ws.update(cx, |ws, cx| {
-                ws.error = None;
                 ws.remove_role("member", "coder", window, cx);
             });
         })

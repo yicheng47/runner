@@ -205,12 +205,6 @@ impl RemoteClient {
         Some(tab)
     }
 
-    pub(crate) fn set_error(&mut self, error: String) {
-        if let Some(remote) = self.workspace.as_mut() {
-            remote.action_error = Some(error);
-        }
-    }
-
     pub(crate) fn activate_mission(&mut self, id: String) {
         if let Some(remote) = self.workspace.as_mut() {
             remote.activate_mission = Some(id);

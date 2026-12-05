@@ -1316,10 +1316,13 @@ impl MissionWorkspace {
                 let result = task.await;
                 let _ = weak.update(cx, |this, cx| {
                     if let Err(error) = result {
-                        this.error = Some(crate::i18n::messagef(
-                            "format.couldn_t_reveal_the_working_directory",
-                            &[("error", (error).to_string())],
-                        ));
+                        this.report_error(
+                            crate::i18n::messagef(
+                                "format.couldn_t_reveal_the_working_directory",
+                                &[("error", (error).to_string())],
+                            ),
+                            cx,
+                        );
                         cx.notify();
                     }
                 });

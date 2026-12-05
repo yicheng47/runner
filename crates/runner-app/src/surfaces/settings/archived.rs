@@ -18,7 +18,7 @@ use runner_core::protocol::session::DirectSessionEntry;
 use crate::app_store::{AppStore, StoreRefreshKind};
 use crate::chat_icon::ChatIcon;
 use crate::surfaces::worktree_restore::{
-    classify_restore_failure, render_restore_fallback_banner, RestoreFallbackPrompt,
+    classify_restore_failure, render_restore_fallback_alert, RestoreFallbackPrompt,
 };
 use crate::theme;
 use crate::NativeRoot;
@@ -654,29 +654,24 @@ impl Render for ArchivedPane {
                         let busy = self
                             .restoring
                             .contains(&(fallback.item.kind, fallback.item.id.clone()));
-                        div()
-                            .rounded(rems(8. / 16.))
-                            .overflow_hidden()
-                            .border_1()
-                            .border_color(gpui::rgb(0x4a2226))
-                            .child(render_restore_fallback_banner(
-                                "archived",
-                                &fallback.prompt,
-                                busy,
-                                move |_, cx| {
-                                    restore_pane.update(cx, |this, cx| {
-                                        if let Some(fb) = this.restore_fallback.take() {
-                                            this.restore_with_options(fb.item, true, cx);
-                                        }
-                                    });
-                                },
-                                move |_, cx| {
-                                    dismiss_pane.update(cx, |this, cx| {
-                                        this.restore_fallback = None;
-                                        cx.notify();
-                                    });
-                                },
-                            ))
+                        render_restore_fallback_alert(
+                            "archived",
+                            &fallback.prompt,
+                            busy,
+                            move |_, cx| {
+                                restore_pane.update(cx, |this, cx| {
+                                    if let Some(fb) = this.restore_fallback.take() {
+                                        this.restore_with_options(fb.item, true, cx);
+                                    }
+                                });
+                            },
+                            move |_, cx| {
+                                dismiss_pane.update(cx, |this, cx| {
+                                    this.restore_fallback = None;
+                                    cx.notify();
+                                });
+                            },
+                        )
                     }),
             )
             .children(content)

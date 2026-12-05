@@ -146,13 +146,16 @@ impl MissionWorkspace {
                                 .any(|shell_id| shell_id == session_id)
                     });
                 if relevant {
-                    self.error = event
+                    if let Some(message) = event
                         .payload
                         .get("message")
                         .and_then(serde_json::Value::as_str)
-                        .map(|message| {
-                            action_failure(crate::i18n::message("action.write_terminal"), message)
-                        });
+                    {
+                        self.report_error(
+                            action_failure(crate::i18n::message("action.write_terminal"), message),
+                            cx,
+                        );
+                    }
                     cx.notify();
                 }
             }
@@ -259,7 +262,7 @@ impl MissionWorkspace {
                                     if let Err(error) = self.ensure_mission_terminal_attached(
                                         session_id, status, window, cx,
                                     ) {
-                                        self.error = Some(error.to_string().into());
+                                        self.report_error(error.to_string(), cx);
                                     }
                                 }
                             }
@@ -440,10 +443,10 @@ impl MissionWorkspace {
                         }
                         this.sync_mission_copy_entities(cx);
                         if let Err(error) = this.ensure_mission_terminals_attached(window, cx) {
-                            this.error = Some(error.to_string().into());
+                            this.report_error(error.to_string(), cx);
                         }
                     }
-                    Err(error) => this.error = Some(error.into()),
+                    Err(error) => this.report_error(error, cx),
                 }
                 cx.notify();
             });

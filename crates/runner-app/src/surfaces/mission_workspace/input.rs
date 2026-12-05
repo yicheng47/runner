@@ -46,7 +46,7 @@ impl MissionWorkspace {
             let result = bg.await;
             let _ = weak.update(cx, |this, cx| {
                 if let Err(error) = result {
-                    this.error = Some(error.to_string().into());
+                    this.report_error(error.to_string(), cx);
                     cx.notify();
                 }
                 this.mark_viewed_in_flight = false;
@@ -209,7 +209,7 @@ impl MissionWorkspace {
         }
         self.mark_active_session_viewed(window, cx);
         if let Err(error) = self.ensure_mission_terminals_attached(window, cx) {
-            self.error = Some(error.to_string().into());
+            self.report_error(error.to_string(), cx);
         }
         self.focus_active_mission_terminal(window, cx);
         cx.notify();
@@ -310,13 +310,12 @@ impl MissionWorkspace {
             cx,
         ) {
             Ok(true) => {
-                self.error = None;
                 cx.stop_propagation();
                 cx.notify();
             }
             Ok(false) => {}
             Err(error) => {
-                self.error = Some(error.to_string().into());
+                self.report_error(error.to_string(), cx);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -367,7 +366,7 @@ impl MissionWorkspace {
             return;
         };
         if let Err(error) = crate::terminal::input::paste(&chat.terminal, &paste, runtime) {
-            self.error = Some(error.to_string().into());
+            self.report_error(error.to_string(), cx);
         }
     }
 
@@ -389,7 +388,7 @@ impl MissionWorkspace {
         };
         chat.terminal_focus.focus(window, cx);
         if let Err(error) = chat.terminal.paste(&text) {
-            self.error = Some(error.to_string().into());
+            self.report_error(error.to_string(), cx);
         }
         cx.notify();
     }
@@ -404,13 +403,13 @@ impl MissionWorkspace {
             return;
         }
         let Some(chat) = self.attached.get(session_id) else {
-            self.error = Some(crate::i18n::message("ui.terminal_is_not_attached"));
+            self.report_error(crate::i18n::message("ui.terminal_is_not_attached"), cx);
             cx.notify();
             return;
         };
         let terminal = Arc::clone(&chat.terminal);
         if let Err(error) = terminal.send_key("enter", false, false, false, None) {
-            self.error = Some(error.to_string().into());
+            self.report_error(error.to_string(), cx);
             cx.notify();
             return;
         }

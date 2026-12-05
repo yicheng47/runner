@@ -18,16 +18,15 @@ impl NativeRoot {
         let root = cx.weak_entity();
         let log_path = self.log_dir.join("runnerd.log");
         Some(
-            runner_app::ui::notice_banner(
+            runner_app::ui::WorkspaceBanner::new(
+                "daemon-crash-banner",
+                runner_app::ui::Tone::Danger,
                 div()
                     .debug_selector(|| "DAEMON_CRASH_MESSAGE".into())
-                    .truncate()
                     .child(message),
-                runner_app::ui::Tone::Danger,
             )
-            .id("daemon-crash-banner")
-            .debug_selector(|| "DAEMON_CRASH_BANNER".into())
-            .child(
+            .debug_selector("DAEMON_CRASH_BANNER")
+            .action(
                 div()
                     .flex_none()
                     .debug_selector(|| "DAEMON_OPEN_LOG".into())
@@ -38,14 +37,14 @@ impl NativeRoot {
                             .on_press(move |_, cx| cx.reveal_path(&log_path)),
                     ),
             )
-            .child(
+            .action(
                 div()
                     .flex_none()
                     .debug_selector(|| "DAEMON_TRY_AGAIN".into())
                     .child(
                         Button::new("daemon-try-again", crate::i18n::text("ui.try_again"))
                             .size(ButtonSize::Sm)
-                            .radius(8.)
+                            .radius(6.)
                             .variant(runner_app::ui::ButtonVariant::Secondary)
                             .disabled(self.daemon_retrying)
                             .loading(self.daemon_retrying)
@@ -251,6 +250,120 @@ impl NativeRoot {
         cx.notify();
     }
 
+    pub(crate) fn show_chat_error(
+        &mut self,
+        message: impl Into<runner_app::i18n::Text>,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_toast(message, ToastTone::Error, cx);
+    }
+
+    pub(crate) fn show_remote_action_error(
+        &mut self,
+        error: String,
+        retry: Option<(String, PaneLayout)>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((computer_id, draft)) = retry {
+            self.show_toast_with_action(
+                error,
+                ToastTone::Error,
+                crate::toast::ToastAction::retry_remote_shell(computer_id, draft),
+                cx,
+            );
+        } else {
+            self.show_toast(error, ToastTone::Error, cx);
+        }
+    }
+
+    pub(crate) fn show_remote_control_failed(
+        &mut self,
+        computer_id: String,
+        session_id: String,
+        retryable: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let message = crate::i18n::message("client.take_control_failed");
+        if retryable {
+            self.show_toast_with_action(
+                message,
+                ToastTone::Error,
+                crate::toast::ToastAction::retry_remote_control(computer_id, session_id),
+                cx,
+            );
+        } else {
+            self.show_toast(message, ToastTone::Error, cx);
+        }
+    }
+
+    pub(crate) fn dismiss_remote_control_failed_toast(
+        &mut self,
+        computer_id: &str,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let matches = self.toasts.active().is_some_and(|toast| {
+            matches!(
+                &toast.action,
+                Some(crate::toast::ToastAction {
+                    kind: crate::toast::ToastActionKind::RetryRemoteControl {
+                        computer_id: active_computer,
+                        session_id: active_session,
+                    },
+                    ..
+                }) if active_computer == computer_id && active_session == session_id
+            ) || toast.message == crate::i18n::text("client.take_control_failed")
+        });
+        if matches {
+            self.toast_timer = None;
+            let _ = self.toasts.dismiss();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn dismiss_error_toast(&mut self, cx: &mut Context<Self>) {
+        if self
+            .toasts
+            .active()
+            .is_some_and(|toast| toast.tone == ToastTone::Error)
+        {
+            self.dismiss_toast(cx);
+        }
+    }
+
+    pub(crate) fn dismiss_stale_remote_shell_toast(&mut self, cx: &mut Context<Self>) {
+        let is_remote_shell = self.toasts.active().is_some_and(|toast| {
+            matches!(
+                &toast.action,
+                Some(crate::toast::ToastAction {
+                    kind: crate::toast::ToastActionKind::RetryRemoteShell { .. },
+                    ..
+                })
+            )
+        });
+        if is_remote_shell {
+            self.dismiss_toast(cx);
+        }
+    }
+
+    pub(crate) fn dismiss_remote_toasts(&mut self, cx: &mut Context<Self>) {
+        let is_remote = self.toasts.active().is_some_and(|toast| {
+            toast.tone == ToastTone::Error
+                || matches!(
+                    &toast.action,
+                    Some(crate::toast::ToastAction {
+                        kind: crate::toast::ToastActionKind::RetryRemoteShell { .. }
+                            | crate::toast::ToastActionKind::RetryRemoteControl { .. }
+                            | crate::toast::ToastActionKind::RetryMissionShell { remote: true, .. },
+                        ..
+                    })
+                )
+        });
+        if is_remote {
+            self.dismiss_toast(cx);
+        }
+    }
+
     pub(crate) fn dismiss_toast(&mut self, cx: &mut Context<Self>) {
         self.toast_timer = None;
         if let Some(dismissed) = self.toasts.dismiss() {
@@ -293,7 +406,22 @@ impl NativeRoot {
         }));
     }
 
-    fn on_toast_closed(&mut self, _toast: &crate::toast::Toast) {}
+    fn on_toast_closed(&mut self, toast: &crate::toast::Toast) {
+        if let Some(crate::toast::ToastAction {
+            kind:
+                crate::toast::ToastActionKind::RetryRemoteControl {
+                    computer_id,
+                    session_id,
+                },
+            ..
+        }) = &toast.action
+        {
+            self.remote_client
+                .clear_control_failed(computer_id, session_id);
+        } else if toast.message == crate::i18n::text("client.take_control_failed") {
+            self.remote_client.clear_all_control_failed();
+        }
+    }
 
     fn invoke_toast_action(
         &mut self,
@@ -306,6 +434,33 @@ impl NativeRoot {
         match kind {
             crate::toast::ToastActionKind::OpenRemote => {
                 self.enter_settings_route(Some("remote"), window, cx);
+            }
+            crate::toast::ToastActionKind::RetryRemoteShell { computer_id, draft } => {
+                if self.remote_client.can_retry_remote_shell(&computer_id) {
+                    self.remote_start_shell(draft, None, (INITIAL_COLS, INITIAL_ROWS), cx);
+                }
+            }
+            crate::toast::ToastActionKind::RetryMissionShell { remote, mission_id } => {
+                let workspace = if remote {
+                    self.remote_client.mission_workspace()
+                } else {
+                    Some(self.mission_workspace.clone())
+                };
+                if let Some(workspace) = workspace {
+                    workspace.update(cx, |ws, ws_cx| {
+                        if ws.mission_id.as_deref() == Some(mission_id.as_str()) {
+                            ws.add_terminal_drawer_shell(window, ws_cx);
+                        }
+                    });
+                }
+            }
+            crate::toast::ToastActionKind::RetryRemoteControl {
+                computer_id,
+                session_id,
+            } => {
+                if self.remote_client.computer_id() == Some(computer_id.as_str()) {
+                    self.remote_client.take_remote_control(&session_id, cx);
+                }
             }
         }
         cx.notify();

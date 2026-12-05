@@ -337,7 +337,7 @@ impl NativeRoot {
                                     .gates
                                     .insert(key, SessionGate { gate, action });
                             } else {
-                                root.chat_error = Some(error.message.into());
+                                root.show_chat_error(error.message, cx);
                             }
                         }
                     }

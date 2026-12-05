@@ -18,9 +18,59 @@ use crate::surfaces::mission_workspace::feed_model::{
 use crate::*;
 
 impl MissionWorkspace {
-    pub(crate) fn clear_connection_error(&mut self, cx: &mut Context<Self>) {
-        self.error = None;
-        cx.notify();
+    pub(super) fn report_error(
+        &self,
+        message: impl Into<crate::i18n::Text>,
+        cx: &mut Context<Self>,
+    ) {
+        self.report_error_with_action(message, None, cx);
+    }
+
+    pub(super) fn report_shell_error(
+        &self,
+        message: impl Into<crate::i18n::Text>,
+        cx: &mut Context<Self>,
+    ) {
+        let action = (self.presentation.shell_retry_available()
+            && self.remote_supports(&["layout"])
+            && !self.presentation.shell_pending())
+        .then(|| {
+            self.mission_id.clone().map(|mission_id| {
+                crate::toast::ToastAction::retry_mission_shell(
+                    self.presentation.is_remote(),
+                    mission_id,
+                )
+            })
+        })
+        .flatten();
+        self.report_error_with_action(message, action, cx);
+    }
+
+    fn report_error_with_action(
+        &self,
+        message: impl Into<crate::i18n::Text>,
+        action: Option<crate::toast::ToastAction>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.app_store.read(cx).daemon_disconnected {
+            return;
+        }
+        let shell = self.shell.clone();
+        let message = message.into();
+        cx.defer(move |cx| {
+            let _ = shell.update(cx, |root, root_cx| {
+                if let Some(action) = action {
+                    root.show_toast_with_action(
+                        message,
+                        crate::toast::ToastTone::Error,
+                        action,
+                        root_cx,
+                    );
+                } else {
+                    root.show_toast(message, crate::toast::ToastTone::Error, root_cx);
+                }
+            });
+        });
     }
 
     pub(crate) fn new(
@@ -269,7 +319,7 @@ impl MissionWorkspace {
             _composer_subscription: composer_subscription,
             loading: false,
             loading_overlay_visible: false,
-            error: None,
+            last_render_attach_error: None,
             warning: None,
             restore_fallback: None,
             active_tab: MissionTab::Feed,
@@ -393,7 +443,7 @@ impl MissionWorkspace {
         self.composer_anchor = None;
         self.loading = true;
         self.loading_overlay_visible = false;
-        self.error = None;
+        self.last_render_attach_error = None;
         self.warning = None;
         self.restore_fallback = None;
         self.active_tab = MissionTab::Feed;
@@ -912,7 +962,7 @@ impl MissionWorkspace {
             && !self.archived()
         {
             if let Err(error) = self.load_mission_layout(cx) {
-                self.error = Some(error.to_string().into());
+                self.report_error(error.to_string(), cx);
             }
         }
         let pin_moved = self

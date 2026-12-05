@@ -489,7 +489,7 @@ fn capped_banner_survives_failed_requests_and_try_again_until_reconnect() {
         .update(&mut cx, |root, _, cx| {
             let error = root.core(cx).role_list().unwrap_err().to_string();
             root.error = Some(error.clone().into());
-            root.chat_error = Some(error.into());
+            root.show_chat_error(error, cx);
             root.show_toast("Saved", ToastTone::Success, cx);
             cx.notify();
         })
@@ -514,7 +514,7 @@ fn capped_banner_survives_failed_requests_and_try_again_until_reconnect() {
     });
     window
         .read_with(&cx, |root, _| {
-            assert!(root.chat_error.is_none() && !root.daemon_retrying)
+            assert!(root.toasts.active().is_none() && !root.daemon_retrying)
         })
         .unwrap();
 }
@@ -785,12 +785,18 @@ fn capped_banner_stays_in_each_windows_main_content() {
     assert!(text.size.height < banner.size.height);
     assert!(text.right() <= log.left() && log.right() <= retry.left());
     assert!(retry.right() <= banner.right());
-    assert!(chat_visual.debug_bounds("NOTICE_BANNER_ICON").is_some());
+    assert!(chat_visual.debug_bounds("WORKSPACE_BANNER_ICON").is_some());
+    assert!(
+        chat_visual
+            .debug_bounds("WORKSPACE_BANNER_DISMISS")
+            .is_none(),
+        "daemon outage banner must not render a dismiss × button"
+    );
     assert!(chat_visual.debug_bounds("GLOBAL_TOAST").is_none());
     let content = other_visual.debug_bounds("APP_CONTENT_COLUMN").unwrap();
     let other_banner = other_visual.debug_bounds("DAEMON_CRASH_BANNER").unwrap();
-    assert_eq!(other_banner.left(), content.left() + px(1.));
-    assert_eq!(other_banner.right(), content.right() - px(1.));
+    assert_eq!(other_banner.left(), content.left() + px(1.) + px(8.));
+    assert_eq!(other_banner.right(), content.right() - px(1.) - px(8.));
     for route in [
         AppRoute::Mission("test-mission".into()),
         AppRoute::Settings,
@@ -807,12 +813,12 @@ fn capped_banner_stays_in_each_windows_main_content() {
         if matches!(route, AppRoute::Mission(_)) {
             let center = other_visual.debug_bounds("MISSION_CONTENT_COLUMN").unwrap();
             let header = other_visual.debug_bounds("MISSION_HEADER").unwrap();
-            assert_eq!(banner.top(), header.bottom());
-            assert_eq!(banner.left(), center.left());
-            assert_eq!(banner.right(), center.right());
+            assert_eq!(banner.top(), header.bottom() + px(8.));
+            assert_eq!(banner.left(), center.left() + px(8.));
+            assert_eq!(banner.right(), center.right() - px(8.));
         } else {
-            assert_eq!(banner.left(), content.left() + px(1.));
-            assert_eq!(banner.right(), content.right() - px(1.));
+            assert_eq!(banner.left(), content.left() + px(1.) + px(8.));
+            assert_eq!(banner.right(), content.right() - px(1.) - px(8.));
             if route == AppRoute::Settings {
                 let track = other_visual
                     .debug_bounds("SETTINGS_CONTENT_SCROLLBAR_TRACK")

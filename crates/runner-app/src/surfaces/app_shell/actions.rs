@@ -216,7 +216,7 @@ impl NativeRoot {
                         self.mark_active_tab_viewed(window, cx);
                         self.focus_active_terminal(window, cx);
                     }
-                    Err(error) => self.chat_error = Some(error.to_string().into()),
+                    Err(error) => self.show_chat_error(error.to_string(), cx),
                 }
                 cx.notify();
             }
@@ -260,7 +260,7 @@ impl NativeRoot {
         self.sync_active_project_from_active_tab(cx);
         match self.ensure_active_tab_attached(window, cx) {
             Ok(()) => self.settle_active_tab(window, cx),
-            Err(error) => self.chat_error = Some(error.to_string().into()),
+            Err(error) => self.show_chat_error(error.to_string(), cx),
         }
         cx.notify();
     }
