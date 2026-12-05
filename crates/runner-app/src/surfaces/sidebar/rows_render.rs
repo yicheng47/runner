@@ -525,7 +525,7 @@ impl Sidebar {
         node: NodeRow,
         project: crate::surfaces::front_page::model::ProjectDisplay,
         nested: Vec<SidebarRow>,
-        attention: AttentionState,
+        _attention: AttentionState,
         visible_projects: Vec<String>,
         tab_index_by_node: &HashMap<String, u8>,
         launcher_row: Option<&ProjectScope>,
@@ -542,37 +542,15 @@ impl Sidebar {
             matches!(launcher_row, Some(ProjectScope::Project(id)) if *id == project.id);
         let selected = launcher_row.is_none()
             && self.active_project_id.as_deref() == Some(project.id.as_str());
-        let renaming = self
-            .rename
-            .as_ref()
-            .is_some_and(|rename| rename.target.matches(NodeType::Project, &project.id));
+        let editing = self.is_editing_project(&project.id);
         let create_menu_root = cx.entity();
         let create_project_id = project.id.clone();
         let menu_root = cx.entity();
         let menu_project = project.clone();
         let toggle_id = project.id.clone();
         let context_project = project.clone();
-        let header = if renaming {
-            self.render_inline_rename_row(
-                NodeType::Project,
-                &project.id,
-                Some(if collapsed {
-                    "chevron-right.svg"
-                } else {
-                    "chevron-down.svg"
-                }),
-                (project_header_icon(collapsed), live),
-                if collapsed {
-                    attention
-                } else {
-                    AttentionState::None
-                },
-                None,
-                selected,
-                GroupHead::default(),
-                None,
-                cx,
-            )
+        let header = if editing {
+            self.render_project_editor(cx)
         } else {
             sidebar_row_shell(
                 SharedString::from(format!("sidebar-project-{}", project.id)),
@@ -597,17 +575,24 @@ impl Sidebar {
                     .group_hover("sidebar-row-actions", |icon| icon.text_color(theme::text())),
             )
             .child(sidebar_icon(project_header_icon(collapsed), live))
-            .child(
-                Tooltip::new(
+            .child(match project.cwd.clone() {
+                Some(cwd) => Tooltip::new(
                     SharedString::from(format!("project-cwd-{}", project.id)),
-                    project.cwd.clone(),
+                    cwd,
                     project_row_label(project.name.clone()).debug_selector({
                         let id = project.id.clone();
                         move || format!("SIDEBAR_PROJECT:{id}")
                     }),
                 )
-                .expand(),
-            )
+                .expand()
+                .into_any_element(),
+                None => project_row_label(project.name.clone())
+                    .debug_selector({
+                        let id = project.id.clone();
+                        move || format!("SIDEBAR_PROJECT:{id}")
+                    })
+                    .into_any_element(),
+            })
             .children(collapsed.then(|| {
                 self.render_status_attention(
                     &nested,
@@ -655,6 +640,11 @@ impl Sidebar {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.toggle_project(&toggle_id, cx);
             }))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.refresh_remote_project_paths_on_hover(cx);
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
@@ -689,7 +679,7 @@ impl Sidebar {
             node.id
         )))
         .child(header);
-        if !renaming {
+        if !editing {
             let drag = SidebarNodeDrag::new(drag_node_id, drag_label, None);
             header_wrap = header_wrap
                 .child(drag.measure())

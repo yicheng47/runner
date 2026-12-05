@@ -121,17 +121,33 @@ pub(super) enum ProjectCommand {
     /// Create a project.
     Create {
         name: String,
-        /// Project directory; defaults to the current directory.
+        /// Optional default directory for the project.
         #[arg(long)]
         path: Option<PathBuf>,
     },
+    /// Update a project's name or default directory.
+    Update {
+        project: String,
+        /// New project name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Set or change the project's default directory.
+        #[arg(long, conflicts_with = "clear_path")]
+        path: Option<PathBuf>,
+        /// Remove the project's default directory.
+        #[arg(long, conflicts_with = "path")]
+        clear_path: bool,
+    },
     /// Rename a project.
     Rename { project: String, name: String },
-    /// Delete a project and archive its members.
+    /// Delete a project, archiving its members or moving them to Recents.
     Delete {
         project: String,
+        /// Move member tabs and missions to Recents without stopping them.
+        #[arg(long, conflicts_with = "force")]
+        keep_members: bool,
         /// Allow deletion when the project has running members.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "keep_members")]
         force: bool,
     },
 }

@@ -59,8 +59,14 @@ async fn resolve_worktree_dir(
             .value
             .get("cwd")
             .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
             .map(str::to_owned)
-            .ok_or_else(|| CliError::usage(format!("project {} has no path", project.name)));
+            .ok_or_else(|| {
+                CliError::usage(format!(
+                    "project \"{}\" has no default directory; pass --cwd instead",
+                    project.name
+                ))
+            });
     }
     absolute_path(cwd.unwrap_or(Path::new(".")))
 }

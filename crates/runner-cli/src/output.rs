@@ -148,14 +148,22 @@ fn render_default(view: View, value: &Value) -> Vec<String> {
     }
 }
 
+fn project_path_value(value: Option<&Value>) -> Value {
+    match value {
+        Some(Value::String(path)) if !path.trim().is_empty() => Value::String(path.clone()),
+        _ => Value::String("—".to_owned()),
+    }
+}
+
 fn render_project_list(value: &Value) -> Vec<String> {
     let rows = array(value)
         .iter()
         .map(|row| {
+            let path = project_path_value(row.get("cwd"));
             vec![
                 cell(row.get("name")),
                 cell(row.get("id")),
-                cell(row.get("cwd")),
+                cell(Some(&path)),
             ]
         })
         .collect();
@@ -163,10 +171,11 @@ fn render_project_list(value: &Value) -> Vec<String> {
 }
 
 fn render_project(value: &Value) -> Vec<String> {
+    let path = project_path_value(value.get("cwd"));
     key_values(&[
         ("NAME", value.get("name")),
         ("ID", value.get("id")),
-        ("PATH", value.get("cwd")),
+        ("PATH", Some(&path)),
     ])
 }
 
@@ -1721,5 +1730,30 @@ mod role_change_tests {
             render_default(View::WorktreeRemove, &removed),
             vec!["Removed worktree /repo/.worktrees/feat-x"]
         );
+    }
+
+    #[test]
+    fn project_list_and_show_render_em_dash_when_cwd_is_unset() {
+        let projects = serde_json::json!([
+            {"id": "p1", "name": "Runner", "cwd": "/repo/runner"},
+            {"id": "p2", "name": "Research", "cwd": null},
+        ]);
+        assert_eq!(
+            render_default(View::ProjectList, &projects),
+            vec![
+                "NAME      ID  PATH",
+                "Runner    p1  /repo/runner",
+                "Research  p2  —",
+            ]
+        );
+        let unbound = serde_json::json!({
+            "id": "p2",
+            "name": "Research",
+            "cwd": null,
+            "position": 1,
+            "created_at": "2026-12-04T00:00:00Z",
+        });
+        let shown = render_default(View::Project, &unbound);
+        assert!(shown.iter().any(|line| line == "PATH  —"), "{shown:?}");
     }
 }

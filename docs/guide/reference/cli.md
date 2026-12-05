@@ -28,6 +28,7 @@ Every public `runner` command and option below comes from the CLI shipped with t
 - [runner project list](#runner-project-list)
 - [runner project show](#runner-project-show)
 - [runner project create](#runner-project-create)
+- [runner project update](#runner-project-update)
 - [runner project rename](#runner-project-rename)
 - [runner project delete](#runner-project-delete)
 - [runner worktree](#runner-worktree)
@@ -97,7 +98,7 @@ runner — operate Runner from a shell or a mission session
 USAGE
   runner status
   runner daemon status|stop
-  runner project list|show|create|rename|delete
+  runner project list|show|create|update|rename|delete
   runner role list|show|create|update|delete|export|import
   runner crew list|show|create|update|delete|add|set|remove|order|export|import
   runner mission list|show|start|stop|resume|archive|unarchive|rename|pin|unpin|move|link|unlink|feed|answer
@@ -508,8 +509,9 @@ Commands:
   list    List projects
   show    Show one project by ID or exact name
   create  Create a project
+  update  Update a project's name or default directory
   rename  Rename a project
-  delete  Delete a project and archive its members
+  delete  Delete a project, archiving its members or moving them to Recents
 
 Options:
       --json  Print the tool result as exact JSON
@@ -558,8 +560,27 @@ Arguments:
 
 Options:
       --json         Print the tool result as exact JSON
-      --path <PATH>  Project directory; defaults to the current directory
+      --path <PATH>  Optional default directory for the project
   -q                 Print only result IDs
+  -h, --help         Print help
+```
+
+## runner project update
+
+```text
+Update a project's name or default directory
+
+Usage: runner project update [OPTIONS] <PROJECT>
+
+Arguments:
+  <PROJECT>
+
+Options:
+      --json         Print the tool result as exact JSON
+      --name <NAME>  New project name
+      --path <PATH>  Set or change the project's default directory
+  -q                 Print only result IDs
+      --clear-path   Remove the project's default directory
   -h, --help         Print help
 ```
 
@@ -583,7 +604,7 @@ Options:
 ## runner project delete
 
 ```text
-Delete a project and archive its members
+Delete a project, archiving its members or moving them to Recents
 
 Usage: runner project delete [OPTIONS] <PROJECT>
 
@@ -591,10 +612,11 @@ Arguments:
   <PROJECT>
 
 Options:
-      --force  Allow deletion when the project has running members
-      --json   Print the tool result as exact JSON
-  -q           Print only result IDs
-  -h, --help   Print help
+      --json          Print the tool result as exact JSON
+      --keep-members  Move member tabs and missions to Recents without stopping them
+      --force         Allow deletion when the project has running members
+  -q                  Print only result IDs
+  -h, --help          Print help
 ```
 
 ## runner worktree

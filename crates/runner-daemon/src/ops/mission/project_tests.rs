@@ -27,7 +27,8 @@ fn result_json(result: impl serde::Serialize) -> serde_json::Value {
 fn mission_set_project_round_trips_and_appends_in_mixed_scopes() {
     let handler = test_core();
     let moved = seed_project_mission(&handler, "moved", None);
-    let project = project::project_create(&handler, "Project".into(), "/project".into()).unwrap();
+    let project =
+        project::project_create(&handler, "Project".into(), Some("/project".into())).unwrap();
     seed_project_mission(&handler, "root-sibling", None);
     let project_sibling = seed_project_mission(&handler, "project-sibling", Some(&project.id));
     let pinned_sibling = seed_project_mission(&handler, "pinned-sibling", Some(&project.id));
@@ -87,7 +88,8 @@ fn mission_set_project_round_trips_and_appends_in_mixed_scopes() {
 fn mission_set_project_preserves_pinned_order_and_cwd() {
     let handler = test_core();
     let moved = seed_project_mission(&handler, "moved", None);
-    let project = project::project_create(&handler, "Project".into(), "/project".into()).unwrap();
+    let project =
+        project::project_create(&handler, "Project".into(), Some("/project".into())).unwrap();
     let sibling = seed_project_mission(&handler, "sibling", Some(&project.id));
     let pin = {
         let conn = handler.db.get().unwrap();
@@ -126,7 +128,8 @@ fn mission_set_project_preserves_pinned_order_and_cwd() {
 #[test]
 fn mission_set_project_same_container_is_a_no_op() {
     let handler = test_core();
-    let project = project::project_create(&handler, "Project".into(), "/project".into()).unwrap();
+    let project =
+        project::project_create(&handler, "Project".into(), Some("/project".into())).unwrap();
     for (id, project_id) in [("root", None), ("filed", Some(project.id.clone()))] {
         seed_project_mission(&handler, id, project_id.as_deref());
         seed_project_mission(&handler, &format!("{id}-sibling"), project_id.as_deref());

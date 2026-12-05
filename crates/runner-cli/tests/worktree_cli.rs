@@ -253,7 +253,7 @@ fn worktree_subcommands_and_start_flags_work_end_to_end() {
         ],
     );
 
-    daemon.cli_ok(&repo, &["project", "create", "Repo"]);
+    daemon.cli_ok(&repo, &["project", "create", "Repo", "--path", "."]);
     daemon.cli_ok(&repo, &["role", "create", "coder", "--runtime", "codex"]);
     daemon.cli_ok(&repo, &["crew", "create", "Trio"]);
     daemon.cli_ok(&repo, &["crew", "add", "Trio", "coder", "--as", "coder"]);

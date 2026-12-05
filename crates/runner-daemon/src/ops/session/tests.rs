@@ -262,7 +262,7 @@ fn resolve_direct_start_defaults_cwd_from_project() {
     let pool = db::open_in_memory().unwrap();
     let conn = pool.get().unwrap();
     let role_id = seed_role(&conn);
-    let project = repo::project::create(&conn, "Runner", "/project").unwrap();
+    let project = repo::project::create(&conn, "Runner", Some("/project")).unwrap();
 
     let (role, project_id, cwd) =
         resolve_direct_start(&conn, &role_id, Some(&project.id), None).unwrap();
@@ -277,7 +277,7 @@ fn resolve_direct_start_explicit_cwd_overrides_project() {
     let pool = db::open_in_memory().unwrap();
     let conn = pool.get().unwrap();
     let role_id = seed_role(&conn);
-    let project = repo::project::create(&conn, "Runner", "/project").unwrap();
+    let project = repo::project::create(&conn, "Runner", Some("/project")).unwrap();
 
     let (_, project_id, cwd) =
         resolve_direct_start(&conn, &role_id, Some(&project.id), Some("/override".into())).unwrap();
@@ -296,7 +296,7 @@ fn resolve_direct_start_explicit_project_beats_role_working_dir() {
         [&role_id],
     )
     .unwrap();
-    let project = repo::project::create(&conn, "Runner", "/project").unwrap();
+    let project = repo::project::create(&conn, "Runner", Some("/project")).unwrap();
 
     let (_, project_id, cwd) =
         resolve_direct_start(&conn, &role_id, Some(&project.id), None).unwrap();
@@ -335,8 +335,12 @@ fn resolve_direct_start_in_root_keeps_the_role_working_dir_without_a_project() {
         rusqlite::params![role_id, role_cwd],
     )
     .unwrap();
-    let project =
-        repo::project::create(&conn, "Runner", project_cwd.to_string_lossy().as_ref()).unwrap();
+    let project = repo::project::create(
+        &conn,
+        "Runner",
+        Some(project_cwd.to_string_lossy().as_ref()),
+    )
+    .unwrap();
 
     let (_, project_id, cwd) =
         resolve_direct_start_in(&conn, &role_id, &ProjectScope::Root, None).unwrap();

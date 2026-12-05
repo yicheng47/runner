@@ -435,12 +435,17 @@ impl AppStore {
             return WorktreeRpcDomain::Project(project_id.to_owned());
         }
         let raw = resolved.to_string_lossy();
+        let bound: Vec<&runner_core::protocol::project::ProjectRow> = self
+            .projects
+            .iter()
+            .filter(|project| project.cwd.is_some())
+            .collect();
         if let Some(index) = deepest_folder_of(
-            self.projects.iter().map(|project| project.cwd.as_str()),
+            bound.iter().map(|project| project.cwd.as_deref().unwrap()),
             &raw,
             false,
         ) {
-            return WorktreeRpcDomain::Project(self.projects[index].id.clone());
+            return WorktreeRpcDomain::Project(bound[index].id.clone());
         }
         if let Some(repo_prefix) =
             worktrees_repo_prefix(&resolved).or_else(|| worktrees_repo_prefix(path))
@@ -458,7 +463,12 @@ impl AppStore {
     fn projects_domain_snapshot(&self) -> Vec<(String, String)> {
         self.projects
             .iter()
-            .map(|project| (project.id.clone(), project.cwd.clone()))
+            .filter_map(|project| {
+                project
+                    .cwd
+                    .as_ref()
+                    .map(|cwd| (project.id.clone(), cwd.clone()))
+            })
             .collect()
     }
 
@@ -1480,7 +1490,7 @@ mod tests {
             let project = runner_daemon::ops::project::project_create_checked(
                 &core,
                 "R6 Repo".into(),
-                repo.to_string_lossy().into_owned(),
+                Some(repo.to_string_lossy().into_owned()),
             )
             .unwrap();
             let wt_str = wt.to_string_lossy().into_owned();
@@ -1670,7 +1680,7 @@ mod tests {
             let project = runner_daemon::ops::project::project_create_checked(
                 &core,
                 "Alias Repo".into(),
-                repo.to_string_lossy().into_owned(),
+                Some(repo.to_string_lossy().into_owned()),
             )
             .unwrap();
             {
@@ -1967,7 +1977,7 @@ mod tests {
             runner_daemon::repo::project::create(
                 &conn,
                 "Stalled Repo",
-                &stalled_repo.to_string_lossy(),
+                Some(&stalled_repo.to_string_lossy()),
             )
             .unwrap();
             conn.execute(
@@ -2374,7 +2384,7 @@ mod tests {
             runner_daemon::repo::project::create(
                 &conn,
                 "Stalled Project",
-                &stalled_repo.to_string_lossy(),
+                Some(&stalled_repo.to_string_lossy()),
             )
             .unwrap();
             for (i, wt) in stalled_wts.iter().enumerate() {
@@ -2804,11 +2814,14 @@ mod tests {
         // Insert Chat A at linked root `wt` and surviving Chat B at subdirectory `wt/nested`.
         let (proj_a_id, proj_b_id) = {
             let conn = core.db.get().unwrap();
-            let proj_a =
-                runner_daemon::repo::project::create(&conn, "Proj A", &repo.to_string_lossy())
-                    .unwrap();
+            let proj_a = runner_daemon::repo::project::create(
+                &conn,
+                "Proj A",
+                Some(&repo.to_string_lossy()),
+            )
+            .unwrap();
             let proj_b =
-                runner_daemon::repo::project::create(&conn, "Proj B", &wt_sub_str).unwrap();
+                runner_daemon::repo::project::create(&conn, "Proj B", Some(&wt_sub_str)).unwrap();
             conn.execute(
                 "INSERT INTO sessions(id, status, agent_runtime, agent_command, project_id, cwd)
                  VALUES ('chat-a', 'stopped', 'codex', 'codex', ?1, ?2),
@@ -3028,7 +3041,7 @@ mod tests {
                 let proj = runner_daemon::repo::project::create(
                     &conn,
                     &format!("Ext {i}"),
-                    &alias_repo.to_string_lossy(),
+                    Some(&alias_repo.to_string_lossy()),
                 )
                 .unwrap();
                 conn.execute(

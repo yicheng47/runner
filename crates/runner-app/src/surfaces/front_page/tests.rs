@@ -409,12 +409,16 @@ fn sidebar_requests_use_public_targets_complete_orders_and_host_project_paths() 
     client.reorder_pinned(&[tab, mission]).unwrap();
     assert_eq!(
         client
-            .create_project("Work".into(), "\\\\nas\\share".into())
+            .create_project("Work".into(), Some("\\\\nas\\share".into()))
             .unwrap(),
         "host-project"
     );
-    client.delete_project("host-project".into(), false).unwrap();
-    client.delete_project("host-project".into(), true).unwrap();
+    client
+        .delete_project("host-project".into(), false, false)
+        .unwrap();
+    client
+        .delete_project("host-project".into(), true, false)
+        .unwrap();
     client.stop_mission("host-mission".into()).unwrap();
     assert_eq!(
         client
@@ -922,23 +926,43 @@ fn local_workspace_mutations_keep_daemon_requests_arguments_and_errors() {
         }
     );
     dispatch!(
-        client.create_project("Project".into(), "/work".into()),
+        client.create_project("Project".into(), Some("/work".into())),
         Request::project_create {
             name: "Project".into(),
-            cwd: "/work".into()
+            cwd: Some("/work".into())
         }
     );
     dispatch!(
-        client.delete_project("project".into(), true),
+        client.update_project(
+            "project".into(),
+            Some("Renamed".into()),
+            runner_core::protocol::project::ProjectCwdUpdate::Keep,
+        ),
+        Request::project_update_checked {
+            id: "project".into(),
+            name: Some("Renamed".into()),
+            cwd: runner_core::protocol::project::ProjectCwdUpdate::Keep,
+        }
+    );
+    dispatch!(
+        client.delete_project("project".into(), true, false),
         Request::project_delete {
-            id: "project".into()
+            id: "project".into(),
+            keep_members: None,
         }
     );
     dispatch!(
-        client.delete_project("project".into(), false),
+        client.delete_project("project".into(), false, true),
+        Request::project_delete_keep_members {
+            id: "project".into(),
+        }
+    );
+    dispatch!(
+        client.delete_project("project".into(), false, false),
         Request::project_delete_checked {
             id: "project".into(),
-            force: false
+            force: false,
+            keep_members: None,
         }
     );
     client.follow_feed("mission".into()).unwrap();

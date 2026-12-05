@@ -143,7 +143,7 @@ fn tab_delete_refuses_project_mission_and_occupied_tab_nodes() {
     seed_mission(&state, "mission", None);
     let (project, mission) = {
         let conn = state.db.get().unwrap();
-        let project = repo::project::create(&conn, "Project", "/tmp/project").unwrap();
+        let project = repo::project::create(&conn, "Project", Some("/tmp/project")).unwrap();
         (
             repo::node::ensure_project_node(&conn, &project.id).unwrap(),
             repo::node::ensure_mission_node(&conn, "mission", None).unwrap(),
@@ -165,7 +165,7 @@ fn tab_upsert_writes_its_parent_project_to_every_member_session() {
     let state = test_core();
     let (project, project_node) = {
         let conn = state.db.get().unwrap();
-        let project = repo::project::create(&conn, "P", "/tmp/p").unwrap();
+        let project = repo::project::create(&conn, "P", Some("/tmp/p")).unwrap();
         let project_node = repo::node::ensure_project_node(&conn, &project.id).unwrap();
         for id in ["root-pane", "root-drawer"] {
             conn.execute(
@@ -253,7 +253,7 @@ fn mission_layout_set_requires_a_mission_and_moves_shells_out_of_tabs() {
     let state = test_core();
     let project = {
         let conn = state.db.get().unwrap();
-        repo::project::create(&conn, "P", "/tmp/p").unwrap()
+        repo::project::create(&conn, "P", Some("/tmp/p")).unwrap()
     };
     seed_mission(&state, "m1", None);
     let (mission_node, tab) = {
@@ -466,7 +466,7 @@ fn project_delete_archives_children_and_unbinds_pointers() {
     let state = test_core();
     let project = {
         let conn = state.db.get().unwrap();
-        crate::repo::project::create(&conn, "P", "/tmp/p").unwrap()
+        crate::repo::project::create(&conn, "P", Some("/tmp/p")).unwrap()
     };
     {
         let conn = state.db.get().unwrap();
@@ -563,7 +563,7 @@ fn project_tab_delete_includes_drawer_shells() {
         [],
     )
     .unwrap();
-    let project = repo::project::create(&conn, "Project", "/tmp/project").unwrap();
+    let project = repo::project::create(&conn, "Project", Some("/tmp/project")).unwrap();
     let project_node = repo::node::ensure_project_node(&conn, &project.id).unwrap();
     repo::node::create_tab(
             &conn,
@@ -594,7 +594,7 @@ fn project_tab_delete_archives_chats_and_deletes_terminals() {
         [],
     )
     .unwrap();
-    let project = repo::project::create(&conn, "Project", "/tmp/project").unwrap();
+    let project = repo::project::create(&conn, "Project", Some("/tmp/project")).unwrap();
     let project_node = repo::node::ensure_project_node(&conn, &project.id).unwrap();
     repo::node::create_tab(
         &conn,
@@ -646,7 +646,7 @@ fn project_tab_delete_removes_terminal_attention_with_foreign_keys_off() {
     for id in ["chat", "terminal", "elsewhere"] {
         repo::session_attention::record_completion(&conn, id, false, 100).unwrap();
     }
-    let project = repo::project::create(&conn, "Project", "/tmp/project").unwrap();
+    let project = repo::project::create(&conn, "Project", Some("/tmp/project")).unwrap();
     let project_node = repo::node::ensure_project_node(&conn, &project.id).unwrap();
     repo::node::create_tab(
         &conn,
@@ -698,7 +698,7 @@ fn project_tab_delete_removes_terminal_attention_with_foreign_keys_off() {
 fn container_delete_is_blocked_by_remaining_children() {
     let pool = crate::db::open_in_memory().unwrap();
     let mut conn = pool.get().unwrap();
-    let project = repo::project::create(&conn, "A", "/tmp/a").unwrap();
+    let project = repo::project::create(&conn, "A", Some("/tmp/a")).unwrap();
     let project_node = repo::node::ensure_project_node(&conn, &project.id).unwrap();
     insert_mission(&conn, "m1", &project.id);
     let mission_node = repo::node::ensure_mission_node(&conn, "m1", Some(&project.id)).unwrap();
@@ -727,7 +727,7 @@ fn container_delete_is_blocked_by_remaining_children() {
 fn seed_project_members(state: &AppCore, name: &str) -> repo::project::ProjectRow {
     let project = {
         let conn = state.db.get().unwrap();
-        repo::project::create(&conn, name, &format!("/tmp/{name}")).unwrap()
+        repo::project::create(&conn, name, Some(&format!("/tmp/{name}"))).unwrap()
     };
     seed_mission(state, &format!("{name}-mission"), Some(&project.id));
     let conn = state.db.get().unwrap();

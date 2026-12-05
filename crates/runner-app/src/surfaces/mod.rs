@@ -41,5 +41,5 @@ pub(crate) use panes::{
 };
 pub(crate) use roles::RoleSurfaces;
 pub(crate) use settings::page::{SettingsPane, SettingsState};
-pub(crate) use sidebar::{session_label, session_label_live, ProjectModal, Sidebar};
+pub(crate) use sidebar::{session_label, session_label_live, Sidebar};
 pub(crate) use start_chat::StartChatModal;

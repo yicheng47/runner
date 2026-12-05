@@ -499,7 +499,7 @@ fn terminal_file_links_fall_back_to_the_project_cwd() {
     std::fs::write(project_dir.join("notes.md"), "").unwrap();
     let project = {
         let conn = core.db.get().unwrap();
-        crate::repo::project::create(&conn, "Proj", project_dir.to_str().unwrap()).unwrap()
+        crate::repo::project::create(&conn, "Proj", Some(project_dir.to_str().unwrap())).unwrap()
     };
     insert_session_row(&core, "project-links", None, Some(project.id));
     let terminal =

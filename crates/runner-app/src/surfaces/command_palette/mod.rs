@@ -846,6 +846,10 @@ impl CommandPaletteState {
                              shell_cx: &mut Context<NativeRoot>| {
             match destination {
                 PaletteDestination::OpenScope(_) | PaletteDestination::KeymapAction(_) => true,
+                PaletteDestination::NewProject => {
+                    shell.open_new_project_inline(true, window, shell_cx);
+                    true
+                }
                 PaletteDestination::SelectComputer(computer_id) => {
                     let (_, entries) = shell.remote_client.switch_computer_entries(shell_cx);
                     if let Some(entry) = entries

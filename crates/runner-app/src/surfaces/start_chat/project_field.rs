@@ -2,7 +2,7 @@
 //! in step with its start folder.
 
 use gpui::prelude::*;
-use gpui::{div, rems, svg, App, Entity};
+use gpui::{div, px, rems, svg, App, Entity};
 use runner_app::ui::{SelectHandler, SelectLeading, SelectOption, StyledSelect};
 use runner_core::companion::Catalog;
 use runner_core::protocol::project::{deepest_folder_of, ProjectRow, ProjectScope};
@@ -13,7 +13,7 @@ use crate::theme;
 pub(crate) struct ProjectChoice {
     pub(crate) id: String,
     pub(crate) name: String,
-    pub(crate) path: String,
+    pub(crate) path: Option<String>,
 }
 
 impl ProjectChoice {
@@ -64,7 +64,7 @@ impl ProjectField {
         cx: &mut App,
     ) -> Self {
         let chosen = chosen.filter(|id| choices.iter().any(|choice| &choice.id == id));
-        let options = project_options(&choices);
+        let options = project_options(&choices, local);
         let value = chosen.clone().unwrap_or_default();
         let select = cx.new(|select_cx| {
             StyledSelect::new(
@@ -76,13 +76,23 @@ impl ProjectField {
                 select_cx,
             )
             .full_width(true)
-            .mono_descriptions(true)
+            .min_menu_width(px(280.))
+            .searchable(
+                crate::i18n::message("projects.filter_placeholder"),
+                select_cx,
+            )
+            .search_picker_style(true)
+            .search_empty_message_key("projects.no_matches")
+            .search_footer(
+                crate::i18n::message("projects.picker_footer_keys"),
+                crate::i18n::message("projects.picker_footer_scope"),
+            )
             .disabled(locked)
         });
         let committed_directory = chosen
             .as_ref()
             .and_then(|id| choices.iter().find(|choice| &choice.id == id))
-            .map(|choice| choice.path.clone())
+            .and_then(|choice| choice.path.clone())
             .unwrap_or_default();
         Self {
             choices,
@@ -108,13 +118,19 @@ impl ProjectField {
         ProjectScope::or_root(self.chosen.clone())
     }
 
-    pub(crate) fn chosen(&self) -> Option<&ProjectChoice> {
-        let id = self.chosen.as_deref()?;
+    pub(crate) fn choice(&self, id: &str) -> Option<&ProjectChoice> {
         self.choices.iter().find(|choice| choice.id == id)
     }
 
+    pub(crate) fn chosen(&self) -> Option<&ProjectChoice> {
+        let id = self.chosen.as_deref()?;
+        self.choice(id)
+    }
+
     /// The menu chose `id`, empty for No project. Returns the folder the
-    /// choice starts in: the project's folder, or `directory` for No project.
+    /// choice starts in: the project's folder when bound, or `directory` for
+    /// No project and unbound projects (callers pass the current directory for
+    /// unbound projects so selecting one keeps the current working directory).
     pub(crate) fn choose(&mut self, id: &str, directory: &str) -> Option<String> {
         if self.locked {
             return None;
@@ -122,7 +138,8 @@ impl ProjectField {
         self.chosen = (!id.is_empty()).then(|| id.to_owned());
         let start = self
             .chosen()
-            .map_or(directory, |project| project.path.as_str())
+            .and_then(|project| project.path.as_deref())
+            .unwrap_or(directory)
             .trim()
             .to_owned();
         self.committed_directory = start.clone();
@@ -141,14 +158,19 @@ impl ProjectField {
         if self.locked || directory.is_empty() {
             return false;
         }
+        let bound: Vec<&ProjectChoice> = self
+            .choices
+            .iter()
+            .filter(|choice| choice.path.is_some())
+            .collect();
         let Some(index) = deepest_folder_of(
-            self.choices.iter().map(|choice| choice.path.as_str()),
+            bound.iter().map(|choice| choice.path.as_deref().unwrap()),
             directory,
             self.local,
         ) else {
             return false;
         };
-        let id = self.choices[index].id.clone();
+        let id = bound[index].id.clone();
         if self.chosen.as_ref() == Some(&id) {
             return false;
         }
@@ -174,7 +196,9 @@ impl ProjectField {
             return;
         }
         if deepest_folder_of(
-            self.choices.iter().map(|choice| choice.path.as_str()),
+            self.choices
+                .iter()
+                .filter_map(|choice| choice.path.as_deref()),
             directory.trim(),
             self.local,
         )
@@ -198,7 +222,7 @@ impl ProjectField {
         {
             self.chosen = None;
         }
-        let options = project_options(&choices);
+        let options = project_options(&choices, self.local);
         let value = self.chosen.clone().unwrap_or_default();
         self.choices = choices;
         self.committed_directory.clear();
@@ -209,19 +233,59 @@ impl ProjectField {
     }
 }
 
-fn project_options(choices: &[ProjectChoice]) -> Vec<SelectOption> {
+fn display_project_path(path: &str, local: bool) -> String {
+    if !local {
+        return path.to_owned();
+    }
+    let Some(home) = runner_core::app_paths::home_dir() else {
+        return path.to_owned();
+    };
+    let home = home.to_string_lossy();
+    let home = home.trim_end_matches(['/', '\\']);
+    if home.is_empty() {
+        return path.to_owned();
+    }
+    if path == home {
+        "~".to_owned()
+    } else if let Some(rest) = path.strip_prefix(home) {
+        if rest.starts_with('/') || rest.starts_with('\\') {
+            format!("~{rest}")
+        } else {
+            path.to_owned()
+        }
+    } else {
+        path.to_owned()
+    }
+}
+
+fn project_options(choices: &[ProjectChoice], local: bool) -> Vec<SelectOption> {
     std::iter::once(
         SelectOption::new("", crate::i18n::message("ui.no_project"))
-            .description(crate::i18n::message(
-                "ui.listed_under_recents_starts_in_your_default_directory",
-            ))
+            .description(crate::i18n::message("projects.no_project_desc"))
+            .mono_description(false)
             .leading(icon_leading("clock.svg")),
     )
     .chain(choices.iter().enumerate().map(|(index, choice)| {
-        SelectOption::new(choice.id.clone(), choice.name.clone())
+        let mut option = SelectOption::new(choice.id.clone(), choice.name.clone())
             .separator_before(index == 0)
-            .description(choice.path.clone())
-            .leading(icon_leading("folder.svg"))
+            .leading(icon_leading("folder.svg"));
+        if let Some(path) = &choice.path {
+            let display = display_project_path(path, local);
+            let search = if display == *path {
+                path.clone()
+            } else {
+                format!("{path}\n{display}")
+            };
+            option = option
+                .description(display)
+                .mono_description(true)
+                .search_text(search);
+        } else {
+            option = option
+                .description(crate::i18n::message("projects.no_default_directory"))
+                .mono_description(false);
+        }
+        option
     }))
     .collect()
 }
@@ -259,7 +323,7 @@ mod tests {
         .map(|(id, name, path)| ProjectChoice {
             id: id.into(),
             name: name.into(),
-            path: path.into(),
+            path: Some(path.into()),
         })
         .collect()
     }
@@ -386,6 +450,58 @@ mod tests {
             field.set_choices(choices().into_iter().take(2).collect(), cx);
             assert_eq!(field.scope(), ProjectScope::Root);
             assert_eq!(field.select.read(cx).value(), "");
+        });
+    }
+
+    #[gpui::test]
+    fn unbound_project_options_show_no_default_directory_and_never_match_follow(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let mut mixed = choices();
+            mixed.push(ProjectChoice {
+                id: "research".into(),
+                name: "Research".into(),
+                path: None,
+            });
+            let options = project_options(&mixed, false);
+            assert_eq!(options[0].value, "");
+            assert_eq!(options[0].mono_description, Some(false));
+            assert_eq!(options[0].search_text, None);
+            assert_eq!(
+                options[0].description.as_deref(),
+                Some("Listed under Recents; uses default directory")
+            );
+            assert_eq!(options[1].value, "parent");
+            assert_eq!(options[1].mono_description, Some(true));
+            assert_eq!(options[1].search_text.as_deref(), Some("/repos/yicheng47"));
+            assert!(options[1].separator_before);
+            let unbound = options.last().unwrap();
+            assert_eq!(unbound.value, "research");
+            assert_eq!(unbound.description.as_deref(), Some("No default directory"));
+            assert_eq!(unbound.mono_description, Some(false));
+            assert_eq!(unbound.search_text, None);
+
+            let mut field = ProjectField::new(
+                "test-unbound-project",
+                mixed,
+                false,
+                Some("runner".into()),
+                false,
+                std::rc::Rc::new(|_, _, _| {}),
+                cx,
+            );
+            assert_eq!(
+                field
+                    .choose("research", "/repos/yicheng47/runner")
+                    .as_deref(),
+                Some("/repos/yicheng47/runner")
+            );
+            assert_eq!(field.scope(), ProjectScope::Project("research".into()));
+            assert!(!field.follow("/repos/yicheng47/runner", cx));
+            assert_eq!(field.scope(), ProjectScope::Project("research".into()));
+            assert!(field.follow("/repos/yicheng47/quill/src", cx));
+            assert_eq!(field.scope(), ProjectScope::Project("quill".into()));
         });
     }
 }

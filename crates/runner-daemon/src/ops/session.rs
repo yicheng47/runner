@@ -553,7 +553,9 @@ pub(crate) fn restore_missing_worktree_for_cwd(
     let project_cwd = match project_id {
         Some(id) => {
             let conn = state.db.get()?;
-            repo::project::get(&conn, id)?.map(|project| std::path::PathBuf::from(project.cwd))
+            repo::project::get(&conn, id)?
+                .and_then(|project| project.cwd)
+                .map(std::path::PathBuf::from)
         }
         None => None,
     };
@@ -575,7 +577,9 @@ pub(crate) fn restore_main_checkout_for_cwd(
     let project_cwd = match project_id {
         Some(id) => {
             let conn = state.db.get()?;
-            repo::project::get(&conn, id)?.map(|project| std::path::PathBuf::from(project.cwd))
+            repo::project::get(&conn, id)?
+                .and_then(|project| project.cwd)
+                .map(std::path::PathBuf::from)
         }
         None => None,
     };
@@ -1369,9 +1373,9 @@ pub(crate) fn session_resume_on_launch_with_permit(
             if let Some(row) = repo::session::get_row(&conn, session_id)? {
                 let (cwd, project_id, _) = effective_session_cwd_and_project(&conn, &row)?;
                 let project_cwd = match project_id.as_deref() {
-                    Some(id) => {
-                        repo::project::get(&conn, id)?.map(|p| std::path::PathBuf::from(p.cwd))
-                    }
+                    Some(id) => repo::project::get(&conn, id)?
+                        .and_then(|p| p.cwd)
+                        .map(std::path::PathBuf::from),
                     None => None,
                 };
                 cwd.filter(|cwd| !cwd.trim().is_empty())
@@ -1463,6 +1467,7 @@ pub(crate) fn resolve_direct_start_in(
         ProjectScope::Infer | ProjectScope::Root => cwd.or_else(|| role.working_dir.clone()),
     };
     let (project_id, cwd) = project::resolve_scope_in_conn(conn, scope, cwd)?;
+    let cwd = cwd.or_else(|| role.working_dir.clone());
     Ok((role, project_id, cwd))
 }
 
@@ -1477,7 +1482,7 @@ fn resolve_direct_start_in_with_worktree(
         let conn = state.db.get()?;
         let role = role::get(&conn, role_id)?;
         let project_cwd = match scope {
-            ProjectScope::Project(id) => Some(project::get(&conn, id)?.cwd),
+            ProjectScope::Project(id) => project::get(&conn, id)?.cwd,
             ProjectScope::Infer | ProjectScope::Root => None,
         };
         (role, project_cwd)
@@ -1504,6 +1509,7 @@ fn resolve_direct_start_in_with_worktree(
         cwd = Some(created.path.to_string_lossy().into_owned());
     }
     let (project_id, cwd) = project::resolve_scope(&state.db, &state.files, scope, cwd)?;
+    let cwd = cwd.or_else(|| role.working_dir.clone());
     Ok((role, project_id, cwd))
 }
 
@@ -1697,7 +1703,7 @@ fn resolve_worktree_before_start(
     let explicit_project_cwd = match scope {
         ProjectScope::Project(id) => {
             let conn = state.db.get()?;
-            Some(project::get(&conn, id)?.cwd)
+            project::get(&conn, id)?.cwd
         }
         ProjectScope::Infer | ProjectScope::Root => None,
     };

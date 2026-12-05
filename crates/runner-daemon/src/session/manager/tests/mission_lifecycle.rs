@@ -595,7 +595,7 @@ fn spawn_marks_session_stopped_after_runtime_channel_closes() {
     insert_crew_role(&pool, &mission.id, &role.id);
     let project = {
         let conn = pool.get().unwrap();
-        crate::repo::project::create(&conn, "Runner", "/tmp/runner").unwrap()
+        crate::repo::project::create(&conn, "Runner", Some("/tmp/runner")).unwrap()
     };
     let mission = Mission {
         project_id: Some(project.id.clone()),
@@ -906,7 +906,8 @@ fn spawn_direct_writes_session_with_null_mission_id_and_emits_activity() {
     insert_role_row(&pool.get().unwrap(), &role);
     let project = {
         let conn = pool.get().unwrap();
-        crate::repo::project::create(&conn, "Runner", fixture_tmp_dir().to_str().unwrap()).unwrap()
+        crate::repo::project::create(&conn, "Runner", Some(fixture_tmp_dir().to_str().unwrap()))
+            .unwrap()
     };
 
     let cap = capture();
@@ -917,7 +918,7 @@ fn spawn_direct_writes_session_with_null_mission_id_and_emits_activity() {
             &role,
             DirectLaunch {
                 project_id: Some(project.id.clone()),
-                cwd: Some(project.cwd.clone()),
+                cwd: project.cwd.clone(),
                 ..Default::default()
             },
             fixture_tmp_dir(),
@@ -937,7 +938,7 @@ fn spawn_direct_writes_session_with_null_mission_id_and_emits_activity() {
         )
         .unwrap();
     assert_eq!(stored_project_id.as_deref(), Some(project.id.as_str()));
-    assert_eq!(stored_cwd.as_deref(), Some(project.cwd.as_str()));
+    assert_eq!(stored_cwd.as_deref(), project.cwd.as_deref());
 
     // Direct chat stays off-bus, but gets the spawning app's CLI.
     let spec = fake.last_spawn_spec().expect("spawn was called");

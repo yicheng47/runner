@@ -407,9 +407,12 @@ fn archive_worktree_clean_and_dirty_options_and_branch_retention(_cx: &mut gpui:
         root.start_chat_modal = None;
         let core = root.app_store.read(cx).test_core.clone();
         let conn = core.db.get().unwrap();
-        let project =
-            runner_daemon::repo::project::create(&conn, "ArchiveRepo", &repo.to_string_lossy())
-                .unwrap();
+        let project = runner_daemon::repo::project::create(
+            &conn,
+            "ArchiveRepo",
+            Some(&repo.to_string_lossy()),
+        )
+        .unwrap();
         conn.execute(
             "INSERT INTO sessions(id,title,status,agent_runtime,agent_command,project_id,cwd)
                  VALUES ('dirty-chat','Dirty chat','stopped','codex','codex',?1,?2),
@@ -570,7 +573,7 @@ fn archive_worktree_linked_missions_outside_and_shared_worktree_and_mission_arch
             let project = runner_daemon::repo::project::create(
                 &conn,
                 "MultiRepo",
-                &repo.to_string_lossy(),
+                Some(&repo.to_string_lossy()),
             )
             .unwrap();
             conn.execute_batch(
@@ -728,7 +731,7 @@ fn archive_worktree_git_refusal_keeps_archive_and_shows_toast(_cx: &mut gpui::Te
             let project = runner_daemon::repo::project::create(
                 &conn,
                 "RefuseRepo",
-                &repo.to_string_lossy(),
+                Some(&repo.to_string_lossy()),
             )
             .unwrap();
             conn.execute_batch(
@@ -843,7 +846,7 @@ fn archive_confirm_monotonic_id_ignores_stale_reply_and_terminal_close_never_pro
         let project = runner_daemon::ops::project::project_create_checked(
             &core,
             "R2 Repo".into(),
-            repo.to_string_lossy().into_owned(),
+            Some(repo.to_string_lossy().into_owned()),
         )
         .unwrap();
         let conn = core.db.get().unwrap();

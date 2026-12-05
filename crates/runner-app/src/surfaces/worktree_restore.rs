@@ -296,7 +296,7 @@ mod tests {
             let project = runner_daemon::repo::project::create(
                 &conn,
                 "ResumeRepo",
-                &repo.to_string_lossy(),
+                Some(&repo.to_string_lossy()),
             )
             .unwrap();
             conn.execute_batch(

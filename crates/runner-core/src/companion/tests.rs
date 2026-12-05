@@ -45,6 +45,7 @@ const CLIENT_FIXTURES: &[&str] = &[
     "move",
     "reorder_pinned",
     "create_project",
+    "update_project",
     "delete_project",
     "start_mission",
     "stop_mission",
@@ -1610,4 +1611,192 @@ fn overview_mission_removed_handles_round_trips_and_defaults_when_omitted() {
     assert_eq!(wire["removedHandles"], json!(["qa", "reviewer"]));
     let decoded: Mission = serde_json::from_value(wire).unwrap();
     assert_eq!(decoded, with_removed);
+}
+
+#[test]
+fn lightweight_project_actions_and_catalog_path_compat() {
+    assert!(ActionRequest::NAMES.contains(&"createProject"));
+    assert!(ActionRequest::NAMES.contains(&"updateProject"));
+    assert!(ActionRequest::NAMES.contains(&"deleteProject"));
+
+    for raw in [
+        json!({"type": "createProject", "id": 1, "name": "Research"}),
+        json!({"type": "createProject", "id": 1, "name": "Research", "path": null}),
+    ] {
+        let ClientMessage::Action(action) =
+            ClientMessage::decode(&serde_json::to_vec(&raw).unwrap()).unwrap()
+        else {
+            panic!("createProject expected");
+        };
+        assert_eq!(
+            *action,
+            ActionRequest::CreateProject {
+                id: 1,
+                name: "Research".into(),
+                path: None,
+            }
+        );
+    }
+
+    let update_clear = json!({
+        "type": "updateProject",
+        "id": 2,
+        "project": "p1",
+        "name": "Research",
+        "path": null
+    });
+    let ClientMessage::Action(action) =
+        ClientMessage::decode(&serde_json::to_vec(&update_clear).unwrap()).unwrap()
+    else {
+        panic!("updateProject expected");
+    };
+    assert_eq!(
+        *action,
+        ActionRequest::UpdateProject {
+            id: 2,
+            project: "p1".into(),
+            name: Some("Research".into()),
+            path: Some(None),
+        }
+    );
+
+    // Partial update: omitted `path` preserves existing host path (`path: None`),
+    // while omitted `name` preserves existing host name (`name: None`).
+    let update_name_only = json!({
+        "type": "updateProject",
+        "id": 21,
+        "project": "p1",
+        "name": "Renamed"
+    });
+    let ClientMessage::Action(action) =
+        ClientMessage::decode(&serde_json::to_vec(&update_name_only).unwrap()).unwrap()
+    else {
+        panic!("updateProject expected");
+    };
+    assert_eq!(
+        *action,
+        ActionRequest::UpdateProject {
+            id: 21,
+            project: "p1".into(),
+            name: Some("Renamed".into()),
+            path: None,
+        }
+    );
+    let encoded_name_only = serde_json::to_value(&*action).unwrap();
+    assert!(encoded_name_only.get("path").is_none());
+
+    let update_path_only = json!({
+        "type": "updateProject",
+        "id": 22,
+        "project": "p1",
+        "path": "/tmp/bound"
+    });
+    let ClientMessage::Action(action) =
+        ClientMessage::decode(&serde_json::to_vec(&update_path_only).unwrap()).unwrap()
+    else {
+        panic!("updateProject expected");
+    };
+    assert_eq!(
+        *action,
+        ActionRequest::UpdateProject {
+            id: 22,
+            project: "p1".into(),
+            name: None,
+            path: Some(Some("/tmp/bound".into())),
+        }
+    );
+
+    let delete_keep = json!({
+        "type": "deleteProject",
+        "id": 3,
+        "project": "p1",
+        "force": false,
+        "keepMembers": true
+    });
+    let ClientMessage::Action(action) =
+        ClientMessage::decode(&serde_json::to_vec(&delete_keep).unwrap()).unwrap()
+    else {
+        panic!("deleteProject expected");
+    };
+    assert_eq!(
+        *action,
+        ActionRequest::DeleteProject {
+            id: 3,
+            project: "p1".into(),
+            force: false,
+            keep_members: true,
+        }
+    );
+    assert_eq!(serde_json::to_value(&*action).unwrap()["keepMembers"], true);
+
+    for raw in [
+        json!({"id": "p1", "name": "Research", "path": null}),
+        json!({"id": "p1", "name": "Research"}),
+        json!({"id": "p1", "name": "Research", "path": ""}),
+        json!({"id": "p1", "name": "Research", "path": "   "}),
+    ] {
+        let project: CatalogProject = serde_json::from_value(raw).unwrap();
+        assert_eq!(project.path, None);
+    }
+    let bound: CatalogProject = serde_json::from_value(json!({
+        "id": "p2",
+        "name": "Runner",
+        "path": "/tmp/runner"
+    }))
+    .unwrap();
+    assert_eq!(bound.path.as_deref(), Some("/tmp/runner"));
+
+    // Mixed bound/unbound catalog round-trips cleanly in both peer directions:
+    // modern host -> legacy desktop client (which requires `path: String`) AND
+    // legacy host -> modern desktop client.
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct LegacyCatalogProject {
+        id: String,
+        name: String,
+        path: String,
+    }
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct LegacyCatalog {
+        projects: Vec<LegacyCatalogProject>,
+    }
+
+    let modern_projects = vec![
+        CatalogProject {
+            id: "p1".into(),
+            name: "Runner".into(),
+            path: Some("/tmp/runner".into()),
+        },
+        CatalogProject {
+            id: "p2".into(),
+            name: "Research".into(),
+            path: None,
+        },
+    ];
+    let modern_wire = serde_json::to_value(json!({ "projects": modern_projects })).unwrap();
+    assert_eq!(modern_wire["projects"][0]["path"], json!("/tmp/runner"));
+    assert_eq!(modern_wire["projects"][1]["path"], json!(""));
+    let decoded_by_legacy: LegacyCatalog = serde_json::from_value(modern_wire.clone()).unwrap();
+    assert_eq!(
+        decoded_by_legacy.projects,
+        vec![
+            LegacyCatalogProject {
+                id: "p1".into(),
+                name: "Runner".into(),
+                path: "/tmp/runner".into(),
+            },
+            LegacyCatalogProject {
+                id: "p2".into(),
+                name: "Research".into(),
+                path: String::new(),
+            },
+        ]
+    );
+    let decoded_by_modern: Vec<CatalogProject> =
+        serde_json::from_value(modern_wire["projects"].clone()).unwrap();
+    assert_eq!(decoded_by_modern, modern_projects);
+
+    let legacy_wire = serde_json::to_value(&decoded_by_legacy).unwrap();
+    let modern_from_legacy: Vec<CatalogProject> =
+        serde_json::from_value(legacy_wire["projects"].clone()).unwrap();
+    assert_eq!(modern_from_legacy, modern_projects);
 }

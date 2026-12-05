@@ -203,7 +203,7 @@ fn project_choices_and_folder_changes_save_no_launcher_tab_on_any_step() {
     harness.act(|root, window, cx| {
         active_launcher(root, cx).update(cx, |launcher, cx| launcher.change_directory(window, cx))
     });
-    let folder = PathBuf::from(&projects[0].cwd).join(".worktrees/feature");
+    let folder = PathBuf::from(projects[0].cwd.as_deref().unwrap()).join(".worktrees/feature");
     harness
         .visual
         .simulate_path_prompt_response(|_| Some(vec![folder]));
@@ -447,7 +447,8 @@ fn failed_and_canceled_starts_keep_the_destination_collapsed() {
             let mut harness = harness();
             let projects = project_fixture(&mut harness);
             let scope = ProjectScope::or_root(in_project.then(|| projects[0].id.clone()));
-            let invalid = PathBuf::from(&projects[0].cwd).join("not-a-directory");
+            let invalid =
+                PathBuf::from(projects[0].cwd.as_deref().unwrap()).join("not-a-directory");
             std::fs::write(&invalid, "fixture").unwrap();
             harness.act(|root, window, cx| {
                 root.app_store.update(cx, |store, _| {
@@ -600,7 +601,7 @@ fn an_empty_mission_starts_from_the_launcher_page_in_the_chosen_project() {
             format!("Mission {}", chrono::Local::now().format("%Y-%m-%d"))
         );
         assert_eq!(mission.project_id.as_deref(), Some(project.id.as_str()));
-        assert_eq!(mission.cwd.as_deref(), Some(project.cwd.as_str()));
+        assert_eq!(mission.cwd.as_deref(), project.cwd.as_deref());
         assert!(root.core(cx).session_list(id).unwrap().is_empty());
         assert!(
             root.tabs.tabs().is_empty(),

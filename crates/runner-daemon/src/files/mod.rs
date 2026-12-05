@@ -519,7 +519,9 @@ fn subject_dirs(
 ) -> Result<(Option<PathBuf>, Option<PathBuf>)> {
     let nonempty = |cwd: Option<String>| cwd.filter(|cwd| !cwd.trim().is_empty());
     let project_cwd = |project_id: &str| -> Result<Option<String>> {
-        Ok(crate::repo::project::get(conn, project_id)?.map(|project| project.cwd))
+        Ok(nonempty(
+            crate::repo::project::get(conn, project_id)?.and_then(|project| project.cwd),
+        ))
     };
     let (saved, own) = match subject {
         FilesSubject::Session(id) => {

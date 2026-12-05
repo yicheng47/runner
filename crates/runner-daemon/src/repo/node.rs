@@ -1071,7 +1071,7 @@ mod tests {
         stale.layout = Some(r#"{"preset":"cols-2","slots":["s1",null],"sizes":{}}"#.into());
         super::upsert_move_not_copy(&conn, &stale).unwrap();
 
-        let project = crate::repo::project::create(&conn, "Project", "/tmp/project").unwrap();
+        let project = crate::repo::project::create(&conn, "Project", Some("/tmp/project")).unwrap();
         let project_node = super::ensure_project_node(&conn, &project.id).unwrap();
         let peer = super::create_tab(
             &conn,
@@ -1114,7 +1114,7 @@ mod tests {
     fn ensure_active_sessions_parents_project_bound_chats_under_their_project() {
         let pool = db::open_in_memory().unwrap();
         let conn = pool.get().unwrap();
-        let project = crate::repo::project::create(&conn, "A", "/tmp/a").unwrap();
+        let project = crate::repo::project::create(&conn, "A", Some("/tmp/a")).unwrap();
         insert_session(&conn, "s1", Some(&project.id));
         insert_session(&conn, "s2", None);
 
@@ -1142,7 +1142,7 @@ mod tests {
     fn new_tabs_and_missions_open_first_and_projects_join_the_end() {
         let pool = db::open_in_memory().unwrap();
         let conn = pool.get().unwrap();
-        let project = crate::repo::project::create(&conn, "A", "/tmp/a").unwrap();
+        let project = crate::repo::project::create(&conn, "A", Some("/tmp/a")).unwrap();
         let project_node = super::ensure_project_node(&conn, &project.id).unwrap();
         for (session_id, mission_id) in [("s1", "m1"), ("s2", "m2")] {
             insert_session(&conn, session_id, Some(&project.id));
@@ -1152,7 +1152,7 @@ mod tests {
             insert_mission(&conn, &format!("root-{mission_id}"), None, false);
             super::ensure_active_sessions(&conn).unwrap();
         }
-        let second = crate::repo::project::create(&conn, "B", "/tmp/b").unwrap();
+        let second = crate::repo::project::create(&conn, "B", Some("/tmp/b")).unwrap();
         let second_node = super::ensure_project_node(&conn, &second.id).unwrap();
 
         let rows = super::list(&conn).unwrap();
@@ -1184,7 +1184,7 @@ mod tests {
     fn ensure_active_sessions_repairs_mission_nodes() {
         let pool = db::open_in_memory().unwrap();
         let conn = pool.get().unwrap();
-        let project = crate::repo::project::create(&conn, "A", "/tmp/a").unwrap();
+        let project = crate::repo::project::create(&conn, "A", Some("/tmp/a")).unwrap();
         insert_mission(&conn, "m-live", Some(&project.id), false);
         insert_mission(&conn, "m-arch", None, true);
         // Stale node for the archived mission, as if archive crashed
@@ -1363,7 +1363,7 @@ mod tests {
         use crate::test_support::{foreign_keys_off, row_count};
         let pool = db::open_in_memory().unwrap();
         let conn = pool.get().unwrap();
-        let project = crate::repo::project::create(&conn, "P", "/tmp/p").unwrap();
+        let project = crate::repo::project::create(&conn, "P", Some("/tmp/p")).unwrap();
         let parent = super::ensure_project_node(&conn, &project.id).unwrap();
         let child = super::create_tab(&conn, Some(&parent.id), "", 0, "{}").unwrap();
         let schema_error = conn
@@ -1392,7 +1392,7 @@ mod tests {
         let conn = pool.get().unwrap();
         foreign_keys_off(&conn);
         insert_session(&conn, "chat", None);
-        let project = crate::repo::project::create(&conn, "Project", "/tmp/project").unwrap();
+        let project = crate::repo::project::create(&conn, "Project", Some("/tmp/project")).unwrap();
         let project_node = super::ensure_project_node(&conn, &project.id).unwrap();
         let tab = super::create_tab(
             &conn,
@@ -1451,7 +1451,7 @@ mod tests {
     fn move_and_reorder_changes_scope_and_persists_exact_order() {
         let pool = db::open_in_memory().unwrap();
         let mut conn = pool.get().unwrap();
-        let project = crate::repo::project::create(&conn, "Project", "/tmp/project").unwrap();
+        let project = crate::repo::project::create(&conn, "Project", Some("/tmp/project")).unwrap();
         let project_node = super::ensure_project_node(&conn, &project.id).unwrap();
         let a = super::create_tab(
             &conn,
@@ -1527,7 +1527,7 @@ mod tests {
     fn move_into_and_out_of_project_writes_session_pointer_through() {
         let pool = db::open_in_memory().unwrap();
         let mut conn = pool.get().unwrap();
-        let project = crate::repo::project::create(&conn, "A", "/tmp/a").unwrap();
+        let project = crate::repo::project::create(&conn, "A", Some("/tmp/a")).unwrap();
         let project_node = super::ensure_project_node(&conn, &project.id).unwrap();
         insert_session(&conn, "s1", None);
         insert_session(&conn, "s2", None);
@@ -1583,7 +1583,7 @@ mod tests {
     fn moving_a_mission_across_a_project_boundary_writes_pointers_through() {
         let pool = db::open_in_memory().unwrap();
         let mut conn = pool.get().unwrap();
-        let project = crate::repo::project::create(&conn, "A", "/tmp/a").unwrap();
+        let project = crate::repo::project::create(&conn, "A", Some("/tmp/a")).unwrap();
         let project_node = super::ensure_project_node(&conn, &project.id).unwrap();
         insert_mission(&conn, "m1", None, false);
         conn.execute(
@@ -1623,9 +1623,9 @@ mod tests {
     fn nesting_stays_within_todays_shapes() {
         let pool = db::open_in_memory().unwrap();
         let mut conn = pool.get().unwrap();
-        let outer_project = crate::repo::project::create(&conn, "A", "/tmp/a").unwrap();
+        let outer_project = crate::repo::project::create(&conn, "A", Some("/tmp/a")).unwrap();
         let outer_node = super::ensure_project_node(&conn, &outer_project.id).unwrap();
-        let inner_project = crate::repo::project::create(&conn, "B", "/tmp/b").unwrap();
+        let inner_project = crate::repo::project::create(&conn, "B", Some("/tmp/b")).unwrap();
         let inner_node = super::ensure_project_node(&conn, &inner_project.id).unwrap();
         insert_mission(&conn, "m1", None, false);
         let mission_node = super::ensure_mission_node(&conn, "m1", None).unwrap();
@@ -1777,7 +1777,7 @@ mod tests {
     fn pinned_project_tab_returns_after_newly_reordered_siblings() {
         let pool = db::open_in_memory().unwrap();
         let mut conn = pool.get().unwrap();
-        let project = crate::repo::project::create(&conn, "Project", "/tmp/project").unwrap();
+        let project = crate::repo::project::create(&conn, "Project", Some("/tmp/project")).unwrap();
         let parent = super::ensure_project_node(&conn, &project.id).unwrap();
         let pinned = super::create_tab(
             &conn,
@@ -1829,8 +1829,8 @@ mod tests {
     fn root_project_reorder_excludes_a_pinned_root_tab() {
         let pool = db::open_in_memory().unwrap();
         let mut conn = pool.get().unwrap();
-        let project_a = crate::repo::project::create(&conn, "A", "/tmp/a").unwrap();
-        let project_b = crate::repo::project::create(&conn, "B", "/tmp/b").unwrap();
+        let project_a = crate::repo::project::create(&conn, "A", Some("/tmp/a")).unwrap();
+        let project_b = crate::repo::project::create(&conn, "B", Some("/tmp/b")).unwrap();
         let node_a = super::ensure_project_node(&conn, &project_a.id).unwrap();
         let node_b = super::ensure_project_node(&conn, &project_b.id).unwrap();
         let tab = super::create_tab(

@@ -752,7 +752,11 @@ impl FrontPageClient {
         .map(|()| None)
     }
 
-    pub(crate) fn create_project(&self, name: String, path: String) -> ClientResult<String> {
+    pub(crate) fn create_project(
+        &self,
+        name: String,
+        path: Option<String>,
+    ) -> ClientResult<String> {
         if !self.is_remote() {
             return self
                 .daemon
@@ -770,12 +774,50 @@ impl FrontPageClient {
         .map(|result| result.project)
     }
 
-    pub(crate) fn delete_project(&self, project: String, force: bool) -> ClientResult<()> {
+    pub(crate) fn update_project(
+        &self,
+        project: String,
+        name: Option<String>,
+        cwd: runner_core::protocol::project::ProjectCwdUpdate,
+    ) -> ClientResult<()> {
         if !self.is_remote() {
-            return if force {
-                self.daemon.project_delete(project).map(drop)
+            return self
+                .daemon
+                .project_update_checked(project, name, cwd)
+                .map(drop);
+        }
+        let path = match cwd.normalize() {
+            runner_core::protocol::project::ProjectCwdUpdate::Keep => None,
+            runner_core::protocol::project::ProjectCwdUpdate::Clear => Some(None),
+            runner_core::protocol::project::ProjectCwdUpdate::Set(path) => Some(Some(path)),
+        };
+        self.action::<serde_json::Value>(
+            "updateProject",
+            ActionRequest::UpdateProject {
+                id: 0,
+                project,
+                name,
+                path,
+            },
+        )
+        .map(drop)
+    }
+
+    pub(crate) fn delete_project(
+        &self,
+        project: String,
+        force: bool,
+        keep_members: bool,
+    ) -> ClientResult<()> {
+        if !self.is_remote() {
+            return if keep_members {
+                self.daemon.project_delete_keep_members(project).map(drop)
+            } else if force {
+                self.daemon.project_delete(project, None).map(drop)
             } else {
-                self.daemon.project_delete_checked(project, false).map(drop)
+                self.daemon
+                    .project_delete_checked(project, false, None)
+                    .map(drop)
             };
         }
         self.action::<serde_json::Value>(
@@ -784,6 +826,7 @@ impl FrontPageClient {
                 id: 0,
                 project,
                 force,
+                keep_members,
             },
         )
         .map(drop)

@@ -1898,7 +1898,9 @@ pub fn link_cwd(core: &crate::AppCore, id: &str) -> Result<Option<PathBuf>> {
     let Some(project_id) = row.project_id else {
         return Ok(None);
     };
-    Ok(crate::repo::project::get(&conn, &project_id)?.map(|project| PathBuf::from(project.cwd)))
+    Ok(crate::repo::project::get(&conn, &project_id)?
+        .and_then(|project| project.cwd)
+        .map(PathBuf::from))
 }
 pub fn configure(core: &crate::AppCore, id: &str, scrollback: usize, shape: &str) -> Result<()> {
     core.sessions

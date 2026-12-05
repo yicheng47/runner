@@ -297,9 +297,9 @@ impl RemoteClient {
             remote.role_surfaces.invalidate_library();
             remote.crew_surfaces.invalidate_library();
             remote.catalog_target = None;
-            remote.project_picker = None;
-            remote.project_picker_subscription = None;
+            remote.catalog_synced_project_ids = None;
             remote.delete_project = None;
+            remote.delete_project_keep_members = false;
             *remote.shell_placement.lock().unwrap() = None;
             remote.actions_pending.clear();
             remote.closing_layouts.clear();
@@ -371,8 +371,21 @@ impl RemoteClient {
                     .collect()
             })
             .unwrap_or_default();
+        let project_paths: HashMap<String, Option<String>> = remote
+            .library_catalog
+            .as_ref()
+            .or(remote.catalog.as_ref())
+            .map(|catalog| {
+                catalog
+                    .projects
+                    .iter()
+                    .map(|project| (project.id.clone(), project.path.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
         remote.sidebar.update(cx, |sidebar, cx| {
             sidebar.set_front_page_target(remote.front_page.clone(), cx);
+            sidebar.set_remote_project_paths(project_paths, cx);
             sidebar.set_remote_presentation(
                 remote.layouts.clone(),
                 sessions,
@@ -386,6 +399,35 @@ impl RemoteClient {
             _ => None,
         };
         let overview = clients.read(cx).overviews.get(&remote.computer.id).cloned();
+        let mut overview_project_ids: Vec<String> = overview
+            .as_ref()
+            .map(|overview| {
+                overview
+                    .projects
+                    .iter()
+                    .map(|project| project.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        overview_project_ids.sort();
+        let needs_catalog_refresh = if connection == Connection::Connected
+            && remote.catalog.is_some()
+            && overview.is_some()
+        {
+            match remote.catalog_synced_project_ids.as_ref() {
+                None => {
+                    remote.catalog_synced_project_ids = Some(overview_project_ids);
+                    false
+                }
+                Some(synced) if synced != &overview_project_ids => {
+                    remote.catalog_synced_project_ids = Some(overview_project_ids);
+                    true
+                }
+                Some(_) => false,
+            }
+        } else {
+            false
+        };
         let client = remote.front_page.clone();
         workspace.update(cx, |workspace, cx| {
             workspace.sync_remote(client, mission, overview, clients, cx)
@@ -395,11 +437,15 @@ impl RemoteClient {
         }
         self.ensure_remote_library(cx);
         self.load_remote_metadata(cx);
+        if needs_catalog_refresh {
+            self.refresh_remote_catalog(cx);
+        }
         cx.notify();
         connection != Connection::Connected
     }
 
     pub(super) fn load_remote_metadata(&mut self, cx: &mut Context<NativeRoot>) {
+        let clients = state(&self.app_store, cx);
         let Some(remote) = self.workspace.as_mut() else {
             return;
         };
@@ -409,6 +455,19 @@ impl RemoteClient {
             return;
         }
         remote.catalog = None;
+        remote.catalog_synced_project_ids = clients
+            .read(cx)
+            .overviews
+            .get(&remote.computer.id)
+            .map(|overview| {
+                let mut ids: Vec<String> = overview
+                    .projects
+                    .iter()
+                    .map(|project| project.id.clone())
+                    .collect();
+                ids.sort();
+                ids
+            });
         remote.catalog_target = Some(remote.front_page.target.clone());
         let client = remote.front_page.clone();
         let guard = client.clone();

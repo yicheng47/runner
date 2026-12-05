@@ -835,7 +835,7 @@ mod tests {
         for (id, handle) in [("role-one", "planner"), ("role-two", "coder")] {
             crate::test_support::insert_test_role(&conn, id, handle, "pi", "pi");
         }
-        let project = repo::project::create(&conn, "Project", "/tmp/titles").unwrap();
+        let project = repo::project::create(&conn, "Project", Some("/tmp/titles")).unwrap();
         let parent = repo::node::ensure_project_node(&conn, &project.id).unwrap();
         let mut tabs = Vec::new();
         for (position, (id, role, runtime, command, title, live, expected)) in [
@@ -956,7 +956,7 @@ mod tests {
         let core = Arc::new(crate::test_support::test_core());
         let conn = core.db.get().unwrap();
         crate::test_support::insert_test_role(&conn, "role", "coder", "codex", "codex");
-        let project = repo::project::create(&conn, "Project", "/tmp/m5").unwrap();
+        let project = repo::project::create(&conn, "Project", Some("/tmp/m5")).unwrap();
         let parent = repo::node::ensure_project_node(&conn, &project.id).unwrap();
         for id in ["a", "b"] {
             let mut row = repo::session::SessionRowDb::new_running(id.into());
@@ -1122,7 +1122,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let core = crate::test_support::test_core_in(temp.path().into());
         let conn = core.db.get().unwrap();
-        let project = repo::project::create(&conn, "Mission project", "/tmp/m5").unwrap();
+        let project = repo::project::create(&conn, "Mission project", Some("/tmp/m5")).unwrap();
         let now = chrono::Utc::now();
         crate::test_support::insert_test_role(
             &conn,
@@ -1401,7 +1401,8 @@ mod tests {
 
         let conn = core.db.get().unwrap();
         let now = chrono::Utc::now();
-        let project = repo::project::create(&conn, "Repo", &main_repo.to_string_lossy()).unwrap();
+        let project =
+            repo::project::create(&conn, "Repo", Some(&main_repo.to_string_lossy())).unwrap();
         crate::test_support::insert_test_role(&conn, "role", "coder", "codex", "codex");
         repo::crew::insert(
             &conn,

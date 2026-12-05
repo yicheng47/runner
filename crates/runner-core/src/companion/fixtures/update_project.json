@@ -1,0 +1,7 @@
+{
+  "type": "updateProject",
+  "id": 42,
+  "project": "project-a",
+  "name": "Review",
+  "path": "C:\\work\\runner"
+}

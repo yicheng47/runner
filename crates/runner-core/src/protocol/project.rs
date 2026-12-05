@@ -35,11 +35,83 @@ impl ProjectScope {
         }
     }
 }
+pub fn normalize_optional_cwd(cwd: Option<String>) -> Option<String> {
+    cwd.and_then(|value| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
+pub fn deserialize_optional_cwd<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(normalize_optional_cwd(Option::<String>::deserialize(
+        deserializer,
+    )?))
+}
+
+/// Serializes an optional project path as `""` when `None` so older companion
+/// desktop clients expecting `path: String` decode the catalog cleanly.
+pub fn serialize_optional_cwd_as_string<S>(
+    value: &Option<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(value.as_deref().unwrap_or(""))
+}
+
+/// Deserializes a JSON patch field where omission maps to `None` (keep),
+/// `null`/blank maps to `Some(None)` (clear), and a non-blank string maps to
+/// `Some(Some(path))` (set).
+pub fn deserialize_patch_optional_cwd<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(normalize_optional_cwd(Option::<String>::deserialize(
+        deserializer,
+    )?)))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", content = "path", rename_all = "snake_case")]
+pub enum ProjectCwdUpdate {
+    #[default]
+    Keep,
+    Set(String),
+    Clear,
+}
+
+impl ProjectCwdUpdate {
+    pub fn normalize(self) -> Self {
+        match self {
+            Self::Keep => Self::Keep,
+            Self::Clear => Self::Clear,
+            Self::Set(path) => match normalize_optional_cwd(Some(path)) {
+                Some(path) => Self::Set(path),
+                None => Self::Clear,
+            },
+        }
+    }
+
+    pub fn set_path(&self) -> Option<&str> {
+        match self {
+            Self::Set(path) => Some(path.as_str()),
+            Self::Keep | Self::Clear => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectRow {
     pub id: String,
     pub name: String,
-    pub cwd: String,
+    #[serde(default, deserialize_with = "deserialize_optional_cwd")]
+    pub cwd: Option<String>,
     pub position: i64,
     pub created_at: String,
 }

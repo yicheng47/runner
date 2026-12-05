@@ -379,7 +379,7 @@ fn a_mission_drags_onto_a_chat_in_its_own_place_that_it_is_not_linked_to() {
     {
         let conn = core.db.get().unwrap();
         let project =
-            runner_daemon::repo::project::create(&conn, "Elsewhere", "/tmp/else").unwrap();
+            runner_daemon::repo::project::create(&conn, "Elsewhere", Some("/tmp/else")).unwrap();
         let project = runner_daemon::repo::node::ensure_project_node(&conn, &project.id).unwrap();
         conn.execute_batch(&format!(
             "UPDATE nodes SET parent_id = '{}' WHERE id = '{m1}'",
@@ -1981,7 +1981,7 @@ fn remote_mission_menus_and_picker_source_follow_host_capabilities_and_project_s
                 .push(runner_core::protocol::project::ProjectRow {
                     id: "proj-a".into(),
                     name: "Local Colliding Project".into(),
-                    cwd: "/tmp".into(),
+                    cwd: Some("/tmp".into()),
                     position: 0,
                     created_at: "2026-11-13T00:00:00Z".into(),
                 });

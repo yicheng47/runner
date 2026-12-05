@@ -587,7 +587,7 @@ pub(super) mod tests {
                 fs::create_dir_all(path.join(".worktrees/feature")).unwrap();
                 projects.push(
                     root.core(cx)
-                        .project_create(name.into(), path.to_string_lossy().into_owned())
+                        .project_create(name.into(), Some(path.to_string_lossy().into_owned()))
                         .unwrap(),
                 );
             }

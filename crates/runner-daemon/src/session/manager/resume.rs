@@ -469,7 +469,7 @@ impl SessionManager {
             let project_cwd = match snap.project_id.as_deref() {
                 Some(project_id) => {
                     let conn = pool.get()?;
-                    crate::repo::project::get(&conn, project_id)?.map(|project| project.cwd)
+                    crate::repo::project::get(&conn, project_id)?.and_then(|project| project.cwd)
                 }
                 None => None,
             };

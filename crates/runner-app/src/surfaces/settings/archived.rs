@@ -1073,7 +1073,7 @@ mod tests {
         let project = runner_daemon::repo::project::create(
             &core.db.get().unwrap(),
             "RestoreRepo",
-            &repo.to_string_lossy(),
+            Some(&repo.to_string_lossy()),
         )
         .unwrap();
         {

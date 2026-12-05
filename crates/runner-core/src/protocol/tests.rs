@@ -153,6 +153,7 @@ record!(AgentUsage {
 });
 record!(AutoResumeReport { resumed, errors });
 variant!(CodexSpeed => Self::Standard);
+variant!(ProjectCwdUpdate => Self::Set(Sample::sample()));
 variant!(CommandActionOutcome => Self::Installed(Sample::sample()));
 record!(CommandInstallInputs {
     home,
@@ -1710,4 +1711,125 @@ fn session_row_round_trips_and_defaults_missing_model_and_effort() {
     let decoded_unset: SessionRow = serde_json::from_value(unset_value).unwrap();
     assert_eq!(decoded_unset.agent_model, None);
     assert_eq!(decoded_unset.agent_effort, None);
+}
+
+#[test]
+fn project_row_cwd_is_optional_and_normalizes_blank_to_none() {
+    for raw in [
+        serde_json::json!({"id":"p1","name":"Research","cwd":null,"position":0,"created_at":"2026-12-04T00:00:00Z"}),
+        serde_json::json!({"id":"p1","name":"Research","position":0,"created_at":"2026-12-04T00:00:00Z"}),
+        serde_json::json!({"id":"p1","name":"Research","cwd":"","position":0,"created_at":"2026-12-04T00:00:00Z"}),
+        serde_json::json!({"id":"p1","name":"Research","cwd":"   ","position":0,"created_at":"2026-12-04T00:00:00Z"}),
+    ] {
+        let row: ProjectRow = serde_json::from_value(raw).unwrap();
+        assert_eq!(row.cwd, None);
+    }
+    let bound: ProjectRow = serde_json::from_value(serde_json::json!({
+        "id": "p2",
+        "name": "Runner",
+        "cwd": "  /tmp/runner  ",
+        "position": 1,
+        "created_at": "2026-12-04T00:00:00Z"
+    }))
+    .unwrap();
+    assert_eq!(bound.cwd.as_deref(), Some("/tmp/runner"));
+    round_trip(bound);
+    round_trip(Request::project_create {
+        name: "Research".into(),
+        cwd: None,
+    });
+    round_trip(Request::project_update_checked {
+        id: "p1".into(),
+        name: Some("Research".into()),
+        cwd: ProjectCwdUpdate::Set("/tmp/research".into()),
+    });
+    round_trip(Request::project_update_checked {
+        id: "p1".into(),
+        name: Some("Renamed".into()),
+        cwd: ProjectCwdUpdate::Keep,
+    });
+    round_trip(Request::project_update_checked {
+        id: "p1".into(),
+        name: None,
+        cwd: ProjectCwdUpdate::Clear,
+    });
+    round_trip(Request::project_delete_checked {
+        id: "p1".into(),
+        force: false,
+        keep_members: Some(true),
+    });
+    round_trip(Request::project_delete {
+        id: "p1".into(),
+        keep_members: Some(true),
+    });
+    round_trip(Request::project_delete_keep_members { id: "p1".into() });
+}
+
+#[test]
+fn project_delete_keep_members_uses_a_distinct_wire_op_rejected_by_legacy_daemons() {
+    // Mirrors the pre-#1590 daemon Request decoder, which only knew the archive
+    // variants `project_delete` and `project_delete_checked` and ignored unknown fields.
+    #[derive(Debug, serde::Deserialize)]
+    #[allow(non_camel_case_types, dead_code)]
+    enum LegacyProjectDeleteRequest {
+        project_delete { id: String },
+        project_delete_checked { id: String, force: bool },
+    }
+
+    let keep_wire =
+        serde_json::to_string(&Request::project_delete_keep_members { id: "p1".into() }).unwrap();
+    assert!(
+        serde_json::from_str::<LegacyProjectDeleteRequest>(&keep_wire).is_err(),
+        "an older runnerd must reject keep-members delete instead of running archive delete: {keep_wire}"
+    );
+
+    let archive_wire = serde_json::to_string(&Request::project_delete_checked {
+        id: "p1".into(),
+        force: false,
+        keep_members: None,
+    })
+    .unwrap();
+    assert!(serde_json::from_str::<LegacyProjectDeleteRequest>(&archive_wire).is_ok());
+
+    // Incoming requests on the new daemon still decode the optional `keep_members` flag
+    // on both `project_delete` and `project_delete_checked`, and default omitted to None.
+    match serde_json::from_str::<Request>(
+        r#"{"project_delete_checked":{"id":"p1","force":false,"keep_members":true}}"#,
+    )
+    .unwrap()
+    {
+        Request::project_delete_checked {
+            id,
+            force,
+            keep_members,
+        } => {
+            assert_eq!(id, "p1");
+            assert!(!force);
+            assert_eq!(keep_members, Some(true));
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
+    match serde_json::from_str::<Request>(r#"{"project_delete":{"id":"p1","keep_members":true}}"#)
+        .unwrap()
+    {
+        Request::project_delete { id, keep_members } => {
+            assert_eq!(id, "p1");
+            assert_eq!(keep_members, Some(true));
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
+    match serde_json::from_str::<Request>(r#"{"project_delete_checked":{"id":"p1","force":false}}"#)
+        .unwrap()
+    {
+        Request::project_delete_checked {
+            id,
+            force,
+            keep_members,
+        } => {
+            assert_eq!(id, "p1");
+            assert!(!force);
+            assert_eq!(keep_members, None);
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
 }

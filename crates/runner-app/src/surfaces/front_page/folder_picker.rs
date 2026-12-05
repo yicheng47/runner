@@ -22,10 +22,13 @@ pub(crate) fn choices(catalog: &Catalog) -> Vec<FolderChoice> {
     catalog
         .projects
         .iter()
-        .map(|project| FolderChoice {
-            name: project.name.clone(),
-            path: project.path.clone(),
-            project: true,
+        .filter_map(|project| {
+            let path = project.path.as_ref()?;
+            Some(FolderChoice {
+                name: project.name.clone(),
+                path: path.clone(),
+                project: true,
+            })
         })
         .chain(catalog.recent_folders.iter().map(|path| {
             FolderChoice {
@@ -941,22 +944,25 @@ mod tests {
             let plus = visual.debug_bounds("SIDEBAR_NEW_PROJECT").unwrap();
             visual.simulate_click(plus.center(), Default::default());
             visual.run_until_parked();
+            let browse = visual
+                .debug_bounds("SIDEBAR_PROJECT_EDITOR_BROWSE")
+                .unwrap();
+            visual.simulate_click(browse.center(), Default::default());
+            visual.run_until_parked();
             let menu = visual.debug_bounds("HOST_FOLDER_MENU").unwrap();
             assert!(plus.size.width <= px(32. * zoom));
             assert_eq!(menu.size.width, px(320. * zoom));
-            assert_eq!(menu.left(), plus.left());
+            assert_eq!(menu.left(), browse.left());
             assert!(visual.debug_bounds("HOST_FOLDER_EMPTY").is_some());
             window
                 .read_with(&visual, |root, cx| {
                     let picker = root
-                        .remote_client
-                        .workspace()
-                        .unwrap()
-                        .project_picker
-                        .as_ref()
-                        .unwrap()
-                        .read(cx);
-                    assert_eq!(picker.anchor.unwrap().size, plus.size);
+                        .front_page_sidebar()
+                        .read(cx)
+                        .project_folder_picker()
+                        .unwrap();
+                    let picker = picker.read(cx);
+                    assert_eq!(picker.anchor.unwrap().size, browse.size);
                 })
                 .unwrap();
         }

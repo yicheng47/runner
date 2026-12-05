@@ -17,7 +17,8 @@ fn runtime_direct_role_applies_model_and_effort() {
 #[test]
 fn shell_runtime_spawns_and_resumes_as_plain_login_shell() {
     let pool = pool_with_schema();
-    let project = crate::repo::project::create(&pool.get().unwrap(), "Project", "/tmp").unwrap();
+    let project =
+        crate::repo::project::create(&pool.get().unwrap(), "Project", Some("/tmp")).unwrap();
     let data = tempfile::tempdir().unwrap();
     let zdotdir = data.path().join("shell-integration/zsh");
     let fake = fake_runtime();
@@ -192,7 +193,7 @@ fn shell_resume_uses_nearest_existing_cwd_and_feeds_notice_first() {
     let project = crate::repo::project::create(
         &pool.get().unwrap(),
         "Project",
-        &project_cwd.to_string_lossy(),
+        Some(&project_cwd.to_string_lossy()),
     )
     .unwrap();
     {

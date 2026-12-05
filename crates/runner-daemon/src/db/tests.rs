@@ -2067,3 +2067,83 @@ fn migration_0031_marks_existing_user_history_and_leaves_fresh_and_seed_only_uns
         .unwrap()
         .is_some());
 }
+
+#[test]
+fn migration_0032_makes_project_cwd_nullable_and_preserves_existing_rows_and_fks() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+    run_migrations_up_to(&mut conn, 31).unwrap();
+
+    conn.execute(
+        "INSERT INTO projects (id, name, cwd, position, created_at)
+         VALUES ('p1', 'Runner', '/tmp/runner', 0, '2026-10-01T00:00:00Z'),
+                ('p2', 'Docs', '/tmp/docs', 3, '2026-10-02T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO sessions (id, status, project_id) VALUES ('s1', 'stopped', 'p1')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO missions (id, title, status, started_at, project_id)
+         VALUES ('m1', 'M', 'running', '2026-10-02T00:00:00Z', 'p2')",
+        [],
+    )
+    .unwrap();
+
+    run_migrations_up_to(&mut conn, 32).unwrap();
+
+    assert!(conn
+        .pragma_query_value(None, "foreign_keys", |row| row.get::<_, bool>(0))
+        .unwrap());
+    let fk_violations: i64 = conn
+        .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(fk_violations, 0);
+
+    let has_index: bool = conn
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'index' AND name = 'idx_projects_position' AND tbl_name = 'projects'
+            )",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(has_index);
+
+    let rows = crate::repo::project::list(&conn).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id, "p1");
+    assert_eq!(rows[0].name, "Runner");
+    assert_eq!(rows[0].cwd.as_deref(), Some("/tmp/runner"));
+    assert_eq!(rows[0].position, 0);
+    assert_eq!(rows[1].id, "p2");
+    assert_eq!(rows[1].cwd.as_deref(), Some("/tmp/docs"));
+    assert_eq!(rows[1].position, 3);
+
+    let unbound = crate::repo::project::create(&conn, "Research", None).unwrap();
+    assert_eq!(unbound.cwd, None);
+    assert_eq!(unbound.position, 4);
+    let loaded = crate::repo::project::get(&conn, &unbound.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded.cwd, None);
+
+    // Deleting a project still cascades SET NULL via existing FKs.
+    conn.execute("DELETE FROM projects WHERE id = 'p1'", [])
+        .unwrap();
+    let session_project: Option<String> = conn
+        .query_row(
+            "SELECT project_id FROM sessions WHERE id = 's1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(session_project, None);
+}

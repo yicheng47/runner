@@ -112,8 +112,8 @@ use toast::ToastHost;
 #[cfg(not(test))]
 use surfaces::{pane_close_behavior, PaneCloseBehavior};
 use surfaces::{
-    AppRoute, CommandPaletteState, CrewSurfaces, MissionWorkspace, PaneKey, ProjectModal,
-    RoleSurfaces, SettingsPane, SettingsState, Sidebar, StartChatModal,
+    AppRoute, CommandPaletteState, CrewSurfaces, MissionWorkspace, PaneKey, RoleSurfaces,
+    SettingsPane, SettingsState, Sidebar, StartChatModal,
 };
 
 actions!(

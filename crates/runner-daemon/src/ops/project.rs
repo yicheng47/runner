@@ -13,6 +13,28 @@ fn clean_value(value: String, label: &str) -> Result<String> {
     Ok(value.to_owned())
 }
 
+fn validate_optional_cwd(state: &AppCore, cwd: Option<String>) -> Result<Option<String>> {
+    let Some(cwd) = runner_core::protocol::project::normalize_optional_cwd(cwd) else {
+        return Ok(None);
+    };
+    let cwd_path = std::path::Path::new(&cwd);
+    if !cwd_path.is_absolute() {
+        return Err(Error::msg(
+            "cwd must be an absolute path to an existing directory",
+        ));
+    }
+    let check_path = cwd_path.to_path_buf();
+    let is_dir = state.files.path_lookup().run(cwd_path, move |_| {
+        Ok(std::fs::metadata(&check_path).is_ok_and(|metadata| metadata.is_dir()))
+    })?;
+    if !is_dir {
+        return Err(Error::msg(
+            "cwd must be an absolute path to an existing directory",
+        ));
+    }
+    Ok(Some(cwd))
+}
+
 fn emit_changed(state: &AppCore) {
     state.events.emit("project/changed", &serde_json::json!({}));
 }
@@ -91,7 +113,7 @@ pub(crate) fn resolve_scope_from_projects(
                 .iter()
                 .find(|p| p.id == *id)
                 .ok_or_else(|| Error::msg(format!("project not found: {id}")))?;
-            Ok((Some(p.id.clone()), cwd.or_else(|| Some(p.cwd.clone()))))
+            Ok((Some(p.id.clone()), cwd.or_else(|| p.cwd.clone())))
         }
         ProjectScope::Infer => {
             let Some(cwd_str) = cwd.as_deref() else {
@@ -121,12 +143,13 @@ fn find_project_in_snapshot(
         return Ok(None);
     }
     let Some(files) = files else {
+        let bound: Vec<&ProjectRow> = projects.iter().filter(|p| p.cwd.is_some()).collect();
         return Ok(runner_core::protocol::project::deepest_folder_of(
-            projects.iter().map(|p| p.cwd.as_str()),
+            bound.iter().map(|p| p.cwd.as_deref().unwrap()),
             cwd,
             true,
         )
-        .map(|i| projects[i].id.clone()));
+        .map(|i| bound[i].id.clone()));
     };
     let target = std::path::Path::new(cwd);
     let owned = target.to_path_buf();
@@ -143,7 +166,8 @@ fn find_project_in_snapshot(
         .iter()
         .enumerate()
         .filter_map(|(idx, project)| {
-            let folder = std::path::Path::new(&project.cwd);
+            let project_cwd = project.cwd.as_deref()?;
+            let folder = std::path::Path::new(project_cwd);
             let probe = folder.to_path_buf();
             let resolved_folder = files
                 .path_lookup
@@ -192,18 +216,32 @@ pub fn project_list(state: &AppCore) -> Result<Vec<ProjectRow>> {
     list(&conn)
 }
 
-pub fn project_create(state: &AppCore, name: String, cwd: String) -> Result<ProjectRow> {
+pub fn project_create(state: &AppCore, name: String, cwd: Option<String>) -> Result<ProjectRow> {
     let conn = state.db.get()?;
-    let row = repo::project::create(
-        &conn,
-        &clean_value(name, "name")?,
-        &clean_value(cwd, "cwd")?,
-    )?;
+    let cwd = runner_core::protocol::project::normalize_optional_cwd(cwd);
+    let row = repo::project::create(&conn, &clean_value(name, "name")?, cwd.as_deref())?;
     repo::node::ensure_project_node(&conn, &row.id)?;
     emit_changed(state);
     state
         .events
         .emit("chat/layout-changed", &serde_json::json!({}));
+    Ok(row)
+}
+
+pub fn project_update(
+    state: &AppCore,
+    id: String,
+    name: Option<String>,
+    cwd: runner_core::protocol::project::ProjectCwdUpdate,
+) -> Result<ProjectRow> {
+    let conn = state.db.get()?;
+    let name = name.map(|value| clean_value(value, "name")).transpose()?;
+    let cwd = cwd.normalize();
+    if repo::project::update(&conn, &id, name.as_deref(), &cwd)? == 0 {
+        return Err(Error::msg(format!("project not found: {id}")));
+    }
+    let row = repo::project::get(&conn, &id)?.ok_or_else(|| Error::msg("project disappeared"))?;
+    emit_changed(state);
     Ok(row)
 }
 
@@ -215,6 +253,32 @@ pub fn project_rename(state: &AppCore, id: String, name: String) -> Result<Proje
     let row = repo::project::get(&conn, &id)?.ok_or_else(|| Error::msg("project disappeared"))?;
     emit_changed(state);
     Ok(row)
+}
+
+/// Remove a project container while keeping all member tabs and missions alive
+/// in Recents (and preserving pinned order and `#748` linked chat-mission
+/// groups). Runs in a single Immediate SQLite transaction.
+pub(crate) fn project_delete_keep_members_impl(
+    state: &AppCore,
+    id: &str,
+) -> Result<ProjectDeleteOutcome> {
+    let mut conn = state.db.get()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if repo::project::get(&tx, id)?.is_none() {
+        return Err(Error::msg(format!("project not found: {id}")));
+    }
+    repo::node::delete_project_node(&tx, id)?;
+    repo::session::unbind_project(&tx, id)?;
+    repo::mission::unbind_project(&tx, id)?;
+    repo::mission::unlink_across_projects(&tx)?;
+    if repo::project::delete(&tx, id)? == 0 {
+        return Err(Error::msg(format!("project not found: {id}")));
+    }
+    tx.commit()?;
+    Ok(ProjectDeleteOutcome {
+        archived_mission_ids: Vec::new(),
+        archived_session_ids: Vec::new(),
+    })
 }
 
 /// Delete a project after archiving member missions and chats and closing member
@@ -276,6 +340,17 @@ pub(crate) async fn project_delete_impl(state: &AppCore, id: &str) -> Result<Pro
     })
 }
 
+pub fn project_delete_keep_members(state: &AppCore, id: String) -> Result<ProjectDeleteOutcome> {
+    let outcome = project_delete_keep_members_impl(state, &id)?;
+    emit_changed(state);
+    state.events.emit("mission/changed", &serde_json::json!({}));
+    state.events.emit("session/updated", &serde_json::json!({}));
+    state
+        .events
+        .emit("chat/layout-changed", &serde_json::json!({}));
+    Ok(outcome)
+}
+
 pub async fn project_delete(state: &AppCore, id: String) -> Result<ProjectDeleteOutcome> {
     let result = project_delete_impl(state, &id).await;
     // Mission archives commit one by one BEFORE the final transaction,
@@ -297,24 +372,36 @@ pub async fn project_delete(state: &AppCore, id: String) -> Result<ProjectDelete
     Ok(outcome)
 }
 
-pub fn project_create_checked(state: &AppCore, name: String, cwd: String) -> Result<ProjectRow> {
-    let cwd = cwd.trim();
-    let cwd_path = std::path::Path::new(cwd);
-    if !cwd_path.is_absolute() {
-        return Err(Error::msg(
-            "cwd must be an absolute path to an existing directory",
-        ));
-    }
-    let check_path = cwd_path.to_path_buf();
-    let is_dir = state.files.path_lookup().run(cwd_path, move |_| {
-        Ok(std::fs::metadata(&check_path).is_ok_and(|metadata| metadata.is_dir()))
-    })?;
-    if !is_dir {
-        return Err(Error::msg(
-            "cwd must be an absolute path to an existing directory",
-        ));
-    }
-    project_create(state, name, cwd.to_owned())
+pub fn project_create_checked(
+    state: &AppCore,
+    name: String,
+    cwd: Option<String>,
+) -> Result<ProjectRow> {
+    let cwd = validate_optional_cwd(state, cwd)?;
+    project_create(state, name, cwd)
+}
+
+pub fn project_update_checked(
+    state: &AppCore,
+    id: String,
+    name: Option<String>,
+    cwd: runner_core::protocol::project::ProjectCwdUpdate,
+) -> Result<ProjectRow> {
+    let cwd = match cwd.normalize() {
+        runner_core::protocol::project::ProjectCwdUpdate::Keep => {
+            runner_core::protocol::project::ProjectCwdUpdate::Keep
+        }
+        runner_core::protocol::project::ProjectCwdUpdate::Clear => {
+            runner_core::protocol::project::ProjectCwdUpdate::Clear
+        }
+        runner_core::protocol::project::ProjectCwdUpdate::Set(path) => {
+            match validate_optional_cwd(state, Some(path))? {
+                Some(valid) => runner_core::protocol::project::ProjectCwdUpdate::Set(valid),
+                None => runner_core::protocol::project::ProjectCwdUpdate::Clear,
+            }
+        }
+    };
+    project_update(state, id, name, cwd)
 }
 
 pub async fn project_delete_checked(
@@ -353,7 +440,7 @@ mod tests {
     fn resolve_cwd_defaults_from_project() {
         let pool = db::open_in_memory().unwrap();
         let conn = pool.get().unwrap();
-        let project = repo::project::create(&conn, "Runner", "/project").unwrap();
+        let project = repo::project::create(&conn, "Runner", Some("/project")).unwrap();
 
         assert_eq!(
             resolve_cwd(&conn, Some(&project.id), None).unwrap(),
@@ -367,7 +454,7 @@ mod tests {
         let conn = pool.get().unwrap();
         let temp = tempfile::tempdir().unwrap();
         let cwd = create_dir(temp.path(), "runner");
-        let project = repo::project::create(&conn, "Runner", &cwd).unwrap();
+        let project = repo::project::create(&conn, "Runner", Some(&cwd)).unwrap();
 
         assert_eq!(
             resolve_cwd(&conn, None, Some(cwd.clone())).unwrap(),
@@ -382,7 +469,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let project_cwd = create_dir(temp.path(), "runner");
         let cwd = create_dir(temp.path(), "runner/.worktrees/feat-680/src");
-        let project = repo::project::create(&conn, "Runner", &project_cwd).unwrap();
+        let project = repo::project::create(&conn, "Runner", Some(&project_cwd)).unwrap();
 
         assert_eq!(
             resolve_cwd(&conn, None, Some(cwd.clone())).unwrap(),
@@ -398,8 +485,8 @@ mod tests {
         let parent_cwd = create_dir(temp.path(), "yicheng47");
         let project_cwd = create_dir(temp.path(), "yicheng47/runner");
         let cwd = create_dir(temp.path(), "yicheng47/runner/.worktrees/feat-680");
-        repo::project::create(&conn, "All repos", &parent_cwd).unwrap();
-        let runner = repo::project::create(&conn, "Runner", &project_cwd).unwrap();
+        repo::project::create(&conn, "All repos", Some(&parent_cwd)).unwrap();
+        let runner = repo::project::create(&conn, "Runner", Some(&project_cwd)).unwrap();
 
         assert_eq!(
             resolve_cwd(&conn, None, Some(cwd.clone())).unwrap(),
@@ -414,7 +501,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let project_cwd = create_dir(temp.path(), "yicheng47/runner");
         let cwd = create_dir(temp.path(), "yicheng47/runner-wt");
-        repo::project::create(&conn, "Runner", &project_cwd).unwrap();
+        repo::project::create(&conn, "Runner", Some(&project_cwd)).unwrap();
 
         assert_eq!(
             resolve_cwd(&conn, None, Some(cwd.clone())).unwrap(),
@@ -430,8 +517,12 @@ mod tests {
         let project_cwd = temp.path().join("missing/runner");
         let descendant = project_cwd.join(".worktrees/feat-680");
         let sibling = temp.path().join("missing/runner-wt");
-        let project =
-            repo::project::create(&conn, "Runner", project_cwd.to_string_lossy().as_ref()).unwrap();
+        let project = repo::project::create(
+            &conn,
+            "Runner",
+            Some(project_cwd.to_string_lossy().as_ref()),
+        )
+        .unwrap();
 
         assert_eq!(
             resolve_cwd(&conn, None, Some(descendant.to_string_lossy().into_owned()))
@@ -469,8 +560,8 @@ mod tests {
         let explicit_cwd = create_dir(temp.path(), "explicit");
         let inferred_cwd = create_dir(temp.path(), "inferred");
         let cwd = create_dir(temp.path(), "inferred/worktree");
-        let explicit = repo::project::create(&conn, "Explicit", &explicit_cwd).unwrap();
-        repo::project::create(&conn, "Inferred", &inferred_cwd).unwrap();
+        let explicit = repo::project::create(&conn, "Explicit", Some(&explicit_cwd)).unwrap();
+        repo::project::create(&conn, "Inferred", Some(&inferred_cwd)).unwrap();
 
         assert_eq!(
             resolve_cwd(&conn, Some(&explicit.id), Some(cwd.clone())).unwrap(),
@@ -485,7 +576,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let project_cwd = create_dir(temp.path(), "project");
         let cwd = create_dir(temp.path(), "override");
-        let project = repo::project::create(&conn, "Runner", &project_cwd).unwrap();
+        let project = repo::project::create(&conn, "Runner", Some(&project_cwd)).unwrap();
 
         assert_eq!(
             resolve_cwd(&conn, Some(&project.id), Some(cwd.clone())).unwrap(),
@@ -512,7 +603,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let project_cwd = create_dir(temp.path(), "runner");
         let cwd = create_dir(temp.path(), "runner/.worktrees/fix-718");
-        repo::project::create(&conn, "Runner", &project_cwd).unwrap();
+        repo::project::create(&conn, "Runner", Some(&project_cwd)).unwrap();
 
         assert_eq!(
             resolve_scope(&conn, &ProjectScope::Root, Some(project_cwd.clone())).unwrap(),
@@ -535,7 +626,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let project_cwd = create_dir(temp.path(), "runner");
         let cwd = create_dir(temp.path(), "runner/.worktrees/fix-718");
-        let project = repo::project::create(&conn, "Runner", &project_cwd).unwrap();
+        let project = repo::project::create(&conn, "Runner", Some(&project_cwd)).unwrap();
 
         assert_eq!(
             resolve_scope(&conn, &ProjectScope::Infer, Some(cwd.clone())).unwrap(),
@@ -544,6 +635,44 @@ mod tests {
         assert_eq!(
             resolve_scope(&conn, &ProjectScope::Project(project.id.clone()), None).unwrap(),
             (Some(project.id), Some(project_cwd))
+        );
+    }
+
+    #[test]
+    fn resolve_scope_and_find_for_path_ignore_unbound_projects() {
+        let pool = db::open_in_memory().unwrap();
+        let conn = pool.get().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let bound_cwd = create_dir(temp.path(), "runner");
+        let other_cwd = create_dir(temp.path(), "scratch");
+        let unbound = repo::project::create(&conn, "Research", None).unwrap();
+        let bound = repo::project::create(&conn, "Runner", Some(&bound_cwd)).unwrap();
+
+        assert_eq!(
+            repo::project::find_for_path(&conn, &bound_cwd)
+                .unwrap()
+                .map(|p| p.id),
+            Some(bound.id.clone())
+        );
+        assert!(repo::project::find_for_path(&conn, &other_cwd)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            resolve_scope(&conn, &ProjectScope::Infer, Some(other_cwd.clone())).unwrap(),
+            (None, Some(other_cwd.clone()))
+        );
+        assert_eq!(
+            resolve_scope(
+                &conn,
+                &ProjectScope::Project(unbound.id.clone()),
+                Some(other_cwd.clone())
+            )
+            .unwrap(),
+            (Some(unbound.id.clone()), Some(other_cwd))
+        );
+        assert_eq!(
+            resolve_scope(&conn, &ProjectScope::Project(unbound.id.clone()), None).unwrap(),
+            (Some(unbound.id), None)
         );
     }
 
@@ -570,7 +699,7 @@ mod client_tests {
     }
     fn seed_members(state: &AppCore, session_status: &str, mission_status: &str) -> ProjectRow {
         let conn = state.db.get().unwrap();
-        let project = repo::project::create(&conn, "Project", "/project").unwrap();
+        let project = repo::project::create(&conn, "Project", Some("/project")).unwrap();
         let node = repo::node::ensure_project_node(&conn, &project.id).unwrap();
         conn.execute(
             "INSERT INTO sessions (id, status, project_id) VALUES ('chat', ?1, ?2)",
@@ -611,10 +740,9 @@ mod client_tests {
             "relative".to_owned(),
             dir.path().join("missing").to_string_lossy().into_owned(),
             file.to_string_lossy().into_owned(),
-            "  ".to_owned(),
         ] {
             let error =
-                project::project_create_checked(&handler, "Project".into(), cwd).unwrap_err();
+                project::project_create_checked(&handler, "Project".into(), Some(cwd)).unwrap_err();
 
             assert_eq!(
                 error.to_string(),
@@ -625,7 +753,7 @@ mod client_tests {
             let conn = handler.db.get().unwrap();
             assert!(repo::project::list(&conn).unwrap().is_empty());
             assert!(repo::node::list(&conn).unwrap().is_empty());
-            let project = repo::project::create(&conn, "Previous", "/previous").unwrap();
+            let project = repo::project::create(&conn, "Previous", Some("/previous")).unwrap();
             conn.execute(
                 "UPDATE projects SET position = 7 WHERE id = ?1",
                 [&project.id],
@@ -636,7 +764,7 @@ mod client_tests {
         let error = project::project_create_checked(
             &handler,
             "  ".into(),
-            dir.path().to_string_lossy().into_owned(),
+            Some(dir.path().to_string_lossy().into_owned()),
         )
         .unwrap_err();
 
@@ -647,7 +775,7 @@ mod client_tests {
             project::project_create_checked(
                 &handler,
                 "  New project  ".into(),
-                format!("  {}  ", dir.path().display()),
+                Some(format!("  {}  ", dir.path().display())),
             )
             .unwrap(),
         );
@@ -657,14 +785,111 @@ mod client_tests {
             .unwrap();
         assert_eq!(created, serde_json::json!(row));
         assert_eq!(row.name, "New project");
-        assert_eq!(row.cwd, dir.path().to_string_lossy());
+        assert_eq!(
+            row.cwd.as_deref(),
+            Some(dir.path().to_string_lossy().as_ref())
+        );
         assert_eq!(row.position, 8);
         let node = repo::node::find_by_ref(&conn, NodeType::Project, &row.id)
             .unwrap()
             .unwrap();
         assert_eq!(node.position, previous.position + 1);
+        drop(conn);
         assert_eq!(events.try_recv().unwrap().name, "project/changed");
         assert_eq!(events.try_recv().unwrap().name, "chat/layout-changed");
+
+        let unbound = project::project_create_checked(&handler, "Research".into(), None).unwrap();
+        assert_eq!(unbound.name, "Research");
+        assert_eq!(unbound.cwd, None);
+        let blank_unbound =
+            project::project_create_checked(&handler, "Ops".into(), Some("   ".into())).unwrap();
+        assert_eq!(blank_unbound.cwd, None);
+        let conn = handler.db.get().unwrap();
+        assert!(
+            repo::node::find_by_ref(&conn, NodeType::Project, &unbound.id)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn project_update_checked_updates_name_and_optional_directory() {
+        use runner_core::protocol::project::ProjectCwdUpdate;
+
+        let handler = test_core();
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let dir_a_path = dir_a.path().to_string_lossy().into_owned();
+        let dir_b_path = dir_b.path().to_string_lossy().into_owned();
+        let created = project::project_create_checked(&handler, "Research".into(), None).unwrap();
+        assert_eq!(created.cwd, None);
+
+        let err = project::project_update_checked(
+            &handler,
+            created.id.clone(),
+            Some("Research".into()),
+            ProjectCwdUpdate::Set("relative/path".into()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "cwd must be an absolute path to an existing directory"
+        );
+
+        let mut events = handler.events.subscribe();
+        let bound = project::project_update_checked(
+            &handler,
+            created.id.clone(),
+            Some("  Research A ".into()),
+            ProjectCwdUpdate::Set(dir_a_path.clone()),
+        )
+        .unwrap();
+        assert_eq!(bound.name, "Research A");
+        assert_eq!(bound.cwd.as_deref(), Some(dir_a_path.as_str()));
+        assert_eq!(events.try_recv().unwrap().name, "project/changed");
+
+        // Name-only update does not re-validate an unavailable/unplugged original directory.
+        drop(dir_a);
+        assert!(!std::path::Path::new(&dir_a_path).exists());
+        let renamed_unplugged = project::project_update_checked(
+            &handler,
+            created.id.clone(),
+            Some("Research Unplugged".into()),
+            ProjectCwdUpdate::Keep,
+        )
+        .unwrap();
+        assert_eq!(renamed_unplugged.name, "Research Unplugged");
+        assert_eq!(renamed_unplugged.cwd.as_deref(), Some(dir_a_path.as_str()));
+
+        // Path-only update preserves the updated name without clobbering it.
+        let path_only = project::project_update_checked(
+            &handler,
+            created.id.clone(),
+            None,
+            ProjectCwdUpdate::Set(dir_b_path.clone()),
+        )
+        .unwrap();
+        assert_eq!(path_only.name, "Research Unplugged");
+        assert_eq!(path_only.cwd.as_deref(), Some(dir_b_path.as_str()));
+
+        let cleared = project::project_update_checked(
+            &handler,
+            created.id.clone(),
+            None,
+            ProjectCwdUpdate::Clear,
+        )
+        .unwrap();
+        assert_eq!(cleared.name, "Research Unplugged");
+        assert_eq!(cleared.cwd, None);
+
+        let missing = project::project_update_checked(
+            &handler,
+            "missing".into(),
+            Some("X".into()),
+            ProjectCwdUpdate::Keep,
+        )
+        .unwrap_err();
+        assert_eq!(missing.to_string(), "project not found: missing");
     }
 
     #[tokio::test]
@@ -674,7 +899,7 @@ mod client_tests {
             project::project_rename(&handler, "missing".into(), "Renamed".into()).unwrap_err();
 
         assert_eq!(error.to_string(), "project not found: missing");
-        let row = project::project_create(&handler, "Old".into(), "/project".into()).unwrap();
+        let row = project::project_create(&handler, "Old".into(), Some("/project".into())).unwrap();
         let mut events = handler.events.subscribe();
         let renamed = result_json(
             project::project_rename(&handler, row.id.clone(), "  Renamed  ".into()).unwrap(),
@@ -733,6 +958,97 @@ mod client_tests {
                 }
             );
             assert!(events.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn project_delete_keep_members_moves_live_pinned_and_linked_work_to_recents() {
+        let handler = test_core();
+        let project = seed_members(&handler, "running", "running");
+        let (root_tab_id, project_tab_id, mission_node_id) = {
+            let conn = handler.db.get().unwrap();
+            // Existing unpinned root tab so reparented items append after it.
+            conn.execute(
+                "INSERT INTO sessions (id, status, project_id) VALUES ('root-chat', 'running', NULL)",
+                [],
+            )
+            .unwrap();
+            let root_tab = repo::node::create_tab(
+                &conn,
+                None,
+                "Root",
+                10,
+                r#"{"preset":"single","slots":["root-chat"],"sizes":{}}"#,
+            )
+            .unwrap();
+            // Link the mission to the project's chat (#748) and pin the chat tab.
+            repo::mission::set_link(&conn, "mission", Some("chat"), true).unwrap();
+            let nodes = repo::node::list(&conn).unwrap();
+            let project_tab = nodes
+                .iter()
+                .find(|n| n.node_type == NodeType::Tab && n.parent_id.is_some())
+                .unwrap()
+                .id
+                .clone();
+            let mission_node = nodes
+                .iter()
+                .find(|n| n.node_type == NodeType::Mission)
+                .unwrap()
+                .id
+                .clone();
+            repo::node::set_pinned(&conn, &project_tab, true).unwrap();
+            (root_tab.id, project_tab, mission_node)
+        };
+
+        let mut events = handler.events.subscribe();
+        let outcome = project::project_delete_keep_members(&handler, project.id.clone()).unwrap();
+        assert!(outcome.archived_session_ids.is_empty());
+        assert!(outcome.archived_mission_ids.is_empty());
+
+        let conn = handler.db.get().unwrap();
+        assert!(repo::project::get(&conn, &project.id).unwrap().is_none());
+        assert!(
+            repo::node::find_by_ref(&conn, NodeType::Project, &project.id)
+                .unwrap()
+                .is_none()
+        );
+
+        let root_tab = repo::node::get(&conn, &root_tab_id).unwrap().unwrap();
+        let moved_tab = repo::node::get(&conn, &project_tab_id).unwrap().unwrap();
+        let moved_mission = repo::node::get(&conn, &mission_node_id).unwrap().unwrap();
+        assert_eq!(moved_tab.parent_id, None);
+        assert_eq!(moved_mission.parent_id, None);
+        assert_eq!(moved_tab.pinned_position, Some(0));
+        assert!(moved_mission.position > root_tab.position);
+
+        let session = repo::session::get_row(&conn, "chat").unwrap().unwrap();
+        assert_eq!(session.status, crate::model::SessionStatus::Running);
+        assert!(session.archived_at.is_none());
+        assert_eq!(session.project_id, None);
+
+        let mission = repo::mission::get(&conn, "mission").unwrap().unwrap();
+        assert_eq!(mission.status, crate::model::MissionStatus::Running);
+        assert!(mission.archived_at.is_none());
+        assert_eq!(mission.project_id, None);
+        assert_eq!(
+            mission
+                .linked_chat
+                .as_ref()
+                .map(|chat| chat.session_id.as_str()),
+            Some("chat")
+        );
+
+        let mut names = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            names.push(event.name);
+        }
+        for expected in [
+            "project/changed",
+            "mission/changed",
+            "session/updated",
+            "chat/layout-changed",
+        ] {
+            assert!(names.contains(&expected), "missing {expected}");
         }
     }
 
@@ -802,13 +1118,61 @@ mod client_tests {
 
             assert_eq!(error.to_string(), "project not found: missing");
         }
+        let error = project::project_delete_keep_members(&handler, "missing".into()).unwrap_err();
+        assert_eq!(error.to_string(), "project not found: missing");
+    }
+
+    #[test]
+    fn project_delete_and_checked_wire_requests_honor_optional_keep_members() {
+        for raw_template in [
+            r#"{"project_delete_checked":{"id":"__ID__","force":false,"keep_members":true}}"#,
+            r#"{"project_delete":{"id":"__ID__","keep_members":true}}"#,
+        ] {
+            let handler = test_core();
+            let project = seed_members(&handler, "stopped", "aborted");
+            let wire = raw_template.replace("__ID__", &project.id);
+            let request: runner_core::protocol::Request = serde_json::from_str(&wire).unwrap();
+            let response = crate::daemon::dispatch(&handler, request);
+            match response {
+                runner_core::protocol::Response::project_delete_checked(Ok(outcome))
+                | runner_core::protocol::Response::project_delete(Ok(outcome)) => {
+                    assert!(
+                        outcome.archived_session_ids.is_empty()
+                            && outcome.archived_mission_ids.is_empty(),
+                        "keep_members=true must not archive stopped members: {outcome:?}"
+                    );
+                }
+                other => panic!("unexpected dispatch response for {raw_template}: {other:?}"),
+            }
+            let conn = handler.db.get().unwrap();
+            assert!(repo::project::get(&conn, &project.id).unwrap().is_none());
+            let session = repo::session::get_row(&conn, "chat").unwrap().unwrap();
+            assert!(
+                session.archived_at.is_none(),
+                "stopped chat must survive keep_members=true on {raw_template}"
+            );
+            assert!(session.project_id.is_none());
+            let mission = repo::mission::get(&conn, "mission").unwrap().unwrap();
+            assert!(
+                mission.archived_at.is_none(),
+                "stopped mission must survive keep_members=true on {raw_template}"
+            );
+            assert!(mission.project_id.is_none());
+            let nodes = repo::node::list(&conn).unwrap();
+            assert_eq!(
+                nodes.len(),
+                2,
+                "tab and mission nodes must survive in Recents"
+            );
+            assert!(nodes.iter().all(|node| node.parent_id.is_none()));
+        }
     }
 
     #[test]
     fn project_discovery_lists_and_gets_bound_cwd() {
         let pool = db::open_in_memory().unwrap();
         let conn = pool.get().unwrap();
-        let created = repo::project::create(&conn, "Runner", "/runner").unwrap();
+        let created = repo::project::create(&conn, "Runner", Some("/runner")).unwrap();
 
         let listed = project::list(&conn).unwrap();
         let fetched = project::get(&conn, &created.id).unwrap();

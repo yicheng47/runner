@@ -829,7 +829,7 @@ fn start_writes_two_opening_events_and_sidecar() {
     let mut conn = pool.get().unwrap();
     let crew_id = seed_crew(&conn, "Alpha");
     add_role(&mut conn, &crew_id, "lead");
-    let project = repo::project::create(&conn, "Runner", "/tmp/work").unwrap();
+    let project = repo::project::create(&conn, "Runner", Some("/tmp/work")).unwrap();
     let tmp = tempfile::tempdir().unwrap();
 
     let out = start(
@@ -901,8 +901,12 @@ fn start_infers_project_from_cwd_for_the_row_and_sidebar_node() {
     let project_cwd = tmp.path().join("runner");
     let cwd = project_cwd.join(".worktrees/feat-680");
     std::fs::create_dir_all(&cwd).unwrap();
-    let project =
-        repo::project::create(&conn, "Runner", project_cwd.to_string_lossy().as_ref()).unwrap();
+    let project = repo::project::create(
+        &conn,
+        "Runner",
+        Some(project_cwd.to_string_lossy().as_ref()),
+    )
+    .unwrap();
 
     let out = start(
         &mut conn,
@@ -943,7 +947,12 @@ fn start_in_the_root_scope_ignores_a_cwd_inside_a_project() {
     let cwd = project_cwd.join(".worktrees/fix-718");
     std::fs::create_dir_all(&cwd).unwrap();
     let cwd = cwd.to_string_lossy().into_owned();
-    repo::project::create(&conn, "Runner", project_cwd.to_string_lossy().as_ref()).unwrap();
+    repo::project::create(
+        &conn,
+        "Runner",
+        Some(project_cwd.to_string_lossy().as_ref()),
+    )
+    .unwrap();
 
     let out = start(
         &mut conn,
@@ -977,7 +986,7 @@ fn start_explicit_cwd_overrides_project_default() {
     let mut conn = pool.get().unwrap();
     let crew_id = seed_crew(&conn, "Alpha");
     add_role(&mut conn, &crew_id, "lead");
-    let project = repo::project::create(&conn, "Runner", "/project").unwrap();
+    let project = repo::project::create(&conn, "Runner", Some("/project")).unwrap();
     let tmp = tempfile::tempdir().unwrap();
 
     let out = start(

@@ -214,7 +214,7 @@ impl MissionWorkspace {
                 .projects
                 .iter()
                 .find(|item| item.id == project)
-                .map(|item| item.cwd.as_str())
+                .and_then(|item| item.cwd.as_deref())
         });
         let cwd = if remote_target {
             mission.cwd.clone()

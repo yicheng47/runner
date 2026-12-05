@@ -5455,12 +5455,16 @@ fn inferred_launch_snapshots_projects_and_ignores_unrelated_stalled_root_1511() 
         crate::test_support::insert_test_role(&conn, "r-pi-infer", "pi", "pi", "pi");
         // Register the stalled project FIRST so inference must skip it without
         // blocking or holding a SQLite connection and still match the healthy symlink.
-        crate::repo::project::create(&conn, "Stalled", stalled_root.to_string_lossy().as_ref())
-            .unwrap();
+        crate::repo::project::create(
+            &conn,
+            "Stalled",
+            Some(stalled_root.to_string_lossy().as_ref()),
+        )
+        .unwrap();
         crate::repo::project::create(
             &conn,
             "Healthy",
-            healthy_project_path.to_string_lossy().as_ref(),
+            Some(healthy_project_path.to_string_lossy().as_ref()),
         )
         .unwrap()
         .id
@@ -5544,9 +5548,13 @@ async fn mission_start_with_worktree_releases_db_conn_during_fs_and_inference_15
         .set_timeout(Duration::from_millis(120));
     let healthy_project_id = {
         let conn = core.db.get().unwrap();
-        crate::repo::project::create(&conn, "Stalled", stalled_root.to_string_lossy().as_ref())
-            .unwrap();
-        crate::repo::project::create(&conn, "Healthy", repo.to_string_lossy().as_ref())
+        crate::repo::project::create(
+            &conn,
+            "Stalled",
+            Some(stalled_root.to_string_lossy().as_ref()),
+        )
+        .unwrap();
+        crate::repo::project::create(&conn, "Healthy", Some(repo.to_string_lossy().as_ref()))
             .unwrap()
             .id
     };

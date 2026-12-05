@@ -235,7 +235,7 @@ impl NativeRoot {
             || self.route == AppRoute::Settings
             || self.command_palette.read(cx).is_open()
             || self.start_chat_modal.is_some()
-            || self.project_modal.is_some()
+            || self.front_page_sidebar().read(cx).has_project_editor()
             || self.project_delete_confirm.is_some()
             || self.panes.is_renaming()
             || self.panes.has_close_confirm()

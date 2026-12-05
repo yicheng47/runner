@@ -201,7 +201,7 @@ fn prepare_mission_inputs(
         }
     }
     let explicit_project_cwd = match &input.scope {
-        runner_core::protocol::ProjectScope::Project(id) => Some(project::get(conn, id)?.cwd),
+        runner_core::protocol::ProjectScope::Project(id) => project::get(conn, id)?.cwd,
         runner_core::protocol::ProjectScope::Infer | runner_core::protocol::ProjectScope::Root => {
             None
         }
