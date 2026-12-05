@@ -1042,11 +1042,7 @@ pub(crate) fn root_command_items(ctx: &RootCatalogContext<'_>) -> Vec<PaletteIte
             Some(&context),
             "places only chats missions terminals roles crews find",
         );
-        let shortcut = if cfg!(target_os = "macos") {
-            shortcut_label("command-palette", settings)
-        } else {
-            None
-        };
+        let shortcut = shortcut_label("command-palette", settings);
         items.push(PaletteItem {
             group: PaletteGroup::Commands,
             leading: PaletteLeading::Icon(ChatIcon::generic("search.svg")),

@@ -4,18 +4,18 @@ use gpui::{App, KeyBinding, Keystroke};
 use serde::{Deserialize, Deserializer, Serialize};
 
 #[cfg(target_os = "macos")]
-use crate::{Hide, HideOthers, Minimize, OpenCommands, Quit, QuitAndStopSessions};
+use crate::{Hide, HideOthers, Minimize, Quit, QuitAndStopSessions};
 
 use crate::{CloseFileTab, FindInFile, NextFileTab, PreviousFileTab};
 use crate::{
     CloseTab, CloseWindow, CommandPalette, ConfirmStartChat, Copy, FindInTerminal, FocusNextPane,
     FocusPreviousPane, MissionTabNext, MissionTabPrevious, NavigateNextPage, NavigatePreviousPage,
-    NewMission, NewTab, NewTerminal, NewWindow, OpenSettings, Paste, PinTab, ReconnectComputer,
-    ResumeFocusedSession, ReturnToThisComputer, SearchFiles, SelectTab1, SelectTab2, SelectTab3,
-    SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8, SelectTab9, ShowChanges, ShowFiles,
-    ShowSessions, SplitPaneDown, SplitPaneRight, StopFocusedSession, SwitchComputer,
-    SwitchSidebarView, ToggleFullscreen, ToggleMaximizePane, ToggleRightSidebar, ToggleSessionInfo,
-    ToggleSidebar, ToggleTerminalDrawer, ZoomIn, ZoomOut, ZoomReset,
+    NewMission, NewTab, NewTerminal, NewWindow, OpenCommands, OpenSettings, Paste, PinTab,
+    ReconnectComputer, ResumeFocusedSession, ReturnToThisComputer, SearchFiles, SelectTab1,
+    SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8, SelectTab9,
+    ShowChanges, ShowFiles, ShowSessions, SplitPaneDown, SplitPaneRight, StopFocusedSession,
+    SwitchComputer, SwitchSidebarView, ToggleFullscreen, ToggleMaximizePane, ToggleRightSidebar,
+    ToggleSessionInfo, ToggleSidebar, ToggleTerminalDrawer, ZoomIn, ZoomOut, ZoomReset,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -144,7 +144,7 @@ fn windows_default(macos: &str) -> String {
         "cmd-d" => "ctrl-shift-d".into(),
         "shift-cmd-d" => "alt-shift-d".into(),
         "cmd-i" => "ctrl-shift-i".into(),
-        "cmd-k" => "ctrl-shift-p".into(),
+        "cmd-k" => "ctrl-shift-k".into(),
         "cmd-s" => "ctrl-b".into(),
         "shift-cmd-w" => "alt-f4".into(),
         _ => macos.replace("cmd-", "ctrl-"),
@@ -259,7 +259,6 @@ pub(crate) fn entries() -> &'static [KeymapEntry] {
                 default: Some(default_combo("cmd-k", None, false)),
                 fixed: false,
             },
-            #[cfg(target_os = "macos")]
             KeymapEntry {
                 id: "commands",
                 title_key: "keymap.commands.title",
@@ -748,8 +747,33 @@ pub(crate) fn effective_binding(id: &str, overrides: &KeymapOverrides) -> Option
     match overrides.get(id) {
         Some(None) => None,
         Some(Some(combo)) if !entry.fixed => Some(combo.clone()),
-        _ => entry.default.clone(),
+        _ => entry
+            .default
+            .as_ref()
+            .filter(|default| !default_yields_to_override(entry, default, overrides))
+            .cloned(),
     }
+}
+
+/// A default shortcut yields to an explicit saved override in an overlapping
+/// scope so newly added or moved defaults never hijack a user's saved binding.
+fn default_yields_to_override(
+    target: &KeymapEntry,
+    default: &KeyCombo,
+    overrides: &KeymapOverrides,
+) -> bool {
+    if target.fixed {
+        return false;
+    }
+    entries().iter().any(|other| {
+        other.id != target.id
+            && !other.fixed
+            && other.scope.overlaps(target.scope)
+            && overrides
+                .get(other.id)
+                .and_then(|binding| binding.as_ref())
+                .is_some_and(|binding| combos_collide(binding, default))
+    })
 }
 
 /// The nine tab keys are turned off and on together, so a single digit
@@ -1349,7 +1373,6 @@ pub(crate) fn install_bindings(
                 "new-terminal" => load_binding(&binding, NewTerminal, context, cx),
                 "new-mission" => load_binding(&binding, NewMission, context, cx),
                 "command-palette" => load_binding(&binding, CommandPalette, context, cx),
-                #[cfg(target_os = "macos")]
                 "commands" => load_binding(&binding, OpenCommands, context, cx),
                 "search-files" => load_binding(&binding, SearchFiles, context, cx),
                 "toggle-session-info" => load_binding(&binding, ToggleSessionInfo, context, cx),

@@ -400,21 +400,83 @@ fn root_catalog_lists_every_non_system_keymap_entry_with_live_rebound_shortcuts(
     let show_update = items.iter().find(|item| item.id == "show-update").unwrap();
     assert_eq!(show_update.context.as_deref(), Some("0.21.1"));
 
-    // Pill commands carry is_pill=true; Search carries live command-palette shortcut on macOS only.
+    // Pill commands carry is_pill=true; Search carries the live command-palette shortcut on all platforms.
     for pill_id in ["search", "switch-computer", "switch-theme", "settings"] {
         let pill = items.iter().find(|item| item.id == pill_id).unwrap();
         assert!(pill.is_pill, "{pill_id}");
     }
     let search_pill = items.iter().find(|item| item.id == "search").unwrap();
-    if cfg!(target_os = "macos") {
-        assert_eq!(
-            search_pill.shortcut,
-            keymap::effective_binding("command-palette", &settings.keymap_overrides)
-                .map(|combo| keymap::format_combo(&combo))
-        );
-    } else {
-        assert_eq!(search_pill.shortcut, None);
-    }
+    assert_eq!(
+        search_pill.shortcut,
+        keymap::effective_binding("command-palette", &settings.keymap_overrides)
+            .map(|combo| keymap::format_combo(&combo))
+    );
+}
+
+#[test]
+fn conflicting_saved_overrides_hide_yielded_search_shortcut_in_root_catalog() {
+    let search_default = keymap::entry("command-palette")
+        .unwrap()
+        .default
+        .clone()
+        .unwrap();
+    let commands_default = keymap::entry("commands").unwrap().default.clone().unwrap();
+    let search_label = keymap::format_combo(&search_default);
+    let commands_label = keymap::format_combo(&commands_default);
+    let all_scopes = ActiveScopes {
+        chat_split: true,
+        mission: true,
+        terminal: true,
+    };
+
+    // New tab owns Command palette's default: Root shows it on New tab and leaves Search blank.
+    let mut settings = AppSettings::default();
+    settings
+        .keymap_overrides
+        .insert("new-chat".into(), Some(search_default));
+    let items = root_items_for(
+        &settings,
+        all_scopes,
+        ThemeVariant::Carbon,
+        None,
+        true,
+        None,
+    );
+    let new_tab = items.iter().find(|item| item.id == "new-chat").unwrap();
+    let search = items.iter().find(|item| item.id == "search").unwrap();
+    assert_eq!(new_tab.shortcut.as_deref(), Some(search_label.as_str()));
+    assert_eq!(search.shortcut, None);
+
+    // Command palette moved to Ctrl+K while New tab owns Commands' default.
+    let custom_search = keymap::KeyCombo {
+        meta: false,
+        ctrl: true,
+        alt: false,
+        shift: false,
+        code: "KeyK".into(),
+        label: None,
+        shift_optional: false,
+    };
+    let custom_label = keymap::format_combo(&custom_search);
+    let mut settings = AppSettings::default();
+    settings
+        .keymap_overrides
+        .insert("command-palette".into(), Some(custom_search));
+    settings
+        .keymap_overrides
+        .insert("new-chat".into(), Some(commands_default));
+    let items = root_items_for(
+        &settings,
+        all_scopes,
+        ThemeVariant::Carbon,
+        None,
+        true,
+        None,
+    );
+    let new_tab = items.iter().find(|item| item.id == "new-chat").unwrap();
+    let search = items.iter().find(|item| item.id == "search").unwrap();
+    assert_eq!(new_tab.shortcut.as_deref(), Some(commands_label.as_str()));
+    assert_eq!(search.shortcut.as_deref(), Some(custom_label.as_str()));
 }
 
 #[test]
@@ -1314,7 +1376,7 @@ fn palette_entry_points_esc_backspace_pill_dismiss_and_focus_restore() {
     harness.visual.run_until_parked();
     assert!(!palette.read_with(&harness.visual, |palette, _| palette.is_open()));
 
-    // 4. Platform shortcut opens the expected initial scope.
+    // 4. Platform shortcut opens Search directly on all platforms.
     harness.visual.update(|_, cx| {
         crate::keymap::install_bindings(
             cx,
@@ -1331,32 +1393,27 @@ fn palette_entry_points_esc_backspace_pill_dismiss_and_focus_restore() {
     harness.visual.run_until_parked();
     palette.read_with(&harness.visual, |palette, _| {
         assert!(palette.is_open());
-        if cfg!(target_os = "macos") {
-            assert_eq!(palette.scope(), PaletteScope::Search);
-            assert!(palette.direct_entry);
-        } else {
-            assert_eq!(palette.scope(), PaletteScope::Root);
-        }
+        assert_eq!(palette.scope(), PaletteScope::Search);
+        assert!(palette.direct_entry);
     });
     harness.visual.simulate_keystrokes("escape");
     harness.visual.run_until_parked();
     assert!(!palette.read_with(&harness.visual, |palette, _| palette.is_open()));
 
-    // 5. On macOS, Shift+Cmd+P opens Root directly.
-    #[cfg(target_os = "macos")]
-    {
-        harness.act(|root, window, cx| root.root_focus.focus(window, cx));
-        harness.visual.run_until_parked();
-        harness.visual.simulate_keystrokes("shift-cmd-p");
-        harness.visual.run_until_parked();
-        palette.read_with(&harness.visual, |palette, _| {
-            assert!(palette.is_open());
-            assert_eq!(palette.scope(), PaletteScope::Root);
-        });
-        harness.visual.simulate_keystrokes("escape");
-        harness.visual.run_until_parked();
-        assert!(!palette.read_with(&harness.visual, |palette, _| palette.is_open()));
-    }
+    // 5. Shift+Cmd+P (macOS) / Ctrl+Shift+P (Windows/Linux) opens Root directly.
+    harness.act(|root, window, cx| root.root_focus.focus(window, cx));
+    harness.visual.run_until_parked();
+    harness
+        .visual
+        .simulate_keystrokes(&crate::keymap::platform_default("shift-cmd-p"));
+    harness.visual.run_until_parked();
+    palette.read_with(&harness.visual, |palette, _| {
+        assert!(palette.is_open());
+        assert_eq!(palette.scope(), PaletteScope::Root);
+    });
+    harness.visual.simulate_keystrokes("escape");
+    harness.visual.run_until_parked();
+    assert!(!palette.read_with(&harness.visual, |palette, _| palette.is_open()));
 }
 
 #[test]

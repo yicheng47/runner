@@ -443,19 +443,7 @@ impl NativeRoot {
                     .gap(px(2. * zoom))
                     .child(Tooltip::new(
                         "sidebar-search-tooltip",
-                        keymap::effective_binding(
-                            "command-palette",
-                            &self.settings(cx).keymap_overrides,
-                        )
-                        .map_or_else(
-                            || crate::i18n::text("keymap.command-palette.title").to_owned(),
-                            |combo| {
-                                crate::i18n::tf(
-                                    "format.command_palette",
-                                    &[("shortcut", (keymap::format_combo(&combo)).to_string())],
-                                )
-                            },
-                        ),
+                        sidebar_search_tooltip(&self.settings(cx).keymap_overrides),
                         search_button,
                     ))
                     .children(new_tab),
@@ -753,6 +741,18 @@ pub(crate) fn sidebar_footer_contents(
                 .child(host)
                 .child(settings),
         )
+}
+
+pub(crate) fn sidebar_search_tooltip(overrides: &keymap::KeymapOverrides) -> String {
+    keymap::effective_binding("command-palette", overrides).map_or_else(
+        || crate::i18n::text("keymap.command-palette.title").to_owned(),
+        |combo| {
+            crate::i18n::tf(
+                "format.command_palette",
+                &[("shortcut", keymap::format_combo(&combo))],
+            )
+        },
+    )
 }
 
 pub(crate) fn sidebar_divider() -> Div {
