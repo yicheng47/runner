@@ -755,10 +755,7 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        #[cfg(target_os = "macos")]
         self.show_command_palette_search(window, cx);
-        #[cfg(not(target_os = "macos"))]
-        self.show_command_palette_root(window, cx);
     }
 
     pub(super) fn open_commands_palette(

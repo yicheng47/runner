@@ -4,6 +4,8 @@ mod sidebar;
 mod switcher;
 mod team_sidebar;
 mod usage;
+#[cfg(test)]
+pub(crate) use sidebar::sidebar_search_tooltip;
 pub(crate) use sidebar::{sidebar_footer_contents, SidebarFooterControl, SidebarPreviewState};
 pub(crate) use switcher::SidebarSwitcherState;
 pub(crate) use team_sidebar::{SidebarTeamAddMenuState, TeamSidebarKind};

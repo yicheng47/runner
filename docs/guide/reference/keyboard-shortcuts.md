@@ -16,8 +16,8 @@ In macOS terminal panes, **Settings → Terminal → Option as Meta key** defaul
 | New tab: show the launcher page; the tab is created when something starts | ⌘N | Ctrl+N |
 | New terminal: use the open launcher or focused empty pane's folder, or open a new tab in home | ⌘T | Ctrl+Shift+T |
 | New mission: show the launcher page's crew step without creating a tab | ⇧⌘M | Ctrl+Shift+M |
-| Command palette (Search pill on macOS, root commands on Windows / Linux) | ⌘K | Ctrl+Shift+P |
-| Commands (open root command palette directly) | ⇧⌘P | — |
+| Command palette (open Search pill directly) | ⌘K | Ctrl+Shift+K |
+| Commands (open root command palette directly) | ⇧⌘P | Ctrl+Shift+P |
 | Toggle session or mission info popover | ⌘I | Ctrl+Shift+I |
 | Toggle left sidebar | ⌘S | Ctrl+B |
 | Switch left sidebar view (cycle enabled views, or return from Crews / Roles) | ⌘. | Ctrl+. |
@@ -30,7 +30,7 @@ In macOS terminal panes, **Settings → Terminal → Option as Meta key** defaul
 
 **⌘.** / **Ctrl+.** cycles through the enabled views in the order configured in **Settings → Left sidebar**, expands a collapsed left sidebar, and returns from **Crews** or **Roles** to your last session view. Number shortcuts follow the visible tabs and missions from **PINNED** through the active view's sections—with a linked group's missions right after their chat, skipping collapsed headings and the missions of a collapsed group—and open a split tab on the pane that needs attention; while the left sidebar is on **Crews** or **Roles**, number shortcuts keep the last session view's order and show no pills. Hold the primary modifier to reveal each row's shortcut hint (⌘1–⌘9 or Ctrl+1–Ctrl+9) when the selection binding is enabled.
 
-Inside the command palette, **Backspace** on an empty query (or clicking **×** on the active pill) pops back to root commands. **Esc** dismisses the palette immediately when opened directly into **Search** via **⌘K** or the left sidebar button, or into **Switch computer** via **⇧⌘H** / **Ctrl+Shift+H**; from a pill opened out of root commands, **Esc** reverts any live theme preview and returns to root commands, and a second **Esc** closes the palette.
+Inside the command palette, **Backspace** on an empty query (or clicking **×** on the active pill) pops back to root commands. **Esc** dismisses the palette immediately when opened directly into **Search** via **⌘K** / **Ctrl+Shift+K** or the left sidebar button, or into **Switch computer** via **⇧⌘H** / **Ctrl+Shift+H**; from a pill opened out of root commands, **Esc** reverts any live theme preview and returns to root commands, and a second **Esc** closes the palette.
 
 ## Panes and sessions
 
@@ -49,7 +49,7 @@ Inside the command palette, **Backspace** on an empty query (or clicking **×** 
 | Copy terminal selection | ⌘C | Ctrl+C |
 | Paste | ⌘V | Ctrl+V |
 
-On Windows and Linux, **Ctrl+C** copies when terminal text is selected and clears the selection, so the next **Ctrl+C** reaches the terminal as an interrupt; without a selection it is an interrupt. **Ctrl+W**, **Ctrl+D**, **Ctrl+K**, **Ctrl+S** and **Ctrl+M** remain available to terminal programs: Runner uses **Ctrl+Shift+W** to close a pane or tab, **Ctrl+Shift+D** and **Alt+Shift+D** to split, **Ctrl+Shift+P** for the command palette and **Ctrl+B** for the left sidebar.
+On Windows and Linux, **Ctrl+C** copies when terminal text is selected and clears the selection, so the next **Ctrl+C** reaches the terminal as an interrupt; without a selection it is an interrupt. **Ctrl+W**, **Ctrl+D**, **Ctrl+K**, **Ctrl+S** and **Ctrl+M** remain available to terminal programs: Runner uses **Ctrl+Shift+W** to close a pane or tab, **Ctrl+Shift+D** and **Alt+Shift+D** to split, **Ctrl+Shift+K** for Search, **Ctrl+Shift+P** for root commands and **Ctrl+B** for the left sidebar.
 
 ## Right sidebar
 

@@ -976,7 +976,7 @@ fn windows_defaults_replace_command_with_control() {
         ("shift-cmd-n", "shift-ctrl-n"),
         ("cmd-d", "ctrl-shift-d"),
         ("shift-cmd-d", "alt-shift-d"),
-        ("cmd-k", "ctrl-shift-p"),
+        ("cmd-k", "ctrl-shift-k"),
         ("cmd-s", "ctrl-b"),
         ("alt-cmd-p", "alt-ctrl-p"),
         ("cmd-/", "ctrl-/"),
@@ -985,6 +985,7 @@ fn windows_defaults_replace_command_with_control() {
         ("shift-cmd-s", "shift-ctrl-s"),
         ("shift-cmd-h", "shift-ctrl-h"),
         ("shift-cmd-k", "shift-ctrl-k"),
+        ("shift-cmd-p", "shift-ctrl-p"),
         ("shift-cmd-r", "shift-ctrl-r"),
         ("shift-cmd-x", "shift-ctrl-x"),
         ("shift-cmd-z", "shift-ctrl-z"),
@@ -1056,8 +1057,7 @@ fn windows_defaults_have_no_unexpected_scope_collisions() {
         .filter(|entry| {
             !matches!(
                 entry.id,
-                "commands"
-                    | "system-quit"
+                "system-quit"
                     | "system-quit-stop"
                     | "system-hide"
                     | "system-hide-others"
@@ -1100,7 +1100,6 @@ fn default_navigation_reaches_terminals_and_user_overrides_keep_their_modifiers(
     let ids = [
         "new-chat",
         "command-palette",
-        #[cfg(target_os = "macos")]
         "commands",
         "page-previous",
         "page-next",
@@ -1192,7 +1191,8 @@ fn windows_table_has_no_command_modifier_or_quit_binding() {
         ("new-terminal", "Ctrl+Shift+T"),
         ("new-mission", "Ctrl+Shift+M"),
         ("new-window", "Ctrl+Shift+N"),
-        ("command-palette", "Ctrl+Shift+P"),
+        ("command-palette", "Ctrl+Shift+K"),
+        ("commands", "Ctrl+Shift+P"),
         ("search-files", "Ctrl+Shift+O"),
         ("toggle-session-info", "Ctrl+Shift+I"),
         ("toggle-sidebar", "Ctrl+B"),
@@ -1341,7 +1341,8 @@ fn windows_defaults_leave_terminal_editing_keys_to_terminals() {
     for (id, binding) in [
         ("split-pane-right", "ctrl-shift-d"),
         ("split-pane-down", "alt-shift-d"),
-        ("command-palette", "ctrl-shift-p"),
+        ("command-palette", "ctrl-shift-k"),
+        ("commands", "ctrl-shift-p"),
         ("toggle-sidebar", "ctrl-b"),
     ] {
         assert_eq!(binding_strings(default_of(entry(id).unwrap())), [binding]);
@@ -1359,7 +1360,8 @@ fn windows_defaults_leave_terminal_editing_keys_to_terminals() {
             for stack in [TERMINAL, SIDEBAR] {
                 assert_fires(cx, "ctrl-shift-d", stack, Some(&SplitPaneRight));
                 assert_fires(cx, "alt-shift-d", stack, Some(&SplitPaneDown));
-                assert_fires(cx, "ctrl-shift-p", stack, Some(&CommandPalette));
+                assert_fires(cx, "ctrl-shift-k", stack, Some(&CommandPalette));
+                assert_fires(cx, "ctrl-shift-p", stack, Some(&OpenCommands));
             }
             assert_fires(cx, "ctrl-b", SIDEBAR, Some(&ToggleSidebar));
         }
@@ -1414,7 +1416,8 @@ fn terminal_first_frees_bare_ctrl_defaults_only_inside_terminals() {
         }
         assert_fires(cx, "ctrl-,", TERMINAL, None);
         for (key, action) in [
-            ("ctrl-shift-p", &CommandPalette as &dyn gpui::Action),
+            ("ctrl-shift-k", &CommandPalette as &dyn gpui::Action),
+            ("ctrl-shift-p", &OpenCommands),
             ("ctrl-shift-d", &SplitPaneRight),
             ("ctrl-v", &Paste),
             ("ctrl-=", &ZoomIn),
@@ -1603,7 +1606,8 @@ fn saved_ctrl_k_palette_override_follows_the_terminal_policy() {
         for stack in [TERMINAL, launcher, SIDEBAR] {
             assert_fires(cx, "ctrl-k", stack, Some(&CommandPalette));
         }
-        assert_fires(cx, "ctrl-shift-p", TERMINAL, None);
+        assert_fires(cx, "ctrl-shift-k", TERMINAL, None);
+        assert_fires(cx, "ctrl-shift-p", TERMINAL, Some(&OpenCommands));
         assert_fires(cx, "ctrl-k", &["Root", "Settings", "TextInput"], None);
 
         install_bindings(cx, &overrides, TerminalCtrlKeys::TerminalFirst, false);
@@ -1743,6 +1747,194 @@ fn right_sidebar_pin_and_remote_defaults_have_no_conflicts_and_honor_contexts() 
                 &["Root", "Mission", "CommandPalette", "TextInput"],
                 None,
             );
+        }
+    });
+}
+
+#[test]
+fn default_yields_to_conflicting_saved_override_in_overlapping_scope() {
+    let search_default = default_of(entry("command-palette").unwrap()).clone();
+    let commands_default = default_of(entry("commands").unwrap()).clone();
+    let search_key = binding_strings(&search_default)[0].clone();
+    let commands_key = binding_strings(&commands_default)[0].clone();
+
+    // Case 1: explicit override on New tab takes Command palette's default chord.
+    let mut overrides = KeymapOverrides::from([("new-chat".into(), Some(search_default.clone()))]);
+    assert_eq!(
+        effective_binding("new-chat", &overrides),
+        Some(search_default.clone())
+    );
+    assert_eq!(effective_binding("command-palette", &overrides), None);
+    assert_eq!(
+        effective_binding("commands", &overrides),
+        Some(commands_default.clone())
+    );
+    assert_eq!(
+        find_conflict(&search_default, "command-palette", &overrides)
+            .unwrap()
+            .id,
+        "new-chat"
+    );
+    assert!(find_conflict(&search_default, "new-chat", &overrides).is_none());
+
+    let launcher: &[&str] = &["Root", "LauncherSearch", "TextInput"];
+    let cx = gpui::TestAppContext::single();
+    cx.update(|cx| {
+        install_bindings(cx, &overrides, TerminalCtrlKeys::RunnerFirst, false);
+        for stack in [TERMINAL, SIDEBAR, launcher] {
+            assert_fires(cx, &search_key, stack, Some(&NewTab));
+            assert_fires(cx, &commands_key, stack, Some(&OpenCommands));
+        }
+    });
+
+    // Clearing the New tab override restores Command palette's default.
+    assert!(clear_override("new-chat", &mut overrides).unwrap());
+    assert_eq!(
+        effective_binding("command-palette", &overrides),
+        Some(search_default.clone())
+    );
+
+    // Case 2: Command palette unbound and New tab takes Commands' default chord.
+    let overrides = KeymapOverrides::from([
+        ("command-palette".into(), None),
+        ("new-chat".into(), Some(commands_default.clone())),
+    ]);
+    assert_eq!(
+        effective_binding("new-chat", &overrides),
+        Some(commands_default)
+    );
+    assert_eq!(effective_binding("command-palette", &overrides), None);
+    assert_eq!(effective_binding("commands", &overrides), None);
+    cx.update(|cx| {
+        install_bindings(cx, &overrides, TerminalCtrlKeys::RunnerFirst, false);
+        for stack in [TERMINAL, SIDEBAR, launcher] {
+            assert_fires(cx, &commands_key, stack, Some(&NewTab));
+            assert_fires(cx, &search_key, stack, None);
+        }
+    });
+
+    // Non-overlapping scopes and ignored overrides on fixed entries never suppress defaults.
+    let pane_default = default_of(entry("pane-previous").unwrap()).clone();
+    let non_overlapping = KeymapOverrides::from([
+        ("toggle-terminal-drawer".into(), Some(pane_default.clone())),
+        ("new-window".into(), Some(search_default.clone())),
+    ]);
+    assert_eq!(
+        effective_binding("pane-previous", &non_overlapping),
+        Some(pane_default)
+    );
+    assert_eq!(
+        effective_binding("command-palette", &non_overlapping),
+        Some(search_default)
+    );
+}
+
+#[test]
+#[cfg(any(windows, target_os = "linux"))]
+fn saved_0_21_1_windows_shortcuts_are_not_taken_over_by_new_palette_defaults() {
+    let ctrl_shift_k = key_combo("KeyK", false, true, false, true, None, false);
+    let ctrl_shift_p = key_combo("KeyP", false, true, false, true, None, false);
+    let ctrl_k = key_combo("KeyK", false, true, false, false, None, false);
+    let launcher: &[&str] = &["Root", "LauncherSearch", "TextInput"];
+    let cx = gpui::TestAppContext::single();
+
+    // 0.21.1 config A: New tab assigned to Ctrl+Shift+K (previously unbound on Windows/Linux).
+    let overrides = KeymapOverrides::from([("new-chat".into(), Some(ctrl_shift_k.clone()))]);
+    assert_eq!(
+        effective_binding("new-chat", &overrides),
+        Some(ctrl_shift_k)
+    );
+    assert_eq!(effective_binding("command-palette", &overrides), None);
+    assert_eq!(
+        effective_binding("commands", &overrides),
+        Some(ctrl_shift_p.clone())
+    );
+    assert_eq!(
+        shortcut_hint("new-chat", &overrides).as_deref(),
+        Some("Ctrl+Shift+K")
+    );
+    assert_eq!(shortcut_hint("command-palette", &overrides), None);
+    assert_eq!(
+        shortcut_hint("commands", &overrides).as_deref(),
+        Some("Ctrl+Shift+P")
+    );
+    cx.update(|cx| {
+        install_bindings(cx, &overrides, TerminalCtrlKeys::RunnerFirst, false);
+        for stack in [TERMINAL, SIDEBAR, launcher] {
+            assert_fires(cx, "ctrl-shift-k", stack, Some(&NewTab));
+            assert_fires(cx, "ctrl-shift-p", stack, Some(&OpenCommands));
+        }
+    });
+
+    // 0.21.1 config B: Command palette unbound and New tab assigned to Ctrl+Shift+P.
+    let overrides = KeymapOverrides::from([
+        ("command-palette".into(), None),
+        ("new-chat".into(), Some(ctrl_shift_p.clone())),
+    ]);
+    assert_eq!(
+        effective_binding("new-chat", &overrides),
+        Some(ctrl_shift_p.clone())
+    );
+    assert_eq!(effective_binding("command-palette", &overrides), None);
+    assert_eq!(effective_binding("commands", &overrides), None);
+    assert_eq!(
+        shortcut_hint("new-chat", &overrides).as_deref(),
+        Some("Ctrl+Shift+P")
+    );
+    assert_eq!(shortcut_hint("command-palette", &overrides), None);
+    assert_eq!(shortcut_hint("commands", &overrides), None);
+    cx.update(|cx| {
+        install_bindings(cx, &overrides, TerminalCtrlKeys::RunnerFirst, false);
+        for stack in [TERMINAL, SIDEBAR, launcher] {
+            assert_fires(cx, "ctrl-shift-p", stack, Some(&NewTab));
+            assert_fires(cx, "ctrl-shift-k", stack, None);
+        }
+    });
+
+    // 0.21.1 config C: Command palette moved to Ctrl+K and New tab assigned to Ctrl+Shift+P.
+    let overrides = KeymapOverrides::from([
+        ("command-palette".into(), Some(ctrl_k.clone())),
+        ("new-chat".into(), Some(ctrl_shift_p.clone())),
+    ]);
+    assert_eq!(
+        effective_binding("new-chat", &overrides),
+        Some(ctrl_shift_p.clone())
+    );
+    assert_eq!(
+        effective_binding("command-palette", &overrides),
+        Some(ctrl_k)
+    );
+    assert_eq!(effective_binding("commands", &overrides), None);
+    assert_eq!(
+        shortcut_hint("new-chat", &overrides).as_deref(),
+        Some("Ctrl+Shift+P")
+    );
+    assert_eq!(
+        shortcut_hint("command-palette", &overrides).as_deref(),
+        Some("Ctrl+K")
+    );
+    assert_eq!(shortcut_hint("commands", &overrides), None);
+    cx.update(|cx| {
+        install_bindings(cx, &overrides, TerminalCtrlKeys::RunnerFirst, false);
+        for stack in [TERMINAL, SIDEBAR, launcher] {
+            assert_fires(cx, "ctrl-shift-p", stack, Some(&NewTab));
+            assert_fires(cx, "ctrl-k", stack, Some(&CommandPalette));
+            assert_fires(cx, "ctrl-shift-k", stack, None);
+        }
+    });
+
+    // 0.21.1 config D: Command palette explicitly saved on Ctrl+Shift+P keeps it over Commands.
+    let overrides = KeymapOverrides::from([("command-palette".into(), Some(ctrl_shift_p.clone()))]);
+    assert_eq!(
+        effective_binding("command-palette", &overrides),
+        Some(ctrl_shift_p)
+    );
+    assert_eq!(effective_binding("commands", &overrides), None);
+    cx.update(|cx| {
+        install_bindings(cx, &overrides, TerminalCtrlKeys::RunnerFirst, false);
+        for stack in [TERMINAL, SIDEBAR, launcher] {
+            assert_fires(cx, "ctrl-shift-p", stack, Some(&CommandPalette));
+            assert_fires(cx, "ctrl-shift-k", stack, None);
         }
     });
 }

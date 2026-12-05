@@ -77,7 +77,6 @@ fn shortcut_sections_follow_the_guide_and_hide_sections_without_a_match() {
                     "new-terminal",
                     "new-mission",
                     "command-palette",
-                    #[cfg(target_os = "macos")]
                     "commands",
                     "toggle-session-info",
                     "toggle-sidebar",
@@ -246,12 +245,105 @@ fn outside_terminals_tags_follow_the_effective_binding() {
     assert!(!ShortcutRow::TabSelection.freed_for_terminal(&unbound));
     for id in [
         "command-palette",
+        "commands",
         "split-pane-right",
         "split-pane-down",
         "zoom-out",
     ] {
         assert!(!entry_row(id).freed_for_terminal(&overrides), "{id}");
     }
+}
+
+#[test]
+fn conflicting_saved_overrides_hide_yielded_palette_defaults_in_settings_and_sidebar() {
+    crate::i18n::testing::with_locale(crate::i18n::Locale::English, || {
+        let entry_row = |id| ShortcutRow::Entry(keymap::entry(id).unwrap());
+        let search_default = keymap::entry("command-palette")
+            .unwrap()
+            .default
+            .clone()
+            .unwrap();
+        let commands_default = keymap::entry("commands").unwrap().default.clone().unwrap();
+        let search_label = keymap::format_combo(&search_default);
+        let commands_label = keymap::format_combo(&commands_default);
+
+        // Saved override on New tab collides with Command palette's default.
+        let overrides =
+            keymap::KeymapOverrides::from([("new-chat".to_owned(), Some(search_default))]);
+        assert_eq!(
+            entry_row("new-chat").binding_label(&overrides),
+            search_label
+        );
+        assert_eq!(
+            entry_row("command-palette").binding_label(&overrides),
+            "Unassigned"
+        );
+        assert_eq!(
+            entry_row("commands").binding_label(&overrides),
+            commands_label
+        );
+        assert!(entry_row("new-chat").matches(&search_label.to_lowercase(), &overrides));
+        assert!(!entry_row("command-palette").matches(&search_label.to_lowercase(), &overrides));
+        assert_eq!(
+            crate::surfaces::app_shell::sidebar_search_tooltip(&overrides),
+            "Command palette"
+        );
+
+        // Saved override moves Command palette and gives Commands' default to New tab.
+        let custom_search = keymap::KeyCombo {
+            meta: false,
+            ctrl: true,
+            alt: false,
+            shift: false,
+            code: "KeyK".into(),
+            label: None,
+            shift_optional: false,
+        };
+        let custom_label = keymap::format_combo(&custom_search);
+        let overrides = keymap::KeymapOverrides::from([
+            ("command-palette".to_owned(), Some(custom_search)),
+            ("new-chat".to_owned(), Some(commands_default.clone())),
+        ]);
+        assert_eq!(
+            entry_row("new-chat").binding_label(&overrides),
+            commands_label
+        );
+        assert_eq!(
+            entry_row("command-palette").binding_label(&overrides),
+            custom_label
+        );
+        assert_eq!(
+            entry_row("commands").binding_label(&overrides),
+            "Unassigned"
+        );
+        assert!(!entry_row("commands").matches(&commands_label.to_lowercase(), &overrides));
+        assert_eq!(
+            crate::surfaces::app_shell::sidebar_search_tooltip(&overrides),
+            format!("Command palette ({custom_label})")
+        );
+
+        // Saved override unbinds Command palette and gives Commands' default to New tab.
+        let overrides = keymap::KeymapOverrides::from([
+            ("command-palette".to_owned(), None),
+            ("new-chat".to_owned(), Some(commands_default)),
+        ]);
+        assert_eq!(
+            entry_row("new-chat").binding_label(&overrides),
+            commands_label
+        );
+        assert_eq!(
+            entry_row("command-palette").binding_label(&overrides),
+            "Unassigned"
+        );
+        assert_eq!(
+            entry_row("commands").binding_label(&overrides),
+            "Unassigned"
+        );
+        assert_eq!(
+            crate::surfaces::app_shell::sidebar_search_tooltip(&overrides),
+            "Command palette"
+        );
+    });
 }
 
 #[test]
