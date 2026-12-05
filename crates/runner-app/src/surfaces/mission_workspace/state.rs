@@ -23,7 +23,18 @@ impl MissionWorkspace {
         message: impl Into<crate::i18n::Text>,
         cx: &mut Context<Self>,
     ) {
-        self.report_error_with_action(message, None, cx);
+        if self.app_store.read(cx).daemon_disconnected {
+            return;
+        }
+        let shell = self.shell.clone();
+        let message = message.into();
+        let computer_id = self.client.target.computer_id().map(str::to_owned);
+        let mission_id = self.mission_id.clone().unwrap_or_default();
+        cx.defer(move |cx| {
+            let _ = shell.update(cx, |root, root_cx| {
+                root.show_mission_error(computer_id, mission_id, message, root_cx);
+            });
+        });
     }
 
     pub(super) fn report_shell_error(
@@ -31,44 +42,53 @@ impl MissionWorkspace {
         message: impl Into<crate::i18n::Text>,
         cx: &mut Context<Self>,
     ) {
-        let action = (self.presentation.shell_retry_available()
-            && self.remote_supports(&["layout"])
-            && !self.presentation.shell_pending())
-        .then(|| {
-            self.mission_id.clone().map(|mission_id| {
-                crate::toast::ToastAction::retry_mission_shell(
-                    self.presentation.is_remote(),
-                    mission_id,
-                )
-            })
-        })
-        .flatten();
-        self.report_error_with_action(message, action, cx);
-    }
-
-    fn report_error_with_action(
-        &self,
-        message: impl Into<crate::i18n::Text>,
-        action: Option<crate::toast::ToastAction>,
-        cx: &mut Context<Self>,
-    ) {
         if self.app_store.read(cx).daemon_disconnected {
             return;
         }
-        let shell = self.shell.clone();
-        let message = message.into();
-        cx.defer(move |cx| {
-            let _ = shell.update(cx, |root, root_cx| {
-                if let Some(action) = action {
-                    root.show_toast_with_action(
+        let retry_target = (self.remote_supports(&["layout"])
+            && !self.presentation.shell_pending())
+        .then(|| {
+            let computer_id = self.client.target.computer_id()?.to_owned();
+            let mission_id = self.mission_id.clone()?;
+            let session_id = self.presentation.staged_shell_id()?;
+            Some((computer_id, mission_id, session_id))
+        })
+        .flatten();
+        if let Some((computer_id, mission_id, session_id)) = retry_target {
+            let shell = self.shell.clone();
+            let message = message.into();
+            cx.defer(move |cx| {
+                let _ = shell.update(cx, |root, root_cx| {
+                    root.show_mission_shell_error(
+                        computer_id,
+                        mission_id,
+                        session_id,
                         message,
-                        crate::toast::ToastTone::Error,
-                        action,
                         root_cx,
                     );
-                } else {
-                    root.show_toast(message, crate::toast::ToastTone::Error, root_cx);
-                }
+                });
+            });
+        } else {
+            self.report_error(message, cx);
+        }
+    }
+
+    pub(super) fn dismiss_mission_shell_toast(
+        &self,
+        computer_id: String,
+        mission_id: String,
+        session_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let shell = self.shell.clone();
+        cx.defer(move |cx| {
+            let _ = shell.update(cx, |root, root_cx| {
+                root.dismiss_mission_shell_toast(
+                    &computer_id,
+                    &mission_id,
+                    session_id.as_deref(),
+                    root_cx,
+                );
             });
         });
     }

@@ -330,14 +330,6 @@ impl RemoteClient {
         }
     }
 
-    pub(crate) fn clear_all_control_failed(&mut self) {
-        if let Some(remote) = self.workspace.as_mut() {
-            for pane in remote.terminals.values_mut() {
-                pane.control_failed = false;
-            }
-        }
-    }
-
     pub(crate) fn take_remote_control(&mut self, id: &str, cx: &mut Context<NativeRoot>) {
         self.mark_remote_sessions_viewed(cx);
         self.request_remote_control(id, true, cx);
@@ -429,7 +421,6 @@ impl RemoteClient {
                 else {
                     return;
                 };
-                let connected = remote.connection == Connection::Connected;
                 let Some(pane) = remote
                     .terminals
                     .get_mut(&id)
@@ -438,15 +429,10 @@ impl RemoteClient {
                     return;
                 };
                 let failed = result.is_err();
-                let controlled = pane.attachment.terminal.control().desktop();
                 pane.control_failed = failed;
                 if failed {
-                    root.show_remote_control_failed(
-                        computer_id.clone(),
-                        id.clone(),
-                        connected && !controlled,
-                        cx,
-                    );
+                    let retryable = root.can_retry_remote_control(&computer_id, &id, cx);
+                    root.show_remote_control_failed(computer_id.clone(), id.clone(), retryable, cx);
                 } else {
                     root.dismiss_remote_control_failed_toast(&computer_id, &id, cx);
                 }

@@ -131,6 +131,7 @@ impl NativeRoot {
             self.remote_client.attach_remote_panes(cx);
             self.remote_client.reconcile_auto_take(cx);
         }
+        self.reconcile_toast_validity(cx);
         self.remote_client
             .refresh_remote_palette(&self.command_palette, cx);
         self.sync_palette_context(cx);
@@ -169,7 +170,9 @@ impl NativeRoot {
         cx: &mut Context<Self>,
     ) {
         if self.remote_client.remote_input_error_visible(address, cx) {
-            self.show_remote_action_error(message, None, cx);
+            if let Some((computer, session)) = runner_core::remote::terminal_target(address) {
+                self.show_remote_input_error(computer.to_owned(), session.to_owned(), message, cx);
+            }
         }
     }
 

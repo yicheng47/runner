@@ -209,11 +209,11 @@ impl NativeRoot {
                 .child(crate::i18n::text("ui.loading"))
                 .into_any_element()
         } else if !loaded {
-            runner_app::ui::notice_banner(
+            runner_app::ui::InlineAlert::new(
+                runner_app::ui::Tone::Danger,
                 editor_error
                     .clone()
                     .unwrap_or_else(|| crate::i18n::text("ui.failed_to_load_crew").into()),
-                runner_app::ui::Tone::Danger,
             )
             .into_any_element()
         } else if let Some(crew) = crew {
@@ -270,7 +270,7 @@ impl NativeRoot {
                         })),
                     )
                     .children(error.map(|error| {
-                        runner_app::ui::notice_banner(error, runner_app::ui::Tone::Danger)
+                        runner_app::ui::InlineAlert::new(runner_app::ui::Tone::Danger, error)
                     }))
                     .child(body),
             )

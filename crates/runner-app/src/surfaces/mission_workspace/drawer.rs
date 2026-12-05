@@ -241,6 +241,8 @@ impl MissionWorkspace {
         };
         let client = self.client.clone();
         let guard = client.clone();
+        let mission_id_for_dismiss = mission.id.clone();
+        let computer_id_for_dismiss = guard.target.computer_id().map(str::to_owned);
         let generation = self.generation;
         let mut shells = before.clone();
         let operation = move || {
@@ -285,6 +287,14 @@ impl MissionWorkspace {
                     };
                     match result {
                         Ok(()) => {
+                            if let Some(computer_id) = computer_id_for_dismiss {
+                                this.dismiss_mission_shell_toast(
+                                    computer_id,
+                                    mission_id_for_dismiss,
+                                    None,
+                                    cx,
+                                );
+                            }
                             this.remote_navigation_changed(cx);
                         }
                         Err(error) => {
@@ -346,6 +356,105 @@ impl MissionWorkspace {
             }
             cx.notify();
         }
+    }
+
+    pub(crate) fn can_retry_staged_shell(
+        &self,
+        expected_computer_id: &str,
+        expected_mission_id: &str,
+        expected_session_id: &str,
+        cx: &App,
+    ) -> bool {
+        self.active
+            && self.client.is_remote()
+            && self.client.valid()
+            && self.client.target.computer_id() == Some(expected_computer_id)
+            && self.mission_id.as_deref() == Some(expected_mission_id)
+            && mission_drawer_available(self.archived(), self.secondary_state(cx).secondary)
+            && self.remote_supports(&["layout"])
+            && self.presentation.drawer_actions_available()
+            && self.presentation.staged_shell_id().as_deref() == Some(expected_session_id)
+    }
+
+    pub(crate) fn retry_staged_terminal_drawer_shell(
+        &mut self,
+        expected_computer_id: &str,
+        expected_mission_id: &str,
+        expected_session_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_retry_staged_shell(
+            expected_computer_id,
+            expected_mission_id,
+            expected_session_id,
+            cx,
+        ) {
+            return;
+        }
+        let Some(mission) = self.mission_view() else {
+            return;
+        };
+        let before = self
+            .remote_summary()
+            .map(|summary| summary.shells.clone())
+            .unwrap_or_default();
+        let Some(stage) = self.presentation.begin_shell() else {
+            return;
+        };
+        if stage.lock().unwrap().as_deref() != Some(expected_session_id) {
+            return;
+        }
+        let client = self.client.clone();
+        let guard = client.clone();
+        let generation = self.generation;
+        let session_id = expected_session_id.to_owned();
+        let computer_id = expected_computer_id.to_owned();
+        let mission_id = mission.id.clone();
+        let mut shells = before.clone();
+        let task = cx.background_spawn(async move {
+            if !shells.contains(&session_id) {
+                shells.push(session_id.clone());
+            }
+            client.mission_layout(mission.id, shells.clone())?;
+            Ok::<_, runner_core::protocol::ClientError>((session_id, shells))
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this: &mut Self, cx| {
+                if this.generation != generation || !guard.valid() {
+                    return;
+                }
+                if this.client.target != guard.target {
+                    return;
+                }
+                let Some(result) = this.presentation.complete_shell(
+                    this.mission_id.as_deref(),
+                    before,
+                    &mut this.layout,
+                    result,
+                ) else {
+                    return;
+                };
+                match result {
+                    Ok(()) => {
+                        this.dismiss_mission_shell_toast(computer_id, mission_id, None, cx);
+                        this.remote_navigation_changed(cx);
+                    }
+                    Err(error) => {
+                        this.report_shell_error(
+                            action_failure(
+                                crate::i18n::message("mission.shell_action"),
+                                error.to_string(),
+                            ),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(super) fn resume_terminal_drawer_shell_on_launch(

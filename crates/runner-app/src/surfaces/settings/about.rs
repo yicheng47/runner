@@ -95,7 +95,7 @@ impl Render for AboutPane {
             .into_any_element()]))
             .children(
                 self.error.clone().map(|error| {
-                    runner_app::ui::notice_banner(error, runner_app::ui::Tone::Danger)
+                    runner_app::ui::InlineAlert::new(runner_app::ui::Tone::Danger, error)
                 }),
             )
             .child(SettingsCard::new([

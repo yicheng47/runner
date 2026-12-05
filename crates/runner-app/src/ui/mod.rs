@@ -68,7 +68,7 @@ pub use settings::{
     SettingsRow, StepHandler, Stepper,
 };
 pub use surfaces::{
-    inset_banner_stack, notice_banner, pill, status_badge, tone_surface_bg, tone_surface_border,
+    inset_banner_stack, pill, status_badge, tone_surface_bg, tone_surface_border,
     workspace_banner_stack, Badge, Card, InlineAlert, RuntimeBadge, Tone, WorkspaceBanner,
 };
 pub use toggle::{Toggle, ToggleHandler};

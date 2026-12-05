@@ -65,14 +65,28 @@ pub fn tone_surface_border(tone: Tone) -> gpui::Hsla {
 fn render_dismiss_button(
     id: ElementId,
     debug_selector: &'static str,
+    icon_selector: &'static str,
     disabled: bool,
     compact_vertical: bool,
     on_dismiss: PressHandler,
 ) -> AnyElement {
     let click = Rc::clone(&on_dismiss);
+    let group_name = SharedString::from(format!("{debug_selector}-{id}"));
+    let close_icon = svg()
+        .debug_selector(move || icon_selector.into())
+        .flex_none()
+        .path("close.svg")
+        .size(rems(13. / 16.))
+        .text_color(theme::faint())
+        .when(!disabled, |icon| {
+            icon.group_hover(group_name.clone(), |icon| icon.text_color(theme::text()))
+        });
+    #[cfg(test)]
+    let close_icon = crate::theme_snapshot::note_text(icon_selector, close_icon);
     div()
         .debug_selector(move || debug_selector.into())
         .id(id)
+        .group(group_name)
         .tab_index(0)
         .tab_stop(!disabled)
         .flex_none()
@@ -82,7 +96,6 @@ fn render_dismiss_button(
         .items_center()
         .justify_center()
         .rounded(rems(6. / 16.))
-        .text_color(theme::faint())
         .opacity(if disabled { 0.5 } else { 1. })
         .cursor(if disabled {
             CursorStyle::OperationNotAllowed
@@ -90,29 +103,25 @@ fn render_dismiss_button(
             CursorStyle::PointingHand
         })
         .when(!disabled, |btn| {
-            btn.hover(|style| {
-                style
-                    .bg(theme::with_alpha(theme::text(), 0.08))
-                    .text_color(theme::text())
-            })
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(move |event, window, cx| {
-                cx.stop_propagation();
-                if !event.is_keyboard() {
-                    click(window, cx);
-                }
-            })
-            .on_key_down(move |event: &KeyDownEvent, window, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space")
-                    && !event.keystroke.modifiers.modified()
-                {
+            btn.hover(|style| style.bg(theme::with_alpha(theme::text(), 0.08)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |event, window, cx| {
                     cx.stop_propagation();
-                    on_dismiss(window, cx);
-                }
-            })
+                    if !event.is_keyboard() {
+                        click(window, cx);
+                    }
+                })
+                .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                        && !event.keystroke.modifiers.modified()
+                    {
+                        cx.stop_propagation();
+                        on_dismiss(window, cx);
+                    }
+                })
         })
         .focus_visible(|style| style.shadow(focus_ring(theme::border_strong())))
-        .child(svg().flex_none().path("close.svg").size(rems(13. / 16.)))
+        .child(close_icon)
         .into_any_element()
 }
 
@@ -126,7 +135,7 @@ pub struct WorkspaceBanner {
     actions: Vec<AnyElement>,
     dismiss: Option<(ElementId, PressHandler)>,
     dismiss_disabled: bool,
-    debug_selector: Option<SharedString>,
+    debug_selector: Option<&'static str>,
 }
 
 impl WorkspaceBanner {
@@ -167,8 +176,8 @@ impl WorkspaceBanner {
         self
     }
 
-    pub fn debug_selector(mut self, selector: impl Into<SharedString>) -> Self {
-        self.debug_selector = Some(selector.into());
+    pub fn debug_selector(mut self, selector: &'static str) -> Self {
+        self.debug_selector = Some(selector);
         self
     }
 }
@@ -179,14 +188,12 @@ impl RenderOnce for WorkspaceBanner {
         let background = self.tone.surface_bg();
         let border = self.tone.surface_border();
         let icon = self.icon.unwrap_or_else(|| self.tone.default_icon());
-        let selector = self
-            .debug_selector
-            .unwrap_or_else(|| SharedString::from("WORKSPACE_BANNER"));
+        let selector = self.debug_selector.unwrap_or("WORKSPACE_BANNER");
         let has_trailing = !self.actions.is_empty() || self.dismiss.is_some();
 
         let banner = div()
             .id(self.id)
-            .debug_selector(move || selector.to_string())
+            .debug_selector(move || selector.into())
             .w_full()
             .min_h(rems(40. / 16.))
             .flex_none()
@@ -242,6 +249,7 @@ impl RenderOnce for WorkspaceBanner {
                     cluster = cluster.child(render_dismiss_button(
                         dismiss_id,
                         "WORKSPACE_BANNER_DISMISS",
+                        "WORKSPACE_BANNER_DISMISS_ICON",
                         self.dismiss_disabled,
                         false,
                         handler,
@@ -251,8 +259,8 @@ impl RenderOnce for WorkspaceBanner {
             }));
         #[cfg(test)]
         let banner = crate::theme_snapshot::note_border(
-            "WORKSPACE_BANNER",
-            crate::theme_snapshot::note_fill("WORKSPACE_BANNER", banner),
+            selector,
+            crate::theme_snapshot::note_fill(selector, banner),
         );
         banner
     }
@@ -305,7 +313,7 @@ pub struct InlineAlert {
     actions: Vec<AnyElement>,
     dismiss: Option<(ElementId, PressHandler)>,
     dismiss_disabled: bool,
-    debug_selector: Option<SharedString>,
+    debug_selector: Option<&'static str>,
 }
 
 impl InlineAlert {
@@ -345,8 +353,8 @@ impl InlineAlert {
         self
     }
 
-    pub fn debug_selector(mut self, selector: impl Into<SharedString>) -> Self {
-        self.debug_selector = Some(selector.into());
+    pub fn debug_selector(mut self, selector: &'static str) -> Self {
+        self.debug_selector = Some(selector);
         self
     }
 }
@@ -357,14 +365,12 @@ impl RenderOnce for InlineAlert {
         let background = self.tone.surface_bg();
         let border = self.tone.surface_border();
         let icon = self.icon.unwrap_or_else(|| self.tone.default_icon());
-        let selector = self
-            .debug_selector
-            .unwrap_or_else(|| SharedString::from("INLINE_ALERT"));
+        let selector = self.debug_selector.unwrap_or("INLINE_ALERT");
         let has_actions = !self.actions.is_empty();
         let has_trailing = has_actions || self.dismiss.is_some();
 
         let alert = div()
-            .debug_selector(move || selector.to_string())
+            .debug_selector(move || selector.into())
             .w_full()
             .flex_none()
             .flex()
@@ -418,6 +424,7 @@ impl RenderOnce for InlineAlert {
                     cluster = cluster.child(render_dismiss_button(
                         dismiss_id,
                         "INLINE_ALERT_DISMISS",
+                        "INLINE_ALERT_DISMISS_ICON",
                         self.dismiss_disabled,
                         !has_actions,
                         handler,
@@ -427,48 +434,11 @@ impl RenderOnce for InlineAlert {
             }));
         #[cfg(test)]
         let alert = crate::theme_snapshot::note_border(
-            "INLINE_ALERT",
-            crate::theme_snapshot::note_fill("INLINE_ALERT", alert),
+            selector,
+            crate::theme_snapshot::note_fill(selector, alert),
         );
         alert
     }
-}
-
-pub fn notice_banner(message: impl IntoElement, tone: Tone) -> gpui::Div {
-    let color = tone.color();
-    div()
-        .debug_selector(|| "NOTICE_BANNER".into())
-        .w_full()
-        .min_h(rems(40. / 16.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(rems(10. / 16.))
-        .pl(rems(14. / 16.))
-        .pr(rems(12. / 16.))
-        .py(rems(9. / 16.))
-        .bg(tone.surface_bg())
-        .border_b_1()
-        .border_color(tone.surface_border())
-        .child(
-            gpui::svg()
-                .debug_selector(|| "NOTICE_BANNER_ICON".into())
-                .path(tone.default_icon())
-                .size(rems(14. / 16.))
-                .flex_none()
-                .text_color(color),
-        )
-        .child(
-            div()
-                .debug_selector(|| "NOTICE_BANNER_MESSAGE".into())
-                .flex_1()
-                .min_w(gpui::px(0.))
-                .whitespace_normal()
-                .text_size(theme::text_ui())
-                .line_height(rems(18. / 16.))
-                .text_color(theme::text())
-                .child(message),
-        )
 }
 
 #[derive(IntoElement)]
@@ -638,7 +608,7 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
-    use crate::theme_snapshot::{assert_border, assert_fill_color, ThemeGuard};
+    use crate::theme_snapshot::{assert_border, assert_fill_color, assert_text, ThemeGuard};
     use crate::ui::{Button, ButtonSize, ButtonVariant};
     use gpui::{px, size, Context, Modifiers, Render, TestAppContext, VisualTestContext};
 
@@ -756,6 +726,7 @@ mod tests {
                     );
                     assert_fill_color(&mut visual, "WORKSPACE_BANNER", Some(tone.surface_bg()));
                     assert_border(&mut visual, "WORKSPACE_BANNER", tone.surface_border());
+                    assert_text(&mut visual, "WORKSPACE_BANNER_DISMISS_ICON", theme::faint());
 
                     let alert = visual.debug_bounds("INLINE_ALERT").unwrap();
                     let alert_icon = visual.debug_bounds("INLINE_ALERT_ICON").unwrap();
@@ -771,6 +742,7 @@ mod tests {
                     );
                     assert_fill_color(&mut visual, "INLINE_ALERT", Some(tone.surface_bg()));
                     assert_border(&mut visual, "INLINE_ALERT", tone.surface_border());
+                    assert_text(&mut visual, "INLINE_ALERT_DISMISS_ICON", theme::faint());
 
                     visual.simulate_click(action.center(), Modifiers::default());
                     visual.simulate_click(dismiss.center(), Modifiers::default());

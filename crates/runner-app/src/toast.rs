@@ -1,7 +1,5 @@
 use std::time::Instant;
 
-use runner_app::pane_layout::PaneLayout;
-
 pub const DEFAULT_TOAST_DURATION_MS: u64 = 4_000;
 pub const ERROR_TOAST_DURATION_MS: u64 = 6_000;
 
@@ -34,16 +32,59 @@ impl ToastTone {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToastOwner {
+    RemoteAction {
+        computer_id: String,
+        action_key: String,
+    },
+    RemoteInput {
+        computer_id: String,
+        session_id: String,
+    },
+    RemoteControl {
+        computer_id: String,
+        session_id: String,
+    },
+    MissionAction {
+        computer_id: Option<String>,
+        mission_id: String,
+    },
+    MissionShell {
+        computer_id: String,
+        mission_id: String,
+        session_id: String,
+    },
+}
+
+impl ToastOwner {
+    pub fn is_remote(&self) -> bool {
+        matches!(
+            self,
+            Self::RemoteAction { .. }
+                | Self::RemoteInput { .. }
+                | Self::RemoteControl { .. }
+                | Self::MissionAction {
+                    computer_id: Some(_),
+                    ..
+                }
+                | Self::MissionShell { .. }
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToastActionKind {
     OpenRemote,
     RetryRemoteShell {
         computer_id: String,
-        draft: PaneLayout,
+        session_id: String,
+        tab_id: String,
     },
     RetryMissionShell {
-        remote: bool,
+        computer_id: String,
         mission_id: String,
+        session_id: String,
     },
     RetryRemoteControl {
         computer_id: String,
@@ -51,7 +92,7 @@ pub enum ToastActionKind {
     },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToastAction {
     pub label: String,
     source: runner_app::i18n::Text,
@@ -75,17 +116,29 @@ impl ToastAction {
         )
     }
 
-    pub fn retry_remote_shell(computer_id: String, draft: PaneLayout) -> Self {
+    pub fn retry_remote_shell(computer_id: String, session_id: String, tab_id: String) -> Self {
         Self::new(
             runner_app::i18n::message("ui.retry"),
-            ToastActionKind::RetryRemoteShell { computer_id, draft },
+            ToastActionKind::RetryRemoteShell {
+                computer_id,
+                session_id,
+                tab_id,
+            },
         )
     }
 
-    pub fn retry_mission_shell(remote: bool, mission_id: String) -> Self {
+    pub fn retry_mission_shell(
+        computer_id: String,
+        mission_id: String,
+        session_id: String,
+    ) -> Self {
         Self::new(
             runner_app::i18n::message("ui.retry"),
-            ToastActionKind::RetryMissionShell { remote, mission_id },
+            ToastActionKind::RetryMissionShell {
+                computer_id,
+                mission_id,
+                session_id,
+            },
         )
     }
 
@@ -104,7 +157,7 @@ impl ToastAction {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Toast {
     pub id: u64,
     pub message: String,
@@ -114,6 +167,7 @@ pub struct Toast {
     pub single_line: bool,
     pub icon: Option<&'static str>,
     pub action: Option<ToastAction>,
+    pub owner: Option<ToastOwner>,
 }
 
 #[derive(Debug, Default)]
@@ -141,33 +195,47 @@ impl ToastHost {
         self.remaining_ms
     }
 
+    #[cfg(test)]
     pub fn show(&mut self, message: impl Into<runner_app::i18n::Text>, tone: ToastTone) -> u64 {
-        self.show_with_duration(message, tone, Some(tone.default_duration_ms()))
+        self.replace(message, tone, Some(tone.default_duration_ms()), None, None)
+            .0
     }
 
+    #[cfg(test)]
     pub fn show_with_action(
         &mut self,
         message: impl Into<runner_app::i18n::Text>,
         tone: ToastTone,
         action: ToastAction,
     ) -> u64 {
-        let id = self.show_with_duration(
+        self.replace(
             message,
             tone,
             Some(tone.default_duration_ms().max(ERROR_TOAST_DURATION_MS)),
-        );
-        if let Some(toast) = &mut self.active {
-            toast.action = Some(action);
-        }
-        id
+            Some(action),
+            None,
+        )
+        .0
     }
 
+    #[cfg(test)]
     pub fn show_with_duration(
         &mut self,
         message: impl Into<runner_app::i18n::Text>,
         tone: ToastTone,
         duration_ms: Option<u64>,
     ) -> u64 {
+        self.replace(message, tone, duration_ms, None, None).0
+    }
+
+    pub fn replace(
+        &mut self,
+        message: impl Into<runner_app::i18n::Text>,
+        tone: ToastTone,
+        duration_ms: Option<u64>,
+        action: Option<ToastAction>,
+        owner: Option<ToastOwner>,
+    ) -> (u64, Option<Toast>) {
         let source = message.into();
         self.next_id += 1;
         self.timer_generation += 1;
@@ -175,7 +243,7 @@ impl ToastHost {
         self.hovered = false;
         self.remaining_ms = duration_ms;
         self.timer_started_at = None;
-        self.active = Some(Toast {
+        let replaced = self.active.replace(Toast {
             id,
             message: source.resolve().to_string(),
             source,
@@ -183,9 +251,10 @@ impl ToastHost {
             duration_ms,
             single_line: false,
             icon: None,
-            action: None,
+            action,
+            owner,
         });
-        id
+        (id, replaced)
     }
 
     pub fn arm_timer(&mut self, now: Instant) -> Option<(u64, u64, u64)> {

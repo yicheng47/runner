@@ -1178,10 +1178,11 @@ impl Render for AgentsPane {
                 .clone()
                 .filter(|_| !self.app_store.read(cx).daemon_disconnected)
                 .map(|error| {
-                    runner_app::ui::notice_banner(error, runner_app::ui::Tone::Danger).child(
+                    runner_app::ui::InlineAlert::new(runner_app::ui::Tone::Danger, error).action(
                         Button::new("agents-retry", crate::i18n::text("ui.retry"))
                             .size(ButtonSize::Sm)
-                            .variant(ButtonVariant::Ghost)
+                            .variant(ButtonVariant::Secondary)
+                            .radius(6.)
                             .on_press(move |_, cx| {
                                 retry.update(cx, |this, pane_cx| this.refresh(pane_cx));
                             }),

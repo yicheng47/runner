@@ -246,6 +246,35 @@ impl RemoteClient {
         })
     }
 
+    pub(crate) fn can_retry_remote_control(
+        &self,
+        computer_id: &str,
+        session_id: &str,
+        cx: &App,
+    ) -> bool {
+        let Some(remote) = self.workspace.as_ref().filter(|remote| {
+            remote.computer.id == computer_id && remote.connection == Connection::Connected
+        }) else {
+            return false;
+        };
+        let Some(pane) = remote.terminals.get(session_id) else {
+            return false;
+        };
+        if pane.attachment.terminal.control().desktop() {
+            return false;
+        }
+        state(&self.app_store, cx)
+            .read(cx)
+            .overviews
+            .get(computer_id)
+            .is_some_and(|overview| {
+                remote
+                    .visible_sessions(overview, cx)
+                    .iter()
+                    .any(|id| id == session_id)
+            })
+    }
+
     pub(crate) fn remote_terminal_interactive(&self, id: &str, cx: &App) -> bool {
         self.workspace.as_ref().is_some_and(|remote| {
             remote.connection == Connection::Connected

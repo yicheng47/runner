@@ -17,6 +17,15 @@ pub(crate) enum FrontPageTarget {
     },
 }
 
+impl FrontPageTarget {
+    pub(crate) fn computer_id(&self) -> Option<&str> {
+        match self {
+            Self::Local => None,
+            Self::Remote { computer, .. } => Some(computer.as_str()),
+        }
+    }
+}
+
 #[derive(Default)]
 struct AccessState {
     valid: bool,

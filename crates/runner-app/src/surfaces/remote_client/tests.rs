@@ -96,6 +96,8 @@ pub(crate) struct Fake {
     overview_started: Mutex<Option<mpsc::Sender<String>>>,
     directory_gate: Mutex<Option<mpsc::Receiver<()>>>,
     directory_started: Mutex<Option<mpsc::Sender<()>>>,
+    action_gates: Mutex<HashMap<String, mpsc::Receiver<()>>>,
+    action_started: Mutex<Option<mpsc::Sender<String>>>,
     cancels: Arc<AtomicUsize>,
     features: Mutex<Vec<String>>,
     action_requests: Mutex<Vec<(String, serde_json::Value)>>,
@@ -320,6 +322,13 @@ impl Transport for Fake {
                     .lock()
                     .unwrap()
                     .push((computer, value.clone()));
+                let gate = self.action_gates.lock().unwrap().remove(&kind);
+                if let Some(gate) = gate {
+                    if let Some(started) = self.action_started.lock().unwrap().as_ref() {
+                        let _ = started.send(kind.clone());
+                    }
+                    let _ = gate.recv();
+                }
                 let result = self.action_results.lock().unwrap().get_mut(&kind).and_then(|results| results.pop_front()).unwrap_or_else(|| {
                     if let Some(result) = self.model_action(&value) { return result; }
                     Ok(match kind.as_str() {
@@ -690,6 +699,8 @@ pub(crate) fn fixture(
         overview_started: Mutex::default(),
         directory_gate: Mutex::default(),
         directory_started: Mutex::default(),
+        action_gates: Mutex::default(),
+        action_started: Mutex::default(),
         cancels: Arc::new(AtomicUsize::new(0)),
         local_usage: Mutex::new(Default::default()),
         features: Mutex::new(Vec::new()),
@@ -5651,6 +5662,11 @@ fn take_control_failure_is_visible_and_reselecting_current_computer_preserves_th
                 })
                 .unwrap();
             cx.run_until_parked();
+            let mut visual = VisualTestContext::from_window(window.into(), &cx);
+            assert!(
+                visual.debug_bounds("GLOBAL_TOAST").is_none(),
+                "hiding a tab behind a mission invalidates its global take-control Retry toast"
+            );
             *fake.controller.lock().unwrap() = TerminalController::Desktop;
             window
                 .update(&mut cx, |root, _, cx| {
@@ -5663,8 +5679,8 @@ fn take_control_failure_is_visible_and_reselecting_current_computer_preserves_th
             window
                 .read_with(&visual, |root, _| {
                     assert!(
-                        root.remote_client.workspace().unwrap().terminals["s"].control_failed,
-                        "a chat hidden by a mission keeps its pane"
+                        !root.remote_client.workspace().unwrap().terminals["s"].control_failed,
+                        "invalidating the hidden tab's Retry toast clears control_failed"
                     );
                 })
                 .unwrap();
@@ -14898,4 +14914,625 @@ fn remote_project_menu_and_hover_refresh_path_across_host_side_updates_without_e
             })
         },
     );
+}
+
+#[test]
+fn remote_shell_placement_and_control_failures_emit_actionable_toasts_without_bottom_bars() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+    *fake.controller.lock().unwrap() = TerminalController::Browser {
+        channel: 0,
+        name: "Mac Studio".into(),
+    };
+    let window = add_window(&mut cx, &store, temp.path(), "remote-feedback-toasts");
+    window.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(size(px(1280.), px(800.)));
+    visual.run_until_parked();
+
+    // 1. REMOTE_TAKEN_BACK renders as a quiet 34px themed pane strip.
+    let taken_back = visual
+        .debug_bounds("REMOTE_TAKEN_BACK")
+        .expect("REMOTE_TAKEN_BACK strip must render when host holds control");
+    assert_eq!(taken_back.size.height, px(34.));
+    assert!(visual.debug_bounds("REMOTE_CONTROL_FAILED").is_none());
+
+    // 2. Shell placement refusal emits a bottom-right Error toast with inline Retry (no bottom bar
+    //    or orphaned Retry sibling), and clicking TOAST_ACTION retries layout without spawning a second shell.
+    fake.queue_result("layout", Err(ClientError::msg("Placement refused")));
+    window
+        .update(&mut visual, |root, _, cx| {
+            let draft = root.front_page_layout().unwrap().clone();
+            root.remote_start_shell(draft, None, (80, 24), cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("REMOTE_ACTION_ERROR").is_none());
+    let toast = visual
+        .debug_bounds("GLOBAL_TOAST")
+        .expect("shell placement refusal must emit bottom-right toast");
+    let viewport = visual.update(|window, _| window.viewport_size());
+    assert!((viewport.width - toast.right() - px(20.)).abs() <= px(1.5));
+    assert!((viewport.height - toast.bottom() - px(20.)).abs() <= px(1.5));
+    let retry_action = visual
+        .debug_bounds("TOAST_ACTION")
+        .expect("shell placement refusal toast must carry inline Retry action");
+    assert_eq!(fake.request_count("startShell"), 1);
+    assert_eq!(fake.request_count("layout"), 1);
+
+    visual.simulate_click(retry_action.center(), gpui::Modifiers::default());
+    visual.run_until_parked();
+    assert_eq!(
+        fake.request_count("startShell"),
+        1,
+        "inline Retry must reuse the already-started remote shell"
+    );
+    assert_eq!(
+        fake.request_count("layout"),
+        2,
+        "inline Retry must re-issue the layout placement call"
+    );
+    assert!(visual.debug_bounds("GLOBAL_TOAST").is_none());
+
+    // 3. Failed take-control emits a bottom-right Error toast with inline Retry (never REMOTE_CONTROL_FAILED),
+    //    clicking TOAST_ACTION retries take_remote_control, and dismissing clears pane.control_failed.
+    fake.fail_take.store(true, Ordering::SeqCst);
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.remote_client.take_remote_control("s", cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("REMOTE_CONTROL_FAILED").is_none());
+    assert!(
+        visual.debug_bounds("TOAST_ACTION").is_some(),
+        "failed take-control toast must expose inline Retry action"
+    );
+    assert_eq!(fake.takes.lock().unwrap().len(), 1);
+
+    // Dismissing via × clears control_failed cleanly.
+    let close = visual.debug_bounds("GLOBAL_TOAST_CLOSE").unwrap();
+    visual.simulate_click(close.center(), gpui::Modifiers::default());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("GLOBAL_TOAST").is_none());
+    window
+        .read_with(&visual, |root, _| {
+            assert!(!root.remote_client.workspace().unwrap().terminals["s"].control_failed);
+        })
+        .unwrap();
+
+    // Failing again and clicking inline Retry triggers take_remote_control and clears on success.
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.remote_client.take_remote_control("s", cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let retry_control = visual.debug_bounds("TOAST_ACTION").unwrap();
+    fake.fail_take.store(false, Ordering::SeqCst);
+    visual.simulate_click(retry_control.center(), gpui::Modifiers::default());
+    visual.run_until_parked();
+    assert_eq!(fake.takes.lock().unwrap().len(), 3);
+    assert!(visual.debug_bounds("GLOBAL_TOAST").is_none());
+    assert!(visual.debug_bounds("REMOTE_CONTROL_FAILED").is_none());
+    window
+        .read_with(&visual, |root, _| {
+            assert!(!root.remote_client.workspace().unwrap().terminals["s"].control_failed);
+        })
+        .unwrap();
+
+    // 4. Stale RetryRemoteShell after disconnect/reconnect: first confirm the previous layout via
+    //    overview push so a new shell start can run, queue a layout failure, then disconnect.
+    //    Disconnect clears shell_placement and must invalidate the RetryRemoteShell toast immediately;
+    //    clicking a stale RetryRemoteShell button after reconnect must NEVER start a second shell
+    //    or write a stale layout.
+    let mut confirmed = overview();
+    confirmed.tabs[0].shells.push("started-session".into());
+    fake.set_overview(confirmed);
+    visual.run_until_parked();
+    fake.queue_result("layout", Err(ClientError::msg("Placement refused again")));
+    window
+        .update(&mut visual, |root, _, cx| {
+            let draft = root.front_page_layout().unwrap().clone();
+            root.remote_start_shell(draft, None, (80, 24), cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(fake.request_count("startShell"), 2);
+    assert_eq!(fake.request_count("layout"), 3);
+    assert!(visual.debug_bounds("TOAST_ACTION").is_some());
+
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer":"host","state":"reconnecting","error":"route dropped"}),
+    );
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("GLOBAL_TOAST").is_none(),
+        "disconnect clearing shell_placement must invalidate the RetryRemoteShell toast"
+    );
+
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer":"host","state":"connected"}),
+    );
+    visual.run_until_parked();
+    // Even if a stale RetryRemoteShell toast is present after reconnect, render suppresses its
+    // action button and invoking it directly must be a safe no-op.
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.show_remote_action_error(
+                "host".into(),
+                "layout:remote-tab".into(),
+                "Stale placement error".into(),
+                Some(("host".into(), "started-session".into(), "remote-tab".into())),
+                cx,
+            );
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("TOAST_ACTION").is_none(),
+        "stale RetryRemoteShell must not render an actionable Retry button"
+    );
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.invoke_toast_action(
+                crate::toast::ToastActionKind::RetryRemoteShell {
+                    computer_id: "host".into(),
+                    session_id: "started-session".into(),
+                    tab_id: "remote-tab".into(),
+                },
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        fake.request_count("startShell"),
+        2,
+        "stale RetryRemoteShell must never take the fresh startShell branch"
+    );
+    assert_eq!(
+        fake.request_count("layout"),
+        3,
+        "stale RetryRemoteShell must never write an obsolete layout"
+    );
+
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn remote_two_pane_control_failures_isolate_ownership_replacement_and_hidden_retry() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+    let mut data = overview();
+    data.sessions
+        .insert("s2".into(), data.sessions["s"].clone());
+    data.tabs[0].panes = serde_json::from_value(serde_json::json!({
+        "split": "column",
+        "sizes": [0.5, 0.5],
+        "a": {"session": "s"},
+        "b": {"session": "s2"}
+    }))
+    .unwrap();
+    fake.set_overview(data);
+    *fake.controller.lock().unwrap() = TerminalController::Browser {
+        channel: 0,
+        name: "Mac Studio".into(),
+    };
+
+    let window = add_window(&mut cx, &store, temp.path(), "two-pane-control-failures");
+    window.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(size(px(1280.), px(800.)));
+    visual.run_until_parked();
+
+    // 1. Pane A ("s") fails, then Pane B ("s2") fails: replacing A's toast clears ONLY A's
+    //    control_failed so A's flag never outlives its toast while B's stays active.
+    fake.fail_take.store(true, Ordering::SeqCst);
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.remote_client.take_remote_control("s", cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, _| {
+            let ws = root.remote_client.workspace().unwrap();
+            assert!(ws.terminals["s"].control_failed);
+            assert!(!ws.terminals["s2"].control_failed);
+        })
+        .unwrap();
+
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.remote_client.take_remote_control("s2", cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, _| {
+            let ws = root.remote_client.workspace().unwrap();
+            assert!(
+                !ws.terminals["s"].control_failed,
+                "replacing pane A's toast must clear pane A's control_failed"
+            );
+            assert!(ws.terminals["s2"].control_failed);
+            let toast = root.toasts.active().expect("pane B toast active");
+            assert_eq!(
+                toast.owner,
+                Some(crate::toast::ToastOwner::RemoteControl {
+                    computer_id: "host".into(),
+                    session_id: "s2".into(),
+                })
+            );
+        })
+        .unwrap();
+
+    // 2. Pane A ("s") retries and SUCCEEDS while Pane B's error toast is active:
+    //    it must NOT dismiss Pane B's error toast or Retry action.
+    fake.fail_take.store(false, Ordering::SeqCst);
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.remote_client.take_remote_control("s", cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("TOAST_ACTION").is_some(),
+        "pane A succeeding must not dismiss pane B's failure toast or Retry button"
+    );
+    window
+        .read_with(&visual, |root, _| {
+            let ws = root.remote_client.workspace().unwrap();
+            assert!(ws.terminals["s2"].control_failed);
+            assert_eq!(
+                root.toasts.active().and_then(|toast| toast.owner.clone()),
+                Some(crate::toast::ToastOwner::RemoteControl {
+                    computer_id: "host".into(),
+                    session_id: "s2".into(),
+                })
+            );
+        })
+        .unwrap();
+
+    // 3. Closing an actionless failure toast for Pane B clears ONLY Pane B's control_failed,
+    //    leaving Pane A's flag untouched.
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.remote_client
+                .workspace_mut()
+                .unwrap()
+                .terminals
+                .get_mut("s")
+                .unwrap()
+                .control_failed = true;
+            root.remote_client
+                .workspace_mut()
+                .unwrap()
+                .terminals
+                .get_mut("s2")
+                .unwrap()
+                .control_failed = true;
+            root.show_remote_control_failed("host".into(), "s2".into(), false, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("TOAST_ACTION").is_none());
+    let close = visual.debug_bounds("GLOBAL_TOAST_CLOSE").unwrap();
+    visual.simulate_click(close.center(), gpui::Modifiers::default());
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, _| {
+            let ws = root.remote_client.workspace().unwrap();
+            assert!(!ws.terminals["s2"].control_failed);
+            assert!(
+                ws.terminals["s"].control_failed,
+                "closing pane B's actionless failure must not clear pane A's flag"
+            );
+        })
+        .unwrap();
+
+    // 4. Hidden terminal guard: navigating to a mission on the same host invalidates the
+    //    global RetryRemoteControl toast, and clicking a Retry button for a hidden terminal
+    //    never takes control.
+    fake.fail_take.store(true, Ordering::SeqCst);
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.remote_client.take_remote_control("s", cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("TOAST_ACTION").is_some());
+
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.select_remote_item(Item::Mission("remote-mission".into()), cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("GLOBAL_TOAST").is_none(),
+        "navigating away from the tab must invalidate its RetryRemoteControl toast"
+    );
+
+    let takes_before = fake.takes.lock().unwrap().len();
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.show_remote_control_failed("host".into(), "s".into(), true, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("TOAST_ACTION").is_none(),
+        "RetryRemoteControl must not render while its terminal is hidden behind a mission"
+    );
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.invoke_toast_action(
+                crate::toast::ToastActionKind::RetryRemoteControl {
+                    computer_id: "host".into(),
+                    session_id: "s".into(),
+                },
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        fake.takes.lock().unwrap().len(),
+        takes_before,
+        "invoking RetryRemoteControl while the terminal is hidden behind a mission must not take control"
+    );
+    assert!(visual.debug_bounds("GLOBAL_TOAST").is_none());
+
+    // 5. Maximized-neighbor guard: return to the split tab, fail take-control on pane A ("s"),
+    //    then maximize pane B ("s2"). Maximizing B hides A, so A's Retry toast must immediately
+    //    invalidate, subsequent failures while B is maximized must omit Retry, and invoking
+    //    RetryRemoteControl for hidden A must never take control from its current controller.
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.select_remote_item(Item::Tab("remote-tab".into()), cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    fake.fail_take.store(true, Ordering::SeqCst);
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.remote_client.take_remote_control("s", cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("TOAST_ACTION").is_some());
+
+    let pane_b = window
+        .read_with(&visual, |root, _| {
+            root.front_page_layout()
+                .unwrap()
+                .root
+                .leaves()
+                .into_iter()
+                .find(|leaf| leaf.session_id.as_deref() == Some("s2"))
+                .unwrap()
+                .id
+                .clone()
+        })
+        .unwrap();
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.toggle_maximize_pane(&pane_b, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("GLOBAL_TOAST").is_none(),
+        "maximizing neighbor pane B must immediately invalidate hidden pane A's Retry toast"
+    );
+    window
+        .read_with(&visual, |root, _| {
+            assert!(!root.remote_client.workspace().unwrap().terminals["s"].control_failed);
+        })
+        .unwrap();
+
+    // Even if a RetryRemoteControl toast is mounted while pane A is hidden behind maximized pane B,
+    // render hides its Retry button and direct invocation sends zero take requests.
+    let takes_while_maximized = fake.takes.lock().unwrap().len();
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.show_remote_control_failed("host".into(), "s".into(), true, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("TOAST_ACTION").is_none(),
+        "RetryRemoteControl must not render while pane A is hidden behind maximized pane B"
+    );
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.invoke_toast_action(
+                crate::toast::ToastActionKind::RetryRemoteControl {
+                    computer_id: "host".into(),
+                    session_id: "s".into(),
+                },
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        fake.takes.lock().unwrap().len(),
+        takes_while_maximized,
+        "invoking RetryRemoteControl while pane A is hidden behind maximized pane B must not take control"
+    );
+    assert!(visual.debug_bounds("GLOBAL_TOAST").is_none());
+
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn remote_launcher_shell_failures_render_exactly_one_feedback_tier() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+
+    let window = add_window(&mut cx, &store, temp.path(), "remote-launcher-single-tier");
+    window.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(size(px(1280.), px(800.)));
+    visual.run_until_parked();
+
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.select_remote_item(Item::Launcher, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    // Case 1: startShell fails before creating a shell (e.g. missing host folder).
+    // Only the launcher's Tier 3 InlineAlert renders; zero duplicate global toast.
+    fake.queue_result(
+        "startShell",
+        Err(ClientError::msg("Choose an accessible folder on the host.")),
+    );
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.test_start_launcher_terminal(window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("INLINE_ALERT").is_some(),
+        "pre-placement remote shell failure must render InlineAlert inside the launcher"
+    );
+    assert!(
+        visual.debug_bounds("GLOBAL_TOAST").is_none(),
+        "pre-placement remote shell failure must not emit a duplicate bottom-right toast"
+    );
+    window
+        .read_with(&visual, |root, _| {
+            assert!(root.toasts.active().is_none());
+        })
+        .unwrap();
+
+    // Case 2: startShell succeeds, then layout placement fails (shell staged for Retry).
+    // Only the Tier 1 bottom-right toast with inline Retry renders; zero duplicate InlineAlert.
+    fake.queue_result("layout", Err(ClientError::msg("Placement refused")));
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.test_start_launcher_terminal(window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(fake.request_count("startShell"), 2);
+    assert_eq!(fake.request_count("layout"), 1);
+    assert!(
+        visual.debug_bounds("INLINE_ALERT").is_none(),
+        "retryable shell placement failure owned by global toast must not duplicate InlineAlert"
+    );
+    let retry_btn = visual
+        .debug_bounds("TOAST_ACTION")
+        .expect("retryable shell placement failure must expose inline Retry in toast");
+
+    // Clicking the toast Retry retries ONLY layout without starting a second shell.
+    visual.simulate_click(retry_btn.center(), gpui::Modifiers::default());
+    visual.run_until_parked();
+    assert_eq!(fake.request_count("startShell"), 2);
+    assert_eq!(fake.request_count("layout"), 2);
+    assert!(visual.debug_bounds("GLOBAL_TOAST").is_none());
+
+    // Case 3: Settings round trip with a held startShell failure.
+    // Start Terminal from the explicit remote Launcher, open Settings before the relay replies,
+    // let startShell fail while Settings hides the launcher, then return within the 6s toast
+    // window. Only the global toast may appear; the retained launcher must not also show InlineAlert.
+    let mut confirmed = overview();
+    confirmed.tabs[0].shells.push("started-session".into());
+    fake.set_overview(confirmed);
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.select_remote_item(Item::Launcher, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    let (release_start, start_gate) = mpsc::channel();
+    let (start_entered_tx, start_entered_rx) = mpsc::channel();
+    fake.action_gates
+        .lock()
+        .unwrap()
+        .insert("startShell".into(), start_gate);
+    *fake.action_started.lock().unwrap() = Some(start_entered_tx);
+    fake.queue_result(
+        "startShell",
+        Err(ClientError::msg("Choose an accessible folder on the host.")),
+    );
+
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.test_start_launcher_terminal(window, cx);
+            root.open_this_computer_settings(None, window, cx);
+        })
+        .unwrap();
+    let releaser = std::thread::spawn(move || {
+        assert_eq!(
+            start_entered_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            "startShell"
+        );
+        release_start.send(()).unwrap();
+    });
+    visual.run_until_parked();
+    releaser.join().unwrap();
+
+    window
+        .read_with(&visual, |root, _| {
+            assert_eq!(root.route, crate::AppRoute::Settings);
+            assert_eq!(
+                root.toasts.active().map(|toast| toast.message.as_str()),
+                Some("Choose an accessible folder on the host.")
+            );
+        })
+        .unwrap();
+    assert!(visual.debug_bounds("GLOBAL_TOAST").is_some());
+
+    // Return to the retained remote Launcher within the 6s error toast window:
+    // the toast stays visible while the retained launcher has no duplicate InlineAlert.
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.leave_settings(window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("GLOBAL_TOAST").is_some());
+    assert!(
+        visual.debug_bounds("INLINE_ALERT").is_none(),
+        "returning from Settings must not show a duplicate InlineAlert alongside the error toast"
+    );
+
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
 }

@@ -96,9 +96,9 @@ impl NativeRoot {
         } else if detail_error.is_some() {
             div().into_any_element()
         } else {
-            runner_app::ui::notice_banner(
-                crate::i18n::tf("format.role_not_found", &[("handle", (handle).to_string())]),
+            runner_app::ui::InlineAlert::new(
                 runner_app::ui::Tone::Danger,
+                crate::i18n::tf("format.role_not_found", &[("handle", (handle).to_string())]),
             )
             .into_any_element()
         };
@@ -162,10 +162,10 @@ impl NativeRoot {
                         })),
                     )
                     .children(detail_error.map(|error| {
-                        runner_app::ui::notice_banner(error, runner_app::ui::Tone::Danger)
+                        runner_app::ui::InlineAlert::new(runner_app::ui::Tone::Danger, error)
                     }))
                     .children(edit_error.map(|error| {
-                        runner_app::ui::notice_banner(error, runner_app::ui::Tone::Danger)
+                        runner_app::ui::InlineAlert::new(runner_app::ui::Tone::Danger, error)
                     }))
                     .child(body),
             )
@@ -494,7 +494,7 @@ impl NativeRoot {
             .flex()
             .flex_col()
             .gap_4()
-            .children(form.error.clone().filter(|_| creating && !self.app_store.read(cx).daemon_disconnected).map(|error| runner_app::ui::notice_banner(error, runner_app::ui::Tone::Danger)))
+            .children(form.error.clone().filter(|_| creating && !self.app_store.read(cx).daemon_disconnected).map(|error| runner_app::ui::InlineAlert::new(runner_app::ui::Tone::Danger, error)))
             .child({
                 let seed = create.map(|form| form.avatar_seed(cx)).unwrap_or_else(|| role.as_ref().unwrap().handle.clone());
                 div().when(cfg!(test), |avatar| avatar.debug_selector(|| "ROLE_CREATE_AVATAR".into())).child(RoleAvatar::new(seed, 96.)).into_any_element()

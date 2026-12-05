@@ -90,11 +90,6 @@ impl RemoteClient {
     pub(crate) fn is_local(&self) -> bool {
         !self.is_active()
     }
-    pub(crate) fn can_retry_remote_shell(&self, computer_id: &str) -> bool {
-        self.workspace.as_ref().is_some_and(|remote| {
-            remote.computer.id == computer_id && remote.front_page.supports(&["layout"])
-        })
-    }
     #[cfg(test)]
     pub(crate) fn workspace(&self) -> Option<&RemoteWindow> {
         self.workspace.as_ref()

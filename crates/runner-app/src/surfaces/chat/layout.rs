@@ -264,6 +264,7 @@ impl NativeRoot {
             return;
         };
         self.panes.toggle_maximized(&layout, pane_id);
+        self.reconcile_toast_validity(cx);
         cx.notify();
     }
 

@@ -842,10 +842,14 @@ impl RenderOnce for PaginatedListPage {
             .flex_col()
             .overflow_hidden()
             .children(error.map(|error| {
-                div().flex_none().pt(rems(44. / 16.)).child(
-                    crate::ui::notice_banner(error, crate::ui::Tone::Danger)
-                        .debug_selector(|| "PAGINATED_LIST_ERROR".into()),
-                )
+                div()
+                    .flex_none()
+                    .px(rems(LIST_PAGE_PADDING_X / 16.))
+                    .pt(rems(44. / 16.))
+                    .child(
+                        crate::ui::InlineAlert::new(crate::ui::Tone::Danger, error)
+                            .debug_selector("PAGINATED_LIST_ERROR"),
+                    )
             }))
             .child(
                 div()

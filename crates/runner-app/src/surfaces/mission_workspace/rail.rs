@@ -1630,7 +1630,7 @@ impl MissionWorkspace {
                     .clone()
                     .filter(|_| !self.app_store.read(cx).daemon_disconnected)
                     .map(|error| {
-                        runner_app::ui::notice_banner(error, runner_app::ui::Tone::Danger)
+                        runner_app::ui::InlineAlert::new(runner_app::ui::Tone::Danger, error)
                     }),
             )
             .child(
