@@ -571,15 +571,13 @@ impl NotificationController {
                 });
             if let Some(window) = window {
                 let _ = window.update(cx, |root, _, cx| {
-                    root.show_toast(
+                    root.show_remote_pairing_toast(
                         crate::i18n::messagef(
                             "remote.paired_body",
                             &[("name", pairing.name.clone())],
                         ),
-                        crate::toast::ToastTone::Success,
                         cx,
                     );
-                    root.toasts.remote_pairing();
                 });
             }
         }

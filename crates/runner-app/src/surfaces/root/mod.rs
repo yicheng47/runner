@@ -292,6 +292,7 @@ pub(crate) struct NativeRoot {
     pub(crate) window_state: window_state::WindowState,
     pub(crate) window_state_save_generation: u64,
     pub(crate) toasts: ToastHost,
+    pub(crate) toast_timer: Option<gpui::Task<()>>,
     pub(crate) role_surfaces: RoleSurfaces,
     pub(crate) crew_surfaces: CrewSurfaces,
     pub(crate) mission_workspace: Entity<MissionWorkspace>,

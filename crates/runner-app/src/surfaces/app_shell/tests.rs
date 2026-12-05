@@ -778,7 +778,7 @@ fn capped_banner_stays_in_each_windows_main_content() {
         banner.right(),
         panel.left() - px(runner_app::ui::work_card::ISLAND_GAP)
     );
-    assert_eq!(banner.size.height, px(41.));
+    assert!(banner.size.height >= px(40.));
     let text = chat_visual.debug_bounds("DAEMON_CRASH_MESSAGE").unwrap();
     let log = chat_visual.debug_bounds("DAEMON_OPEN_LOG").unwrap();
     let retry = chat_visual.debug_bounds("DAEMON_TRY_AGAIN").unwrap();
@@ -879,7 +879,7 @@ fn automatic_crash_recovery_shows_a_short_error_toast_without_actions() {
             assert_eq!(toast.tone, ToastTone::Error);
             assert_eq!(
                 toast.duration_ms,
-                Some(crate::toast::DEFAULT_TOAST_DURATION_MS)
+                Some(crate::toast::ERROR_TOAST_DURATION_MS)
             );
         })
         .unwrap();

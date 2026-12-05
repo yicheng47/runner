@@ -15,6 +15,13 @@ pub(crate) fn record_fill<T: Styled + InteractiveElement>(id: &'static str, mut 
     element.debug_selector(|| id.into())
 }
 
+/// Records an element's fill, leaving the debug selector it already has.
+pub(crate) fn note_fill<T: Styled>(id: &'static str, mut element: T) -> T {
+    let fill = element.style().background.clone();
+    FILLS.with_borrow_mut(|fills| fills.insert(id, fill));
+    element
+}
+
 pub(crate) fn assert_fill(
     window: &mut VisualTestContext,
     id: &'static str,

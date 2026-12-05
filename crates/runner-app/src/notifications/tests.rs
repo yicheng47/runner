@@ -1554,7 +1554,7 @@ fn pairing_notification_and_toast_open_remote_access_once_per_event() {
         .read_with(&cx, |root, _| {
             let toast = root.toasts.active().unwrap();
             assert_eq!(toast.message, "MacBook Air can now reach this computer.");
-            assert!(toast.open_remote && toast.bottom);
+            assert_eq!(toast.action, Some(crate::toast::ToastAction::open_remote()));
         })
         .unwrap();
     let bounds = visual.debug_bounds("REMOTE_TOAST_ACTION").unwrap();
@@ -1650,7 +1650,7 @@ fn linux_pairing_uses_desktop_delivery_and_an_actionable_toast_with_unknown_perm
         .read_with(&cx, |root, _| {
             let toast = root.toasts.active().unwrap();
             assert_eq!(toast.message, "Linux host can now reach this computer.");
-            assert!(toast.open_remote && toast.bottom);
+            assert_eq!(toast.action, Some(crate::toast::ToastAction::open_remote()));
         })
         .unwrap();
     let bounds = visual.debug_bounds("REMOTE_TOAST_ACTION").unwrap();

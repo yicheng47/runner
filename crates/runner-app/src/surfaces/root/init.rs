@@ -415,6 +415,7 @@ impl NativeRoot {
                 .unwrap_or_else(|| window_state::snapshot(window, None)),
             window_state_save_generation: 0,
             toasts: ToastHost::default(),
+            toast_timer: None,
             role_surfaces,
             crew_surfaces,
             mission_workspace,
