@@ -562,9 +562,16 @@ fn remote_answers_use_question_ids_and_posts_preserve_failed_drafts_without_synt
     cx.run_until_parked();
     workspace.read_with(&cx, |workspace, cx| {
         assert_eq!(workspace.composer_input.read(cx).text(), "Keep draft");
-        assert!(workspace.error.is_some());
         assert_eq!(workspace.events.len(), 1);
     });
+    window
+        .read_with(&cx, |root, _| {
+            assert!(root
+                .toasts
+                .active()
+                .is_some_and(|toast| toast.tone == crate::toast::ToastTone::Error));
+        })
+        .unwrap();
     assert_eq!(
         remote_test::action_trace(&fake, "post")[0]["to"],
         serde_json::json!(["coder"])
@@ -664,7 +671,6 @@ fn remote_mission_shell_retry_keeps_successful_start_and_waits_for_drawer_push()
     cx.run_until_parked();
     workspace.read_with(&cx, |workspace, _| {
         assert!(workspace.layout.drawer.shells().is_empty());
-        assert!(workspace.error.is_some());
         assert_eq!(
             workspace
                 .presentation
@@ -677,26 +683,45 @@ fn remote_mission_shell_retry_keeps_successful_start_and_waits_for_drawer_push()
             Some("started-session")
         );
     });
+    window
+        .read_with(&cx, |root, _| {
+            let toast = root
+                .toasts
+                .active()
+                .expect("shell placement refusal should emit an error toast");
+            assert_eq!(toast.tone, crate::toast::ToastTone::Error);
+            assert!(toast.message.contains("Placement refused"));
+            assert_eq!(
+                toast.action,
+                Some(crate::toast::ToastAction::retry_mission_shell(
+                    "host".into(),
+                    "remote-mission".into(),
+                    "started-session".into(),
+                ))
+            );
+        })
+        .unwrap();
     let start = &remote_test::action_trace(&fake, "startShell")[0];
     assert_eq!(start["cwd"], "C:\\host\\work");
     assert!(start["project"].is_null());
     assert!(start["cols"].as_u64().unwrap() >= 20);
     assert!(start["rows"].as_u64().unwrap() >= 8);
-    window
-        .update(&mut cx, |_, window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.add_terminal_drawer_shell(window, cx)
-            })
-        })
-        .unwrap();
-    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(800.)));
+    visual.run_until_parked();
+    let retry_button = visual
+        .debug_bounds("TOAST_ACTION")
+        .expect("mission shell failure toast must render inline Retry button");
+    visual.simulate_click(retry_button.center(), gpui::Modifiers::default());
+    visual.run_until_parked();
     assert_eq!(fake.request_count("startShell"), 1);
     assert_eq!(fake.request_count("layout"), 2);
+    assert!(visual.debug_bounds("GLOBAL_TOAST").is_none());
     let layout = &remote_test::action_trace(&fake, "layout")[1];
     assert_eq!(layout["target"]["kind"], "mission");
     assert_eq!(layout["shells"], serde_json::json!(["started-session"]));
     assert!(layout["panes"]["session"].is_null());
-    workspace.read_with(&cx, |workspace, _| {
+    workspace.read_with(&visual, |workspace, _| {
         assert!(workspace.layout.drawer.shells().is_empty())
     });
     let mut pushed = overview();
@@ -705,8 +730,8 @@ fn remote_mission_shell_retry_keeps_successful_start_and_waits_for_drawer_push()
     shell.kind = runner_core::companion::SessionKind::Shell;
     pushed.sessions.insert("started-session".into(), shell);
     fake.set_overview(pushed);
-    cx.run_until_parked();
-    workspace.read_with(&cx, |workspace, _| {
+    visual.run_until_parked();
+    workspace.read_with(&visual, |workspace, _| {
         assert_eq!(workspace.layout.drawer.shells(), &["started-session"]);
         assert!(workspace.layout.drawer.open());
         assert!(workspace
@@ -716,7 +741,6 @@ fn remote_mission_shell_retry_keeps_successful_start_and_waits_for_drawer_push()
             .drawer_expected
             .is_none());
     });
-    let mut visual = VisualTestContext::from_window(window.into(), &cx);
     visual.update(|window, cx| {
         workspace.update(cx, |workspace, cx| {
             workspace.request_close_terminal_drawer_shell("started-session", window, cx)
@@ -750,6 +774,105 @@ fn remote_mission_shell_retry_keeps_successful_start_and_waits_for_drawer_push()
             .drawer_expected
             .is_none());
     });
+}
+
+#[test]
+fn stale_mission_shell_retry_toast_is_invalidated_and_never_starts_a_second_shell() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let (_temp, cx, window, _, fake) = setup();
+    let workspace = workspace(window, &cx);
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(800.)));
+    visual.run_until_parked();
+
+    fake.queue_result(
+        "layout",
+        Err(runner_core::protocol::ClientError::msg("Placement refused")),
+    );
+    visual.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.add_terminal_drawer_shell(window, cx);
+        });
+    });
+    visual.run_until_parked();
+    assert_eq!(fake.request_count("startShell"), 1);
+    assert_eq!(fake.request_count("layout"), 1);
+    assert!(visual.debug_bounds("TOAST_ACTION").is_some());
+
+    // Retrying through the drawer + succeeds and immediately invalidates the Retry toast.
+    visual.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.add_terminal_drawer_shell(window, cx);
+        });
+    });
+    visual.run_until_parked();
+    assert_eq!(fake.request_count("startShell"), 1);
+    assert_eq!(fake.request_count("layout"), 2);
+    assert!(
+        visual.debug_bounds("GLOBAL_TOAST").is_none(),
+        "successful drawer + retry must dismiss the obsolete mission shell Retry toast"
+    );
+
+    // Host overview push clears drawer_expected.
+    let mut pushed = overview();
+    pushed.missions[0].shells.push("started-session".into());
+    let mut shell = pushed.sessions["member"].clone();
+    shell.kind = runner_core::companion::SessionKind::Shell;
+    pushed.sessions.insert("started-session".into(), shell);
+    fake.set_overview(pushed);
+    visual.run_until_parked();
+    workspace.read_with(&visual, |workspace, _| {
+        assert!(workspace
+            .presentation
+            .remote_for_test()
+            .unwrap()
+            .drawer_expected
+            .is_none());
+    });
+
+    // Even if a stale RetryMissionShell toast is mounted after placement cleared, render hides
+    // its Retry button and invoking it directly must NEVER start a second shell.
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.show_mission_shell_error(
+                "host".into(),
+                "remote-mission".into(),
+                "started-session".into(),
+                "Stale mission shell error",
+                cx,
+            );
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("TOAST_ACTION").is_none(),
+        "stale RetryMissionShell must not render an actionable Retry button"
+    );
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.invoke_toast_action(
+                crate::toast::ToastActionKind::RetryMissionShell {
+                    computer_id: "host".into(),
+                    mission_id: "remote-mission".into(),
+                    session_id: "started-session".into(),
+                },
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        fake.request_count("startShell"),
+        1,
+        "stale mission Retry toast must never start a second shell"
+    );
+    assert_eq!(
+        fake.request_count("layout"),
+        2,
+        "stale mission Retry toast must not resend layout after placement cleared"
+    );
+    assert!(visual.debug_bounds("GLOBAL_TOAST").is_none());
 }
 
 #[test]
@@ -834,12 +957,14 @@ fn mission_lifecycle_waits_for_pushes_and_navigation_discards_late_errors() {
             .unwrap();
         cx.run_until_parked();
         assert_eq!(fake.request_count("stop"), 1);
-        workspace.read_with(&cx, |workspace, _| {
-            assert!(!workspace
-                .error
-                .as_ref()
-                .is_some_and(|error| error.resolve().contains("Old target failure")))
-        });
+        window
+            .read_with(&cx, |root, _| {
+                assert!(!root
+                    .toasts
+                    .active()
+                    .is_some_and(|toast| toast.message.contains("Old target failure")));
+            })
+            .unwrap();
     }
 }
 
@@ -1191,8 +1316,12 @@ fn pending_mission_rename_is_dismissed_on_connection_generation_change_without_r
         assert!(workspace.generation > generation);
         assert!(workspace.rename_modal.is_none());
         assert!(workspace.render_mission_overlays(cx).is_empty());
-        assert!(workspace.error.is_none());
     });
+    window
+        .read_with(&cx, |root, _| {
+            assert!(root.toasts.active().is_none());
+        })
+        .unwrap();
     let mut visual = VisualTestContext::from_window(window.into(), &cx);
     visual.update(|window, cx| assert!(workspace.read(cx).root_focus.is_focused(window)));
     assert_eq!(fake.request_count("rename"), 1);
@@ -3323,6 +3452,17 @@ fn remote_add_role_modal_loads_catalog_validates_removed_handles_and_submits_wit
         })
         .unwrap();
     assert!(visual.debug_bounds("ADD_ROLE_ERROR").is_some());
+    assert!(visual.debug_bounds("INLINE_ALERT_DISMISS").is_some());
+    crate::theme_snapshot::assert_fill_color(
+        &mut visual,
+        "ADD_ROLE_ERROR",
+        Some(runner_app::ui::Tone::Danger.surface_bg()),
+    );
+    crate::theme_snapshot::assert_border(
+        &mut visual,
+        "ADD_ROLE_ERROR",
+        runner_app::ui::Tone::Danger.surface_border(),
+    );
     assert_eq!(ws.read_with(&visual, |ws, _| ws.members().len()), 1);
 
     // Second submit succeeds: modal closes and wire request carries overrides, task and size.
@@ -3438,7 +3578,7 @@ fn remote_add_role_modal_handles_empty_catalog_and_catalog_failure_cleanly() {
         .unwrap();
     visual.run_until_parked();
 
-    // Failed catalog load displays notice_banner, hides empty-roles warning, and lets Cancel close.
+    // Failed catalog load displays InlineAlert, hides empty-roles warning, and lets Cancel close.
     fake.queue_result(
         "catalog",
         Err(runner_core::protocol::ClientError::msg(
@@ -3709,18 +3849,23 @@ fn remote_remove_role_confirms_handles_rejection_dismisses_on_disappear_and_upda
         "rejected removeMissionRole completion",
     );
     ws.read_with(&visual, |ws, _| {
-        assert!(ws
-            .error
-            .as_ref()
-            .is_some_and(|e| e.resolve().contains("resumed or restarted")));
         assert_eq!(ws.members().len(), 2);
     });
+    window
+        .read_with(&visual, |root, _| {
+            assert!(root
+                .toasts
+                .active()
+                .is_some_and(|toast| toast.tone == crate::toast::ToastTone::Error
+                    && toast.message.contains("resumed or restarted")));
+        })
+        .unwrap();
 
     // Successful removal dispatches removeMissionRole; pushed Overview removes card, closes active tab to Feed, and records removedHandles.
     window
-        .update(&mut visual, |_, window, cx| {
+        .update(&mut visual, |root, window, cx| {
+            root.dismiss_toast(cx);
             ws.update(cx, |ws, cx| {
-                ws.error = None;
                 ws.remove_role("member", "coder", window, cx);
             });
         })

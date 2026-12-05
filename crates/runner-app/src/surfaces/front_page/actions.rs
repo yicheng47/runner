@@ -25,6 +25,8 @@ pub(crate) struct WorkspaceAction {
     pub(crate) epoch: u64,
     pub(crate) remote: Option<(HashMap<String, PaneLayout>, u64)>,
     pub(crate) pending_archive: Option<u64>,
+    pub(crate) shell_placement_retry: bool,
+    pub(crate) suppress_non_retry_error_toast: bool,
 }
 
 pub(crate) struct ShellStart {
@@ -51,7 +53,13 @@ impl WorkspaceAction {
         cx: &mut Context<NativeRoot>,
     ) -> Option<WorkspaceAction> {
         let client = root.front_page_client(cx);
-        root.remote_client.prepare_action(client, key, required, cx)
+        let action = root
+            .remote_client
+            .prepare_action(client, key, required, cx)?;
+        if let Some(computer_id) = action.client.target.computer_id().map(str::to_owned) {
+            root.dismiss_remote_action_toast(&computer_id, &action.key, cx);
+        }
+        Some(action)
     }
 
     pub(crate) fn complete<T>(
@@ -64,27 +72,79 @@ impl WorkspaceAction {
         Self::complete_observed(root, action, result, remote_completion, |_, _, _, _| {}, cx)
     }
 
+    pub(crate) fn complete_shell(
+        root: &mut NativeRoot,
+        action: WorkspaceAction,
+        result: Result<Completion, String>,
+        cx: &mut Context<NativeRoot>,
+    ) -> (Option<Result<Completion, String>>, bool) {
+        let mut toast_emitted = false;
+        let out = Self::complete_inner(
+            root,
+            action,
+            result,
+            |done| done,
+            |_, _, _, _| {},
+            Some(&mut toast_emitted),
+            cx,
+        );
+        (out, toast_emitted)
+    }
+
     pub(crate) fn complete_observed<T>(
+        root: &mut NativeRoot,
+        action: WorkspaceAction,
+        result: Result<T, String>,
+        remote_completion: impl FnOnce(T) -> Completion,
+        observe: impl FnOnce(&mut NativeRoot, &FrontPageClient, bool, &mut Context<NativeRoot>),
+        cx: &mut Context<NativeRoot>,
+    ) -> Option<Result<T, String>> {
+        Self::complete_inner(root, action, result, remote_completion, observe, None, cx)
+    }
+
+    fn complete_inner<T>(
         root: &mut NativeRoot,
         mut action: WorkspaceAction,
         result: Result<T, String>,
         remote_completion: impl FnOnce(T) -> Completion,
         observe: impl FnOnce(&mut NativeRoot, &FrontPageClient, bool, &mut Context<NativeRoot>),
+        toast_emitted: Option<&mut bool>,
         cx: &mut Context<NativeRoot>,
     ) -> Option<Result<T, String>> {
         if let Some(token) = action.pending_archive.take() {
             root.remote_client.finish_pending_archive(token, cx);
         }
         let client = action.client.clone();
+        let action_key = action.key.clone();
+        let computer_id = action.client.target.computer_id().map(str::to_owned);
+        let suppress_non_retry = action.suppress_non_retry_error_toast;
         let succeeded = result.is_ok();
         if action.remote.is_none() {
             observe(root, &client, succeeded, cx);
             return Some(result);
         }
-        if root
-            .remote_client
-            .complete_action(action, result, remote_completion, cx)
+        if let Some(remote_error) =
+            root.remote_client
+                .complete_action(action, result, remote_completion, cx)
         {
+            if let Some(computer_id) = computer_id {
+                if let Some(error) = remote_error {
+                    if !suppress_non_retry || error.retry.is_some() {
+                        let shown = root.show_remote_action_error(
+                            computer_id,
+                            action_key,
+                            error.message,
+                            error.retry,
+                            cx,
+                        );
+                        if let Some(emitted) = toast_emitted {
+                            *emitted = shown;
+                        }
+                    }
+                } else if succeeded {
+                    root.dismiss_remote_action_toast(&computer_id, &action_key, cx);
+                }
+            }
             observe(root, &client, succeeded, cx);
             root.sync_remote_state(cx);
             cx.notify();
@@ -171,8 +231,9 @@ impl WorkspaceAction {
         } else {
             vec!["startShell"]
         };
-        let action =
+        let mut action =
             WorkspaceAction::prepare(root, format!("layout:{}", input.draft.id), &required, cx)?;
+        action.shell_placement_retry = remote_target;
         let operation = move || {
             let session = if let Some((session, _)) = pending {
                 session
@@ -465,6 +526,48 @@ impl NativeRoot {
         cx.notify();
     }
 
+    pub(crate) fn retry_staged_remote_shell(
+        &mut self,
+        computer_id: &str,
+        session_id: &str,
+        tab_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(draft) =
+            self.remote_client
+                .staged_shell_placement(computer_id, session_id, tab_id)
+        else {
+            return;
+        };
+        let Some(mut action) =
+            WorkspaceAction::prepare(self, format!("layout:{}", draft.id), &["layout"], cx)
+        else {
+            return;
+        };
+        action.shell_placement_retry = true;
+        let client = action.client.clone();
+        let session = session_id.to_owned();
+        let task = cx.background_spawn(async move {
+            client
+                .layout(&draft, draft.parent_id.clone())
+                .map_err(|error| error.to_string())?;
+            Ok(Completion {
+                session: Some(session),
+                layout: Some(draft),
+                ..Default::default()
+            })
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |root, cx| {
+                WorkspaceAction::complete(root, action, result, |done| done, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    #[cfg(test)]
     pub(crate) fn remote_start_shell(
         &mut self,
         draft: PaneLayout,
@@ -509,6 +612,7 @@ impl NativeRoot {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn remote_start_shell_in(
         &mut self,
         draft: PaneLayout,
@@ -631,7 +735,7 @@ impl NativeRoot {
                 if !remote {
                     self.refresh_sessions(cx);
                     if let Err(error) = self.reload_tabs(cx) {
-                        self.chat_error = Some(error.to_string().into());
+                        self.show_chat_error(error.to_string(), cx);
                     }
                     self.sync_active_chat_detail(cx);
                 }
@@ -641,9 +745,17 @@ impl NativeRoot {
             }
             Err(error) => {
                 if remote {
-                    self.remote_client.set_error(error);
+                    if let Some(computer_id) = self.remote_client.computer_id().map(str::to_owned) {
+                        self.show_remote_action_error(
+                            computer_id,
+                            "rename".into(),
+                            error,
+                            None,
+                            cx,
+                        );
+                    }
                 } else {
-                    self.chat_error = Some(error.into());
+                    self.show_chat_error(error, cx);
                     if let Some(rename) = self.panes.rename.as_ref().filter(|_| kept_focus) {
                         rename.input.read(cx).focus_handle().focus(window, cx);
                     }

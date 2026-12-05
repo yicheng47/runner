@@ -67,7 +67,10 @@ pub use settings::{
     PaneHeader, SegmentHandler, SegmentOption, SegmentedControl, SettingsCard, SettingsHeader,
     SettingsRow, StepHandler, Stepper,
 };
-pub use surfaces::{notice_banner, pill, status_badge, Badge, Card, RuntimeBadge, Tone};
+pub use surfaces::{
+    inset_banner_stack, pill, status_badge, tone_surface_bg, tone_surface_border,
+    workspace_banner_stack, Badge, Card, InlineAlert, RuntimeBadge, Tone, WorkspaceBanner,
+};
 pub use toggle::{Toggle, ToggleHandler};
 pub use tooltip::Tooltip;
 #[cfg(any(windows, target_os = "linux"))]

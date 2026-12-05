@@ -2092,14 +2092,14 @@ fn shell_exit_cleans_up_standalone_fallback_and_split_without_not_found_banner_1
         );
         // Even if sync_subject_ownership runs before async Nodes refresh applies, no error fires.
         root.sync_subject_ownership(window, cx);
-        assert!(root.chat_error.is_none(), "{:?}", root.chat_error);
+        assert!(root.toasts.active().is_none(), "{:?}", root.toasts.active());
     })
     .unwrap();
     forbid_foreground.store(false, Ordering::Release);
     cx.run_until_parked();
 
     win.read_with(&cx, |root, _| {
-        assert!(root.chat_error.is_none(), "{:?}", root.chat_error);
+        assert!(root.toasts.active().is_none(), "{:?}", root.toasts.active());
         assert_eq!(root.tabs.active_tab_id(), Some(fallback_tab_id.as_str()));
         assert!(
             root.attached.contains_key("fallback-chat")
@@ -2130,14 +2130,14 @@ fn shell_exit_cleans_up_standalone_fallback_and_split_without_not_found_banner_1
             cx,
         );
         root.sync_subject_ownership(window, cx);
-        assert!(root.chat_error.is_none(), "{:?}", root.chat_error);
+        assert!(root.toasts.active().is_none(), "{:?}", root.toasts.active());
     })
     .unwrap();
     forbid_foreground.store(false, Ordering::Release);
     cx.run_until_parked();
 
     win.read_with(&cx, |root, _| {
-        assert!(root.chat_error.is_none(), "{:?}", root.chat_error);
+        assert!(root.toasts.active().is_none(), "{:?}", root.toasts.active());
         assert!(!root.attached.contains_key("split-shell"));
         assert!(root.attached.contains_key("fallback-chat"));
     })
@@ -2207,7 +2207,7 @@ fn shell_exit_cleans_up_standalone_fallback_and_split_without_not_found_banner_1
     cx.run_until_parked();
 
     win.read_with(&cx, |root, _| {
-        assert!(root.chat_error.is_none(), "{:?}", root.chat_error);
+        assert!(root.toasts.active().is_none(), "{:?}", root.toasts.active());
         assert!(root.tabs.active().is_none());
         assert!(crate::surfaces::panes::start_surface_visible(
             root.tabs.active()

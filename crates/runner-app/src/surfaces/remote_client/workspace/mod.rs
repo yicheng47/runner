@@ -42,7 +42,7 @@ pub(super) struct RemotePane {
     pub(super) last_label: TerminalLabel,
     pub(super) occupied_epoch: Arc<AtomicU64>,
     pub(super) auto_taken_epoch: u64,
-    control_failed: bool,
+    pub(in crate::surfaces::remote_client) control_failed: bool,
     pub(super) auto_taken: bool,
 }
 
@@ -70,7 +70,6 @@ pub(crate) struct RemoteWindow {
     pub(crate) closing_layouts: HashMap<String, PaneLayout>,
     pub(crate) actions_pending: HashSet<String>,
     pub(crate) sync_viewed_epochs: HashMap<String, u64>,
-    pub(crate) action_error: Option<String>,
     pub(crate) shell_placement: super::actions::ShellPlacement,
     pub(crate) catalog: Option<runner_core::companion::Catalog>,
     pub(crate) library_catalog: Option<runner_core::companion::Catalog>,
@@ -206,22 +205,17 @@ impl RemoteClient {
         })
     }
 
-    pub(crate) fn report_remote_input_error(
-        &mut self,
-        address: &str,
-        message: String,
-        cx: &mut Context<NativeRoot>,
-    ) {
+    pub(crate) fn remote_input_error_visible(&self, address: &str, cx: &App) -> bool {
         let Some((computer, session)) = runner_core::remote::terminal_target(address) else {
-            return;
+            return false;
         };
         let clients = state(&self.app_store, cx);
-        let Some(remote) = self.workspace.as_mut().filter(|remote| {
+        let Some(remote) = self.workspace.as_ref().filter(|remote| {
             remote.computer.id == computer && remote.terminals.contains_key(session)
         }) else {
-            return;
+            return false;
         };
-        let visible = clients
+        clients
             .read(cx)
             .overviews
             .get(computer)
@@ -230,11 +224,7 @@ impl RemoteClient {
                     .visible_sessions(overview, cx)
                     .iter()
                     .any(|id| id == session)
-            });
-        if visible {
-            remote.action_error = Some(message);
-            cx.notify();
-        }
+            })
     }
 
     pub(crate) fn shows_remote_terminal(&self, address: &str, cx: &App) -> bool {
@@ -254,6 +244,35 @@ impl RemoteClient {
                             .any(|id| id == session)
                     })
         })
+    }
+
+    pub(crate) fn can_retry_remote_control(
+        &self,
+        computer_id: &str,
+        session_id: &str,
+        cx: &App,
+    ) -> bool {
+        let Some(remote) = self.workspace.as_ref().filter(|remote| {
+            remote.computer.id == computer_id && remote.connection == Connection::Connected
+        }) else {
+            return false;
+        };
+        let Some(pane) = remote.terminals.get(session_id) else {
+            return false;
+        };
+        if pane.attachment.terminal.control().desktop() {
+            return false;
+        }
+        state(&self.app_store, cx)
+            .read(cx)
+            .overviews
+            .get(computer_id)
+            .is_some_and(|overview| {
+                remote
+                    .visible_sessions(overview, cx)
+                    .iter()
+                    .any(|id| id == session_id)
+            })
     }
 
     pub(crate) fn remote_terminal_interactive(&self, id: &str, cx: &App) -> bool {
@@ -473,7 +492,6 @@ impl RemoteClient {
             actions_pending: HashSet::new(),
             sync_viewed_epochs: HashMap::new(),
             closing_layouts: HashMap::new(),
-            action_error: None,
             shell_placement: Arc::new(Mutex::new(None)),
             catalog: None,
             library_catalog: None,

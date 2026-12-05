@@ -42,21 +42,20 @@ impl NativeRoot {
         if revisions.remote_notice != previous.remote_notice {
             let status = self.app_store.read(cx).remote_warning.clone();
             if let Some(status) = status {
-                let pin_locked = matches!(status, app_store::RemoteWarning::PinLocked);
-                self.show_toast(
-                    match status {
-                        app_store::RemoteWarning::Stopped(status) => {
-                            surfaces::settings::remote::stopped_text(&status).into()
-                        }
-                        app_store::RemoteWarning::PinLocked => {
-                            i18n::message("remote.pin_locked_toast")
-                        }
-                    },
-                    toast::ToastTone::Warning,
-                    cx,
-                );
-                if pin_locked {
-                    self.toasts.pin_lock_warning();
+                match status {
+                    app_store::RemoteWarning::Stopped(status) => {
+                        self.show_toast(
+                            surfaces::settings::remote::stopped_text(&status),
+                            toast::ToastTone::Warning,
+                            cx,
+                        );
+                    }
+                    app_store::RemoteWarning::PinLocked => {
+                        self.show_pin_lock_warning_toast(
+                            i18n::message("remote.pin_locked_toast"),
+                            cx,
+                        );
+                    }
                 }
             }
         }
@@ -124,11 +123,7 @@ impl NativeRoot {
             if store.daemon_disconnected {
                 self.panes.clear_maximized();
                 self.side_panel.clear_all_maximized();
-                self.toasts.dismiss();
-            } else if store.daemon_notice.is_some() || store.error.is_none() {
-                self.chat_error = None;
-                self.mission_workspace
-                    .update(cx, |workspace, cx| workspace.clear_connection_error(cx));
+                self.dismiss_toast(cx);
             }
         }
         if let Some(message) = recovery_toast {

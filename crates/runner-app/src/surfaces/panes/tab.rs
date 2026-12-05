@@ -16,7 +16,8 @@ impl NativeRoot {
                 .children(
                     (self.route != AppRoute::Settings)
                         .then(|| self.render_daemon_banner(cx))
-                        .flatten(),
+                        .flatten()
+                        .and_then(|banner| runner_app::ui::inset_banner_stack(vec![banner], 8.)),
                 )
                 .into_any_element();
         };
@@ -180,7 +181,12 @@ impl NativeRoot {
             .flex()
             .flex_col()
             .child(self.render_titlebar_drag_area("archived-chat-titlebar-drag", header, cx))
-            .children((self.route != AppRoute::Settings).then(|| self.render_daemon_banner(cx)).flatten())
+            .children(
+                (self.route != AppRoute::Settings)
+                    .then(|| self.render_daemon_banner(cx))
+                    .flatten()
+                    .and_then(|banner| runner_app::ui::inset_banner_stack(vec![banner], 8.)),
+            )
             .child(
                 div()
                     .flex_1()
@@ -317,17 +323,6 @@ impl NativeRoot {
             cx,
         );
         self.ensure_active_chat_detail(cx);
-        let error_banner = self
-            .chat_error
-            .clone()
-            .filter(|_| self.remote_client.is_local())
-            .filter(|_| !self.app_store.read(cx).daemon_disconnected)
-            .map(|error| {
-                runner_app::ui::notice_banner(error.resolve(), runner_app::ui::Tone::Danger)
-                    .when(cfg!(test), |banner| {
-                        banner.debug_selector(|| "CHAT_ERROR_BANNER".into())
-                    })
-            });
         let warning_root = cx.entity();
         let warning_banner = self
             .chat_warning
@@ -335,17 +330,18 @@ impl NativeRoot {
             .filter(|_| self.remote_client.is_local())
             .filter(|_| !self.app_store.read(cx).daemon_disconnected)
             .map(|warning| {
-                runner_app::ui::notice_banner(warning, runner_app::ui::Tone::Warning).child(
-                    Button::new("dismiss-chat-warning", crate::i18n::text("ui.dismiss"))
-                        .size(ButtonSize::Sm)
-                        .variant(runner_app::ui::ButtonVariant::Ghost)
-                        .on_press(move |_, cx| {
-                            warning_root.update(cx, |this, cx| {
-                                this.chat_warning = None;
-                                cx.notify();
-                            });
-                        }),
+                runner_app::ui::WorkspaceBanner::new(
+                    "chat-warning-banner",
+                    runner_app::ui::Tone::Warning,
+                    warning,
                 )
+                .on_dismiss("dismiss-chat-warning", move |_, cx| {
+                    warning_root.update(cx, |this, cx| {
+                        this.chat_warning = None;
+                        cx.notify();
+                    });
+                })
+                .into_any_element()
             });
 
         let layout_opt = self.front_page_layout().cloned();
@@ -413,6 +409,15 @@ impl NativeRoot {
                             }),
                     )
             });
+            let mut launcher_banners = Vec::new();
+            if self.route != AppRoute::Settings {
+                if let Some(daemon_banner) = self.render_daemon_banner(cx) {
+                    launcher_banners.push(daemon_banner);
+                }
+            }
+            if let Some(warning) = warning_banner {
+                launcher_banners.push(warning);
+            }
             return div()
                 .debug_selector(|| "LAUNCHER_PAGE".into())
                 .track_focus(&self.chat_focus)
@@ -425,13 +430,7 @@ impl NativeRoot {
                 .border_color(theme::border())
                 .bg(theme::bg())
                 .overflow_hidden()
-                .children(
-                    (self.route != AppRoute::Settings)
-                        .then(|| self.render_daemon_banner(cx))
-                        .flatten(),
-                )
-                .children(error_banner)
-                .children(warning_banner)
+                .children(runner_app::ui::inset_banner_stack(launcher_banners, 8.))
                 .child(
                     div()
                         .relative()
@@ -453,8 +452,18 @@ impl NativeRoot {
                     .is_some_and(|terminal| !terminal.control().desktop())
             })
         {
-            if let Err(error) = self.ensure_owned_active_tab_attached(window, cx) {
-                self.chat_error = Some(error.to_string().into());
+            match self.ensure_owned_active_tab_attached(window, cx) {
+                Ok(()) => self.last_chat_attach_error = None,
+                Err(error) => {
+                    let message = error.to_string();
+                    if self.last_chat_attach_error.as_deref() != Some(message.as_str()) {
+                        self.last_chat_attach_error = Some(message.clone());
+                        let weak = cx.weak_entity();
+                        window.defer(cx, move |_, cx| {
+                            let _ = weak.update(cx, |this, cx| this.show_chat_error(message, cx));
+                        });
+                    }
+                }
             }
         }
         let group_control = self.remote_client.is_local() && self.tab_control_covered(&layout, cx);
@@ -509,6 +518,18 @@ impl NativeRoot {
         } else {
             tab_body
         };
+        let mut tab_banners = Vec::new();
+        if self.route != AppRoute::Settings {
+            if let Some(daemon_banner) = self.render_daemon_banner(cx) {
+                tab_banners.push(daemon_banner);
+            }
+        }
+        if let Some(restore_banner) = restore_fallback_banner {
+            tab_banners.push(restore_banner);
+        }
+        if let Some(warning) = warning_banner {
+            tab_banners.push(warning);
+        }
         let chat_column = div()
             .relative()
             .flex_1()
@@ -516,14 +537,7 @@ impl NativeRoot {
             .h_full()
             .flex()
             .flex_col()
-            .children(
-                (self.route != AppRoute::Settings)
-                    .then(|| self.render_daemon_banner(cx))
-                    .flatten(),
-            )
-            .children(error_banner)
-            .children(restore_fallback_banner)
-            .children(warning_banner)
+            .children(runner_app::ui::workspace_banner_stack(tab_banners))
             .child(tab_body);
         let (surface, panel_available) = self.active_chat_panel_surface(cx);
         let local = self.remote_client.is_local();

@@ -648,7 +648,7 @@ impl NativeRoot {
                 self.set_route(AppRoute::Chat, cx);
                 self.sync_active_project_from_active_tab(cx);
                 if let Err(error) = self.ensure_active_tab_attached(window, cx) {
-                    self.chat_error = Some(error.to_string().into());
+                    self.show_chat_error(error.to_string(), cx);
                 }
                 self.focus_active_terminal(window, cx);
             }

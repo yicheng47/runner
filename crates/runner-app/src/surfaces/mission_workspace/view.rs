@@ -120,7 +120,8 @@ impl MissionWorkspace {
                 0.2
             },
         );
-        let banner = self
+        let mut banners = Vec::new();
+        if let Some(daemon_banner) = self
             .shell
             .upgrade()
             .filter(|_| !self.presentation.is_remote())
@@ -130,7 +131,11 @@ impl MissionWorkspace {
                         .then(|| shell.render_daemon_banner(cx))
                         .flatten()
                 })
-            });
+            })
+        {
+            banners.push(daemon_banner);
+        }
+        banners.extend(notices);
         let center = div()
             .debug_selector(|| "MISSION_CONTENT_COLUMN".into())
             .pb(rems(8. / 16.))
@@ -145,8 +150,7 @@ impl MissionWorkspace {
                     .debug_selector(|| "MISSION_HEADER".into())
                     .child(header),
             )
-            .children(banner)
-            .children(notices)
+            .children(runner_app::ui::inset_banner_stack(banners, 8.))
             .child(body)
             .on_mouse_up(
                 MouseButton::Left,
@@ -814,28 +818,6 @@ impl MissionWorkspace {
 
     fn render_mission_notices(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut notices = Vec::new();
-        if let Some(error) = self
-            .error
-            .clone()
-            .filter(|_| !self.app_store.read(cx).daemon_disconnected)
-        {
-            let root = cx.entity();
-            notices.push(
-                mission_notice(
-                    "error",
-                    error.resolve().to_string(),
-                    runner_app::ui::Tone::Danger,
-                    crate::i18n::text("ui.dismiss"),
-                    move |_, cx| {
-                        root.update(cx, |this, cx| {
-                            this.error = None;
-                            cx.notify();
-                        });
-                    },
-                )
-                .into_any_element(),
-            );
-        }
         if let Some(fallback) = self
             .restore_fallback
             .as_ref()
@@ -875,32 +857,18 @@ impl MissionWorkspace {
         {
             let root = cx.entity();
             notices.push(
-                mission_notice(
-                    "warning",
-                    warning.resolve().to_string(),
+                runner_app::ui::WorkspaceBanner::new(
+                    "mission-warning-banner",
                     runner_app::ui::Tone::Warning,
-                    crate::i18n::text("ui.dismiss"),
-                    move |_, cx| {
-                        root.update(cx, |this, cx| {
-                            this.warning = None;
-                            cx.notify();
-                        });
-                    },
+                    warning.resolve().to_string(),
                 )
+                .on_dismiss("dismiss-mission-warning", move |_, cx| {
+                    root.update(cx, |this, cx| {
+                        this.warning = None;
+                        cx.notify();
+                    });
+                })
                 .into_any_element(),
-            );
-        }
-        if self.error.is_some() && self.presentation.shell_retry_available() {
-            let root = cx.entity();
-            notices.push(
-                Button::new("retry-mission-shell", crate::i18n::text("ui.retry"))
-                    .disabled(
-                        !self.remote_supports(&["layout"]) || self.presentation.shell_pending(),
-                    )
-                    .on_press(move |window, cx| {
-                        root.update(cx, |this, cx| this.add_terminal_drawer_shell(window, cx))
-                    })
-                    .into_any_element(),
             );
         }
         notices
@@ -1275,8 +1243,15 @@ impl MissionWorkspace {
                     .is_some_and(|terminal| !terminal.control().desktop())
             })
         {
-            if let Err(error) = self.ensure_mission_terminals_attached(window, cx) {
-                self.error = Some(error.to_string().into());
+            match self.ensure_mission_terminals_attached(window, cx) {
+                Ok(()) => self.last_render_attach_error = None,
+                Err(error) => {
+                    let message = error.to_string();
+                    if self.last_render_attach_error.as_deref() != Some(message.as_str()) {
+                        self.last_render_attach_error = Some(message.clone());
+                        self.report_error(message, cx);
+                    }
+                }
             }
         }
         if !self.layout.drawer.open() {

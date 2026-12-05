@@ -59,7 +59,7 @@ impl NativeRoot {
                     );
                     self.error = Some(start_error.to_string().into());
                 } else {
-                    self.chat_error = Some(start_error.to_string().into());
+                    self.show_chat_error(start_error.to_string(), cx);
                 }
             }
         }

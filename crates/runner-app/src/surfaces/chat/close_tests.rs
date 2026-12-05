@@ -244,9 +244,15 @@ fn check_async_close(runtime: &str, archive_all: bool) {
         if variant == "exit-first" {
             harness.visual.simulate_keystrokes("x");
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            let mut error = None;
+            let mut error: Option<String> = None;
             while error.is_none() {
-                harness.act(|root, _, _| error = root.chat_error.clone());
+                harness.act(|root, _, _| {
+                    error = root
+                        .toasts
+                        .active()
+                        .filter(|toast| toast.tone == crate::toast::ToastTone::Error)
+                        .map(|toast| toast.message.clone());
+                });
                 assert!(
                     std::time::Instant::now() < deadline,
                     "input did not reach the survivor"
@@ -258,7 +264,7 @@ fn check_async_close(runtime: &str, archive_all: bool) {
             } else {
                 "surviving"
             };
-            assert_eq!(error, Some(format!("session not found: {target}").into()));
+            assert_eq!(error, Some(format!("session not found: {target}")));
         }
     }
 }

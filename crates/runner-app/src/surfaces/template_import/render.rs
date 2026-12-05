@@ -1101,7 +1101,7 @@ impl NativeRoot {
             .flex_col()
             .gap_4()
             .children(state.error.as_ref().map(|err| {
-                runner_app::ui::notice_banner(err.clone(), runner_app::ui::Tone::Danger)
+                runner_app::ui::InlineAlert::new(runner_app::ui::Tone::Danger, err.clone())
             }))
             .child(
                 div()
@@ -1457,7 +1457,7 @@ impl NativeRoot {
             .flex_col()
             .gap_4()
             .children(state.error.as_ref().map(|err| {
-                runner_app::ui::notice_banner(err.clone(), runner_app::ui::Tone::Danger)
+                runner_app::ui::InlineAlert::new(runner_app::ui::Tone::Danger, err.clone())
             }))
             .child(
                 div()

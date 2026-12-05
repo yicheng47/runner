@@ -136,9 +136,10 @@ impl NativeRoot {
             &self.app_store,
             window,
             cx,
-            |this, result, _| match result {
-                Ok(()) => this.chat_error = None,
-                Err(error) => this.chat_error = Some(error.into()),
+            |this, result, cx| {
+                if let Err(error) = result {
+                    this.show_chat_error(error, cx);
+                }
             },
         ) {
             self.attached.insert(session_id.to_owned(), attached);
@@ -383,7 +384,6 @@ impl NativeRoot {
         self.sync_active_project_from_active_tab(cx);
         match self.ensure_active_tab_attached(window, cx) {
             Ok(()) => {
-                self.chat_error = None;
                 self.chat_restore_fallback = None;
                 self.remember_active_role(cx);
                 self.sync_active_chat_detail(cx);
@@ -394,7 +394,7 @@ impl NativeRoot {
                     self.focus_active_terminal(window, cx);
                 }
             }
-            Err(error) => self.chat_error = Some(error.to_string().into()),
+            Err(error) => self.show_chat_error(error.to_string(), cx),
         }
         cx.notify();
     }
@@ -600,16 +600,14 @@ impl NativeRoot {
             cx,
         ) {
             Ok(true) => {
-                self.chat_error = None;
                 self.chat_restore_fallback = None;
                 cx.stop_propagation();
                 cx.notify();
             }
             Ok(false) => {}
             Err(error) => {
-                self.chat_error = Some(error.to_string().into());
+                self.show_chat_error(error.to_string(), cx);
                 cx.stop_propagation();
-                cx.notify();
             }
         }
     }
@@ -656,7 +654,7 @@ impl NativeRoot {
             return;
         };
         if let Err(error) = crate::terminal::input::paste(&chat.terminal, &paste, runtime) {
-            self.chat_error = Some(error.to_string().into());
+            self.show_chat_error(error.to_string(), cx);
         }
     }
 
@@ -683,7 +681,7 @@ impl NativeRoot {
             return;
         };
         if let Err(error) = chat.terminal.paste(&text) {
-            self.chat_error = Some(error.to_string().into());
+            self.show_chat_error(error.to_string(), cx);
         }
         cx.notify();
     }
@@ -732,8 +730,7 @@ impl NativeRoot {
         }
         let layout = self.front_page_layout().cloned();
         if layout.is_none() && !remote {
-            self.chat_error = Some(crate::i18n::message("ui.no_active_tab"));
-            cx.notify();
+            self.show_chat_error(crate::i18n::message("ui.no_active_tab"), cx);
             return;
         }
         let size = if remote {
@@ -763,7 +760,6 @@ impl NativeRoot {
                 window,
                 cx,
             );
-            self.chat_error = None;
             self.chat_restore_fallback = None;
             self.app_store.update(cx, |store, store_cx| {
                 store.remove_session_activity(session_id, store_cx)
@@ -855,7 +851,7 @@ impl NativeRoot {
                         }
                         if let Err(error) = this.ensure_attached(layout, &target, window, cx) {
                             this.chat_lifecycle.clear_transition(&target);
-                            this.chat_error = Some(error.to_string().into());
+                            this.show_chat_error(error.to_string(), cx);
                         }
                         this.sync_active_chat_detail(cx);
                     }
@@ -868,9 +864,8 @@ impl NativeRoot {
                                     session_id: target.clone(),
                                     prompt,
                                 });
-                            this.chat_error = None;
                         } else {
-                            this.chat_error = Some(error.into());
+                            this.show_chat_error(error, cx);
                         }
                         this.refresh_sessions(cx);
                         this.sync_active_chat_detail(cx);
@@ -934,7 +929,6 @@ impl NativeRoot {
                 window,
                 cx,
             );
-            self.chat_error = None;
             self.chat_restore_fallback = None;
             self.chat_lifecycle.clear_exit_code(session_id);
         }
@@ -978,13 +972,13 @@ impl NativeRoot {
                         this.refresh_sessions(cx);
                         if let Err(error) = this.ensure_attached(layout, &target, window, cx) {
                             this.chat_lifecycle.clear_transition(&target);
-                            this.chat_error = Some(error.to_string().into());
+                            this.show_chat_error(error.to_string(), cx);
                         }
                         this.focus_drawer_terminal(&target, window, cx);
                     }
                     Err(error) => {
                         this.chat_lifecycle.clear_transition(&target);
-                        this.chat_error = Some(error.into());
+                        this.show_chat_error(error, cx);
                         this.refresh_sessions(cx);
                     }
                 }

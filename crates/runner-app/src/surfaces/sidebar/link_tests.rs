@@ -2292,7 +2292,10 @@ fn remote_link_unlink_and_drag_wait_for_overview_push_and_surface_errors_without
     let action_error = |visual: &VisualTestContext| {
         window_entity
             .read_with(visual, |root, _| {
-                root.remote_client.workspace().unwrap().action_error.clone()
+                root.toasts
+                    .active()
+                    .filter(|toast| toast.tone == crate::toast::ToastTone::Error)
+                    .map(|toast| toast.message.clone())
             })
             .unwrap()
     };

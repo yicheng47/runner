@@ -171,7 +171,6 @@ impl NativeRoot {
                 if let Some(session_id) = closing_session_id.as_deref() {
                     self.panes.clear_rename_for_session(session_id);
                 }
-                self.chat_error = None;
                 self.remember_active_role(cx);
                 self.mark_active_tab_viewed(window, cx);
                 if focused {
@@ -180,7 +179,7 @@ impl NativeRoot {
                 self.record_current_runtime_location();
             }
             Ok(false) => {}
-            Err(error) => self.chat_error = Some(error.to_string().into()),
+            Err(error) => self.show_chat_error(error.to_string(), cx),
         }
         cx.notify();
     }
@@ -210,7 +209,6 @@ impl NativeRoot {
             if !self.chat_lifecycle.begin_stopping(session_id) {
                 return;
             }
-            self.chat_error = None;
         }
         let Some((operation, close_operation)) =
             WorkspaceAction::close(self, session_id, Some(pane_id), false, cx)
@@ -271,10 +269,10 @@ impl NativeRoot {
                         });
                         this.panes.clear_rename_for_session(&target);
                         if let Err(error) = refresh {
-                            this.chat_error = Some(error.to_string().into());
+                            this.show_chat_error(error.to_string(), cx);
                         }
                     }
-                    Err(error) => this.chat_error = Some(error.into()),
+                    Err(error) => this.show_chat_error(error, cx),
                 }
                 cx.notify();
             });
@@ -387,7 +385,7 @@ impl NativeRoot {
                     .and_then(|_| self.ensure_active_tab_attached(window, cx));
                 self.panes.clear_pending_tab_close();
                 if let Err(error) = result {
-                    self.chat_error = Some(error.to_string().into());
+                    self.show_chat_error(error.to_string(), cx);
                 } else {
                     self.settle_active_tab(window, cx);
                 }
@@ -595,7 +593,7 @@ impl NativeRoot {
             self.tabs.activate(tab_id);
             self.set_route(AppRoute::Chat, cx);
             if let Err(error) = self.ensure_active_tab_attached(window, cx) {
-                self.chat_error = Some(error.to_string().into());
+                self.show_chat_error(error.to_string(), cx);
             }
         }
         self.open_archive_confirm(

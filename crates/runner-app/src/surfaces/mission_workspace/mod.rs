@@ -405,7 +405,7 @@ pub(crate) struct MissionWorkspace {
     _composer_subscription: Subscription,
     pub(crate) loading: bool,
     loading_overlay_visible: bool,
-    error: Option<crate::i18n::Text>,
+    last_render_attach_error: Option<String>,
     warning: Option<crate::i18n::Text>,
     pub(crate) restore_fallback: Option<MissionRestoreFallback>,
     active_tab: MissionTab,
@@ -489,21 +489,6 @@ fn action_failure(
     crate::i18n::message_with(
         "format.couldn_t",
         &[("action", action.into()), ("detail", detail.into())],
-    )
-}
-
-fn mission_notice(
-    id: &'static str,
-    text: String,
-    tone: runner_app::ui::Tone,
-    dismiss: &'static str,
-    on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    runner_app::ui::notice_banner(text, tone).child(
-        runner_app::ui::Button::new(format!("dismiss-mission-{id}"), dismiss)
-            .size(runner_app::ui::ButtonSize::Sm)
-            .variant(runner_app::ui::ButtonVariant::Ghost)
-            .on_press(on_dismiss),
     )
 }
 

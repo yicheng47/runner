@@ -62,6 +62,7 @@ impl NativeRoot {
         {
             self.settings_return_remote_drawer_shell = None;
             self.clear_remote_transients();
+            self.dismiss_remote_toasts(cx);
             self.clear_chat_secondaries();
             self.command_palette
                 .update(cx, |palette, cx| palette.close_for_target_change(cx));
@@ -77,6 +78,7 @@ impl NativeRoot {
     pub(crate) fn return_to_this_computer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_return_remote_drawer_shell = None;
         self.clear_remote_transients();
+        self.dismiss_remote_toasts(cx);
         self.clear_chat_secondaries();
         self.command_palette
             .update(cx, |palette, cx| palette.close_for_target_change(cx));
@@ -129,6 +131,7 @@ impl NativeRoot {
             self.remote_client.attach_remote_panes(cx);
             self.remote_client.reconcile_auto_take(cx);
         }
+        self.reconcile_toast_validity(cx);
         self.remote_client
             .refresh_remote_palette(&self.command_palette, cx);
         self.sync_palette_context(cx);
@@ -153,10 +156,24 @@ impl NativeRoot {
         if self.remote_client.select_remote_item(item) {
             self.start_chat_modal = None;
             self.clear_template_import_modal();
+            self.dismiss_stale_remote_shell_toast(cx);
         }
         self.sync_remote_state(cx);
         self.mark_remote_sessions_viewed_if_unobstructed(cx);
         cx.notify();
+    }
+
+    pub(crate) fn report_remote_input_error(
+        &mut self,
+        address: &str,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remote_client.remote_input_error_visible(address, cx) {
+            if let Some((computer, session)) = runner_core::remote::terminal_target(address) {
+                self.show_remote_input_error(computer.to_owned(), session.to_owned(), message, cx);
+            }
+        }
     }
 
     pub(crate) fn render_remote_workspace(

@@ -26,42 +26,12 @@ impl RemoteClient {
         cx: &mut Context<NativeRoot>,
     ) -> AnyElement {
         let remote = self.workspace.as_ref().unwrap();
-        let retry_shell = remote
-            .shell_placement
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|(_, layout)| layout.clone());
-        let retry_root = cx.entity();
         div()
             .relative()
             .size_full()
             .flex()
             .flex_col()
             .child(body)
-            .children(remote.action_error.clone().map(|error| {
-                runner_app::ui::notice_banner(error, runner_app::ui::Tone::Danger)
-                    .debug_selector(|| "REMOTE_ACTION_ERROR".into())
-            }))
-            .children(
-                retry_shell
-                    .filter(|_| {
-                        remote.action_error.is_some() && remote.front_page.supports(&["layout"])
-                    })
-                    .map(|draft| {
-                        Button::new("retry-shell-placement", crate::i18n::text("ui.retry"))
-                            .on_press(move |_, cx| {
-                                retry_root.update(cx, |root, cx| {
-                                    root.remote_start_shell(
-                                        draft.clone(),
-                                        None,
-                                        (INITIAL_COLS, INITIAL_ROWS),
-                                        cx,
-                                    )
-                                })
-                            })
-                    }),
-            )
             .children((remote.connection == Connection::Reconnecting).then(|| {
                 let pill = div()
                     .min_w(px(0.))
@@ -74,7 +44,7 @@ impl RemoteClient {
                     .gap(rems(8. / 16.))
                     .rounded_full()
                     .border_1()
-                    .border_color(theme::with_alpha(theme::warning(), 0.4))
+                    .border_color(theme::surface_border(theme::warning()))
                     .bg(theme::panel())
                     .shadow(vec![gpui::BoxShadow {
                         color: theme::scrim(),
@@ -242,6 +212,7 @@ impl RemoteClient {
                 crate::i18n::text("client.take_control"),
             )
             .size(ButtonSize::Sm)
+            .radius(6.)
             .variant(ButtonVariant::Secondary)
             .disabled(!connected)
             .on_press(move |_, cx| {
@@ -261,40 +232,32 @@ impl RemoteClient {
             surface = surface.child(
                 div()
                     .debug_selector(|| "REMOTE_TAKEN_BACK".into())
+                    .flex_none()
+                    .h(rems(34. / 16.))
+                    .px(rems(12. / 16.))
                     .flex()
                     .items_center()
-                    .gap_3()
-                    .px_3()
-                    .py_2()
+                    .gap(rems(8. / 16.))
                     .bg(theme::panel())
-                    .text_size(theme::text_meta())
+                    .border_b_1()
+                    .border_color(theme::border())
+                    .text_size(theme::text_ui())
+                    .child(
+                        gpui::svg()
+                            .flex_none()
+                            .size(rems(14. / 16.))
+                            .path("monitor.svg")
+                            .text_color(theme::muted()),
+                    )
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
+                            .truncate()
+                            .text_color(theme::text())
                             .child(label("client.taken_back", &owner_name)),
                     )
                     .child(take_button()),
-            );
-        }
-        if pane.control_failed {
-            surface = surface.child(
-                div()
-                    .debug_selector(|| "REMOTE_CONTROL_FAILED".into())
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .px_3()
-                    .py_2()
-                    .text_size(theme::text_meta())
-                    .text_color(theme::danger())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(crate::i18n::text("client.take_control_failed")),
-                    )
-                    .children((!controlled && no_controller).then(take_button)),
             );
         }
         let interactive = connected && controlled && running;
@@ -355,11 +318,19 @@ impl RemoteClient {
             .into_any_element()
     }
 
-    pub(in crate::surfaces::remote_client) fn take_remote_control(
-        &mut self,
-        id: &str,
-        cx: &mut Context<NativeRoot>,
-    ) {
+    pub(crate) fn clear_control_failed(&mut self, computer_id: &str, session_id: &str) {
+        if let Some(remote) = self
+            .workspace
+            .as_mut()
+            .filter(|remote| remote.computer.id == computer_id)
+        {
+            if let Some(pane) = remote.terminals.get_mut(session_id) {
+                pane.control_failed = false;
+            }
+        }
+    }
+
+    pub(crate) fn take_remote_control(&mut self, id: &str, cx: &mut Context<NativeRoot>) {
         self.mark_remote_sessions_viewed(cx);
         self.request_remote_control(id, true, cx);
     }
@@ -397,6 +368,7 @@ impl RemoteClient {
                 |size| (size.cols, size.rows, size.cell_width, size.cell_height),
             );
         let epoch = remote.epoch;
+        let computer_id = remote.computer.id.clone();
         if !force_take
             || terminal.control().controller
                 == runner_core::protocol::terminal::TerminalController::None
@@ -404,7 +376,31 @@ impl RemoteClient {
             pane.auto_taken = true;
             pane.auto_taken_epoch = pane.occupied_epoch.load(Ordering::Acquire);
         }
+        let was_failed = pane.control_failed;
         pane.control_failed = false;
+        if was_failed {
+            let dismiss_root = cx.weak_entity();
+            let dismiss_computer = computer_id.clone();
+            let dismiss_session = id.to_owned();
+            cx.defer(move |cx| {
+                let _ = dismiss_root.update(cx, |root, cx| {
+                    let still_clear = root
+                        .remote_client
+                        .workspace
+                        .as_ref()
+                        .filter(|remote| remote.computer.id == dismiss_computer)
+                        .and_then(|remote| remote.terminals.get(&dismiss_session))
+                        .is_none_or(|pane| !pane.control_failed);
+                    if still_clear {
+                        root.dismiss_remote_control_failed_toast(
+                            &dismiss_computer,
+                            &dismiss_session,
+                            cx,
+                        );
+                    }
+                });
+            });
+        }
         let taking = terminal.clone();
         let task = cx.background_spawn(async move {
             if force_take {
@@ -432,7 +428,14 @@ impl RemoteClient {
                 else {
                     return;
                 };
-                pane.control_failed = result.is_err();
+                let failed = result.is_err();
+                pane.control_failed = failed;
+                if failed {
+                    let retryable = root.can_retry_remote_control(&computer_id, &id, cx);
+                    root.show_remote_control_failed(computer_id.clone(), id.clone(), retryable, cx);
+                } else {
+                    root.dismiss_remote_control_failed_toast(&computer_id, &id, cx);
+                }
                 cx.notify();
             });
         })

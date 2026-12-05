@@ -708,7 +708,7 @@ impl NativeRoot {
     pub(crate) fn remote_settings_busy(&self) -> bool {
         self.settings_page.remote.busy
     }
-    fn remote_open_pin(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn remote_open_pin(&mut self, cx: &mut Context<Self>) {
         let fields = [cx.new(PinField::new), cx.new(PinField::new)];
         let subscriptions = fields
             .iter()

@@ -489,7 +489,7 @@ fn capped_banner_survives_failed_requests_and_try_again_until_reconnect() {
         .update(&mut cx, |root, _, cx| {
             let error = root.core(cx).role_list().unwrap_err().to_string();
             root.error = Some(error.clone().into());
-            root.chat_error = Some(error.into());
+            root.show_chat_error(error, cx);
             root.show_toast("Saved", ToastTone::Success, cx);
             cx.notify();
         })
@@ -514,7 +514,7 @@ fn capped_banner_survives_failed_requests_and_try_again_until_reconnect() {
     });
     window
         .read_with(&cx, |root, _| {
-            assert!(root.chat_error.is_none() && !root.daemon_retrying)
+            assert!(root.toasts.active().is_none() && !root.daemon_retrying)
         })
         .unwrap();
 }
@@ -778,19 +778,25 @@ fn capped_banner_stays_in_each_windows_main_content() {
         banner.right(),
         panel.left() - px(runner_app::ui::work_card::ISLAND_GAP)
     );
-    assert_eq!(banner.size.height, px(41.));
+    assert!(banner.size.height >= px(40.));
     let text = chat_visual.debug_bounds("DAEMON_CRASH_MESSAGE").unwrap();
     let log = chat_visual.debug_bounds("DAEMON_OPEN_LOG").unwrap();
     let retry = chat_visual.debug_bounds("DAEMON_TRY_AGAIN").unwrap();
     assert!(text.size.height < banner.size.height);
     assert!(text.right() <= log.left() && log.right() <= retry.left());
     assert!(retry.right() <= banner.right());
-    assert!(chat_visual.debug_bounds("NOTICE_BANNER_ICON").is_some());
+    assert!(chat_visual.debug_bounds("WORKSPACE_BANNER_ICON").is_some());
+    assert!(
+        chat_visual
+            .debug_bounds("WORKSPACE_BANNER_DISMISS")
+            .is_none(),
+        "daemon outage banner must not render a dismiss × button"
+    );
     assert!(chat_visual.debug_bounds("GLOBAL_TOAST").is_none());
     let content = other_visual.debug_bounds("APP_CONTENT_COLUMN").unwrap();
     let other_banner = other_visual.debug_bounds("DAEMON_CRASH_BANNER").unwrap();
-    assert_eq!(other_banner.left(), content.left() + px(1.));
-    assert_eq!(other_banner.right(), content.right() - px(1.));
+    assert_eq!(other_banner.left(), content.left() + px(1.) + px(8.));
+    assert_eq!(other_banner.right(), content.right() - px(1.) - px(8.));
     for route in [
         AppRoute::Mission("test-mission".into()),
         AppRoute::Settings,
@@ -807,12 +813,12 @@ fn capped_banner_stays_in_each_windows_main_content() {
         if matches!(route, AppRoute::Mission(_)) {
             let center = other_visual.debug_bounds("MISSION_CONTENT_COLUMN").unwrap();
             let header = other_visual.debug_bounds("MISSION_HEADER").unwrap();
-            assert_eq!(banner.top(), header.bottom());
-            assert_eq!(banner.left(), center.left());
-            assert_eq!(banner.right(), center.right());
+            assert_eq!(banner.top(), header.bottom() + px(8.));
+            assert_eq!(banner.left(), center.left() + px(8.));
+            assert_eq!(banner.right(), center.right() - px(8.));
         } else {
-            assert_eq!(banner.left(), content.left() + px(1.));
-            assert_eq!(banner.right(), content.right() - px(1.));
+            assert_eq!(banner.left(), content.left() + px(1.) + px(8.));
+            assert_eq!(banner.right(), content.right() - px(1.) - px(8.));
             if route == AppRoute::Settings {
                 let track = other_visual
                     .debug_bounds("SETTINGS_CONTENT_SCROLLBAR_TRACK")
@@ -879,7 +885,7 @@ fn automatic_crash_recovery_shows_a_short_error_toast_without_actions() {
             assert_eq!(toast.tone, ToastTone::Error);
             assert_eq!(
                 toast.duration_ms,
-                Some(crate::toast::DEFAULT_TOAST_DURATION_MS)
+                Some(crate::toast::ERROR_TOAST_DURATION_MS)
             );
         })
         .unwrap();
@@ -2735,4 +2741,605 @@ fn switcher_keyboard_selection_and_cycling_preserve_visible_focus() {
         );
     })
     .unwrap();
+}
+
+#[test]
+fn feedback_toast_unified_bottom_right_geometry_themes_and_zooms() {
+    use crate::theme_snapshot::{assert_border, assert_fill_color, assert_text, ThemeGuard};
+    use gpui::{size, TestAppContext, VisualTestContext};
+    use std::time::Duration;
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let host = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "toast-geometry".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1280.), px(800.)));
+    visual.run_until_parked();
+
+    let themes = [
+        (
+            theme::ThemeIntent::Dark,
+            theme::DarkTheme::Runner,
+            theme::LightTheme::RunnerLight,
+            theme::ThemeVariant::Carbon,
+        ),
+        (
+            theme::ThemeIntent::Light,
+            theme::DarkTheme::Runner,
+            theme::LightTheme::RunnerLight,
+            theme::ThemeVariant::RunnerLight,
+        ),
+        (
+            theme::ThemeIntent::Dark,
+            theme::DarkTheme::CatppuccinMocha,
+            theme::LightTheme::CatppuccinLatte,
+            theme::ThemeVariant::CatppuccinMocha,
+        ),
+        (
+            theme::ThemeIntent::Light,
+            theme::DarkTheme::CatppuccinMocha,
+            theme::LightTheme::CatppuccinLatte,
+            theme::ThemeVariant::CatppuccinLatte,
+        ),
+    ];
+
+    for (intent, dark, light, variant) in themes {
+        store.update(&mut visual, |store, cx| {
+            store.settings.app_theme = intent;
+            store.settings.dark_app_theme = dark;
+            store.settings.light_app_theme = light;
+            cx.notify();
+        });
+        for zoom in [0.8_f32, 1.0, 1.5] {
+            host.update(&mut visual, |root, window, cx| {
+                root.set_zoom(zoom, window, cx);
+            })
+            .unwrap();
+            visual.run_until_parked();
+            let viewport = visual.update(|window, _| window.viewport_size());
+
+            for kind in ["info", "error", "pin", "pairing"] {
+                host.update(&mut visual, |root, _, cx| match kind {
+                    "info" => root.show_toast("Copied to clipboard", ToastTone::Info, cx),
+                    "error" => root.show_chat_error("Too small to split", cx),
+                    "pin" => root.show_pin_lock_warning_toast(
+                        crate::i18n::message("remote.pin_locked_toast"),
+                        cx,
+                    ),
+                    "pairing" => root.show_remote_pairing_toast("Pair request from MacBook", cx),
+                    _ => unreachable!(),
+                })
+                .unwrap();
+                visual.run_until_parked();
+
+                assert_eq!(theme::active_variant(), variant);
+                let toast = visual
+                    .debug_bounds("GLOBAL_TOAST")
+                    .unwrap_or_else(|| panic!("{variant:?} {zoom} {kind}: missing GLOBAL_TOAST"));
+                assert!(
+                    (viewport.width - toast.right() - px(20. * zoom)).abs() <= px(1.5),
+                    "{variant:?} {zoom} {kind}: right inset mismatch {toast:?} in {viewport:?}"
+                );
+                assert!(
+                    (viewport.height - toast.bottom() - px(20. * zoom)).abs() <= px(1.5),
+                    "{variant:?} {zoom} {kind}: bottom inset mismatch {toast:?} in {viewport:?}"
+                );
+                assert!(visual.debug_bounds("GLOBAL_TOAST_ICON").is_some());
+                assert!(visual.debug_bounds("GLOBAL_TOAST_CLOSE").is_some());
+                assert_eq!(
+                    visual.debug_bounds("REMOTE_TOAST_ACTION").is_some(),
+                    kind == "pairing",
+                    "{variant:?} {zoom} {kind}"
+                );
+                assert_fill_color(&mut visual, "GLOBAL_TOAST", Some(theme::panel()));
+                assert_border(&mut visual, "GLOBAL_TOAST", theme::border_strong());
+                assert_text(&mut visual, "GLOBAL_TOAST_CLOSE_ICON", theme::faint());
+
+                if kind == "pin" {
+                    visual.executor().advance_clock(Duration::from_secs(12));
+                    visual.run_until_parked();
+                    assert!(
+                        visual.debug_bounds("GLOBAL_TOAST").is_some(),
+                        "{variant:?} {zoom}: pin lock warning toast must remain persistent"
+                    );
+                }
+            }
+        }
+    }
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn feedback_toast_auto_dismiss_hover_pause_resume_and_stale_timer_isolation() {
+    use crate::theme_snapshot::ThemeGuard;
+    use gpui::{size, Modifiers, TestAppContext, VisualTestContext};
+    use std::time::Duration;
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let host = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "toast-timers".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1200.), px(800.)));
+    visual.run_until_parked();
+
+    // 1. Info toast uses 4s auto-dismiss.
+    host.update(&mut visual, |root, _, cx| {
+        root.show_toast("Copied link", ToastTone::Info, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("GLOBAL_TOAST").is_some());
+    visual
+        .executor()
+        .advance_clock(Duration::from_millis(3_900));
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("GLOBAL_TOAST").is_some());
+    visual.executor().advance_clock(Duration::from_millis(200));
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("GLOBAL_TOAST").is_none());
+
+    // 2. Error toast uses 6s auto-dismiss, pauses indefinitely on hover, and resumes remaining time.
+    host.update(&mut visual, |root, _, cx| {
+        root.show_chat_error("Could not attach terminal", cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let toast_bounds = visual.debug_bounds("GLOBAL_TOAST").unwrap();
+    visual
+        .executor()
+        .advance_clock(Duration::from_millis(2_000));
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("GLOBAL_TOAST").is_some());
+
+    // Move pointer into the toast card: timer must pause even far past 6s.
+    visual.simulate_mouse_move(toast_bounds.center(), None, Modifiers::default());
+    visual.run_until_parked();
+    visual
+        .executor()
+        .advance_clock(Duration::from_millis(12_000));
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("GLOBAL_TOAST").is_some(),
+        "hovered toast must stay open while hovered"
+    );
+
+    // Move pointer away: remaining ~4s resumes and expires cleanly.
+    visual.simulate_mouse_move(point(px(4.), px(4.)), None, Modifiers::default());
+    visual.run_until_parked();
+    visual
+        .executor()
+        .advance_clock(Duration::from_millis(3_500));
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("GLOBAL_TOAST").is_some(),
+        "toast must still have remaining time after hover leave"
+    );
+    visual.executor().advance_clock(Duration::from_millis(600));
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("GLOBAL_TOAST").is_none(),
+        "toast must expire once remaining time elapses after hover leave"
+    );
+
+    // 3. Stale timer from an earlier 4s toast must never dismiss a replacement 6s toast.
+    host.update(&mut visual, |root, _, cx| {
+        root.show_toast("First toast", ToastTone::Info, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual
+        .executor()
+        .advance_clock(Duration::from_millis(3_000));
+    visual.run_until_parked();
+    host.update(&mut visual, |root, _, cx| {
+        root.show_chat_error("Replacement error toast", cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual
+        .executor()
+        .advance_clock(Duration::from_millis(1_500));
+    visual.run_until_parked();
+    host.read_with(&visual, |root, _| {
+        assert_eq!(
+            root.toasts.active().map(|toast| toast.message.as_str()),
+            Some("Replacement error toast"),
+            "stale timer from earlier toast must not expire replacement toast"
+        );
+    })
+    .unwrap();
+    visual
+        .executor()
+        .advance_clock(Duration::from_millis(4_600));
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("GLOBAL_TOAST").is_none());
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn feedback_toast_click_dismiss_inline_action_isolation_and_pin_z_priority() {
+    use crate::theme_snapshot::ThemeGuard;
+    use gpui::{size, Modifiers, TestAppContext, VisualTestContext};
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let host = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "toast-actions".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1200.), px(800.)));
+    visual.run_until_parked();
+
+    // 1. Clicking the close × icon dismisses the toast.
+    host.update(&mut visual, |root, _, cx| {
+        root.show_chat_error("Dismiss via x", cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let close = visual.debug_bounds("GLOBAL_TOAST_CLOSE").unwrap();
+    visual.simulate_click(close.center(), Modifiers::default());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("GLOBAL_TOAST").is_none());
+
+    // 2. Clicking the toast body dismisses the toast.
+    host.update(&mut visual, |root, _, cx| {
+        root.show_chat_error("Dismiss via body", cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let message = visual.debug_bounds("GLOBAL_TOAST_MESSAGE").unwrap();
+    visual.simulate_click(message.center(), Modifiers::default());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("GLOBAL_TOAST").is_none());
+
+    // 3. Clicking the inline action opens Settings -> Remote and dismisses the toast.
+    host.update(&mut visual, |root, _, cx| {
+        root.show_remote_pairing_toast("New pairing request", cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let action = visual.debug_bounds("REMOTE_TOAST_ACTION").unwrap();
+    visual.simulate_click(action.center(), Modifiers::default());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("GLOBAL_TOAST").is_none());
+    host.read_with(&visual, |root, _| {
+        assert_eq!(root.route, AppRoute::Settings);
+    })
+    .unwrap();
+
+    // 4. Over the PIN modal, pin_lock_warning stays clickable above the backdrop at bottom-right
+    //    and dismissing it leaves REMOTE_PIN_DIALOG open.
+    host.update(&mut visual, |root, _, cx| {
+        root.remote_open_pin(cx);
+        root.show_pin_lock_warning_toast(crate::i18n::message("remote.pin_locked_toast"), cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("REMOTE_PIN_DIALOG").is_some());
+    let toast = visual.debug_bounds("GLOBAL_TOAST").unwrap();
+    let viewport = visual.update(|window, _| window.viewport_size());
+    assert!((viewport.width - toast.right() - px(20.)).abs() <= px(1.5));
+    assert!((viewport.height - toast.bottom() - px(20.)).abs() <= px(1.5));
+    let close = visual.debug_bounds("GLOBAL_TOAST_CLOSE").unwrap();
+    visual.simulate_click(close.center(), Modifiers::default());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("GLOBAL_TOAST").is_none());
+    assert!(visual.debug_bounds("REMOTE_PIN_DIALOG").is_some());
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn feedback_too_small_to_split_emits_toast_without_shifting_or_resizing_panes() {
+    use crate::terminal::control::tests::{attached, mirror_named};
+    use crate::theme_snapshot::ThemeGuard;
+    use gpui::{size, TestAppContext, VisualTestContext};
+    use runner_app::pane_layout::{PaneLayout, SplitOrientation, TabSet};
+    use runner_core::protocol::terminal::TerminalController;
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    store.update(&mut cx, |store, _| {
+        crate::app_store::seed_mixed_working_sessions(store);
+    });
+    let (host_mirror, mirror, tx, ack) = mirror_named("direct-agent", TerminalController::Desktop);
+    let layout = PaneLayout::single(Some("direct-agent"), &[]);
+    let row = store.read_with(&cx, |store, _| {
+        store
+            .client
+            .node_tab_upsert(runner_core::protocol::NodeTabUpsertInput {
+                id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+                parent_id: None,
+                name: "Narrow split test".into(),
+                layout: layout.serialize().unwrap(),
+            })
+            .unwrap()
+    });
+    store.update(&mut cx, |store, cx| {
+        store.replace_nodes(vec![row.clone()], cx);
+    });
+    let window = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "too-small-split".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.set_sidebar_collapsed(false, false, cx);
+        root.sidebar_visibility = SidebarVisibilityTransition::new(true);
+        root.route = AppRoute::Chat;
+        root.tabs = TabSet::from_rows(&[row]);
+        root.attached
+            .insert("direct-agent".into(), attached(mirror.clone(), cx, 80, 24));
+        root
+    });
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    // Narrow enough that pane width < 2 * MIN_SPLIT_PANE_WIDTH (480px) so Row split is refused.
+    // Apply the settled PTY dimensions back into the mirror just as a real daemon would.
+    visual.simulate_resize(size(px(620.), px(640.)));
+    visual.run_until_parked();
+    let settled = window
+        .read_with(&visual, |root, cx| {
+            root.attached["direct-agent"]
+                .terminal_interaction
+                .read(cx)
+                .pane_size
+        })
+        .unwrap()
+        .expect("narrow terminal must have measured pane_size");
+    assert!(settled.cols > 0 && settled.rows > 0);
+    tx.send(runner_core::protocol::terminal::TerminalFrame::Resized {
+        seq: 1,
+        cols: settled.cols,
+        rows: settled.rows,
+        cell_width: settled.cell_width,
+        cell_height: settled.cell_height,
+        controller: TerminalController::Desktop,
+    })
+    .unwrap();
+    ack.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    visual.run_until_parked();
+    assert_eq!(mirror.size(), (settled.cols, settled.rows));
+
+    let pane_before = visual
+        .debug_bounds("PANE_ISLAND:p1")
+        .expect("chat pane island must render");
+    assert!(pane_before.size.width < px(480.));
+    host_mirror.sizes.lock().unwrap().clear();
+
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.split_pane("p1", SplitOrientation::Row, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    visual.run_until_parked();
+
+    let pane_after = visual
+        .debug_bounds("PANE_ISLAND:p1")
+        .expect("chat pane island must remain mounted");
+    assert_eq!(
+        pane_after, pane_before,
+        "Too small to split must never shift or resize the pane island"
+    );
+    assert!(
+        host_mirror.sizes.lock().unwrap().is_empty(),
+        "Too small to split must never send a PTY resize: {:?}",
+        host_mirror.sizes.lock().unwrap()
+    );
+    assert!(visual.debug_bounds("CHAT_ERROR_BANNER").is_none());
+    let toast = visual
+        .debug_bounds("GLOBAL_TOAST")
+        .expect("Too small to split must emit a bottom-right toast");
+    let viewport = visual.update(|window, _| window.viewport_size());
+    assert!((viewport.width - toast.right() - px(20.)).abs() <= px(1.5));
+    assert!((viewport.height - toast.bottom() - px(20.)).abs() <= px(1.5));
+    window
+        .read_with(&visual, |root, _| {
+            let active = root.toasts.active().expect("error toast active");
+            assert_eq!(active.tone, ToastTone::Error);
+            assert_eq!(active.message, crate::i18n::text("ui.too_small_to_split"));
+        })
+        .unwrap();
+
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn feedback_banners_and_inline_alerts_theme_and_dismiss_across_variants_and_zooms() {
+    use crate::theme_snapshot::{assert_border, assert_fill_color, assert_text, ThemeGuard};
+    use gpui::{size, Modifiers, TestAppContext, VisualTestContext};
+    use runner_app::pane_layout::PaneLayout;
+    use runner_app::ui::Tone;
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    store.update(&mut cx, |store, cx| {
+        crate::app_store::seed_mixed_working_sessions(store);
+        let conn = store.test_core.db.get().unwrap();
+        let layout = PaneLayout::single(Some("direct-agent"), &["direct-agent".into()]);
+        runner_daemon::repo::node::create_tab(&conn, None, "", 0, &layout.serialize().unwrap())
+            .unwrap();
+        store.replace_nodes(runner_daemon::repo::node::list(&conn).unwrap(), cx);
+    });
+    let events = store.read_with(&cx, |store, _| store.test_core.events.clone());
+    let host = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "banner-theme-parity".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.apply_tab_rows(cx);
+        assert!(root.tabs.activate_session("direct-agent"));
+        root.route = AppRoute::Chat;
+        root.sync_active_chat_detail(cx);
+        root
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1080.), px(760.)));
+    visual.run_until_parked();
+
+    let themes = [
+        (
+            theme::ThemeIntent::Dark,
+            theme::DarkTheme::Runner,
+            theme::LightTheme::RunnerLight,
+            theme::ThemeVariant::Carbon,
+        ),
+        (
+            theme::ThemeIntent::Light,
+            theme::DarkTheme::Runner,
+            theme::LightTheme::RunnerLight,
+            theme::ThemeVariant::RunnerLight,
+        ),
+        (
+            theme::ThemeIntent::Dark,
+            theme::DarkTheme::CatppuccinMocha,
+            theme::LightTheme::CatppuccinLatte,
+            theme::ThemeVariant::CatppuccinMocha,
+        ),
+        (
+            theme::ThemeIntent::Light,
+            theme::DarkTheme::CatppuccinMocha,
+            theme::LightTheme::CatppuccinLatte,
+            theme::ThemeVariant::CatppuccinLatte,
+        ),
+    ];
+
+    // Check dismissible chat_warning WorkspaceBanner and non-dismissible DAEMON_CRASH_BANNER
+    // across all four representative dark/light themes and 0.8x / 1.0x / 1.5x zoom.
+    for (intent, dark, light, variant) in themes {
+        store.update(&mut visual, |store, cx| {
+            store.settings.app_theme = intent;
+            store.settings.dark_app_theme = dark;
+            store.settings.light_app_theme = light;
+            cx.notify();
+        });
+        for zoom in [0.8_f32, 1.0, 1.5] {
+            host.update(&mut visual, |root, window, cx| {
+                root.set_zoom(zoom, window, cx);
+                root.chat_warning = Some(
+                    "Claude Code resumed without its saved hook environment; status updates may lag until the next turn."
+                        .into(),
+                );
+                cx.notify();
+            })
+            .unwrap();
+            visual.run_until_parked();
+
+            assert_eq!(theme::active_variant(), variant);
+            let warning_banner = visual.debug_bounds("WORKSPACE_BANNER").unwrap();
+            let pane = visual.debug_bounds("PANE_ISLAND:p1").unwrap();
+            assert!(warning_banner.bottom() < pane.top());
+            assert!(visual.debug_bounds("WORKSPACE_BANNER_DISMISS").is_some());
+            assert_fill_color(
+                &mut visual,
+                "WORKSPACE_BANNER",
+                Some(Tone::Warning.surface_bg()),
+            );
+            assert_border(
+                &mut visual,
+                "WORKSPACE_BANNER",
+                Tone::Warning.surface_border(),
+            );
+            assert_text(&mut visual, "WORKSPACE_BANNER_DISMISS_ICON", theme::faint());
+        }
+    }
+
+    // Clicking the × button on chat_warning clears it.
+    let dismiss = visual.debug_bounds("WORKSPACE_BANNER_DISMISS").unwrap();
+    visual.simulate_click(dismiss.center(), Modifiers::default());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("WORKSPACE_BANNER").is_none());
+
+    // Trigger daemon crash banner: must use Danger tint tokens and omit dismiss ×.
+    events.emit(
+        "daemon/disconnected",
+        &serde_json::json!({"restart_limit": true}),
+    );
+    visual.run_until_parked();
+    for (intent, dark, light, variant) in themes {
+        store.update(&mut visual, |store, cx| {
+            store.settings.app_theme = intent;
+            store.settings.dark_app_theme = dark;
+            store.settings.light_app_theme = light;
+            cx.notify();
+        });
+        visual.run_until_parked();
+        assert_eq!(theme::active_variant(), variant);
+        assert!(visual.debug_bounds("DAEMON_CRASH_BANNER").is_some());
+        assert!(visual.debug_bounds("DAEMON_OPEN_LOG").is_some());
+        assert!(visual.debug_bounds("DAEMON_TRY_AGAIN").is_some());
+        assert!(visual.debug_bounds("WORKSPACE_BANNER_DISMISS").is_none());
+        assert_fill_color(
+            &mut visual,
+            "DAEMON_CRASH_BANNER",
+            Some(Tone::Danger.surface_bg()),
+        );
+        assert_border(
+            &mut visual,
+            "DAEMON_CRASH_BANNER",
+            Tone::Danger.surface_border(),
+        );
+    }
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
 }

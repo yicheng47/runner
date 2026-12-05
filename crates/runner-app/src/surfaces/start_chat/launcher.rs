@@ -2083,7 +2083,10 @@ impl Render for ChatLauncher {
                     .children(new_worktree_form)
                     .children(sample_prompt)
                     .children(self.error.as_ref().map(|error| {
-                        runner_app::ui::notice_banner(error.clone(), runner_app::ui::Tone::Danger)
+                        runner_app::ui::InlineAlert::new(
+                            runner_app::ui::Tone::Danger,
+                            error.clone(),
+                        )
                     }))
                     .when(!hide_card, |column| column.child(card))
                     .children(
@@ -2593,15 +2596,20 @@ impl ChatLauncher {
     fn finish_shell_launch(
         &mut self,
         remote: bool,
-        result: &Result<crate::surfaces::front_page::actions::Completion, String>,
+        outcome: &Result<Option<String>, String>,
+        suppress_inline_error: bool,
         cx: &mut Context<Self>,
     ) {
-        if !remote || result.is_err() {
+        if !remote || outcome.is_err() {
             self.pending = None;
         }
-        self.error = result.as_ref().err().cloned();
-        if let Ok(done) = result {
-            self.launched_session = done.session.clone();
+        self.error = if suppress_inline_error {
+            None
+        } else {
+            outcome.as_ref().err().cloned()
+        };
+        if let Ok(session) = outcome {
+            self.launched_session = session.clone();
         }
         cx.notify();
     }
@@ -3239,14 +3247,36 @@ impl NativeRoot {
                     cx.defer_in(window, |root, window, cx| {
                         root.drain_ready_launches(window, cx)
                     });
-                    launcher.update(cx, |launcher, cx| {
-                        launcher.finish_shell_launch(remote, &result, cx);
-                    });
+                    let launcher_visible = remote
+                        && (root.update_launcher_visible(&launcher, cx)
+                            || launcher.read(cx).pane.as_ref().is_some_and(|pane| {
+                                root.front_page_is_chat()
+                                    && root.front_page_layout().is_some_and(|layout| {
+                                        layout.id == pane.tab_id
+                                            && layout.root.leaves().iter().any(|leaf| {
+                                                leaf.id == pane.pane_id && leaf.session_id.is_none()
+                                            })
+                                            && root
+                                                .panes
+                                                .maximized_leaf(layout)
+                                                .is_none_or(|leaf| leaf.id == pane.pane_id)
+                                    })
+                            }));
+                    let mut action = action;
+                    action.suppress_non_retry_error_toast = launcher_visible;
+                    let launch_outcome: Result<Option<String>, String> = result
+                        .as_ref()
+                        .map(|done| done.session.clone())
+                        .map_err(Clone::clone);
                     let reveal_remote = remote
                         && result.is_ok()
                         && action.client.valid()
                         && root.front_page_client(cx).target == action.client.target;
-                    let result = WorkspaceAction::complete(root, action, result, |done| done, cx);
+                    let (result, toast_took_error) =
+                        WorkspaceAction::complete_shell(root, action, result, cx);
+                    launcher.update(cx, |launcher, cx| {
+                        launcher.finish_shell_launch(remote, &launch_outcome, toast_took_error, cx);
+                    });
                     if reveal_remote {
                         root.reveal_started_scope(&scope, cx);
                     }
@@ -3476,6 +3506,41 @@ impl NativeRoot {
             launcher,
             LaunchRequest {
                 key: Some(key),
+                pane,
+                scope,
+                cwd,
+                worktree: None,
+                initial_prompt: None,
+            },
+            false,
+            window,
+            cx,
+        );
+    }
+    pub(crate) fn test_start_launcher_terminal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let launcher = if self.launcher_page_visible() {
+            self.render_launcher(None, true, window, cx)
+        } else {
+            let layout = self.front_page_layout().unwrap();
+            let pane = PaneKey::new(&layout.id, &layout.focused_pane_id);
+            self.render_launcher(Some(pane), layout.root.leaves().len() == 1, window, cx)
+        };
+        let (scope, cwd) = launcher.update(cx, |launcher, cx| {
+            launcher.pending = Some(Choice::Terminal);
+            (
+                launcher.project.scope(),
+                normalized_value(launcher.cwd.read(cx).text()),
+            )
+        });
+        let pane = launcher.read(cx).pane.clone();
+        self.launch_from_launcher(
+            launcher,
+            LaunchRequest {
+                key: None,
                 pane,
                 scope,
                 cwd,

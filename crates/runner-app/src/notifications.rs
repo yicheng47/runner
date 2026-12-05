@@ -571,15 +571,13 @@ impl NotificationController {
                 });
             if let Some(window) = window {
                 let _ = window.update(cx, |root, _, cx| {
-                    root.show_toast(
+                    root.show_remote_pairing_toast(
                         crate::i18n::messagef(
                             "remote.paired_body",
                             &[("name", pairing.name.clone())],
                         ),
-                        crate::toast::ToastTone::Success,
                         cx,
                     );
-                    root.toasts.remote_pairing();
                 });
             }
         }
@@ -1142,7 +1140,7 @@ pub(crate) fn open(tag: &str, cx: &mut App) {
                             Ok(()) => {
                                 root.open_chat_session(&id, window, cx);
                             }
-                            Err(error) => root.chat_error = Some(error.to_string().into()),
+                            Err(error) => root.show_chat_error(error.to_string(), cx),
                         }
                     }
                 }

@@ -1240,18 +1240,11 @@ fn chat_lifecycle_entry_points_dispatch_once_for_local_and_remote_targets() {
             );
             window
                 .read_with(&cx, |root, _| {
-                    let error = if remote {
-                        root.remote_client
-                            .workspace()
-                            .unwrap()
-                            .action_error
-                            .as_deref()
-                            .map(str::to_owned)
-                    } else {
-                        root.chat_error
-                            .as_ref()
-                            .map(|error| error.resolve().to_string())
-                    };
+                    let error = root
+                        .toasts
+                        .active()
+                        .filter(|toast| toast.tone == crate::toast::ToastTone::Error)
+                        .map(|toast| toast.message.clone());
                     assert_eq!(
                         error.as_deref(),
                         Some("entry dispatch failure"),
@@ -1409,28 +1402,36 @@ fn remote_actions_publish_pending_and_clear_errors_before_held_requests_complete
         let window = remote_test::add_window(&mut cx, &store, temp.path(), "pending-action");
         window.update(&mut cx, remote_test::choose_host).unwrap();
         cx.run_until_parked();
+        let key = if operation == "stop" {
+            "session:s"
+        } else {
+            "archive-sessions"
+        };
         window
             .update(&mut cx, |root, _, cx| {
-                root.remote_client.workspace_mut().unwrap().action_error = Some("old error".into());
-                cx.notify();
+                root.show_remote_action_error(
+                    "host".into(),
+                    key.into(),
+                    "old error".into(),
+                    None,
+                    cx,
+                );
             })
             .unwrap();
         cx.run_until_parked();
         let entity = window.root(&mut cx).unwrap();
         let (observed, notifications) = mpsc::channel();
         let pending_trace = trace.clone();
-        let key = if operation == "stop" {
-            "session:s"
-        } else {
-            "archive-sessions"
-        };
         let _subscription = cx.update(|cx| {
             cx.observe(&entity, move |root, cx| {
                 let root = root.read(cx);
                 let remote = root.remote_client.workspace().unwrap();
                 let _ = observed.send((
                     remote.actions_pending.contains(key),
-                    remote.action_error.clone(),
+                    root.toasts
+                        .active()
+                        .filter(|toast| toast.tone == crate::toast::ToastTone::Error)
+                        .map(|toast| toast.message.clone()),
                     root.session_lifecycle_disabled("s", cx),
                     pending_trace.completed.load(Ordering::SeqCst),
                 ));
@@ -1473,6 +1474,162 @@ fn remote_actions_publish_pending_and_clear_errors_before_held_requests_complete
         );
         assert!(trace.completed.load(Ordering::SeqCst));
     }
+}
+
+#[test]
+fn unrelated_late_remote_action_success_preserves_newer_hovered_toast() {
+    use crate::surfaces::front_page::actions::{Completion, WorkspaceAction};
+    use crate::surfaces::remote_client::tests as remote_test;
+    use gpui::{px, size, Modifiers, VisualTestContext};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = gpui::TestAppContext::single();
+    let (store, fake, _) = remote_test::fixture(&mut cx, temp.path());
+    remote_test::enable_front_page(&fake);
+    let window = remote_test::add_window(&mut cx, &store, temp.path(), "late-success-isolation");
+    window.update(&mut cx, remote_test::choose_host).unwrap();
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(size(px(1280.), px(800.)));
+    visual.run_until_parked();
+
+    // 1. Prepare an in-flight remote `stop` (`session:s`) action.
+    let in_flight = window
+        .update(&mut visual, |root, _, cx| {
+            WorkspaceAction::prepare(root, "session:s".into(), &["stop"], cx)
+                .expect("remote stop action should prepare")
+        })
+        .unwrap();
+
+    // While `stop` is in flight, a newer dropped-input toast arrives and the user hovers it.
+    fake.emit(
+        "session/input-error",
+        serde_json::json!({
+            "session_id": runner_core::remote::terminal_address("host", "s"),
+            "message": "Paste was discarded"
+        }),
+    );
+    visual.run_until_parked();
+    let toast_bounds = visual
+        .debug_bounds("GLOBAL_TOAST")
+        .expect("dropped-input toast must appear");
+    visual.simulate_mouse_move(toast_bounds.center(), None, Modifiers::default());
+    visual.run_until_parked();
+
+    // Complete the unrelated `stop` request with Ok: it must NOT dismiss the hovered input error.
+    window
+        .update(&mut visual, |root, _, cx| {
+            WorkspaceAction::complete(root, in_flight, Ok(Completion::default()), |done| done, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("GLOBAL_TOAST").is_some(),
+        "unrelated late remote action success must preserve newer hovered input-error toast"
+    );
+    window
+        .read_with(&visual, |root, _| {
+            assert_eq!(
+                root.toasts.active().map(|toast| toast.message.as_str()),
+                Some("Paste was discarded")
+            );
+            assert!(root.toasts.is_hovered());
+        })
+        .unwrap();
+
+    // 2. An unrelated late `session:s` completion must also preserve a newer hovered Retry toast
+    //    owned by a different remote action (`layout:remote-tab`).
+    let in_flight_stop = window
+        .update(&mut visual, |root, _, cx| {
+            WorkspaceAction::prepare(root, "session:s".into(), &["stop"], cx)
+                .expect("second remote stop action should prepare")
+        })
+        .unwrap();
+    fake.queue_result(
+        "layout",
+        Err(runner_core::protocol::ClientError::msg("Placement refused")),
+    );
+    window
+        .update(&mut visual, |root, _, cx| {
+            let draft = root.front_page_layout().unwrap().clone();
+            root.remote_start_shell(draft, None, (80, 24), cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let toast_bounds = visual
+        .debug_bounds("GLOBAL_TOAST")
+        .expect("shell placement failure toast must appear");
+    assert!(visual.debug_bounds("TOAST_ACTION").is_some());
+    visual.simulate_mouse_move(toast_bounds.center(), None, Modifiers::default());
+    visual.run_until_parked();
+
+    window
+        .update(&mut visual, |root, _, cx| {
+            WorkspaceAction::complete(
+                root,
+                in_flight_stop,
+                Ok(Completion::default()),
+                |done| done,
+                cx,
+            );
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("TOAST_ACTION").is_some(),
+        "unrelated late remote action success must preserve newer hovered Retry toast"
+    );
+    window
+        .read_with(&visual, |root, _| {
+            assert!(root.toasts.is_hovered());
+        })
+        .unwrap();
+
+    // 3. An unrelated failing remote action (`stop` -> Err("Stop refused")) while the window still
+    //    has a staged shell placement must NOT inherit the shell placement's Retry action.
+    let failing_stop = window
+        .update(&mut visual, |root, _, cx| {
+            WorkspaceAction::prepare(root, "session:s".into(), &["stop"], cx)
+                .expect("third remote stop action should prepare")
+        })
+        .unwrap();
+    window
+        .update(&mut visual, |root, _, cx| {
+            WorkspaceAction::complete(
+                root,
+                failing_stop,
+                Err::<Completion, _>("Stop refused".into()),
+                |done| done,
+                cx,
+            );
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("GLOBAL_TOAST").is_some());
+    assert!(
+        visual.debug_bounds("TOAST_ACTION").is_none(),
+        "an unrelated failed remote action must not attach another operation's shell Retry"
+    );
+    window
+        .read_with(&visual, |root, _| {
+            let toast = root.toasts.active().expect("Stop refused toast active");
+            assert_eq!(toast.tone, crate::toast::ToastTone::Error);
+            assert_eq!(toast.message, "Stop refused");
+            assert!(toast.action.is_none());
+            assert_eq!(
+                toast.owner,
+                Some(crate::toast::ToastOwner::RemoteAction {
+                    computer_id: "host".into(),
+                    action_key: "session:s".into(),
+                })
+            );
+        })
+        .unwrap();
+
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
 }
 
 struct HeldLauncherStart {

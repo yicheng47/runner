@@ -216,10 +216,10 @@ impl MissionWorkspace {
                         this.refresh_store(StoreRefreshKind::All, cx);
                     }
                     Err(error) => {
-                        this.error = Some(action_failure(
-                            crate::i18n::message("action.update_pin"),
-                            error,
-                        ));
+                        this.report_error(
+                            action_failure(crate::i18n::message("action.update_pin"), error),
+                            cx,
+                        );
                     }
                 }
                 cx.notify();
@@ -653,20 +653,22 @@ impl MissionWorkspace {
                             slot_session_id: Some(target.clone()),
                             prompt,
                         });
-                        this.error = None;
                     } else if !is_concurrent_resume_error(&error) {
-                        this.error = Some(action_failure(
-                            match action {
-                                SessionControlKind::Stop => {
-                                    crate::i18n::message("action.stop_slot")
-                                }
-                                SessionControlKind::Restart => {
-                                    crate::i18n::message("action.restart_slot")
-                                }
-                                _ => crate::i18n::message("action.resume_slot"),
-                            },
-                            error,
-                        ));
+                        this.report_error(
+                            action_failure(
+                                match action {
+                                    SessionControlKind::Stop => {
+                                        crate::i18n::message("action.stop_slot")
+                                    }
+                                    SessionControlKind::Restart => {
+                                        crate::i18n::message("action.restart_slot")
+                                    }
+                                    _ => crate::i18n::message("action.resume_slot"),
+                                },
+                                error,
+                            ),
+                            cx,
+                        );
                     }
                 }
                 this.refresh_open_mission(window, cx);
@@ -781,10 +783,10 @@ impl MissionWorkspace {
                         this.refresh_store(StoreRefreshKind::All, cx);
                     }
                     Err(error) => {
-                        this.error = Some(action_failure(
-                            crate::i18n::message("action.stop_mission"),
-                            error,
-                        ));
+                        this.report_error(
+                            action_failure(crate::i18n::message("action.stop_mission"), error),
+                            cx,
+                        );
                     }
                 }
                 this.focus_active_mission_terminal(window, cx);
@@ -965,20 +967,21 @@ impl MissionWorkspace {
                                     slot_session_id: None,
                                     prompt,
                                 });
-                                this.error = None;
                             } else {
-                                this.error = Some(action_failure(
-                                    crate::i18n::message("action.resume_mission"),
-                                    error,
-                                ));
+                                this.report_error(
+                                    action_failure(
+                                        crate::i18n::message("action.resume_mission"),
+                                        error,
+                                    ),
+                                    cx,
+                                );
                             }
                         } else {
-                            this.error = None;
                             this.restore_fallback = None;
                         }
                         this.sync_mission_copy_entities(cx);
                         if let Err(error) = this.ensure_mission_terminals_attached(window, cx) {
-                            this.error = Some(error.to_string().into());
+                            this.report_error(error.to_string(), cx);
                         }
                         if restore_in_main {
                             this.refresh_open_mission(window, cx);
@@ -991,12 +994,14 @@ impl MissionWorkspace {
                                 slot_session_id: None,
                                 prompt,
                             });
-                            this.error = None;
                         } else {
-                            this.error = Some(action_failure(
-                                crate::i18n::message("action.resume_mission"),
-                                error,
-                            ));
+                            this.report_error(
+                                action_failure(
+                                    crate::i18n::message("action.resume_mission"),
+                                    error,
+                                ),
+                                cx,
+                            );
                         }
                     }
                 }
@@ -1068,10 +1073,10 @@ impl MissionWorkspace {
                     }
                     Err(error) => {
                         this.archiving = false;
-                        this.error = Some(action_failure(
-                            crate::i18n::message("action.archive_mission"),
-                            error,
-                        ));
+                        this.report_error(
+                            action_failure(crate::i18n::message("action.archive_mission"), error),
+                            cx,
+                        );
                         cx.notify();
                     }
                 }

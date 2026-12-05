@@ -818,9 +818,34 @@ pub fn window_close_hover_ink() -> Hsla {
     color(0xffffff)
 }
 
+pub const SURFACE_BG_TINT: f32 = 0.085;
+pub const SURFACE_BORDER_TINT: f32 = 0.30;
+
 pub fn with_alpha(mut color: Hsla, alpha: f32) -> Hsla {
     color.a = alpha;
     color
+}
+
+pub fn surface_tint(base: Hsla, tone: Hsla, alpha: f32) -> Hsla {
+    let base: gpui::Rgba = base.into();
+    let tone: gpui::Rgba = tone.into();
+    let alpha = alpha.clamp(0., 1.);
+    let inv = 1. - alpha;
+    gpui::Rgba {
+        r: base.r * inv + tone.r * alpha,
+        g: base.g * inv + tone.g * alpha,
+        b: base.b * inv + tone.b * alpha,
+        a: 1.,
+    }
+    .into()
+}
+
+pub fn surface_bg(tone: Hsla) -> Hsla {
+    surface_tint(panel(), tone, SURFACE_BG_TINT)
+}
+
+pub fn surface_border(tone: Hsla) -> Hsla {
+    surface_tint(panel(), tone, SURFACE_BORDER_TINT)
 }
 
 #[cfg(any(test, debug_assertions))]
@@ -1228,5 +1253,110 @@ mod tests {
         assert_eq!(CATPPUCCIN_MOCHA.sidebar_selected, 0x3b3d52);
         assert_eq!(RUNNER_LIGHT.panel, 0xf8f8fa);
         assert_eq!(CATPPUCCIN_LATTE.sidebar_selected_border, 0xc8ccda);
+    }
+
+    #[test]
+    fn surface_tint_derives_signed_off_dark_and_light_feedback_tokens_across_all_themes() {
+        fn to_hex(color: Hsla) -> u32 {
+            let rgba: gpui::Rgba = color.into();
+            let r = (rgba.r * 255.).round().clamp(0., 255.) as u32;
+            let g = (rgba.g * 255.).round().clamp(0., 255.) as u32;
+            let b = (rgba.b * 255.).round().clamp(0., 255.) as u32;
+            (r << 16) | (g << 8) | b
+        }
+        fn luminance(hex: u32) -> f64 {
+            let channel = |shift: u32| {
+                let s = f64::from((hex >> shift) & 0xff) / 255.0;
+                if s <= 0.04045 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+        }
+        fn contrast(a: u32, b: u32) -> f64 {
+            let (la, lb) = (luminance(a), luminance(b));
+            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        }
+
+        fn assert_hex_close(actual: Hsla, expected: u32, max_channel_diff: u32, label: &str) {
+            let actual_hex = to_hex(actual);
+            for (shift, ch) in [(16, "r"), (8, "g"), (0, "b")] {
+                let a = (actual_hex >> shift) & 0xff;
+                let e = (expected >> shift) & 0xff;
+                assert!(
+                    a.abs_diff(e) <= max_channel_diff,
+                    "{label} channel {ch}: actual #{actual_hex:06x} vs expected #{expected:06x}"
+                );
+            }
+        }
+
+        let _scope = testing::scope();
+
+        set_active_variant(ThemeVariant::Carbon);
+        assert_hex_close(surface_bg(danger()), 0x302229, 1, "carbon danger bg");
+        assert_hex_close(
+            surface_border(danger()),
+            0x612c39,
+            1,
+            "carbon danger border",
+        );
+        assert_hex_close(surface_bg(warning()), 0x302a23, 1, "carbon warn bg");
+        assert_hex_close(surface_border(warning()), 0x614a22, 1, "carbon warn border");
+        assert_hex_close(surface_bg(info()), 0x1f2f36, 1, "carbon info bg");
+        assert_hex_close(surface_border(info()), 0x265a65, 1, "carbon info border");
+
+        set_active_variant(ThemeVariant::RunnerLight);
+        assert_hex_close(surface_bg(danger()), 0xf5e8ec, 1, "light danger bg");
+        assert_hex_close(surface_border(danger()), 0xeebfc9, 1, "light danger border");
+        assert_hex_close(surface_bg(warning()), 0xf3ede5, 1, "light warn bg");
+        assert_hex_close(surface_border(warning()), 0xe8d3b3, 1, "light warn border");
+        assert_hex_close(surface_bg(info()), 0xe4eff4, 1, "light info bg");
+        assert_hex_close(surface_border(info()), 0xb1d8e5, 1, "light info border");
+
+        for variant in ThemeVariant::ALL {
+            set_active_variant(variant);
+            let palette = colors_for(variant);
+            for tone in [danger(), warning(), info(), accent()] {
+                let bg_color = surface_bg(tone);
+                let border_color = surface_border(tone);
+                assert_eq!(bg_color.a, 1., "{variant:?}");
+                assert_eq!(border_color.a, 1., "{variant:?}");
+                let bg_hex = to_hex(bg_color);
+                let border_hex = to_hex(border_color);
+                assert_ne!(bg_hex, border_hex, "{variant:?}");
+                let panel_contrast = contrast(palette.fg, palette.panel);
+                let bg_contrast = contrast(palette.fg, bg_hex);
+                let min_contrast = match variant {
+                    ThemeVariant::Carbon | ThemeVariant::RunnerLight => 10.0,
+                    ThemeVariant::CatppuccinMocha | ThemeVariant::CatppuccinLatte => 4.5,
+                    _ => (panel_contrast * 0.85).min(4.5),
+                };
+                assert!(
+                    bg_contrast >= min_contrast,
+                    "{variant:?}: fg contrast over surface_bg was {bg_contrast:.2} (min {min_contrast:.2}, panel {panel_contrast:.2})",
+                );
+            }
+        }
+
+        let pair = [
+            (ThemeVariant::Carbon, ThemeVariant::RunnerLight),
+            (ThemeVariant::CatppuccinMocha, ThemeVariant::CatppuccinLatte),
+        ];
+        for (dark, light) in pair {
+            set_active_variant(dark);
+            let dark_bg = to_hex(surface_bg(danger()));
+            let dark_border = to_hex(surface_border(danger()));
+            set_active_variant(light);
+            let light_bg = to_hex(surface_bg(danger()));
+            let light_border = to_hex(surface_border(danger()));
+            assert_ne!(dark_bg, light_bg, "{dark:?} vs {light:?}");
+            assert_ne!(dark_border, light_border, "{dark:?} vs {light:?}");
+            assert!(
+                luminance(light_bg) > luminance(dark_bg),
+                "{light:?} surface_bg must be lighter than {dark:?}"
+            );
+        }
     }
 }

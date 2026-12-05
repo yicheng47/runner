@@ -664,7 +664,11 @@ impl NativeRoot {
         });
         match error_target {
             ArchiveErrorTarget::App => self.error = error.map(Into::into),
-            ArchiveErrorTarget::Chat => self.chat_error = error.map(Into::into),
+            ArchiveErrorTarget::Chat => {
+                if let Some(error) = error {
+                    self.show_chat_error(error, cx);
+                }
+            }
         }
         if refresh_ok {
             for pending in pane_closes {
@@ -693,7 +697,7 @@ impl NativeRoot {
             .map_err(anyhow::Error::from)
             .and_then(|()| self.reload_tabs(cx));
         if let Err(error) = result {
-            self.chat_error = Some(error.to_string().into());
+            self.show_chat_error(error.to_string(), cx);
         }
         cx.notify();
     }

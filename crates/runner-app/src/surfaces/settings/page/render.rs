@@ -227,11 +227,8 @@ impl NativeRoot {
             )
             .child(
                 runner_app::ui::work_card::work_card(false)
-                    .children(self.render_daemon_banner(cx).map(|banner| {
-                        div()
-                            .flex_none()
-                            .pt(rems(SETTINGS_DRAG_INSET / 16.))
-                            .child(banner)
+                    .children(self.render_daemon_banner(cx).and_then(|banner| {
+                        runner_app::ui::inset_banner_stack(vec![banner], SETTINGS_DRAG_INSET)
                     }))
                     .map(|card| {
                         if let Some(sidebar_layout) = sidebar_layout {

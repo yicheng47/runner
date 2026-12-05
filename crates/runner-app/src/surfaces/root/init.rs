@@ -345,7 +345,7 @@ impl NativeRoot {
             project_delete_busy: false,
             project_delete_keep_members: false,
             chat_lifecycle: surfaces::chat::ChatLifecycleState::default(),
-            chat_error: None,
+            last_chat_attach_error: None,
             chat_restore_fallback: None,
             daemon_retrying: false,
             chat_warning: None,
@@ -415,6 +415,7 @@ impl NativeRoot {
                 .unwrap_or_else(|| window_state::snapshot(window, None)),
             window_state_save_generation: 0,
             toasts: ToastHost::default(),
+            toast_timer: None,
             role_surfaces,
             crew_surfaces,
             mission_workspace,
@@ -442,7 +443,7 @@ impl NativeRoot {
                         .map(|layout| (layout.id.clone(), layout.all_session_ids()));
                     if next_tab != prev_tab {
                         if let Err(error) = this.ensure_active_tab_attached(window, cx) {
-                            this.chat_error = Some(error.to_string().into());
+                            this.show_chat_error(error.to_string(), cx);
                         }
                         this.ensure_active_chat_detail(cx);
                         cx.notify();

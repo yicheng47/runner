@@ -4537,7 +4537,7 @@ fn remote_control_covers_the_mission_below_tabs_then_returns_to_pane_cards() {
         .debug_bounds("REMOTE_CONTROL_OVERLAY_take-back-mission")
         .unwrap();
     let header = visual.debug_bounds("MISSION_HEADER").unwrap();
-    let notice = visual.debug_bounds("NOTICE_BANNER").unwrap();
+    let notice = visual.debug_bounds("WORKSPACE_BANNER").unwrap();
     let tabs = visual.debug_bounds("MISSION_TABS").unwrap();
     assert!(notice.top() >= header.bottom());
     assert!(tabs.top() >= notice.bottom());
@@ -4855,7 +4855,6 @@ fn mission_lifecycle_entry_points_dispatch_once_for_both_targets() {
                 workspace.archiving = false;
                 workspace.slot_actions.clear();
                 workspace.transitions.clear();
-                workspace.error = None;
                 if command == "rename" {
                     let input =
                         cx.new(|cx| TextField::new(cx.focus_handle(), "New title", "", false));
@@ -4871,6 +4870,11 @@ fn mission_lifecycle_entry_points_dispatch_once_for_both_targets() {
                     });
                 }
             });
+            window
+                .update(&mut cx, |root, _, cx| {
+                    root.dismiss_toast(cx);
+                })
+                .unwrap();
             trace.calls.lock().unwrap().clear();
             trace.armed.store(true, Ordering::SeqCst);
             visual.update(|window, cx| {
@@ -4901,25 +4905,29 @@ fn mission_lifecycle_entry_points_dispatch_once_for_both_targets() {
                 })
                 .count();
             assert_eq!(count, 1, "{remote}/{command}: {calls:?}");
-            workspace.read_with(&cx, |workspace, _| {
-                let error = if command == "rename" {
+            let error = if command == "rename" {
+                workspace.read_with(&cx, |workspace, _| {
                     workspace
                         .rename_modal
                         .as_ref()
                         .and_then(|modal| modal.error.clone())
-                } else {
-                    workspace
-                        .error
-                        .as_ref()
-                        .map(|error| error.resolve().to_string())
-                };
-                assert!(
-                    error
-                        .as_deref()
-                        .is_some_and(|error| error.contains("mission entry failure")),
-                    "{remote}/{command}: {error:?}"
-                );
-            });
+                })
+            } else {
+                window
+                    .read_with(&cx, |root, _| {
+                        root.toasts
+                            .active()
+                            .filter(|toast| toast.tone == crate::toast::ToastTone::Error)
+                            .map(|toast| toast.message.clone())
+                    })
+                    .unwrap()
+            };
+            assert!(
+                error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("mission entry failure")),
+                "{remote}/{command}: {error:?}"
+            );
         }
     }
 }

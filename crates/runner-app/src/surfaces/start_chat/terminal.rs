@@ -156,7 +156,6 @@ impl NativeRoot {
 
             match result {
                 Ok(session_id) => {
-                    this.chat_error = None;
                     this.mark_active_tab_viewed(window, cx);
                     this.sync_active_chat_detail(cx);
                     this.begin_chat_transition(
@@ -173,7 +172,7 @@ impl NativeRoot {
                     }
                     this.refresh_sessions(cx);
                     let _ = this.reload_tabs(cx);
-                    this.chat_error = Some(error.to_string().into());
+                    this.show_chat_error(error.to_string(), cx);
                 }
             }
             cx.notify();
@@ -230,7 +229,6 @@ impl NativeRoot {
             .and_then(|_| self.ensure_active_tab_attached(window, cx));
         match result {
             Ok(()) => {
-                self.chat_error = None;
                 if self.tabs.active().is_some_and(PaneLayout::drawer_open) {
                     if let Some(session_id) = self
                         .tabs
@@ -244,7 +242,7 @@ impl NativeRoot {
                     self.focus_active_terminal(window, cx);
                 }
             }
-            Err(error) => self.chat_error = Some(error.to_string().into()),
+            Err(error) => self.show_chat_error(error.to_string(), cx),
         }
         cx.notify();
     }
@@ -324,7 +322,6 @@ impl NativeRoot {
 
             match result {
                 Ok(session_id) => {
-                    this.chat_error = None;
                     this.mark_active_tab_viewed(window, cx);
                     this.sync_active_chat_detail(cx);
                     this.begin_chat_transition(
@@ -342,7 +339,7 @@ impl NativeRoot {
                     let _ = this.front_page_client(cx).layout(&original, None);
                     this.refresh_sessions(cx);
                     let _ = this.reload_tabs(cx);
-                    this.chat_error = Some(error.to_string().into());
+                    this.show_chat_error(error.to_string(), cx);
                 }
             }
             cx.notify();

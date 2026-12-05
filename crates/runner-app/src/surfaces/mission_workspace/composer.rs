@@ -392,10 +392,13 @@ impl MissionWorkspace {
             match runner_core::addressing::resolve(&post.text, post.to.as_slice(), &handles) {
                 Ok(resolved) => resolved,
                 Err(error) => {
-                    self.error = Some(action_failure(
-                        crate::i18n::message("action.send_message"),
-                        error.to_string(),
-                    ));
+                    self.report_error(
+                        action_failure(
+                            crate::i18n::message("action.send_message"),
+                            error.to_string(),
+                        ),
+                        cx,
+                    );
                     cx.notify();
                     return;
                 }
@@ -455,10 +458,10 @@ impl MissionWorkspace {
                             .update(cx, |input, input_cx| input.reset("", input_cx));
                     }
                     Err(error) => {
-                        this.error = Some(action_failure(
-                            crate::i18n::message("action.send_message"),
-                            error,
-                        ));
+                        this.report_error(
+                            action_failure(crate::i18n::message("action.send_message"), error),
+                            cx,
+                        );
                     }
                 }
                 this.composer_input

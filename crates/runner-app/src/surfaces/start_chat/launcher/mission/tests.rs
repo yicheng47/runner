@@ -514,7 +514,10 @@ fn failed_and_canceled_starts_keep_the_destination_collapsed() {
                 if kind == "cancel" {
                     assert_eq!(root.route, AppRoute::CrewEditor("crew".into()));
                 } else if kind == "chat" {
-                    assert!(root.chat_error.is_some());
+                    assert!(root
+                        .toasts
+                        .active()
+                        .is_some_and(|toast| toast.tone == crate::toast::ToastTone::Error));
                 } else {
                     assert!(active_launcher(root, cx).read(cx).error.is_some());
                 }

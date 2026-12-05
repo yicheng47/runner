@@ -519,6 +519,7 @@ impl NativeRoot {
         let close = root.clone();
         let cancel = root.clone();
         let submit = root.clone();
+        let dismiss_error = root.clone();
         let dismiss = root;
         let mut handle_field = Field::new(
             "add-role-handle",
@@ -549,8 +550,25 @@ impl NativeRoot {
         let content = div().debug_selector(|| "ADD_ROLE_FORM".into()).flex().flex_col().gap_5()
             .on_key_down(cx.listener(Self::on_start_chat_key_down))
             .children(modal.error.as_ref().map(|error| {
-                runner_app::ui::notice_banner(error.resolve(), runner_app::ui::Tone::Danger)
-                    .when(cfg!(test), |el| el.debug_selector(|| "ADD_ROLE_ERROR".into()))
+                let mut alert = runner_app::ui::InlineAlert::new(
+                    runner_app::ui::Tone::Danger,
+                    error.resolve(),
+                );
+                if !form.catalog_failed {
+                    let dismiss_error = dismiss_error.clone();
+                    alert = alert.on_dismiss("add-role-error-dismiss", move |_, cx| {
+                        dismiss_error.update(cx, |this, cx| {
+                            if let Some(modal) = this.start_chat_modal.as_mut() {
+                                modal.error = None;
+                                cx.notify();
+                            }
+                        });
+                    });
+                }
+                if cfg!(test) {
+                    alert = alert.debug_selector("ADD_ROLE_ERROR");
+                }
+                alert
             }))
             .child(self.render_role_fields(modal, layout, cx))
             .child(handle_field)

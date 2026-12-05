@@ -287,7 +287,7 @@ impl NativeRoot {
                 .and_then(|_| self.ensure_active_tab_attached(window, cx))
             {
                 Err(error) => {
-                    self.chat_error = Some(error.to_string().into());
+                    self.show_chat_error(error.to_string(), cx);
                 }
                 _ => {
                     self.focus_drawer_terminal(session_id, window, cx);

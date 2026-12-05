@@ -572,10 +572,10 @@ impl MissionWorkspace {
         }
         if key != "rename" {
             if let Err(error) = result {
-                self.error = Some(action_failure(
-                    crate::i18n::message("mission.update_action"),
-                    error,
-                ));
+                self.report_error(
+                    action_failure(crate::i18n::message("mission.update_action"), error),
+                    cx,
+                );
             }
         }
 
@@ -1130,9 +1130,9 @@ impl MissionPresentation {
     pub(super) fn shell_pending(&self) -> bool {
         self.remote().is_some_and(|remote| remote.shell_pending)
     }
-    pub(super) fn shell_retry_available(&self) -> bool {
+    pub(super) fn staged_shell_id(&self) -> Option<String> {
         self.remote()
-            .is_some_and(|remote| remote.shell_started.lock().unwrap().is_some())
+            .and_then(|remote| remote.shell_started.lock().unwrap().clone())
     }
 }
 impl RemoteMission {

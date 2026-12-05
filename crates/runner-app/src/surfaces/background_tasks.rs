@@ -178,7 +178,7 @@ impl NativeRoot {
                             root.agent_tasks
                                 .remote_tasks
                                 .remove(&(target.clone(), runtime));
-                            root.chat_error = Some(error.message.into());
+                            root.show_chat_error(error.message, cx);
                             root.launchers.notify_all(cx);
                             cx.notify();
                         });
