@@ -14,6 +14,7 @@ const PING_INTERVAL: Duration = Duration::from_secs(5);
 const PING_TIMEOUT: Duration = Duration::from_secs(10);
 const LATENCY_SAMPLES: usize = 3;
 const ROUTE_TIMEOUT: Duration = Duration::from_secs(15);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 pub(super) const WRITER_CAPACITY: usize = 8;
 const ECHO_SAMPLES: usize = 5;
 
@@ -271,6 +272,12 @@ pub(super) struct Handle {
     input: mpsc::UnboundedSender<Input>,
     budget: Arc<tokio::sync::Semaphore>,
     events: crate::events::EventChannel,
+    #[cfg(test)]
+    writer_full_tx: watch::Sender<bool>,
+    #[cfg(test)]
+    refreshes_handled_tx: watch::Sender<u32>,
+    #[cfg(test)]
+    pongs_handled_tx: watch::Sender<u32>,
 }
 impl Handle {
     pub(super) fn parked_rx(&self) -> watch::Receiver<u64> {
@@ -677,6 +684,12 @@ pub(super) fn spawn(
         input,
         budget: Arc::new(tokio::sync::Semaphore::new(c::MAX_MESSAGE_SIZE)),
         events: client.0.events.clone(),
+        #[cfg(test)]
+        writer_full_tx: watch::channel(false).0,
+        #[cfg(test)]
+        refreshes_handled_tx: watch::channel(0).0,
+        #[cfg(test)]
+        pongs_handled_tx: watch::channel(0).0,
     };
     let task = handle.clone();
     tokio::spawn(async move {
@@ -1241,6 +1254,135 @@ impl Drop for Session {
         }
     }
 }
+#[derive(Default)]
+struct Probe {
+    deadline: Option<Instant>,
+    ping_pending: bool,
+}
+impl Probe {
+    fn on_refresh(
+        &mut self,
+        now: Instant,
+        last_received: Instant,
+    ) -> std::result::Result<(), RouteError> {
+        if now >= self.deadline(last_received) {
+            return Err(RouteError::transport("Remote route timed out"));
+        }
+        let candidate = now + PROBE_TIMEOUT;
+        self.deadline = Some(self.deadline.map_or(candidate, |at| at.min(candidate)));
+        self.ping_pending = true;
+        Ok(())
+    }
+    fn clear_deadline(&mut self) {
+        self.deadline = None;
+    }
+    fn take_ping(&mut self) -> bool {
+        std::mem::take(&mut self.ping_pending)
+    }
+    fn deadline(&self, last_received: Instant) -> Instant {
+        let idle = last_received + ROUTE_TIMEOUT;
+        self.deadline.map_or(idle, |probe| probe.min(idle))
+    }
+}
+
+fn sanitize_computer_id(computer: &str) -> &str {
+    if !computer.is_empty()
+        && computer.bytes().all(|b| b.is_ascii_digit())
+        && computer.parse::<u64>().is_ok()
+    {
+        computer
+    } else {
+        "[redacted]"
+    }
+}
+
+fn sanitize_log_text(value: &str) -> String {
+    let redacted = remote::redact(value);
+    let mut out = String::with_capacity(redacted.len());
+    let mut after_bearer = false;
+    let mut first = true;
+    for word in redacted.split_whitespace() {
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        let lower = word.to_ascii_lowercase();
+        if after_bearer {
+            out.push_str("[redacted]");
+            after_bearer = false;
+        } else if lower.contains("://")
+            || word.contains('?')
+            || word.contains('/')
+            || word.contains('=')
+        {
+            out.push_str("[redacted]");
+        } else {
+            out.push_str(word);
+            after_bearer = matches!(lower.as_str(), "bearer" | "bearer:");
+        }
+    }
+    out
+}
+
+fn format_connect_failure_log(computer: &str, error: &str, fatal: bool) -> String {
+    let computer = sanitize_computer_id(computer);
+    let error = sanitize_log_text(error);
+    if fatal {
+        format!("remote route {computer}: connect failed (fatal): {error}")
+    } else {
+        format!("remote route {computer}: connect failed: {error}")
+    }
+}
+
+fn format_drop_log(computer: &str, error: &RouteError) -> String {
+    let computer = sanitize_computer_id(computer);
+    let error_text = sanitize_log_text(&error.message);
+    let kind = if error.transport {
+        "transport"
+    } else {
+        "protocol"
+    };
+    format!("remote route {computer}: dropped ({kind}): {error_text}")
+}
+
+fn format_reconnect_log(computer: &str, error: &str, attempt: u32, delay: Duration) -> String {
+    let computer = sanitize_computer_id(computer);
+    let error = sanitize_log_text(error);
+    format!(
+        "remote route {computer}: reconnecting in {} ms (attempt {attempt}): {error}",
+        delay.as_millis()
+    )
+}
+
+fn format_recovered_log(computer: &str, attempts: u32) -> String {
+    let computer = sanitize_computer_id(computer);
+    format!("remote route {computer}: reconnected (attempts={attempts})")
+}
+
+fn close_outcome_label(outcome: Option<liveness::CloseOutcome>) -> &'static str {
+    match outcome {
+        Some(liveness::CloseOutcome::Sent) => "close_sent",
+        Some(liveness::CloseOutcome::AlreadyClosed) => "already_closed",
+        Some(liveness::CloseOutcome::TimedOut) => "close_timed_out",
+        None => "no_socket",
+    }
+}
+
+fn format_sleep_suspended_log(
+    computer: &str,
+    sleep_gen: u64,
+    outcome: Option<liveness::CloseOutcome>,
+) -> String {
+    let computer = sanitize_computer_id(computer);
+    let close = close_outcome_label(outcome);
+    format!("remote route {computer}: suspended for system sleep (gen={sleep_gen}, {close})")
+}
+
+fn format_wake_recovered_log(computer: &str) -> String {
+    let computer = sanitize_computer_id(computer);
+    format!("remote route {computer}: reconnected after wake")
+}
+
 async fn wait_for_refresh(network: &mut watch::Receiver<u64>) {
     if network.changed().await.is_err() {
         std::future::pending::<()>().await;
@@ -1406,6 +1548,8 @@ async fn run(
     let mut retry_after_until: Option<(chrono::DateTime<chrono::Utc>, Duration)> = None;
     let mut pending_wake_commands = VecDeque::<QueuedCommand>::new();
     let mut attempt = 0u32;
+    let mut reconnect_attempts = 0u32;
+    let mut resumed_from_sleep = false;
     let mut last_use = Instant::now();
     'outer: loop {
         let _ = network.borrow_and_update();
@@ -1437,6 +1581,12 @@ async fn run(
                 handle.clear_writer(Some(snap.last_sleep_gen));
                 drop(init);
             }
+            log::info!(
+                "{}",
+                format_sleep_suspended_log(&computer.id, snap.last_sleep_gen, close_outcome)
+            );
+            reconnect_attempts = 0;
+            resumed_from_sleep = true;
             applied_sleep_gen = snap.last_sleep_gen;
             if snap.sleeping {
                 handle.mark_parked_with_outcome(snap.generation, close_outcome);
@@ -1483,6 +1633,8 @@ async fn run(
                         break 'outer;
                     }
                     attempt = 0;
+                    reconnect_attempts = 0;
+                    resumed_from_sleep = true;
                     let _ = network.borrow_and_update();
                     exited_park = true;
                     break;
@@ -1685,6 +1837,16 @@ async fn run(
                 ConnectOutcome::Connected(conn) => *conn,
                 ConnectOutcome::Cancelled => break,
                 ConnectOutcome::Power(snap, close_outcome) => {
+                    log::info!(
+                        "{}",
+                        format_sleep_suspended_log(
+                            &computer.id,
+                            snap.last_sleep_gen,
+                            close_outcome
+                        )
+                    );
+                    reconnect_attempts = 0;
+                    resumed_from_sleep = true;
                     *handle.failure.lock().unwrap() = Some(SLEEPING_ERROR.into());
                     drain_commands_with_error(
                         &mut pending_wake_commands,
@@ -1716,6 +1878,10 @@ async fn run(
                     continue;
                 }
                 ConnectOutcome::Failed(error) => {
+                    log::warn!(
+                        "{}",
+                        format_connect_failure_log(&computer.id, &error.message, error.fatal)
+                    );
                     *handle.failure.lock().unwrap() = Some(error.message.clone());
                     drain_commands_with_error(
                         &mut pending_wake_commands,
@@ -1751,6 +1917,11 @@ async fn run(
                     }
                     let delay = error.after.unwrap_or_else(|| reconnect_delay(attempt));
                     attempt = attempt.saturating_add(1);
+                    reconnect_attempts = reconnect_attempts.saturating_add(1);
+                    log::info!(
+                        "{}",
+                        format_reconnect_log(&computer.id, &error.message, attempt, delay)
+                    );
                     let sleep = tokio::time::sleep(delay);
                     tokio::pin!(sleep);
                     loop {
@@ -1781,6 +1952,10 @@ async fn run(
                             }
                             _ = wait_for_refresh(&mut network), if error.after.is_none() => {
                                 attempt = 0;
+                                log::info!(
+                                    "remote route {}: network refresh waking reconnect backoff",
+                                    sanitize_computer_id(&computer.id)
+                                );
                                 break;
                             }
                         }
@@ -1804,6 +1979,12 @@ async fn run(
             &wake_released_rx,
         ) {
             let close_outcome = writer.close(CloseCode::Away, deadline).await;
+            log::info!(
+                "{}",
+                format_sleep_suspended_log(&computer.id, sleep_gen, Some(close_outcome))
+            );
+            reconnect_attempts = 0;
+            resumed_from_sleep = true;
             handle.clear_writer(Some(sleep_gen));
             drop((writer, incoming));
             let snap = *power_rx.borrow_and_update();
@@ -1840,6 +2021,7 @@ async fn run(
         retry_after_until = None;
         let answers_ping = welcome.features.iter().any(|feature| feature == "ping");
         *handle.features.lock().unwrap() = welcome.features;
+        let _ = network.borrow_and_update();
         handle.generation.fetch_add(1, Ordering::AcqRel);
         handle.ready.store(true, Ordering::Release);
         client.0.events.emit(
@@ -1861,11 +2043,23 @@ async fn run(
             echo: Echo::default(),
             ping_ms: None,
         };
-        if terminals.reattach(&mut session, &handle).is_err() {
+        if let Err(error) = terminals.reattach(&mut session, &handle) {
+            log::warn!(
+                "{}",
+                format_drop_log(&computer.id, &RouteError::protocol(error))
+            );
             drop(tx);
             handle.clear_writer(None);
             drop((session, incoming));
             break;
+        }
+        if reconnect_attempts > 0 {
+            log::info!("{}", format_recovered_log(&computer.id, reconnect_attempts));
+            reconnect_attempts = 0;
+            resumed_from_sleep = false;
+        } else if resumed_from_sleep {
+            log::info!("{}", format_wake_recovered_log(&computer.id));
+            resumed_from_sleep = false;
         }
         if !followers.is_empty() {
             let id = handle.next.fetch_add(1, Ordering::Relaxed);
@@ -1874,6 +2068,7 @@ async fn run(
         let connected_at = Instant::now();
         let mut clipboards = Clipboards::default();
         let mut last_received = Instant::now();
+        let mut probe = Probe::default();
         let mut relay_ping = Instant::now();
         let mut next_log = Instant::now() + Duration::from_secs(60);
         let outcome: SessionOutcome = async {
@@ -1907,6 +2102,16 @@ async fn run(
                 let writer_full = loop {
                     match tx.try_reserve() {
                         Ok(permit) => {
+                            if writer_close.sleep_gen() > applied_sleep_gen {
+                                return SessionOutcome::Power(*power_rx.borrow_and_update());
+                            }
+                            if probe.take_ping() {
+                                permit.send(Frame {
+                                    message: Message::Ping(Vec::new().into()),
+                                    input: None,
+                                });
+                                continue;
+                            }
                             if let Err(err) = session.viewport(&handle, &mut terminals, &commands) {
                                 return SessionOutcome::Lost(err.into());
                             }
@@ -1933,7 +2138,17 @@ async fn run(
                         }
                     }
                 };
+                #[cfg(test)]
+                handle.writer_full_tx.send_if_modified(|full| {
+                    if *full == writer_full {
+                        false
+                    } else {
+                        *full = writer_full;
+                        true
+                    }
+                });
                 let deadline = session.deadline();
+                let liveness_deadline = probe.deadline(last_received);
                 tokio::select! {
                     _ = handle.cancel.cancelled() => return SessionOutcome::Lost(RouteError::protocol("Remote channel closed")),
                     _ = wait_for_power_change(&mut power_rx), if !defer_power => {
@@ -1952,7 +2167,34 @@ async fn run(
                         handle.cancel.cancel();
                         return SessionOutcome::IdleExit;
                     }
-                    _ = tokio::time::sleep_until(last_received + ROUTE_TIMEOUT) => return SessionOutcome::Lost(RouteError::transport("Remote route timed out")),
+                    _ = tokio::time::sleep_until(liveness_deadline) => {
+                        let snap = *power_rx.borrow_and_update();
+                        if writer_close.sleep_gen() > applied_sleep_gen
+                            || snap.sleeping
+                            || snap.last_sleep_gen > applied_sleep_gen
+                        {
+                            return SessionOutcome::Power(snap);
+                        }
+                        return SessionOutcome::Lost(RouteError::transport("Remote route timed out"));
+                    }
+                    _ = wait_for_refresh(&mut network) => {
+                        let snap = *power_rx.borrow_and_update();
+                        if writer_close.sleep_gen() > applied_sleep_gen
+                            || (!defer_power
+                                && (snap.sleeping || snap.last_sleep_gen > applied_sleep_gen))
+                        {
+                            return SessionOutcome::Power(snap);
+                        }
+                        if let Err(err) = probe.on_refresh(Instant::now(), last_received) {
+                            return SessionOutcome::Lost(err);
+                        }
+                        #[cfg(test)]
+                        handle.refreshes_handled_tx.send_modify(|n| *n = n.saturating_add(1));
+                        log::info!(
+                            "remote route {}: probing after network refresh",
+                            sanitize_computer_id(&computer.id)
+                        );
+                    }
                     Some((target, sent)) = session.writer.sent.recv() => session.echo.input(&target, sent),
                     result = &mut session.writer.task => {
                         match result {
@@ -2005,13 +2247,23 @@ async fn run(
                                 return SessionOutcome::Lost(RouteError::transport("Remote route closed"));
                             }
                         };
-                        if let Err(err) = session.viewport(&handle, &mut terminals, &commands) {
-                            return SessionOutcome::Lost(err.into());
+                        if writer_close.sleep_gen() > applied_sleep_gen {
+                            return SessionOutcome::Power(*power_rx.borrow_and_update());
                         }
-                        match session.frame() {
-                            Ok(Some(frame)) => permit.send(frame),
-                            Ok(None) => {}
-                            Err(err) => return SessionOutcome::Lost(err.into()),
+                        if probe.take_ping() {
+                            permit.send(Frame {
+                                message: Message::Ping(Vec::new().into()),
+                                input: None,
+                            });
+                        } else {
+                            if let Err(err) = session.viewport(&handle, &mut terminals, &commands) {
+                                return SessionOutcome::Lost(err.into());
+                            }
+                            match session.frame() {
+                                Ok(Some(frame)) => permit.send(frame),
+                                Ok(None) => {}
+                                Err(err) => return SessionOutcome::Lost(err.into()),
+                            }
                         }
                     }
                     _ = tokio::time::sleep_until(deadline) => session.expire(&mut terminals, Instant::now()),
@@ -2114,7 +2366,6 @@ async fn run(
                         if input.generation == handle.generation() { let _ = session.input(input, &handle); }
                     }
                     message = incoming.next() => {
-                        last_received = Instant::now();
                         let power_interrupted = || {
                             let snap = *power_rx.borrow();
                             writer_close.sleep_gen() > applied_sleep_gen
@@ -2123,18 +2374,31 @@ async fn run(
                         };
                         let bytes = match message {
                             Some(Ok(Message::Binary(bytes))) => {
+                                last_received = Instant::now();
+                                probe.clear_deadline();
                                 if let Some(reason) = rejection(&bytes) {
                                     return SessionOutcome::Lost(RouteError::protocol(format!("Remote channel: {reason}.")));
                                 }
                                 bytes
-                            },
+                            }
                             Some(Ok(Message::Close(frame))) => {
                                 if power_interrupted() {
                                     return SessionOutcome::Power(*power_rx.borrow_and_update());
                                 }
                                 return SessionOutcome::Lost(close_error(frame.map(|f| f.code.into()).unwrap_or(1006)));
                             }
-                            Some(Ok(_)) => continue,
+                            Some(Ok(Message::Pong(_))) => {
+                                last_received = Instant::now();
+                                probe.clear_deadline();
+                                #[cfg(test)]
+                                handle.pongs_handled_tx.send_modify(|n| *n = n.saturating_add(1));
+                                continue;
+                            }
+                            Some(Ok(_)) => {
+                                last_received = Instant::now();
+                                probe.clear_deadline();
+                                continue;
+                            }
                             _ => {
                                 if power_interrupted() {
                                     return SessionOutcome::Power(*power_rx.borrow_and_update());
@@ -2203,6 +2467,16 @@ async fn run(
                     .close(CloseCode::Away, snap.close_deadline())
                     .await;
                 handle.clear_writer(Some(snap.last_sleep_gen));
+                log::info!(
+                    "{}",
+                    format_sleep_suspended_log(
+                        &computer.id,
+                        snap.last_sleep_gen,
+                        Some(close_outcome)
+                    )
+                );
+                reconnect_attempts = 0;
+                resumed_from_sleep = true;
                 *handle.failure.lock().unwrap() = Some(SLEEPING_ERROR.into());
                 for (_, pending) in session.pending.drain() {
                     let _ = pending
@@ -2259,6 +2533,9 @@ async fn run(
             }
             SessionOutcome::Lost(error) => {
                 terminals.disconnected(&error.message);
+                if !handle.cancel.is_cancelled() {
+                    log::warn!("{}", format_drop_log(&computer.id, &error));
+                }
                 if error.transport {
                     if let Some(generation) = http_generation {
                         client.0.http.invalidate_generation(generation);
@@ -2298,6 +2575,11 @@ async fn run(
                 }
                 let delay = reconnect_delay(attempt);
                 attempt = attempt.saturating_add(1);
+                reconnect_attempts = reconnect_attempts.saturating_add(1);
+                log::info!(
+                    "{}",
+                    format_reconnect_log(&computer.id, &error.message, attempt, delay)
+                );
                 let sleep = tokio::time::sleep(delay);
                 tokio::pin!(sleep);
                 loop {
@@ -2323,6 +2605,10 @@ async fn run(
                         _ = &mut sleep => break,
                         _ = wait_for_refresh(&mut network) => {
                             attempt = 0;
+                            log::info!(
+                                "remote route {}: network refresh waking reconnect backoff",
+                                sanitize_computer_id(&computer.id)
+                            );
                             break;
                         }
                     }
@@ -2388,6 +2674,9 @@ mod tests {
             input,
             budget: Arc::new(tokio::sync::Semaphore::new(c::MAX_MESSAGE_SIZE)),
             events: Default::default(),
+            writer_full_tx: watch::channel(false).0,
+            refreshes_handled_tx: watch::channel(0).0,
+            pongs_handled_tx: watch::channel(0).0,
         };
         (
             Session {
@@ -2891,5 +3180,1319 @@ mod tests {
             assert!(error.message.contains(&code.to_string()));
             assert!(!error.message.contains("private-body-canary"));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_state_arms_clamps_clears_and_never_extends_earlier_deadline() {
+        let start = Instant::now();
+        let mut probe = Probe::default();
+        assert_eq!(probe.deadline(start), start + ROUTE_TIMEOUT);
+        assert!(!probe.take_ping());
+
+        probe
+            .on_refresh(start + Duration::from_secs(1), start)
+            .unwrap();
+        assert_eq!(probe.deadline(start), start + Duration::from_secs(4));
+        assert!(probe.take_ping());
+        assert!(!probe.take_ping());
+
+        // A second refresh before the first probe expires queues another ping without extending the deadline.
+        probe
+            .on_refresh(start + Duration::from_secs(2), start)
+            .unwrap();
+        assert_eq!(probe.deadline(start), start + Duration::from_secs(4));
+
+        // Inbound traffic clears the deadline immediately while preserving an unsent ping until a writer permit takes it.
+        probe.clear_deadline();
+        assert_eq!(probe.deadline(start), start + ROUTE_TIMEOUT);
+        assert!(probe.take_ping());
+        assert!(!probe.take_ping());
+
+        // Re-arming and hitting an expired deadline fails immediately with a transport timeout.
+        probe
+            .on_refresh(start + Duration::from_secs(2), start)
+            .unwrap();
+        let err = probe
+            .on_refresh(start + Duration::from_secs(5), start)
+            .unwrap_err();
+        assert!(err.transport);
+        assert_eq!(err.message, "Remote route timed out");
+
+        probe.clear_deadline();
+        assert!(probe.take_ping());
+
+        // A refresh near the idle route timeout cannot extend past ROUTE_TIMEOUT.
+        probe
+            .on_refresh(start + Duration::from_secs(14), start)
+            .unwrap();
+        assert_eq!(probe.deadline(start), start + ROUTE_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_refresh_stays_pending_when_watch_closes() {
+        let (tx, mut rx) = watch::channel(0u64);
+        drop(tx);
+        tokio::select! {
+            _ = wait_for_refresh(&mut rx) => panic!("closed watch must not wake or spin"),
+            _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+        }
+
+        let (tx, mut rx) = watch::channel(0u64);
+        tx.send_replace(1);
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(1), wait_for_refresh(&mut rx))
+            .await
+            .expect("pending update sent before drop must still be delivered once");
+        tokio::select! {
+            _ = wait_for_refresh(&mut rx) => panic!("closed watch must stay pending after final update"),
+            _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+        }
+    }
+
+    #[test]
+    fn route_lifecycle_logs_redact_secrets_urls_and_preserve_diagnostics() {
+        let rhc_canary = "rhc_secret_canary_0123456789_abcdef";
+        let bearer_canary = "top-secret-bearer-token";
+        let https_canary = "https://relay.invalid/relay/client?host=2&token=query-secret";
+        let wss_canary = "wss://relay.invalid/relay/host?auth=ws-secret";
+        let malformed_id = "2?token=private-id-canary";
+        let relative_target = "/relay/client?host=2&token=relative-secret";
+        let query_only = "?token=query-only-secret";
+
+        assert_eq!(sanitize_computer_id("2"), "2");
+        assert_eq!(
+            sanitize_computer_id("18446744073709551615"),
+            "18446744073709551615"
+        );
+        for bad_id in [malformed_id, "", "+2", "host-1", "999999999999999999999"] {
+            assert_eq!(sanitize_computer_id(bad_id), "[redacted]");
+        }
+
+        let connect_err = format_connect_failure_log(
+            malformed_id,
+            &format!(
+                "Bearer {bearer_canary} failed on {https_canary} {relative_target} {query_only} ({rhc_canary})\nnext"
+            ),
+            false,
+        );
+        assert!(connect_err.starts_with("remote route [redacted]: connect failed:"));
+        assert!(!connect_err.contains('\n'));
+        for canary in [
+            malformed_id,
+            "private-id-canary",
+            rhc_canary,
+            bearer_canary,
+            https_canary,
+            relative_target,
+            "relative-secret",
+            query_only,
+            "query-only-secret",
+            "query-secret",
+        ] {
+            assert!(!connect_err.contains(canary), "leaked canary: {canary}");
+        }
+
+        let fatal_err = format_connect_failure_log("2", "Remote channel: unknownDevice.", true);
+        assert_eq!(
+            fatal_err,
+            "remote route 2: connect failed (fatal): Remote channel: unknownDevice."
+        );
+
+        let drop_close = format_drop_log("2", &close_error(4409));
+        assert_eq!(
+            drop_close,
+            "remote route 2: dropped (protocol): Remote route closed: offline (4409)."
+        );
+
+        let drop_1006 = format_drop_log("2", &close_error(1006));
+        assert_eq!(
+            drop_1006,
+            "remote route 2: dropped (transport): Remote route closed: routeClosed (1006)."
+        );
+
+        let drop_timeout = format_drop_log("2", &RouteError::transport("Remote route timed out"));
+        assert_eq!(
+            drop_timeout,
+            "remote route 2: dropped (transport): Remote route timed out"
+        );
+
+        let drop_canary = format_drop_log(
+            malformed_id,
+            &RouteError::transport(format!(
+                "closed ({wss_canary}) {relative_target} {query_only} Bearer: {bearer_canary} {rhc_canary}"
+            )),
+        );
+        assert!(drop_canary.starts_with("remote route [redacted]: dropped (transport): "));
+        for canary in [
+            malformed_id,
+            "private-id-canary",
+            rhc_canary,
+            bearer_canary,
+            wss_canary,
+            "ws-secret",
+            relative_target,
+            "relative-secret",
+            query_only,
+            "query-only-secret",
+        ] {
+            assert!(!drop_canary.contains(canary), "leaked canary: {canary}");
+        }
+
+        let reconnect = format_reconnect_log(
+            malformed_id,
+            &format!(
+                "Remote route timed out ({https_canary}) {relative_target} {query_only} {rhc_canary}"
+            ),
+            3,
+            Duration::from_millis(1750),
+        );
+        assert!(
+            reconnect.starts_with("remote route [redacted]: reconnecting in 1750 ms (attempt 3): ")
+        );
+        assert!(reconnect.contains("Remote route timed out"));
+        assert!(reconnect.contains("[redacted]"));
+        for canary in [
+            malformed_id,
+            "private-id-canary",
+            rhc_canary,
+            https_canary,
+            "query-secret",
+            relative_target,
+            "relative-secret",
+            query_only,
+            "query-only-secret",
+        ] {
+            assert!(!reconnect.contains(canary), "leaked canary: {canary}");
+        }
+
+        let recovered = format_recovered_log("2", 2);
+        assert_eq!(recovered, "remote route 2: reconnected (attempts=2)");
+        let recovered_bad_id = format_recovered_log(malformed_id, 2);
+        assert_eq!(
+            recovered_bad_id,
+            "remote route [redacted]: reconnected (attempts=2)"
+        );
+
+        let sleep_sent = format_sleep_suspended_log("2", 1, Some(liveness::CloseOutcome::Sent));
+        assert_eq!(
+            sleep_sent,
+            "remote route 2: suspended for system sleep (gen=1, close_sent)"
+        );
+        assert!(!sleep_sent.contains("dropped"));
+        assert_eq!(
+            format_sleep_suspended_log("2", 2, Some(liveness::CloseOutcome::AlreadyClosed)),
+            "remote route 2: suspended for system sleep (gen=2, already_closed)"
+        );
+        assert_eq!(
+            format_sleep_suspended_log("2", 3, Some(liveness::CloseOutcome::TimedOut)),
+            "remote route 2: suspended for system sleep (gen=3, close_timed_out)"
+        );
+        assert_eq!(
+            format_sleep_suspended_log(malformed_id, 4, None),
+            "remote route [redacted]: suspended for system sleep (gen=4, no_socket)"
+        );
+        assert_eq!(
+            format_wake_recovered_log("2"),
+            "remote route 2: reconnected after wake"
+        );
+        assert_eq!(
+            format_wake_recovered_log(malformed_id),
+            "remote route [redacted]: reconnected after wake"
+        );
+    }
+
+    struct RouteGate {
+        block_writes: AtomicBool,
+        writes_blocked: watch::Sender<u32>,
+        block_reads: AtomicBool,
+        reader: futures_util::task::AtomicWaker,
+        writer: futures_util::task::AtomicWaker,
+    }
+
+    impl Default for RouteGate {
+        fn default() -> Self {
+            Self {
+                block_writes: AtomicBool::new(false),
+                writes_blocked: watch::channel(0).0,
+                block_reads: AtomicBool::new(false),
+                reader: futures_util::task::AtomicWaker::new(),
+                writer: futures_util::task::AtomicWaker::new(),
+            }
+        }
+    }
+
+    async fn wait_at_least(rx: &mut watch::Receiver<u32>, target: u32, label: &str) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while *rx.borrow_and_update() < target {
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timed out waiting for {label} (reached {}, wanted {target})",
+                *rx.borrow()
+            )
+        });
+    }
+
+    async fn wait_bool(rx: &mut watch::Receiver<bool>, wanted: bool, label: &str) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while *rx.borrow_and_update() != wanted {
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {label} == {wanted}"));
+    }
+
+    struct GatedDuplex(tokio::io::DuplexStream, Arc<RouteGate>);
+
+    impl tokio::io::AsyncRead for GatedDuplex {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buffer: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.1.reader.register(cx.waker());
+            if self.1.block_reads.load(Ordering::Acquire) {
+                return std::task::Poll::Pending;
+            }
+            std::pin::Pin::new(&mut self.0).poll_read(cx, buffer)
+        }
+    }
+
+    impl tokio::io::AsyncWrite for GatedDuplex {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.1.writer.register(cx.waker());
+            if self.1.block_writes.load(Ordering::Acquire) {
+                self.1
+                    .writes_blocked
+                    .send_modify(|n| *n = n.saturating_add(1));
+                return std::task::Poll::Pending;
+            }
+            std::pin::Pin::new(&mut self.0).poll_write(cx, bytes)
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    struct ProbeService {
+        http: transport::HttpClient,
+        host_key: remote::HostKey,
+        client_public: Vec<u8>,
+        answers_ping: bool,
+        opens: std::sync::atomic::AtomicU32,
+        pings: watch::Sender<u32>,
+        binaries: watch::Sender<u32>,
+        close_codes: watch::Sender<Vec<u16>>,
+        binaries_before_first_ping: Arc<std::sync::Mutex<Option<u32>>>,
+        gate: Arc<RouteGate>,
+        open_gate: std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+        current_push: std::sync::Mutex<Option<mpsc::UnboundedSender<c::HostMessage>>>,
+        cancel: CancellationToken,
+    }
+
+    impl ProbeService {
+        fn push(&self, message: c::HostMessage) {
+            self.current_push
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("server connection must be open before pushing")
+                .send(message)
+                .unwrap();
+        }
+    }
+
+    impl Service for ProbeService {
+        fn list<'a>(&'a self, _: &'a Context) -> BoxFuture<'a, Result<Vec<Computer>>> {
+            let fp = remote::fingerprint(&self.host_key.public);
+            Box::pin(async move {
+                Ok(vec![Computer {
+                    id: "2".into(),
+                    name: "host".into(),
+                    fingerprint: fp,
+                    online: true,
+                    paired: true,
+                    ..Default::default()
+                }])
+            })
+        }
+
+        fn open<'a>(
+            &'a self,
+            _: &'a Context,
+            _: &'a str,
+        ) -> BoxFuture<'a, std::result::Result<(transport::Socket, Option<u64>), transport::Failure>>
+        {
+            Box::pin(async move {
+                let generation = self.http.generation();
+                let open_gate = self.open_gate.lock().unwrap().take();
+                if let Some((entered, release)) = open_gate {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                self.opens.fetch_add(1, Ordering::AcqRel);
+                let (client_io, server_io) = tokio::io::duplex(2 * 1024 * 1024);
+                let client_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                    Box::new(GatedDuplex(client_io, self.gate.clone()))
+                        as Box<dyn transport::Connection>,
+                    tokio_tungstenite::tungstenite::protocol::Role::Client,
+                    None,
+                )
+                .await;
+                let mut server_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                    Box::new(server_io) as Box<dyn transport::Connection>,
+                    tokio_tungstenite::tungstenite::protocol::Role::Server,
+                    None,
+                )
+                .await;
+                let host_private = self.host_key.private.clone();
+                let client_public = self.client_public.clone();
+                let answers_ping = self.answers_ping;
+                let pings = self.pings.clone();
+                let binaries = self.binaries.clone();
+                let close_codes = self.close_codes.clone();
+                let binaries_before_first_ping = self.binaries_before_first_ping.clone();
+                let cancel = self.cancel.clone();
+                let (conn_push_tx, mut conn_push_rx) = mpsc::unbounded_channel::<c::HostMessage>();
+                *self.current_push.lock().unwrap() = Some(conn_push_tx);
+                tokio::spawn(async move {
+                    let first = match server_ws.next().await {
+                        Some(Ok(Message::Binary(bytes))) => bytes,
+                        _ => return,
+                    };
+                    let host_keys = NoiseKeys {
+                        private: &host_private,
+                        fixed_ephemeral: None,
+                    };
+                    let (transport, accept, _) = match channel::connect(host_keys, &first, |pk| {
+                        pk == client_public.as_slice()
+                    }) {
+                        Ok(v) => v,
+                        Err(_) => return,
+                    };
+                    if server_ws
+                        .send(Message::Binary(accept.into()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let mut records = Records::new(transport);
+                    // Read companion Hello and send Welcome.
+                    loop {
+                        let Some(Ok(Message::Binary(bytes))) = server_ws.next().await else {
+                            return;
+                        };
+                        if let Ok(Some(msg_bytes)) = records.receive(&bytes) {
+                            let Ok(c::ClientMessage::Hello(_)) = serde_json::from_slice(&msg_bytes)
+                            else {
+                                return;
+                            };
+                            records.handled();
+                            let welcome = c::HostMessage::Welcome(c::Welcome {
+                                version: 1,
+                                name: "host".into(),
+                                runner_version: env!("CARGO_PKG_VERSION").into(),
+                                platform: "macos".into(),
+                                features: if answers_ping {
+                                    vec!["ping".into()]
+                                } else {
+                                    vec![]
+                                },
+                            });
+                            let encoded = serde_json::to_vec(&welcome).unwrap();
+                            records.queue(encoded).unwrap();
+                            while let Some(frame) = records.next_frame().unwrap() {
+                                if server_ws.send(Message::Binary(frame.into())).await.is_err() {
+                                    return;
+                                }
+                            }
+                            break;
+                        }
+                    }
+
+                    let mut binary_count = 0u32;
+                    loop {
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            Some(push) = conn_push_rx.recv() => {
+                                let encoded = serde_json::to_vec(&push).unwrap();
+                                records.queue(encoded).unwrap();
+                                while let Some(frame) = records.next_frame().unwrap() {
+                                    if server_ws.send(Message::Binary(frame.into())).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                            frame = server_ws.next() => {
+                                match frame {
+                                    Some(Ok(Message::Ping(_))) => {
+                                        let mut is_first = false;
+                                        pings.send_modify(|n| {
+                                            is_first = *n == 0;
+                                            *n = n.saturating_add(1);
+                                        });
+                                        if is_first {
+                                            *binaries_before_first_ping.lock().unwrap() = Some(binary_count);
+                                        }
+                                        let _ = server_ws.flush().await;
+                                    }
+                                    Some(Ok(Message::Pong(_))) => {}
+                                    Some(Ok(Message::Binary(bytes))) => {
+                                        binary_count += 1;
+                                        binaries.send_modify(|n| *n = n.saturating_add(1));
+                                        if let Ok(Some(msg_bytes)) = records.receive(&bytes) {
+                                            records.handled();
+                                            if let Ok(client_msg) = serde_json::from_slice::<c::ClientMessage>(&msg_bytes) {
+                                                let reply = match client_msg {
+                                                    c::ClientMessage::Ping(p) if answers_ping => {
+                                                        Some(c::HostMessage::Pong(c::Pong { id: p.id }))
+                                                    }
+                                                    c::ClientMessage::Overview(o) => {
+                                                        Some(c::HostMessage::Result(c::ResultMessage {
+                                                            id: o.id,
+                                                            result: serde_json::json!({"projects":[],"tabs":[],"missions":[],"sessions":{}}),
+                                                        }))
+                                                    }
+                                                    c::ClientMessage::Input(i) => {
+                                                        Some(c::HostMessage::Result(c::ResultMessage {
+                                                            id: i.id,
+                                                            result: serde_json::Value::Null,
+                                                        }))
+                                                    }
+                                                    _ => None,
+                                                };
+                                                if let Some(reply) = reply {
+                                                    let encoded = serde_json::to_vec(&reply).unwrap();
+                                                    let _ = records.queue(encoded);
+                                                }
+                                            }
+                                            while let Ok(Some(frame)) = records.next_frame() {
+                                                if server_ws.send(Message::Binary(frame.into())).await.is_err() {
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Some(Ok(Message::Close(frame))) => {
+                                        let code: u16 = frame.map(|f| f.code.into()).unwrap_or(1006);
+                                        close_codes.send_modify(|codes| codes.push(code));
+                                        break;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                        }
+                    }
+                });
+                Ok((client_ws, Some(generation)))
+            })
+        }
+    }
+
+    struct RouteHarness {
+        client: Client,
+        service: Arc<ProbeService>,
+        events: crate::events::EventChannel,
+        http: transport::HttpClient,
+        signal: Arc<liveness::Signal>,
+        wake_released_tx: watch::Sender<u64>,
+        cancel: CancellationToken,
+        _status_tx: watch::Sender<RemoteStatus>,
+        _root: tempfile::TempDir,
+    }
+
+    impl Drop for RouteHarness {
+        fn drop(&mut self) {
+            self.cancel.cancel();
+        }
+    }
+
+    impl RouteHarness {
+        async fn new(answers_ping: bool) -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let store: Arc<dyn SecretStore> =
+                Arc::new(crate::remote::store::MemoryStore::default());
+            let host_key = remote::HostKey::generate().unwrap();
+            let client_key = remote::HostKey::generate().unwrap();
+            let host_fp = remote::fingerprint(&host_key.public);
+
+            let saved = Saved {
+                version: 1,
+                origin: "https://relay.invalid".into(),
+                host_id: "1".into(),
+                relay_url: "wss://relay.invalid/relay/host".into(),
+                account: Default::default(),
+                host_name: "client".into(),
+                fingerprint: "local".into(),
+                activated: true,
+                claim_expires_at: chrono::Utc::now(),
+                paused: false,
+                stopped: None,
+            };
+            saved.save(root.path()).unwrap();
+            store
+                .put(
+                    &saved.origin,
+                    &serde_json::to_vec(&Secrets {
+                        v: 2,
+                        key: None,
+                        credential: Secret("rhc_test_credential".into()),
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+
+            let mut keys = ClientKeys::default();
+            keys.0.insert(
+                host_fp,
+                ClientKey {
+                    private: Secret(remote::encode_key(&client_key.private)),
+                    public: host_key.public.clone(),
+                    name: "host".into(),
+                    paired_at: chrono::Utc::now(),
+                },
+            );
+            keys.save(store.as_ref()).unwrap();
+
+            let (status_tx, status_rx) = watch::channel(RemoteStatus {
+                state: RemoteState::Connected {
+                    since: chrono::Utc::now(),
+                },
+                origin: saved.origin.clone(),
+                host_id: Some(saved.host_id.clone()),
+                ..Default::default()
+            });
+            let cancel = CancellationToken::new();
+            let events = crate::events::EventChannel::new();
+            let http = transport::HttpClient::new();
+            let signal = Arc::new(liveness::Signal::default());
+            let power_rx = signal.subscribe_power();
+            let (wake_released_tx, wake_released_rx) = watch::channel(0u64);
+            let client = Client::new(
+                root.path().into(),
+                store,
+                status_rx,
+                events.clone(),
+                cancel.clone(),
+                http.clone(),
+                power_rx,
+                wake_released_rx,
+                Clock::default(),
+            );
+            let service = Arc::new(ProbeService {
+                http: http.clone(),
+                host_key,
+                client_public: client_key.public.clone(),
+                answers_ping,
+                opens: std::sync::atomic::AtomicU32::new(0),
+                pings: watch::channel(0).0,
+                binaries: watch::channel(0).0,
+                close_codes: watch::channel(Vec::new()).0,
+                binaries_before_first_ping: Arc::new(std::sync::Mutex::new(None)),
+                gate: Arc::new(RouteGate::default()),
+                open_gate: std::sync::Mutex::new(None),
+                current_push: std::sync::Mutex::new(None),
+                cancel: cancel.clone(),
+            });
+            assert!(client.0.service.set(service.clone()).is_ok());
+            Self {
+                client,
+                service,
+                events,
+                http,
+                signal,
+                wake_released_tx,
+                cancel,
+                _status_tx: status_tx,
+                _root: root,
+            }
+        }
+
+        async fn wait_connection_state(
+            events: &mut tokio::sync::broadcast::Receiver<crate::events::AppEvent>,
+            wanted: &str,
+        ) -> serde_json::Value {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let event = events.recv().await.unwrap();
+                    if event.name == "remote/connection" && event.payload["state"] == wanted {
+                        return event.payload;
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for remote/connection state={wanted}"))
+        }
+
+        async fn wait_overview_canary(
+            events: &mut tokio::sync::broadcast::Receiver<crate::events::AppEvent>,
+            project_id: &str,
+        ) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let event = events.recv().await.unwrap();
+                    if event.name == "remote/overview"
+                        && event.payload["overview"]["projects"][0]["id"] == project_id
+                    {
+                        return;
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for remote/overview {project_id}"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pre_connect_refresh_does_not_self_probe_new_route() {
+        let harness = RouteHarness::new(true).await;
+        let mut events = harness.events.subscribe();
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *harness.service.open_gate.lock().unwrap() = Some((entered.clone(), release.clone()));
+
+        let follow_client = harness.client.clone();
+        let follow = tokio::spawn(async move { follow_client.follow("2".into(), 1, true).await });
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("connect open gate must be reached");
+
+        // Fire a refresh while connect is still in flight; once connected, the route must ignore it.
+        harness.http.refresh();
+        release.notify_one();
+        follow.await.unwrap().unwrap();
+        RouteHarness::wait_connection_state(&mut events, "connected").await;
+
+        let route = harness.client.route("2").await.unwrap();
+        let generation = route.generation();
+        harness
+            .service
+            .gate
+            .block_reads
+            .store(true, Ordering::Release);
+        tokio::time::advance(Duration::from_secs(4)).await;
+        harness
+            .service
+            .gate
+            .block_reads
+            .store(false, Ordering::Release);
+        harness.service.gate.reader.wake();
+
+        // A same-generation request past 3s positively acknowledges that no self-probe tore down the route.
+        harness.client.overview("2".into()).await.unwrap();
+        assert_eq!(route.generation(), generation);
+        assert_eq!(*route.refreshes_handled_tx.borrow(), 0);
+        assert_eq!(*harness.service.pings.borrow(), 0);
+        assert_eq!(harness.service.opens.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refresh_probes_and_preserves_healthy_route_on_pong_and_binary_frame() {
+        for answers_ping in [true, false] {
+            let harness = RouteHarness::new(answers_ping).await;
+            let mut events = harness.events.subscribe();
+            let mut pings_rx = harness.service.pings.subscribe();
+            let mut writes_blocked_rx = harness.service.gate.writes_blocked.subscribe();
+            harness.client.follow("2".into(), 1, true).await.unwrap();
+            RouteHarness::wait_connection_state(&mut events, "connected").await;
+            harness.client.overview("2".into()).await.unwrap();
+            let route = harness.client.route("2").await.unwrap();
+            let generation = route.generation();
+            let mut refreshes_rx = route.refreshes_handled_tx.subscribe();
+            let mut pongs_rx = route.pongs_handled_tx.subscribe();
+            if !answers_ping {
+                // Settle the initial t=0 relay_ping and its Pong so the next Ping/Pong is unambiguously from refresh.
+                wait_at_least(&mut pings_rx, 1, "initial relay_ping").await;
+                wait_at_least(&mut pongs_rx, 1, "initial relay_pong").await;
+            }
+
+            // 1. Refresh sends an immediate WebSocket Ping; inbound Pong clears the 3s probe deadline.
+            let refreshes_before = *refreshes_rx.borrow_and_update();
+            let pings_before = *pings_rx.borrow_and_update();
+            let pongs_before = *pongs_rx.borrow_and_update();
+            harness.http.refresh();
+            wait_at_least(&mut refreshes_rx, refreshes_before + 1, "refresh handled").await;
+            wait_at_least(&mut pings_rx, pings_before + 1, "probe ping").await;
+            wait_at_least(&mut pongs_rx, pongs_before + 1, "inbound pong handled").await;
+
+            harness
+                .service
+                .gate
+                .block_reads
+                .store(true, Ordering::Release);
+            tokio::time::advance(Duration::from_secs(4)).await;
+            harness
+                .service
+                .gate
+                .block_reads
+                .store(false, Ordering::Release);
+            harness.service.gate.reader.wake();
+            harness.client.overview("2".into()).await.unwrap();
+            assert!(
+                route.ready.load(Ordering::Acquire),
+                "healthy route (answers_ping={answers_ping}) must survive refresh once Pong arrives"
+            );
+            assert_eq!(route.generation(), generation);
+            assert_eq!(harness.service.opens.load(Ordering::Acquire), 1);
+
+            // 2. Refresh while client writes are blocked (so no Ping reaches the server and no Pong
+            //    returns): a valid inbound Binary frame still clears the 3s probe deadline.
+            let blocked_before = *writes_blocked_rx.borrow_and_update();
+            let refreshes_before = *refreshes_rx.borrow_and_update();
+            harness
+                .service
+                .gate
+                .block_writes
+                .store(true, Ordering::Release);
+            harness.http.refresh();
+            wait_at_least(&mut refreshes_rx, refreshes_before + 1, "blocked refresh").await;
+            wait_at_least(
+                &mut writes_blocked_rx,
+                blocked_before + 1,
+                "blocked ping write",
+            )
+            .await;
+
+            // Drain any earlier follow overview events before pushing the canary overview.
+            while events.try_recv().is_ok() {}
+            harness.service.push(c::HostMessage::Overview(c::Overview {
+                projects: vec![c::Project {
+                    id: "probe-canary".into(),
+                    name: "probe-canary".into(),
+                }],
+                tabs: vec![],
+                missions: vec![],
+                sessions: Default::default(),
+                sidebar: None,
+                terminal_palette: None,
+            }));
+            RouteHarness::wait_overview_canary(&mut events, "probe-canary").await;
+
+            harness
+                .service
+                .gate
+                .block_reads
+                .store(true, Ordering::Release);
+            tokio::time::advance(Duration::from_secs(4)).await;
+            harness
+                .service
+                .gate
+                .block_writes
+                .store(false, Ordering::Release);
+            harness.service.gate.writer.wake();
+            harness
+                .service
+                .gate
+                .block_reads
+                .store(false, Ordering::Release);
+            harness.service.gate.reader.wake();
+
+            harness.client.overview("2".into()).await.unwrap();
+            assert!(
+                route.ready.load(Ordering::Acquire),
+                "valid inbound Binary frame must clear probe deadline (answers_ping={answers_ping})"
+            );
+            assert_eq!(route.generation(), generation);
+            assert_eq!(harness.service.opens.load(Ordering::Acquire), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refresh_times_out_dead_socket_in_three_seconds_and_never_extends_deadline() {
+        for answers_ping in [true, false] {
+            let harness = RouteHarness::new(answers_ping).await;
+            let mut events = harness.events.subscribe();
+            let mut pings_rx = harness.service.pings.subscribe();
+            harness.client.follow("2".into(), 1, true).await.unwrap();
+            RouteHarness::wait_connection_state(&mut events, "connected").await;
+            harness.client.overview("2".into()).await.unwrap();
+            let route = harness.client.route("2").await.unwrap();
+            let initial_generation = route.generation();
+            let mut refreshes_rx = route.refreshes_handled_tx.subscribe();
+            if !answers_ping {
+                // Settle the initial t=0 relay_ping so subsequent pings come only from refreshes.
+                wait_at_least(&mut pings_rx, 1, "initial relay_ping").await;
+            }
+
+            harness
+                .service
+                .gate
+                .block_reads
+                .store(true, Ordering::Release);
+            let start = Instant::now();
+            let refreshes_before = *refreshes_rx.borrow_and_update();
+            let pings_before = *pings_rx.borrow_and_update();
+            harness.http.refresh();
+            wait_at_least(&mut refreshes_rx, refreshes_before + 1, "first refresh").await;
+            wait_at_least(&mut pings_rx, pings_before + 1, "first probe ping").await;
+
+            // A second refresh after 1.5s sends another Ping but must not extend the 3s deadline.
+            tokio::time::advance(Duration::from_millis(1_500)).await;
+            let refreshes_before_second = *refreshes_rx.borrow_and_update();
+            let pings_before_second = *pings_rx.borrow_and_update();
+            harness.http.refresh();
+            wait_at_least(
+                &mut refreshes_rx,
+                refreshes_before_second + 1,
+                "second refresh",
+            )
+            .await;
+            wait_at_least(&mut pings_rx, pings_before_second + 1, "second probe ping").await;
+
+            tokio::time::advance(Duration::from_millis(1_499)).await;
+            assert!(
+                route.ready.load(Ordering::Acquire),
+                "route must stay open just before 3s probe timeout (answers_ping={answers_ping})"
+            );
+
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let payload = RouteHarness::wait_connection_state(&mut events, "reconnecting").await;
+            assert_eq!(payload["error"], "Remote route timed out");
+            assert_eq!(
+                start.elapsed(),
+                PROBE_TIMEOUT,
+                "dead route must time out at 3s after first refresh (answers_ping={answers_ping})"
+            );
+            assert!(!route.ready.load(Ordering::Acquire));
+
+            // Restore reads and verify the route reconnects cleanly.
+            harness
+                .service
+                .gate
+                .block_reads
+                .store(false, Ordering::Release);
+            harness.service.gate.reader.wake();
+            RouteHarness::wait_connection_state(&mut events, "connected").await;
+            assert!(route.generation() > initial_generation);
+            assert_eq!(harness.service.opens.load(Ordering::Acquire), 2);
+            harness.client.overview("2".into()).await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refresh_while_writer_full_preserves_probe_and_recovers_or_times_out_in_three_seconds()
+    {
+        // Case 1: writer is full during refresh and inbound traffic arrives before a writer slot
+        // opens — the inbound frame clears the 3s deadline immediately while keeping the requested
+        // Ping queued, which then preempts remaining outgoing frames once a slot frees.
+        {
+            let harness = RouteHarness::new(true).await;
+            let mut events = harness.events.subscribe();
+            let mut pings_rx = harness.service.pings.subscribe();
+            let mut binaries_rx = harness.service.binaries.subscribe();
+            let mut writes_blocked_rx = harness.service.gate.writes_blocked.subscribe();
+            harness.client.follow("2".into(), 1, true).await.unwrap();
+            RouteHarness::wait_connection_state(&mut events, "connected").await;
+            harness.client.overview("2".into()).await.unwrap();
+            let route = harness.client.route("2").await.unwrap();
+            let generation = route.generation();
+            let mut writer_full_rx = route.writer_full_tx.subscribe();
+            let mut refreshes_rx = route.refreshes_handled_tx.subscribe();
+
+            let blocked_before = *writes_blocked_rx.borrow_and_update();
+            let binaries_before_inputs = *binaries_rx.borrow_and_update();
+            harness
+                .service
+                .gate
+                .block_writes
+                .store(true, Ordering::Release);
+            for i in 0..12u8 {
+                route
+                    .input(generation, "session".into(), vec![b'a' + i; 64])
+                    .await
+                    .unwrap();
+            }
+            wait_at_least(
+                &mut writes_blocked_rx,
+                blocked_before + 1,
+                "first blocked write",
+            )
+            .await;
+            wait_bool(&mut writer_full_rx, true, "writer_full").await;
+            assert_eq!(*pings_rx.borrow_and_update(), 0);
+
+            let refreshes_before = *refreshes_rx.borrow_and_update();
+            harness.http.refresh();
+            wait_at_least(
+                &mut refreshes_rx,
+                refreshes_before + 1,
+                "writer_full refresh",
+            )
+            .await;
+
+            // Inbound traffic arrives while writer_full is still true: clears the 3s probe deadline
+            // immediately, but must keep probe.ping_pending until a writer permit consumes it.
+            while events.try_recv().is_ok() {}
+            harness.service.push(c::HostMessage::Overview(c::Overview {
+                projects: vec![c::Project {
+                    id: "while-full-canary".into(),
+                    name: "while-full-canary".into(),
+                }],
+                tabs: vec![],
+                missions: vec![],
+                sessions: Default::default(),
+                sidebar: None,
+                terminal_palette: None,
+            }));
+            RouteHarness::wait_overview_canary(&mut events, "while-full-canary").await;
+
+            tokio::time::advance(Duration::from_secs(4)).await;
+            assert!(
+                route.ready.load(Ordering::Acquire),
+                "inbound traffic while writer_full must clear the 3s probe deadline"
+            );
+            assert_eq!(*pings_rx.borrow_and_update(), 0);
+
+            // Free a writer slot on the same route: the requested Ping must still leave and preempt
+            // the remaining queued outgoing frames.
+            harness
+                .service
+                .gate
+                .block_writes
+                .store(false, Ordering::Release);
+            harness.service.gate.writer.wake();
+            wait_at_least(&mut pings_rx, 1, "preserved probe ping after inbound frame").await;
+            wait_at_least(
+                &mut binaries_rx,
+                binaries_before_inputs + 12,
+                "all 12 queued input binaries",
+            )
+            .await;
+
+            let binaries_before_ping = harness
+                .service
+                .binaries_before_first_ping
+                .lock()
+                .unwrap()
+                .expect("first ping must be recorded");
+            let input_binaries_before_ping =
+                binaries_before_ping.saturating_sub(binaries_before_inputs);
+            assert_eq!(
+                input_binaries_before_ping,
+                (WRITER_CAPACITY as u32) + 1,
+                "probe Ping must leave immediately after the sink frame and full writer channel, preempting the remaining outgoing frames"
+            );
+
+            // Positive same-generation acknowledgement after recovery.
+            harness.client.overview("2".into()).await.unwrap();
+            assert_eq!(route.generation(), generation);
+            assert_eq!(harness.service.opens.load(Ordering::Acquire), 1);
+        }
+
+        // Case 2: writer stays stuck while full after refresh — probe still times out at 3s.
+        {
+            let harness = RouteHarness::new(true).await;
+            let mut events = harness.events.subscribe();
+            let mut writes_blocked_rx = harness.service.gate.writes_blocked.subscribe();
+            harness.client.follow("2".into(), 1, true).await.unwrap();
+            RouteHarness::wait_connection_state(&mut events, "connected").await;
+            harness.client.overview("2".into()).await.unwrap();
+            let route = harness.client.route("2").await.unwrap();
+            let generation = route.generation();
+            let mut writer_full_rx = route.writer_full_tx.subscribe();
+            let mut refreshes_rx = route.refreshes_handled_tx.subscribe();
+
+            let blocked_before = *writes_blocked_rx.borrow_and_update();
+            harness
+                .service
+                .gate
+                .block_reads
+                .store(true, Ordering::Release);
+            harness
+                .service
+                .gate
+                .block_writes
+                .store(true, Ordering::Release);
+            for i in 0..12u8 {
+                route
+                    .input(generation, "session".into(), vec![b'a' + i; 64])
+                    .await
+                    .unwrap();
+            }
+            wait_at_least(
+                &mut writes_blocked_rx,
+                blocked_before + 1,
+                "first blocked write",
+            )
+            .await;
+            wait_bool(&mut writer_full_rx, true, "writer_full").await;
+
+            let start = Instant::now();
+            let refreshes_before = *refreshes_rx.borrow_and_update();
+            harness.http.refresh();
+            wait_at_least(
+                &mut refreshes_rx,
+                refreshes_before + 1,
+                "writer_full refresh",
+            )
+            .await;
+
+            tokio::time::advance(Duration::from_millis(2_999)).await;
+            assert!(route.ready.load(Ordering::Acquire));
+
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let payload = RouteHarness::wait_connection_state(&mut events, "reconnecting").await;
+            assert_eq!(payload["error"], "Remote route timed out");
+            assert_eq!(start.elapsed(), PROBE_TIMEOUT);
+            assert!(!route.ready.load(Ordering::Acquire));
+
+            harness
+                .service
+                .gate
+                .block_writes
+                .store(false, Ordering::Release);
+            harness.service.gate.writer.wake();
+            harness
+                .service
+                .gate
+                .block_reads
+                .store(false, Ordering::Release);
+            harness.service.gate.reader.wake();
+            RouteHarness::wait_connection_state(&mut events, "connected").await;
+            assert_eq!(harness.service.opens.load(Ordering::Acquire), 2);
+            harness.client.overview("2".into()).await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sleep_close_preempts_pending_refresh_probe_and_parks_cleanly() {
+        let harness = RouteHarness::new(true).await;
+        let mut events = harness.events.subscribe();
+        let mut pings_rx = harness.service.pings.subscribe();
+        let mut closes_rx = harness.service.close_codes.subscribe();
+        let mut writes_blocked_rx = harness.service.gate.writes_blocked.subscribe();
+
+        harness.client.follow("2".into(), 1, true).await.unwrap();
+        RouteHarness::wait_connection_state(&mut events, "connected").await;
+        harness.client.overview("2".into()).await.unwrap();
+        let route = harness.client.route("2").await.unwrap();
+        let initial_generation = route.generation();
+        let mut writer_full_rx = route.writer_full_tx.subscribe();
+        let mut refreshes_rx = route.refreshes_handled_tx.subscribe();
+        let mut pongs_rx = route.pongs_handled_tx.subscribe();
+
+        // Fill the writer channel while writes are blocked, then fire a refresh so probe.ping_pending
+        // is armed and waiting for a writer slot.
+        let blocked_before = *writes_blocked_rx.borrow_and_update();
+        harness
+            .service
+            .gate
+            .block_writes
+            .store(true, Ordering::Release);
+        for i in 0..12u8 {
+            route
+                .input(initial_generation, "session".into(), vec![b'a' + i; 64])
+                .await
+                .unwrap();
+        }
+        wait_at_least(
+            &mut writes_blocked_rx,
+            blocked_before + 1,
+            "first blocked write",
+        )
+        .await;
+        wait_bool(&mut writer_full_rx, true, "writer_full").await;
+
+        let refreshes_before = *refreshes_rx.borrow_and_update();
+        harness.http.refresh();
+        wait_at_least(
+            &mut refreshes_rx,
+            refreshes_before + 1,
+            "pending refresh probe",
+        )
+        .await;
+        assert_eq!(*pings_rx.borrow_and_update(), 0);
+
+        // Enter system sleep and trigger priority Close(CloseCode::Away) before unblocking writes.
+        while events.try_recv().is_ok() {}
+        let http_gen_before_sleep = harness.http.generation();
+        let deadline = tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET;
+        let snap =
+            harness
+                .signal
+                .enter_sleep(liveness::SleepOrigin::WillSleep, None, Some(deadline));
+        let sleep_snap = harness.client.begin_sleep(snap.generation, deadline);
+        harness
+            .service
+            .gate
+            .block_writes
+            .store(false, Ordering::Release);
+        harness.service.gate.writer.wake();
+
+        let summary = harness
+            .client
+            .wait_parked(sleep_snap, snap.generation, deadline)
+            .await;
+        assert_eq!(summary.sent, 1);
+        assert_eq!(summary.timed_out, 0);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while closes_rx.borrow_and_update().is_empty() {
+                closes_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("server must receive priority Close(Away)");
+        assert_eq!(*closes_rx.borrow(), vec![1001]);
+        assert_eq!(
+            *pings_rx.borrow_and_update(),
+            0,
+            "priority sleep Close(Away) must preempt the queued refresh probe Ping"
+        );
+
+        let payload = RouteHarness::wait_connection_state(&mut events, "reconnecting").await;
+        assert!(
+            payload.get("error").is_none(),
+            "sleep suspension must park without emitting a transport-drop error: {payload}"
+        );
+        assert!(!route.ready.load(Ordering::Acquire));
+        assert!(!route.cancel.is_cancelled());
+        assert_eq!(
+            harness.http.generation(),
+            http_gen_before_sleep,
+            "sleep suspension must not invalidate HttpClient generation"
+        );
+
+        // Dial fence must hold while sleeping past PROBE_TIMEOUT.
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert_eq!(harness.service.opens.load(Ordering::Acquire), 1);
+
+        // Simulate power_coordinator FullWake: enter_wake -> HttpClient::refresh -> wake_released.
+        let woke = harness.signal.enter_wake();
+        harness.http.refresh();
+        harness.wake_released_tx.send_replace(woke.generation);
+        RouteHarness::wait_connection_state(&mut events, "connected").await;
+        assert_eq!(harness.service.opens.load(Ordering::Acquire), 2);
+        let post_wake_gen = route.generation();
+        assert!(post_wake_gen > initial_generation);
+
+        // The FullWake HttpClient::refresh must NOT trigger a self-probe on the freshly dialed socket.
+        harness
+            .service
+            .gate
+            .block_reads
+            .store(true, Ordering::Release);
+        tokio::time::advance(Duration::from_secs(4)).await;
+        harness
+            .service
+            .gate
+            .block_reads
+            .store(false, Ordering::Release);
+        harness.service.gate.reader.wake();
+        harness.client.overview("2".into()).await.unwrap();
+        assert_eq!(route.generation(), post_wake_gen);
+        assert_eq!(*refreshes_rx.borrow_and_update(), refreshes_before + 1);
+        assert_eq!(*pings_rx.borrow_and_update(), 0);
+        assert_eq!(harness.service.opens.load(Ordering::Acquire), 2);
+
+        // A fresh post-wake network refresh must still probe normally and keep the route healthy.
+        let pongs_before = *pongs_rx.borrow_and_update();
+        harness.http.refresh();
+        wait_at_least(
+            &mut refreshes_rx,
+            refreshes_before + 2,
+            "post-wake refresh handled",
+        )
+        .await;
+        wait_at_least(&mut pings_rx, 1, "post-wake probe ping").await;
+        wait_at_least(&mut pongs_rx, pongs_before + 1, "post-wake probe pong").await;
+        harness.client.overview("2".into()).await.unwrap();
+        assert_eq!(route.generation(), post_wake_gen);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sleep_closed_while_probe_armed_parks_without_timeout_drop() {
+        let harness = RouteHarness::new(true).await;
+        let mut events = harness.events.subscribe();
+        let mut pings_rx = harness.service.pings.subscribe();
+
+        harness.client.follow("2".into(), 1, true).await.unwrap();
+        RouteHarness::wait_connection_state(&mut events, "connected").await;
+        harness.client.overview("2".into()).await.unwrap();
+        let route = harness.client.route("2").await.unwrap();
+        let mut refreshes_rx = route.refreshes_handled_tx.subscribe();
+
+        // Arm a 3s refresh probe on a blackholed reader and advance just shy of PROBE_TIMEOUT.
+        harness
+            .service
+            .gate
+            .block_reads
+            .store(true, Ordering::Release);
+        let refreshes_before = *refreshes_rx.borrow_and_update();
+        harness.http.refresh();
+        wait_at_least(
+            &mut refreshes_rx,
+            refreshes_before + 1,
+            "armed probe refresh",
+        )
+        .await;
+        wait_at_least(&mut pings_rx, 1, "armed probe ping").await;
+        tokio::time::advance(Duration::from_millis(2_500)).await;
+
+        // Defer power_rx so WriterExit::SleepClosed drives exit while the 3s probe deadline is live.
+        while events.try_recv().is_ok() {}
+        let http_gen_before_sleep = harness.http.generation();
+        harness
+            .client
+            .0
+            .hooks
+            .defer_session_power_rx
+            .store(true, Ordering::Release);
+        let deadline = tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET;
+        let snap =
+            harness
+                .signal
+                .enter_sleep(liveness::SleepOrigin::WillSleep, None, Some(deadline));
+        let sleep_snap = harness.client.begin_sleep(snap.generation, deadline);
+        let summary = harness
+            .client
+            .wait_parked(sleep_snap, snap.generation, deadline)
+            .await;
+        assert_eq!(summary.sent, 1);
+
+        let payload = RouteHarness::wait_connection_state(&mut events, "reconnecting").await;
+        assert!(
+            payload.get("error").is_none(),
+            "WriterExit::SleepClosed must not be misclassified as a probe timeout drop: {payload}"
+        );
+        assert_eq!(harness.http.generation(), http_gen_before_sleep);
+
+        harness
+            .client
+            .0
+            .hooks
+            .defer_session_power_rx
+            .store(false, Ordering::Release);
+        harness
+            .service
+            .gate
+            .block_reads
+            .store(false, Ordering::Release);
+        harness.service.gate.reader.wake();
+        let woke = harness.signal.enter_wake();
+        harness.http.refresh();
+        harness.wake_released_tx.send_replace(woke.generation);
+        RouteHarness::wait_connection_state(&mut events, "connected").await;
+        harness.client.overview("2".into()).await.unwrap();
+        assert_eq!(harness.service.opens.load(Ordering::Acquire), 2);
     }
 }
