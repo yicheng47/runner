@@ -373,7 +373,6 @@ pub(crate) fn unwrap_windows_cmd_shim(
     resolve_windows_cmd_shim(&spec.command, spec.cwd.as_deref(), &path_env)
 }
 
-#[cfg(windows)]
 pub(super) fn is_windows_batch(command: &str) -> bool {
     Path::new(command)
         .extension()

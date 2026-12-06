@@ -247,7 +247,6 @@ impl SessionManager {
             .unwrap()
             .handle = Some(super::SessionHandle {
             startup: None,
-            #[cfg(windows)]
             pending_first_turn: None,
             id: session_id.to_owned(),
             mission_id: Some(mission_id.to_owned()),

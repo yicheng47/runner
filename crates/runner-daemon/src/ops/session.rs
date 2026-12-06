@@ -724,16 +724,73 @@ pub fn session_unarchive(state: &AppCore, session_id: &str, restore_in_main: boo
     Ok(())
 }
 
+pub(crate) struct DeletedSessionCapture {
+    pub(crate) session_id: String,
+    pub(crate) runtime: Option<String>,
+    pub(crate) agent_session_key: Option<String>,
+}
+
+pub(crate) fn collect_delete_captures(
+    tx: &rusqlite::Transaction<'_>,
+    ids: &[String],
+) -> Result<Vec<DeletedSessionCapture>> {
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(row) = repo::session::get_row(tx, id)? {
+            let runtime = match row.agent_runtime {
+                Some(runtime) => Some(runtime),
+                None => repo::session::effective_runtime(tx, id)?,
+            };
+            out.push(DeletedSessionCapture {
+                session_id: row.id,
+                runtime,
+                agent_session_key: row.agent_session_key,
+            });
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn remove_deleted_captures_with<'a>(
+    app_data_dir: &std::path::Path,
+    captures: &[DeletedSessionCapture],
+    adapter_for: impl Fn(&str) -> &'a dyn crate::runtimes::RuntimeAdapter,
+) {
+    for capture in captures {
+        if let Some(runtime) = capture.runtime.as_deref() {
+            adapter_for(runtime).remove_capture_for_key(
+                app_data_dir,
+                &capture.session_id,
+                capture.agent_session_key.as_deref(),
+            );
+        }
+        // Session-ULID-scoped capture logs (e.g. Antigravity `--log-file <id>.log`) can exist
+        // on rows whose role runtime later changed; clean those by session id only, never by key.
+        for runtime in Runtime::ALL {
+            if capture.runtime.as_deref() != Some(runtime.key()) {
+                adapter_for(runtime.key()).remove_capture(app_data_dir, &capture.session_id);
+            }
+        }
+    }
+}
+
+pub(crate) fn remove_deleted_captures(state: &AppCore, captures: &[DeletedSessionCapture]) {
+    remove_deleted_captures_with(&state.app_data_dir, captures, |runtime| {
+        state.sessions.runtime_adapter(runtime)
+    });
+}
+
 /// Permanently delete an archived direct chat (Settings → Archived
 /// delete, feature 01 Phase 4). Refused for non-archived and
 /// mission-scoped rows — archive is the reversible step, delete is
-/// not. An Antigravity chat's `--log-file` goes with the row; the
-/// agent's own JSONL belongs to the agent runtime, and the scrollback
-/// buffer was already purged at archive time.
+/// not. An Antigravity chat's `--log-file` and any Runner-owned
+/// `SessionFile` go with the row; the agent's own external transcript
+/// store belongs to the agent runtime, and the scrollback buffer was
+/// already purged at archive time.
 pub fn session_delete(state: &AppCore, session_id: &str) -> Result<()> {
     let mut conn = state.db.get()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    match repo::session::get_row(&tx, session_id)? {
+    let capture = match repo::session::get_row(&tx, session_id)? {
         None => return Err(Error::msg(format!("session not found: {session_id}"))),
         Some(row) if row.mission_id.is_some() || row.slot_id.is_some() => {
             return Err(Error::msg(format!(
@@ -745,13 +802,21 @@ pub fn session_delete(state: &AppCore, session_id: &str) -> Result<()> {
                 "session {session_id} is not archived; archive it before deleting"
             )))
         }
-        Some(_) => {}
-    }
+        Some(row) => {
+            let runtime = match row.agent_runtime {
+                Some(runtime) => Some(runtime),
+                None => repo::session::effective_runtime(&tx, session_id)?,
+            };
+            DeletedSessionCapture {
+                session_id: row.id,
+                runtime,
+                agent_session_key: row.agent_session_key,
+            }
+        }
+    };
     delete_rows(&tx, &[session_id.to_owned()])?;
     tx.commit()?;
-    for runtime in Runtime::ALL {
-        crate::runtimes::adapter(runtime).remove_capture(&state.app_data_dir, session_id);
-    }
+    remove_deleted_captures(state, &[capture]);
     Ok(())
 }
 

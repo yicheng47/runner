@@ -2201,7 +2201,7 @@ fn codex_program_turn_confirmed_and_transcript_outcomes_cooperate_with_osc7501()
     let start = now();
     let mut model = SessionModel::default();
     model.set_program_status_authority(true);
-    model.set_program_status_root_app(Some("codex"));
+    model.set_program_status_root_filter(crate::runtimes::ProgramStatusRootFilter::Fixed("codex"));
     model.set_program_status_transcript_outcomes(true);
 
     let confirm = |model: &mut SessionModel, conversation_changed: bool, at: Now| {
@@ -2567,7 +2567,7 @@ fn codex_program_turn_confirmed_and_transcript_outcomes_cooperate_with_osc7501()
     // (program_status_root_app = None) preserve the shared hierarchical update.current policy.
     let mut codex = SessionModel::default();
     codex.set_program_status_authority(true);
-    codex.set_program_status_root_app(Some("codex"));
+    codex.set_program_status_root_filter(crate::runtimes::ProgramStatusRootFilter::Fixed("codex"));
     let mut agy = SessionModel::default();
     agy.set_program_status_authority(true);
     let foreign_child = Report {
@@ -2689,7 +2689,7 @@ fn codex_program_turn_confirmed_and_transcript_outcomes_cooperate_with_osc7501()
         );
         let mut other = SessionModel::default();
         other.set_program_status_authority(semantics.program_status_authoritative(false));
-        other.set_program_status_root_app(semantics.program_status_root_app);
+        other.set_program_status_root_filter(semantics.program_status_root_filter);
         other.set_program_status_transcript_outcomes(semantics.program_status_transcript_outcomes);
         other.set_program_status_cancel_interrupt(semantics.program_status_cancel_interrupt);
         other.set_program_status_idle_completes(semantics.program_status_idle_completes);
@@ -2960,7 +2960,9 @@ fn codex_turn_confirmation_handles_every_interleaving_of_identity_and_osc7501() 
         for trace in all {
             let mut model = SessionModel::default();
             model.set_program_status_authority(true);
-            model.set_program_status_root_app(Some("codex"));
+            model.set_program_status_root_filter(crate::runtimes::ProgramStatusRootFilter::Fixed(
+                "codex",
+            ));
             model.set_program_status_transcript_outcomes(true);
             let mut seq = 0u64;
             if prior_interrupted {
@@ -3107,7 +3109,8 @@ fn codex_turn_confirmation_handles_every_interleaving_of_identity_and_osc7501() 
     // clears its unpaired native turn credit so a later Turn 2 + steer each count once.
     let mut compacted = SessionModel::default();
     compacted.set_program_status_authority(true);
-    compacted.set_program_status_root_app(Some("codex"));
+    compacted
+        .set_program_status_root_filter(crate::runtimes::ProgramStatusRootFilter::Fixed("codex"));
     compacted.set_program_status_transcript_outcomes(true);
     let mut seq = 0u64;
     assert!(apply_step(&mut compacted, &mut seq, Step::Working, start));
@@ -3144,7 +3147,7 @@ fn claude_child_records_only_add_background_task_detail_and_never_alter_root_sta
     let mut model = SessionModel::default();
     let semantics = crate::runtimes::adapter(crate::model::Runtime::ClaudeCode).status_semantics();
     model.set_program_status_authority(semantics.program_status_authority);
-    model.set_program_status_root_app(semantics.program_status_root_app);
+    model.set_program_status_root_filter(semantics.program_status_root_filter);
     model.set_program_status_transcript_outcomes(semantics.program_status_transcript_outcomes);
     model.set_program_status_cancel_interrupt(semantics.program_status_cancel_interrupt);
 
@@ -3433,7 +3436,7 @@ fn claude_and_pi_cancel_key_converts_idle_and_pi_abort_error_into_interrupted_wi
         assert!(semantics.program_status_cancel_interrupt, "{runtime:?}");
         let mut model = SessionModel::default();
         model.set_program_status_authority(semantics.program_status_authority);
-        model.set_program_status_root_app(semantics.program_status_root_app);
+        model.set_program_status_root_filter(semantics.program_status_root_filter);
         model.set_program_status_transcript_outcomes(semantics.program_status_transcript_outcomes);
         model.set_program_status_cancel_interrupt(semantics.program_status_cancel_interrupt);
 
@@ -3677,7 +3680,7 @@ fn pi_retry_error_preserves_working_root_and_claude_auth_wait_stays_authoritativ
     let mut pi = SessionModel::default();
     let pi_sem = crate::runtimes::adapter(crate::model::Runtime::Pi).status_semantics();
     pi.set_program_status_authority(pi_sem.program_status_authority);
-    pi.set_program_status_root_app(pi_sem.program_status_root_app);
+    pi.set_program_status_root_filter(pi_sem.program_status_root_filter);
     pi.set_program_status_transcript_outcomes(pi_sem.program_status_transcript_outcomes);
     pi.set_program_status_cancel_interrupt(pi_sem.program_status_cancel_interrupt);
     let mut seq = 0;
@@ -3724,7 +3727,7 @@ fn pi_retry_error_preserves_working_root_and_claude_auth_wait_stays_authoritativ
     let mut claude = SessionModel::default();
     let cc_sem = crate::runtimes::adapter(crate::model::Runtime::ClaudeCode).status_semantics();
     claude.set_program_status_authority(cc_sem.program_status_authority);
-    claude.set_program_status_root_app(cc_sem.program_status_root_app);
+    claude.set_program_status_root_filter(cc_sem.program_status_root_filter);
     claude.set_program_status_transcript_outcomes(cc_sem.program_status_transcript_outcomes);
     claude.set_program_status_cancel_interrupt(cc_sem.program_status_cancel_interrupt);
     let mut seq = 0;
@@ -3787,7 +3790,7 @@ fn pi_custom_prompt_wait_overlay_holds_deduplicates_clears_on_shutdown_and_keeps
     let mut model = SessionModel::default();
     let sem = crate::runtimes::adapter(crate::model::Runtime::Pi).status_semantics();
     model.set_program_status_authority(sem.program_status_authority);
-    model.set_program_status_root_app(sem.program_status_root_app);
+    model.set_program_status_root_filter(sem.program_status_root_filter);
     model.set_program_status_transcript_outcomes(sem.program_status_transcript_outcomes);
     model.set_program_status_cancel_interrupt(sem.program_status_cancel_interrupt);
 
@@ -4076,7 +4079,7 @@ fn pi_custom_prompt_wait_overlay_holds_deduplicates_clears_on_shutdown_and_keeps
     // Hook-only session (no prior native observation): OSC clear must not orphan the wait.
     let mut hook_only = SessionModel::default();
     hook_only.set_program_status_authority(sem.program_status_authority);
-    hook_only.set_program_status_root_app(sem.program_status_root_app);
+    hook_only.set_program_status_root_filter(sem.program_status_root_filter);
     let hseq = std::cell::Cell::new(0u64);
     assert!(overlay(&mut hook_only, true).publication.is_some());
     assert!(hook_only.status().observation.program_status.is_none());
@@ -4110,7 +4113,10 @@ fn grok_osc7501_turns_waits_cancel_subagents_and_transcript_fallback() {
     let start = now();
     let sem = crate::runtimes::adapter(crate::model::Runtime::Grok).status_semantics();
     assert!(sem.program_status_authority);
-    assert_eq!(sem.program_status_root_app, Some("grok"));
+    assert_eq!(
+        sem.program_status_root_filter,
+        crate::runtimes::ProgramStatusRootFilter::Fixed("grok")
+    );
     assert!(sem.program_status_transcript_outcomes);
     assert!(sem.program_status_cancel_interrupt);
     assert!(!sem.program_status_idle_completes);
@@ -4118,7 +4124,7 @@ fn grok_osc7501_turns_waits_cancel_subagents_and_transcript_fallback() {
 
     let mut model = SessionModel::default();
     model.set_program_status_authority(sem.program_status_authority);
-    model.set_program_status_root_app(sem.program_status_root_app);
+    model.set_program_status_root_filter(sem.program_status_root_filter);
     model.set_program_status_transcript_outcomes(sem.program_status_transcript_outcomes);
     model.set_program_status_cancel_interrupt(sem.program_status_cancel_interrupt);
     model.set_program_status_idle_completes(sem.program_status_idle_completes);
@@ -4345,7 +4351,7 @@ fn grok_osc7501_turns_waits_cancel_subagents_and_transcript_fallback() {
     // 4. Grok program_status="off" (no OSC 7501) still surfaces updates.jsonl Failed outcome.
     let mut no_osc = SessionModel::default();
     no_osc.set_program_status_authority(sem.program_status_authority);
-    no_osc.set_program_status_root_app(sem.program_status_root_app);
+    no_osc.set_program_status_root_filter(sem.program_status_root_filter);
     no_osc.set_program_status_transcript_outcomes(sem.program_status_transcript_outcomes);
     no_osc.set_program_status_cancel_interrupt(sem.program_status_cancel_interrupt);
     no_osc.apply(
@@ -4382,7 +4388,10 @@ fn opencode_osc7501_idle_completion_late_outcome_reversal_multi_session_and_supp
     let start = now();
     let sem = crate::runtimes::adapter(crate::model::Runtime::OpenCode).status_semantics();
     assert!(sem.program_status_authority);
-    assert_eq!(sem.program_status_root_app, Some("opencode"));
+    assert_eq!(
+        sem.program_status_root_filter,
+        crate::runtimes::ProgramStatusRootFilter::Fixed("opencode")
+    );
     assert!(sem.program_status_transcript_outcomes);
     assert!(sem.program_status_cancel_interrupt);
     assert!(sem.program_status_idle_completes);
@@ -4391,7 +4400,7 @@ fn opencode_osc7501_idle_completion_late_outcome_reversal_multi_session_and_supp
     let make_model = || {
         let mut model = SessionModel::default();
         model.set_program_status_authority(sem.program_status_authority);
-        model.set_program_status_root_app(sem.program_status_root_app);
+        model.set_program_status_root_filter(sem.program_status_root_filter);
         model.set_program_status_transcript_outcomes(sem.program_status_transcript_outcomes);
         model.set_program_status_cancel_interrupt(sem.program_status_cancel_interrupt);
         model.set_program_status_idle_completes(sem.program_status_idle_completes);
@@ -5431,7 +5440,7 @@ fn opencode_first_turn_failure_before_working_settles_while_post_working_keeps_b
     let make_model = |pending_first_turn: bool, key: Option<&str>| {
         let mut model = SessionModel::default();
         model.set_program_status_authority(sem.program_status_authority);
-        model.set_program_status_root_app(sem.program_status_root_app);
+        model.set_program_status_root_filter(sem.program_status_root_filter);
         model.set_program_status_transcript_outcomes(sem.program_status_transcript_outcomes);
         model.set_program_status_cancel_interrupt(sem.program_status_cancel_interrupt);
         model.set_program_status_idle_completes(sem.program_status_idle_completes);
@@ -5712,4 +5721,222 @@ fn opencode_first_turn_failure_before_working_settles_while_post_working_keeps_b
         after_switch.publication.is_none(),
         "conversation_changed must clear first-turn eligibility"
     );
+}
+
+#[test]
+fn program_status_latch_first_scoping_clear_and_respawn_reset() {
+    use runner_terminal::program_status::{ChildCount, Report, State as P, Update};
+
+    let mut model = SessionModel::default();
+    model.set_program_status_authority(true);
+    model.set_program_status_root_filter(crate::runtimes::ProgramStatusRootFilter::LatchFirst);
+
+    let mut seq = 0u64;
+    let t = now();
+    let emit_root = |model: &mut SessionModel, seq: &mut u64, state: P, app: Option<&str>| {
+        *seq += 1;
+        let report = Report {
+            state,
+            id: String::new(),
+            kind: None,
+            progress: None,
+            app: app.map(str::to_owned),
+            title: None,
+            message: None,
+        };
+        let is_clear = state == P::Clear;
+        model.apply(
+            SessionEvent::ProgramStatus {
+                seq: *seq,
+                subseq: 0,
+                update: Box::new(Update {
+                    current: (!is_clear).then(|| report.clone()),
+                    root: (!is_clear).then(|| report.clone()),
+                    active_children: Vec::new(),
+                    trigger: Some(report),
+                }),
+                live: true,
+            },
+            t,
+        )
+    };
+    let emit_child = |model: &mut SessionModel,
+                      seq: &mut u64,
+                      child_id: &str,
+                      state: P,
+                      child_app: Option<&str>,
+                      root_report: Option<Report>,
+                      active_children: Vec<ChildCount>| {
+        *seq += 1;
+        let child = Report {
+            state,
+            id: child_id.to_owned(),
+            kind: (state == P::Blocked).then(|| "permission".into()),
+            progress: None,
+            app: child_app.map(str::to_owned),
+            title: None,
+            message: None,
+        };
+        model.apply(
+            SessionEvent::ProgramStatus {
+                seq: *seq,
+                subseq: 0,
+                update: Box::new(Update {
+                    current: root_report.clone().or_else(|| Some(child.clone())),
+                    root: root_report,
+                    active_children,
+                    trigger: Some(child),
+                }),
+                live: true,
+            },
+            t,
+        )
+    };
+
+    // 1. Before latch: child report does not latch and is ignored.
+    emit_child(
+        &mut model,
+        &mut seq,
+        "sub-1",
+        P::Working,
+        Some("child-tool"),
+        None,
+        vec![ChildCount {
+            app: Some("child-tool".into()),
+            active: 1,
+        }],
+    );
+    assert_eq!(model.program_status_latched_app(), None);
+    assert!(model.status().observation.program_status.is_none());
+
+    // 2. Before latch: root Clear does not latch.
+    emit_root(&mut model, &mut seq, P::Clear, Some("clear-only"));
+    assert_eq!(model.program_status_latched_app(), None);
+
+    // 3. Before latch: root report with app=None applies without latching.
+    emit_root(&mut model, &mut seq, P::Idle, None);
+    assert_eq!(model.program_status_latched_app(), None);
+    assert_eq!(model.status().observation.activity, Activity::Idle);
+
+    // 4. First non-Clear root report with app="demo" latches "demo".
+    let started = emit_root(&mut model, &mut seq, P::Working, Some("demo"));
+    assert!(started.program_turn_started);
+    assert_eq!(model.program_status_latched_app(), Some("demo"));
+    assert_eq!(model.status().observation.activity, Activity::Working);
+
+    let root_demo = Report {
+        state: P::Working,
+        id: String::new(),
+        kind: None,
+        progress: None,
+        app: Some("demo".into()),
+        title: None,
+        message: None,
+    };
+
+    // 5. Foreign root and foreign child reports are ignored.
+    let foreign_root = emit_root(&mut model, &mut seq, P::Done, Some("subshell"));
+    assert!(!foreign_root.program_done);
+    assert_eq!(model.status().observation.activity, Activity::Working);
+    assert_eq!(model.status().observation.outcome, None);
+    assert_eq!(model.status().unread_since, None);
+
+    emit_child(
+        &mut model,
+        &mut seq,
+        "foreign-sub",
+        P::Blocked,
+        Some("subshell"),
+        Some(root_demo.clone()),
+        vec![ChildCount {
+            app: Some("subshell".into()),
+            active: 1,
+        }],
+    );
+    assert!(!model.status().observation.needs_you());
+    assert_eq!(
+        model
+            .status()
+            .observation
+            .program_status
+            .as_ref()
+            .map_or(0, |p| p.background_tasks),
+        0
+    );
+
+    // 6. Same-app child updates background_tasks without altering root status/needs_you/unread.
+    emit_child(
+        &mut model,
+        &mut seq,
+        "same-sub",
+        P::Blocked,
+        Some("demo"),
+        Some(root_demo.clone()),
+        vec![ChildCount {
+            app: Some("demo".into()),
+            active: 1,
+        }],
+    );
+    assert!(!model.status().observation.needs_you());
+    assert_eq!(model.status().observation.activity, Activity::Working);
+    assert_eq!(
+        model
+            .status()
+            .observation
+            .program_status
+            .as_ref()
+            .unwrap()
+            .background_tasks,
+        1
+    );
+    assert_eq!(model.status().unread_since, None);
+
+    // 7. suppress_child_tasks keeps background_tasks at 0 even for same-app children.
+    model.set_program_status_suppress_child_tasks(true);
+    emit_child(
+        &mut model,
+        &mut seq,
+        "same-sub-2",
+        P::Working,
+        Some("demo"),
+        Some(root_demo),
+        vec![ChildCount {
+            app: Some("demo".into()),
+            active: 2,
+        }],
+    );
+    assert_eq!(
+        model
+            .status()
+            .observation
+            .program_status
+            .as_ref()
+            .unwrap()
+            .background_tasks,
+        0
+    );
+    model.set_program_status_suppress_child_tasks(false);
+
+    // 8. Root Clear clears active state/children WITHOUT dropping the latch,
+    // so a foreign subshell after /clear is still ignored.
+    emit_root(&mut model, &mut seq, P::Clear, Some("demo"));
+    assert_eq!(model.program_status_latched_app(), Some("demo"));
+    assert!(model.status().observation.program_status.is_none());
+    assert!(!model.completion_armed());
+
+    let post_clear_foreign = emit_root(&mut model, &mut seq, P::Working, Some("subshell"));
+    assert!(!post_clear_foreign.program_turn_started);
+    assert!(model.status().observation.program_status.is_none());
+    assert_eq!(model.program_status_latched_app(), Some("demo"));
+
+    // 9. Respawn (Attached) resets the latch so a new root app can latch cleanly.
+    model.apply(SessionEvent::Attached, t);
+    assert_eq!(model.program_status_latched_app(), None);
+    let relatch = emit_root(&mut model, &mut seq, P::Working, Some("other"));
+    assert!(relatch.program_turn_started);
+    assert_eq!(model.program_status_latched_app(), Some("other"));
+
+    // 10. Reconfiguring the root filter also resets any previous latch.
+    model.set_program_status_root_filter(crate::runtimes::ProgramStatusRootFilter::LatchFirst);
+    assert_eq!(model.program_status_latched_app(), None);
 }

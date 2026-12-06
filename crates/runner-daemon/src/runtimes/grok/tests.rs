@@ -25,7 +25,9 @@ fn fresh_resume_and_model_effort_keep_exact_prompt_and_native_defaults() {
         codex_speed: None,
         codex_tui_workspace: false,
         system_prompt: None,
+        system_prompt_body: None,
         first_turn: Some(body),
+        windows_batch_shim: false,
     };
     for mission in [false, true] {
         ctx.mission = mission;
@@ -141,6 +143,7 @@ fn home_resolution_and_session_probe_match_cwd_without_directory_encoding() {
     let ctx = ProbeContext {
         cwd: cwd.to_str(),
         role_env: &env,
+        app_data_dir: None,
     };
     assert_eq!(Grok.conversation_exists(&key, &ctx), Some(false));
     let path = home
@@ -154,6 +157,7 @@ fn home_resolution_and_session_probe_match_cwd_without_directory_encoding() {
     let ctx = ProbeContext {
         cwd: home.path().to_str(),
         role_env: &env,
+        app_data_dir: None,
     };
     assert_eq!(Grok.conversation_exists(&key, &ctx), Some(false));
     assert_eq!(Grok.conversation_exists("../../foreign", &ctx), Some(false));
@@ -239,7 +243,9 @@ fn stored_model_and_effort_options_cannot_bypass_the_effective_model_gate() {
         codex_speed: None,
         codex_tui_workspace: false,
         system_prompt: None,
+        system_prompt_body: None,
         first_turn: None,
+        windows_batch_shim: false,
     };
     assert_eq!(
         Grok.launch_args(&ctx),
@@ -293,7 +299,9 @@ fn environment_model_precedes_native_and_cached_defaults_but_not_explicit_model(
                 codex_speed: None,
                 codex_tui_workspace: false,
                 system_prompt: None,
+                system_prompt_body: None,
                 first_turn: None,
+                windows_batch_shim: false,
             };
             assert_eq!(Grok.launch_args(&ctx), strings(&["--trust"]));
             assert_eq!(

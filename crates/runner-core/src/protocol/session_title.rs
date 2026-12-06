@@ -1,5 +1,9 @@
 use super::model::Runtime;
 
+fn runtime_decorations(runtime: Runtime) -> &'static [&'static str] {
+    super::runtime_declarative::declarative_spec(runtime).map_or(&[], |spec| spec.title_decorations)
+}
+
 pub fn preferred_title(
     title: Option<&str>,
     live: Option<&str>,
@@ -8,13 +12,17 @@ pub fn preferred_title(
     cwd: Option<&str>,
 ) -> Option<String> {
     title.map(str::to_owned).or_else(|| {
-        if Runtime::parse(runtime).is_some_and(Runtime::is_shell) {
+        let parsed = Runtime::parse(runtime);
+        if parsed.is_some_and(Runtime::is_shell) {
             return live
                 .filter(|title| !title.trim().is_empty())
                 .map(str::to_owned);
         }
-        live.and_then(|title| provider_title(title, cwd))
-            .or_else(|| persisted_live.and_then(|title| provider_title(title, cwd)))
+        let extra = parsed.map_or(&[][..], runtime_decorations);
+        live.and_then(|title| provider_title_with_decorations(title, cwd, extra))
+            .or_else(|| {
+                persisted_live.and_then(|title| provider_title_with_decorations(title, cwd, extra))
+            })
     })
 }
 
@@ -53,7 +61,7 @@ pub fn osc_provider_title(raw: &str, runtime: Runtime, cwd: Option<&str>) -> Opt
     if matches!(runtime, Runtime::Codex | Runtime::Trae) && is_codex_rename_progress(&clean) {
         return None;
     }
-    provider_title_clean(&clean, cwd)
+    provider_title_clean(&clean, cwd, runtime_decorations(runtime))
 }
 
 /// Codex titles a thread `[<frame> ]renaming... <frame>[ | <project>]` while it names it.
@@ -75,7 +83,23 @@ fn is_codex_rename_progress(clean: &str) -> bool {
 }
 
 pub fn provider_title(raw: &str, cwd: Option<&str>) -> Option<String> {
-    provider_title_clean(&sanitize_raw(raw), cwd)
+    provider_title_clean(&sanitize_raw(raw), cwd, &[])
+}
+
+pub fn provider_title_for_runtime(
+    raw: &str,
+    runtime: Runtime,
+    cwd: Option<&str>,
+) -> Option<String> {
+    provider_title_clean(&sanitize_raw(raw), cwd, runtime_decorations(runtime))
+}
+
+pub fn provider_title_with_decorations(
+    raw: &str,
+    cwd: Option<&str>,
+    extra_decorations: &[&str],
+) -> Option<String> {
+    provider_title_clean(&sanitize_raw(raw), cwd, extra_decorations)
 }
 
 fn sanitize_raw(raw: &str) -> String {
@@ -99,7 +123,11 @@ fn has_pi_brand_prefix(clean: &str) -> bool {
     brand == "π" || brand.eq_ignore_ascii_case("pi")
 }
 
-fn provider_title_clean(clean: &str, cwd: Option<&str>) -> Option<String> {
+fn provider_title_clean(
+    clean: &str,
+    cwd: Option<&str>,
+    extra_decorations: &[&str],
+) -> Option<String> {
     let mut title = trim_chrome(clean);
     // Codex animates ASCII prefixes in its OSC title; keep the topic stable.
     if let Some(("|" | "/" | "-" | "\\", rest)) = title.split_once(' ') {
@@ -113,20 +141,20 @@ fn provider_title_clean(clean: &str, cwd: Option<&str>) -> Option<String> {
         let previous = title;
         for separator in [" | ", " — ", " - "] {
             if let Some((left, right)) = title.split_once(separator) {
-                if decoration(trim_chrome(left), cwd) {
+                if decoration(trim_chrome(left), cwd, extra_decorations) {
                     title = trim_chrome(right);
                     break;
                 }
             }
             if let Some((left, right)) = title.rsplit_once(separator) {
-                if decoration(trim_chrome(right), cwd) {
+                if decoration(trim_chrome(right), cwd, extra_decorations) {
                     title = trim_chrome(left);
                     break;
                 }
             }
         }
         if title == previous {
-            return (!decoration(title, cwd)).then(|| title.to_owned());
+            return (!decoration(title, cwd, extra_decorations)).then(|| title.to_owned());
         }
     }
 }
@@ -155,10 +183,11 @@ fn trim_caged_chrome(text: &str) -> &str {
     text.trim_matches(|c: char| is_chrome(c) || matches!(c, '[' | ']' | '!' | '.' | '…'))
 }
 
-fn decoration(text: &str, cwd: Option<&str>) -> bool {
+fn decoration(text: &str, cwd: Option<&str>, extra_decorations: &[&str]) -> bool {
     let lower = text.to_ascii_lowercase();
+    let trimmed = trim_caged_chrome(&lower);
     if matches!(
-        trim_caged_chrome(&lower),
+        trimmed,
         "" | "codex"
             | "claude"
             | "claude code"
@@ -201,6 +230,9 @@ fn decoration(text: &str, cwd: Option<&str>) -> bool {
             | "running tool"
             | "not responding"
     ) || lower.starts_with("running: ")
+        || extra_decorations
+            .iter()
+            .any(|entry| trimmed.eq_ignore_ascii_case(entry))
     {
         return true;
     }
@@ -613,5 +645,31 @@ mod tests {
             provider_title("汽车讨论 | runner", Some("C:\\repos\\runner")).as_deref(),
             Some("汽车讨论")
         );
+    }
+
+    #[test]
+    fn runtime_specific_decorations_do_not_leak_to_other_runtimes() {
+        assert_eq!(
+            provider_title_with_decorations("Demo - Fix parser", None, &["Demo"]).as_deref(),
+            Some("Fix parser")
+        );
+        assert_eq!(
+            provider_title_with_decorations("Demo", None, &["Demo"]),
+            None
+        );
+        // Same topic text stays intact for shipped runtimes and runtime-agnostic callers.
+        assert_eq!(
+            osc_provider_title("Demo", Runtime::Codex, None).as_deref(),
+            Some("Demo")
+        );
+        assert_eq!(
+            provider_title_for_runtime("Demo", Runtime::Codex, None).as_deref(),
+            Some("Demo")
+        );
+        assert_eq!(
+            preferred_title(None, Some("Demo"), None, "codex", None).as_deref(),
+            Some("Demo")
+        );
+        assert_eq!(provider_title("Demo", None).as_deref(), Some("Demo"));
     }
 }

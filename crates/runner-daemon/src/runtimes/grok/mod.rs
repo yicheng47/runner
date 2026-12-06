@@ -11,7 +11,7 @@ impl RuntimeAdapter for Grok {
     fn status_semantics(&self) -> StatusSemantics {
         StatusSemantics {
             program_status_authority: true,
-            program_status_root_app: Some("grok"),
+            program_status_root_filter: ProgramStatusRootFilter::Fixed("grok"),
             program_status_transcript_outcomes: true,
             program_status_cancel_interrupt: true,
             ..Default::default()
@@ -144,6 +144,7 @@ impl RuntimeAdapter for Grok {
         PromptChannels {
             system_prompt: false,
             resend_persona_on_fresh: true,
+            ..Default::default()
         }
     }
     fn model_effort_args(&self, model: Option<&str>, effort: Option<&str>) -> Vec<String> {

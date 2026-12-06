@@ -281,7 +281,8 @@ impl SessionManager {
                 member.slot.effort_override.as_deref(),
             )?
             .unwrap_or_else(|| member.role.clone());
-            if crate::runtimes::for_key(&role.runtime)
+            if self
+                .runtime_adapter(&role.runtime)
                 .capabilities()
                 .codex_speed
             {
@@ -306,14 +307,16 @@ impl SessionManager {
         let mut new_definition =
             fresh.then(|| crate::session::launch_definition::from_effective(&role));
         if mission_ctx.is_some() {
-            role.args = crate::runtimes::for_key(&role.runtime)
+            role.args = self
+                .runtime_adapter(&role.runtime)
                 .permissions()
                 .apply_mission(&role.args);
         }
         role = self.resolve_role_executable(&role, &pool)?;
 
         if snap.mission_id.is_none() {
-            role.args = crate::runtimes::for_key(&role.runtime)
+            role.args = self
+                .runtime_adapter(&role.runtime)
                 .permissions()
                 .strip(&role.args);
         }
@@ -347,7 +350,7 @@ impl SessionManager {
                 }
             }
         }
-        let adapter = crate::runtimes::for_key(&role.runtime);
+        let adapter = self.runtime_adapter(&role.runtime);
         let missing = adapter.missing_conversation();
         let probe_env = self.probe_env(adapter, &role.env);
         let accounts = adapter.accounts();
@@ -375,12 +378,14 @@ impl SessionManager {
         let conversation_exists = {
             let origin_folder = origin_folder.clone();
             let cwd = resolved_cwd_for_check.clone();
+            let app_data_dir = app_data_dir.to_path_buf();
             move |key: &str| {
                 super::output::conversation_exists(
                     adapter,
                     origin_folder.as_deref(),
                     cwd.as_deref(),
                     &probe_env,
+                    Some(app_data_dir.as_path()),
                     key,
                 )
             }
@@ -400,6 +405,7 @@ impl SessionManager {
                     &crate::runtimes::ProbeContext {
                         cwd: resolved_cwd_for_check.as_deref(),
                         role_env: &recovery_env,
+                        app_data_dir: Some(app_data_dir),
                     },
                 )?;
                 log::warn!(
@@ -422,6 +428,7 @@ impl SessionManager {
                 adapter.conversation_folder(&crate::runtimes::ProbeContext {
                     cwd: resolved_cwd_for_check.as_deref(),
                     role_env: &recovery_env,
+                    app_data_dir: Some(app_data_dir),
                 })
             });
             super::output::warn_missing_conversation(session_id, key, folder.as_deref());
@@ -433,7 +440,11 @@ impl SessionManager {
                 .as_deref()
                 .or(snap.agent_session_key.as_deref())
         };
-        let mut plan = adapter.resume_plan(effective_prior_key);
+        let mut plan = adapter.resume_plan_in(&crate::runtimes::ResumeContext {
+            app_data_dir,
+            session_id,
+            prior_key: effective_prior_key,
+        });
         if conversation_missing {
             plan.resuming = false;
         }
@@ -581,7 +592,8 @@ impl SessionManager {
             let log = open_mission_event_log(app_data_dir, ctx.crew_id.as_deref(), &ctx.mission_id)
                 .ok_or_else(|| Error::msg("mission event log unavailable"))?;
             let goal = router::LaunchInputs::latest_mission_goal_text(&log);
-            let planned = Self::plan_fresh_member_prompt_for_effective(
+            let planned = Self::plan_fresh_member_prompt_with_adapter(
+                adapter,
                 &role,
                 &ctx.slot_handle,
                 ctx.roster.file.crew_addendum.as_deref(),
@@ -741,17 +753,18 @@ impl SessionManager {
         // A new marker prevents the reused row from capturing its previous rollout.
         let marker_id = ulid::Ulid::new().to_string();
         let (first_turn, capture_prompt_marker) =
-            Self::capture_prompt_marker(&role.runtime, &marker_id, first_turn);
+            self.capture_prompt_marker_for(&role.runtime, &marker_id, first_turn);
 
         if fresh && matches!(snap.status, crate::model::SessionStatus::Running) {
             self.kill(session_id)?;
         }
 
-        let prompt_file = system_prompt
-            .as_deref()
+        let prompt_file = (!adapter.prompt_channels().system_prompt_inline)
+            .then_some(system_prompt.as_deref())
+            .flatten()
             .map(|body| crate::session::system_prompt::write(app_data_dir, session_id, body))
             .transpose()?;
-        let first_turn_delivered_via_argv = self.apply_runtime_args_with_options(
+        let apply_args = self.apply_runtime_args_with_options_and_prompt(
             &mut spec,
             &role,
             &plan,
@@ -759,11 +772,13 @@ impl SessionManager {
             prompt_file
                 .as_ref()
                 .and_then(crate::session::system_prompt::PromptFile::path),
+            system_prompt.as_deref(),
             first_turn.as_deref(),
             mission_bus_dir.as_deref(),
             Some(&pool),
             &launch_options,
-        );
+        )?;
+        let first_turn_delivered_via_argv = apply_args.delivered_via_argv;
         if let (Some(accounts), Some(definition)) = (accounts, new_definition.as_ref()) {
             accounts.apply_spawn_spec(&pool, definition, &role, &mut spec)?;
         }
@@ -784,11 +799,13 @@ impl SessionManager {
             Some(&spec.args),
             &spec.env,
         )?;
-        let capture_root =
-            match crate::runtimes::for_key(&role.runtime).key_capture_for_spawn(&spec) {
-                crate::runtimes::KeyCapture::RolloutScan { sessions_root } => sessions_root,
-                _ => None,
-            };
+        let capture_root = match self
+            .runtime_adapter(&role.runtime)
+            .key_capture_for_spawn(&spec)
+        {
+            crate::runtimes::KeyCapture::RolloutScan { sessions_root } => sessions_root,
+            _ => None,
+        };
         let mut prepared_capture = self.prepare_runtime_capture_baseline(
             &role,
             session_id,
@@ -864,8 +881,7 @@ impl SessionManager {
             self.enter_launch_gate(session_id, &role.runtime);
         }
         let spawn_started_at_dt = Utc::now();
-        #[cfg(windows)]
-        let first_turn_deadline = Instant::now() + WINDOWS_FIRST_TURN_TIMEOUT;
+        let first_turn_deadline = self.pending_first_turn_deadline();
         let rollback_stopped = || {
             if !defer_running_until_publish {
                 if let Ok(conn) = pool.get() {
@@ -1042,16 +1058,27 @@ impl SessionManager {
             &started_at,
             plan.assigned_key.clone(),
         );
+        let pending_first_turn = self.build_pending_first_turn(
+            &role,
+            &plan,
+            apply_args.paste_first_turn.as_deref(),
+            first_turn_delivered_via_argv,
+            apply_args.inline_system_prompt_folded,
+            apply_args.windows_batch_fallback,
+            first_turn_deadline,
+        );
         self.install_handle(
             session_id,
             SessionHandle {
                 // A slot's inbox, and a chat's reports (#748), wait until the agent is ready.
                 startup: {
-                    let pending_turn = !plan.resuming && first_turn.is_some();
+                    let pending_turn = !plan.resuming
+                        && (first_turn.is_some() || apply_args.paste_first_turn.is_some());
                     let now = super::super::clock::now();
                     if snap.mission_id.is_some() {
-                        Some(startup::StartupDelivery::new(
+                        Some(startup::StartupDelivery::new_with_adapter(
                             &role.runtime,
+                            adapter,
                             pending_turn,
                             now,
                         ))
@@ -1060,19 +1087,25 @@ impl SessionManager {
                     } else {
                         // A resume that falls back to a fresh start can meet a trust prompt again,
                         // unless the runtime's config already records the folder as trusted.
-                        let gate = if plan.resuming || starts_trusted {
-                            startup::StartupDelivery::for_trusted_reports
+                        let delivery = if plan.resuming || starts_trusted {
+                            startup::StartupDelivery::for_trusted_reports_with_adapter(
+                                &role.runtime,
+                                adapter,
+                                pending_turn,
+                                now,
+                            )
                         } else {
-                            startup::StartupDelivery::for_reports
+                            startup::StartupDelivery::for_reports_with_adapter(
+                                &role.runtime,
+                                adapter,
+                                pending_turn,
+                                now,
+                            )
                         };
-                        Some(
-                            gate(&role.runtime, pending_turn, now)
-                                .with_status_hooks(status_hooks_enabled),
-                        )
+                        Some(delivery.with_status_hooks(status_hooks_enabled))
                     }
                 },
-                #[cfg(windows)]
-                pending_first_turn: None,
+                pending_first_turn,
                 id: session_id.to_string(),
                 mission_id: snap.mission_id.clone(),
                 role_id: snap.role_id.clone(),
@@ -1093,15 +1126,6 @@ impl SessionManager {
         if first_turn_delivered_via_argv {
             self.arm_completion(session_id);
         }
-        #[cfg(windows)]
-        self.queue_windows_batch_first_turn(
-            session_id,
-            &role,
-            &plan,
-            first_turn.as_deref(),
-            first_turn_delivered_via_argv,
-            first_turn_deadline,
-        );
 
         if let Some(notice) = shell_cwd_notice.as_deref() {
             self.ingest_output_chunk(

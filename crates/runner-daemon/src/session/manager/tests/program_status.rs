@@ -5092,3 +5092,186 @@ fn trae_program_status_transitions_preserve_error_across_trailing_idle_and_filte
     ingest("state=clear");
     assert_eq!(core.sessions.agent_status(id).unread_since, None);
 }
+
+#[test]
+fn generic_adapter_latch_first_and_non_osc_silence_baseline_end_to_end() {
+    use runner_core::protocol::runtime_declarative::{
+        DeclarativeRuntimeSpec, FirstTurnDelivery, Osc7501Policy, ResumeStrategy,
+        SystemPromptDelivery,
+    };
+    use runner_core::protocol::runtime_metadata::Permissions;
+
+    static PERMS: Permissions = Permissions::baseline(&[], None);
+    static SPEC: DeclarativeRuntimeSpec = DeclarativeRuntimeSpec {
+        runtime: Runtime::Cursor,
+        display_name: "Demo CLI",
+        command: "demo-cli",
+        description: "Demo declarative CLI",
+        install_url: "https://example.com/demo",
+        default_enabled: false,
+        default_args: &[],
+        default_env: &[],
+        strip_role_value_flags: &[],
+        first_turn: FirstTurnDelivery::Positional,
+        system_prompt: SystemPromptDelivery::None,
+        permissions: &PERMS,
+        mission_dir_flag: None,
+        model_flag: None,
+        effort_flag: None,
+        effort_lowercase: true,
+        effort_needs_launch_model: false,
+        static_models: &[],
+        static_efforts: &[],
+        resume: ResumeStrategy::None,
+        skills_dirs: &[".agents/skills"],
+        managed_skill_root: None,
+        osc_7501: Osc7501Policy {
+            root_app: None,
+            idle_completes: false,
+            cancel_interrupt: false,
+            suppress_child_tasks: false,
+        },
+        title_decorations: &[],
+        custom_flags_placeholder: "--verbose",
+        icon: "terminal.svg",
+        min_version: None,
+        update_args: &[],
+        npm_package: None,
+    };
+    static GENERIC: crate::runtimes::generic::GenericAdapter =
+        crate::runtimes::generic::GenericAdapter(&SPEC);
+
+    let core = crate::test_support::test_core();
+    core.sessions.set_test_generic_adapter(&GENERIC);
+
+    let id = "generic-latch-first";
+    core.db
+        .get()
+        .unwrap()
+        .execute(
+            "INSERT INTO sessions(id, status, agent_runtime) VALUES (?1, 'running', 'cursor')",
+            [id],
+        )
+        .unwrap();
+    install_test_session_handle(&core.sessions, id);
+    let events: Arc<dyn SessionEvents> = Arc::new(core.session_events());
+    let terminal = core
+        .sessions
+        .create_terminal(id, 80, 24, &core.db, &events)
+        .unwrap();
+    core.sessions
+        .session_state(id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .terminal = Some(terminal);
+    core.sessions.publish_direct_activity(
+        id,
+        SessionActivityState::Idle,
+        StatusSource::Forwarder,
+        events.as_ref(),
+    );
+
+    let ingest = |payload: &str| {
+        core.sessions.ingest_output_chunk(
+            id,
+            None,
+            format!("\x1b]7501;{payload}\x07").as_bytes(),
+            events.as_ref(),
+        );
+    };
+
+    // 1. First root app latches "demo" and enters Working.
+    ingest("state=working:app=demo");
+    assert_eq!(
+        core.sessions.agent_status(id).observation.activity,
+        Activity::Working
+    );
+    assert_eq!(
+        core.sessions
+            .session_state(id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .model
+            .program_status_latched_app(),
+        Some("demo")
+    );
+
+    // 2. Foreign subshell root and child reports are ignored.
+    ingest("state=idle:app=other");
+    assert_eq!(
+        core.sessions.agent_status(id).observation.activity,
+        Activity::Working
+    );
+    ingest("state=blocked:id=sub:app=other:kind=permission");
+    assert!(!core.sessions.agent_status(id).observation.needs_you());
+    assert_eq!(
+        core.sessions
+            .agent_status(id)
+            .observation
+            .program_status
+            .as_ref()
+            .map_or(0, |p| p.background_tasks),
+        0
+    );
+
+    // 3. Same-app child updates background_tasks without altering root activity, needs_you, or unread.
+    ingest("state=blocked:id=worker-1:app=demo:kind=permission");
+    let with_child = core.sessions.agent_status(id);
+    assert_eq!(with_child.observation.activity, Activity::Working);
+    assert!(!with_child.observation.needs_you());
+    assert_eq!(
+        with_child
+            .observation
+            .program_status
+            .as_ref()
+            .unwrap()
+            .background_tasks,
+        1
+    );
+    assert_eq!(with_child.unread_since, None);
+
+    // 4. Root done settles Completed and marks unread.
+    ingest("state=done:app=demo");
+    let done = core.sessions.agent_status(id);
+    assert_eq!(done.observation.activity, Activity::Idle);
+    assert_eq!(done.observation.outcome, Some(TurnOutcome::Completed));
+    assert!(done.unread_since.is_some());
+
+    // 5. Root clear preserves the latched app so subsequent foreign subshell reports remain ignored.
+    ingest("state=clear:app=demo");
+    assert!(core
+        .sessions
+        .agent_status(id)
+        .observation
+        .program_status
+        .is_none());
+    ingest("state=working:app=other");
+    assert!(core
+        .sessions
+        .agent_status(id)
+        .observation
+        .program_status
+        .is_none());
+    assert_eq!(
+        core.sessions.agent_status(id).observation.activity,
+        Activity::Idle
+    );
+
+    // 6. Non-OSC generic CLI never deadlocks StartupDelivery: settles cleanly via output grace.
+    let start = Instant::now();
+    let mut gate = super::super::startup::StartupDelivery::new_with_adapter(
+        SPEC.runtime.key(),
+        &GENERIC,
+        false,
+        start,
+    );
+    assert!(!gate.output_settled(start));
+    gate.output(b"prompt> ", start + Duration::from_millis(50));
+    assert!(!gate.output_settled(start + Duration::from_secs(2)));
+    assert!(
+        gate.output_settled(start + Duration::from_secs(15)),
+        "non-OSC generic runtime must settle StartupDelivery via silence baseline"
+    );
+}

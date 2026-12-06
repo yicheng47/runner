@@ -63,6 +63,7 @@ impl RuntimeAdapter for CursorAgent {
         PromptChannels {
             system_prompt: false,
             resend_persona_on_fresh: true,
+            ..Default::default()
         }
     }
     fn model_effort_args(&self, model: Option<&str>, _effort: Option<&str>) -> Vec<String> {

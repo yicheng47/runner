@@ -68,6 +68,9 @@ impl Runtime {
     }
 
     pub fn display_name(self) -> &'static str {
+        if let Some(spec) = crate::protocol::runtime_declarative::declarative_spec(self) {
+            return spec.display_name;
+        }
         match self {
             Self::Codex => "Codex",
             Self::ClaudeCode => "Claude Code",
@@ -79,9 +82,14 @@ impl Runtime {
             Self::Grok => "Grok",
             Self::OpenCode => "OpenCode v2",
             Self::Shell => "Shell",
+            #[allow(unreachable_patterns)]
+            _ => self.key(),
         }
     }
     pub fn command(self) -> Option<&'static str> {
+        if let Some(spec) = crate::protocol::runtime_declarative::declarative_spec(self) {
+            return Some(spec.command);
+        }
         match self {
             Self::Codex => Some("codex"),
             Self::ClaudeCode => Some("claude"),
@@ -92,10 +100,13 @@ impl Runtime {
             Self::Cursor => Some("cursor-agent"),
             Self::Grok => Some("grok"),
             Self::OpenCode => Some("opencode"),
-            Self::Shell => None,
+            _ => None,
         }
     }
     pub fn managed_skill_root(self) -> Option<&'static str> {
+        if let Some(spec) = crate::protocol::runtime_declarative::declarative_spec(self) {
+            return spec.managed_skill_root;
+        }
         match self {
             Self::ClaudeCode => Some(".claude/skills"),
             Self::Codex | Self::Pi | Self::Copilot | Self::Cursor | Self::Grok | Self::OpenCode => {
@@ -103,7 +114,7 @@ impl Runtime {
             }
             Self::Trae => Some(".trae/skills"),
             Self::Antigravity => Some(".gemini/antigravity-cli/skills"),
-            Self::Shell => None,
+            _ => None,
         }
     }
     pub fn is_shell(self) -> bool {

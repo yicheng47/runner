@@ -214,13 +214,35 @@ impl std::fmt::Display for CustomFlagsValidationError {
 }
 
 impl std::error::Error for CustomFlagsValidationError {}
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeCapabilities {
     pub usage: bool,
     pub global_skill_toggle: bool,
     pub skill_toggle_requires_marker: bool,
     pub codex_speed: bool,
     pub effort_needs_launch_model: bool,
+    #[serde(default = "default_true")]
+    pub supports_resume: bool,
+    #[serde(default)]
+    pub generic_baseline: bool,
+}
+
+impl Default for RuntimeCapabilities {
+    fn default() -> Self {
+        Self {
+            usage: false,
+            global_skill_toggle: false,
+            skill_toggle_requires_marker: false,
+            codex_speed: false,
+            effort_needs_launch_model: false,
+            supports_resume: true,
+            generic_baseline: false,
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeDefinition {

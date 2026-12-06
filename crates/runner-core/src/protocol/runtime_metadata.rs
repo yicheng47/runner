@@ -1,3 +1,4 @@
+pub use super::runtime_declarative::declarative_spec;
 use super::*;
 pub struct Permissions {
     pub offered: &'static [PermissionMode],
@@ -9,7 +10,28 @@ pub struct Permissions {
     pub mission_bypass: Option<&'static [&'static str]>,
     pub strip_on_mission_resume: bool,
 }
+fn no_permission_args(_: PermissionMode) -> Vec<String> {
+    Vec::new()
+}
+fn no_permission_matches(_: &[String], _: PermissionMode) -> bool {
+    false
+}
 impl Permissions {
+    pub const fn baseline(
+        strip_flags: &'static [(&'static str, bool)],
+        mission_bypass: Option<&'static [&'static str]>,
+    ) -> Self {
+        Self {
+            offered: &[],
+            strip_flags,
+            equals_on_bool: false,
+            variadic_flag: None,
+            args: no_permission_args,
+            matches: no_permission_matches,
+            mission_bypass,
+            strip_on_mission_resume: false,
+        }
+    }
     pub fn mode_args(&self, mode: PermissionMode) -> Vec<String> {
         (self.args)(mode)
     }
@@ -828,6 +850,9 @@ pub mod opencode {
     }
 }
 pub fn catalog_for(runtime: Runtime) -> Option<RuntimeCatalog> {
+    if let Some(spec) = declarative_spec(runtime) {
+        return Some(spec.catalog());
+    }
     match runtime {
         Runtime::Codex => codex::catalog(),
         Runtime::ClaudeCode => claude_code::catalog(),
@@ -838,7 +863,7 @@ pub fn catalog_for(runtime: Runtime) -> Option<RuntimeCatalog> {
         Runtime::Cursor => cursor_agent::catalog(),
         Runtime::Grok => grok::catalog(),
         Runtime::OpenCode => opencode::catalog(),
-        Runtime::Shell => None,
+        _ => None,
     }
 }
 
@@ -944,18 +969,19 @@ impl RuntimeMetadata {
     /// or corrupting the turn. Codex without steer accepts it for the next turn instead.
     /// Runtimes that leave the text unsubmitted stay idle-only.
     pub fn accepts_input_mid_turn(&self) -> bool {
-        match self.0 {
+        matches!(
+            self.0,
             Runtime::ClaudeCode
-            | Runtime::Codex
-            | Runtime::Pi
-            | Runtime::Antigravity
-            | Runtime::OpenCode => true,
-            Runtime::Copilot | Runtime::Trae | Runtime::Cursor | Runtime::Grok | Runtime::Shell => {
-                false
-            }
-        }
+                | Runtime::Codex
+                | Runtime::Pi
+                | Runtime::Antigravity
+                | Runtime::OpenCode
+        )
     }
     pub fn permissions(&self) -> &'static Permissions {
+        if let Some(spec) = declarative_spec(self.0) {
+            return spec.permissions;
+        }
         match self.0 {
             Runtime::Codex => &codex::PERMISSIONS,
             Runtime::ClaudeCode => &claude_code::PERMISSIONS,
@@ -966,7 +992,7 @@ impl RuntimeMetadata {
             Runtime::Cursor => &cursor_agent::PERMISSIONS,
             Runtime::Grok => &grok::PERMISSIONS,
             Runtime::OpenCode => &opencode::PERMISSIONS,
-            Runtime::Shell => &NO_PERMISSIONS,
+            _ => &NO_PERMISSIONS,
         }
     }
 }

@@ -453,7 +453,7 @@ fn claude_check(
     }
     crate::golden::with_config_env(base_env(base_value), || {
         crate::runtimes::with_conversation_home(root, || {
-            super::super::output::conversation_exists(adapter, None, cwd.to_str(), &env, &key)
+            super::super::output::conversation_exists(adapter, None, cwd.to_str(), &env, None, &key)
         })
     })
 }

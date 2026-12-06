@@ -354,6 +354,7 @@ impl RuntimeAdapter for Antigravity {
         PromptChannels {
             system_prompt: false,
             resend_persona_on_fresh: true,
+            ..Default::default()
         }
     }
     // agy sorts active workspaces lexicographically to choose run_command's cwd;

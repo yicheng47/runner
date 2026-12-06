@@ -266,7 +266,7 @@ fn attach_replay_program_terminal(manager: &SessionManager, runtime: &str) {
         .set_program_status_authority(semantics.program_status_authority);
     state
         .model
-        .set_program_status_root_app(semantics.program_status_root_app);
+        .set_program_status_root_filter(semantics.program_status_root_filter);
     state
         .model
         .set_program_status_transcript_outcomes(semantics.program_status_transcript_outcomes);
@@ -381,7 +381,6 @@ fn install_replay_handle(
 ) {
     let handle = SessionHandle {
         startup: None,
-        #[cfg(windows)]
         pending_first_turn: None,
         id: ID.into(),
         mission_id: Some("scenario-mission".into()),
@@ -766,7 +765,7 @@ fn replay(path: &Path) -> Value {
                             ),
                         ]);
                         let adapter = crate::runtimes::for_key(&header.runtime);
-                        result = json!({"history_exists":adapter.conversation_exists(&key, &crate::runtimes::ProbeContext {cwd:Some(&cwd),role_env:&env}),
+                        result = json!({"history_exists":adapter.conversation_exists(&key, &crate::runtimes::ProbeContext {cwd:Some(&cwd),role_env:&env,app_data_dir:None}),
                             "missing_reuses_key":adapter.missing_conversation().reuse_key,
                             "missing_resume_on_launch":adapter.missing_conversation().resume_on_launch});
                     }

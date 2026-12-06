@@ -513,7 +513,9 @@ record!(RuntimeCapabilities {
     global_skill_toggle,
     skill_toggle_requires_marker,
     codex_speed,
-    effort_needs_launch_model
+    effort_needs_launch_model,
+    supports_resume,
+    generic_baseline
 });
 variant!(RuntimeCatalogEntry => Self::for_runtime(Runtime::Codex).unwrap());
 record!(RuntimeCatalogOption {

@@ -50,13 +50,37 @@ const GROK_CAPTION: &str =
 const READ_ONLY_CAPTION: &str =
     "ui.every_skill_in_these_roots_loads_in_every_new_session_runner_does_not_toggle_skills_for_th";
 
-pub(crate) fn runtime_ui(runtime: Runtime) -> RuntimeUi {
-    let mut ui = RuntimeUi {
-        icon: "message-square.svg", tint: theme::text(), skills_caption: crate::i18n::text(READ_ONLY_CAPTION),
+fn default_runtime_ui() -> RuntimeUi {
+    RuntimeUi {
+        icon: "message-square.svg",
+        tint: theme::text(),
+        skills_caption: crate::i18n::text(READ_ONLY_CAPTION),
         skill_toggle_hint: crate::i18n::text("ui.applies_to_every_new_claude_code_session_inside_runner_or_not_writes_only_skilloverrides_i"),
-        usage_title: "Codex", usage_refresh_spinner: "usage-codex-refreshing", usage_checking_spinner: "usage-codex-checking",
-        usage_week: "Week", usage_invalid: crate::i18n::text("ui.couldn_t_reach_anthropic"), usage_groups: false, usage_order: u8::MAX,
-    };
+        usage_title: "Codex",
+        usage_refresh_spinner: "usage-codex-refreshing",
+        usage_checking_spinner: "usage-codex-checking",
+        usage_week: "Week",
+        usage_invalid: crate::i18n::text("ui.couldn_t_reach_anthropic"),
+        usage_groups: false,
+        usage_order: u8::MAX,
+    }
+}
+
+pub(crate) fn runtime_ui_for_declarative(
+    spec: &runner_core::protocol::runtime_declarative::DeclarativeRuntimeSpec,
+) -> RuntimeUi {
+    let mut ui = default_runtime_ui();
+    if !spec.icon.is_empty() {
+        ui.icon = spec.icon;
+    }
+    ui
+}
+
+pub(crate) fn runtime_ui(runtime: Runtime) -> RuntimeUi {
+    if let Some(spec) = runner_core::protocol::runtime_metadata::declarative_spec(runtime) {
+        return runtime_ui_for_declarative(spec);
+    }
+    let mut ui = default_runtime_ui();
     match runtime {
         Runtime::ClaudeCode => {
             ui.icon = "claude.svg";
@@ -116,6 +140,8 @@ pub(crate) fn runtime_ui(runtime: Runtime) -> RuntimeUi {
             ui.icon = "square-terminal.svg";
             ui.tint = theme::accent();
         }
+        #[allow(unreachable_patterns)]
+        _ => {}
     }
     ui
 }

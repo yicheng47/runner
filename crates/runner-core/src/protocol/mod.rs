@@ -62,6 +62,7 @@ where
     <Option<T> as serde::Deserialize>::deserialize(deserializer).map(Some)
 }
 
+pub mod runtime_declarative;
 pub mod runtime_metadata;
 pub mod runtime_options;
 

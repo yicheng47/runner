@@ -2943,8 +2943,10 @@ fn hook_status_argv_survives_a_batch_shim_launch_windows() {
                 codex_speed: None,
                 codex_tui_workspace: false,
                 system_prompt: None,
+                system_prompt_body: None,
                 first_turn: None,
                 mission: false,
+                windows_batch_shim: false,
             },
         ));
         args.extend([

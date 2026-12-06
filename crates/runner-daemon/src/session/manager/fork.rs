@@ -418,7 +418,6 @@ impl SessionManager {
                                 )
                                 .with_status_hooks(status_hooks_enabled)
                             }),
-                        #[cfg(windows)]
                         pending_first_turn: None,
                         id: session_id.clone(),
                         mission_id: None,
@@ -454,12 +453,14 @@ impl SessionManager {
                             .and_then(|accounts| accounts.conversation_origin(&fork_definition));
                         let cwd = resolved_cwd.clone();
                         let env = self.probe_env(crate::runtimes::for_key(&runtime), &role.env);
+                        let check_app_data_dir = app_data_dir.to_path_buf();
                         Box::new(move || {
                             super::output::conversation_exists(
                                 crate::runtimes::for_key(&runtime),
                                 account_origin.as_deref(),
                                 cwd.as_deref(),
                                 &env,
+                                Some(check_app_data_dir.as_path()),
                                 &key,
                             )
                         }) as super::output::ConversationCheck

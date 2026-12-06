@@ -224,7 +224,7 @@ impl RuntimeAdapter for Codex {
     fn status_semantics(&self) -> StatusSemantics {
         StatusSemantics {
             program_status_authority: true,
-            program_status_root_app: Some("codex"),
+            program_status_root_filter: ProgramStatusRootFilter::Fixed("codex"),
             program_status_transcript_outcomes: true,
             ..Default::default()
         }

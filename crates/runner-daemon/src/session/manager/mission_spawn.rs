@@ -99,10 +99,8 @@ impl SessionManager {
             slot.effort_override.as_deref(),
         )?;
         let mut role = effective.unwrap_or_else(|| role.clone());
-        if crate::runtimes::for_key(&role.runtime)
-            .capabilities()
-            .codex_speed
-        {
+        let adapter = self.runtime_adapter(&role.runtime);
+        if adapter.capabilities().codex_speed {
             role.codex_speed = slot.codex_speed_override.or(role.codex_speed);
         }
         let mut launch_definition = crate::session::launch_definition::from_effective(&role);
@@ -111,9 +109,7 @@ impl SessionManager {
             == crate::model::PromptDelivery::NativeFile)
             .then(|| system_prompt.clone())
             .flatten();
-        role.args = crate::runtimes::for_key(&role.runtime)
-            .permissions()
-            .apply_mission(&role.args);
+        role.args = adapter.permissions().apply_mission(&role.args);
         let mut role = self.resolve_role_executable(&role, &pool)?;
         let launch_options =
             launch_options.unwrap_or_else(|| Self::runtime_launch_options(&pool, &role.runtime));
@@ -123,7 +119,7 @@ impl SessionManager {
                 .expect("runtime shell environment lock poisoned")
                 .clone()
         });
-        if let Some(accounts) = crate::runtimes::for_key(&role.runtime).accounts() {
+        if let Some(accounts) = adapter.accounts() {
             accounts.prepare_spawn(
                 &pool,
                 &mut role,
@@ -132,12 +128,6 @@ impl SessionManager {
                 true,
             )?;
         }
-
-        // Agent-native session resume: this is a *fresh* session row, so
-        // there's no prior key to inherit. The runtime adapter still
-        // self-assigns a UUID for claude-code (`--session-id <uuid>`) so
-        // a future `SessionManager::resume` can hand it back.
-        let plan = crate::runtimes::for_key(&role.runtime).resume_plan(None);
 
         // Working directory: mission cwd if set, else role override, else
         // inherit parent's. The mission-level cwd is what the operator typed
@@ -192,12 +182,23 @@ impl SessionManager {
                 conflict,
             );
         }
-        let prompt_file = system_prompt
-            .as_deref()
+        // Agent-native session resume: this is a *fresh* session row, so
+        // there's no prior key to inherit. The runtime adapter still
+        // self-assigns a UUID/file when supported so a future
+        // `SessionManager::resume` can hand it back.
+        let plan = adapter.resume_plan_in(&crate::runtimes::ResumeContext {
+            app_data_dir,
+            session_id: &session_id,
+            prior_key: None,
+        });
+        let prompt_channels = adapter.prompt_channels();
+        let prompt_file = (!prompt_channels.system_prompt_inline)
+            .then_some(system_prompt.as_deref())
+            .flatten()
             .map(|body| crate::session::system_prompt::write(app_data_dir, &session_id, body))
             .transpose()?;
         let (first_turn, capture_prompt_marker) =
-            Self::capture_prompt_marker(&role.runtime, &session_id, first_turn);
+            self.capture_prompt_marker_for(&role.runtime, &session_id, first_turn);
         let mut spec = self.base_spawn_spec_with_shell_env(
             session_id.clone(),
             &role,
@@ -214,7 +215,7 @@ impl SessionManager {
             mission.crew_id.as_deref(),
             &mission.id,
         );
-        let first_turn_delivered_via_argv = self.apply_runtime_args_with_options(
+        let apply_args = self.apply_runtime_args_with_options_and_prompt(
             &mut spec,
             &role,
             &plan,
@@ -222,12 +223,17 @@ impl SessionManager {
             prompt_file
                 .as_ref()
                 .and_then(crate::session::system_prompt::PromptFile::path),
+            system_prompt.as_deref(),
             first_turn.as_deref(),
             Some(&mission_bus_dir),
             Some(&pool),
             &launch_options,
-        );
-        if let Some(accounts) = crate::runtimes::for_key(&role.runtime).accounts() {
+        )?;
+        let first_turn_delivered_via_argv = apply_args.delivered_via_argv;
+        let force_paste_first_turn = apply_args.inline_system_prompt_folded;
+        let windows_batch_fallback = apply_args.windows_batch_fallback;
+        let effective_first_turn = apply_args.paste_first_turn.or(first_turn);
+        if let Some(accounts) = adapter.accounts() {
             accounts.apply_spawn_spec(&pool, &launch_definition, &role, &mut spec)?;
         }
 
@@ -287,7 +293,9 @@ impl SessionManager {
             size_source,
             plan,
             first_turn_delivered_via_argv,
-            first_turn,
+            force_paste_first_turn,
+            windows_batch_fallback,
+            first_turn: effective_first_turn,
             resolved_cwd,
             row_started_at: started_at,
             capture_prompt_marker,
@@ -335,6 +343,8 @@ impl SessionManager {
             mut size_source,
             plan,
             first_turn_delivered_via_argv,
+            force_paste_first_turn,
+            windows_batch_fallback,
             first_turn,
             resolved_cwd,
             row_started_at,
@@ -383,8 +393,7 @@ impl SessionManager {
         }
 
         let spawn_started_at_dt = Utc::now();
-        #[cfg(windows)]
-        let first_turn_deadline = Instant::now() + WINDOWS_FIRST_TURN_TIMEOUT;
+        let first_turn_deadline = self.pending_first_turn_deadline();
         // The row has been visible since registration. A measurement can
         // arrive before its trailing persistence settle, so manager memory
         // wins over the row and the registration hint.
@@ -414,11 +423,13 @@ impl SessionManager {
             None,
             &spec.env,
         )?;
-        let capture_root =
-            match crate::runtimes::for_key(&role.runtime).key_capture_for_spawn(&spec) {
-                crate::runtimes::KeyCapture::RolloutScan { sessions_root } => sessions_root,
-                _ => None,
-            };
+        let capture_root = match self
+            .runtime_adapter(&role.runtime)
+            .key_capture_for_spawn(&spec)
+        {
+            crate::runtimes::KeyCapture::RolloutScan { sessions_root } => sessions_root,
+            _ => None,
+        };
         let spawning = self.shutdown.read().unwrap();
         if *spawning {
             return Err(Error::msg("runnerd is stopping"));
@@ -518,16 +529,25 @@ impl SessionManager {
             &events,
         );
         let runtime_session_for_log = rt_session.session_id.clone();
+        let pending_first_turn = self.build_pending_first_turn(
+            &role,
+            &plan,
+            first_turn.as_deref(),
+            first_turn_delivered_via_argv,
+            force_paste_first_turn,
+            windows_batch_fallback,
+            first_turn_deadline,
+        );
         self.install_handle(
             &session_id,
             SessionHandle {
-                startup: Some(startup::StartupDelivery::new(
+                startup: Some(startup::StartupDelivery::new_with_adapter(
                     &role.runtime,
+                    self.runtime_adapter(&role.runtime),
                     !plan.resuming && first_turn.is_some(),
                     super::super::clock::now(),
                 )),
-                #[cfg(windows)]
-                pending_first_turn: None,
+                pending_first_turn,
                 id: session_id.clone(),
                 mission_id: Some(mission.id.clone()),
                 role_id: Some(role.id.clone()),
@@ -553,16 +573,6 @@ impl SessionManager {
             SessionActivityState::Busy,
             StatusSource::Spawn,
             events.as_ref(),
-        );
-
-        #[cfg(windows)]
-        self.queue_windows_batch_first_turn(
-            &session_id,
-            &role,
-            &plan,
-            first_turn.as_deref(),
-            first_turn_delivered_via_argv,
-            first_turn_deadline,
         );
 
         let forwarder = self.start_forwarder_thread(
@@ -632,7 +642,8 @@ impl SessionManager {
         events: Arc<dyn SessionEvents>,
         first_turn: Option<String>,
     ) -> Result<SpawnedSession> {
-        let (system_prompt, first_turn) = crate::runtimes::for_key(&role.runtime)
+        let (system_prompt, first_turn) = self
+            .runtime_adapter(&role.runtime)
             .prompt_channels()
             .split(router::prompt::SessionPromptKind::Member, first_turn);
         self.spawn_with_prompt_channels(

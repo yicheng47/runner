@@ -106,7 +106,6 @@ impl StartupFixture {
                     pending_turn,
                     now,
                 )),
-                #[cfg(windows)]
                 pending_first_turn: None,
                 id: "session".into(),
                 mission_id: Some("mission".into()),
@@ -257,7 +256,7 @@ fn router_holds_startup_deliveries_until_hook_turn_completion_and_resets_on_resu
         let output = fixture.launch(runtime.key(), true, now);
         fixture.held();
         let semantics = crate::runtimes::adapter(runtime).status_semantics();
-        let app = semantics.program_status_root_app;
+        let app = semantics.program_status_root_filter.fixed_app();
         if let Some(app) = app {
             fixture.program_status(app, P::Idle, None);
         } else {
@@ -1689,7 +1688,8 @@ fn a_return_that_starts_no_turn_frees_the_member_for_its_queued_notice() {
         let output = fixture.launch(runtime.key(), false, Instant::now());
         let app = crate::runtimes::adapter(runtime)
             .status_semantics()
-            .program_status_root_app
+            .program_status_root_filter
+            .fixed_app()
             .unwrap();
         fixture.program_status(app, runner_terminal::program_status::State::Idle, None);
         let stop = output.stop_flag();
@@ -2014,7 +2014,8 @@ fn working_qualifying_members_are_deliverable_and_every_hold_still_blocks_them()
         let output = fixture.launch(runtime.key(), false, Instant::now());
         let app = crate::runtimes::adapter(runtime)
             .status_semantics()
-            .program_status_root_app
+            .program_status_root_filter
+            .fixed_app()
             .unwrap();
         fixture.program_status(app, runner_terminal::program_status::State::Idle, None);
         fixture.program_status(app, runner_terminal::program_status::State::Working, None);
@@ -2102,7 +2103,8 @@ fn working_qualifying_members_are_deliverable_and_every_hold_still_blocks_them()
         let (fixture, _output) = working(runtime);
         let app = crate::runtimes::adapter(runtime)
             .status_semantics()
-            .program_status_root_app
+            .program_status_root_filter
+            .fixed_app()
             .unwrap();
         fixture.program_status(
             app,

@@ -108,6 +108,9 @@ pub(super) fn custom_flags_validation_error_message(error: &CustomFlagsValidatio
 }
 
 pub(super) fn custom_flags_placeholder(runtime: Runtime) -> &'static str {
+    if let Some(spec) = runner_core::protocol::runtime_metadata::declarative_spec(runtime) {
+        return spec.custom_flags_placeholder;
+    }
     match runtime {
         Runtime::Codex => "--search -c model_verbosity=high",
         Runtime::ClaudeCode => "--verbose --max-budget-usd 5",
@@ -118,7 +121,7 @@ pub(super) fn custom_flags_placeholder(runtime: Runtime) -> &'static str {
         Runtime::Cursor => "--verbose",
         Runtime::Grok => "--verbose",
         Runtime::OpenCode => "--print-logs",
-        Runtime::Shell => "",
+        _ => "",
     }
 }
 

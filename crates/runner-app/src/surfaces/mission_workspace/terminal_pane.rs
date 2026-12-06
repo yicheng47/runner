@@ -397,7 +397,7 @@ impl MissionWorkspace {
         let restart_id = resume_id.clone();
         SessionOverlay::ended(
             format!("slot-stopped-{resume_id}"),
-            stopped_slot_description(&session.handle, others),
+            stopped_slot_description(&session.handle, others, slot_resumability(session, &[])),
             move |window, cx| {
                 resume.update(cx, |this, cx| {
                     this.act_on_slot(&resume_id, SessionControlKind::Resume, window, cx)
@@ -424,7 +424,7 @@ impl MissionWorkspace {
         let archive_root = root;
         SessionOverlay::ended(
             "mission-paused",
-            crate::i18n::text("ui.all_slots_are_paused_resume_to_respawn_every_slot_and_pick_up_the_conversation_the_event_l"),
+            mission_paused_description(&self.members(), &[]),
             move |window, cx| {
                 resume_root.update(cx, |this, cx| this.resume_open_mission(window, cx));
             },
@@ -434,7 +434,7 @@ impl MissionWorkspace {
         )
         .mission_paused()
         .title(crate::i18n::text("ui.mission_paused"))
-            .into_any_element()
+        .into_any_element()
     }
 
     pub(super) fn render_duplicate_mission_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
