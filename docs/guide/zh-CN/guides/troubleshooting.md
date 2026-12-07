@@ -59,7 +59,7 @@ runner --version
 
 打开成员终端，检查登录、审批或未完成的提示。部分运行时通过终端活动估计工作中与空闲；状态标记并非完成信号。
 
-CLI 监控请运行 `runner mission show <mission-id> --json`，并阅读跟随命令的 stderr。所有会话停止、任务结束或连接错误时，跟随命令都可能退出。如果工作仍在进行，请按监控程序打印的恢复命令继续。恢复已停止任务后，需要重新启动监控。
+对于 CLI 消息流监控（`runner mission feed <mission-id> --watch`），请运行 `runner mission show <mission-id> --json` 并阅读监控命令的 stderr。所有会话停止、任务结束或连接错误时，监控命令都会退出；如果你只想阻塞到任务已稳定、需要处理、失败或结束，而不是持续输出事件，请改用 `runner mission wait <mission-id>`。如果工作仍在进行，请按监控程序打印的恢复命令继续。恢复已停止任务后，需要重新启动监控。
 
 ## MCP 或技能修改未出现
 

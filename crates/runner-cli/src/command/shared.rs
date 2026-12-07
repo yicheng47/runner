@@ -107,7 +107,7 @@ pub(super) fn output_view(command: &Command) -> output::View {
         },
         Command::Mission { command } => match command {
             MissionCommand::List { .. } => View::MissionList,
-            MissionCommand::Show { .. } => View::MissionShow,
+            MissionCommand::Show { .. } | MissionCommand::Wait { .. } => View::MissionShow,
             MissionCommand::Feed { .. } => View::MissionFeed,
             MissionCommand::Resume { .. } => View::Mission,
             MissionCommand::AddRole { .. } => View::RoleChange("Added role"),
@@ -144,7 +144,7 @@ pub(super) fn postprocess_response(cli: &Cli, response: ToolResponse) -> ToolRes
     let Command::Mission {
         command:
             MissionCommand::Feed {
-                follow: false,
+                watch: false,
                 types,
                 from,
                 all,

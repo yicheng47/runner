@@ -59,7 +59,7 @@ For a mission slot, **Restart** intentionally starts a fresh conversation. Use *
 
 Open the member's terminal to check for a login, approval or unfinished prompt. Some runtimes use terminal activity to estimate working and idle; the marker is not a completion signal.
 
-For a CLI watch, run `runner mission show <mission-id> --json` and read stderr from the follower. The follower can exit when all sessions stop, when the mission ends, or on a connection error. If work is still active, follow the resume command printed by the watcher. After resuming a stopped mission, start a new watch.
+For a CLI feed watch (`runner mission feed <mission-id> --watch`), run `runner mission show <mission-id> --json` and read stderr from the watcher. The watcher exits when all sessions stop, when the mission ends, or on a connection error; if you want to block until the mission settles, needs you, fails, or ends instead of streaming events, use `runner mission wait <mission-id>`. If work is still active, run the resume command printed by the watcher. After resuming a stopped mission, start a new watch.
 
 ## MCP or skill changes do not appear
 

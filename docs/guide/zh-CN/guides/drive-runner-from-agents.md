@@ -25,7 +25,7 @@ runner role list --json
 
 ```sh
 mission=$(runner mission start --crew "Pair coding" --title "Fix the login bug" --cwd /absolute/path/to/project --goal-file brief.md -q)
-runner mission feed "$mission" --follow --json
+runner mission feed "$mission" --watch --json
 ```
 
 Windows PowerShell：
@@ -33,12 +33,12 @@ Windows PowerShell：
 ```powershell
 $mission = runner mission start --crew "Pair coding" --title "Fix the login bug" --cwd 'C:\Users\you\src\project' --goal-file brief.md -q
 if ($LASTEXITCODE -ne 0) { throw 'Mission start failed' }
-runner mission feed $mission --follow --json
+runner mission feed $mission --watch --json
 ```
 
 将小队名、标题和目录替换为自己的值。`--goal-file -` 从标准输入读取；使用文件路径可避免不同 Shell 的输入重定向差异。如果项目已指定文件夹，可用 `--project "My app"` 替代 `--cwd`。在 `runner mission start` 或 `runner chat start` 时传入 `--worktree <branch>`（可选 `--base <ref>`），可在 `.worktrees/` 下为本次启动创建或复用链接工作树；也可以通过 `runner worktree create|list|remove` 单独管理工作树（见 [CLI 参考](../reference/cli.md#runner-worktree)）。若未在首次引导中取消勾选，引导会创建 **Pair coding** 起步小队；如果尚未存在任何小队，省略 `--crew` 时会提示如何创建。
 
-跟随命令会显示新事件，直到任务结束或所有会话退出。按 **Ctrl+C** 只结束跟随，不会停止任务。可以在一个终端中保持跟随，另开终端运行其他命令。
+监控命令（`--watch`，也兼容 `--follow`）会显示新事件，直到任务结束或所有会话退出。按 **Ctrl+C** 只结束监控，不会停止任务。可以在一个终端中保持监控，另开终端运行其他命令。如果你只想阻塞等待任务已稳定、需要处理、失败或结束，而不是持续流式查看事件，请使用下方的 `runner mission wait`。
 
 ## 从 Runner 聊天启动
 
@@ -55,7 +55,11 @@ runner mission list --linked-here
 
 `mission link` 把已有任务关联到当前所在的聊天，在聊天外则关联到 `--chat` 指定的聊天；任务已有关联时会改为新聊天。只能关联未归档的智能体聊天，且它须与任务属于同一项目，或两者都不属于项目。`mission unlink` 解除关联。`mission list --linked-here` 列出关联到当前聊天的任务，便于智能体在上下文压缩后重新找到它们。也可以在左侧边栏中关联，见[聊天与窗口](chats-and-windows.md#聊天下方的关联任务)。
 
-Runner 聊天之外的智能体没有关联，也收不到汇报。它会告诉你任务 ID，你可以在应用中或用 `runner mission feed <mission-id> --follow` 跟进任务。
+Runner 聊天之外的智能体没有关联，也收不到汇报。它会告诉你任务 ID，你可以在应用中或用 `runner mission feed <mission-id> --watch` 跟进任务。需要在同样状态切换时被唤醒的外部协调器或脚本可以阻塞在 `runner mission wait <mission-id> [--json] [--timeout <duration>]`：它静默等待直到任务已稳定（`0`）、需要处理（`10`）、失败（`11`）、已中断/已停止/已归档（`12`）或达到 `--timeout`（`13`），随后向 stdout 打印一次 `mission show` 快照并退出。
+
+```sh
+runner mission wait <mission-id> --json --timeout 30m
+```
 
 ## 发送消息并回答问题
 
@@ -100,10 +104,15 @@ runner mission add-role <returned-mission-id> reviewer --task "Review the coder'
 
 | 代码 | 含义 | 下一步 |
 | --- | --- | --- |
-| `0` | 成功 | 阅读结果 |
+| `0` | 成功（`mission wait` 表示任务已稳定） | 阅读结果 |
 | `1` | Runner 拒绝请求、发生协议错误或监控失败 | 阅读 stderr；监控失败不证明任务已停止 |
-| `2` | 用法或引用无效 | 阅读该命令的 `--help`，检查名称或 ID |
+| `2` | 用法、引用或 `--timeout` 时长无效 | 阅读该命令的 `--help`，检查名称、ID 或时长语法 |
 | `3` | Runner 未运行或无法作为运行中服务连接 | 打开 Runner 后重试 |
 | `5` | 沙箱阻止访问 | 使用宿主权限机制在沙箱外重试同一命令 |
+| `10` | `mission wait`：任务需要处理（有待回答问题或成员等待输入/审批） | 阅读打印的快照并回答或处理 |
+| `11` | `mission wait`：任务失败（成员崩溃或回合失败） | 检查打印的快照与任务消息流 |
+| `12` | `mission wait`：任务因重启中断、已停止或已归档 | 检查打印的快照；按需向中断成员发消息或恢复 |
+| `13` | `mission wait`：仍在工作中时 `--timeout` 超时 | 检查打印的最新快照，按需继续等待 |
+| `130` | `mission wait`：被 Ctrl+C（`SIGINT`）中断 | 任务仍在运行；再次运行 `mission wait` 可继续等待 |
 
 退出码 `5` 无法判断 Runner 是否运行。沙箱中的智能体应先为同一命令请求访问，再诊断应用。

@@ -25,7 +25,7 @@ Write a UTF-8 `brief.md` containing the task, directory assumptions, validation 
 
 ```sh
 mission=$(runner mission start --crew "Pair coding" --title "Fix the login bug" --cwd /absolute/path/to/project --goal-file brief.md -q)
-runner mission feed "$mission" --follow --json
+runner mission feed "$mission" --watch --json
 ```
 
 In Windows PowerShell:
@@ -33,12 +33,12 @@ In Windows PowerShell:
 ```powershell
 $mission = runner mission start --crew "Pair coding" --title "Fix the login bug" --cwd 'C:\Users\you\src\project' --goal-file brief.md -q
 if ($LASTEXITCODE -ne 0) { throw 'Mission start failed' }
-runner mission feed $mission --follow --json
+runner mission feed $mission --watch --json
 ```
 
 Replace the crew name, title and directory with yours. `--goal-file -` reads standard input; a file path avoids shell-specific input-redirection differences. Use `--project "My app"` instead of `--cwd` when the project already names the folder. Pass `--worktree <branch>` (with optional `--base <ref>`) on `runner mission start` or `runner chat start` to create or reuse a linked worktree under `.worktrees/` for that launch, or manage them separately with `runner worktree create|list|remove` (see [CLI reference](../reference/cli.md#runner-worktree)). Setup creates the **Pair coding** starter crew unless opted out; if no crews exist yet, omitting `--crew` prints how to create one.
 
-The follower displays new events until the mission ends or all its sessions exit. Pressing **Ctrl+C** ends your follower; it does not stop the mission. Leave it running in one terminal and use another for commands.
+The watcher (`--watch`, also accepted as `--follow`) displays new events until the mission ends or all its sessions exit. Pressing **Ctrl+C** ends your watch; it does not stop the mission. Leave it running in one terminal and use another for commands. If you only want to block until the mission settles, needs you, fails, or ends instead of streaming events, use `runner mission wait` below.
 
 ## Start from a Runner chat
 
@@ -55,7 +55,11 @@ runner mission list --linked-here
 
 `mission link` links an existing mission to the chat it runs in, or to `--chat` from outside a chat, and moves a link the mission already has. Only an agent chat that is not archived can be linked, in the mission's project or with both outside a project. `mission unlink` removes the link. `mission list --linked-here` lists the missions linked to the current chat, which helps an agent find them again after a compaction. You can also link from the left sidebar, as [Chats and windows](chats-and-windows.md#missions-under-the-chat-that-started-them) describes.
 
-An agent outside a Runner chat gets no link and no reports. It tells you the mission ID, and you follow the mission in the app or with `runner mission feed <mission-id> --follow`.
+An agent outside a Runner chat gets no link and no reports. It tells you the mission ID, and you follow the mission in the app or with `runner mission feed <mission-id> --watch`. An external coordinator or script that needs to wake on the same state transitions can block on `runner mission wait <mission-id> [--json] [--timeout <duration>]`: it stays silent until the mission settles (`0`), needs you (`10`), fails (`11`), is interrupted, stopped or archived (`12`), or hits `--timeout` (`13`), then prints one `mission show` snapshot to stdout and exits.
+
+```sh
+runner mission wait <mission-id> --json --timeout 30m
+```
 
 ## Send a message and answer a question
 
@@ -100,10 +104,15 @@ Started from a Runner chat, the mission links to that chat as above. These membe
 
 | Code | Meaning | Next step |
 | --- | --- | --- |
-| `0` | Success | Read the result |
+| `0` | Success (or mission settled for `mission wait`) | Read the result |
 | `1` | Runner refused the request, a protocol error occurred, or a watch failed | Read stderr; a watch failure does not prove the mission stopped |
-| `2` | Invalid usage or reference | Read that command's `--help` and check names or IDs |
+| `2` | Invalid usage, reference, or `--timeout` duration | Read that command's `--help` and check names, IDs, or duration syntax |
 | `3` | Runner is not running or could not be reached as a running service | Open Runner and retry |
 | `5` | A sandbox blocked access | Retry the same command outside the sandbox with the host's permission mechanism |
+| `10` | `mission wait`: mission needs you (pending question or member waiting for input/approval) | Read the printed snapshot and answer or respond |
+| `11` | `mission wait`: mission failed (crashed member or failed turn) | Inspect the printed snapshot and mission feed |
+| `12` | `mission wait`: mission interrupted by restart, stopped, or archived | Inspect the printed snapshot; message interrupted members or resume if needed |
+| `13` | `mission wait`: `--timeout` elapsed while still working | Inspect the printed latest snapshot and wait again if needed |
+| `130` | `mission wait`: interrupted by Ctrl+C (`SIGINT`) | The mission continues running; run `mission wait` again to resume waiting |
 
 Exit `5` does not establish whether Runner is running. A sandboxed agent should request access for the same command before diagnosing the app.

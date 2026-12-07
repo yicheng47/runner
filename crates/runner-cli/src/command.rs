@@ -27,6 +27,7 @@ mod role;
 mod session;
 mod shared;
 mod status;
+mod wait;
 mod worktree;
 
 use ask::*;
@@ -43,7 +44,13 @@ use role::*;
 use session::*;
 use shared::*;
 use status::*;
+use wait::*;
 use worktree::*;
+
+enum CommandOutcome {
+    Output { response: ToolResponse, code: i32 },
+    Done,
+}
 
 pub fn run(cli: Cli) -> i32 {
     if let Command::Remote { command } = &cli.command {
@@ -88,12 +95,12 @@ pub fn run(cli: Cli) -> i32 {
         }
     };
     let code = match runtime.block_on(run_remote(&cli, &context, session.as_deref())) {
-        Ok(Some(response)) => {
+        Ok(CommandOutcome::Output { response, code }) => {
             let response = postprocess_response(&cli, response);
             output::print(&response, cli.json, cli.quiet, output_view(&cli.command));
-            0
+            code
         }
-        Ok(None) => 0,
+        Ok(CommandOutcome::Done) => 0,
         Err(error) => {
             eprintln!("{}", error.message);
             error.code
@@ -388,16 +395,29 @@ fn validate_remote_with(
             command:
                 MissionCommand::Feed {
                     types,
-                    follow,
+                    watch,
                     limit,
                     ..
                 },
         } => {
             parse_feed_types(types.as_deref())?;
-            if *follow && *limit == Some(0) {
+            if *watch && *limit == Some(0) {
                 return Err(CliError::usage(
-                    "runner mission feed: --follow requires a positive --limit",
+                    "runner mission feed: --watch requires a positive --limit",
                 ));
+            }
+            Ok(())
+        }
+        Command::Mission {
+            command: MissionCommand::Wait { mission, timeout },
+        } => {
+            if mission.trim().is_empty() {
+                return Err(CliError::usage(
+                    "runner mission wait: mission ID must not be empty",
+                ));
+            }
+            if let Some(timeout) = timeout.as_deref() {
+                parse_duration(timeout)?;
             }
             Ok(())
         }
@@ -425,19 +445,28 @@ async fn run_remote(
     cli: &Cli,
     context: &BusContext,
     session: Option<&str>,
-) -> Result<Option<ToolResponse>, CliError> {
+) -> Result<CommandOutcome, CliError> {
     if let Command::Daemon { command } = &cli.command {
-        return daemon_command(command).map(Some);
+        return daemon_command(command)
+            .map(|response| CommandOutcome::Output { response, code: 0 });
+    }
+    if let Command::Mission {
+        command: MissionCommand::Wait { mission, timeout },
+    } = &cli.command
+    {
+        let timeout = timeout.as_deref().map(parse_duration).transpose()?;
+        return run_mission_wait(mission, timeout).await;
     }
     let client = SocketClient::connect().await?;
     if matches!(cli.command, Command::Status) {
-        return status_response(&client, context).map(Some);
+        return status_response(&client, context)
+            .map(|response| CommandOutcome::Output { response, code: 0 });
     }
     if let Command::Mission {
         command:
             MissionCommand::Feed {
                 mission,
-                follow: true,
+                watch: true,
                 since,
                 limit,
                 oldest_first,
@@ -464,11 +493,11 @@ async fn run_remote(
             &mut std::io::stderr(),
         )
         .await?;
-        return Ok(None);
+        return Ok(CommandOutcome::Done);
     }
     run_connected(&client, cli, context, session)
         .await
-        .map(Some)
+        .map(|response| CommandOutcome::Output { response, code: 0 })
 }
 
 /// `session` is the caller's `RUNNER_SESSION_ID`, when it runs in an agent session.

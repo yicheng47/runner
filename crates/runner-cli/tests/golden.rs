@@ -552,6 +552,8 @@ cli_cases! {
     mission_show_linked => vec!["mission", "show", "mission-running"],
     mission_list_linked_here => vec!["mission", "list", "--linked-here"],
     mission_feed => vec!["mission", "feed", MISSION, "--oldest-first"],
+    mission_wait_ended => vec!["mission", "wait", MISSION],
+    mission_wait_needs_you => vec!["mission", "wait", "mission-running"],
     mission_answer => vec!["mission", "answer", MISSION, EVENTS[1], "yes"],
     chat_start => vec!["chat", "start", "coder", "--cwd", "not-a-directory"],
     chat_start_runtime => vec!["chat", "start", "--runtime", "codex", "--cwd", "not-a-directory"],
@@ -793,6 +795,7 @@ offline_goldens! {
     unknown_command => vec!["unknown-command"],
     mission_list_linked_here => vec!["mission", "list", "--linked-here"],
     mission_link_outside_a_chat => vec!["mission", "link", "mission-fixture"],
+    mission_wait_invalid_timeout => vec!["mission", "wait", "mission-fixture", "--timeout", "0s"],
 }
 
 offline_goldens! {
@@ -870,6 +873,7 @@ offline_goldens! {
     mission_link => vec!["mission", "link", "--help"],
     mission_unlink => vec!["mission", "unlink", "--help"],
     mission_feed => vec!["mission", "feed", "--help"],
+    mission_wait => vec!["mission", "wait", "--help"],
     mission_answer => vec!["mission", "answer", "--help"],
     chat_start => vec!["chat", "start", "--help"],
     session_list => vec!["session", "list", "--help"],
@@ -1219,105 +1223,634 @@ fn built_follower_receives_appends_and_reports_disconnect_with_its_last_cursor()
             let _ = self.0.wait();
         }
     }
+    for flag in ["--watch", "--follow"] {
+        let mut fixture = Fixture::new();
+        fixture.start();
+        let mut follower = Follower(
+            fixture
+                .command(false)
+                .args([
+                    "mission",
+                    "feed",
+                    "mission-running",
+                    flag,
+                    "--json",
+                    "--oldest-first",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let stdout = follower.0.stdout.take().unwrap();
+        let (sender, lines) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines() {
+                if sender.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        let first: serde_json::Value = serde_json::from_str(
+            &lines
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first["id"], EVENTS[1]);
+        let mission_dir = fixture
+            .data
+            .join("crews")
+            .join(CREW)
+            .join("missions/mission-running");
+        let log = EventLog::open(&mission_dir).unwrap();
+        let appended = log
+            .append(EventDraft::signal(
+                Some(CREW),
+                "mission-running",
+                "human",
+                SignalType::new("fixture_event"),
+                serde_json::json!({"text": "pushed fixture message"}),
+            ))
+            .unwrap();
+        let second: serde_json::Value =
+            serde_json::from_str(&lines.recv_timeout(Duration::from_secs(5)).unwrap().unwrap())
+                .unwrap();
+        assert_eq!(second["id"], appended.id);
+        assert_eq!(second["payload"]["text"], "pushed fixture message");
+        let cursor = log
+            .read_from_lossy(0)
+            .unwrap()
+            .0
+            .iter()
+            .find(|entry| entry.event.id == appended.id)
+            .unwrap()
+            .next_offset;
+        assert_eq!(second["next_offset"], cursor);
+        assert!(cursor > first["next_offset"].as_u64().unwrap());
+        fixture.child.as_mut().unwrap().kill().unwrap();
+        fixture.child.as_mut().unwrap().wait().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = follower.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{flag}: follower did not report daemon disconnect"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(status.code(), Some(3), "{flag}");
+        let mut stderr = String::new();
+        follower
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert!(
+            stderr.contains("watch ended: Runner is not running"),
+            "{flag}: {stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("--since {cursor} --oldest-first --watch --json")),
+            "{flag}: {stderr}"
+        );
+        reader.join().unwrap();
+        assert!(
+            lines.try_iter().next().is_none(),
+            "{flag}: duplicate event after the initial drain"
+        );
+    }
+}
+
+#[test]
+fn built_mission_wait_isolates_concurrent_missions_and_handles_timeout_and_disconnect() {
+    use runner_core::protocol::{wire, Request};
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{mpsc, Arc, Mutex};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    async fn read_frame(
+        reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    ) -> std::io::Result<wire::Frame> {
+        let mut header = [0u8; 4];
+        reader.read_exact(&mut header).await?;
+        let len = u32::from_le_bytes(header) as usize;
+        if !(1..=wire::MAX_FRAME).contains(&len) {
+            return Err(wire::invalid("invalid frame length"));
+        }
+        let mut bytes = vec![0u8; len];
+        reader.read_exact(&mut bytes).await?;
+        Ok(wire::Frame {
+            kind: bytes[0],
+            payload: bytes[1..].to_vec(),
+        })
+    }
+
+    async fn write_frame(
+        writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+        frame: &wire::Frame,
+    ) -> std::io::Result<()> {
+        writer.write_all(&frame.encode()?).await?;
+        writer.flush().await
+    }
+
+    #[cfg(unix)]
+    async fn connect_upstream(endpoint: &IpcEndpoint) -> std::io::Result<tokio::net::UnixStream> {
+        tokio::net::UnixStream::connect(&endpoint.0).await
+    }
+
+    #[cfg(windows)]
+    async fn connect_upstream(
+        endpoint: &IpcEndpoint,
+    ) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match tokio::net::windows::named_pipe::ClientOptions::new().open(&endpoint.0) {
+                Ok(client) => return Ok(client),
+                Err(error) if error.raw_os_error() == Some(231) && Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    struct WaitObserverProxy {
+        #[cfg(windows)]
+        endpoint: IpcEndpoint,
+        status_replied: mpsc::Receiver<String>,
+        stop: Option<tokio::sync::oneshot::Sender<()>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl WaitObserverProxy {
+        fn start(proxy_endpoint: IpcEndpoint, upstream: IpcEndpoint) -> Self {
+            let (tx, rx) = mpsc::channel();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let bind_endpoint = proxy_endpoint.clone();
+            let thread = std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async move {
+                    let mut listener = runner_daemon::ipc::IpcListener::bind(&bind_endpoint)
+                        .expect("bind wait observer proxy");
+                    ready_tx.send(()).unwrap();
+                    let mut tasks = Vec::new();
+                    loop {
+                        let accepted = tokio::select! {
+                            _ = &mut stop_rx => break,
+                            accepted = listener.accept() => accepted,
+                        };
+                        let Ok(client_stream) = accepted else {
+                            break;
+                        };
+                        let upstream = upstream.clone();
+                        let tx = tx.clone();
+                        tasks.push(tokio::spawn(async move {
+                            let Ok(daemon_stream) = connect_upstream(&upstream).await else {
+                                return;
+                            };
+                            let (mut client_read, mut client_write) = client_stream.into_split();
+                            let (mut daemon_read, mut daemon_write) =
+                                tokio::io::split(daemon_stream);
+                            let pending = Arc::new(Mutex::new(HashMap::<u64, String>::new()));
+                            let pending_req = pending.clone();
+                            let client_to_daemon = async move {
+                                while let Ok(frame) = read_frame(&mut client_read).await {
+                                    if frame.kind == wire::REQUEST {
+                                        if let Ok(call) = frame.decode::<wire::Call>() {
+                                            if let Request::mission_status { id } = call.request {
+                                                pending_req.lock().unwrap().insert(call.id, id);
+                                            }
+                                        }
+                                    }
+                                    if write_frame(&mut daemon_write, &frame).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            };
+                            let daemon_to_client = async move {
+                                while let Ok(frame) = read_frame(&mut daemon_read).await {
+                                    if write_frame(&mut client_write, &frame).await.is_err() {
+                                        break;
+                                    }
+                                    if frame.kind == wire::RESPONSE {
+                                        if let Ok(reply) = frame.decode::<wire::Reply>() {
+                                            if let Some(mission_id) =
+                                                pending.lock().unwrap().remove(&reply.id)
+                                            {
+                                                let _ = tx.send(mission_id);
+                                            }
+                                        }
+                                    }
+                                }
+                            };
+                            tokio::select! {
+                                _ = client_to_daemon => {}
+                                _ = daemon_to_client => {}
+                            }
+                        }));
+                    }
+                    for task in tasks {
+                        task.abort();
+                    }
+                });
+            });
+            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            Self {
+                #[cfg(windows)]
+                endpoint: proxy_endpoint,
+                status_replied: rx,
+                stop: Some(stop_tx),
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for WaitObserverProxy {
+        fn drop(&mut self) {
+            if let Some(stop) = self.stop.take() {
+                let _ = stop.send(());
+            }
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn wait_exit(child: &mut Child, timeout: Duration, label: &str) -> std::process::ExitStatus {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "{label} did not exit in time");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn read_output(child: &mut Child) -> (String, String) {
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut stdout)
+            .unwrap();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        (stdout, stderr)
+    }
+
     let mut fixture = Fixture::new();
-    fixture.start();
-    let mut follower = Follower(
-        fixture
+
+    // Invalid and overflowing timeouts fail with usage exit 2 BEFORE connecting
+    // (must not exit 3 against an absent daemon).
+    for invalid_timeout in ["0s", "18446744073709551615s"] {
+        let invalid = fixture
             .command(false)
             .args([
                 "mission",
-                "feed",
+                "wait",
                 "mission-running",
-                "--follow",
-                "--json",
-                "--oldest-first",
+                "--timeout",
+                invalid_timeout,
             ])
+            .output()
+            .unwrap();
+        assert_eq!(invalid.status.code(), Some(2), "{invalid_timeout}");
+        assert!(invalid.stdout.is_empty(), "{invalid_timeout}");
+        assert!(!invalid.stderr.is_empty(), "{invalid_timeout}");
+    }
+
+    fixture.start();
+
+    // Missing syntactically valid full ULID exits 1; missing/invalid/ambiguous prefix exits 2.
+    let missing_full = fixture
+        .command(false)
+        .args(["mission", "wait", "01K5ZCJNP00000000000000999"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        missing_full.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&missing_full.stderr)
+    );
+    assert!(missing_full.stdout.is_empty());
+
+    for usage_target in ["missing", "mission-"] {
+        let bad = fixture
+            .command(false)
+            .args(["mission", "wait", usage_target])
+            .output()
+            .unwrap();
+        assert_eq!(
+            bad.status.code(),
+            Some(2),
+            "{usage_target}: {}",
+            String::from_utf8_lossy(&bad.stderr)
+        );
+        assert!(bad.stdout.is_empty());
+    }
+
+    #[cfg(unix)]
+    let proxy_home = fixture.directory.join("p");
+    #[cfg(target_os = "macos")]
+    let proxy_data = proxy_home.join("Library/Application Support/com.wycstudios.runner-dev");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let proxy_data = proxy_home.join(".local/share/com.wycstudios.runner-dev");
+    #[cfg(unix)]
+    let proxy_endpoint = {
+        std::fs::create_dir_all(&proxy_data).unwrap();
+        IpcEndpoint(proxy_data.join("runnerd.sock"))
+    };
+    #[cfg(windows)]
+    let proxy_endpoint = {
+        let key = fixture._root.path().file_name().unwrap().to_string_lossy();
+        IpcEndpoint(format!(r"\\.\pipe\runnerd-wait-proxy-{key}").into())
+    };
+    let proxy = WaitObserverProxy::start(proxy_endpoint, fixture.endpoint.clone());
+    let proxy_command = || {
+        let mut cmd = fixture.command(false);
+        #[cfg(unix)]
+        cmd.env("HOME", &proxy_home)
+            .env("XDG_DATA_HOME", proxy_home.join(".local/share"));
+        #[cfg(windows)]
+        cmd.env("RUNNER_TEST_DAEMON_ENDPOINT", &proxy.endpoint.0);
+        cmd
+    };
+
+    let start_empty = |title: &str| {
+        let out = fixture
+            .command(false)
+            .args(["mission", "start", "--title", title, "-q"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "start {title}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+
+    let mission_a = start_empty("Wait mission A");
+    let mission_b = start_empty("Wait mission B");
+    let mission_c = start_empty("Wait mission C");
+
+    // Structured timeout output on a working mission exits 13 with a single JSON snapshot and empty stderr.
+    let timed_out = fixture
+        .command(false)
+        .args([
+            "mission",
+            "wait",
+            &mission_a,
+            "--timeout",
+            "150ms",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        timed_out.status.code(),
+        Some(13),
+        "stderr: {}",
+        String::from_utf8_lossy(&timed_out.stderr)
+    );
+    assert!(
+        timed_out.stderr.is_empty(),
+        "stderr: {}",
+        String::from_utf8_lossy(&timed_out.stderr)
+    );
+    let timed_out_stdout = String::from_utf8(timed_out.stdout).unwrap();
+    assert_eq!(timed_out_stdout.lines().count(), 1, "{timed_out_stdout}");
+    let timed_out_json: serde_json::Value = serde_json::from_str(&timed_out_stdout).unwrap();
+    assert_eq!(timed_out_json["mission"]["id"], mission_a);
+    assert_eq!(timed_out_json["phase"], "working");
+
+    // Use a unique prefix for mission_a to prove prefix resolution end-to-end.
+    let prefix_len = mission_a
+        .char_indices()
+        .find_map(|(i, _)| {
+            let prefix = &mission_a[..=i];
+            (!mission_b.starts_with(prefix) && !mission_c.starts_with(prefix)).then_some(i + 1)
+        })
+        .unwrap_or(mission_a.len());
+    let prefix_a = &mission_a[..prefix_len.max(8).min(mission_a.len())];
+
+    let mut wait_a = ChildGuard(
+        proxy_command()
+            .args(["mission", "wait", prefix_a, "--json"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    let stdout = follower.0.stdout.take().unwrap();
-    let (sender, lines) = std::sync::mpsc::channel();
-    let reader = std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stdout).lines() {
-            if sender.send(line).is_err() {
-                return;
-            }
-        }
-    });
-    let first: serde_json::Value = serde_json::from_str(
-        &lines
-            .recv_timeout(Duration::from_secs(10))
-            .unwrap()
+    let mut wait_b = ChildGuard(
+        proxy_command()
+            .args(["mission", "wait", &mission_b, "-q"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(first["id"], EVENTS[1]);
-    let mission_dir = fixture
-        .data
-        .join("crews")
-        .join(CREW)
-        .join("missions/mission-running");
-    let log = EventLog::open(&mission_dir).unwrap();
-    let appended = log
-        .append(EventDraft::signal(
-            Some(CREW),
-            "mission-running",
-            "human",
-            SignalType::new("fixture_event"),
-            serde_json::json!({"text": "pushed fixture message"}),
+    );
+    let mut wait_c = ChildGuard(
+        proxy_command()
+            .args(["mission", "wait", &mission_c, "--json"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+
+    // Readiness barrier: wait until the proxy has delivered each waiter's initial mission_status reply.
+    let mut ready = HashSet::new();
+    while ready.len() < 3 {
+        let mission_id = proxy
+            .status_replied
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        if mission_id == mission_a || mission_id == mission_b || mission_id == mission_c {
+            ready.insert(mission_id);
+        }
+    }
+    assert!(wait_a.0.try_wait().unwrap().is_none());
+    assert!(wait_b.0.try_wait().unwrap().is_none());
+    assert!(wait_c.0.try_wait().unwrap().is_none());
+
+    // Transition mission_a to Needs you via an in-mission ask_human event; wait_a must exit 10
+    // while wait_b and wait_c stay blocked.
+    let mission_a_dir = runner_core::event_log::mission_dir(&fixture.data, None, &mission_a);
+    let log_a = runner_core::event_log::EventLog::open(&mission_a_dir).unwrap();
+    log_a
+        .append(runner_core::model::EventDraft::signal(
+            None,
+            &mission_a,
+            "coder",
+            runner_core::model::SignalType::new("ask_human"),
+            serde_json::json!({"prompt": "Ship?", "choices": ["yes", "no"]}),
         ))
         .unwrap();
-    let second: serde_json::Value =
-        serde_json::from_str(&lines.recv_timeout(Duration::from_secs(5)).unwrap().unwrap())
-            .unwrap();
-    assert_eq!(second["id"], appended.id);
-    assert_eq!(second["payload"]["text"], "pushed fixture message");
-    let cursor = log
-        .read_from_lossy(0)
-        .unwrap()
-        .0
-        .iter()
-        .find(|entry| entry.event.id == appended.id)
-        .unwrap()
-        .next_offset;
-    assert_eq!(second["next_offset"], cursor);
-    assert!(cursor > first["next_offset"].as_u64().unwrap());
+
+    let status_a = wait_exit(&mut wait_a.0, Duration::from_secs(5), "wait_a");
+    let (stdout_a, stderr_a) = read_output(&mut wait_a.0);
+    assert_eq!(status_a.code(), Some(10), "stderr: {stderr_a}");
+    assert!(stderr_a.is_empty(), "unexpected stderr: {stderr_a}");
+    assert_eq!(
+        stdout_a.lines().count(),
+        1,
+        "expected single JSON line: {stdout_a}"
+    );
+    let json_a: serde_json::Value = serde_json::from_str(&stdout_a).unwrap();
+    assert_eq!(json_a["mission"]["id"], mission_a);
+    assert_eq!(json_a["phase"], "needs_you");
+    assert_eq!(json_a["pending_ask_count"], 1);
+    assert!(wait_b.0.try_wait().unwrap().is_none());
+    assert!(wait_c.0.try_wait().unwrap().is_none());
+
+    // Archive mission_b; wait_b must exit 12 with quiet mission ID output while wait_c stays blocked.
+    let archive = fixture
+        .command(false)
+        .args(["mission", "archive", &mission_b])
+        .output()
+        .unwrap();
+    assert!(
+        archive.status.success(),
+        "archive: {}",
+        String::from_utf8_lossy(&archive.stderr)
+    );
+    let status_b = wait_exit(&mut wait_b.0, Duration::from_secs(5), "wait_b");
+    let (stdout_b, stderr_b) = read_output(&mut wait_b.0);
+    assert_eq!(status_b.code(), Some(12), "stderr: {stderr_b}");
+    assert!(stderr_b.is_empty(), "unexpected stderr: {stderr_b}");
+    assert_eq!(stdout_b.trim(), mission_b);
+
+    // Waiting on an already-archived mission returns immediately with exit 12 and plain output.
+    let immediate = fixture
+        .command(false)
+        .args(["mission", "wait", &mission_b])
+        .output()
+        .unwrap();
+    assert_eq!(
+        immediate.status.code(),
+        Some(12),
+        "stderr: {}",
+        String::from_utf8_lossy(&immediate.stderr)
+    );
+    assert!(immediate.stderr.is_empty());
+    let immediate_stdout = String::from_utf8(immediate.stdout).unwrap();
+    assert!(immediate_stdout.contains(&mission_b), "{immediate_stdout}");
+    assert!(immediate_stdout.contains("STATE"), "{immediate_stdout}");
+
+    assert!(wait_c.0.try_wait().unwrap().is_none());
+
+    // Kill runnerd mid-wait; wait_c (already subscribed via barrier) must exit 3 with empty stdout.
     fixture.child.as_mut().unwrap().kill().unwrap();
     fixture.child.as_mut().unwrap().wait().unwrap();
+    let status_c = wait_exit(&mut wait_c.0, Duration::from_secs(5), "wait_c");
+    let (stdout_c, stderr_c) = read_output(&mut wait_c.0);
+    assert_eq!(status_c.code(), Some(3), "stderr: {stderr_c}");
+    assert!(stdout_c.is_empty(), "unexpected stdout: {stdout_c}");
+    assert!(stderr_c.contains("Runner is not running"), "{stderr_c}");
+}
+
+#[cfg(unix)]
+#[test]
+fn built_mission_wait_sigint_during_handshake_exits_130() {
+    use std::os::unix::net::UnixListener;
+    use std::sync::mpsc;
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let fixture = Fixture::for_help();
+    let listener = UnixListener::bind(&fixture.endpoint.0).unwrap();
+    let (accepted_tx, accepted_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (_stream, _) = listener.accept().unwrap();
+        let _ = accepted_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(10));
+    });
+
+    let mut child = ChildGuard(
+        fixture
+            .command(false)
+            .args(["mission", "wait", ARCHIVED])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+
+    accepted_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("CLI did not connect to stalled handshake socket");
+    let rc = unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGINT) };
+    assert_eq!(rc, 0, "failed to send SIGINT");
+
     let deadline = Instant::now() + Duration::from_secs(5);
     let status = loop {
-        if let Some(status) = follower.0.try_wait().unwrap() {
+        if let Some(status) = child.0.try_wait().unwrap() {
             break status;
         }
         assert!(
             Instant::now() < deadline,
-            "follower did not report daemon disconnect"
+            "mission wait did not exit on SIGINT"
         );
         std::thread::sleep(Duration::from_millis(10));
     };
-    assert_eq!(status.code(), Some(3));
+    let _ = release_tx.send(());
+    server.join().unwrap();
+
+    let mut stdout = String::new();
     let mut stderr = String::new();
-    follower
+    child
+        .0
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    child
         .0
         .stderr
         .take()
         .unwrap()
         .read_to_string(&mut stderr)
         .unwrap();
+    assert_eq!(status.code(), Some(130), "stderr: {stderr}");
+    assert!(stdout.is_empty(), "unexpected stdout: {stdout}");
     assert!(
-        stderr.contains("watch ended: Runner is not running"),
+        stderr.contains("runner mission wait: interrupted"),
         "{stderr}"
-    );
-    assert!(
-        stderr.contains(&format!("--since {cursor} --oldest-first --follow --json")),
-        "{stderr}"
-    );
-    reader.join().unwrap();
-    assert!(
-        lines.try_iter().next().is_none(),
-        "duplicate event after the initial drain"
     );
 }
 
