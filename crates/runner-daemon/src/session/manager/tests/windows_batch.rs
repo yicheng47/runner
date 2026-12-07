@@ -41,7 +41,7 @@ fn assert_windows_batch_first_turn(mode: &str) {
             &role,
             DirectLaunch {
                 cwd: Some(dir.path().to_str().unwrap().into()),
-                first_turn: Some("first line\nsecond line".into()),
+                initial_prompt: Some("first line\nsecond line".into()),
                 ..Default::default()
             },
             dir.path(),
@@ -87,12 +87,19 @@ fn windows_batch_slot_restart_queues_first_turn_without_argv() {
     let mgr = mgr_with_fake(None, fake.clone());
     mgr.restart(&id, None, None, app_data.path(), pool.clone(), capture())
         .unwrap();
-    assert!(!fake
-        .last_spawn_spec()
-        .unwrap()
+    let spec = fake.last_spawn_spec().unwrap();
+    assert!(!spec.args.iter().any(|arg| arg.contains("SLOT_BRIEF")));
+    assert!(!spec.args.iter().any(|arg| arg.contains("LATEST_GOAL")));
+    let prompt_file = spec
         .args
-        .iter()
-        .any(|arg| arg.contains("SLOT_BRIEF")));
+        .windows(2)
+        .find(|pair| pair[0] == "--append-system-prompt-file")
+        .map(|pair| pair[1].as_str())
+        .expect("Claude mission restart must pass --append-system-prompt-file");
+    let prompt_text = std::fs::read_to_string(prompt_file).unwrap();
+    assert!(prompt_text.contains("SLOT_BRIEF"));
+    assert!(prompt_text.contains("TEAM_RULES"));
+    assert!(!prompt_text.contains("LATEST_GOAL"));
     let state = mgr.session_state(&id).unwrap();
     let body = state
         .lock()
@@ -107,11 +114,7 @@ fn windows_batch_slot_restart_queues_first_turn_without_argv() {
         .clone();
     assert_eq!(
         body,
-        router::prompt::compose_member_first_turn(
-            Some("SLOT_BRIEF"),
-            Some("TEAM_RULES"),
-            Some("LATEST_GOAL")
-        )
+        router::prompt::compose_member_native_first_turn(Some("LATEST_GOAL"))
     );
     mgr.kill(&id).unwrap();
 }
@@ -213,7 +216,7 @@ fn windows_npm_shim_unwraps_multiline_first_turn_over_real_pty() {
             &role,
             DirectLaunch {
                 cwd: Some(dir.path().to_str().unwrap().into()),
-                first_turn: Some(prompt.into()),
+                initial_prompt: Some(prompt.into()),
                 ..Default::default()
             },
             dir.path(),
@@ -364,7 +367,7 @@ fn windows_pnpm_shim_unwraps_and_prepends_node_path_over_real_pty() {
             &role,
             DirectLaunch {
                 cwd: Some(dir.path().to_str().unwrap().into()),
-                first_turn: Some(prompt.into()),
+                initial_prompt: Some(prompt.into()),
                 ..Default::default()
             },
             dir.path(),
@@ -432,7 +435,7 @@ fn windows_shim_oversized_prompt_falls_back_to_batch_paste() {
             &role,
             DirectLaunch {
                 cwd: Some(dir.path().to_str().unwrap().into()),
-                first_turn: Some(oversized.clone()),
+                initial_prompt: Some(oversized.clone()),
                 ..Default::default()
             },
             dir.path(),
@@ -442,9 +445,10 @@ fn windows_shim_oversized_prompt_falls_back_to_batch_paste() {
         .unwrap();
 
     let spec = fake.last_spawn_spec().unwrap();
-    assert_eq!(spec.command, shim.to_str().unwrap());
+    assert!(spec.command.to_ascii_lowercase().ends_with("node.exe"));
+    assert_eq!(Path::new(&spec.args[0]), script);
     assert!(!spec.args.iter().any(|arg| arg.len() > 1000));
-    assert!(!spec.env.contains_key("NODE_PATH"));
+    assert!(spec.env.contains_key("NODE_PATH"));
     let state = mgr.session_state(&spawned.id).unwrap();
     let pending = state
         .lock()
@@ -485,7 +489,17 @@ fn windows_shim_slot_restart_and_resume_unwrap_without_duplicate_paste() {
     let spec = fake.last_spawn_spec().unwrap();
     assert!(spec.command.to_ascii_lowercase().ends_with("node.exe"));
     assert_eq!(Path::new(&spec.args[0]), script);
-    assert!(spec.args.iter().any(|arg| arg.contains("SLOT_BRIEF")));
+    let prompt_file = spec
+        .args
+        .windows(2)
+        .find(|pair| pair[0] == "--append-system-prompt-file")
+        .map(|pair| pair[1].as_str())
+        .expect("Claude mission restart must pass --append-system-prompt-file");
+    let prompt_text = std::fs::read_to_string(prompt_file).unwrap();
+    assert!(prompt_text.contains("SLOT_BRIEF"));
+    assert!(prompt_text.contains("TEAM_RULES"));
+    assert!(!prompt_text.contains("LATEST_GOAL"));
+    assert!(spec.args.iter().any(|arg| arg.contains("LATEST_GOAL")));
     {
         let state = mgr.session_state(&id).unwrap();
         assert!(state
@@ -784,7 +798,7 @@ fn windows_batch_fallback_retries_swallowed_enter_over_real_pty() {
             &role,
             DirectLaunch {
                 cwd: Some(dir.path().to_str().unwrap().into()),
-                first_turn: Some("first line\nsecond line".into()),
+                initial_prompt: Some("first line\nsecond line".into()),
                 ..Default::default()
             },
             dir.path(),

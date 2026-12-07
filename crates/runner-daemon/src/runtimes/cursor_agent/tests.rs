@@ -32,7 +32,8 @@ fn fresh_prompt_and_explicit_model_preserve_the_body_without_effort() {
             effort: Some("high"),
             codex_speed: None,
             codex_tui_workspace: false,
-            system_prompt: None,
+            system_prompt_body: None,
+            system_prompt_path: None,
             first_turn: Some(body),
         });
         let mut expected = if resuming {

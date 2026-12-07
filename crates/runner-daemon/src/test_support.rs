@@ -72,6 +72,7 @@ pub(crate) fn test_core_in_with_runtime(
     );
     sessions.set_runtime_events(events.clone());
     sessions.set_path_lookup(files.path_lookup());
+    sessions.set_codex_config_reader(Some(Arc::new(|_| Ok(String::new()))));
     AppCore {
         remote: Default::default(),
         db: Arc::new(db::open_in_memory().unwrap()),

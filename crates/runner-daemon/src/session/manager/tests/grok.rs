@@ -50,7 +50,7 @@ fn grok_new_chats_spawn_with_native_permissions_and_assigned_identity() {
         assert!(!spec.env.contains_key("RUNNER_MISSION_ID"));
         let mut expected = vec!["--trust", "-m", "grok-4.7"];
         if role_backed {
-            expected.extend(["--", "persona"]);
+            expected.extend(["--rules", "persona"]);
         }
         assert_eq!(&spec.args[2..], expected);
         assert_eq!(spec.args[0], "-s");

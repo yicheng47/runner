@@ -51,11 +51,33 @@ pub(super) fn apply_launch_env(
 /// supplies a locale (Windows and Linux leave POSIX locale vars unset so Git
 /// for Windows/MSYS2 default to `C.UTF-8` and glibc is never handed bare
 /// `UTF-8`, #1433).
-pub(super) fn agent_env(
+pub(super) fn apply_launch_env_map(
+    env: &mut BTreeMap<String, String>,
+    entries: BTreeMap<String, String>,
+    fold_case: bool,
+) {
+    for (name, value) in entries {
+        if fold_case && name.eq_ignore_ascii_case("OPENCODE_CONFIG_CONTENT") {
+            env.retain(|existing, _| !existing.eq_ignore_ascii_case("OPENCODE_CONFIG_CONTENT"));
+            env.insert("OPENCODE_CONFIG_CONTENT".into(), value);
+        } else if fold_case && name.eq_ignore_ascii_case("CODEX_HOME") {
+            env.retain(|existing, _| !existing.eq_ignore_ascii_case("CODEX_HOME"));
+            env.insert("CODEX_HOME".into(), value);
+        } else {
+            if fold_case {
+                env.retain(|existing, _| !existing.eq_ignore_ascii_case(&name));
+            }
+            env.insert(name, value);
+        }
+    }
+}
+
+pub(crate) fn agent_env_with_fold(
     shell_vars: BTreeMap<String, String>,
     role_env: &HashMap<String, String>,
     extra_env: BTreeMap<String, String>,
     runtime_key: &str,
+    fold_case: bool,
 ) -> BTreeMap<String, String> {
     let mut env = shell_vars;
     #[cfg(test)]
@@ -63,19 +85,43 @@ pub(super) fn agent_env(
         env.remove(crate::runtime_status::TEST_ISOLATE_PATH_ENV);
         env.remove(crate::runtime_status::TEST_FALLBACK_PATH_ENV);
     }
-    for (k, v) in role_env {
-        env.insert(k.clone(), v.clone());
+    if fold_case {
+        crate::runtimes::opencode::config::normalize_opencode_config_env(&mut env, true);
+        crate::runtimes::codex::normalize_codex_home_env(&mut env, true);
+    }
+    let mut role_entries: Vec<(&String, &String)> = role_env.iter().collect();
+    role_entries.sort_by_key(|(a, _)| *a);
+    for (k, v) in role_entries {
+        if fold_case && k.eq_ignore_ascii_case("OPENCODE_CONFIG_CONTENT") {
+            env.retain(|existing, _| !existing.eq_ignore_ascii_case("OPENCODE_CONFIG_CONTENT"));
+            env.insert("OPENCODE_CONFIG_CONTENT".into(), v.clone());
+        } else if fold_case && k.eq_ignore_ascii_case("CODEX_HOME") {
+            env.retain(|existing, _| !existing.eq_ignore_ascii_case("CODEX_HOME"));
+            env.insert("CODEX_HOME".into(), v.clone());
+        } else {
+            env.insert(k.clone(), v.clone());
+        }
     }
     env.insert("TERM".into(), "xterm-256color".into());
     env.insert("COLORTERM".into(), "truecolor".into());
     if extra_env.contains_key("RUNNER_MISSION_ID") && !extra_env.contains_key("RUNNER_CREW_ID") {
         env.remove("RUNNER_CREW_ID");
     }
-    env.extend(extra_env);
+    for (k, v) in extra_env {
+        if fold_case && k.eq_ignore_ascii_case("OPENCODE_CONFIG_CONTENT") {
+            env.retain(|existing, _| !existing.eq_ignore_ascii_case("OPENCODE_CONFIG_CONTENT"));
+            env.insert("OPENCODE_CONFIG_CONTENT".into(), v);
+        } else if fold_case && k.eq_ignore_ascii_case("CODEX_HOME") {
+            env.retain(|existing, _| !existing.eq_ignore_ascii_case("CODEX_HOME"));
+            env.insert("CODEX_HOME".into(), v);
+        } else {
+            env.insert(k, v);
+        }
+    }
     apply_launch_env(
         &mut env,
         crate::runtimes::for_key(runtime_key).launch_env(),
-        cfg!(windows),
+        fold_case,
     );
     #[cfg(target_os = "macos")]
     {
@@ -85,6 +131,15 @@ pub(super) fn agent_env(
         ensure_utf8_locale(&mut env, process_has_locale);
     }
     env
+}
+
+pub(super) fn agent_env(
+    shell_vars: BTreeMap<String, String>,
+    role_env: &HashMap<String, String>,
+    extra_env: BTreeMap<String, String>,
+    runtime_key: &str,
+) -> BTreeMap<String, String> {
+    agent_env_with_fold(shell_vars, role_env, extra_env, runtime_key, cfg!(windows))
 }
 
 impl SessionManager {
@@ -300,31 +355,37 @@ impl SessionManager {
             initial_cell_size: self.last_desktop_cell_size(),
         }
     }
+}
 
-    /// Apply the runtime adapter's resume + trailing args to a
-    /// `SpawnSpec`. Mirrors what the portable-pty `spawn` paths
-    /// did inline; factored out so spawn / spawn_direct / resume
-    /// can share the argv composition.
-    ///
-    /// `first_turn` is the composed first-user-turn body (member prompt for missions,
-    /// persona for direct chats). When the runtime accepts the
-    /// positional `[PROMPT]` argv and the body fits in
-    /// `FIRST_TURN_ARGV_MAX_BYTES`, the body lands as the trailing
-    /// positional. Returns whether the body was delivered via argv
-    /// so the caller can warn if a supported runtime somehow missed
-    /// the deterministic path.
+#[derive(Debug)]
+pub(crate) struct PreparedPromptArgs {
+    pub(super) snapshot: crate::model::PromptDeliverySnapshot,
+    pub(super) prompt_artifact: Option<crate::session::system_prompt::PromptArtifact>,
+    pub(super) first_turn: Option<String>,
+    pub(super) capture_prompt_marker: Option<String>,
+    pub(super) first_turn_delivered_via_argv: bool,
+    pub(super) queue_first_turn_via_pty: bool,
+}
+
+impl SessionManager {
+    /// Resolve prompt delivery, materialize any generation-scoped prompt file,
+    /// compose runtime env and argv, and enforce Windows command-line and batch
+    /// budgets before spawn.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn apply_runtime_args(
+    pub(super) fn prepare_prompt_and_runtime_args(
         &self,
         spec: &mut SpawnSpec,
         role: &Role,
         plan: &router::runtime::ResumePlan,
+        request: &prompt_delivery::PromptDeliveryRequest<'_>,
         app_data_dir: &Path,
-        system_prompt_path: Option<&Path>,
-        first_turn: Option<&str>,
         mission_bus_dir: Option<&Path>,
+        marker_session_id: &str,
         pool: Option<&DbPool>,
-    ) -> bool {
+        account_definition: Option<&crate::model::LaunchDefinition>,
+        codex_cache: Option<&mut crate::runtimes::codex::config_read::CodexConfigReadCache>,
+        warned: Option<&mut std::collections::HashSet<String>>,
+    ) -> Result<PreparedPromptArgs> {
         let options = pool
             .and_then(|pool| crate::db::runtime_launch_options(pool).ok())
             .and_then(|options| options.get(&role.runtime).cloned())
@@ -366,22 +427,80 @@ impl SessionManager {
                 .clone()
         });
         spec.agent_runtime = Runtime::parse(&role.runtime);
-        spec.pending_turn = adapter
-            .status_hooks()
-            .is_some_and(|hooks| hooks.tracks_pending_turn())
-            .then_some(!plan.resuming && first_turn.is_some_and(|body| !body.trim().is_empty()));
+
+        let inherited_path = std::env::var("PATH").ok();
+        let home = runner_core::app_paths::home_dir();
+        let path_env = crate::session::launch::compose_path(
+            spec.shim_dir.as_deref(),
+            spec.bundled_bin_dir.as_deref(),
+            spec.shell_path.as_deref(),
+            home.as_deref(),
+            inherited_path.as_deref(),
+        );
+        let custom_flags = crate::runtimes::custom_flags::parse_lossy(&options.custom_flags);
+        if let Some(runtime) = Runtime::parse(&role.runtime) {
+            crate::runtimes::custom_flags::reject_option_terminator(
+                runtime,
+                &custom_flags,
+                &role.args,
+            )?;
+        }
+
         #[cfg(windows)]
-        use crate::session::launch;
-        #[cfg(windows)]
-        let windows_shim = (launch::is_windows_batch(&spec.command)
-            && (plan.resuming
-                || first_turn
-                    .is_none_or(|b| b.len() <= router::runtime::FIRST_TURN_ARGV_MAX_BYTES)))
-        .then(|| launch::unwrap_windows_node_shim(spec))
-        .flatten();
-        #[cfg(windows)]
-        let first_turn = first_turn
-            .filter(|_| windows_shim.is_some() || !launch::is_windows_batch(&spec.command));
+        let windows_shim = crate::session::launch::is_windows_batch(&spec.command)
+            .then(|| {
+                crate::session::launch::resolve_windows_node_shim(
+                    &spec.command,
+                    spec.cwd.as_deref(),
+                    &path_env,
+                )
+            })
+            .flatten();
+        #[cfg(all(not(windows), test))]
+        let windows_shim: Option<crate::session::launch::WindowsNodeShim> = None;
+
+        // Seed Codex project trust before running `codex app-server` `config/read`
+        // so the prefix probe and the launched PTY observe the same project config layers.
+        if Runtime::parse(&role.runtime) == Some(Runtime::Codex)
+            && request.may_probe_codex_config()
+            && spec.cwd.is_some()
+            && !crate::runtimes::codex::overrides_trust_lookup(&custom_flags)
+            && !crate::runtimes::codex::overrides_trust_lookup(&role.args)
+        {
+            self.seed_runtime_project_trust(
+                &spec.session_id,
+                &role.runtime,
+                spec.cwd.as_deref(),
+                None,
+                None,
+                None,
+                &spec.env,
+            )?;
+        }
+
+        #[cfg(test)]
+        let codex_reader = self.codex_config_reader();
+
+        let mut warned_ref = warned;
+        let mut delivery_ctx = prompt_delivery::PromptDeliveryContext {
+            runtime_key: &role.runtime,
+            command: &spec.command,
+            cwd: spec.cwd.as_deref(),
+            custom_flags: &custom_flags,
+            role_args: &role.args,
+            env: &spec.env,
+            path_env: &path_env,
+            shim_dir: spec.shim_dir.as_deref(),
+            codex_cache,
+            warned: warned_ref.as_deref_mut(),
+            windows: cfg!(windows),
+            #[cfg(any(windows, test))]
+            windows_shim: windows_shim.as_ref(),
+            #[cfg(test)]
+            codex_config_reader: codex_reader.as_ref(),
+        };
+        let delivery = prompt_delivery::plan_prompt_delivery(request, &mut delivery_ctx)?;
+
         adapter.prepare_capture(app_data_dir, &spec.session_id);
         if let Some(hooks) = adapter.status_hooks().filter(|_| {
             options.status_hooks
@@ -402,96 +521,163 @@ impl SessionManager {
             let env = hooks.env(&role.args, plan, app_data_dir, spec);
             spec.env.extend(env);
         }
-        spec.env
-            .extend(adapter.launch_context_env(&crate::runtimes::LaunchContext {
-                default_model: default_model.as_deref(),
-                env: &spec.env,
-                cwd: spec.cwd.as_deref(),
-                role_args: &role.args,
-                app_data_dir,
-                session_id: &spec.session_id,
-                resuming: plan.resuming,
-                mission: spec.mission,
-                model: role.model.as_deref(),
-                effort: role.effort.as_deref(),
-                codex_speed: role.codex_speed,
-                codex_tui_workspace: options.tui_workspace,
-                system_prompt: None,
-                first_turn,
-            }));
-        let custom_flags = crate::runtimes::custom_flags::parse_lossy(&options.custom_flags);
-        let system_prompt = system_prompt_path.map(|path| path.to_string_lossy());
-        let launch_ctx = crate::runtimes::LaunchContext {
-            default_model: default_model.as_deref(),
-            env: &spec.env,
-            cwd: spec.cwd.as_deref(),
-            role_args: &role.args,
-            app_data_dir,
-            session_id: &spec.session_id,
-            resuming: plan.resuming,
-            model: role.model.as_deref(),
-            effort: role.effort.as_deref(),
-            codex_speed: role.codex_speed,
-            codex_tui_workspace: options.tui_workspace,
-            system_prompt: system_prompt.as_deref(),
-            first_turn,
-            mission: spec.mission,
-        };
-        let compose = |ctx: &crate::runtimes::LaunchContext<'_>| {
-            compose_args(
-                adapter,
-                &custom_flags,
-                &spec.args,
-                plan,
-                mission_bus_dir,
-                ctx,
-            )
-        };
-        let (args, _, delivered_via_argv) = compose(&launch_ctx);
-        #[cfg(windows)]
-        let (args, delivered_via_argv) = match windows_shim {
-            Some(shim)
-                if launch::windows_command_line_utf16_len(
-                    &shim.node,
-                    shim.prefix_args.iter().chain(&args).map(String::as_str),
-                ) <= launch::WINDOWS_CREATE_PROCESS_ARGV_SAFE_LIMIT =>
+
+        let inherited_opencode_config =
+            crate::runtimes::opencode::config::effective_config_raw(&spec.env, cfg!(windows));
+        let inherited_node_path = {
+            #[cfg(windows)]
             {
-                spec.command = shim.node;
-                if let Some(p) = shim.node_path_prefix.as_deref() {
-                    launch::merge_windows_node_path(
-                        &mut spec.env,
-                        p,
-                        std::env::var("NODE_PATH").ok().as_deref(),
-                    );
-                }
-                ([shim.prefix_args, args].concat(), delivered_via_argv)
+                std::env::var("NODE_PATH").ok()
             }
-            Some(_) if delivered_via_argv => (
-                compose(&crate::runtimes::LaunchContext {
-                    first_turn: None,
-                    ..launch_ctx
-                })
-                .0,
-                false,
-            ),
-            _ => (args, delivered_via_argv),
+            #[cfg(not(windows))]
+            {
+                None::<String>
+            }
         };
-        spec.args = args;
+
+        let result = finalize_launch_args_for_platform(
+            spec,
+            role,
+            adapter,
+            &options,
+            &custom_flags,
+            plan,
+            request,
+            delivery,
+            default_model.as_deref(),
+            app_data_dir,
+            mission_bus_dir,
+            marker_session_id,
+            pool.zip(account_definition),
+            cfg!(windows),
+            #[cfg(any(windows, test))]
+            windows_shim.as_ref(),
+            inherited_opencode_config.as_deref(),
+            inherited_node_path.as_deref(),
+            warned_ref,
+        )?;
+
         if is_terminal_shell(role) && !spec.mission {
             crate::shell_integration::inject(spec, app_data_dir, |name| std::env::var(name).ok());
         }
-        delivered_via_argv
+        Ok(result)
     }
 
-    /// True iff the `sessions` row for `session_id` is still in the
-    /// DB. False if the row was deleted out from under an in-flight
-    /// spawn — most commonly `role_delete` removing the role's
-    /// sessions, but also covers manual
-    /// DB cleanup or any other path that drops the row while a
-    /// gated spawn was asleep. Returns false on pool errors so the
-    /// caller treats "can't tell" the same as "deleted" and bails
-    /// out of the spawn — losing a session on a transient DB hiccup
-    /// is preferable to leaving an orphan PTY attached to no row.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_runtime_args(
+        &self,
+        spec: &mut SpawnSpec,
+        role: &Role,
+        plan: &router::runtime::ResumePlan,
+        app_data_dir: &Path,
+        system_prompt: Option<&str>,
+        first_turn: Option<&str>,
+        mission_bus_dir: Option<&Path>,
+        pool: Option<&DbPool>,
+    ) -> bool {
+        let empty_snapshot = crate::model::PromptDeliverySnapshot::default();
+        let request = if plan.resuming {
+            prompt_delivery::PromptDeliveryRequest::DirectResume {
+                handle: Some(&role.handle),
+                previous_snapshot: &empty_snapshot,
+                role_instructions: system_prompt,
+                resuming: true,
+                explicit_fresh: false,
+            }
+        } else {
+            prompt_delivery::PromptDeliveryRequest::DirectFresh {
+                handle: Some(&role.handle),
+                role_instructions: system_prompt,
+                initial_prompt: first_turn,
+            }
+        };
+        let marker_id = spec.session_id.clone();
+        self.prepare_prompt_and_runtime_args(
+            spec,
+            role,
+            plan,
+            &request,
+            app_data_dir,
+            mission_bus_dir,
+            &marker_id,
+            pool,
+            None,
+            None,
+            None,
+        )
+        .expect("apply_runtime_args test helper")
+        .first_turn_delivered_via_argv
+    }
+
+    /// Resolve the native system prompt body (without running `config/read`) for
+    /// headless fork materialization (`codex exec fork`).
+    pub(super) fn resolve_headless_fork_prompt(
+        &self,
+        spec: &SpawnSpec,
+        role: &Role,
+        source_snapshot: &crate::model::PromptDeliverySnapshot,
+        pool: Option<&DbPool>,
+    ) -> Result<Option<String>> {
+        let options = pool
+            .and_then(|pool| crate::db::runtime_launch_options(pool).ok())
+            .and_then(|options| options.get(&role.runtime).cloned())
+            .unwrap_or_default();
+        let custom_flags = crate::runtimes::custom_flags::parse_lossy(&options.custom_flags);
+        if let Some(runtime) = Runtime::parse(&role.runtime) {
+            crate::runtimes::custom_flags::reject_option_terminator(
+                runtime,
+                &custom_flags,
+                &role.args,
+            )?;
+        }
+        let request = prompt_delivery::PromptDeliveryRequest::DirectFork {
+            source_snapshot,
+            role_instructions: role.system_prompt.as_deref(),
+        };
+        let inherited_path = std::env::var("PATH").ok();
+        let home = runner_core::app_paths::home_dir();
+        let path_env = crate::session::launch::compose_path(
+            spec.shim_dir.as_deref(),
+            spec.bundled_bin_dir.as_deref(),
+            spec.shell_path.as_deref(),
+            home.as_deref(),
+            inherited_path.as_deref(),
+        );
+        #[cfg(windows)]
+        let windows_shim = crate::session::launch::is_windows_batch(&spec.command)
+            .then(|| {
+                crate::session::launch::resolve_windows_node_shim(
+                    &spec.command,
+                    spec.cwd.as_deref(),
+                    &path_env,
+                )
+            })
+            .flatten();
+        #[cfg(all(not(windows), test))]
+        let windows_shim: Option<crate::session::launch::WindowsNodeShim> = None;
+
+        let mut delivery_ctx = prompt_delivery::PromptDeliveryContext {
+            runtime_key: &role.runtime,
+            command: &spec.command,
+            cwd: spec.cwd.as_deref(),
+            custom_flags: &custom_flags,
+            role_args: &role.args,
+            env: &spec.env,
+            path_env: &path_env,
+            shim_dir: spec.shim_dir.as_deref(),
+            codex_cache: None,
+            warned: None,
+            windows: cfg!(windows),
+            #[cfg(any(windows, test))]
+            windows_shim: windows_shim.as_ref(),
+            #[cfg(test)]
+            codex_config_reader: None,
+        };
+        let plan = prompt_delivery::plan_prompt_delivery(&request, &mut delivery_ctx)?;
+        Ok(plan.native_body)
+    }
+
     pub(super) fn session_row_exists(pool: &DbPool, session_id: &str) -> bool {
         let Ok(conn) = pool.get() else { return false };
         crate::repo::session::exists(&conn, session_id).unwrap_or(false)
@@ -626,6 +812,366 @@ pub(crate) fn runtime_direct_role(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(any(windows, test)), allow(unused_mut, unused_variables))]
+pub(crate) fn finalize_launch_args_for_platform(
+    spec: &mut SpawnSpec,
+    role: &Role,
+    adapter: &dyn crate::runtimes::RuntimeAdapter,
+    options: &runner_core::protocol::runtime::RuntimeLaunchOptions,
+    custom_flags: &[String],
+    plan: &router::runtime::ResumePlan,
+    request: &prompt_delivery::PromptDeliveryRequest<'_>,
+    mut delivery: prompt_delivery::PromptDeliveryPlan,
+    default_model: Option<&str>,
+    app_data_dir: &Path,
+    mission_bus_dir: Option<&Path>,
+    marker_session_id: &str,
+    account_apply: Option<(&DbPool, &crate::model::LaunchDefinition)>,
+    windows: bool,
+    #[cfg(any(windows, test))] windows_shim: Option<&crate::session::launch::WindowsNodeShim>,
+    inherited_opencode_config: Option<&str>,
+    inherited_node_path: Option<&str>,
+    mut warned: Option<&mut std::collections::HashSet<String>>,
+) -> Result<PreparedPromptArgs> {
+    let mut prompt_artifact = if delivery.needs_prompt_file {
+        delivery
+            .native_body
+            .as_deref()
+            .map(|body| {
+                crate::session::system_prompt::PromptArtifact::write(
+                    app_data_dir,
+                    &spec.session_id,
+                    body,
+                )
+            })
+            .transpose()?
+    } else {
+        None
+    };
+
+    let base_env = spec.env.clone();
+    let role_args = spec.args.clone();
+
+    let compose_attempt = |spec: &mut SpawnSpec,
+                           native_body: Option<&str>,
+                           prompt_path: Option<&str>,
+                           first_turn: Option<&str>|
+     -> Result<(Vec<String>, std::ops::Range<usize>, bool)> {
+        spec.env = base_env.clone();
+        let env_ctx = crate::runtimes::LaunchContext {
+            default_model,
+            env: &spec.env,
+            cwd: spec.cwd.as_deref(),
+            role_args: &role.args,
+            app_data_dir,
+            session_id: &spec.session_id,
+            resuming: plan.resuming,
+            mission: spec.mission,
+            model: role.model.as_deref(),
+            effort: role.effort.as_deref(),
+            codex_speed: role.codex_speed,
+            codex_tui_workspace: options.tui_workspace,
+            system_prompt_body: native_body,
+            system_prompt_path: prompt_path,
+            first_turn,
+        };
+        let extra = adapter.launch_context_env(&env_ctx);
+        apply_launch_env_map(&mut spec.env, extra, windows);
+
+        let launch_ctx = crate::runtimes::LaunchContext {
+            default_model,
+            env: &spec.env,
+            cwd: spec.cwd.as_deref(),
+            role_args: &role.args,
+            app_data_dir,
+            session_id: &spec.session_id,
+            resuming: plan.resuming,
+            mission: spec.mission,
+            model: role.model.as_deref(),
+            effort: role.effort.as_deref(),
+            codex_speed: role.codex_speed,
+            codex_tui_workspace: options.tui_workspace,
+            system_prompt_body: native_body,
+            system_prompt_path: prompt_path,
+            first_turn,
+        };
+        let (mut args, custom_range, delivered) = compose_args(
+            adapter,
+            custom_flags,
+            &role_args,
+            plan,
+            mission_bus_dir,
+            &launch_ctx,
+        );
+        if let (Some(accounts), Some((pool, definition))) = (adapter.accounts(), account_apply) {
+            spec.args = args;
+            accounts.apply_spawn_spec(pool, definition, role, spec)?;
+            args = std::mem::take(&mut spec.args);
+        }
+        Ok((args, custom_range, delivered))
+    };
+
+    let (mut marked_first_turn, mut capture_prompt_marker) = SessionManager::capture_prompt_marker(
+        &role.runtime,
+        marker_session_id,
+        delivery.first_turn.clone(),
+    );
+
+    let prompt_path_str = prompt_artifact
+        .as_ref()
+        .map(|artifact| artifact.path().to_string_lossy().into_owned());
+    let (mut args, _, mut delivered_via_argv) = compose_attempt(
+        spec,
+        delivery.native_body.as_deref(),
+        prompt_path_str.as_deref(),
+        marked_first_turn.as_deref(),
+    )?;
+    let mut queue_first_turn_via_pty = false;
+
+    #[cfg(not(any(windows, test)))]
+    let _ = (
+        windows,
+        inherited_opencode_config,
+        inherited_node_path,
+        &mut warned,
+    );
+
+    #[cfg(any(windows, test))]
+    if windows {
+        use crate::session::launch;
+        let is_batch = windows_shim.is_none() && launch::is_windows_batch(&spec.command);
+
+        let check_budget =
+            |candidate_args: &[String], command: &str| -> std::result::Result<(), String> {
+                match windows_shim {
+                    Some(shim) => {
+                        let full = [shim.prefix_args.as_slice(), candidate_args].concat();
+                        launch::windows_command_fits(&shim.node, &full, false)
+                    }
+                    None => launch::windows_command_fits(command, candidate_args, is_batch),
+                }
+            };
+
+        // 1. Check OpenCode env limit on a surviving batch wrapper.
+        if is_batch && Runtime::parse(&role.runtime) == Some(Runtime::OpenCode) {
+            if let Err(reason) =
+                launch::windows_batch_opencode_env_fits(&spec.env, inherited_opencode_config)
+            {
+                if delivery.is_fresh_native(plan.resuming) {
+                    prompt_artifact = None;
+                    let rebuilt = prompt_delivery::rebuild_fallback_first_turn(request, adapter)?;
+                    let warning = if rebuilt.is_some() {
+                        format!(
+                            "OpenCode v2 environment cannot carry native role instructions through a Windows batch wrapper ({reason}); delivering Runner's brief in the first message instead."
+                        )
+                    } else {
+                        format!(
+                            "OpenCode v2 environment cannot carry native role instructions through a Windows batch wrapper ({reason}); falling back to non-native launch."
+                        )
+                    };
+                    if warned
+                        .as_deref_mut()
+                        .is_none_or(|seen| seen.insert(warning.clone()))
+                    {
+                        log::warn!("{warning}");
+                    }
+                    delivery.snapshot = crate::model::PromptDeliverySnapshot {
+                        layout: Some(crate::model::PromptLayout::FirstTurn),
+                        member_instructions: None,
+                        codex_developer_prefix: None,
+                    };
+                    delivery.native_body = None;
+                    delivery.needs_prompt_file = false;
+                    delivery.first_turn = rebuilt;
+                    let (marked, marker) = SessionManager::capture_prompt_marker(
+                        &role.runtime,
+                        marker_session_id,
+                        delivery.first_turn.clone(),
+                    );
+                    marked_first_turn = marked;
+                    capture_prompt_marker = marker;
+                    let (next_args, _, next_delivered) =
+                        compose_attempt(spec, None, None, marked_first_turn.as_deref())?;
+                    args = next_args;
+                    delivered_via_argv = next_delivered;
+                    if let Err(env_err) = launch::windows_batch_opencode_env_fits(
+                        &spec.env,
+                        inherited_opencode_config,
+                    ) {
+                        return Err(Error::msg(format!(
+                            "Cannot launch OpenCode v2 through a Windows batch wrapper: {env_err}"
+                        )));
+                    }
+                } else {
+                    let action = if plan.resuming { "resume" } else { "launch" };
+                    return Err(Error::msg(format!(
+                        "Cannot {action} this OpenCode v2 conversation through a Windows batch wrapper: {reason}"
+                    )));
+                }
+            }
+        }
+
+        // 2. Surviving batch wrappers always deliver first_turn via PTY after startup
+        // readiness because cmd.exe cannot safely carry multiline argv prompts.
+        if is_batch && delivered_via_argv {
+            let prompt_path_str = prompt_artifact
+                .as_ref()
+                .map(|artifact| artifact.path().to_string_lossy().into_owned());
+            let (base_args, _, _) = compose_attempt(
+                spec,
+                delivery.native_body.as_deref(),
+                prompt_path_str.as_deref(),
+                None,
+            )?;
+            check_budget(&base_args, &spec.command).map_err(|reason| {
+                Error::msg(format!(
+                    "Cannot launch {} through a Windows batch wrapper: {reason}",
+                    role.command
+                ))
+            })?;
+            args = base_args;
+            delivered_via_argv = false;
+            queue_first_turn_via_pty = marked_first_turn
+                .as_deref()
+                .is_some_and(|body| !body.trim().is_empty());
+        } else if let Err(reason) = check_budget(&args, &spec.command) {
+            if delivery.is_fresh_native(plan.resuming)
+                && adapter.prompt_channels().transport.is_inline()
+            {
+                // Fresh inline native launch (Codex or Grok) exceeded Windows's
+                // 30,000 UTF-16 budget: rebuild the full Turn-1 body from Runner's
+                // inputs (excluding Codex's native developer prefix).
+                let name = match Runtime::parse(&role.runtime) {
+                    Some(rt) => rt.display_name(),
+                    None => role.runtime.as_str(),
+                };
+                let rebuilt = prompt_delivery::rebuild_fallback_first_turn(request, adapter)?;
+                let warning = if rebuilt.is_some() {
+                    format!(
+                        "{name} native role instructions exceed Windows's command-line limit ({reason}); delivering Runner's brief in the first message instead."
+                    )
+                } else {
+                    format!(
+                        "{name} native role instructions exceed Windows's command-line limit ({reason}); falling back to non-native launch."
+                    )
+                };
+                if warned.is_none_or(|seen| seen.insert(warning.clone())) {
+                    log::warn!("{warning}");
+                }
+                delivery.snapshot = crate::model::PromptDeliverySnapshot {
+                    layout: Some(crate::model::PromptLayout::FirstTurn),
+                    member_instructions: None,
+                    codex_developer_prefix: None,
+                };
+                delivery.native_body = None;
+                delivery.needs_prompt_file = false;
+                delivery.first_turn = rebuilt;
+                let (marked, marker) = SessionManager::capture_prompt_marker(
+                    &role.runtime,
+                    marker_session_id,
+                    delivery.first_turn.clone(),
+                );
+                marked_first_turn = marked;
+                capture_prompt_marker = marker;
+                let (rebuilt_args, _, rebuilt_delivered) =
+                    compose_attempt(spec, None, None, marked_first_turn.as_deref())?;
+                if check_budget(&rebuilt_args, &spec.command).is_ok() {
+                    args = rebuilt_args;
+                    delivered_via_argv = rebuilt_delivered;
+                } else if marked_first_turn
+                    .as_deref()
+                    .is_some_and(|body| !body.trim().is_empty())
+                {
+                    let (no_turn_args, _, _) = compose_attempt(spec, None, None, None)?;
+                    check_budget(&no_turn_args, &spec.command).map_err(|base_reason| {
+                        Error::msg(format!(
+                            "Cannot launch {} because its command line exceeds Windows's limit even without the first message: {base_reason}",
+                            role.command
+                        ))
+                    })?;
+                    args = no_turn_args;
+                    delivered_via_argv = false;
+                    queue_first_turn_via_pty = true;
+                } else {
+                    return Err(Error::msg(format!(
+                        "Cannot launch {} because its command line exceeds Windows's limit: {reason}",
+                        role.command
+                    )));
+                }
+            } else if plan.resuming
+                && delivery.snapshot.layout == Some(crate::model::PromptLayout::Native)
+            {
+                let name = match Runtime::parse(&role.runtime) {
+                    Some(rt) => rt.display_name(),
+                    None => role.runtime.as_str(),
+                };
+                return Err(Error::msg(format!(
+                    "Cannot resume this {name} conversation because its native command line exceeds Windows's command-line limit ({reason}). Shorten custom flags or paths and try again."
+                )));
+            } else if !plan.resuming
+                && delivered_via_argv
+                && marked_first_turn
+                    .as_deref()
+                    .is_some_and(|body| !body.trim().is_empty())
+            {
+                let prompt_path_str = prompt_artifact
+                    .as_ref()
+                    .map(|artifact| artifact.path().to_string_lossy().into_owned());
+                let (no_turn_args, _, _) = compose_attempt(
+                    spec,
+                    delivery.native_body.as_deref(),
+                    prompt_path_str.as_deref(),
+                    None,
+                )?;
+                check_budget(&no_turn_args, &spec.command).map_err(|base_reason| {
+                    Error::msg(format!(
+                        "Cannot launch {} because its command line exceeds Windows's limit even without the first message: {base_reason}",
+                        role.command
+                    ))
+                })?;
+                args = no_turn_args;
+                delivered_via_argv = false;
+                queue_first_turn_via_pty = true;
+            } else {
+                let action = if plan.resuming { "resume" } else { "launch" };
+                return Err(Error::msg(format!(
+                    "Cannot {action} {} because its command line exceeds Windows's limit: {reason}",
+                    role.command
+                )));
+            }
+        }
+
+        if let Some(shim) = windows_shim {
+            spec.command = shim.node.clone();
+            if let Some(prefix) = shim.node_path_prefix.as_deref() {
+                launch::merge_windows_node_path(&mut spec.env, prefix, inherited_node_path);
+            }
+            args = [shim.prefix_args.clone(), args].concat();
+        }
+    }
+
+    spec.pending_turn = adapter
+        .status_hooks()
+        .is_some_and(|hooks| hooks.tracks_pending_turn())
+        .then_some(
+            !plan.resuming
+                && marked_first_turn
+                    .as_deref()
+                    .is_some_and(|body| !body.trim().is_empty()),
+        );
+    spec.args = args;
+
+    Ok(PreparedPromptArgs {
+        snapshot: delivery.snapshot,
+        prompt_artifact,
+        first_turn: marked_first_turn,
+        capture_prompt_marker,
+        first_turn_delivered_via_argv: delivered_via_argv,
+        queue_first_turn_via_pty,
+    })
+}
+
 fn compose_args(
     adapter: &dyn crate::runtimes::RuntimeAdapter,
     custom_flags: &[String],
@@ -661,6 +1207,9 @@ pub(crate) struct PreviewArgsOverrides<'a> {
     pub(crate) prior_key: Option<&'a str>,
     pub(crate) codex_speed: Option<crate::model::CodexSpeed>,
     pub(crate) system_prompt: Option<&'a str>,
+    pub(crate) command: Option<&'a str>,
+    pub(crate) path_env: Option<&'a str>,
+    pub(crate) windows: Option<bool>,
 }
 
 pub(crate) fn compose_preview_args(
@@ -677,8 +1226,27 @@ pub(crate) fn compose_preview_args(
         prior_key,
         codex_speed,
         system_prompt,
+        command,
+        path_env,
+        windows,
     } = overrides;
     let adapter = crate::runtimes::adapter(runtime);
+    let custom_flags = crate::runtimes::custom_flags::parse_lossy(&options.custom_flags);
+    let effective_windows = windows.unwrap_or(cfg!(windows));
+    let fallback_reason = prompt_delivery::preview_fallback_reason(
+        runtime,
+        command,
+        &custom_flags,
+        &env,
+        path_env.unwrap_or(""),
+        effective_windows,
+    );
+    let is_native_runtime = adapter.prompt_channels().is_native();
+    let native_preview = is_native_runtime && fallback_reason.is_none();
+    let preview_body = system_prompt.or_else(|| native_preview.then_some("<instructions>"));
+    let preview_path =
+        system_prompt.or_else(|| native_preview.then_some("<role instruction file>"));
+
     let role = Role {
         id: String::new(),
         handle: String::new(),
@@ -691,7 +1259,7 @@ pub(crate) fn compose_preview_args(
             Vec::new()
         },
         working_dir: None,
-        system_prompt: system_prompt.map(str::to_owned),
+        system_prompt: preview_body.map(str::to_owned),
         env: HashMap::new(),
         model: Some(model.unwrap_or("<model>").into()),
         effort: Some(effort.unwrap_or("<effort>").into()),
@@ -718,9 +1286,15 @@ pub(crate) fn compose_preview_args(
         }
     }
     let first_turn = if mission {
-        "<role prompt, crew notes and mission goal>"
-    } else {
+        if native_preview {
+            "<mission goal or kickoff>"
+        } else {
+            "<role prompt, crew notes and mission goal>"
+        }
+    } else if native_preview || runtime.is_shell() {
         "<first message>"
+    } else {
+        "<role prompt and first message>"
     };
     let ctx = crate::runtimes::LaunchContext {
         default_model: None,
@@ -735,10 +1309,10 @@ pub(crate) fn compose_preview_args(
         effort: role.effort.as_deref(),
         codex_speed,
         codex_tui_workspace: options.tui_workspace,
-        system_prompt,
+        system_prompt_body: preview_body,
+        system_prompt_path: preview_path,
         first_turn: Some(first_turn),
     };
-    let custom_flags = crate::runtimes::custom_flags::parse_lossy(&options.custom_flags);
     let (args, custom_range, _) = compose_args(
         adapter,
         &custom_flags,
@@ -760,13 +1334,67 @@ impl SessionManager {
         app_data_dir: &Path,
         env: BTreeMap<String, String>,
     ) -> runner_core::protocol::runtime::RuntimeCommandPreview {
+        self.command_preview_for_platform(
+            runtime,
+            command,
+            mission,
+            options,
+            app_data_dir,
+            env,
+            cfg!(windows),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn command_preview_for_platform(
+        &self,
+        runtime: Runtime,
+        command: &str,
+        mission: bool,
+        options: &runner_core::protocol::runtime::RuntimeLaunchOptions,
+        app_data_dir: &Path,
+        env: BTreeMap<String, String>,
+        windows: bool,
+    ) -> runner_core::protocol::runtime::RuntimeCommandPreview {
+        let custom_flags = crate::runtimes::custom_flags::parse_lossy(&options.custom_flags);
+        let shell_path = self
+            .shell_env
+            .read()
+            .ok()
+            .and_then(|shell| shell.path.clone());
+        let inherited_path = std::env::var("PATH").ok();
+        let home = runner_core::app_paths::home_dir();
+        let path_env = crate::session::launch::compose_path(
+            None,
+            Some(&app_data_dir.join("bin")),
+            shell_path.as_deref(),
+            home.as_deref(),
+            inherited_path.as_deref(),
+        );
+        let fallback_warning = prompt_delivery::preview_fallback_reason(
+            runtime,
+            Some(command),
+            &custom_flags,
+            &env,
+            &path_env,
+            windows,
+        );
+        let native_preview = crate::runtimes::adapter(runtime)
+            .prompt_channels()
+            .is_native()
+            && fallback_warning.is_none();
         let (args, custom_range) = compose_preview_args(
             runtime,
             mission,
             options,
             app_data_dir,
             env,
-            PreviewArgsOverrides::default(),
+            PreviewArgsOverrides {
+                command: Some(command),
+                path_env: Some(&path_env),
+                windows: Some(windows),
+                ..PreviewArgsOverrides::default()
+            },
         );
         command_lines(
             runtime,
@@ -776,10 +1404,13 @@ impl SessionManager {
             mission,
             options,
             app_data_dir,
+            native_preview,
+            fallback_warning,
         )
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn command_lines(
     runtime: Runtime,
     command: &str,
@@ -788,6 +1419,8 @@ fn command_lines(
     mission: bool,
     options: &runner_core::protocol::runtime::RuntimeLaunchOptions,
     app_data_dir: &Path,
+    native_preview: bool,
+    fallback_warning: Option<String>,
 ) -> runner_core::protocol::runtime::RuntimeCommandPreview {
     use runner_core::protocol::runtime::{
         RuntimeCommandLine, RuntimeCommandNote as Note, RuntimeCommandPreview,
@@ -802,8 +1435,10 @@ fn command_lines(
     let mut hooks = Vec::new();
     while i < args.len() {
         if i == custom_range.start && !custom_range.is_empty() {
-            let formatted =
-                crate::runtimes::custom_flags::format_preview_args(&args[custom_range.clone()]);
+            let formatted = crate::runtimes::custom_flags::format_redacted_preview_args(
+                runtime,
+                &args[custom_range.clone()],
+            );
             lines.push(RuntimeCommandLine {
                 command: format!("  {formatted}"),
                 note: Note::CustomFlags,
@@ -832,6 +1467,9 @@ fn command_lines(
             "--log-file",
             "--session-id",
             "--prompt",
+            "--append-system-prompt-file",
+            "--append-system-prompt",
+            "--rules",
             "--",
         ]
         .contains(&arg.as_str());
@@ -854,11 +1492,37 @@ fn command_lines(
         if code.contains("<mission folder>") {
             note = Note::MissionFiles;
         }
-        if code.contains("<first message>") || code.contains("<role prompt,") {
+        if code.contains("<first message>")
+            || code.contains("<role prompt and first message>")
+            || code.contains("<role prompt,")
+            || code.contains("<mission goal or kickoff>")
+        {
             note = if mission {
                 Note::FirstTurn
             } else {
                 Note::FromChat
+            };
+        }
+        if matches!(
+            arg.as_str(),
+            "--append-system-prompt-file" | "--append-system-prompt" | "--rules"
+        ) {
+            note = if mission {
+                Note::AlwaysInMissions
+            } else {
+                Note::FromRole
+            };
+        }
+        if arg == "-c"
+            && tokens
+                .get(1)
+                .is_some_and(|val| val.starts_with("developer_instructions="))
+        {
+            code = "-c developer_instructions=<instructions>".into();
+            note = if mission {
+                Note::AlwaysInMissions
+            } else {
+                Note::FromRole
             };
         }
         if code.contains("tui.terminal_title") {
@@ -987,14 +1651,34 @@ fn command_lines(
         let index = lines
             .iter()
             .position(|line| {
-                line.command.contains("<first message>") || line.command.contains("<role prompt,")
+                line.command.contains("developer_instructions=")
+                    || line.command.contains("<first message>")
+                    || line.command.contains("<role prompt and first message>")
+                    || line.command.contains("<role prompt,")
+                    || line.command.contains("<mission goal or kickoff>")
             })
             .unwrap_or(lines.len());
         lines.splice(index..index, hook_lines);
     }
+    if runtime == Runtime::OpenCode && native_preview {
+        lines.insert(
+            0,
+            RuntimeCommandLine {
+                command:
+                    r#"OPENCODE_CONFIG_CONTENT={"instructions":["<role instruction file>"],…}"#
+                        .into(),
+                note: if mission {
+                    Note::AlwaysInMissions
+                } else {
+                    Note::FromRole
+                },
+                option: None,
+            },
+        );
+    }
     RuntimeCommandPreview {
         lines,
-        custom_flags_warning: None,
+        custom_flags_warning: fallback_warning,
     }
 }
 
@@ -1122,8 +1806,9 @@ mod launch_preview_tests {
             effort: Some("<effort>"),
             codex_speed: None,
             codex_tui_workspace: false,
-            system_prompt: None,
-            first_turn: Some("<first message>"),
+            system_prompt_body: None,
+            system_prompt_path: None,
+            first_turn: Some("<role prompt and first message>"),
         };
         let adapter = crate::runtimes::adapter(Runtime::Trae);
         let (args, _, _) = compose_args(adapter, &[], &[], &adapter.resume_plan(None), None, &ctx);
@@ -1437,16 +2122,45 @@ mod launch_preview_tests {
                     agent_runtime: Some(runtime),
                     ..Default::default()
                 };
-                core.sessions.apply_runtime_args(
-                    &mut spec,
-                    &role,
-                    &plan,
-                    root.path(),
-                    None,
-                    Some("hello"),
-                    mission.then_some(root.path()),
-                    Some(&core.db),
-                );
+                let legacy_snapshot = crate::model::PromptDeliverySnapshot::default();
+                let request = if mission {
+                    prompt_delivery::PromptDeliveryRequest::MemberFresh {
+                        handle: &role.handle,
+                        role_instructions: role.system_prompt.as_deref(),
+                        crew_addendum: None,
+                        mission_goal: Some("hello"),
+                    }
+                } else if resuming {
+                    prompt_delivery::PromptDeliveryRequest::DirectResume {
+                        handle: Some(&role.handle),
+                        previous_snapshot: &legacy_snapshot,
+                        role_instructions: role.system_prompt.as_deref(),
+                        resuming: true,
+                        explicit_fresh: false,
+                    }
+                } else {
+                    prompt_delivery::PromptDeliveryRequest::DirectFresh {
+                        handle: Some(&role.handle),
+                        role_instructions: role.system_prompt.as_deref(),
+                        initial_prompt: Some("hello"),
+                    }
+                };
+                let sid = spec.session_id.clone();
+                core.sessions
+                    .prepare_prompt_and_runtime_args(
+                        &mut spec,
+                        &role,
+                        &plan,
+                        &request,
+                        root.path(),
+                        mission.then_some(root.path()),
+                        &sid,
+                        Some(&core.db),
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
                 let flag_pos = spec
                     .args
                     .iter()
@@ -1492,16 +2206,27 @@ mod launch_preview_tests {
                     agent_runtime: Some(runtime),
                     ..Default::default()
                 };
-                core.sessions.apply_runtime_args(
-                    &mut spec,
-                    &role,
-                    &fork_plan,
-                    root.path(),
-                    None,
-                    None,
-                    None,
-                    Some(&core.db),
-                );
+                let source_snapshot = crate::model::PromptDeliverySnapshot::default();
+                let request = prompt_delivery::PromptDeliveryRequest::DirectFork {
+                    source_snapshot: &source_snapshot,
+                    role_instructions: role.system_prompt.as_deref(),
+                };
+                let sid = spec.session_id.clone();
+                core.sessions
+                    .prepare_prompt_and_runtime_args(
+                        &mut spec,
+                        &role,
+                        &fork_plan,
+                        &request,
+                        root.path(),
+                        None,
+                        &sid,
+                        Some(&core.db),
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
                 let flag_pos = spec.args.iter().position(|a| a == "--custom-flag").unwrap();
                 let role_pos = spec.args.iter().position(|a| a == "--role-marker").unwrap();
                 assert!(flag_pos + 1 < role_pos);
@@ -1586,16 +2311,36 @@ mod launch_preview_tests {
             };
             let adapter = crate::runtimes::adapter(Runtime::Codex);
             let plan = adapter.resume_plan(None);
-            core.sessions.apply_runtime_args(
-                &mut spec,
-                &role,
-                &plan,
-                root.path(),
-                None,
-                None,
-                None,
-                Some(&core.db),
-            );
+            let request = if mission {
+                prompt_delivery::PromptDeliveryRequest::MemberFresh {
+                    handle: &role.handle,
+                    role_instructions: None,
+                    crew_addendum: None,
+                    mission_goal: None,
+                }
+            } else {
+                prompt_delivery::PromptDeliveryRequest::DirectFresh {
+                    handle: Some(&role.handle),
+                    role_instructions: None,
+                    initial_prompt: None,
+                }
+            };
+            let sid = spec.session_id.clone();
+            core.sessions
+                .prepare_prompt_and_runtime_args(
+                    &mut spec,
+                    &role,
+                    &plan,
+                    &request,
+                    root.path(),
+                    None,
+                    &sid,
+                    Some(&core.db),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
             assert!(
                 !spec
                     .env
@@ -1671,16 +2416,36 @@ mod launch_preview_tests {
                 };
                 let adapter = crate::runtimes::adapter(runtime);
                 let plan = adapter.resume_plan(None);
-                core.sessions.apply_runtime_args(
-                    &mut spec,
-                    &role,
-                    &plan,
-                    root.path(),
-                    None,
-                    None,
-                    None,
-                    Some(&core.db),
-                );
+                let request = if mission {
+                    prompt_delivery::PromptDeliveryRequest::MemberFresh {
+                        handle: &role.handle,
+                        role_instructions: None,
+                        crew_addendum: None,
+                        mission_goal: None,
+                    }
+                } else {
+                    prompt_delivery::PromptDeliveryRequest::DirectFresh {
+                        handle: Some(&role.handle),
+                        role_instructions: None,
+                        initial_prompt: None,
+                    }
+                };
+                let sid = spec.session_id.clone();
+                core.sessions
+                    .prepare_prompt_and_runtime_args(
+                        &mut spec,
+                        &role,
+                        &plan,
+                        &request,
+                        root.path(),
+                        None,
+                        &sid,
+                        Some(&core.db),
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
                 assert!(
                     !spec.env.contains_key(crate::runtimes::STATUS_HOOKS_ENV),
                     "legacy {runtime} status_hooks=false DB row must not emit STATUS_HOOKS_ENV"

@@ -555,17 +555,28 @@ fn one_and_three_slot_crews_share_the_goal_and_allow_removing_every_member() {
                 let i = spawn.spec.env["RUNNER_HANDLE"]
                     .strip_prefix("member-")
                     .unwrap();
-                let body = spawn.spec.args.last().unwrap();
+                let dev = spawn
+                    .spec
+                    .args
+                    .windows(2)
+                    .find(|pair| pair[0] == "-c" && pair[1].starts_with("developer_instructions="))
+                    .map(|pair| pair[1].as_str())
+                    .expect("Codex mission member should pass native developer_instructions");
+                let turn = spawn.spec.args.last().unwrap();
+                assert!(turn.contains("SHARED_GOAL"), "missing SHARED_GOAL: {turn}");
+                assert!(
+                    !dev.contains("SHARED_GOAL"),
+                    "goal must stay out of native instructions: {dev}"
+                );
                 for part in [
-                    "SHARED_GOAL",
                     "TEAM_RULES",
                     &format!("BRIEF_{i}"),
                     "runner mission show",
                     "Act only on your own part",
                 ] {
-                    assert!(body.contains(part), "missing {part}: {body}");
+                    assert!(dev.contains(part), "missing {part}: {dev}");
                 }
-                assert!(!body
+                assert!(!dev
                     .split(|c: char| !c.is_alphanumeric())
                     .any(|word| word.eq_ignore_ascii_case("lead")));
             }

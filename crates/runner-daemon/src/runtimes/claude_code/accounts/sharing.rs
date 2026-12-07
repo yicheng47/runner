@@ -266,7 +266,7 @@ fn stop(state: &mut AccountsState, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn start(state: &mut AccountsState, id: &str) -> Result<()> {
+pub(crate) fn start(state: &mut AccountsState, id: &str) -> Result<()> {
     start_for(state, id, &state.main_id.clone())
 }
 

@@ -22,6 +22,8 @@ Use the **Stop chat** icon right after the status at the right of a chat’s hea
 
 Closing the focused pane in a split with **×** or **⌘W** / **Ctrl+Shift+W** moves keyboard focus to the surviving pane, so you can keep typing without clicking it. Closing an unfocused sibling keeps focus where you were working. If you move to another tab or input while a close or archive is pending, its completion leaves your new focus in place.
 
+Starting a role chat on Claude Code, Codex, pi, OpenCode v2 or Grok Build delivers its saved system prompt natively and leaves the composer quiet until you send your first message (unless you supply an initial prompt). Resuming or forking a role chat reapplies the conversation's snapshotted role instructions natively without replaying them as user messages, even if you later edit the role template. Runtimes without native role delivery (Antigravity CLI, Cursor, GitHub Copilot CLI and TRAE CLI 2.0) still send the role prompt as the opening turn on fresh starts.
+
 ## Browse files in the right sidebar
 
 Opening Files, switching to Changes, or opening a file from a terminal link or **⇧⌘O** (**Ctrl+Shift+O**) changes only the current tab’s right sidebar. Switching tabs restores each tab’s open state, active tool and open file tabs.

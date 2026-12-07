@@ -2,6 +2,7 @@ use crate::runtimes::helpers::{
     is_broad_trust_root, resolve_config_write_path, resolve_project_trust_root,
     write_config_atomically,
 };
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
@@ -18,17 +19,60 @@ pub(crate) fn with_config_lock<T>(run: impl FnOnce() -> Result<T>) -> Result<T> 
 }
 
 #[cfg(not(test))]
-pub(crate) fn seed_project_trust(cwd: &Path) -> Result<()> {
-    let home = runner_core::app_paths::home_dir()
+pub(crate) fn seed_project_trust_with_fold(
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    fold_case: bool,
+) -> Result<()> {
+    let home = runner_core::app_paths::home_dir();
+    let config_dir = super::codex_home_with_fold(env, Some(cwd), fold_case)
         .ok_or_else(|| Error::msg("home directory is not available"))?;
-    let config_path = super::config_path(&home);
-    seed_project_trust_at_with_home(cwd, &config_path, Some(&home))
+    let config_path = config_dir.join("config.toml");
+    seed_project_trust_at_with_home(cwd, &config_path, home.as_deref())
 }
 
 #[cfg(test)]
-pub(crate) fn seed_project_trust(_cwd: &Path) -> Result<()> {
+fn enabled_test_codex_homes() -> &'static Mutex<std::collections::HashSet<std::path::PathBuf>> {
+    static HOMES: std::sync::OnceLock<Mutex<std::collections::HashSet<std::path::PathBuf>>> =
+        std::sync::OnceLock::new();
+    HOMES.get_or_init(Mutex::default)
+}
+
+#[cfg(test)]
+pub(crate) fn with_real_seeding_in_tests<T>(codex_home: &Path, run: impl FnOnce() -> T) -> T {
+    let key = codex_home.to_path_buf();
+    enabled_test_codex_homes()
+        .lock()
+        .unwrap()
+        .insert(key.clone());
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            enabled_test_codex_homes().lock().unwrap().remove(&self.0);
+        }
+    }
+    let _guard = Guard(key);
+    run()
+}
+
+#[cfg(test)]
+pub(crate) fn seed_project_trust_with_fold(
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    fold_case: bool,
+) -> Result<()> {
     // SessionManager tests use mocked runtimes and must not mutate the developer's Codex config.
-    Ok(())
+    let Some(config_dir) = super::codex_home_with_fold(env, Some(cwd), fold_case) else {
+        return Ok(());
+    };
+    if !enabled_test_codex_homes()
+        .lock()
+        .unwrap()
+        .contains(&config_dir)
+    {
+        return Ok(());
+    }
+    seed_project_trust_at_with_home(cwd, &config_dir.join("config.toml"), None)
 }
 
 #[cfg(test)]
@@ -43,15 +87,33 @@ pub(crate) fn seed_project_trust_at(cwd: &Path, config_path: &Path) -> Result<()
 /// never generated. A disabled entry in config.toml gives it one; sessions
 /// re-enable the server through their own override.
 #[cfg(not(test))]
-pub(crate) fn seed_hook_server() -> Result<()> {
-    let home = runner_core::app_paths::home_dir()
+pub(crate) fn seed_hook_server_with_fold(
+    cwd: Option<&Path>,
+    env: &BTreeMap<String, String>,
+    fold_case: bool,
+) -> Result<()> {
+    let config_dir = super::codex_home_with_fold(env, cwd, fold_case)
         .ok_or_else(|| Error::msg("home directory is not available"))?;
-    seed_hook_server_at(&super::config_path(&home))
+    seed_hook_server_at(&config_dir.join("config.toml"))
 }
 
 #[cfg(test)]
-pub(crate) fn seed_hook_server() -> Result<()> {
-    Ok(())
+pub(crate) fn seed_hook_server_with_fold(
+    cwd: Option<&Path>,
+    env: &BTreeMap<String, String>,
+    fold_case: bool,
+) -> Result<()> {
+    let Some(config_dir) = super::codex_home_with_fold(env, cwd, fold_case) else {
+        return Ok(());
+    };
+    if !enabled_test_codex_homes()
+        .lock()
+        .unwrap()
+        .contains(&config_dir)
+    {
+        return Ok(());
+    }
+    seed_hook_server_at(&config_dir.join("config.toml"))
 }
 
 fn seed_hook_server_at(config_path: &Path) -> Result<()> {

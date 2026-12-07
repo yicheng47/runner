@@ -329,17 +329,20 @@ fn pi_real_binary_direct_mission_and_relaunch_resume() {
         .join("missions")
         .join(&mission.id)
         .join("events.ndjson");
+    let mut mission_role = role.clone();
+    mission_role.system_prompt =
+        Some("You are smoke in a Runner mission. Do not call tools or change files.".into());
     let pending = relaunched
         .sessions
         .register_mission_session(
             &mission,
-            &role,
+            &mission_role,
             &slot,
             &relaunched.app_data_dir,
             events_path,
             db.clone(),
-            Some("You are smoke in a Runner mission. Do not call tools or change files.".into()),
-            Some("Reply with exactly RUNNER_PI_MISSION_OK.".into()),
+            None,
+            Some("Reply with exactly RUNNER_PI_MISSION_OK."),
             Some((100, 30)),
             "pi-smoke",
         )

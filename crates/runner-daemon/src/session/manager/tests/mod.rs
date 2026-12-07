@@ -17,6 +17,7 @@ mod mission_lifecycle;
 mod mission_roles;
 #[cfg(unix)]
 mod mission_roster;
+mod native_prompt_delivery;
 mod opencode;
 mod permissions;
 mod pi;
@@ -119,13 +120,15 @@ fn manager_with_runtime(
     runtime: Arc<dyn SessionRuntime>,
 ) -> Arc<SessionManager> {
     crate::test_support::isolate_shell_env(&mut shell_env);
-    SessionManager::new(
+    let manager = SessionManager::new(
         Arc::new(std::sync::RwLock::new(shell_env)),
         Arc::new(std::sync::RwLock::new(
             crate::shell_path::DiscoveryState::startup(None, None),
         )),
         runtime,
-    )
+    );
+    manager.set_codex_config_reader(Some(Arc::new(|_| Ok(String::new()))));
+    manager
 }
 
 /// Test stand-in that captures every call so assertions can read
@@ -757,6 +760,7 @@ fn install_test_session_handle(manager: &SessionManager, session_id: &str) {
         rollout_capture: None,
         forwarder: None,
         input: Default::default(),
+        prompt_file: None,
         stop: Arc::new(AtomicBool::new(false)),
     });
 }

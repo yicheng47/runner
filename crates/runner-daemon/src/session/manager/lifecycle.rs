@@ -97,7 +97,7 @@ impl SessionManager {
                         );
                     }
                 }
-                crate::session::system_prompt::remove(&handle.app_data_dir, &handle.session_id);
+                drop(handle.prompt_artifact);
                 entry.cleared.store(true, Ordering::Release);
                 Ok(true)
             }

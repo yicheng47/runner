@@ -142,7 +142,7 @@ impl RuntimeAdapter for Grok {
     }
     fn prompt_channels(&self) -> PromptChannels {
         PromptChannels {
-            system_prompt: false,
+            transport: SystemPromptTransport::InlineFlag("--rules"),
             resend_persona_on_fresh: true,
         }
     }
@@ -169,6 +169,10 @@ impl RuntimeAdapter for Grok {
             ctx.default_model,
             home.as_deref(),
         ));
+        args.extend(
+            self.prompt_channels()
+                .system_prompt_args(ctx.system_prompt_body, ctx.system_prompt_path),
+        );
         args.extend(self.first_turn_argv(if ctx.resuming { None } else { ctx.first_turn }));
         args
     }

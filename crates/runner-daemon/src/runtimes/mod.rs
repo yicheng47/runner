@@ -82,23 +82,58 @@ pub struct LaunchContext<'a> {
     pub effort: Option<&'a str>,
     pub codex_speed: Option<CodexSpeed>,
     pub codex_tui_workspace: bool,
-    pub system_prompt: Option<&'a str>,
+    /// Native static instructions body (used by inline adapters like Codex and Grok).
+    pub system_prompt_body: Option<&'a str>,
+    /// Managed UTF-8 file path containing `system_prompt_body` (used by file/env adapters like Claude Code, pi, and OpenCode).
+    pub system_prompt_path: Option<&'a str>,
     pub first_turn: Option<&'a str>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SystemPromptTransport {
+    #[default]
+    None,
+    /// Passes a managed UTF-8 file path via a CLI flag (Claude Code, pi).
+    FileFlag(&'static str),
+    /// Passes the instruction text inline via a CLI flag (Grok).
+    InlineFlag(&'static str),
+    /// Codex `-c developer_instructions=<TOML string>` with bounded fresh `config/read` + persisted prefix.
+    CodexDeveloperInstructions,
+    /// OpenCode `OPENCODE_CONFIG_CONTENT.instructions` path append (managed UTF-8 file).
+    OpenCodeConfigFile,
+}
+
+impl SystemPromptTransport {
+    pub fn is_native(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub fn uses_prompt_file(self) -> bool {
+        matches!(self, Self::FileFlag(_) | Self::OpenCodeConfigFile)
+    }
+
+    pub fn is_inline(self) -> bool {
+        matches!(self, Self::InlineFlag(_) | Self::CodexDeveloperInstructions)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
 pub struct PromptChannels {
-    pub system_prompt: bool,
+    pub transport: SystemPromptTransport,
     pub resend_persona_on_fresh: bool,
 }
 
 impl PromptChannels {
+    pub fn is_native(&self) -> bool {
+        self.transport.is_native()
+    }
+
     pub fn split(
         &self,
         kind: SessionPromptKind,
         composed: Option<String>,
     ) -> (Option<String>, Option<String>) {
-        if !self.system_prompt {
+        if !self.is_native() {
             return (None, composed);
         }
         let Some(composed) = composed else {
@@ -109,6 +144,7 @@ impl PromptChannels {
             SessionPromptKind::Member => (None, Some(composed)),
         }
     }
+
     pub fn member(
         &self,
         system_prompt: Option<&str>,
@@ -116,23 +152,41 @@ impl PromptChannels {
         mission_goal: Option<&str>,
         resuming: bool,
     ) -> (Option<String>, Option<String>) {
-        let body = Some(crate::router::prompt::compose_member_first_turn(
-            system_prompt,
-            crew_addendum,
-            mission_goal,
-        ));
-        if self.system_prompt && resuming {
-            (body, None)
+        if self.is_native() {
+            let native_body = crate::router::prompt::compose_member_native_instructions(
+                system_prompt,
+                crew_addendum,
+            );
+            let turn = (!resuming)
+                .then(|| crate::router::prompt::compose_member_native_first_turn(mission_goal));
+            (Some(native_body), turn)
         } else {
-            self.split(SessionPromptKind::Member, body)
+            let body = (!resuming).then(|| {
+                crate::router::prompt::compose_member_first_turn(
+                    system_prompt,
+                    crew_addendum,
+                    mission_goal,
+                )
+            });
+            (None, body)
         }
     }
-    pub fn system_prompt_args(&self, prompt: Option<&str>) -> Vec<String> {
-        match prompt {
-            Some(prompt) if self.system_prompt && !prompt.trim().is_empty() => {
-                helpers::strings(&["--append-system-prompt", prompt])
-            }
-            _ => Vec::new(),
+
+    pub fn system_prompt_args(&self, body: Option<&str>, path: Option<&str>) -> Vec<String> {
+        match self.transport {
+            SystemPromptTransport::FileFlag(flag) => match path {
+                Some(path) if !path.trim().is_empty() => helpers::strings(&[flag, path]),
+                _ => Vec::new(),
+            },
+            SystemPromptTransport::InlineFlag(flag) => match body {
+                Some(body) if !body.trim().is_empty() => helpers::strings(&[flag, body]),
+                _ => Vec::new(),
+            },
+            SystemPromptTransport::CodexDeveloperInstructions => match body {
+                Some(body) if !body.trim().is_empty() => codex::developer_instructions_args(body),
+                _ => Vec::new(),
+            },
+            SystemPromptTransport::OpenCodeConfigFile | SystemPromptTransport::None => Vec::new(),
         }
     }
 }
@@ -711,6 +765,7 @@ pub trait RuntimeAdapter: Send + Sync {
         &self,
         _spec: &SpawnSpec,
         _plan: &ForkPlan,
+        _system_prompt_body: Option<&str>,
         _timeout: Duration,
     ) -> crate::error::Result<String> {
         Err(crate::error::Error::msg(

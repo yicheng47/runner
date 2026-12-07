@@ -47,7 +47,8 @@ fn opencode_optional_extensions_keep_existing_agents_on_baseline() {
                         effort: Some("high"),
                         codex_speed: None,
                         codex_tui_workspace: false,
-                        system_prompt: None,
+                        system_prompt_body: None,
+                        system_prompt_path: None,
                         first_turn: Some("fixture prompt"),
                     })
                     .is_empty(),

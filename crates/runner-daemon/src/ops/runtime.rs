@@ -223,16 +223,23 @@ pub fn runtime_command_preview(
         env,
     );
     let words = crate::runtimes::custom_flags::parse_lossy(&options.custom_flags);
-    if !words.is_empty() {
+    let help_warning = if !words.is_empty() {
         let listed = crate::runtime_status::versions::probe_help_flags(
             runtime,
             &state.db,
             &state.runtime_shell_env,
             &state.runtime_discovery,
         );
-        preview.custom_flags_warning =
-            crate::runtimes::custom_flags::help_flag_warning(runtime, &words, listed.as_ref());
-    }
+        crate::runtimes::custom_flags::help_flag_warning(runtime, &words, listed.as_ref())
+    } else {
+        None
+    };
+    preview.custom_flags_warning = match (preview.custom_flags_warning.take(), help_warning) {
+        (Some(fallback), Some(help)) => Some(format!("{fallback} {help}")),
+        (Some(fallback), None) => Some(fallback),
+        (None, Some(help)) => Some(help),
+        (None, None) => None,
+    };
     if runtime == Runtime::ClaudeCode {
         let accounts = crate::runtimes::claude_code::accounts::load(&state.db)?;
         if let Some(account) = accounts.accounts.iter().find(|account| {

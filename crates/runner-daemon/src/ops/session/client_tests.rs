@@ -809,14 +809,21 @@ fn direct_chat_initial_prompt_respects_prompt_channels_for_role_and_roleless_cha
         spawns[0].args.last().map(String::as_str),
         Some("Inspect README.md")
     );
+    let claude_prompt_flag = spawns[1]
+        .args
+        .windows(2)
+        .find(|pair| pair[0] == "--append-system-prompt-file")
+        .expect("claude-code should pass --append-system-prompt-file");
+    let claude_prompt_body = std::fs::read_to_string(&claude_prompt_flag[1]).unwrap();
+    assert_eq!(claude_prompt_body, "Persona instructions");
     assert_eq!(
         spawns[1].args.last().map(String::as_str),
-        Some("Persona instructions\n\nInspect README.md")
+        Some("Inspect README.md")
     );
     assert!(!spawns[2]
         .args
         .iter()
-        .any(|arg| arg == "--append-system-prompt"));
+        .any(|arg| arg == "--append-system-prompt" || arg == "--append-system-prompt-file"));
     assert_eq!(spawns[2].args.last().map(String::as_str), Some("Say hello"));
 
     for id in [

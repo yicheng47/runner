@@ -50,6 +50,7 @@ impl SessionManager {
                 rollout_capture: None,
                 forwarder: None,
                 input: Default::default(),
+                prompt_file: None,
                 stop: Arc::clone(&stop),
             },
             None,

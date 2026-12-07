@@ -26,6 +26,12 @@ A [crew slot](crews.md) references a role and gives it an in-crew handle. The sa
 
 Editing a role does not type instructions into an already-running terminal. Use a message for an immediate instruction, and review the launch settings when starting new work.
 
+## How role instructions are delivered
+
+Runner delivers a role's system prompt through each agent's native instruction channel where verified—Claude Code (`--append-system-prompt-file`), Codex (`-c developer_instructions=…`, preserving any existing Codex developer instructions), pi (`--append-system-prompt`), OpenCode v2 (`OPENCODE_CONFIG_CONTENT.instructions`), and Grok Build (`--rules`)—so direct role chats open quietly and wait for your first message, and instructions stay intact across `/compact`, resume, and fork. Antigravity CLI, Cursor, GitHub Copilot CLI, and TRAE CLI 2.0 deliver role instructions in the first turn instead.
+
+Each chat and mission slot snapshots its effective instructions at launch. Resuming or forking keeps the original snapshot so editing a role template never rewrites past conversations; starting a new chat or restarting a mission slot picks up the updated role. See [Supported agents](../reference/supported-agents.md#launch-options) for flag conflicts and compatibility fallbacks.
+
 ## Templates
 
 Export a standalone role to a `.role.toml` file from its row `⋯` menu, from the role page `⋯` menu, or with `runner role export <role>`. Exports include the role's handle, display name, runtime, model, effort, Codex speed, and system prompt, and exclude local working directories, environment variables, custom commands, arguments, and IDs.

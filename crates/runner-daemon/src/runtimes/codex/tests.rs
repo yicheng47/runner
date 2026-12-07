@@ -222,15 +222,9 @@ fn codex_injection_uses_structured_stdio_and_schema_guaranteed_projections() {
 }
 
 #[test]
-fn codex_runtime_returns_no_argv_for_system_prompt() {
-    // Codex has no dedicated system-prompt flag. Persona/brief
-    // delivery is handled through first-turn plumbing, not
-    // `system_prompt_args`.
+fn codex_runtime_passes_developer_instructions_toml_argv() {
     let args = system_prompt_args(Runtime::Codex.key(), Some("be helpful"));
-    assert!(
-        args.is_empty(),
-        "codex has no native system_prompt argv flag: {args:?}",
-    );
+    assert_eq!(args, vec!["-c", "developer_instructions=\"be helpful\""]);
 }
 
 #[test]
@@ -638,6 +632,7 @@ fn a_fresh_start_is_trusted_only_in_its_own_decided_folder() {
         vec![&*format!("--cd={other}")],
         vec![&*format!("-C{other}")],
         vec!["-c", "projects.x.trust_level=\"untrusted\""],
+        vec!["-c=projects.x.trust_level=\"untrusted\""],
         vec!["--config=projects={}"],
         vec!["-cprojects={}"],
     ] {

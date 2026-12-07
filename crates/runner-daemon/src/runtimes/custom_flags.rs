@@ -32,6 +32,84 @@ pub(crate) fn format_preview_args(args: &[String]) -> String {
     shlex::try_join(args.iter().map(String::as_str)).unwrap_or_else(|_| args.join(" "))
 }
 
+pub(crate) fn format_redacted_preview_args(runtime: Runtime, args: &[String]) -> String {
+    let prompt_flags = competing_prompt_flags(runtime);
+    let config_keys: HashSet<String> = competing_prompt_config_keys(runtime)
+        .iter()
+        .map(|&k| k.to_owned())
+        .collect();
+    let check_config_keys = !config_keys.is_empty();
+    let mut redacted = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let word = &args[i];
+        if check_config_keys {
+            if let Some((flag, spec, advance)) = extract_config_spec(args, i) {
+                if let Some(user_key) = first_overlapping_toml_key(spec, &config_keys) {
+                    if advance == 2 {
+                        redacted.push(flag.to_owned());
+                        redacted.push(format!("{user_key}=<redacted>"));
+                    } else if word.starts_with("--config=") {
+                        redacted.push(format!("--config={user_key}=<redacted>"));
+                    } else if word.starts_with("-c=") {
+                        redacted.push(format!("-c={user_key}=<redacted>"));
+                    } else {
+                        redacted.push(format!("-c{user_key}=<redacted>"));
+                    }
+                    i += advance;
+                    continue;
+                }
+            }
+        }
+        if let Some((name, _value)) = word.split_once('=') {
+            if prompt_flags.contains(&name) {
+                redacted.push(format!("{name}=<redacted>"));
+                i += 1;
+                continue;
+            }
+        } else if prompt_flags.contains(&word.as_str()) {
+            redacted.push(word.clone());
+            if i + 1 < args.len() {
+                redacted.push("<redacted>".to_owned());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        redacted.push(word.clone());
+        i += 1;
+    }
+    format_preview_args(&redacted)
+}
+
+pub(crate) fn reject_option_terminator(
+    runtime: Runtime,
+    custom_flags: &[String],
+    role_args: &[String],
+) -> crate::error::Result<()> {
+    if runtime.is_shell() {
+        return Ok(());
+    }
+    if custom_flags.iter().any(|word| word == "--") {
+        return Err(crate::error::Error::msg(format!(
+            "Cannot launch {} because {} contains `--`, which would turn Runner's managed options into positional arguments. {} and try again.",
+            runtime.display_name(),
+            PromptConflictSource::CustomFlags.label(),
+            PromptConflictSource::CustomFlags.clear_hint(),
+        )));
+    }
+    if role_args.iter().any(|word| word == "--") {
+        return Err(crate::error::Error::msg(format!(
+            "Cannot launch {} because {} contain `--`, which would turn Runner's managed options into positional arguments. {} and try again.",
+            runtime.display_name(),
+            PromptConflictSource::RoleArgs.label(),
+            PromptConflictSource::RoleArgs.clear_hint(),
+        )));
+    }
+    Ok(())
+}
+
 fn normalize_newlines(raw: &str) -> String {
     raw.replace("\r\n", "\n").replace('\r', "\n")
 }
@@ -53,6 +131,9 @@ impl ReservedFlags {
         let mut i = 0;
         while i < args.len() {
             let arg = &args[i];
+            if arg == "--" {
+                break;
+            }
             if matches!(arg.as_str(), "-c" | "--config") {
                 if let Some(spec) = args.get(i + 1) {
                     self.config_keys.extend(extract_toml_key_paths(spec));
@@ -78,6 +159,268 @@ impl ReservedFlags {
 
     pub(crate) fn supports_config_keys(&self) -> bool {
         !self.config_keys.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum PromptConflictSource {
+    CustomFlags,
+    RoleArgs,
+    OpenCodeEnv,
+}
+
+impl PromptConflictSource {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::CustomFlags => "Settings → Agents → Custom flags",
+            Self::RoleArgs => "stored role args",
+            Self::OpenCodeEnv => "OPENCODE_CONFIG_CONTENT",
+        }
+    }
+
+    pub(crate) fn clear_hint(self) -> &'static str {
+        match self {
+            Self::CustomFlags => "Remove it in Settings → Agents → Custom flags",
+            Self::RoleArgs => "Remove it from the role's stored args",
+            Self::OpenCodeEnv => "Fix or unset OPENCODE_CONFIG_CONTENT",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum PromptConflictKind {
+    PromptFlag,
+    CodexProfile,
+    ClaudeAgent,
+    OpenCodeInvalidConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct PromptConflict {
+    pub(crate) runtime: Runtime,
+    pub(crate) source: PromptConflictSource,
+    pub(crate) kind: PromptConflictKind,
+    pub(crate) option: String,
+    pub(crate) detail: Option<String>,
+}
+
+impl PromptConflict {
+    pub(crate) fn fallback_warning(&self) -> String {
+        match self.kind {
+            PromptConflictKind::PromptFlag => format!(
+                "{} in {} conflicts with Runner's native role instructions for {}; delivering Runner's brief in the first message instead.",
+                self.option,
+                self.source.label(),
+                self.runtime.display_name(),
+            ),
+            PromptConflictKind::CodexProfile => format!(
+                "{} in {} selects a Codex profile that Runner cannot resolve for native role instructions; delivering Runner's brief in the first message instead.",
+                self.option,
+                self.source.label(),
+            ),
+            PromptConflictKind::ClaudeAgent => format!(
+                "{} in {} selects a custom Claude agent; delivering Runner's brief in the first message instead of appending a system prompt file.",
+                self.option,
+                self.source.label(),
+            ),
+            PromptConflictKind::OpenCodeInvalidConfig => match &self.detail {
+                Some(detail) => format!(
+                    "{} ({detail}) cannot be extended for native role instructions; delivering Runner's brief in the first message instead.",
+                    self.source.label(),
+                ),
+                None => format!(
+                    "{} cannot be extended for native role instructions; delivering Runner's brief in the first message instead.",
+                    self.source.label(),
+                ),
+            },
+        }
+    }
+
+    pub(crate) fn preview_warning(&self) -> String {
+        match self.kind {
+            PromptConflictKind::PromptFlag => format!(
+                "{} in {} conflicts with native role instructions; fresh launches fall back to sending role instructions in the first message.",
+                self.option,
+                self.source.label(),
+            ),
+            PromptConflictKind::CodexProfile => format!(
+                "{} in {} selects a Codex profile; fresh launches fall back to sending role instructions in the first message.",
+                self.option,
+                self.source.label(),
+            ),
+            PromptConflictKind::ClaudeAgent => format!(
+                "{} in {} selects a custom Claude agent; fresh launches fall back to sending role instructions in the first message.",
+                self.option,
+                self.source.label(),
+            ),
+            PromptConflictKind::OpenCodeInvalidConfig => match &self.detail {
+                Some(detail) => format!(
+                    "{} ({detail}) cannot carry native role instructions; fresh launches fall back to sending role instructions in the first message.",
+                    self.source.label(),
+                ),
+                None => format!(
+                    "{} cannot carry native role instructions; fresh launches fall back to sending role instructions in the first message.",
+                    self.source.label(),
+                ),
+            },
+        }
+    }
+
+    pub(crate) fn pinned_resume_error(&self) -> String {
+        match self.kind {
+            PromptConflictKind::OpenCodeInvalidConfig => match &self.detail {
+                Some(detail) => format!(
+                    "Cannot resume this {} conversation because {} ({detail}) cannot carry its native instructions. {} and try again.",
+                    self.runtime.display_name(),
+                    self.source.label(),
+                    self.source.clear_hint(),
+                ),
+                None => format!(
+                    "Cannot resume this {} conversation because {} cannot carry its native instructions. {} and try again.",
+                    self.runtime.display_name(),
+                    self.source.label(),
+                    self.source.clear_hint(),
+                ),
+            },
+            _ => format!(
+                "Cannot resume this {} conversation because {} in {} conflicts with its native instructions. {} and try again.",
+                self.runtime.display_name(),
+                self.option,
+                self.source.label(),
+                self.source.clear_hint(),
+            ),
+        }
+    }
+}
+
+pub(crate) fn competing_prompt_flags(runtime: Runtime) -> &'static [&'static str] {
+    match runtime {
+        Runtime::ClaudeCode => &[
+            "--append-system-prompt-file",
+            "--append-system-prompt",
+            "--system-prompt",
+            "--system-prompt-file",
+            "--system-prompt-snapshot",
+        ],
+        Runtime::Pi => &[
+            "--append-system-prompt",
+            "--system-prompt",
+            "--system-prompt-file",
+        ],
+        Runtime::Grok => &[
+            "--rules",
+            "--append-system-prompt",
+            "--system-prompt-override",
+            "--system-prompt",
+            "--system-prompt-file",
+        ],
+        _ => &[],
+    }
+}
+
+pub(crate) fn competing_prompt_config_keys(runtime: Runtime) -> &'static [&'static str] {
+    match runtime {
+        Runtime::Codex => &["developer_instructions"],
+        _ => &[],
+    }
+}
+
+pub(crate) fn find_prompt_flag_conflict(
+    runtime: Runtime,
+    words: &[String],
+    source: PromptConflictSource,
+) -> Option<PromptConflict> {
+    let prompt_flags = competing_prompt_flags(runtime);
+    let config_keys: HashSet<String> = competing_prompt_config_keys(runtime)
+        .iter()
+        .map(|&k| k.to_owned())
+        .collect();
+    let check_config_keys = !config_keys.is_empty();
+    let mut i = 0;
+    while i < words.len() {
+        let word = &words[i];
+        if word == "--" {
+            break;
+        }
+        if check_config_keys {
+            if let Some((flag, spec, advance)) = extract_config_spec(words, i) {
+                if let Some(user_key) = first_overlapping_toml_key(spec, &config_keys) {
+                    return Some(PromptConflict {
+                        runtime,
+                        source,
+                        kind: PromptConflictKind::PromptFlag,
+                        option: format!("{flag} {user_key}"),
+                        detail: None,
+                    });
+                }
+                i += advance;
+                continue;
+            }
+        }
+        if runtime == Runtime::Codex {
+            if let Some(option) = codex_profile_option(word) {
+                return Some(PromptConflict {
+                    runtime,
+                    source,
+                    kind: PromptConflictKind::CodexProfile,
+                    option: option.to_owned(),
+                    detail: None,
+                });
+            }
+        }
+        if word.starts_with('-') {
+            let name = flag_name(word);
+            if prompt_flags.contains(&name) {
+                return Some(PromptConflict {
+                    runtime,
+                    source,
+                    kind: PromptConflictKind::PromptFlag,
+                    option: name.to_owned(),
+                    detail: None,
+                });
+            }
+            if runtime == Runtime::ClaudeCode && name == "--agent" {
+                return Some(PromptConflict {
+                    runtime,
+                    source,
+                    kind: PromptConflictKind::ClaudeAgent,
+                    option: "--agent".to_owned(),
+                    detail: None,
+                });
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn codex_profile_option(word: &str) -> Option<&'static str> {
+    if word == "-p"
+        || word.starts_with("-p=")
+        || (!word.starts_with("--") && word.starts_with("-p") && word.len() > 2)
+    {
+        Some("-p")
+    } else if word == "--profile" || word.starts_with("--profile=") {
+        Some("--profile")
+    } else {
+        None
+    }
+}
+
+fn extract_config_spec(words: &[String], i: usize) -> Option<(&'static str, &str, usize)> {
+    let word = words.get(i)?;
+    if word == "-c" {
+        words.get(i + 1).map(|spec| ("-c", spec.as_str(), 2))
+    } else if word == "--config" {
+        words.get(i + 1).map(|spec| ("--config", spec.as_str(), 2))
+    } else if let Some(spec) = word.strip_prefix("--config=") {
+        Some(("--config", spec, 1))
+    } else if let Some(spec) = word.strip_prefix("-c=") {
+        Some(("-c", spec, 1))
+    } else if !word.starts_with("--") && word.starts_with("-c") && word.len() > 2 {
+        Some(("-c", &word[2..], 1))
+    } else {
+        None
     }
 }
 
@@ -247,6 +590,7 @@ pub(crate) fn reserved_flags(runtime: Runtime) -> ReservedFlags {
                         prior_key,
                         codex_speed: Some(CodexSpeed::Fast),
                         system_prompt: Some("<system prompt>"),
+                        ..Default::default()
                     },
                 );
                 reserved.collect_args(&args);
@@ -279,6 +623,12 @@ pub(crate) fn reserved_flags(runtime: Runtime) -> ReservedFlags {
     if let Some(ForkPlan::Direct(plan)) = adapter.fork_plan(prior, "fork") {
         reserved.collect_args(&plan.args);
     }
+    for &flag in competing_prompt_flags(runtime) {
+        reserved.flags.insert(flag.to_owned());
+    }
+    for &key in competing_prompt_config_keys(runtime) {
+        reserved.config_keys.insert(key.to_owned());
+    }
 
     reserved
 }
@@ -287,6 +637,14 @@ pub(crate) fn check_reserved_flags(
     runtime: Runtime,
     words: &[String],
 ) -> Result<(), CustomFlagsValidationError> {
+    if words.iter().any(|word| word == "--") {
+        return Err(CustomFlagsValidationError {
+            code: "reserved_flag".into(),
+            message:
+                "Runner appends its own options after custom flags, so `--` cannot be used here."
+                    .into(),
+        });
+    }
     let reserved = reserved_flags(runtime);
     if let Some(conflict) = first_reserved_conflict(words, &reserved) {
         return Err(CustomFlagsValidationError {
@@ -332,25 +690,15 @@ fn first_reserved_conflict(words: &[String], reserved: &ReservedFlags) -> Option
     let mut i = 0;
     while i < words.len() {
         let word = &words[i];
+        if word == "--" {
+            break;
+        }
         if check_config_keys {
-            if matches!(word.as_str(), "-c" | "--config") {
-                if let Some(spec) = words.get(i + 1) {
-                    if let Some(user_key) = first_overlapping_toml_key(spec, &reserved.config_keys)
-                    {
-                        return Some(format!("{word} {user_key}"));
-                    }
-                    i += 2;
-                    continue;
-                }
-            } else if let Some((flag, spec)) = word
-                .strip_prefix("--config=")
-                .map(|spec| ("--config", spec))
-                .or_else(|| word.strip_prefix("-c=").map(|spec| ("-c", spec)))
-            {
+            if let Some((flag, spec, advance)) = extract_config_spec(words, i) {
                 if let Some(user_key) = first_overlapping_toml_key(spec, &reserved.config_keys) {
                     return Some(format!("{flag} {user_key}"));
                 }
-                i += 1;
+                i += advance;
                 continue;
             }
         }
@@ -374,22 +722,19 @@ fn first_help_warning(
     let mut i = 0;
     while i < words.len() {
         let word = &words[i];
-        if check_config_keys && matches!(word.as_str(), "-c" | "--config") {
-            if !listed.contains(word.as_str()) {
-                return Some(format!("{command} --help doesn't list {word}."));
-            }
-            if words.get(i + 1).is_some() {
-                i += 2;
+        if word == "--" {
+            break;
+        }
+        if check_config_keys {
+            if let Some((flag, _, advance)) = extract_config_spec(words, i) {
+                if !listed.contains(flag) {
+                    return Some(format!("{command} --help doesn't list {flag}."));
+                }
+                i += advance;
                 continue;
             }
-        } else if check_config_keys && (word.starts_with("-c=") || word.starts_with("--config=")) {
-            let name = flag_name(word);
-            if !listed.contains(name) {
-                return Some(format!("{command} --help doesn't list {name}."));
-            }
-            i += 1;
-            continue;
-        } else if word.starts_with('-') {
+        }
+        if word.starts_with('-') {
             let name = flag_name(word);
             if !listed.contains(name) {
                 return Some(format!("{command} --help doesn't list {name}."));
@@ -414,7 +759,7 @@ fn toml_keys_overlap(a: &str, b: &str) -> bool {
         || (b.len() > a.len() && b.starts_with(a) && b.as_bytes()[a.len()] == b'.')
 }
 
-fn extract_toml_key_paths(spec: &str) -> Vec<String> {
+pub(crate) fn extract_toml_key_paths(spec: &str) -> Vec<String> {
     if let Ok(doc) = spec.parse::<toml_edit::DocumentMut>() {
         let mut out = Vec::new();
         collect_table_paths(doc.as_table(), None, &mut out);
@@ -931,6 +1276,9 @@ mod tests {
         let mut i = 0;
         while i < args.len() {
             let arg = &args[i];
+            if arg == "--" {
+                break;
+            }
             if reserved.supports_config_keys() && matches!(arg.as_str(), "-c" | "--config") {
                 if let Some(spec) = args.get(i + 1) {
                     let err = first_reserved_conflict(&[arg.clone(), spec.clone()], reserved);
@@ -1213,5 +1561,207 @@ mod tests {
         // Unreadable help (`None`) produces no warning.
         let (_, warning) = validate_save(Runtime::Codex, "--serch", || None).unwrap();
         assert_eq!(warning, None);
+    }
+
+    #[test]
+    fn native_prompt_reservations_reject_competing_flags_and_allow_nonconflicting_neighbors() {
+        for (runtime, bad_inputs) in [
+            (
+                Runtime::ClaudeCode,
+                vec![
+                    "--append-system-prompt-file /tmp/a.md",
+                    "--append-system-prompt-file=/tmp/a.md",
+                    "--append-system-prompt inline",
+                    "--append-system-prompt=inline",
+                    "--system-prompt replace",
+                    "--system-prompt-file /tmp/b.md",
+                    "--system-prompt-snapshot /tmp/c.md",
+                ],
+            ),
+            (
+                Runtime::Codex,
+                vec![
+                    "-c developer_instructions=hello",
+                    "--config developer_instructions=\"hello\"",
+                    "-cdeveloper_instructions=hello",
+                    "--config=developer_instructions=hello",
+                    "-c developer_instructions.nested=1",
+                ],
+            ),
+            (
+                Runtime::Pi,
+                vec![
+                    "--append-system-prompt /tmp/a.md",
+                    "--append-system-prompt=/tmp/a.md",
+                    "--system-prompt /tmp/b.md",
+                    "--system-prompt=/tmp/b.md",
+                ],
+            ),
+            (
+                Runtime::Grok,
+                vec![
+                    "--rules \"be terse\"",
+                    "--rules=terse",
+                    "--append-system-prompt extra",
+                    "--system-prompt override",
+                    "--system-prompt-override override",
+                    "--system-prompt-file /tmp/a.md",
+                ],
+            ),
+        ] {
+            for input in bad_inputs {
+                let words = parse_custom_flags(input).unwrap();
+                let err = check_reserved_flags(runtime, &words).unwrap_err();
+                assert_eq!(err.code, "reserved_flag", "{runtime}: {input}");
+            }
+        }
+
+        // Non-conflicting neighbors and compatibility-fallback triggers stay saveable.
+        for (runtime, allowed) in [
+            (Runtime::ClaudeCode, "--agent reviewer"),
+            (Runtime::ClaudeCode, "--agent=reviewer"),
+            (Runtime::Codex, "-c model_instructions_file=/tmp/base.md"),
+            (Runtime::Codex, "-c instructions=base"),
+            (Runtime::Codex, "-p work"),
+            (Runtime::Codex, "--profile work"),
+            (Runtime::Codex, "--profile=work"),
+            (Runtime::Codex, "-pwork"),
+        ] {
+            let words = parse_custom_flags(allowed).unwrap();
+            assert_eq!(
+                check_reserved_flags(runtime, &words),
+                Ok(()),
+                "{runtime}: {allowed}"
+            );
+        }
+
+        // Bare `--` must be rejected on save across runtimes because Runner appends
+        // managed options after custom flags.
+        for (runtime, bad) in [
+            (
+                Runtime::ClaudeCode,
+                "-- --append-system-prompt-file /tmp/p.md",
+            ),
+            (Runtime::Codex, "-- -c developer_instructions=literal"),
+            (Runtime::Grok, "-- --rules literal"),
+            (Runtime::ClaudeCode, "--verbose --"),
+        ] {
+            let words = parse_custom_flags(bad).unwrap();
+            let err = check_reserved_flags(runtime, &words).unwrap_err();
+            assert_eq!(err.code, "reserved_flag", "{runtime}: {bad}");
+            assert!(err.message.contains("--"), "{runtime}: {}", err.message);
+        }
+
+        // Launch-time guard identifies the exact source for saved custom flags vs stored role args.
+        let err_custom = reject_option_terminator(Runtime::ClaudeCode, &["--".into()], &[])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_custom.contains("Settings → Agents → Custom flags"),
+            "{err_custom}"
+        );
+        let err_role =
+            reject_option_terminator(Runtime::Codex, &[], &["--search".into(), "--".into()])
+                .unwrap_err()
+                .to_string();
+        assert!(err_role.contains("stored role args"), "{err_role}");
+        let shell_rt = Runtime::ALL
+            .into_iter()
+            .find(|rt| rt.is_shell())
+            .expect("shell runtime exists");
+        assert!(reject_option_terminator(shell_rt, &["--".into()], &["--".into()]).is_ok());
+
+        // Redaction hides prompt payloads/paths in Preview & Copy while leaving normal flags intact.
+        assert_eq!(
+            format_redacted_preview_args(
+                Runtime::Grok,
+                &parse_custom_flags("--max-turns 5 --rules PRIVATE_TEXT --rules=MORE_SECRET")
+                    .unwrap(),
+            ),
+            "--max-turns 5 --rules '<redacted>' '--rules=<redacted>'"
+        );
+        assert_eq!(
+            format_redacted_preview_args(
+                Runtime::Codex,
+                &parse_custom_flags(
+                    "--search -c developer_instructions=TOP_SECRET -cdeveloper_instructions=ALSO_SECRET --config=developer_instructions=MORE -c model_verbosity=high"
+                )
+                .unwrap(),
+            ),
+            "--search -c 'developer_instructions=<redacted>' '-cdeveloper_instructions=<redacted>' '--config=developer_instructions=<redacted>' -c 'model_verbosity=high'"
+        );
+        assert_eq!(
+            format_redacted_preview_args(
+                Runtime::ClaudeCode,
+                &parse_custom_flags("--append-system-prompt-file /secret/file.md --verbose")
+                    .unwrap(),
+            ),
+            "--append-system-prompt-file '<redacted>' --verbose"
+        );
+    }
+
+    #[test]
+    fn prompt_conflict_detection_covers_sources_aliases_attached_forms_and_terminator() {
+        // Claude --agent triggers compatibility fallback (not reserved on save).
+        for raw in ["--agent reviewer", "--agent=reviewer"] {
+            let words = parse_custom_flags(raw).unwrap();
+            let conflict = find_prompt_flag_conflict(
+                Runtime::ClaudeCode,
+                &words,
+                PromptConflictSource::CustomFlags,
+            )
+            .expect(raw);
+            assert_eq!(conflict.kind, PromptConflictKind::ClaudeAgent);
+            assert!(conflict
+                .fallback_warning()
+                .contains("Settings → Agents → Custom flags"));
+            assert!(conflict.preview_warning().contains("--agent"));
+        }
+        // Codex -p / --profile (including attached form) triggers compatibility fallback.
+        for raw in ["-p work", "--profile work", "--profile=work", "-pwork"] {
+            let words = parse_custom_flags(raw).unwrap();
+            let conflict =
+                find_prompt_flag_conflict(Runtime::Codex, &words, PromptConflictSource::RoleArgs)
+                    .expect(raw);
+            assert_eq!(conflict.kind, PromptConflictKind::CodexProfile);
+            assert!(conflict.fallback_warning().contains("stored role args"));
+        }
+        // Codex attached `-cdeveloper_instructions=...` is caught; model_instructions_file & instructions are not.
+        for raw in [
+            "-cdeveloper_instructions=foo",
+            "--config=developer_instructions=foo",
+        ] {
+            let words = parse_custom_flags(raw).unwrap();
+            let conflict =
+                find_prompt_flag_conflict(Runtime::Codex, &words, PromptConflictSource::RoleArgs)
+                    .expect(raw);
+            assert_eq!(conflict.kind, PromptConflictKind::PromptFlag);
+            assert!(conflict.pinned_resume_error().contains("Cannot resume"));
+        }
+        for safe in [
+            "-c model_instructions_file=/tmp/base.md",
+            "-c instructions=base",
+            "-- -p work -c developer_instructions=literal",
+        ] {
+            let words = parse_custom_flags(safe).unwrap();
+            assert!(
+                find_prompt_flag_conflict(
+                    Runtime::Codex,
+                    &words,
+                    PromptConflictSource::CustomFlags
+                )
+                .is_none(),
+                "{safe}"
+            );
+        }
+        // Tokens after `--` are never treated as conflicting flags.
+        let claude_after_term =
+            parse_custom_flags("-- --agent reviewer --system-prompt x").unwrap();
+        assert!(find_prompt_flag_conflict(
+            Runtime::ClaudeCode,
+            &claude_after_term,
+            PromptConflictSource::CustomFlags
+        )
+        .is_none());
     }
 }

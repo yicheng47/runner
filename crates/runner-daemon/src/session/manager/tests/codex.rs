@@ -57,7 +57,13 @@ fn codex_speed_follows_role_args_for_direct_and_mission_spawns() {
                     assert_eq!(&spec.args[..2], &["resume", key]);
                     assert!(!spec.args.contains(&"first turn".to_string()));
                 } else {
-                    assert_eq!(spec.args.last().map(String::as_str), Some("first turn"));
+                    assert!(
+                        spec.args
+                            .last()
+                            .is_some_and(|arg| arg.starts_with("first turn")),
+                        "{:?}",
+                        spec.args
+                    );
                 }
             }
         }
@@ -122,7 +128,7 @@ fn codex_spawn_composes_hooks_without_changing_user_home_and_respects_overrides(
                 assert_eq!(spec.env[SESSION_ENV], "codex-spawn");
             }
             assert_eq!(
-                spec.args.iter().any(|arg| arg == "first turn"),
+                spec.args.iter().any(|arg| arg.starts_with("first turn")),
                 key.is_none()
             );
             for arg in &role.args {
@@ -1271,7 +1277,7 @@ fn codex_native_forwarder_publishes_without_a_mounted_client_for_chats_and_missi
                 None,
                 false,
                 sink,
-                root.path().to_path_buf(),
+                None,
             )
             .join()
             .unwrap();
@@ -1953,7 +1959,6 @@ fn codex_mixed_ready_or_title_idle_with_blocked_installs_wait_before_heuristic_t
             })
             .unwrap_or_else(|_| panic!("{label}"));
         }
-        let root = tempfile::tempdir().unwrap();
         let forwarder = core.sessions.start_forwarder_thread(
             id.clone(),
             String::new(),
@@ -1966,7 +1971,7 @@ fn codex_mixed_ready_or_title_idle_with_blocked_installs_wait_before_heuristic_t
             None,
             false,
             None,
-            root.path().to_path_buf(),
+            None,
         );
         fence_rx
             .recv_timeout(Duration::from_secs(5))

@@ -14,19 +14,31 @@ const CODEX_FORK_ROLLOUT_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) fn materialize(
     spec: &SpawnSpec,
     plan: &router::runtime::ForkPlan,
+    system_prompt_body: Option<&str>,
     timeout: Duration,
 ) -> Result<String> {
     let sessions_root = codex_fork_sessions_root(spec)?;
-    let extra_args: &[&str] = if spec
+    let mut extra_args = Vec::new();
+    if spec
         .env
         .get(crate::runtimes::REMOTE_PLUGIN_ENV)
         .is_some_and(|value| value == "false")
     {
-        &["-c", "features.remote_plugin=false"]
-    } else {
-        &[]
-    };
-    materialize_with_extra_args(spec, plan, sessions_root, extra_args, timeout)
+        extra_args.push("-c".into());
+        extra_args.push("features.remote_plugin=false".into());
+    }
+    let has_inline_instructions = system_prompt_body.is_some_and(|body| !body.trim().is_empty());
+    if let Some(body) = system_prompt_body.filter(|body| !body.trim().is_empty()) {
+        extra_args.extend(super::developer_instructions_args(body));
+    }
+    materialize_with_extra_args(
+        spec,
+        plan,
+        sessions_root,
+        &extra_args,
+        has_inline_instructions,
+        timeout,
+    )
 }
 
 pub(crate) fn materialize_in(
@@ -35,14 +47,60 @@ pub(crate) fn materialize_in(
     sessions_root: PathBuf,
     timeout: Duration,
 ) -> Result<String> {
-    materialize_with_extra_args(spec, plan, sessions_root, &[], timeout)
+    materialize_with_extra_args(spec, plan, sessions_root, &[], false, timeout)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn prepare_windows_fork_command(
+    program: &str,
+    args: Vec<String>,
+    env: &mut std::collections::BTreeMap<String, String>,
+    shim: Option<crate::session::launch::WindowsNodeShim>,
+    inherited_node_path: Option<&str>,
+    has_inline_instructions: bool,
+) -> Result<(String, Vec<String>)> {
+    if let Some(shim) = shim {
+        let mut full_args = shim.prefix_args;
+        full_args.extend(args);
+        if let Some(prefix) = shim.node_path_prefix.as_deref() {
+            crate::session::launch::merge_windows_node_path(env, prefix, inherited_node_path);
+        }
+        crate::session::launch::windows_command_fits(&shim.node, &full_args, false).map_err(
+            |reason| {
+                Error::msg(format!(
+                    "Cannot fork this conversation because the headless fork command cannot fit Windows's command-line limit: {reason}"
+                ))
+            },
+        )?;
+        return Ok((shim.node, full_args));
+    }
+    if crate::session::launch::is_windows_batch(program) {
+        if has_inline_instructions {
+            return Err(Error::msg(
+                "Cannot fork this conversation with inline native instructions through an opaque Windows batch wrapper (.cmd/.bat).",
+            ));
+        }
+        crate::session::launch::windows_command_fits(program, &args, true).map_err(|reason| {
+            Error::msg(format!(
+                "Cannot fork this conversation because the headless fork command cannot fit Windows's batch limit: {reason}"
+            ))
+        })?;
+        return Ok((program.to_owned(), args));
+    }
+    crate::session::launch::windows_command_fits(program, &args, false).map_err(|reason| {
+        Error::msg(format!(
+            "Cannot fork this conversation because the headless fork command cannot fit Windows's command-line limit: {reason}"
+        ))
+    })?;
+    Ok((program.to_owned(), args))
 }
 
 fn materialize_with_extra_args(
     spec: &SpawnSpec,
     plan: &router::runtime::ForkPlan,
     sessions_root: PathBuf,
-    extra_args: &[&str],
+    extra_args: &[String],
+    has_inline_instructions: bool,
     timeout: Duration,
 ) -> Result<String> {
     let router::runtime::ForkPlan::Headless { args, source_key } = plan else {
@@ -51,7 +109,10 @@ fn materialize_with_extra_args(
         ));
     };
     let mut args = args.clone();
-    args.extend(extra_args.iter().map(|arg| (*arg).to_owned()));
+    if !extra_args.is_empty() {
+        let insert_at = args.len().saturating_sub(1);
+        args.splice(insert_at..insert_at, extra_args.iter().cloned());
+    }
     let inherited_path = std::env::var("PATH").ok();
     let home = runner_core::app_paths::home_dir();
     let path = crate::session::launch::compose_path(
@@ -61,18 +122,45 @@ fn materialize_with_extra_args(
         home.as_deref(),
         inherited_path.as_deref(),
     );
-    let mut command = Command::new(&spec.command);
+    let mut env = spec.env.clone();
+    super::normalize_codex_home_env(&mut env, cfg!(windows));
+    #[cfg(windows)]
+    let (program, args) = {
+        let shim = if crate::session::launch::is_windows_batch(&spec.command) {
+            crate::session::launch::resolve_windows_node_shim(
+                &spec.command,
+                spec.cwd.as_deref(),
+                &path,
+            )
+        } else {
+            None
+        };
+        let inherited_node_path = std::env::var("NODE_PATH").ok();
+        prepare_windows_fork_command(
+            &spec.command,
+            args,
+            &mut env,
+            shim,
+            inherited_node_path.as_deref(),
+            has_inline_instructions,
+        )?
+    };
+    #[cfg(not(windows))]
+    let (program, args) = {
+        let _ = has_inline_instructions;
+        (spec.command.clone(), args)
+    };
+    let mut command = Command::new(&program);
     command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("PATH", path);
+        .stderr(Stdio::piped());
     if let Some(cwd) = spec.cwd.as_deref() {
         command.current_dir(cwd);
     }
-    for (name, value) in &spec.env {
-        if crate::session::launch::is_reserved_env_name(name) {
+    for (name, value) in &env {
+        if crate::session::launch::is_reserved_env_name_with_fold(name, cfg!(windows)) {
             continue;
         }
         if !crate::session::launch::is_valid_env_name(name) {
@@ -82,6 +170,7 @@ fn materialize_with_extra_args(
         }
         command.env(name, value);
     }
+    command.env("PATH", path);
     if let Some((cols, rows)) = spec.initial_size {
         command.env("COLUMNS", cols.to_string());
         command.env("LINES", rows.to_string());
@@ -275,26 +364,6 @@ fn read_thread_started_event(reader: &mut impl BufRead) -> Result<String> {
 }
 
 fn codex_fork_sessions_root(spec: &SpawnSpec) -> Result<PathBuf> {
-    let codex_home = spec
-        .env
-        .get("CODEX_HOME")
-        .filter(|value| !value.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("CODEX_HOME")
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-        })
-        .or_else(|| runner_core::app_paths::home_dir().map(|home| home.join(".codex")))
-        .ok_or_else(|| Error::msg("fork materialization cannot resolve Codex sessions root"))?;
-    let codex_home = if codex_home.is_absolute() {
-        codex_home
-    } else if let Some(cwd) = spec.cwd.as_deref() {
-        cwd.join(codex_home)
-    } else {
-        std::env::current_dir()
-            .map_err(|error| Error::msg(format!("fork materialization cwd: {error}")))?
-            .join(codex_home)
-    };
-    Ok(codex_home.join("sessions"))
+    super::capture_sessions_root(&spec.env, spec.cwd.as_deref())
+        .ok_or_else(|| Error::msg("fork materialization cannot resolve Codex sessions root"))
 }

@@ -24,7 +24,8 @@ fn fresh_resume_and_model_effort_keep_exact_prompt_and_native_defaults() {
         effort: Some("high"),
         codex_speed: None,
         codex_tui_workspace: false,
-        system_prompt: None,
+        system_prompt_body: None,
+        system_prompt_path: None,
         first_turn: Some(body),
     };
     for mission in [false, true] {
@@ -238,7 +239,8 @@ fn stored_model_and_effort_options_cannot_bypass_the_effective_model_gate() {
         effort: None,
         codex_speed: None,
         codex_tui_workspace: false,
-        system_prompt: None,
+        system_prompt_body: None,
+        system_prompt_path: None,
         first_turn: None,
     };
     assert_eq!(
@@ -292,7 +294,8 @@ fn environment_model_precedes_native_and_cached_defaults_but_not_explicit_model(
                 effort: Some("high"),
                 codex_speed: None,
                 codex_tui_workspace: false,
-                system_prompt: None,
+                system_prompt_body: None,
+                system_prompt_path: None,
                 first_turn: None,
             };
             assert_eq!(Grok.launch_args(&ctx), strings(&["--trust"]));

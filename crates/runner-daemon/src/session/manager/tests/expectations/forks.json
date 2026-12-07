@@ -93,7 +93,7 @@
         "--thinking",
         "high",
         "--append-system-prompt",
-        "<TMP>/session-prompts/<ID3>.md"
+        "<TMP>/session-prompts/<ID3>-<ID4>.md"
       ],
       "env_keys": [
         "CODEX_HOME",
@@ -101,6 +101,158 @@
         "COPILOT_HOME",
         "PI_CODING_AGENT_DIR",
         "PI_SKIP_VERSION_CHECK",
+        "RUNNER_HANDLE",
+        "RUNNER_HOOK_EXECUTABLE",
+        "RUNNER_HOOK_GENERATION",
+        "RUNNER_HOOK_SESSION",
+        "RUNNER_SESSION_CLI",
+        "RUNNER_SESSION_ID",
+        "TERM"
+      ]
+    }
+  },
+  {
+    "runtime": "claude-code",
+    "shape": "native",
+    "spawn": {
+      "command": "golden-agent",
+      "args": [
+        "--keep",
+        "--resume",
+        "<ID1>",
+        "--fork-session",
+        "--session-id",
+        "<ID2>",
+        "--model",
+        "fixture-model",
+        "--effort",
+        "High",
+        "--settings",
+        "{\"tui\":\"fullscreen\",\"theme\":\"auto\",\"hooks\":{\"SessionStart\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"'<TMP>/bin/runner' hook report --runtime claude-code --event SessionStart 2>/dev/null || :\",\"timeout\":10}]}],\"UserPromptSubmit\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"'<TMP>/bin/runner' hook report --runtime claude-code --event UserPromptSubmit 2>/dev/null || :\",\"timeout\":10}]}]}}",
+        "--append-system-prompt-file",
+        "<TMP>/session-prompts/<ID3>-<ID4>.md"
+      ],
+      "env_keys": [
+        "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY",
+        "CODEX_HOME",
+        "COLORTERM",
+        "COPILOT_HOME",
+        "DISABLE_INSTALLATION_CHECKS",
+        "PI_CODING_AGENT_DIR",
+        "RUNNER_HANDLE",
+        "RUNNER_HOOK_EXECUTABLE",
+        "RUNNER_HOOK_GENERATION",
+        "RUNNER_HOOK_SESSION",
+        "RUNNER_SESSION_CLI",
+        "RUNNER_SESSION_ID",
+        "TERM"
+      ]
+    }
+  },
+  {
+    "runtime": "codex",
+    "shape": "native",
+    "spawn": {
+      "command": "<MATERIALIZER>/codex-fork-materializer",
+      "args": [
+        "resume",
+        "<ID1>",
+        "--keep",
+        "--model",
+        "fixture-model",
+        "-c",
+        "model_reasoning_effort=high",
+        "-c",
+        "check_for_update_on_startup=false",
+        "-c",
+        "tui.terminal_title=[\"activity\",\"thread-title\",\"project-name\"]",
+        "-c",
+        "features.tui_workspace=false",
+        "--enable",
+        "hooks",
+        "--dangerously-bypass-hook-trust",
+        "-c",
+        "mcp_servers.runner_hooks={command=\"<TMP>/bin/runner\",args=[\"hook\",\"serve\"],env_vars=[\"RUNNER_HOOK_ENDPOINT\",\"RUNNER_HOOK_SESSION\",\"RUNNER_HOOK_GENERATION\"],required=false,enabled=true}",
+        "-c",
+        "hooks.SessionStart=[{hooks=[{type=\"mcp_tool\",server=\"runner_hooks\",tool=\"report\",input={ hook_event_name = \"${hook_event_name}\", session_id = \"${session_id}\", transcript_path = \"${transcript_path}\", source = \"${source}\" },timeout=2}]}]",
+        "-c",
+        "hooks.UserPromptSubmit=[{hooks=[{type=\"mcp_tool\",server=\"runner_hooks\",tool=\"report\",input={ hook_event_name = \"${hook_event_name}\", session_id = \"${session_id}\", transcript_path = \"${transcript_path}\", turn_id = \"${turn_id}\" },timeout=2}]}]",
+        "-c",
+        "developer_instructions=\"GOLDEN_PERSONA\""
+      ],
+      "env_keys": [
+        "CODEX_HOME",
+        "COLORTERM",
+        "COPILOT_HOME",
+        "PI_CODING_AGENT_DIR",
+        "RUNNER_HANDLE",
+        "RUNNER_HOOK_EXECUTABLE",
+        "RUNNER_HOOK_GENERATION",
+        "RUNNER_HOOK_SESSION",
+        "RUNNER_SESSION_CLI",
+        "RUNNER_SESSION_ID",
+        "TERM"
+      ],
+      "headless": "cwd=<TMP>\nenv=\narg=exec\narg=fork\narg=<ID2>\narg=--json\narg=--skip-git-repo-check\narg=-c\narg=developer_instructions=\"GOLDEN_PERSONA\"\narg=This chat was forked from 'Golden source'.\n"
+    }
+  },
+  {
+    "runtime": "pi",
+    "shape": "native",
+    "spawn": {
+      "command": "golden-agent",
+      "args": [
+        "--fork",
+        "<ID1>",
+        "--session-id",
+        "<ID2>",
+        "--keep",
+        "--model",
+        "fixture-model",
+        "--thinking",
+        "high",
+        "--append-system-prompt",
+        "<TMP>/session-prompts/<ID3>-<ID4>.md"
+      ],
+      "env_keys": [
+        "CODEX_HOME",
+        "COLORTERM",
+        "COPILOT_HOME",
+        "PI_CODING_AGENT_DIR",
+        "PI_SKIP_VERSION_CHECK",
+        "RUNNER_HANDLE",
+        "RUNNER_HOOK_EXECUTABLE",
+        "RUNNER_HOOK_GENERATION",
+        "RUNNER_HOOK_SESSION",
+        "RUNNER_SESSION_CLI",
+        "RUNNER_SESSION_ID",
+        "TERM"
+      ]
+    }
+  },
+  {
+    "runtime": "grok",
+    "shape": "native",
+    "spawn": {
+      "command": "golden-agent",
+      "args": [
+        "--keep",
+        "--resume",
+        "<ID1>",
+        "--fork-session",
+        "-s",
+        "<ID2>",
+        "--trust",
+        "-m",
+        "fixture-model",
+        "--rules",
+        "GOLDEN_PERSONA"
+      ],
+      "env_keys": [
+        "CODEX_HOME",
+        "COLORTERM",
+        "COPILOT_HOME",
+        "PI_CODING_AGENT_DIR",
         "RUNNER_HANDLE",
         "RUNNER_HOOK_EXECUTABLE",
         "RUNNER_HOOK_GENERATION",

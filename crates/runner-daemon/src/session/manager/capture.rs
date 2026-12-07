@@ -117,19 +117,18 @@ impl SessionManager {
     }
 
     #[cfg(windows)]
-    pub(super) fn queue_windows_batch_first_turn(
+    pub(super) fn queue_windows_first_turn(
         &self,
         session_id: &str,
         role: &Role,
         plan: &router::runtime::ResumePlan,
         first_turn: Option<&str>,
-        first_turn_delivered_via_argv: bool,
+        queue_first_turn_via_pty: bool,
         deadline: Instant,
     ) {
-        if !first_turn_delivered_via_argv
+        if queue_first_turn_via_pty
             && Runtime::parse(role.runtime.as_str()).is_some_and(|runtime| !runtime.is_shell())
             && !plan.resuming
-            && crate::session::launch::is_windows_batch(&role.command)
         {
             if let Some(body) = first_turn.filter(|body| !body.trim().is_empty()) {
                 let state = self.session_state_or_insert(session_id);

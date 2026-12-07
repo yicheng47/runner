@@ -4,12 +4,13 @@ use runner_core::protocol::socket::FORK_MATERIALIZE_TIMEOUT;
 pub(super) fn run_headless_fork(
     spec: &SpawnSpec,
     plan: &router::runtime::ForkPlan,
+    system_prompt_body: Option<&str>,
     timeout: Duration,
 ) -> Result<String> {
     spec.agent_runtime
         .map(crate::runtimes::adapter)
         .unwrap_or(&crate::runtimes::NoAgent)
-        .materialize_fork(spec, plan, timeout)
+        .materialize_fork(spec, plan, system_prompt_body, timeout)
 }
 
 fn delete_failed_fork(pool: &DbPool, session_id: &str) -> Result<()> {
@@ -251,22 +252,24 @@ impl SessionManager {
 
         match plan {
             router::runtime::ForkPlan::Direct(plan) => {
-                let system_prompt = if crate::runtimes::for_key(&role.runtime)
-                    .prompt_channels()
-                    .system_prompt
-                {
-                    router::prompt::compose_direct_first_turn(role.system_prompt.as_deref())
-                } else {
-                    None
+                let prompt_request = prompt_delivery::PromptDeliveryRequest::DirectFork {
+                    source_snapshot: &fork_definition.prompt_delivery,
+                    role_instructions: role.system_prompt.as_deref(),
                 };
-                let system_prompt_path = match system_prompt
-                    .as_deref()
-                    .map(|body| {
-                        crate::session::system_prompt::write(app_data_dir, &session_id, body)
-                    })
-                    .transpose()
-                {
-                    Ok(path) => path,
+                let prepared_prompt = match self.prepare_prompt_and_runtime_args(
+                    &mut spec,
+                    &role,
+                    &plan,
+                    &prompt_request,
+                    app_data_dir,
+                    None,
+                    &session_id,
+                    Some(&pool),
+                    Some(&fork_definition),
+                    None,
+                    None,
+                ) {
+                    Ok(prepared) => prepared,
                     Err(error) => {
                         let _ = delete_failed_fork(&pool, &session_id);
                         events.updated(&SessionUpdatedEvent {
@@ -276,28 +279,7 @@ impl SessionManager {
                         return Err(error);
                     }
                 };
-                let _ = self.apply_runtime_args(
-                    &mut spec,
-                    &role,
-                    &plan,
-                    app_data_dir,
-                    system_prompt_path.as_deref(),
-                    None,
-                    None,
-                    Some(&pool),
-                );
-                if let Some(accounts) = adapter.accounts() {
-                    if let Err(error) =
-                        accounts.apply_spawn_spec(&pool, &fork_definition, &role, &mut spec)
-                    {
-                        let _ = delete_failed_fork(&pool, &session_id);
-                        events.updated(&SessionUpdatedEvent {
-                            session_id: session_id.clone(),
-                            mission_id: None,
-                        });
-                        return Err(error);
-                    }
-                }
+                let prompt_artifact = prepared_prompt.prompt_artifact;
                 if let Err(error) = self.seed_runtime_project_trust(
                     &session_id,
                     &role.runtime,
@@ -307,7 +289,6 @@ impl SessionManager {
                     None,
                     &spec.env,
                 ) {
-                    crate::session::system_prompt::remove(app_data_dir, &session_id);
                     let _ = delete_failed_fork(&pool, &session_id);
                     events.updated(&SessionUpdatedEvent {
                         session_id: session_id.clone(),
@@ -318,6 +299,12 @@ impl SessionManager {
                 let direct_spawn_started_at = Instant::now();
                 let spawning = self.shutdown.read().unwrap();
                 if *spawning {
+                    drop(spawning);
+                    let _ = delete_failed_fork(&pool, &session_id);
+                    events.updated(&SessionUpdatedEvent {
+                        session_id: session_id.clone(),
+                        mission_id: None,
+                    });
                     return Err(Error::msg("runnerd is stopping"));
                 }
                 let status_hooks_enabled = crate::runtimes::status_hooks_enabled(&spec.env);
@@ -338,7 +325,6 @@ impl SessionManager {
                                 role.command,
                             )));
                         }
-                        crate::session::system_prompt::remove(app_data_dir, &session_id);
                         events.updated(&SessionUpdatedEvent {
                             session_id: session_id.clone(),
                             mission_id: None,
@@ -354,7 +340,6 @@ impl SessionManager {
                         );
                     }
                     let _ = delete_failed_fork(&pool, &session_id);
-                    crate::session::system_prompt::remove(app_data_dir, &session_id);
                     events.updated(&SessionUpdatedEvent {
                         session_id: session_id.clone(),
                         mission_id: None,
@@ -396,6 +381,9 @@ impl SessionManager {
                         rollout_capture: None,
                         forwarder: None,
                         input: Default::default(),
+                        prompt_file: prompt_artifact
+                            .as_ref()
+                            .map(|artifact| artifact.path().to_path_buf()),
                         stop: output.stop_flag(),
                     },
                     None,
@@ -443,7 +431,7 @@ impl SessionManager {
                     resume_check,
                     source.role_id.is_some(),
                     None,
-                    app_data_dir.to_path_buf(),
+                    prompt_artifact,
                 );
                 self.install_forwarder(&session_id, forwarder);
                 if source.role_id.is_some() {
@@ -465,6 +453,22 @@ impl SessionManager {
                 })
             }
             headless @ router::runtime::ForkPlan::Headless { .. } => {
+                let headless_prompt = match self.resolve_headless_fork_prompt(
+                    &spec,
+                    &role,
+                    &fork_definition.prompt_delivery,
+                    Some(&pool),
+                ) {
+                    Ok(prompt) => prompt,
+                    Err(error) => {
+                        let _ = delete_failed_fork(&pool, &session_id);
+                        events.updated(&SessionUpdatedEvent {
+                            session_id: session_id.clone(),
+                            mission_id: None,
+                        });
+                        return Err(error);
+                    }
+                };
                 if let Err(error) = self.seed_runtime_project_trust(
                     &session_id,
                     &role.runtime,
@@ -482,7 +486,12 @@ impl SessionManager {
                     return Err(error);
                 }
                 let materialize_started_at = Instant::now();
-                let fork_key = match run_headless_fork(&spec, &headless, FORK_MATERIALIZE_TIMEOUT) {
+                let fork_key = match run_headless_fork(
+                    &spec,
+                    &headless,
+                    headless_prompt.as_deref(),
+                    FORK_MATERIALIZE_TIMEOUT,
+                ) {
                     Ok(key) => key,
                     Err(error) => {
                         log::info!(

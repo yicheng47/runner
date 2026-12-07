@@ -3,7 +3,7 @@
 //! cannot wedge its caller.
 
 use std::io::{self, Read, Write};
-use std::process::{Child, ChildStdout, Command, ExitStatus};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -114,6 +114,103 @@ pub(crate) fn run_streaming_with_timeout<T: Send + 'static>(
     run_inner(command, None, timeout, stderr_limit, false, move |stdout| {
         read_stdout(stdout.expect("piped stdout"))
     })
+}
+
+pub(crate) fn run_interactive_with_timeout<T: Send + 'static>(
+    #[cfg_attr(windows, allow(unused_mut))] mut command: Command,
+    timeout: Duration,
+    interact: impl FnOnce(ChildStdin, ChildStdout, Instant) -> io::Result<T> + Send + 'static,
+) -> Result<T, BoundedCommandError> {
+    let deadline = Instant::now() + timeout;
+    #[cfg(unix)]
+    super::prepare_headless_fork(&mut command);
+    #[cfg(all(test, unix))]
+    let test_key = command
+        .get_current_dir()
+        .map(runner_core::app_paths::checkout_alias_lookup_key);
+    let (mut child, tree) = spawn_with_deadline(
+        command,
+        true,
+        deadline,
+        #[cfg(all(test, unix))]
+        test_key.as_deref(),
+    )?;
+
+    let cleanup = |mut child: Child, tree: BoundedProcessTree| {
+        let _ = tree.terminate();
+        let _ = child.kill();
+        reap_in_background(
+            ReapJob {
+                child,
+                tree,
+                hold: detach_active_hold(),
+                #[cfg(all(test, unix))]
+                reap_gate: test_key.as_deref().and_then(test_hooks::take_reap_gate),
+            },
+            #[cfg(all(test, unix))]
+            test_key.as_deref(),
+        );
+    };
+
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        cleanup(child, tree);
+        return Err(BoundedCommandError::Spawn(io::Error::other(
+            "interactive subprocess pipes unavailable",
+        )));
+    };
+
+    let (tx, rx) = mpsc::channel();
+    if let Err(err) = thread::Builder::new()
+        .name("runner-proc-interact".into())
+        .spawn(move || {
+            let _ = tx.send(interact(stdin, stdout, deadline));
+        })
+    {
+        cleanup(child, tree);
+        return Err(BoundedCommandError::Spawn(err));
+    }
+
+    let mut group_cleaned = false;
+    let outcome = loop {
+        if let Ok(result) = rx.try_recv() {
+            break match result {
+                Ok(value) => Ok(value),
+                Err(err) if err.kind() == io::ErrorKind::TimedOut => {
+                    Err(BoundedCommandError::Timeout)
+                }
+                Err(err) => Err(BoundedCommandError::Read(err)),
+            };
+        }
+        if !group_cleaned && matches!(root_exited_without_reap(&child, &tree), Ok(true)) {
+            kill_pinned_group(&child, &tree);
+            group_cleaned = true;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break Err(BoundedCommandError::Timeout);
+        }
+        let wait = if group_cleaned {
+            rem
+        } else {
+            rem.min(POLL_INTERVAL)
+        };
+        match rx.recv_timeout(wait) {
+            Ok(Ok(value)) => break Ok(value),
+            Ok(Err(err)) if err.kind() == io::ErrorKind::TimedOut => {
+                break Err(BoundedCommandError::Timeout);
+            }
+            Ok(Err(err)) => break Err(BoundedCommandError::Read(err)),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                break Err(BoundedCommandError::Read(io::Error::other(
+                    "interactive subprocess worker exited",
+                )));
+            }
+        }
+    };
+
+    cleanup(child, tree);
+    outcome
 }
 
 fn spawn_pipe(

@@ -61,7 +61,7 @@ impl RuntimeAdapter for CursorAgent {
     }
     fn prompt_channels(&self) -> PromptChannels {
         PromptChannels {
-            system_prompt: false,
+            transport: SystemPromptTransport::None,
             resend_persona_on_fresh: true,
         }
     }

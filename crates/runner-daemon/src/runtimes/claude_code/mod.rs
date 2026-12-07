@@ -441,10 +441,20 @@ impl RuntimeAdapter for ClaudeCode {
     fn conversation_folder(&self, ctx: &ProbeContext<'_>) -> Option<PathBuf> {
         conversation_folder(ctx)
     }
+    fn prompt_channels(&self) -> PromptChannels {
+        PromptChannels {
+            transport: SystemPromptTransport::FileFlag("--append-system-prompt-file"),
+            resend_persona_on_fresh: false,
+        }
+    }
     fn launch_args(&self, ctx: &LaunchContext<'_>) -> Vec<String> {
         let mut out = Vec::new();
         out.extend(self.model_effort_args(ctx.model, ctx.effort));
         out.extend(claude_launch_settings(ctx.role_args, ctx.app_data_dir));
+        out.extend(
+            self.prompt_channels()
+                .system_prompt_args(ctx.system_prompt_body, ctx.system_prompt_path),
+        );
         out.extend(self.first_turn_argv(if ctx.resuming { None } else { ctx.first_turn }));
         out
     }

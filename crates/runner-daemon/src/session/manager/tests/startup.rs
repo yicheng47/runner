@@ -115,6 +115,7 @@ impl StartupFixture {
                 rollout_capture: None,
                 forwarder: None,
                 input: Default::default(),
+                prompt_file: None,
                 stop: output.stop_flag(),
             },
             Some(ForwarderEmitCtx {
@@ -1929,7 +1930,6 @@ fn the_forwarder_loop_withdraws_a_submit_busy_that_outlived_its_window() {
         SessionActivityState::Busy
     );
     let rt_session = fixture.manager.live_runtime_session("session").unwrap();
-    let app_data = tempfile::tempdir().unwrap();
     let forwarder = fixture.manager.start_forwarder_thread(
         "session".into(),
         String::new(),
@@ -1942,7 +1942,7 @@ fn the_forwarder_loop_withdraws_a_submit_busy_that_outlived_its_window() {
         None,
         true,
         None,
-        app_data.path().to_path_buf(),
+        None,
     );
     let deadline = Instant::now() + Duration::from_secs(5);
     while fixture.manager.activity_snapshot()["session"] != SessionActivityState::Idle {
@@ -2202,7 +2202,7 @@ fn a_codex_chat_takes_reports_once_its_startup_output_settles_only_where_no_trus
                 &role,
                 DirectLaunch {
                     cwd: Some(app_data.path().to_str().unwrap().into()),
-                    first_turn: first_turn.map(str::to_owned),
+                    initial_prompt: first_turn.map(str::to_owned),
                     ..Default::default()
                 },
                 app_data.path(),
@@ -2335,7 +2335,7 @@ fn a_chat_started_with_a_first_turn_takes_no_report_until_that_turn_completes() 
             &role,
             DirectLaunch {
                 cwd: Some(app_data.path().to_str().unwrap().into()),
-                first_turn: Some("first turn".into()),
+                initial_prompt: Some("first turn".into()),
                 ..Default::default()
             },
             app_data.path(),
@@ -2893,7 +2893,7 @@ fn codex_no_osc_startup_releases_queued_delivery_after_trust_and_first_turn_whil
             &codex_role,
             DirectLaunch {
                 cwd: Some(app_data.path().to_str().unwrap().into()),
-                first_turn: Some("summarize".into()),
+                initial_prompt: Some("summarize".into()),
                 ..Default::default()
             },
             app_data.path(),
@@ -3053,7 +3053,7 @@ fn codex_no_osc_startup_releases_queued_delivery_after_trust_and_first_turn_whil
             &disabled_hooks_role,
             DirectLaunch {
                 cwd: Some(app_data.path().to_str().unwrap().into()),
-                first_turn: Some("summarize".into()),
+                initial_prompt: Some("summarize".into()),
                 ..Default::default()
             },
             app_data.path(),
@@ -3134,7 +3134,7 @@ fn codex_trusted_direct_first_turn_with_disabled_hooks_emits_unavailable_and_set
             &codex_role,
             DirectLaunch {
                 cwd: Some(app_data.path().to_str().unwrap().into()),
-                first_turn: Some("summarize".into()),
+                initial_prompt: Some("summarize".into()),
                 ..Default::default()
             },
             app_data.path(),

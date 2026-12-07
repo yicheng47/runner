@@ -1,12 +1,31 @@
 use super::*;
 use crate::error::{Error, Result};
 
-pub(super) fn effective_env(input: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+pub(crate) fn normalize_opencode_config_env(env: &mut BTreeMap<String, String>, fold_case: bool) {
+    if !fold_case {
+        return;
+    }
+    let winning = env
+        .iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case("OPENCODE_CONFIG_CONTENT"))
+        .map(|(_, v)| v.clone());
+    env.retain(|k, _| !k.eq_ignore_ascii_case("OPENCODE_CONFIG_CONTENT"));
+    if let Some(value) = winning {
+        env.insert("OPENCODE_CONFIG_CONTENT".into(), value);
+    }
+}
+
+pub(crate) fn effective_env_with_fold(
+    input: &BTreeMap<String, String>,
+    fold_case: bool,
+) -> BTreeMap<String, String> {
     #[cfg(test)]
     use crate::golden::config_var_os as var_os;
     #[cfg(not(test))]
     use std::env::var_os;
     let mut env = input.clone();
+    normalize_opencode_config_env(&mut env, fold_case);
     for key in [
         "XDG_CONFIG_HOME",
         "XDG_DATA_HOME",
@@ -14,13 +33,52 @@ pub(super) fn effective_env(input: &BTreeMap<String, String>) -> BTreeMap<String
         "OPENCODE_CLI_CONFIG_CONTENT",
         "OPENCODE_DB",
     ] {
-        if !env.contains_key(key) {
+        let present = if fold_case {
+            env.keys()
+                .any(|existing| existing.eq_ignore_ascii_case(key))
+        } else {
+            env.contains_key(key)
+        };
+        if !present {
             if let Some(value) = var_os(key).and_then(|v| v.into_string().ok()) {
                 env.insert(key.into(), value);
             }
         }
     }
     env
+}
+
+pub(super) fn effective_env(input: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    effective_env_with_fold(input, cfg!(windows))
+}
+
+pub(crate) fn effective_config_raw(
+    input: &BTreeMap<String, String>,
+    fold_case: bool,
+) -> Option<String> {
+    effective_env_with_fold(input, fold_case).remove("OPENCODE_CONFIG_CONTENT")
+}
+
+pub(crate) fn validate_config_env(
+    input: &BTreeMap<String, String>,
+    fold_case: bool,
+) -> std::result::Result<(), String> {
+    let Some(raw) = effective_config_raw(input, fold_case) else {
+        return Ok(());
+    };
+    let value = parse(&raw).map_err(|error| format!("invalid JSONC: {error}"))?;
+    let Some(object) = value.as_object() else {
+        return Err("expected a JSON object".into());
+    };
+    if let Some(instructions) = object.get("instructions") {
+        let valid = instructions
+            .as_array()
+            .is_some_and(|items| items.iter().all(Value::is_string));
+        if !valid {
+            return Err("`instructions` must be an array of strings".into());
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn config_dir(env: &BTreeMap<String, String>, home: Option<&Path>) -> Option<PathBuf> {

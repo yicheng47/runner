@@ -95,7 +95,8 @@ fn trae_launch_args_and_mission_dir_args() {
         effort: Some("High"),
         codex_speed: Some(crate::model::CodexSpeed::Fast),
         codex_tui_workspace: false,
-        system_prompt: Some("ignored"),
+        system_prompt_body: Some("ignored"),
+        system_prompt_path: None,
         first_turn: Some("hello"),
     };
     let fresh = Trae.launch_args(&ctx);

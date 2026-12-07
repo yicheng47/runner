@@ -600,6 +600,7 @@ fn forget_cannot_split_terminal_and_live_handle_installation() {
                 rollout_capture: None,
                 forwarder: None,
                 input: Default::default(),
+                prompt_file: None,
                 stop: stream.stop_flag(),
             },
             None,

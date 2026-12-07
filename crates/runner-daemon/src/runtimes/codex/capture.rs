@@ -116,6 +116,11 @@ pub fn spawn_capture(request: CaptureRequest) {
     std::thread::spawn(move || run(request));
 }
 
+#[cfg(test)]
+pub(crate) fn run_for_test(request: CaptureRequest) {
+    run(request);
+}
+
 fn run(request: CaptureRequest) {
     if !request.sessions_root.is_dir() {
         return;
@@ -136,29 +141,58 @@ fn run(request: CaptureRequest) {
     let mut done: HashSet<PathBuf> = HashSet::new();
 
     loop {
+        if !session_needs_capture(
+            &request.pool,
+            &request.session_id,
+            &request.expected_row_started_at,
+        ) {
+            return;
+        }
         let (scan, source) = if let Some(pid) = request.spawn_pid {
-            scan_pid_result_or_fallback(
+            scan_pid_result_or_fallback_for_session(
                 open_rollout_paths_for_pid(pid, &request.sessions_root),
                 &request.sessions_root,
                 &candidates,
                 &request.spawn_cwd,
                 request.started_at,
                 request.prompt_marker.as_deref(),
+                Some((&request.pool, request.session_id.as_str())),
                 &mut done,
             )
         } else {
-            scan_fallback_with_marker(
+            scan_fallback_with_marker_for_session(
                 &request.sessions_root,
                 &candidates,
                 &request.spawn_cwd,
                 request.started_at,
                 request.prompt_marker.as_deref(),
+                Some((&request.pool, request.session_id.as_str())),
                 &mut done,
             )
         };
 
+        let expected_marker_id = request.prompt_marker.as_deref().and_then(extract_marker_id);
         match scan {
             CaptureScan::Unique(candidate) => {
+                // Re-check DB ownership immediately before claiming so a sibling's
+                // SessionStart hook landing in the scan window cannot be stolen.
+                if is_key_owned_by_other(&request.pool, &request.session_id, &candidate.id)
+                    || rollout_has_foreign_session_marker(
+                        &candidate.path,
+                        &request.session_id,
+                        expected_marker_id,
+                    )
+                {
+                    done.insert(candidate.path);
+                    continue;
+                }
+                if !session_needs_capture(
+                    &request.pool,
+                    &request.session_id,
+                    &request.expected_row_started_at,
+                ) {
+                    return;
+                }
                 // A fallback-sourced match additionally needs this row to
                 // be the only plausible owner. When a same-cwd sibling row
                 // exists (split chats spawn codex siblings in one cwd
@@ -262,6 +296,7 @@ enum ScanSource {
     Fallback,
 }
 
+#[cfg(test)]
 fn scan_pid_result_or_fallback(
     pid_paths: std::io::Result<Vec<PathBuf>>,
     sessions_root: &Path,
@@ -271,38 +306,132 @@ fn scan_pid_result_or_fallback(
     prompt_marker: Option<&str>,
     done: &mut HashSet<PathBuf>,
 ) -> (CaptureScan, ScanSource) {
-    match pid_paths {
-        Ok(paths) if !paths.is_empty() => (
-            scan_paths(paths, spawn_cwd, started_at, Some(done)),
-            ScanSource::Pid,
-        ),
-        Ok(_) | Err(_) => scan_fallback_with_marker(
-            sessions_root,
-            candidates,
-            spawn_cwd,
-            started_at,
-            prompt_marker,
-            done,
-        ),
-    }
+    scan_pid_result_or_fallback_for_session(
+        pid_paths,
+        sessions_root,
+        candidates,
+        spawn_cwd,
+        started_at,
+        prompt_marker,
+        None,
+        done,
+    )
 }
 
-fn scan_fallback_with_marker(
+#[allow(clippy::too_many_arguments)]
+fn scan_pid_result_or_fallback_for_session(
+    pid_paths: std::io::Result<Vec<PathBuf>>,
     sessions_root: &Path,
     candidates: &[DateTime<Local>],
     spawn_cwd: &str,
     started_at: DateTime<Utc>,
     prompt_marker: Option<&str>,
+    owner_filter: Option<(&DbPool, &str)>,
+    done: &mut HashSet<PathBuf>,
+) -> (CaptureScan, ScanSource) {
+    match pid_paths {
+        Ok(paths) if !paths.is_empty() => (
+            scan_paths_for_session(
+                paths,
+                spawn_cwd,
+                started_at,
+                prompt_marker.and_then(extract_marker_id),
+                owner_filter,
+                Some(done),
+            ),
+            ScanSource::Pid,
+        ),
+        Ok(_) | Err(_) => scan_fallback_with_marker_for_session(
+            sessions_root,
+            candidates,
+            spawn_cwd,
+            started_at,
+            prompt_marker,
+            owner_filter,
+            done,
+        ),
+    }
+}
+
+fn scan_fallback_with_marker_for_session(
+    sessions_root: &Path,
+    candidates: &[DateTime<Local>],
+    spawn_cwd: &str,
+    started_at: DateTime<Utc>,
+    prompt_marker: Option<&str>,
+    owner_filter: Option<(&DbPool, &str)>,
     done: &mut HashSet<PathBuf>,
 ) -> (CaptureScan, ScanSource) {
     let paths = rollout_paths_for_dates(sessions_root, candidates);
     let Some(prompt_marker) = prompt_marker else {
         return (
-            scan_paths(paths, spawn_cwd, started_at, Some(done)),
+            scan_paths_for_session(paths, spawn_cwd, started_at, None, owner_filter, Some(done)),
             ScanSource::Fallback,
         );
     };
-    scan_paths_with_marker(paths, spawn_cwd, started_at, prompt_marker, Some(done))
+    scan_paths_with_marker_for_session(
+        paths,
+        spawn_cwd,
+        started_at,
+        prompt_marker,
+        owner_filter,
+        Some(done),
+    )
+}
+
+fn session_needs_capture(pool: &DbPool, session_id: &str, expected_row_started_at: &str) -> bool {
+    let Ok(conn) = pool.get() else {
+        return false;
+    };
+    crate::repo::session::session_awaiting_capture(&conn, session_id, expected_row_started_at)
+        .unwrap_or(false)
+}
+
+fn is_key_owned_by_other(pool: &DbPool, session_id: &str, key: &str) -> bool {
+    let Ok(conn) = pool.get() else {
+        return true;
+    };
+    crate::repo::session::agent_session_key_owned_by_other(&conn, session_id, key).unwrap_or(true)
+}
+
+const MARKER_PREFIX: &str = "<!-- runner-codex-session-key-capture:";
+const MARKER_SUFFIX: &str = " -->";
+
+fn extract_marker_id(marker: &str) -> Option<&str> {
+    marker
+        .strip_prefix(MARKER_PREFIX)
+        .and_then(|rest| rest.strip_suffix(MARKER_SUFFIX))
+        .filter(|id| !id.is_empty())
+}
+
+fn rollout_has_foreign_session_marker(
+    path: &Path,
+    session_id: &str,
+    expected_marker_id: Option<&str>,
+) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut saw_foreign = false;
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        let mut rest = line.as_str();
+        while let Some(pos) = rest.find(MARKER_PREFIX) {
+            let after = &rest[pos + MARKER_PREFIX.len()..];
+            if let Some(end) = after.find(MARKER_SUFFIX) {
+                let found = &after[..end];
+                if found == session_id || expected_marker_id == Some(found) {
+                    return false;
+                }
+                if !found.is_empty() {
+                    saw_foreign = true;
+                }
+                rest = &after[end + MARKER_SUFFIX.len()..];
+            } else {
+                break;
+            }
+        }
+    }
+    saw_foreign
 }
 
 fn fallback_row_is_unambiguous(
@@ -352,13 +481,41 @@ pub(super) fn rollout_paths_for_dates(
     paths
 }
 
+#[cfg(test)]
 fn scan_paths(
     paths: impl IntoIterator<Item = PathBuf>,
     spawn_cwd: &str,
     started_at: DateTime<Utc>,
     done: Option<&mut HashSet<PathBuf>>,
 ) -> CaptureScan {
-    let matches = matching_candidates(paths, spawn_cwd, started_at, done);
+    scan_paths_for_session(paths, spawn_cwd, started_at, None, None, done)
+}
+
+fn scan_paths_for_session(
+    paths: impl IntoIterator<Item = PathBuf>,
+    spawn_cwd: &str,
+    started_at: DateTime<Utc>,
+    expected_marker_id: Option<&str>,
+    owner_filter: Option<(&DbPool, &str)>,
+    mut done: Option<&mut HashSet<PathBuf>>,
+) -> CaptureScan {
+    let mut matches = matching_candidates(paths, spawn_cwd, started_at, done.as_deref_mut());
+    if let Some((pool, session_id)) = owner_filter {
+        matches.retain(|candidate| {
+            let excluded = is_key_owned_by_other(pool, session_id, &candidate.id)
+                || rollout_has_foreign_session_marker(
+                    &candidate.path,
+                    session_id,
+                    expected_marker_id,
+                );
+            if excluded {
+                if let Some(done) = done.as_deref_mut() {
+                    done.insert(candidate.path.clone());
+                }
+            }
+            !excluded
+        });
+    }
     let claimed = claimed_rollouts().lock().unwrap();
     select_unique_unclaimed(matches, |path| claimed.contains(path))
 }
@@ -381,6 +538,7 @@ pub(crate) fn replay_scan(
     }
 }
 
+#[cfg(test)]
 fn scan_paths_with_marker(
     paths: impl IntoIterator<Item = PathBuf>,
     spawn_cwd: &str,
@@ -388,13 +546,35 @@ fn scan_paths_with_marker(
     prompt_marker: &str,
     done: Option<&mut HashSet<PathBuf>>,
 ) -> (CaptureScan, ScanSource) {
-    let matches = matching_candidates(paths, spawn_cwd, started_at, done);
+    scan_paths_with_marker_for_session(paths, spawn_cwd, started_at, prompt_marker, None, done)
+}
+
+fn scan_paths_with_marker_for_session(
+    paths: impl IntoIterator<Item = PathBuf>,
+    spawn_cwd: &str,
+    started_at: DateTime<Utc>,
+    prompt_marker: &str,
+    owner_filter: Option<(&DbPool, &str)>,
+    mut done: Option<&mut HashSet<PathBuf>>,
+) -> (CaptureScan, ScanSource) {
+    let matches = matching_candidates(paths, spawn_cwd, started_at, done.as_deref_mut());
     let claimed = claimed_rollouts().lock().unwrap();
-    let unclaimed: Vec<MatchCandidate> = matches
+    let mut unclaimed: Vec<MatchCandidate> = matches
         .into_iter()
         .filter(|candidate| !claimed.contains(&candidate.path))
         .collect();
     drop(claimed);
+    if let Some((pool, session_id)) = owner_filter {
+        unclaimed.retain(|candidate| {
+            let owned = is_key_owned_by_other(pool, session_id, &candidate.id);
+            if owned {
+                if let Some(done) = done.as_deref_mut() {
+                    done.insert(candidate.path.clone());
+                }
+            }
+            !owned
+        });
+    }
 
     let marker_matches: Vec<MatchCandidate> = unclaimed
         .iter()
@@ -1264,5 +1444,236 @@ mod tests {
             !fallback_row_is_unambiguous(&pool, &current_id, started, "/repo"),
             "fallback must fail closed when an inherited-cwd row and explicit-cwd row could share the rollout cwd",
         );
+    }
+
+    #[test]
+    fn quiet_codex_capture_guards_against_foreign_markers_and_db_owned_keys() {
+        let pool = db::open_in_memory().unwrap();
+        let conn = pool.get().unwrap();
+        let role_id = ulid::Ulid::new().to_string();
+        let quiet_id = ulid::Ulid::new().to_string();
+        let sibling_id = ulid::Ulid::new().to_string();
+        let started = Utc::now();
+        let started_str = started.to_rfc3339();
+        seed_codex_role(&conn, &role_id);
+        insert_capture_session(&conn, &quiet_id, &role_id, &started_str, Some("/repo"));
+        insert_capture_session(&conn, &sibling_id, &role_id, &started_str, Some("/repo"));
+
+        // Sibling captures key_a via SessionStart hook; quiet session must not steal key_a.
+        let key_a = uuid::Uuid::new_v4().to_string();
+        conn.execute(
+            "UPDATE sessions SET agent_session_key = ?1 WHERE id = ?2",
+            params![key_a, sibling_id],
+        )
+        .unwrap();
+        drop(conn);
+
+        let root = tempfile::tempdir().unwrap();
+        let local = started.with_timezone(&Local);
+        let date_dir = root.path().join(format!(
+            "{:04}/{:02}/{:02}",
+            local.year(),
+            local.month(),
+            local.day()
+        ));
+        std::fs::create_dir_all(&date_dir).unwrap();
+
+        // Rollout A belongs to sibling (already DB-owned AND carries sibling's prompt marker).
+        let rollout_a = date_dir.join(format!("rollout-2026-{key_a}.jsonl"));
+        let sibling_marker = prompt_marker(&sibling_id);
+        std::fs::write(
+            &rollout_a,
+            format!(
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{key_a}\",\"cwd\":\"/repo\",\"timestamp\":\"{}\"}}}}\n{{\"type\":\"response_item\",\"payload\":{{\"text\":\"{sibling_marker}\"}}}}\n",
+                started.to_rfc3339()
+            ),
+        )
+        .unwrap();
+
+        assert!(is_key_owned_by_other(&pool, &quiet_id, &key_a));
+        assert!(rollout_has_foreign_session_marker(
+            &rollout_a, &quiet_id, None
+        ));
+        assert!(!rollout_has_foreign_session_marker(
+            &rollout_a,
+            &sibling_id,
+            None
+        ));
+
+        let mut done = HashSet::new();
+        let (scan, _) = scan_fallback_with_marker_for_session(
+            root.path(),
+            &[local],
+            "/repo",
+            started,
+            None,
+            Some((&pool, quiet_id.as_str())),
+            &mut done,
+        );
+        assert!(matches!(scan, CaptureScan::None));
+
+        // Now quiet session's own rollout appears with no marker -> unique unclaimed fallback finds it.
+        let key_q = uuid::Uuid::new_v4().to_string();
+        let rollout_q = date_dir.join(format!("rollout-2026-{key_q}.jsonl"));
+        std::fs::write(
+            &rollout_q,
+            format!(
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{key_q}\",\"cwd\":\"/repo\",\"timestamp\":\"{}\"}}}}\n",
+                started.to_rfc3339()
+            ),
+        )
+        .unwrap();
+        let (scan, source) = scan_fallback_with_marker_for_session(
+            root.path(),
+            &[local],
+            "/repo",
+            started,
+            None,
+            Some((&pool, quiet_id.as_str())),
+            &mut done,
+        );
+        assert_eq!(source, ScanSource::Fallback);
+        match scan {
+            CaptureScan::Unique(candidate) => assert_eq!(candidate.id, key_q),
+            other => panic!("expected unique quiet rollout candidate, got {other:?}"),
+        }
+
+        // Once quiet_id gets keyed via SessionStart hook, session_needs_capture returns false immediately.
+        {
+            let conn = pool.get().unwrap();
+            conn.execute(
+                "UPDATE sessions SET agent_session_key = ?1 WHERE id = ?2",
+                params![key_q, quiet_id],
+            )
+            .unwrap();
+        }
+        assert!(!session_needs_capture(&pool, &quiet_id, &started_str));
+    }
+
+    #[test]
+    fn restarted_slot_capture_honors_generation_marker_in_marker_and_pid_paths() {
+        let pool = Arc::new(db::open_in_memory().unwrap());
+        let conn = pool.get().unwrap();
+        let role_id = ulid::Ulid::new().to_string();
+        let reused_row_id = ulid::Ulid::new().to_string();
+        let sibling_id = ulid::Ulid::new().to_string();
+        let generation_marker_id = ulid::Ulid::new().to_string();
+        let started = Utc::now();
+        let started_str = started.to_rfc3339();
+        seed_codex_role(&conn, &role_id);
+        insert_capture_session(&conn, &reused_row_id, &role_id, &started_str, Some("/repo"));
+        insert_capture_session(&conn, &sibling_id, &role_id, &started_str, Some("/repo"));
+        drop(conn);
+
+        let root = tempfile::tempdir().unwrap();
+        let local = started.with_timezone(&Local);
+        let date_dir = root.path().join(format!(
+            "{:04}/{:02}/{:02}",
+            local.year(),
+            local.month(),
+            local.day()
+        ));
+        std::fs::create_dir_all(&date_dir).unwrap();
+
+        // Sibling rollout in the same cwd carries the sibling's marker.
+        let sibling_key = uuid::Uuid::new_v4().to_string();
+        let sibling_rollout = date_dir.join(format!("rollout-2026-{sibling_key}.jsonl"));
+        let sibling_marker = prompt_marker(&sibling_id);
+        std::fs::write(
+            &sibling_rollout,
+            format!(
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{sibling_key}\",\"cwd\":\"/repo\",\"timestamp\":\"{}\"}}}}\n{{\"type\":\"response_item\",\"payload\":{{\"text\":\"{sibling_marker}\"}}}}\n",
+                started.to_rfc3339()
+            ),
+        )
+        .unwrap();
+
+        // Restarted slot's rollout carries ONLY the generation marker (distinct from reused_row_id, no startup hook).
+        let restarted_key = uuid::Uuid::new_v4().to_string();
+        let restarted_rollout = date_dir.join(format!("rollout-2026-{restarted_key}.jsonl"));
+        let generation_marker = prompt_marker(&generation_marker_id);
+        std::fs::write(
+            &restarted_rollout,
+            format!(
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{restarted_key}\",\"cwd\":\"/repo\",\"timestamp\":\"{}\"}}}}\n{{\"type\":\"response_item\",\"payload\":{{\"text\":\"{generation_marker}\"}}}}\n",
+                started.to_rfc3339()
+            ),
+        )
+        .unwrap();
+
+        // 1. Foreign-marker check accepts both generation_marker_id and reused_row_id, rejects sibling_id.
+        assert!(!rollout_has_foreign_session_marker(
+            &restarted_rollout,
+            &reused_row_id,
+            Some(&generation_marker_id),
+        ));
+        assert!(rollout_has_foreign_session_marker(
+            &sibling_rollout,
+            &reused_row_id,
+            Some(&generation_marker_id),
+        ));
+
+        // 2. PID scan path accepts the generation-marked rollout and excludes sibling rollouts.
+        let mut done_pid = HashSet::new();
+        let (pid_scan, pid_source) = scan_pid_result_or_fallback_for_session(
+            Ok(vec![sibling_rollout.clone(), restarted_rollout.clone()]),
+            root.path(),
+            &[local],
+            "/repo",
+            started,
+            Some(&generation_marker),
+            Some((&pool, reused_row_id.as_str())),
+            &mut done_pid,
+        );
+        assert_eq!(pid_source, ScanSource::Pid);
+        match pid_scan {
+            CaptureScan::Unique(candidate) => assert_eq!(candidate.id, restarted_key),
+            other => panic!("expected PID scan to accept generation-marked rollout, got {other:?}"),
+        }
+
+        // 3. Marker scan path accepts the generation-marked rollout even alongside the sibling rollout.
+        let mut done_marker = HashSet::new();
+        let (marker_scan, marker_source) = scan_fallback_with_marker_for_session(
+            root.path(),
+            &[local],
+            "/repo",
+            started,
+            Some(&generation_marker),
+            Some((&pool, reused_row_id.as_str())),
+            &mut done_marker,
+        );
+        assert_eq!(marker_source, ScanSource::Marker);
+        match marker_scan {
+            CaptureScan::Unique(candidate) => assert_eq!(candidate.id, restarted_key),
+            other => {
+                panic!("expected marker scan to accept generation-marked rollout, got {other:?}")
+            }
+        }
+
+        // 4. End-to-end `run()` persists restarted_key on the reused row when no hook fires.
+        struct NoopEvents;
+        impl SessionEvents for NoopEvents {
+            fn exit(&self, _ev: &crate::session::manager::ExitEvent) {}
+        }
+        let core = crate::test_support::test_core();
+        let events: Arc<dyn SessionEvents> = Arc::new(NoopEvents);
+        run(CaptureRequest {
+            manager: Arc::downgrade(&core.sessions),
+            session_id: reused_row_id.clone(),
+            mission_id: None,
+            sessions_root: root.path().to_path_buf(),
+            spawn_cwd: "/repo".into(),
+            started_at: started,
+            expected_row_started_at: started_str.clone(),
+            spawn_pid: None,
+            prompt_marker: Some(generation_marker),
+            pool: Arc::clone(&pool),
+            events,
+        });
+        let persisted = crate::repo::session::get_row(&pool.get().unwrap(), &reused_row_id)
+            .unwrap()
+            .unwrap()
+            .agent_session_key;
+        assert_eq!(persisted.as_deref(), Some(restarted_key.as_str()));
     }
 }

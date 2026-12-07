@@ -1991,7 +1991,7 @@ mod tests {
         assert_eq!(err.0, ErrorCode::NotFound);
         assert_eq!(err.1, "That role has no session in this mission.");
 
-        // FirstTurnTooLarge.
+        // FirstTurnTooLarge (use a Turn-1 fallback runtime so role system_prompt lands in Turn 1).
         let huge = "x".repeat(crate::router::runtime::FIRST_TURN_ARGV_MAX_BYTES + 1024);
         fixture
             .core
@@ -1999,7 +1999,7 @@ mod tests {
             .get()
             .unwrap()
             .execute(
-                "UPDATE roles SET system_prompt=?1 WHERE id='r-reviewer'",
+                "UPDATE roles SET runtime='antigravity', system_prompt=?1 WHERE id='r-reviewer'",
                 rusqlite::params![huge],
             )
             .unwrap();

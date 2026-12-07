@@ -825,16 +825,20 @@ mod tests {
                 event_log::EventLog::open(&event_log::mission_dir(data.path(), Some("c"), "m"))
                     .unwrap();
             let loaded = load(&state.db.get().unwrap(), data.path(), &mission).unwrap();
-            let (_, body) = crate::router::prompt::member_prompt_channels(
+            let (system_prompt, body) = crate::router::prompt::member_prompt_channels(
                 crate::runtimes::for_key("claude-code"),
                 &loaded.slots[0],
                 &loaded.file,
                 &log,
                 false,
             );
+            let system_prompt = system_prompt.unwrap();
             let body = body.unwrap();
-            assert!(body.contains("ORIGINAL_RULES"));
-            assert!(!body.contains("new-worker") && !body.contains("EDITED_RULES"));
+            assert!(system_prompt.contains("ORIGINAL_RULES"));
+            assert!(
+                !system_prompt.contains("new-worker") && !system_prompt.contains("EDITED_RULES")
+            );
+            assert!(!body.contains("ORIGINAL_RULES"));
             assert_eq!(
                 mission::mission_roster(&state, "m").unwrap()[0]
                     .slot

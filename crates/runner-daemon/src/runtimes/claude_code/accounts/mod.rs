@@ -1882,6 +1882,7 @@ esac
                 effort: None,
                 codex_speed: None,
                 system_prompt: None,
+                prompt_delivery: Default::default(),
             });
             crate::test_support::insert_session_row(&conn, &row).unwrap();
             if live {

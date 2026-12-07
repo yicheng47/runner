@@ -450,8 +450,9 @@ fn headless_fork_rejects_nonzero_exit_and_kills_timed_out_process_group() {
         initial_size: None,
         initial_cell_size: None,
     };
-    let error = crate::runtimes::codex::fork::materialize(&spec, &plan, Duration::from_secs(10))
-        .unwrap_err();
+    let error =
+        crate::runtimes::codex::fork::materialize(&spec, &plan, None, Duration::from_secs(10))
+            .unwrap_err();
     assert!(error.to_string().contains("exited with"), "{error}");
 
     let fork_key = uuid::Uuid::new_v4().to_string();
@@ -486,9 +487,13 @@ fn headless_fork_rejects_nonzero_exit_and_kills_timed_out_process_group() {
     // on a loaded machine and reports a timeout before thread.started arrives.
     let timeout = Duration::from_secs(30);
     let started = Instant::now();
-    let error =
-        crate::runtimes::codex::fork::materialize(&missing_rollout_spec, &codex_plan, timeout)
-            .unwrap_err();
+    let error = crate::runtimes::codex::fork::materialize(
+        &missing_rollout_spec,
+        &codex_plan,
+        None,
+        timeout,
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("rollout for thread"), "{error}");
     assert!(started.elapsed() < timeout);
 
@@ -501,9 +506,13 @@ fn headless_fork_rejects_nonzero_exit_and_kills_timed_out_process_group() {
     let mut timed_spec = spec;
     timed_spec.command = command.to_string_lossy().into_owned();
     let started = Instant::now();
-    let error =
-        crate::runtimes::codex::fork::materialize(&timed_spec, &plan, Duration::from_millis(250))
-            .unwrap_err();
+    let error = crate::runtimes::codex::fork::materialize(
+        &timed_spec,
+        &plan,
+        None,
+        Duration::from_millis(250),
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("timed out"));
     assert!(started.elapsed() < ci_scaled_budget(Duration::from_secs(2)));
 }
@@ -630,8 +639,9 @@ fn headless_fork_timeout_kills_batch_descendant_and_closes_pipes() {
         source_key: uuid::Uuid::new_v4().to_string(),
     };
     let started = Instant::now();
-    let error = crate::runtimes::codex::fork::materialize(&spec, &plan, Duration::from_secs(5))
-        .unwrap_err();
+    let error =
+        crate::runtimes::codex::fork::materialize(&spec, &plan, None, Duration::from_secs(5))
+            .unwrap_err();
     assert!(error.to_string().contains("timed out"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(15));
     let pid: i32 = std::fs::read_to_string(descendant_pid)
@@ -671,7 +681,8 @@ fn codex_headless_fork_honors_catalog_switch() {
             .fork_plan(&source, "source")
             .unwrap();
         assert_eq!(
-            super::super::fork::run_headless_fork(&spec, &plan, Duration::from_secs(5)).unwrap(),
+            super::super::fork::run_headless_fork(&spec, &plan, None, Duration::from_secs(5))
+                .unwrap(),
             fork
         );
         let captured = std::fs::read_to_string(capture).unwrap();
@@ -800,7 +811,8 @@ fn trae_direct_chat_fork_materializes_in_traecli_home_without_codex_flags() {
         .fork_plan(&source2, "source")
         .unwrap();
     assert_eq!(
-        super::super::fork::run_headless_fork(&spec2, &plan2, Duration::from_secs(5)).unwrap(),
+        super::super::fork::run_headless_fork(&spec2, &plan2, None, Duration::from_secs(5))
+            .unwrap(),
         fork2
     );
     let captured2 = std::fs::read_to_string(capture2).unwrap();

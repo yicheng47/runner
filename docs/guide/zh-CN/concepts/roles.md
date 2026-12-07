@@ -26,6 +26,12 @@
 
 编辑角色不会向已运行的终端输入指令。需要立即发出指令时请发送消息；启动新工作时请检查启动设置。
 
+## 角色指令的投递方式
+
+在经过验证的运行时上，Runner 通过各自原生的指令通道传递角色的系统提示词——包括 Claude Code（`--append-system-prompt-file`）、Codex（`-c developer_instructions=…`，保留原有 Codex 开发者指令）、pi（`--append-system-prompt`）、OpenCode v2（`OPENCODE_CONFIG_CONTENT.instructions`）和 Grok Build（`--rules`）——使直接角色聊天安静启动并等待你的第一条消息，并在 `/compact`、恢复与分叉期间保持指令完整。Antigravity CLI、Cursor、GitHub Copilot CLI 与 TRAE CLI 2.0 则在首条消息中投递角色指令。
+
+每次聊天和任务成员在启动时都会固定一份生效指令快照。恢复或分叉会话会保留原快照，因此修改角色模板不会改写已有对话；新建聊天或重新启动任务成员才会应用更新后的角色。参数冲突与兼容回退规则见[支持的智能体](../reference/supported-agents.md#启动选项)。
+
 ## 模板导入与导出
 
 可以通过角色列表行末的 `⋯` 菜单、角色详情页的 `⋯` 菜单或 `runner role export <role>` 将单个角色导出为 `.role.toml` 模板文件。导出的模板包含角色代号、显示名称、运行时、模型、推理强度、Codex 速度与系统提示词，不包含本机工作目录、环境变量、自定义命令、参数和内部 ID。

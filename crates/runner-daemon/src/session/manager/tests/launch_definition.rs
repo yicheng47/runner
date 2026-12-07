@@ -76,6 +76,9 @@ fn direct_resume_keeps_every_recorded_input_and_agent_defaults_after_role_edit()
                 &configured,
                 DirectLaunch {
                     cwd: Some(home.path().to_str().unwrap().into()),
+                    first_turn: crate::router::prompt::compose_direct_first_turn(
+                        configured.system_prompt.as_deref(),
+                    ),
                     ..Default::default()
                 },
                 home.path(),
@@ -115,6 +118,15 @@ fn direct_resume_keeps_every_recorded_input_and_agent_defaults_after_role_edit()
         assert!(!spec.args.iter().any(|arg| arg.contains("edited")));
         if runtime == "antigravity" {
             assert!(spec.args.iter().any(|arg| arg.contains("ORIGINAL_PERSONA")));
+        }
+        if runtime == "codex" {
+            let dev_arg = spec
+                .args
+                .windows(2)
+                .find(|args| args[0] == "-c" && args[1].starts_with("developer_instructions="))
+                .expect("Codex resume should pass persisted developer_instructions");
+            assert!(dev_arg[1].contains("ORIGINAL_PERSONA"));
+            assert!(!dev_arg[1].contains("EDITED_PERSONA"));
         }
         if runtime == "pi" {
             let prompt_path = spec
@@ -176,8 +188,16 @@ fn mission_resume_keeps_definition_and_restart_rebuilds_from_role_and_roster() {
             spec.env.get("RUNNER_878_MARKER").map(String::as_str),
             Some("before")
         );
-        assert!(spec.args.last().unwrap().contains("SLOT_BRIEF"));
-        assert!(!spec.args.last().unwrap().contains("EDITED_PERSONA"));
+        let dev_before = spec
+            .args
+            .windows(2)
+            .find(|args| args[0] == "-c" && args[1].starts_with("developer_instructions="))
+            .expect(
+                "Codex missing-key mission resume should deliver native developer_instructions",
+            );
+        assert!(dev_before[1].contains("SLOT_BRIEF"));
+        assert!(!dev_before[1].contains("EDITED_PERSONA"));
+        assert!(spec.args.last().unwrap().contains("LATEST_GOAL"));
         assert!(!spec.args.iter().any(|arg| arg.contains("edited-model")));
         mgr.restart(&id, None, None, home.path(), pool.clone(), capture())
             .unwrap();
@@ -187,17 +207,29 @@ fn mission_resume_keeps_definition_and_restart_rebuilds_from_role_and_roster() {
             spec.env.get("RUNNER_878_MARKER").map(String::as_str),
             Some("after")
         );
-        assert!(spec.args.last().unwrap().contains("EDITED_PERSONA"));
+        let dev_after = spec
+            .args
+            .windows(2)
+            .find(|args| args[0] == "-c" && args[1].starts_with("developer_instructions="))
+            .expect("Codex mission restart should deliver edited developer_instructions");
+        assert!(dev_after[1].contains("EDITED_PERSONA"));
+        assert!(spec.args.last().unwrap().contains("LATEST_GOAL"));
         let restarted = crate::repo::session::get_row(&pool.get().unwrap(), &id)
             .unwrap()
             .unwrap();
         edited.model = Some("slot-model".into());
         edited.effort = Some("xhigh".into());
         edited.codex_speed = Some(CodexSpeed::Standard);
-        assert_eq!(
-            restarted.launch_definition,
-            Some(crate::session::launch_definition::from_effective(&edited))
-        );
+        let mut expected_restarted = crate::session::launch_definition::from_effective(&edited);
+        expected_restarted.prompt_delivery = crate::model::PromptDeliverySnapshot {
+            layout: Some(crate::model::PromptLayout::Native),
+            member_instructions: Some(crate::router::prompt::compose_member_native_instructions(
+                Some("EDITED_PERSONA"),
+                Some("TEAM_RULES"),
+            )),
+            codex_developer_prefix: Some(String::new()),
+        };
+        assert_eq!(restarted.launch_definition, Some(expected_restarted));
         edited.runtime = "pi".into();
         edited.codex_speed = None;
         update_role_row(&pool.get().unwrap(), &edited);
@@ -233,7 +265,15 @@ fn failed_runtime_changing_restart_keeps_definition_and_conversation_key_consist
     edited.system_prompt = Some("EDITED_PERSONA".into());
     update_role_row(&conn, &edited);
     drop(conn);
-    let expected = crate::session::launch_definition::from_effective(&edited);
+    let mut expected = crate::session::launch_definition::from_effective(&edited);
+    expected.prompt_delivery = crate::model::PromptDeliverySnapshot {
+        layout: Some(crate::model::PromptLayout::Native),
+        member_instructions: Some(crate::router::prompt::compose_member_native_instructions(
+            Some("EDITED_PERSONA"),
+            Some("TEAM_RULES"),
+        )),
+        codex_developer_prefix: None,
+    };
     let fake = fake_runtime();
     *fake.spawn_failure_handle.lock().unwrap() = Some("slot".into());
     let mgr = mgr_with_fake(None, fake.clone());

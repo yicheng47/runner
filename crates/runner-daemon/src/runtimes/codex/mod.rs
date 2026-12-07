@@ -1,6 +1,7 @@
 pub(crate) mod capture;
 pub(crate) mod codex_status;
 pub(crate) mod codex_trust;
+pub(crate) mod config_read;
 pub(crate) mod conversation;
 pub(crate) mod fork;
 pub(crate) mod models;
@@ -18,16 +19,96 @@ use runner_core::app_paths::home_dir as capture_home;
 #[cfg(not(test))]
 use std::env::var_os as capture_var_os;
 
+pub(crate) fn normalize_codex_home_env(
+    env: &mut std::collections::BTreeMap<String, String>,
+    fold_case: bool,
+) {
+    if !fold_case {
+        return;
+    }
+    let winning = env
+        .iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case("CODEX_HOME"))
+        .map(|(_, v)| v.clone());
+    env.retain(|k, _| !k.eq_ignore_ascii_case("CODEX_HOME"));
+    if let Some(value) = winning {
+        env.insert("CODEX_HOME".into(), value);
+    }
+}
+
+fn env_codex_home_entry(
+    env: &std::collections::BTreeMap<String, String>,
+    fold_case: bool,
+) -> Option<&str> {
+    if fold_case {
+        env.iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case("CODEX_HOME"))
+            .map(|(_, v)| v.as_str())
+    } else {
+        env.get("CODEX_HOME").map(String::as_str)
+    }
+}
+
+#[cfg(test)]
+fn has_codex_home_key<I, K>(keys: I, fold_case: bool) -> bool
+where
+    I: IntoIterator<Item = K>,
+    K: AsRef<str>,
+{
+    keys.into_iter().any(|key| {
+        if fold_case {
+            key.as_ref().eq_ignore_ascii_case("CODEX_HOME")
+        } else {
+            key.as_ref() == "CODEX_HOME"
+        }
+    })
+}
+
+pub(crate) fn inherited_codex_home_with_fold(fold_case: bool) -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        if let Some(snapshot) = crate::golden::config_env_snapshot() {
+            let raw = if fold_case {
+                snapshot
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("CODEX_HOME"))
+                    .map(|(_, v)| v.clone())
+            } else {
+                snapshot.get("CODEX_HOME").cloned()
+            };
+            return raw
+                .filter(|value| !value.to_string_lossy().trim().is_empty())
+                .map(PathBuf::from);
+        }
+    }
+    let _ = fold_case;
+    capture_var_os("CODEX_HOME")
+        .filter(|value| !value.to_string_lossy().trim().is_empty())
+        .map(PathBuf::from)
+}
+
+pub(crate) fn capture_sessions_root_with_fold(
+    env: &std::collections::BTreeMap<String, String>,
+    cwd: Option<&Path>,
+    fold_case: bool,
+) -> Option<PathBuf> {
+    codex_home_with_fold(env, cwd, fold_case).map(|home| home.join("sessions"))
+}
+
 fn capture_sessions_root(
     env: &std::collections::BTreeMap<String, String>,
     cwd: Option<&Path>,
 ) -> Option<PathBuf> {
-    codex_home(env, cwd).map(|home| home.join("sessions"))
+    capture_sessions_root_with_fold(env, cwd, cfg!(windows))
 }
 
-fn probe_home(ctx: &ProbeContext<'_>) -> Option<PathBuf> {
+pub(crate) fn probe_home_with_fold(ctx: &ProbeContext<'_>, fold_case: bool) -> Option<PathBuf> {
     #[cfg(test)]
-    if !ctx.role_env.contains_key("CODEX_HOME") && crate::runtimes::test_home().is_none() {
+    if !has_codex_home_key(ctx.role_env.keys(), fold_case) && crate::runtimes::test_home().is_none()
+    {
         return None;
     }
     let env = ctx
@@ -35,23 +116,23 @@ fn probe_home(ctx: &ProbeContext<'_>) -> Option<PathBuf> {
         .iter()
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
-    codex_home(&env, ctx.cwd.map(Path::new))
+    codex_home_with_fold(&env, ctx.cwd.map(Path::new), fold_case)
+}
+
+fn probe_home(ctx: &ProbeContext<'_>) -> Option<PathBuf> {
+    probe_home_with_fold(ctx, cfg!(windows))
 }
 
 /// The Codex home a session spawned with `env` in `cwd` reads.
-fn codex_home(
+pub(crate) fn codex_home_with_fold(
     env: &std::collections::BTreeMap<String, String>,
     cwd: Option<&Path>,
+    fold_case: bool,
 ) -> Option<PathBuf> {
-    let home = env
-        .get("CODEX_HOME")
+    let home = env_codex_home_entry(env, fold_case)
         .filter(|value| !value.trim().is_empty())
         .map(PathBuf::from)
-        .or_else(|| {
-            capture_var_os("CODEX_HOME")
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-        })
+        .or_else(|| inherited_codex_home_with_fold(fold_case))
         .or_else(|| capture_home().map(|home| home.join(".codex")))?;
     let home = if home.is_absolute() {
         home
@@ -63,23 +144,85 @@ fn codex_home(
     Some(home)
 }
 
+pub(crate) fn starts_trusted_with_fold(
+    cwd: Option<&Path>,
+    args: &[String],
+    env: &std::collections::BTreeMap<String, String>,
+    fold_case: bool,
+) -> bool {
+    !overrides_trust_lookup(args)
+        && cwd
+            .zip(codex_home_with_fold(env, cwd, fold_case))
+            .is_some_and(|(cwd, home)| codex_trust::trust_decided(cwd, &home.join("config.toml")))
+}
+
+pub(crate) fn seed_trust_with_fold(
+    session_id: &str,
+    cwd: Option<&Path>,
+    env: &std::collections::BTreeMap<String, String>,
+    fold_case: bool,
+) -> crate::error::Result<()> {
+    let resolved_cwd = trust_cwd(session_id, Runtime::Codex, cwd);
+    let hook_server = codex_trust::seed_hook_server_with_fold(resolved_cwd.or(cwd), env, fold_case);
+    if let Some(cwd) = resolved_cwd {
+        codex_trust::seed_project_trust_with_fold(cwd, env, fold_case)?;
+    }
+    hook_server
+}
+
+/// Whether `args` move Codex to another folder (`-C`/`--cd`).
+pub(crate) fn overrides_working_dir(args: &[String]) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg.as_str(), "-C" | "--cd")
+            || arg.starts_with("--cd=")
+            || (arg.starts_with("-C") && !arg.starts_with("--"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `args` override Codex's project trust entries (`-c projects…`).
+pub(crate) fn overrides_projects_trust(args: &[String]) -> bool {
+    let projects = |value: &str| {
+        let trimmed = value.trim_start();
+        trimmed.starts_with("projects")
+            || crate::runtimes::custom_flags::extract_toml_key_paths(trimmed)
+                .iter()
+                .any(|key| key == "projects" || key.starts_with("projects."))
+    };
+    for (index, arg) in args.iter().enumerate() {
+        if arg == "--" {
+            break;
+        }
+        let next = || args.get(index + 1).is_some_and(|value| projects(value));
+        let matched = match arg.as_str() {
+            "-c" | "--config" => next(),
+            _ => arg
+                .strip_prefix("--config=")
+                .or_else(|| arg.strip_prefix("-c="))
+                .or_else(|| {
+                    (!arg.starts_with("--"))
+                        .then(|| arg.strip_prefix("-c"))
+                        .flatten()
+                })
+                .is_some_and(projects),
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether `args` move Codex to another folder (`-C`/`--cd`) or override its project
 /// trust (`-c projects…`), so the spawn's own folder and config no longer decide it.
 pub(crate) fn overrides_trust_lookup(args: &[String]) -> bool {
-    let projects = |value: &str| value.trim_start().starts_with("projects");
-    args.iter().enumerate().any(|(index, arg)| {
-        let next = || args.get(index + 1).is_some_and(|value| projects(value));
-        match arg.as_str() {
-            "-C" | "--cd" => true,
-            "-c" | "--config" => next(),
-            _ => {
-                arg.starts_with("--cd=")
-                    || (arg.starts_with("-C") && !arg.starts_with("--"))
-                    || arg.strip_prefix("--config=").is_some_and(projects)
-                    || (arg.starts_with("-c") && !arg.starts_with("--") && projects(&arg[2..]))
-            }
-        }
-    })
+    overrides_working_dir(args) || overrides_projects_trust(args)
 }
 
 pub(crate) fn inject_codex_hooks(args: &[String], windows: bool) -> bool {
@@ -136,6 +279,14 @@ pub(crate) fn codex_status_args(
     _session_id: &str,
 ) -> Vec<String> {
     codex_hook_args(role_args, app_data_dir)
+}
+
+pub(crate) fn developer_instructions_args(body: &str) -> Vec<String> {
+    if body.trim().is_empty() {
+        return Vec::new();
+    }
+    let literal = toml_edit::Value::from(body).to_string();
+    vec!["-c".into(), format!("developer_instructions={literal}")]
 }
 
 fn codex_hook_args(role_args: &[String], app_data_dir: &Path) -> Vec<String> {
@@ -243,9 +394,10 @@ impl RuntimeAdapter for Codex {
         &self,
         spec: &SpawnSpec,
         plan: &ForkPlan,
+        system_prompt_body: Option<&str>,
         timeout: Duration,
     ) -> crate::error::Result<String> {
-        fork::materialize(spec, plan, timeout)
+        fork::materialize(spec, plan, system_prompt_body, timeout)
     }
     fn mcp(&self) -> Option<&'static McpConfig> {
         Some(&MCP)
@@ -285,10 +437,7 @@ impl RuntimeAdapter for Codex {
         args: &[String],
         env: &std::collections::BTreeMap<String, String>,
     ) -> bool {
-        !overrides_trust_lookup(args)
-            && cwd.zip(codex_home(env, cwd)).is_some_and(|(cwd, home)| {
-                codex_trust::trust_decided(cwd, &home.join("config.toml"))
-            })
+        starts_trusted_with_fold(cwd, args, env, cfg!(windows))
     }
     fn status_hooks(&self) -> Option<&'static dyn StatusHooks> {
         Some(&Hooks)
@@ -315,13 +464,9 @@ impl RuntimeAdapter for Codex {
         cwd: Option<&Path>,
         _copilot_home: Option<&str>,
         _claude_config_dir: Option<&str>,
-        _env: &std::collections::BTreeMap<String, String>,
+        env: &std::collections::BTreeMap<String, String>,
     ) -> crate::error::Result<()> {
-        let hook_server = codex_trust::seed_hook_server();
-        if let Some(cwd) = trust_cwd(session_id, Runtime::Codex, cwd) {
-            codex_trust::seed_project_trust(cwd)?;
-        }
-        hook_server
+        seed_trust_with_fold(session_id, cwd, env, cfg!(windows))
     }
 
     fn catalog(&self) -> Option<RuntimeCatalog> {
@@ -373,6 +518,12 @@ impl RuntimeAdapter for Codex {
     ) -> Option<String> {
         conversation::recover_conversation(&probe_home(ctx)?, session_id, missing_key)
     }
+    fn prompt_channels(&self) -> PromptChannels {
+        PromptChannels {
+            transport: SystemPromptTransport::CodexDeveloperInstructions,
+            resend_persona_on_fresh: false,
+        }
+    }
     fn launch_args(&self, ctx: &LaunchContext<'_>) -> Vec<String> {
         let mut out = Vec::new();
         out.extend(self.model_effort_args(ctx.model, ctx.effort));
@@ -397,6 +548,10 @@ impl RuntimeAdapter for Codex {
             out.extend(strings(&["-c", "features.tui_workspace=false"]));
         }
         out.extend(codex_hook_args(ctx.role_args, ctx.app_data_dir));
+        out.extend(
+            self.prompt_channels()
+                .system_prompt_args(ctx.system_prompt_body, ctx.system_prompt_path),
+        );
         out.extend(self.first_turn_argv(if ctx.resuming { None } else { ctx.first_turn }));
         out
     }

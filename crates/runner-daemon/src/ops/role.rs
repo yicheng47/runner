@@ -416,14 +416,19 @@ pub(crate) fn ensure_delete_allowed(conn: &Connection, id: &str) -> Result<()> {
 // never reshapes a crew. The row takes its remaining sessions with it:
 // archived chats and archived missions.
 pub fn delete(conn: &mut Connection, id: &str) -> Result<()> {
+    delete_returning_session_ids(conn, id).map(|_| ())
+}
+
+fn delete_returning_session_ids(conn: &mut Connection, id: &str) -> Result<Vec<String>> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     ensure_delete_allowed(&tx, id)?;
-    super::session::delete_rows(&tx, &repo::session::ids_for_role(&tx, id)?)?;
+    let deleted_sessions = repo::session::ids_for_role(&tx, id)?;
+    super::session::delete_rows(&tx, &deleted_sessions)?;
     if repo::role::delete(&tx, id)? != 1 {
         return Err(Error::msg(format!("role not found: {id}")));
     }
     tx.commit()?;
-    Ok(())
+    Ok(deleted_sessions)
 }
 
 /// Activity stats for a role — how many sessions and missions it's
@@ -506,7 +511,15 @@ pub fn role_delete(state: &AppCore, id: &str) -> Result<()> {
     // threads until they are killed.
     state.sessions.kill_all_for_role(id)?;
     let mut conn = state.db.get()?;
-    delete(&mut conn, id)
+    let deleted_sessions = delete_returning_session_ids(&mut conn, id)?;
+    drop(conn);
+    for session_id in &deleted_sessions {
+        crate::session::system_prompt::remove_for_session(&state.app_data_dir, session_id);
+        for runtime in Runtime::ALL {
+            crate::runtimes::adapter(runtime).remove_capture(&state.app_data_dir, session_id);
+        }
+    }
+    Ok(())
 }
 
 pub fn role_activity(state: &AppCore, id: &str) -> Result<RoleActivity> {

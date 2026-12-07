@@ -15,26 +15,22 @@ impl SessionManager {
     /// blocks ~1500ms per claude-code worker (gate cost) before the
     /// workspace loads. See issue #171.
     #[allow(clippy::too_many_arguments)]
-    pub fn register_mission_session(
+    pub(crate) fn prepare_mission_session(
         self: &Arc<Self>,
         mission: &Mission,
         role: &Role,
         slot: &crate::model::Slot,
+        crew_addendum: Option<&str>,
+        mission_goal: Option<&str>,
         app_data_dir: &Path,
         events_log_path: PathBuf,
         pool: Arc<DbPool>,
-        system_prompt: Option<String>,
-        first_turn: Option<String>,
         initial_size: Option<(u16, u16)>,
         size_source: &'static str,
-    ) -> Result<PendingMissionSpawn> {
+        codex_cache: Option<&mut crate::runtimes::codex::config_read::CodexConfigReadCache>,
+        warned: Option<&mut std::collections::HashSet<String>>,
+    ) -> Result<PreparedMissionSession> {
         let initial_size = Some(initial_size.unwrap_or(DEFAULT_PTY_SIZE));
-
-        // Slot-level runtime override (feature 41): the effective
-        // runtime is `slot.runtime_override ?? role.runtime`. On a
-        // differing override the spawn uses registry command, default
-        // args, model, and effort; persona fields carry over. Slot
-        // model/effort overrides apply last.
         let effective = resolve_runtime_override(
             role,
             slot.runtime_override.as_deref(),
@@ -58,29 +54,8 @@ impl SessionManager {
             accounts.prepare_spawn(&pool, &mut role, &shell_env, &mut launch_definition, true)?;
         }
 
-        // Agent-native session resume: this is a *fresh* session row, so
-        // there's no prior key to inherit. The runtime adapter still
-        // self-assigns a UUID for claude-code (`--session-id <uuid>`) so
-        // a future `SessionManager::resume` can hand it back.
         let plan = crate::runtimes::for_key(&role.runtime).resume_plan(None);
-
-        // Working directory: mission cwd if set, else role override, else
-        // inherit parent's. The mission-level cwd is what the operator typed
-        // into the Start-mission modal and the modal's helper text promises
-        // it wins ("Each role's PTY starts in this directory"). Capture the
-        // resolved cwd so we can persist it on the session row — `resume`
-        // reads it back to spawn the same dir on respawn, which matters for
-        // claude-code (its conversation files are keyed under
-        // `~/.claude/projects/<encoded-cwd>/<uuid>.jsonl`; resuming with a
-        // different cwd makes `--resume` fail).
         let resolved_cwd = resolve_spawn_cwd(mission.cwd.as_deref(), role.working_dir.as_deref());
-
-        // Per-slot role shim: hardcodes the RUNNER_* env vars + exec's
-        // the real bundled CLI. claude-code's Bash tool spawns
-        // non-login shells that don't inherit the PTY's env, so a CLI
-        // call like `runner msg post …` would otherwise see the vars
-        // as unset. The shim sits in front of the bundled `runner` on
-        // PATH so `runner` resolves to it regardless of shell context.
         let shim_dir = crate::cli_install::install_session_runner_shim(
             app_data_dir,
             mission.crew_id.as_deref(),
@@ -98,8 +73,6 @@ impl SessionManager {
             mission_env.insert("RUNNER_CREW_ID".into(), crew_id.clone());
         }
         mission_env.insert("RUNNER_MISSION_ID".into(), mission.id.clone());
-        // RUNNER_HANDLE is the slot's in-mission identity, not the
-        // role template's handle.
         mission_env.insert("RUNNER_HANDLE".into(), slot.slot_handle.clone());
         mission_env.insert(
             "RUNNER_EVENT_LOG".into(),
@@ -110,12 +83,6 @@ impl SessionManager {
         }
 
         let session_id = ulid::Ulid::new().to_string();
-        let system_prompt_path = system_prompt
-            .as_deref()
-            .map(|body| crate::session::system_prompt::write(app_data_dir, &session_id, body))
-            .transpose()?;
-        let (first_turn, capture_prompt_marker) =
-            Self::capture_prompt_marker(&role.runtime, &session_id, first_turn);
         let mut spec = self.base_spawn_spec(
             session_id.clone(),
             &role,
@@ -131,27 +98,73 @@ impl SessionManager {
             mission.crew_id.as_deref(),
             &mission.id,
         );
-        let first_turn_delivered_via_argv = self.apply_runtime_args(
+        let prompt_request = prompt_delivery::PromptDeliveryRequest::MemberFresh {
+            handle: &slot.slot_handle,
+            role_instructions: role.system_prompt.as_deref(),
+            crew_addendum,
+            mission_goal,
+        };
+        let prepared_prompt = self.prepare_prompt_and_runtime_args(
             &mut spec,
             &role,
             &plan,
+            &prompt_request,
             app_data_dir,
-            system_prompt_path.as_deref(),
-            first_turn.as_deref(),
             Some(&mission_bus_dir),
+            &session_id,
             Some(&pool),
-        );
-        if let Some(accounts) = crate::runtimes::for_key(&role.runtime).accounts() {
-            accounts.apply_spawn_spec(&pool, &launch_definition, &role, &mut spec)?;
-        }
+            Some(&launch_definition),
+            codex_cache,
+            warned,
+        )?;
+        launch_definition.prompt_delivery = prepared_prompt.snapshot;
 
-        // Insert the row first (status=running with no runtime_*
-        // metadata yet) so a fast-failing runtime spawn doesn't leave
-        // a half-row. We update with runtime metadata once the
-        // runtime hands them back.
+        Ok(PreparedMissionSession {
+            session_id,
+            launch_definition,
+            spec,
+            mission: mission.clone(),
+            role,
+            slot: slot.clone(),
+            size_source,
+            plan,
+            first_turn_delivered_via_argv: prepared_prompt.first_turn_delivered_via_argv,
+            queue_first_turn_via_pty: prepared_prompt.queue_first_turn_via_pty,
+            first_turn: prepared_prompt.first_turn,
+            resolved_cwd,
+            capture_prompt_marker: prepared_prompt.capture_prompt_marker,
+            prompt_artifact: prepared_prompt.prompt_artifact,
+            app_data_dir: app_data_dir.to_path_buf(),
+            pool,
+        })
+    }
+
+    pub(crate) fn register_prepared_mission_session(
+        self: &Arc<Self>,
+        prepared: PreparedMissionSession,
+    ) -> Result<PendingMissionSpawn> {
+        let PreparedMissionSession {
+            session_id,
+            launch_definition,
+            spec,
+            mission,
+            role,
+            slot,
+            size_source,
+            plan,
+            first_turn_delivered_via_argv,
+            queue_first_turn_via_pty,
+            first_turn,
+            resolved_cwd,
+            capture_prompt_marker,
+            prompt_artifact,
+            app_data_dir,
+            pool,
+        } = prepared;
+        let initial_size = spec.initial_size;
         let started_at_dt = Utc::now();
         let started_at = started_at_dt.to_rfc3339();
-        let insert_result = self.report_key(
+        self.report_key(
             &session_id,
             PersistKey {
                 key: plan.assigned_key.clone(),
@@ -170,20 +183,13 @@ impl SessionManager {
                 row.agent_session_key = effect.key.clone();
                 row.last_cols = initial_size.map(|(cols, _)| cols);
                 row.last_rows = initial_size.map(|(_, rows)| rows);
-                // Record the spawned engine so the session keeps its
-                // identity and its resume engine even if the slot's
-                // override or the role template's runtime is edited later.
                 row.agent_runtime = Some(role.runtime.clone());
                 row.agent_command = Some(role.command.clone());
                 row.launch_definition = Some(launch_definition.clone());
                 crate::repo::session::insert(&conn, &row)?;
                 Ok(true)
             },
-        );
-        if let Err(error) = insert_result {
-            crate::session::system_prompt::remove(app_data_dir, &session_id);
-            return Err(error);
-        }
+        )?;
 
         self.raw_session_state(&session_id)
             .expect("registered mission session")
@@ -199,19 +205,52 @@ impl SessionManager {
             session_id,
             launch_definition,
             spec,
-            mission: mission.clone(),
-            role: role.clone(),
-            slot_handle: slot.slot_handle.clone(),
+            mission,
+            role,
+            slot_handle: slot.slot_handle,
             size_source,
             plan,
             first_turn_delivered_via_argv,
+            queue_first_turn_via_pty,
             first_turn,
             resolved_cwd,
             row_started_at: started_at,
             capture_prompt_marker,
-            app_data_dir: app_data_dir.to_path_buf(),
+            prompt_artifact,
+            app_data_dir,
             pool,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_mission_session(
+        self: &Arc<Self>,
+        mission: &Mission,
+        role: &Role,
+        slot: &crate::model::Slot,
+        app_data_dir: &Path,
+        events_log_path: PathBuf,
+        pool: Arc<DbPool>,
+        crew_addendum: Option<&str>,
+        mission_goal: Option<&str>,
+        initial_size: Option<(u16, u16)>,
+        size_source: &'static str,
+    ) -> Result<PendingMissionSpawn> {
+        let prepared = self.prepare_mission_session(
+            mission,
+            role,
+            slot,
+            crew_addendum,
+            mission_goal,
+            app_data_dir,
+            events_log_path,
+            pool,
+            initial_size,
+            size_source,
+            None,
+            None,
+        )?;
+        self.register_prepared_mission_session(prepared)
     }
 
     /// Async/blocking part of a mission-slot spawn: takes the gate,
@@ -252,10 +291,12 @@ impl SessionManager {
             mut size_source,
             plan,
             first_turn_delivered_via_argv,
+            queue_first_turn_via_pty,
             first_turn,
             resolved_cwd,
             row_started_at,
             capture_prompt_marker,
+            prompt_artifact,
             app_data_dir,
             pool,
         } = pending;
@@ -272,7 +313,6 @@ impl SessionManager {
                 session_id,
                 slot_handle,
             );
-            crate::session::system_prompt::remove(&app_data_dir, &session_id);
             return Ok(CompleteSpawnOutcome::Cancelled);
         }
 
@@ -296,7 +336,6 @@ impl SessionManager {
                 session_id,
                 slot_handle,
             );
-            crate::session::system_prompt::remove(&app_data_dir, &session_id);
             return Ok(CompleteSpawnOutcome::Cancelled);
         }
 
@@ -323,7 +362,7 @@ impl SessionManager {
         }
         let initial_size = spec.initial_size;
         let initial_cell_size = spec.initial_cell_size;
-        if let Err(error) = self.seed_runtime_project_trust(
+        self.seed_runtime_project_trust(
             &session_id,
             &role.runtime,
             spec.cwd.as_deref(),
@@ -331,10 +370,7 @@ impl SessionManager {
             crate::runtimes::claude_code::spawned_config_dir(&spec.env),
             None,
             &spec.env,
-        ) {
-            crate::session::system_prompt::remove(&app_data_dir, &session_id);
-            return Err(error);
-        }
+        )?;
         let capture_root =
             match crate::runtimes::for_key(&role.runtime).key_capture_for_spawn(&spec) {
                 crate::runtimes::KeyCapture::RolloutScan { sessions_root } => sessions_root,
@@ -347,7 +383,6 @@ impl SessionManager {
         let (rt_session, output) = match self.spawn_runtime(spec) {
             Ok(spawned) => spawned,
             Err(error) => {
-                crate::session::system_prompt::remove(&app_data_dir, &session_id);
                 return Err(Error::msg(format!("spawn {}: {error}", role.command)));
             }
         };
@@ -375,7 +410,6 @@ impl SessionManager {
                     "failed to stop just-spawned PTY for cancelled session {session_id}: {e}"
                 );
             }
-            crate::session::system_prompt::remove(&app_data_dir, &session_id);
             return Ok(CompleteSpawnOutcome::Cancelled);
         }
 
@@ -458,6 +492,9 @@ impl SessionManager {
                 rollout_capture: rollout_capture.clone(),
                 forwarder: None,
                 input: Default::default(),
+                prompt_file: prompt_artifact
+                    .as_ref()
+                    .map(|artifact| artifact.path().to_path_buf()),
                 stop,
             },
             spawn_emit_ctx.clone(),
@@ -476,13 +513,15 @@ impl SessionManager {
             events.as_ref(),
         );
 
+        #[cfg(not(windows))]
+        let _ = queue_first_turn_via_pty;
         #[cfg(windows)]
-        self.queue_windows_batch_first_turn(
+        self.queue_windows_first_turn(
             &session_id,
             &role,
             &plan,
             first_turn.as_deref(),
-            first_turn_delivered_via_argv,
+            queue_first_turn_via_pty,
             first_turn_deadline,
         );
 
@@ -498,7 +537,7 @@ impl SessionManager {
             None,
             true,
             spawn_emit_ctx,
-            app_data_dir.clone(),
+            prompt_artifact,
         );
         self.install_forwarder(&session_id, forwarder);
 
@@ -552,12 +591,9 @@ impl SessionManager {
         events_log_path: PathBuf,
         pool: Arc<DbPool>,
         events: Arc<dyn SessionEvents>,
-        first_turn: Option<String>,
+        mission_goal: Option<String>,
     ) -> Result<SpawnedSession> {
-        let (system_prompt, first_turn) = crate::runtimes::for_key(&role.runtime)
-            .prompt_channels()
-            .split(router::prompt::SessionPromptKind::Member, first_turn);
-        self.spawn_with_prompt_channels(
+        self.spawn_mission_member(
             mission,
             role,
             slot,
@@ -565,13 +601,13 @@ impl SessionManager {
             events_log_path,
             pool,
             events,
-            system_prompt,
-            first_turn,
+            None,
+            mission_goal.as_deref(),
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn spawn_with_prompt_channels(
+    pub(crate) fn spawn_mission_member(
         self: &Arc<Self>,
         mission: &Mission,
         role: &Role,
@@ -580,8 +616,8 @@ impl SessionManager {
         events_log_path: PathBuf,
         pool: Arc<DbPool>,
         events: Arc<dyn SessionEvents>,
-        system_prompt: Option<String>,
-        first_turn: Option<String>,
+        crew_addendum: Option<&str>,
+        mission_goal: Option<&str>,
     ) -> Result<SpawnedSession> {
         let pending = self.register_mission_session(
             mission,
@@ -590,8 +626,8 @@ impl SessionManager {
             app_data_dir,
             events_log_path,
             Arc::clone(&pool),
-            system_prompt,
-            first_turn,
+            crew_addendum,
+            mission_goal,
             None,
             "DEFAULT_PTY_SIZE",
         )?;

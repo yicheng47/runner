@@ -107,7 +107,8 @@ fn antigravity_settings_inject_title_hook_across_launches_and_respect_role_setti
             effort: None,
             codex_speed: None,
             codex_tui_workspace: false,
-            system_prompt: None,
+            system_prompt_body: None,
+            system_prompt_path: None,
             first_turn,
         });
         let settings_str = args
@@ -196,7 +197,8 @@ fn antigravity_settings_inject_title_hook_across_launches_and_respect_role_setti
             effort: None,
             codex_speed: None,
             codex_tui_workspace: false,
-            system_prompt: None,
+            system_prompt_body: None,
+            system_prompt_path: None,
             first_turn: Some("first turn"),
         });
         assert!(

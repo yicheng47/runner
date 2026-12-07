@@ -383,15 +383,8 @@ fn spawn_goldens() {
             let fake = fake_runtime();
             let mgr = mgr_with_fake(None, Arc::clone(&fake));
             let (snapshot, effects) = with_conversation_home(root, || {
-                let (system_prompt, first_turn) =
-                    crate::runtimes::for_key(key).prompt_channels().member(
-                        Some("GOLDEN_PERSONA"),
-                        Some("TEAM"),
-                        Some("Golden goal"),
-                        false,
-                    );
                 let spawned = mgr
-                    .spawn_with_prompt_channels(
+                    .spawn_mission_member(
                         &mission,
                         &configured,
                         &slot,
@@ -399,8 +392,8 @@ fn spawn_goldens() {
                         root.join("events.ndjson"),
                         Arc::clone(&pool),
                         capture(),
-                        system_prompt,
-                        first_turn,
+                        Some("TEAM"),
+                        Some("Golden goal"),
                     )
                     .unwrap();
                 let mut normalizer = Normalizer::default();
@@ -421,72 +414,93 @@ fn spawn_goldens() {
 fn fork_goldens() {
     let mut rows = Vec::new();
     let mut effects_rows = Vec::new();
-    for key in ["claude-code", "codex", "pi"] {
-        let data = tempfile::tempdir().unwrap();
-        let root = data.path();
-        let pool = pool_with_schema();
-        let mut configured = configured_role(key, root);
-        let source_key = uuid::Uuid::new_v4().to_string();
-        let fork_key = uuid::Uuid::new_v4().to_string();
-        let materializer = if key == "codex" {
-            let fixture = super::fork::codex_fork_materializer(&source_key, &fork_key, true);
-            configured.command = fixture.1.clone();
-            configured.env.insert(
-                "CODEX_HOME".into(),
-                fixture.3.to_string_lossy().into_owned(),
-            );
-            Some(fixture)
-        } else {
-            None
-        };
-        insert_role_row(&pool.get().unwrap(), &configured);
-        let mut source =
-            crate::repo::session::SessionRowDb::new_running(ulid::Ulid::new().to_string());
-        source.role_id = Some(configured.id.clone());
-        source.cwd = configured.working_dir.clone();
-        source.status = crate::model::SessionStatus::Stopped;
-        source.agent_session_key = Some(source_key.clone());
-        source.title = Some("Golden source".into());
-        crate::test_support::insert_session_row(&pool.get().unwrap(), &source).unwrap();
-        let fake = fake_runtime();
-        let mgr = mgr_with_fake(None, Arc::clone(&fake));
-        let (snapshot, effects) = with_conversation_home(root, || {
-            let spawned = mgr
-                .spawn_fork(
-                    &source.id,
-                    Some("Golden fork".into()),
-                    None,
-                    None,
-                    root,
-                    Arc::clone(&pool),
-                    capture(),
-                )
-                .unwrap();
-            let mut normalizer = Normalizer::default();
-            let mut snapshot = normalizer.spawn(&fake, root);
-            if let Some((dir, _, capture_path, _)) = &materializer {
-                snapshot["command"] = json!("<MATERIALIZER>/codex-fork-materializer");
-                snapshot["headless"] = json!(normalizer
-                    .text(&std::fs::read_to_string(capture_path).unwrap(), root)
-                    .replace(&dir.path().to_string_lossy().to_string(), "<MATERIALIZER>"));
+    for (native_snapshot, keys) in [
+        (false, vec!["claude-code", "codex", "pi"]),
+        (true, vec!["claude-code", "codex", "pi", "grok"]),
+    ] {
+        for key in keys {
+            let data = tempfile::tempdir().unwrap();
+            let root = data.path();
+            let pool = pool_with_schema();
+            let mut configured = configured_role(key, root);
+            let source_key = uuid::Uuid::new_v4().to_string();
+            let fork_key = uuid::Uuid::new_v4().to_string();
+            let materializer = if key == "codex" {
+                let fixture = super::fork::codex_fork_materializer(&source_key, &fork_key, true);
+                configured.command = fixture.1.clone();
+                configured.env.insert(
+                    "CODEX_HOME".into(),
+                    fixture.3.to_string_lossy().into_owned(),
+                );
+                Some(fixture)
+            } else {
+                None
+            };
+            insert_role_row(&pool.get().unwrap(), &configured);
+            let mut source =
+                crate::repo::session::SessionRowDb::new_running(ulid::Ulid::new().to_string());
+            source.role_id = Some(configured.id.clone());
+            source.cwd = configured.working_dir.clone();
+            source.status = crate::model::SessionStatus::Stopped;
+            source.agent_session_key = Some(source_key.clone());
+            source.title = Some("Golden source".into());
+            if native_snapshot {
+                let mut def = crate::session::launch_definition::from_effective(&configured);
+                def.prompt_delivery = crate::model::PromptDeliverySnapshot {
+                    layout: Some(crate::model::PromptLayout::Native),
+                    member_instructions: None,
+                    codex_developer_prefix: (key == "codex").then_some(String::new()),
+                };
+                source.launch_definition = Some(def);
+                source.agent_runtime = Some(key.into());
+                source.agent_command = Some(configured.command.clone());
             }
-            let mut effects = normalizer.effects(&fake, &mgr, key, root);
-            if let Some((dir, _, _, _)) = &materializer {
-                effects["env"]["CODEX_HOME"] = json!(effects["env"]["CODEX_HOME"]
-                    .as_str()
-                    .unwrap()
-                    .replace(&dir.path().to_string_lossy().to_string(), "<MATERIALIZER>"));
-                effects["key_capture"]["sessions_root"] = json!(effects["key_capture"]
-                    ["sessions_root"]
-                    .as_str()
-                    .unwrap()
-                    .replace(&dir.path().to_string_lossy().to_string(), "<MATERIALIZER>"));
+            crate::test_support::insert_session_row(&pool.get().unwrap(), &source).unwrap();
+            let fake = fake_runtime();
+            let mgr = mgr_with_fake(None, Arc::clone(&fake));
+            let (snapshot, effects) = with_conversation_home(root, || {
+                let spawned = mgr
+                    .spawn_fork(
+                        &source.id,
+                        Some("Golden fork".into()),
+                        None,
+                        None,
+                        root,
+                        Arc::clone(&pool),
+                        capture(),
+                    )
+                    .unwrap();
+                let mut normalizer = Normalizer::default();
+                let mut snapshot = normalizer.spawn(&fake, root);
+                if let Some((dir, _, capture_path, _)) = &materializer {
+                    snapshot["command"] = json!("<MATERIALIZER>/codex-fork-materializer");
+                    snapshot["headless"] = json!(normalizer
+                        .text(&std::fs::read_to_string(capture_path).unwrap(), root)
+                        .replace(&dir.path().to_string_lossy().to_string(), "<MATERIALIZER>"));
+                }
+                let mut effects = normalizer.effects(&fake, &mgr, key, root);
+                if let Some((dir, _, _, _)) = &materializer {
+                    effects["env"]["CODEX_HOME"] = json!(effects["env"]["CODEX_HOME"]
+                        .as_str()
+                        .unwrap()
+                        .replace(&dir.path().to_string_lossy().to_string(), "<MATERIALIZER>"));
+                    effects["key_capture"]["sessions_root"] = json!(effects["key_capture"]
+                        ["sessions_root"]
+                        .as_str()
+                        .unwrap()
+                        .replace(&dir.path().to_string_lossy().to_string(), "<MATERIALIZER>"));
+                }
+                mgr.kill(&spawned.id).unwrap();
+                (snapshot, effects)
+            });
+            if native_snapshot {
+                rows.push(json!({"runtime": key, "shape": "native", "spawn": snapshot}));
+                effects_rows.push(json!({"runtime": key, "shape": "native", "spawn": effects}));
+            } else {
+                rows.push(json!({"runtime": key, "spawn": snapshot}));
+                effects_rows.push(json!({"runtime": key, "spawn": effects}));
             }
-            mgr.kill(&spawned.id).unwrap();
-            (snapshot, effects)
-        });
-        rows.push(json!({"runtime": key, "spawn": snapshot}));
-        effects_rows.push(json!({"runtime": key, "spawn": effects}));
+        }
     }
     crate::golden::assert_golden("forks", json!(rows));
     crate::golden::assert_golden("fork-effects", json!(effects_rows));
@@ -643,7 +657,7 @@ fn catalog_speed_golden() {
                 drop(conn);
                 with_conversation_home(home.path(), || {
                     let spawned = mgr
-                        .spawn_with_prompt_channels(
+                        .spawn_mission_member(
                             &mission,
                             &configured,
                             &updated.slot,

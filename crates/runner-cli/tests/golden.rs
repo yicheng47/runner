@@ -180,6 +180,7 @@ impl Fixture {
             effort: Some("high".into()),
             codex_speed: Some(runner_daemon::model::CodexSpeed::Fast),
             system_prompt: Some("Fixture prompt".into()),
+            prompt_delivery: Default::default(),
         };
         for id in [SESSION, "session-mission"] {
             runner_daemon::repo::session::set_launch(&conn, id, "codex", &definition).unwrap();

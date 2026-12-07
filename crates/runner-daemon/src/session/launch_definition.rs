@@ -16,6 +16,7 @@ pub(crate) fn from_effective(role: &Role) -> LaunchDefinition {
         effort: role.effort.clone(),
         codex_speed: role.codex_speed,
         system_prompt: role.system_prompt.clone(),
+        prompt_delivery: Default::default(),
     }
 }
 

@@ -14,7 +14,9 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_rusqlite::{from_row, to_params_named};
 
-use crate::model::{CodexSpeed, LaunchDefinition, Session, SessionStatus, Timestamp};
+use crate::model::{
+    CodexSpeed, LaunchDefinition, PromptDeliverySnapshot, Session, SessionStatus, Timestamp,
+};
 
 use super::{de_err, insert_sql, qualified_select_list, select_list, ser_err};
 
@@ -30,6 +32,8 @@ struct LaunchDefinitionRow {
     effort: Option<String>,
     runtime_options: serde_json::Value,
     system_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "PromptDeliverySnapshot::is_empty")]
+    prompt_delivery: PromptDeliverySnapshot,
 }
 
 impl From<&LaunchDefinition> for LaunchDefinitionRow {
@@ -46,6 +50,7 @@ impl From<&LaunchDefinition> for LaunchDefinitionRow {
                 .map(|json| serde_json::from_str(&json).expect("runtime options serialize"))
                 .unwrap_or_else(|| serde_json::json!({})),
             system_prompt: definition.system_prompt.clone(),
+            prompt_delivery: definition.prompt_delivery.clone(),
         }
     }
 }
@@ -77,6 +82,7 @@ impl TryFrom<LaunchDefinitionRow> for LaunchDefinition {
             effort: row.effort,
             codex_speed,
             system_prompt: row.system_prompt,
+            prompt_delivery: row.prompt_delivery,
         })
     }
 }
@@ -1228,6 +1234,40 @@ pub fn capture_cwd(
     )
 }
 
+pub fn session_awaiting_capture(
+    conn: &Connection,
+    session_id: &str,
+    expected_started_at: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM sessions
+             WHERE id = ?1
+               AND started_at = ?2
+               AND status = 'running'
+               AND agent_session_key IS NULL
+        )",
+        rusqlite::params![session_id, expected_started_at],
+        |row| row.get(0),
+    )
+}
+
+pub fn agent_session_key_owned_by_other(
+    conn: &Connection,
+    session_id: &str,
+    agent_session_key: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM sessions
+             WHERE agent_session_key = ?1
+               AND id <> ?2
+        )",
+        rusqlite::params![agent_session_key, session_id],
+        |row| row.get(0),
+    )
+}
+
 pub fn count_capture_siblings(
     conn: &Connection,
     session_id: &str,
@@ -1361,6 +1401,7 @@ mod tests {
                 effort: Some("max".into()),
                 codex_speed: Some(CodexSpeed::Fast),
                 system_prompt: Some("Persona".into()),
+                prompt_delivery: PromptDeliverySnapshot::default(),
             }),
             last_cols: Some(132),
             last_rows: Some(41),
@@ -2157,6 +2198,7 @@ mod launch_definition_tests {
             effort: None,
             codex_speed: None,
             system_prompt: None,
+            prompt_delivery: PromptDeliverySnapshot::default(),
             claude_account: Some(runner_core::protocol::ClaudeSessionAccount {
                 account_id: Some("work".into()),
                 folder: work.clone(),
@@ -2239,6 +2281,7 @@ mod launch_definition_tests {
             effort: None,
             codex_speed: None,
             system_prompt: None,
+            prompt_delivery: PromptDeliverySnapshot::default(),
         };
         set_launch(&conn, &row.id, "codex", &definition).unwrap();
         let stored = get_row(&conn, &row.id).unwrap().unwrap();

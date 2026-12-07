@@ -12,6 +12,13 @@ use std::path::Path;
 #[cfg(any(windows, test))]
 pub(crate) const WINDOWS_CREATE_PROCESS_ARGV_SAFE_LIMIT: usize = 30_000;
 
+/// Maximum expanded command-line length accepted by `cmd.exe` on Windows.
+#[cfg(any(windows, test))]
+pub(crate) const WINDOWS_CMD_BATCH_LINE_SAFE_LIMIT: usize = 8_191;
+
+#[cfg(any(windows, test))]
+const WINDOWS_BATCH_ENV_PREFIX: &str = "set \"RUNNER_BATCH_COMMAND_LINE=\" & ";
+
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WindowsNodeShim {
@@ -270,30 +277,79 @@ pub(crate) fn resolve_windows_node_shim(
     Some(shim)
 }
 
-#[cfg(windows)]
-pub(crate) fn unwrap_windows_node_shim(
-    spec: &crate::session::runtime::SpawnSpec,
-) -> Option<WindowsNodeShim> {
-    let path_env = is_windows_batch(&spec.command).then(|| {
-        compose_path(
-            spec.shim_dir.as_deref(),
-            spec.bundled_bin_dir.as_deref(),
-            spec.shell_path.as_deref(),
-            runner_core::app_paths::home_dir().as_deref(),
-            std::env::var("PATH").ok().as_deref(),
-        )
-    })?;
-    resolve_windows_node_shim(&spec.command, spec.cwd.as_deref(), &path_env)
-}
-
-#[cfg(windows)]
-pub(super) fn is_windows_batch(command: &str) -> bool {
+#[cfg(any(windows, test))]
+pub(crate) fn is_windows_batch(command: &str) -> bool {
     Path::new(command)
         .extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {
             extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
         })
+}
+
+/// Check whether `(program, args)` fits Windows's command-line budget for either
+/// a native executable / unwrapped node shim (`<= 30,000` UTF-16 code units) or
+/// a surviving `.cmd`/`.bat` wrapper (`<= 8,191` UTF-16 code units after
+/// `RUNNER_BATCH_COMMAND_LINE` expansion, with no NUL/CR/LF).
+#[cfg(any(windows, test))]
+pub(crate) fn windows_command_fits(
+    program: &str,
+    args: &[String],
+    batch: bool,
+) -> std::result::Result<(), String> {
+    if program.contains('\0') || args.iter().any(|arg| arg.contains('\0')) {
+        return Err("Windows command line cannot contain NUL characters".into());
+    }
+    if batch {
+        let line = windows_batch_command_line(program, args.iter().map(String::as_str))
+            .map_err(|error| error.to_string())?;
+        let expanded_len =
+            WINDOWS_BATCH_ENV_PREFIX.encode_utf16().count() + line.encode_utf16().count();
+        if expanded_len > WINDOWS_CMD_BATCH_LINE_SAFE_LIMIT {
+            return Err(format!(
+                "Windows batch command line ({expanded_len} UTF-16 units) exceeds the {WINDOWS_CMD_BATCH_LINE_SAFE_LIMIT}-unit cmd.exe limit"
+            ));
+        }
+        return Ok(());
+    }
+    let len = windows_command_line_utf16_len(program, args.iter().map(String::as_str));
+    if len > WINDOWS_CREATE_PROCESS_ARGV_SAFE_LIMIT {
+        return Err(format!(
+            "Windows command line ({len} UTF-16 units) exceeds the {WINDOWS_CREATE_PROCESS_ARGV_SAFE_LIMIT}-unit safe limit"
+        ));
+    }
+    Ok(())
+}
+
+/// Check whether `OPENCODE_CONFIG_CONTENT` (case-folded on Windows, including any
+/// inherited value) fits a surviving Windows `.cmd`/`.bat` wrapper environment.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_batch_opencode_env_fits(
+    env: &BTreeMap<String, String>,
+    inherited_opencode_config: Option<&str>,
+) -> std::result::Result<(), String> {
+    let value = env
+        .iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case("OPENCODE_CONFIG_CONTENT"))
+        .map(|(_, v)| v.as_str())
+        .or(inherited_opencode_config);
+    let Some(value) = value else {
+        return Ok(());
+    };
+    if value.contains(['\0', '\r', '\n']) {
+        return Err(
+            "OPENCODE_CONFIG_CONTENT cannot contain NUL, CR, or LF for a Windows batch wrapper"
+                .into(),
+        );
+    }
+    let len = value.encode_utf16().count();
+    if len > WINDOWS_CMD_BATCH_LINE_SAFE_LIMIT {
+        return Err(format!(
+            "OPENCODE_CONFIG_CONTENT ({len} UTF-16 units) exceeds the {WINDOWS_CMD_BATCH_LINE_SAFE_LIMIT}-unit Windows batch limit"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -310,6 +366,13 @@ pub(super) fn adapt_windows_batch_command(
         .map(|arg| arg.to_string_lossy())
         .collect::<Vec<_>>();
     let line = windows_batch_command_line(&program, args.iter().map(|arg| arg.as_ref()))?;
+    let expanded = format!("{WINDOWS_BATCH_ENV_PREFIX}{line}");
+    let expanded_len = expanded.encode_utf16().count();
+    if expanded_len > WINDOWS_CMD_BATCH_LINE_SAFE_LIMIT {
+        return Err(crate::error::Error::msg(format!(
+            "Windows batch command line ({expanded_len} UTF-16 units) exceeds the {WINDOWS_CMD_BATCH_LINE_SAFE_LIMIT}-unit cmd.exe limit"
+        )));
+    }
     let interpreter = command
         .get_env("ComSpec")
         .unwrap_or(std::ffi::OsStr::new("cmd.exe"))
@@ -317,10 +380,7 @@ pub(super) fn adapt_windows_batch_command(
     // The space/quote-free variable reference bypasses portable-pty's C argv quoting. The Windows
     // probe proved substitution preserves literal % and needs no outer quote pair; argument quotes
     // and backslashes follow Rust 1.97.1 append_bat_arg. Multiline first turns wait for TUI readiness before post-spawn paste.
-    command.env(
-        "RUNNER_BATCH_COMMAND_LINE",
-        format!("set \"RUNNER_BATCH_COMMAND_LINE=\" & {line}"),
-    );
+    command.env("RUNNER_BATCH_COMMAND_LINE", expanded);
     *command.get_argv_mut() = vec![
         interpreter,
         "/e:ON".into(),
@@ -332,8 +392,8 @@ pub(super) fn adapt_windows_batch_command(
     Ok(())
 }
 
-#[cfg(windows)]
-fn windows_batch_command_line<'a>(
+#[cfg(any(windows, test))]
+pub(crate) fn windows_batch_command_line<'a>(
     program: &str,
     args: impl IntoIterator<Item = &'a str>,
 ) -> crate::error::Result<String> {
@@ -533,6 +593,18 @@ pub const RESERVED_ENV_NAMES: &[&str] = &["PATH"];
 /// env map. See `RESERVED_ENV_NAMES`.
 pub fn is_reserved_env_name(s: &str) -> bool {
     RESERVED_ENV_NAMES.contains(&s)
+}
+
+/// True if `s` is a reserved launcher env name under platform case rules
+/// (exact match on Unix; ASCII case-insensitive when `fold_case` is true on Windows).
+pub fn is_reserved_env_name_with_fold(s: &str, fold_case: bool) -> bool {
+    if fold_case {
+        RESERVED_ENV_NAMES
+            .iter()
+            .any(|reserved| reserved.eq_ignore_ascii_case(s))
+    } else {
+        is_reserved_env_name(s)
+    }
 }
 
 /// True if `s` is a POSIX shell identifier suitable for `export
@@ -947,6 +1019,13 @@ mod tests {
         assert!(!is_reserved_env_name("path"));
         assert!(!is_reserved_env_name("FOO"));
         assert!(!is_reserved_env_name(""));
+        assert!(is_reserved_env_name_with_fold("PATH", false));
+        assert!(!is_reserved_env_name_with_fold("Path", false));
+        assert!(!is_reserved_env_name_with_fold("path", false));
+        assert!(is_reserved_env_name_with_fold("PATH", true));
+        assert!(is_reserved_env_name_with_fold("Path", true));
+        assert!(is_reserved_env_name_with_fold("path", true));
+        assert!(!is_reserved_env_name_with_fold("FOO", true));
     }
 
     #[test]

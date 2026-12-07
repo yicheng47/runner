@@ -97,19 +97,45 @@ impl SessionManager {
         adapter: &dyn crate::runtimes::RuntimeAdapter,
         role_env: &HashMap<String, String>,
     ) -> HashMap<String, String> {
-        if !adapter.probe_uses_shell_env() {
-            return role_env.clone();
-        }
-        let mut env: HashMap<String, String> = self
+        let shell_vars = self
             .shell_env
             .read()
             .expect("runtime shell environment lock poisoned")
             .vars
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        env.extend(role_env.clone());
-        env
+            .clone();
+        Self::probe_env_with_fold(&shell_vars, adapter, role_env, cfg!(windows))
+    }
+
+    pub(crate) fn probe_env_with_fold(
+        shell_vars: &BTreeMap<String, String>,
+        adapter: &dyn crate::runtimes::RuntimeAdapter,
+        role_env: &HashMap<String, String>,
+        fold_case: bool,
+    ) -> HashMap<String, String> {
+        if !adapter.probe_uses_shell_env() {
+            return role_env.clone();
+        }
+        let mut merged = shell_vars.clone();
+        if fold_case {
+            crate::runtimes::opencode::config::normalize_opencode_config_env(&mut merged, true);
+            crate::runtimes::codex::normalize_codex_home_env(&mut merged, true);
+        }
+        let mut role_entries: Vec<(&String, &String)> = role_env.iter().collect();
+        role_entries.sort_by_key(|(a, _)| *a);
+        for (k, v) in role_entries {
+            if fold_case && k.eq_ignore_ascii_case("OPENCODE_CONFIG_CONTENT") {
+                merged.retain(|existing, _| {
+                    !existing.eq_ignore_ascii_case("OPENCODE_CONFIG_CONTENT")
+                });
+                merged.insert("OPENCODE_CONFIG_CONTENT".into(), v.clone());
+            } else if fold_case && k.eq_ignore_ascii_case("CODEX_HOME") {
+                merged.retain(|existing, _| !existing.eq_ignore_ascii_case("CODEX_HOME"));
+                merged.insert("CODEX_HOME".into(), v.clone());
+            } else {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        merged.into_iter().collect()
     }
 
     /// Forwarder thread shared by `spawn`, `spawn_direct`, and `resume`.
@@ -140,7 +166,7 @@ impl SessionManager {
         resume_check: Option<ConversationCheck>,
         emit_activity: bool,
         emit_ctx: Option<ForwarderEmitCtx>,
-        app_data_dir: PathBuf,
+        prompt_artifact: Option<super::super::system_prompt::PromptArtifact>,
     ) -> thread::JoinHandle<()> {
         let manager_t: Arc<SessionManager> = Arc::clone(self);
         let started_at = std::time::Instant::now();
@@ -400,7 +426,7 @@ impl SessionManager {
             let _ = manager_t.runtime.stop(&rt_session);
 
             let was_killed = manager_t.take_killed(&session_id);
-            crate::session::system_prompt::remove(&app_data_dir, &session_id);
+            drop(prompt_artifact);
             let elapsed = started_at.elapsed();
             let early_resume_exit =
                 resume_check.is_some() && !success && !was_killed && elapsed < EARLY_RESUME_EXIT;

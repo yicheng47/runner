@@ -157,6 +157,7 @@ fn boot_inner(
     }
     session::pty_runtime::cleanup_orphan_processes_on_startup(&pool)
         .context("clean up orphan PTY processes")?;
+    core.sessions.clear_orphan_prompt_files(&core.app_data_dir);
     {
         let mut conn = pool.get().context("get shell cleanup connection")?;
         ops::session::retire_chat_drawers(&mut conn).context("retire chat drawers")?;

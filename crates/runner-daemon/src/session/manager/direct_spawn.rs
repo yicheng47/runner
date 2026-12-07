@@ -162,24 +162,6 @@ impl SessionManager {
             manager: Arc::downgrade(self),
             session_id: session_id.clone(),
         };
-        let (system_prompt, persona_first_turn) = crate::runtimes::for_key(&role.runtime)
-            .prompt_channels()
-            .split(router::prompt::SessionPromptKind::Direct, first_turn);
-        let initial_prompt = initial_prompt
-            .map(|prompt| prompt.trim().to_string())
-            .filter(|prompt| !prompt.is_empty());
-        let first_turn = match (persona_first_turn, initial_prompt) {
-            (Some(persona), Some(initial)) => Some(format!("{persona}\n\n{initial}")),
-            (Some(persona), None) => Some(persona),
-            (None, Some(initial)) => Some(initial),
-            (None, None) => None,
-        };
-        let system_prompt_path = system_prompt
-            .as_deref()
-            .map(|body| crate::session::system_prompt::write(app_data_dir, &session_id, body))
-            .transpose()?;
-        let (first_turn, capture_prompt_marker) =
-            Self::capture_prompt_marker(&role.runtime, &session_id, first_turn);
         let started_at_dt = Utc::now();
         let started_at = started_at_dt.to_rfc3339();
 
@@ -193,19 +175,30 @@ impl SessionManager {
             initial_size,
             direct_env,
         );
-        let first_turn_delivered_via_argv = self.apply_runtime_args(
+        let prompt_request = prompt_delivery::PromptDeliveryRequest::DirectFresh {
+            handle: (!runtime_direct).then_some(role.handle.as_str()),
+            role_instructions: first_turn.as_deref(),
+            initial_prompt: initial_prompt.as_deref(),
+        };
+        let prepared_prompt = self.prepare_prompt_and_runtime_args(
             &mut spec,
             &role,
             &plan,
+            &prompt_request,
             app_data_dir,
-            system_prompt_path.as_deref(),
-            first_turn.as_deref(),
             None,
+            &session_id,
             Some(&pool),
-        );
-        if let Some(accounts) = crate::runtimes::for_key(&role.runtime).accounts() {
-            accounts.apply_spawn_spec(&pool, &launch_definition, &role, &mut spec)?;
-        }
+            Some(&launch_definition),
+            None,
+            None,
+        )?;
+        launch_definition.prompt_delivery = prepared_prompt.snapshot;
+        let prompt_artifact = prepared_prompt.prompt_artifact;
+        let first_turn = prepared_prompt.first_turn;
+        let capture_prompt_marker = prepared_prompt.capture_prompt_marker;
+        let first_turn_delivered_via_argv = prepared_prompt.first_turn_delivered_via_argv;
+        let queue_first_turn_via_pty = prepared_prompt.queue_first_turn_via_pty;
 
         // Insert the row first so a fast-failing spawn doesn't leave
         // a half-row. Every chat carries its spawned engine on the row
@@ -213,7 +206,7 @@ impl SessionManager {
         // role template to rebuild from, and role-backed chats keep
         // their identity and resume engine even if the role template's
         // runtime is edited later.
-        let insert_result = self.report_key(
+        self.report_key(
             &session_id,
             PersistKey {
                 key: plan.assigned_key.clone(),
@@ -236,11 +229,7 @@ impl SessionManager {
                 crate::repo::session::insert(&conn, &row)?;
                 Ok(true)
             },
-        );
-        if let Err(error) = insert_result {
-            crate::session::system_prompt::remove(app_data_dir, &session_id);
-            return Err(error);
-        }
+        )?;
         after_row_insert();
 
         // Same gate as the mission spawn path — direct chats are
@@ -254,7 +243,6 @@ impl SessionManager {
         // session row is gone; spawning a PTY now would attach to
         // nothing.
         if !Self::session_row_exists(&pool, &session_id) {
-            crate::session::system_prompt::remove(app_data_dir, &session_id);
             return Err(Error::msg(format!(
                 "direct-chat session {session_id} row vanished before spawn — role deleted?"
             )));
@@ -275,7 +263,6 @@ impl SessionManager {
             Ok(trusted) => trusted,
             Err(error) => {
                 let _ = delete_session_row(&pool, &session_id);
-                crate::session::system_prompt::remove(app_data_dir, &session_id);
                 return Err(error);
             }
         };
@@ -286,6 +273,7 @@ impl SessionManager {
             };
         let spawning = self.shutdown.read().unwrap();
         if *spawning {
+            let _ = delete_session_row(&pool, &session_id);
             return Err(Error::msg("runnerd is stopping"));
         }
         let status_hooks_enabled = crate::runtimes::status_hooks_enabled(&spec.env);
@@ -294,7 +282,6 @@ impl SessionManager {
             Ok(p) => p,
             Err(e) => {
                 let _ = delete_session_row(&pool, &session_id);
-                crate::session::system_prompt::remove(app_data_dir, &session_id);
                 return Err(Error::msg(format!("spawn {}: {e}", role.command)));
             }
         };
@@ -310,7 +297,6 @@ impl SessionManager {
                      {session_id}: {e}"
                 );
             }
-            crate::session::system_prompt::remove(app_data_dir, &session_id);
             return Err(Error::msg(format!(
                 "direct-chat session {session_id} row vanished mid-spawn — role deleted?"
             )));
@@ -383,6 +369,9 @@ impl SessionManager {
                 rollout_capture: rollout_capture.clone(),
                 forwarder: None,
                 input: Default::default(),
+                prompt_file: prompt_artifact
+                    .as_ref()
+                    .map(|artifact| artifact.path().to_path_buf()),
                 stop: output.stop_flag(),
             },
             None,
@@ -402,12 +391,12 @@ impl SessionManager {
         );
 
         #[cfg(windows)]
-        self.queue_windows_batch_first_turn(
+        self.queue_windows_first_turn(
             &session_id,
             &role,
             &plan,
             first_turn.as_deref(),
-            first_turn_delivered_via_argv,
+            queue_first_turn_via_pty,
             first_turn_deadline,
         );
 
@@ -423,7 +412,7 @@ impl SessionManager {
             None,
             emit_activity,
             None, // direct chats are off-bus — no log to append session_status to
-            app_data_dir.to_path_buf(),
+            prompt_artifact,
         );
         self.install_forwarder(&session_id, forwarder);
 
@@ -438,10 +427,8 @@ impl SessionManager {
             .is_some_and(|runtime| !runtime.is_shell())
             && !plan.resuming
             && first_turn.is_some()
-            && !first_turn_delivered_via_argv;
-        #[cfg(windows)]
-        let missing_first_turn =
-            missing_first_turn && !crate::session::launch::is_windows_batch(&role.command);
+            && !first_turn_delivered_via_argv
+            && !queue_first_turn_via_pty;
         if missing_first_turn {
             log::warn!(
                 "first-turn argv not delivered for direct chat {session_id} (runtime {}); skipping post-spawn injection",

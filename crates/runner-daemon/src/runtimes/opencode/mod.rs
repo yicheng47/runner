@@ -4,7 +4,7 @@ use runner_core::protocol::runtime_metadata::opencode::{PERMISSIONS, SKILL_DIRS}
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-mod config;
+pub(crate) mod config;
 pub(crate) mod mcp;
 mod models;
 pub(crate) mod status;
@@ -135,7 +135,7 @@ impl RuntimeAdapter for OpenCode {
     }
     fn prompt_channels(&self) -> PromptChannels {
         PromptChannels {
-            system_prompt: false,
+            transport: SystemPromptTransport::OpenCodeConfigFile,
             resend_persona_on_fresh: true,
         }
     }
@@ -158,32 +158,7 @@ impl RuntimeAdapter for OpenCode {
         args
     }
     fn launch_context_env(&self, ctx: &LaunchContext<'_>) -> BTreeMap<String, String> {
-        let mut env = BTreeMap::new();
-        let inherited = config::effective_env(ctx.env);
-        let raw = inherited
-            .get("OPENCODE_CONFIG_CONTENT")
-            .map(String::as_str)
-            .unwrap_or("{}");
-        // Leave malformed native configuration intact so OpenCode reports it.
-        if let Ok(mut document) = config::parse(raw) {
-            if let Some(object) = document.as_object_mut() {
-                object.insert("update".into(), json!("disable"));
-                if !ctx.resuming {
-                    if let Some(model) = trim_some(ctx.model) {
-                        object.insert("model".into(), json!(model));
-                        if let Some(variant) = trim_some(ctx.effort) {
-                            if let Err(error) =
-                                status::model_config(object, ctx.app_data_dir, model, variant)
-                            {
-                                log::warn!("configure OpenCode model variant: {error}");
-                            }
-                        }
-                    }
-                }
-                env.insert("OPENCODE_CONFIG_CONTENT".into(), document.to_string());
-            }
-        }
-        env
+        launch_context_env_with_fold(ctx, cfg!(windows))
     }
     fn conversation_exists(&self, key: &str, ctx: &ProbeContext<'_>) -> Option<bool> {
         config::conversation_exists(key, ctx)
@@ -219,6 +194,57 @@ impl RuntimeAdapter for OpenCode {
         config::global_config_path(home, env)
     }
 }
+pub(crate) fn launch_context_env_with_fold(
+    ctx: &LaunchContext<'_>,
+    fold_case: bool,
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    let inherited = config::effective_env_with_fold(ctx.env, fold_case);
+    let raw = inherited
+        .get("OPENCODE_CONFIG_CONTENT")
+        .map(String::as_str)
+        .unwrap_or("{}");
+    // Leave malformed native configuration intact so OpenCode reports it.
+    if let Ok(mut document) = config::parse(raw) {
+        if let Some(object) = document.as_object_mut() {
+            if let Some(path) = ctx
+                .system_prompt_path
+                .filter(|path| !path.trim().is_empty())
+            {
+                match object.get_mut("instructions") {
+                    Some(Value::Array(items)) if items.iter().all(Value::is_string) => {
+                        if !items.iter().any(|item| item.as_str() == Some(path)) {
+                            items.push(json!(path));
+                        }
+                    }
+                    Some(_) => {
+                        // Wrong-type `instructions` stays intact for OpenCode's diagnostic.
+                        return env;
+                    }
+                    None => {
+                        object.insert("instructions".into(), json!([path]));
+                    }
+                }
+            }
+            object.insert("update".into(), json!("disable"));
+            if !ctx.resuming {
+                if let Some(model) = trim_some(ctx.model) {
+                    object.insert("model".into(), json!(model));
+                    if let Some(variant) = trim_some(ctx.effort) {
+                        if let Err(error) =
+                            status::model_config(object, ctx.app_data_dir, model, variant)
+                        {
+                            log::warn!("configure OpenCode model variant: {error}");
+                        }
+                    }
+                }
+            }
+            env.insert("OPENCODE_CONFIG_CONTENT".into(), document.to_string());
+        }
+    }
+    env
+}
+
 pub(super) fn valid_key(key: &str) -> bool {
     key.starts_with("ses_")
         && key.len() > 4

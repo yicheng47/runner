@@ -187,42 +187,32 @@ fn add_checked(
         },
         role,
     };
-    let adapter = crate::runtimes::for_key(
-        member
-            .slot
-            .runtime_override
-            .as_deref()
-            .unwrap_or(&member.role.runtime),
-    );
-    let (system_prompt, first_turn) =
-        crate::router::prompt::member_prompt_channels(adapter, &member, &loaded.file, &log, false);
-    if let Some(body) = &first_turn {
-        super::ensure_first_turn_fits(&handle, body).map_err(|error| {
-            Error::role_rejected(RoleRejection::FirstTurnTooLarge, error.to_string())
-        })?;
-    }
+    let mission_goal = crate::router::prompt::latest_mission_goal(&log);
     crate::ops::session::restore_missing_worktree_for_cwd(
         state,
         mission.cwd.as_deref(),
         mission.project_id.as_deref(),
+    )?;
+    let prepared = state.sessions.prepare_mission_session(
+        mission,
+        &member.role,
+        &member.slot,
+        loaded.file.crew_addendum.as_deref(),
+        mission_goal.as_deref(),
+        &state.app_data_dir,
+        log.path().to_path_buf(),
+        state.db.clone(),
+        grid_hint.or_else(|| *state.mission_grid_hint.lock().unwrap()),
+        "mission-add-role",
+        None,
+        None,
     )?;
     crate::daemon::block_on(super::ensure_mission_router_mounted(state, &mission.id))?;
     let router = state
         .routers
         .get(&mission.id)
         .ok_or_else(|| Error::msg("mission router is unavailable"))?;
-    let pending = state.sessions.register_mission_session(
-        mission,
-        &member.role,
-        &member.slot,
-        &state.app_data_dir,
-        log.path().to_path_buf(),
-        state.db.clone(),
-        system_prompt,
-        first_turn,
-        grid_hint.or_else(|| *state.mission_grid_hint.lock().unwrap()),
-        "mission-add-role",
-    )?;
+    let pending = state.sessions.register_prepared_mission_session(prepared)?;
     let change = MissionRoleChange {
         mission_id: mission.id.clone(),
         handle,
@@ -234,19 +224,19 @@ fn add_checked(
             "role_id": member.role.id, "lead": false, "runtime": member.slot.runtime_override.as_deref().unwrap_or(&member.role.runtime),
             "model": definition.model, "effort": definition.effort, "speed": definition.codex_speed})));
     if let Err(error) = joined {
+        drop(pending);
         repo::session::delete_many(&*state.db.get()?, std::slice::from_ref(&change.session_id))?;
-        crate::session::system_prompt::remove(&state.app_data_dir, &change.session_id);
         return Err(error.into());
     }
     let previous = loaded.file.clone();
     loaded.file.slots.push(RosterSlot::from(&member.slot));
     if let Err(error) = roster::write(&dir, &loaded.file) {
+        drop(pending);
         let leave_result = leave(&log, &change, &member.slot.id, mission.crew_id.as_deref());
         let restore_result = roster::write(&dir, &previous);
         router.remove_roster_member(&change.handle);
         let delete_result =
             repo::session::delete_many(&*state.db.get()?, std::slice::from_ref(&change.session_id));
-        crate::session::system_prompt::remove(&state.app_data_dir, &change.session_id);
         leave_result?;
         delete_result?;
         restore_result?;
@@ -287,12 +277,12 @@ fn add_checked(
         Ok(())
     })();
     if let Err(error) = notices {
+        drop(pending);
         let leave_result = leave(&log, &change, &member.slot.id, mission.crew_id.as_deref());
         let restore_result = roster::write(&dir, &previous);
         router.remove_roster_member(&change.handle);
         let delete_result =
             repo::session::delete_many(&*state.db.get()?, std::slice::from_ref(&change.session_id));
-        crate::session::system_prompt::remove(&state.app_data_dir, &change.session_id);
         leave_result?;
         delete_result?;
         restore_result?;

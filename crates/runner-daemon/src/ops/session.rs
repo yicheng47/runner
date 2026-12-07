@@ -505,6 +505,38 @@ fn ensure_archivable_session(conn: &rusqlite::Connection, session_id: &str) -> R
 /// chat page (RoleChat's SessionEnded overlay) would archive the
 /// row but leave the sidebar stale until something else triggered a
 /// refresh.
+#[cfg(test)]
+type ArchivePostCommitHookMap =
+    std::sync::Mutex<std::collections::HashMap<String, Box<dyn FnOnce() + Send>>>;
+
+#[cfg(test)]
+fn archive_post_commit_hooks() -> &'static ArchivePostCommitHookMap {
+    static HOOKS: std::sync::OnceLock<ArchivePostCommitHookMap> = std::sync::OnceLock::new();
+    HOOKS.get_or_init(std::sync::Mutex::default)
+}
+
+#[cfg(test)]
+pub(crate) fn set_archive_post_commit_hook(
+    session_id: impl Into<String>,
+    hook: impl FnOnce() + Send + 'static,
+) {
+    archive_post_commit_hooks()
+        .lock()
+        .unwrap()
+        .insert(session_id.into(), Box::new(hook));
+}
+
+#[cfg(test)]
+fn run_archive_post_commit_hook(session_id: &str) {
+    let hook = archive_post_commit_hooks()
+        .lock()
+        .unwrap()
+        .remove(session_id);
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 pub fn session_archive(state: &AppCore, session_id: &str) -> Result<()> {
     state
         .sessions
@@ -523,6 +555,11 @@ pub fn session_archive(state: &AppCore, session_id: &str) -> Result<()> {
     tx.commit()?;
     drop(conn);
     drop(_publish_guard);
+    #[cfg(test)]
+    run_archive_post_commit_hook(session_id);
+    // Soft archive relies on each generation's `PromptArtifact` owner (already dropped
+    // when the stopped session exited) plus boot orphan recovery / permanent delete so a
+    // concurrent restore + resume cannot have its replacement prompt file unlinked.
     state.sessions.forget_session_state(session_id);
     state.session_events().archived(&SessionUpdatedEvent {
         session_id: session_id.to_owned(),
@@ -749,6 +786,7 @@ pub fn session_delete(state: &AppCore, session_id: &str) -> Result<()> {
     }
     delete_rows(&tx, &[session_id.to_owned()])?;
     tx.commit()?;
+    crate::session::system_prompt::remove_for_session(&state.app_data_dir, session_id);
     for runtime in Runtime::ALL {
         crate::runtimes::adapter(runtime).remove_capture(&state.app_data_dir, session_id);
     }

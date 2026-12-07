@@ -192,13 +192,9 @@ fn claude_canonical_windows_paths_use_ordinary_disk_and_unc_spellings() {
 }
 
 #[test]
-fn claude_code_returns_no_argv_for_system_prompt() {
-    // claude-code's --append-system-prompt is SDK-only; the
-    // interactive TUI ignores it. The argv path returns empty,
-    // and call sites fold the prompt into first-turn delivery
-    // instead.
-    let args = system_prompt_args(Runtime::ClaudeCode.key(), Some("be helpful"));
-    assert!(args.is_empty());
+fn claude_code_passes_append_system_prompt_file_argv() {
+    let args = system_prompt_args(Runtime::ClaudeCode.key(), Some("/tmp/prompt.md"));
+    assert_eq!(args, vec!["--append-system-prompt-file", "/tmp/prompt.md"]);
 }
 
 #[test]

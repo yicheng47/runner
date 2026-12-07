@@ -131,7 +131,8 @@ fn model_variant_is_configured_only_for_fresh_explicit_selection() {
         effort: Some("deep"),
         codex_speed: None,
         codex_tui_workspace: false,
-        system_prompt: None,
+        system_prompt_body: None,
+        system_prompt_path: None,
         first_turn: Some("first turn"),
     };
     let document =
@@ -668,4 +669,173 @@ cleanup();const total=attempts.length;tick();assert.equal(attempts.length,total)
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn opencode_native_instructions_env_merge_preserves_fields_windows_precedence_and_malformed_handling(
+) {
+    let root = tempfile::tempdir().unwrap();
+    let prompt_file = root.path().join("session-prompts/s1-g1.md");
+    let prompt_str = prompt_file.to_string_lossy().into_owned();
+
+    // 1. Existing JSONC with comments, trailing commas, instructions, agent, model, plugins.
+    let existing = r#"{
+        // user comment
+        "agent": "reviewer",
+        "instructions": ["/existing/a.md",],
+        "plugins": ["custom-plugin",],
+    }"#;
+    let env = BTreeMap::from([("OPENCODE_CONFIG_CONTENT".into(), existing.into())]);
+    for resuming in [false, true] {
+        let ctx = LaunchContext {
+            default_model: None,
+            env: &env,
+            cwd: None,
+            role_args: &[],
+            app_data_dir: root.path(),
+            session_id: "s1",
+            resuming,
+            mission: false,
+            model: Some("deepseek/deepseek-chat"),
+            effort: Some("high"),
+            codex_speed: None,
+            codex_tui_workspace: false,
+            system_prompt_body: Some("ROLE_BODY"),
+            system_prompt_path: Some(&prompt_str),
+            first_turn: None,
+        };
+        let merged = launch_context_env_with_fold(&ctx, false);
+        let doc = config::parse(&merged["OPENCODE_CONFIG_CONTENT"]).unwrap();
+        assert_eq!(doc["agent"], "reviewer");
+        assert_eq!(
+            doc["instructions"],
+            json!(["/existing/a.md", prompt_str]),
+            "resuming={resuming}"
+        );
+        if !resuming {
+            assert_eq!(doc["model"], "deepseek/deepseek-chat");
+            assert_eq!(doc["plugins"][0], "custom-plugin");
+            assert_eq!(doc["plugins"][1]["options"]["model"]["variant"], "high");
+        } else {
+            assert!(doc.get("model").is_none());
+            assert_eq!(doc["plugins"], json!(["custom-plugin"]));
+        }
+    }
+
+    // 2. Does not duplicate an already-present managed instruction path.
+    let dup_env = BTreeMap::from([(
+        "OPENCODE_CONFIG_CONTENT".into(),
+        json!({"instructions": [prompt_str]}).to_string(),
+    )]);
+    let dup_ctx = LaunchContext {
+        default_model: None,
+        env: &dup_env,
+        cwd: None,
+        role_args: &[],
+        app_data_dir: root.path(),
+        session_id: "s1",
+        resuming: true,
+        mission: false,
+        model: None,
+        effort: None,
+        codex_speed: None,
+        codex_tui_workspace: false,
+        system_prompt_body: Some("ROLE_BODY"),
+        system_prompt_path: Some(&prompt_str),
+        first_turn: None,
+    };
+    let merged = launch_context_env_with_fold(&dup_ctx, false);
+    let doc = config::parse(&merged["OPENCODE_CONFIG_CONTENT"]).unwrap();
+    assert_eq!(doc["instructions"], json!([prompt_str]));
+
+    // 3. Windows case-folded role-over-shell precedence produces one canonical key.
+    let shell_lower = BTreeMap::from([(
+        "opencode_config_content".into(),
+        r#"{"agent":"shell-agent","instructions":["/shell.md"]}"#.into(),
+    )]);
+    let role_upper = HashMap::from([(
+        "OPENCODE_CONFIG_CONTENT".into(),
+        r#"{"agent":"role-agent","instructions":["/role.md"]}"#.into(),
+    )]);
+    let combined = crate::session::manager::spawn_spec::agent_env_with_fold(
+        shell_lower,
+        &role_upper,
+        BTreeMap::new(),
+        "opencode",
+        true,
+    );
+    assert_eq!(
+        combined
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case("OPENCODE_CONFIG_CONTENT"))
+            .count(),
+        1
+    );
+    assert!(combined.contains_key("OPENCODE_CONFIG_CONTENT"));
+    assert_eq!(
+        config::parse(&combined["OPENCODE_CONFIG_CONTENT"]).unwrap()["agent"],
+        "role-agent"
+    );
+
+    let shell_upper = BTreeMap::from([(
+        "OPENCODE_CONFIG_CONTENT".into(),
+        r#"{"agent":"shell-agent"}"#.into(),
+    )]);
+    let role_lower = HashMap::from([(
+        "opencode_config_content".into(),
+        r#"{"agent":"role-lower-wins"}"#.into(),
+    )]);
+    let combined_rev = crate::session::manager::spawn_spec::agent_env_with_fold(
+        shell_upper,
+        &role_lower,
+        BTreeMap::new(),
+        "opencode",
+        true,
+    );
+    assert_eq!(
+        combined_rev
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case("OPENCODE_CONFIG_CONTENT"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        config::parse(&combined_rev["OPENCODE_CONFIG_CONTENT"]).unwrap()["agent"],
+        "role-lower-wins"
+    );
+
+    // 4. Malformed JSONC and wrong-type `instructions` fail validation and preserve raw env.
+    for bad in [
+        "{not valid json",
+        r#"{"instructions":"not-an-array"}"#,
+        r#"{"instructions":[123]}"#,
+        "[]",
+    ] {
+        let bad_env = BTreeMap::from([("OPENCODE_CONFIG_CONTENT".into(), bad.into())]);
+        assert!(
+            config::validate_config_env(&bad_env, false).is_err(),
+            "{bad}"
+        );
+        let bad_ctx = LaunchContext {
+            default_model: None,
+            env: &bad_env,
+            cwd: None,
+            role_args: &[],
+            app_data_dir: root.path(),
+            session_id: "s1",
+            resuming: false,
+            mission: false,
+            model: None,
+            effort: None,
+            codex_speed: None,
+            codex_tui_workspace: false,
+            system_prompt_body: Some("ROLE_BODY"),
+            system_prompt_path: Some(&prompt_str),
+            first_turn: None,
+        };
+        assert!(
+            launch_context_env_with_fold(&bad_ctx, false).is_empty(),
+            "malformed env must not overwrite raw value: {bad}"
+        );
+    }
 }

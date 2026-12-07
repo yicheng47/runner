@@ -153,13 +153,16 @@ fn validate_mission_goal(goal: &str) -> Result<()> {
 pub(crate) fn ensure_first_turn_fits(slot_handle: &str, body: &str) -> Result<()> {
     let max = crate::router::runtime::FIRST_TURN_ARGV_MAX_BYTES;
     if body.len() > max {
-        return Err(Error::msg(format!(
-            "composed first-turn prompt for slot `{slot_handle}` is {} bytes; exceeds the \
-             {} KB runtime argv ceiling. Trim this crew's role brief, mission goal, or team \
-             conventions.",
-            body.len(),
-            max / 1024,
-        )));
+        return Err(Error::role_rejected(
+            crate::error::RoleRejection::FirstTurnTooLarge,
+            format!(
+                "composed first-turn prompt for slot `{slot_handle}` is {} bytes; exceeds the \
+                 {} KB runtime argv ceiling. Trim this crew's role brief, mission goal, or team \
+                 conventions.",
+                body.len(),
+                max / 1024,
+            ),
+        ));
     }
     Ok(())
 }
@@ -797,34 +800,35 @@ pub async fn mission_start_impl_with_size(
         &out.mission.id,
     );
     let log_arc = crate::router::open_log_for_mission(&mission_dir)?;
-    let prompt_channels: Vec<_> = roster
-        .iter()
-        .map(|member| {
-            let adapter = crate::runtimes::for_key(
-                member
-                    .slot
-                    .runtime_override
-                    .as_deref()
-                    .unwrap_or(&member.role.runtime),
-            );
-            crate::router::prompt::member_prompt_channels(
-                adapter,
-                member,
-                &loaded.file,
-                &log_arc,
-                false,
-            )
-        })
-        .collect();
+    let mission_goal = crate::router::prompt::latest_mission_goal(&log_arc);
+    let crew_addendum = loaded.file.crew_addendum.as_deref();
 
-    // Enforce the composed-body argv ceiling before spawning any PTY.
-    // Per-field persist caps don't compose to this bound (see
-    // `ensure_first_turn_fits`); on overflow, roll the half-open mission
-    // back to `aborted` and surface an actionable error rather than
-    // booting an agent with an empty first turn.
-    for (member, (_, first_turn)) in roster.iter().zip(&prompt_channels) {
-        if let Some(first_turn) = first_turn {
-            if let Err(e) = ensure_first_turn_fits(&member.slot.slot_handle, first_turn) {
+    // Prepare every member up front (unified prompt delivery plan, Codex
+    // config/read deduplication, conflict fallback, Windows argv budgeting,
+    // and FIRST_TURN_ARGV_MAX_BYTES checks) before inserting any session row
+    // or spawning any PTY. Dropping `prepared` on error unlinks every
+    // generation-scoped prompt file written so far.
+    let mut codex_cache = crate::runtimes::codex::config_read::CodexConfigReadCache::default();
+    let mut warned = std::collections::HashSet::new();
+    let mut prepared_sessions = Vec::with_capacity(roster.len());
+    for member in &roster {
+        match state.sessions.prepare_mission_session(
+            &out.mission,
+            &member.role,
+            &member.slot,
+            crew_addendum,
+            mission_goal.as_deref(),
+            &state.app_data_dir,
+            events_log_path.clone(),
+            state.db.clone(),
+            initial_size,
+            size_source,
+            Some(&mut codex_cache),
+            Some(&mut warned),
+        ) {
+            Ok(prepared) => prepared_sessions.push((member.slot.slot_handle.clone(), prepared)),
+            Err(e) => {
+                drop(prepared_sessions);
                 if let Ok(conn) = state.db.get() {
                     let _ = repo::mission::abort(&conn, &out.mission.id, Utc::now());
                 }
@@ -836,64 +840,29 @@ pub async fn mission_start_impl_with_size(
     let emitter: Arc<dyn SessionEvents> = Arc::new(state.session_events());
     let mut spawned_pairs: Vec<(String, String)> = Vec::with_capacity(roster.len());
     let mut pendings: Vec<crate::session::PendingMissionSpawn> = Vec::with_capacity(roster.len());
-    // Two-phase spawn: `register_mission_session` is the synchronous
-    // part — insert the DB row, generate the session id, compose the
-    // SpawnSpec — and runs in this loop. The slow part (gate +
-    // `runtime.spawn` + reader thread) is `complete_mission_session_spawn`
-    // and is dispatched in a background task after router + bus mount,
-    // so the Start-mission RPC returns in ~milliseconds instead of
-    // ~1.5s × (claude_workers). See issue #171.
-    //
-    for (idx, member) in roster.iter().enumerate() {
-        let (system_prompt, first_turn) = prompt_channels.get(idx).cloned().unwrap_or_default();
-        let register_res = state.sessions.register_mission_session(
-            &out.mission,
-            &member.role,
-            &member.slot,
-            &state.app_data_dir,
-            events_log_path.clone(),
-            state.db.clone(),
-            system_prompt,
-            first_turn,
-            initial_size,
-            size_source,
-        );
-        match register_res {
+    // Two-phase spawn: `register_prepared_mission_session` inserts each DB row
+    // synchronously using the exact validated SpawnSpec & LaunchDefinition; the
+    // slow PTY-spawn phase (`complete_mission_session_spawn`) runs in a
+    // background task after router + bus mount. See issue #171.
+    for (slot_handle, prepared) in prepared_sessions {
+        match state.sessions.register_prepared_mission_session(prepared) {
             Ok(pending) => {
-                // Register by slot_handle (the in-mission identity)
-                // — the router routes signals/messages by slot_handle,
-                // not by template handle.
-                spawned_pairs.push((member.slot.slot_handle.clone(), pending.session_id.clone()));
+                spawned_pairs.push((slot_handle, pending.session_id.clone()));
                 pendings.push(pending);
             }
             Err(e) => {
-                // Rollback: DELETE the session rows registered so far
-                // (no PTYs spawned yet — register is row-insert-only),
-                // mark the mission aborted, surface the original
-                // error. Bus and router aren't mounted yet so no
-                // event-side cleanup.
+                drop(pendings);
                 if let Ok(mut conn) = state.db.get() {
                     let _ = abort_start(&mut conn, &out.mission.id);
-                }
-                for (_, session_id) in &spawned_pairs {
-                    crate::session::system_prompt::remove(&state.app_data_dir, session_id);
                 }
                 return Err(e);
             }
         }
     }
     if let Err(e) = mount_mission_router(state, &out.mission, Mount::Fresh(&spawned_pairs)) {
-        // Bus didn't attach — drop the pending PTY spawns, DELETE the
-        // session rows (no PTYs ever forked for them at this point),
-        // abort the mission. `pendings` going out of scope releases
-        // any held resources without ever firing
-        // `complete_mission_session_spawn`.
         drop(pendings);
         if let Ok(mut conn) = state.db.get() {
             let _ = abort_start(&mut conn, &out.mission.id);
-        }
-        for (_, session_id) in &spawned_pairs {
-            crate::session::system_prompt::remove(&state.app_data_dir, session_id);
         }
         return Err(e);
     }

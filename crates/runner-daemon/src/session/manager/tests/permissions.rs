@@ -55,43 +55,80 @@ fn direct_chat_persona_lands_as_trailing_positional_argv_without_worker_preamble
         .unwrap();
 
     let spec = fake.last_spawn_spec().expect("spawn was called");
-    let trailing = spec.args.last().map(String::as_str).unwrap_or("");
+    let prompt_pair = spec
+        .args
+        .windows(2)
+        .find(|pair| pair[0] == "--append-system-prompt-file")
+        .expect(
+            "Claude Code direct chat must deliver role persona via --append-system-prompt-file",
+        );
+    let native_body = std::fs::read_to_string(&prompt_pair[1]).unwrap();
+    assert_eq!(native_body, "DIRECT_PERSONA");
+    assert!(
+        !native_body.contains("of a team coordinated by the bundled"),
+        "direct chat must NOT ship the worker coordination preamble: {native_body:?}",
+    );
+    assert!(
+        fake.bytes_writes().is_empty(),
+        "native delivery must suppress the post-spawn byte injection fallback; got writes = {:?}",
+        fake.bytes_writes()
+    );
+    assert!(
+        !mgr.take_completion_armed(std::slice::from_ref(&spawned.id)),
+        "quiet native direct start with no initial prompt must not arm a pending first turn",
+    );
+    mgr.kill(&spawned.id).unwrap();
+
+    // Turn-1 fallback runtimes (such as Cursor Agent) still deliver the persona
+    // as trailing positional argv without the worker preamble and arm completion.
+    let mut fallback_role = super::role("/bin/sh", &["-c", "cat"]);
+    fallback_role.id = ulid::Ulid::new().to_string();
+    fallback_role.handle = "cursor-argv".into();
+    fallback_role.runtime = "cursor".into();
+    fallback_role.system_prompt = Some("DIRECT_PERSONA".into());
+    insert_role_row(&pool.get().unwrap(), &fallback_role);
+    let fallback_spawned = mgr
+        .spawn_direct(
+            &fallback_role,
+            DirectLaunch {
+                cwd: Some("/tmp".into()),
+                first_turn: Some(body),
+                ..Default::default()
+            },
+            std::path::Path::new("/tmp"),
+            Arc::clone(&pool),
+            capture(),
+        )
+        .unwrap();
+    let fallback_spec = fake.last_spawn_spec().expect("fallback spawn was called");
+    let trailing = fallback_spec.args.last().map(String::as_str).unwrap_or("");
     assert!(
         trailing.contains("DIRECT_PERSONA"),
-        "first_turn body must land as the trailing positional argv; got args = {:?}",
-        spec.args
+        "fallback first_turn body must land as the trailing positional argv; got args = {:?}",
+        fallback_spec.args
     );
     assert!(
         !trailing.contains("of a team coordinated by the bundled"),
         "direct chat must NOT ship the worker coordination preamble in argv: {trailing:?}",
     );
     assert!(
-        fake.bytes_writes().is_empty(),
-        "argv delivery must suppress the post-spawn byte injection fallback; got writes = {:?}",
-        fake.bytes_writes()
-    );
-    assert!(
-        mgr.take_completion_armed(std::slice::from_ref(&spawned.id)),
+        mgr.take_completion_armed(std::slice::from_ref(&fallback_spawned.id)),
         "argv first-turn delivery must arm the initial busy episode",
     );
     assert!(
-        !mgr.take_completion_armed(std::slice::from_ref(&spawned.id)),
+        !mgr.take_completion_armed(std::slice::from_ref(&fallback_spawned.id)),
         "taking the argv completion arm must consume it",
     );
+    mgr.kill(&fallback_spawned.id).unwrap();
 
     mgr.kill(&spawned.id).unwrap();
 }
 
 #[test]
-fn mission_spawn_worker_preamble_lands_as_trailing_positional_argv_with_brief() {
-    // Regression guard for #45 + #88 combined: a non-lead worker
-    // must still receive the WORKER_COORDINATION_PREAMBLE plus
-    // its brief as the first user turn, but now via the
-    // spawn-time positional argv path rather than post-spawn
-    // paste. Argv delivery must also suppress the paste
-    // fallback so the worker doesn't get double-delivered.
-    use crate::router::prompt::compose_member_first_turn;
-
+fn mission_spawn_worker_preamble_lands_natively_with_brief_and_kickoff_argv() {
+    // A Claude non-lead worker delivers the coordination preamble + role brief
+    // natively via `--append-system-prompt-file` and the mission kickoff via
+    // trailing positional argv, suppressing post-spawn byte injection.
     let pool = pool_with_schema();
     let mission = mission();
     let mut role = role("/bin/sh", &["-c", "cat"]);
@@ -119,11 +156,7 @@ fn mission_spawn_worker_preamble_lands_as_trailing_positional_argv_with_brief() 
     slot.id = slot_id;
     slot.lead = false;
 
-    let body = compose_member_first_turn(role.system_prompt.as_deref(), None, None);
-    // Composer ships the on-bus preamble + the brief.
-    assert!(body.contains("of a team coordinated by the bundled"));
-    assert!(body.contains("WORKER_BRIEF"));
-
+    let app_data = tempfile::tempdir().unwrap();
     let fake = fake_runtime();
     let mgr = mgr_with_fake(None, Arc::clone(&fake));
     let spawned = mgr
@@ -131,27 +164,34 @@ fn mission_spawn_worker_preamble_lands_as_trailing_positional_argv_with_brief() 
             &mission,
             &role,
             &slot,
-            fixture_tmp_dir(),
+            app_data.path(),
             PathBuf::from("/dev/null"),
             Arc::clone(&pool),
             capture(),
-            Some(body.clone()),
+            None,
         )
         .unwrap();
 
     let spec = fake.last_spawn_spec().expect("spawn was called");
-    let trailing = spec.args.last().map(String::as_str).unwrap_or("");
-    assert_eq!(
-            trailing, body,
-            "worker first-turn body must land as the trailing positional argv; got args.last() = {trailing:?}"
-        );
+    let flag_idx = spec
+        .args
+        .iter()
+        .position(|arg| arg == "--append-system-prompt-file")
+        .expect("claude mission member must pass --append-system-prompt-file");
+    let native_body = std::fs::read_to_string(&spec.args[flag_idx + 1]).unwrap();
     assert!(
-        trailing.contains("of a team coordinated by the bundled"),
-        "worker argv must ship the coordination preamble (on-bus invariant)"
+        native_body.contains("of a team coordinated by the bundled"),
+        "native instructions must ship the coordination preamble (on-bus invariant)"
     );
     assert!(
-        trailing.contains("WORKER_BRIEF"),
-        "worker argv must ship the brief"
+        native_body.contains("WORKER_BRIEF"),
+        "native instructions must ship the brief"
+    );
+    let trailing = spec.args.last().map(String::as_str).unwrap_or("");
+    assert_eq!(
+        trailing,
+        crate::router::prompt::EMPTY_GOAL_KICKOFF,
+        "worker first-turn kickoff must land as trailing positional argv; got args.last() = {trailing:?}"
     );
     assert!(
         fake.bytes_writes().is_empty(),

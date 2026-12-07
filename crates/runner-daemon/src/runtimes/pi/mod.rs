@@ -235,7 +235,7 @@ impl RuntimeAdapter for Pi {
     }
     fn prompt_channels(&self) -> PromptChannels {
         PromptChannels {
-            system_prompt: true,
+            transport: SystemPromptTransport::FileFlag("--append-system-prompt"),
             resend_persona_on_fresh: true,
         }
     }
@@ -255,7 +255,10 @@ impl RuntimeAdapter for Pi {
         }
         out.extend(self.model_effort_args(ctx.model, ctx.effort));
         out.extend(pi_status_args(ctx.app_data_dir));
-        out.extend(self.prompt_channels().system_prompt_args(ctx.system_prompt));
+        out.extend(
+            self.prompt_channels()
+                .system_prompt_args(ctx.system_prompt_body, ctx.system_prompt_path),
+        );
         out.extend(self.first_turn_argv(if ctx.resuming { None } else { ctx.first_turn }));
         out
     }

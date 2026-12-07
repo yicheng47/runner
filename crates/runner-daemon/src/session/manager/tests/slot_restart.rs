@@ -113,12 +113,21 @@ fn worker_restart_reuses_row_replaces_claude_key_and_delivers_first_turn_once() 
         .restart(&id, None, None, app_data.path(), pool.clone(), capture())
         .unwrap();
     let spec = fake.last_spawn_spec().unwrap();
-    let body = router::prompt::compose_member_first_turn(
-        Some("SLOT_BRIEF"),
-        Some("TEAM_RULES"),
-        Some("LATEST_GOAL"),
+    let prompt_pair = spec
+        .args
+        .windows(2)
+        .find(|pair| pair[0] == "--append-system-prompt-file")
+        .expect("Claude Code mission restart should pass --append-system-prompt-file");
+    assert_eq!(
+        std::fs::read_to_string(&prompt_pair[1]).unwrap(),
+        router::prompt::compose_member_native_instructions(Some("SLOT_BRIEF"), Some("TEAM_RULES"))
     );
-    assert_eq!(spec.args.last(), Some(&body));
+    assert_eq!(
+        spec.args.last(),
+        Some(&router::prompt::compose_member_native_first_turn(Some(
+            "LATEST_GOAL"
+        )))
+    );
     assert!(!spec.args.iter().any(|arg| arg == "--resume"));
     assert_eq!(out.id, id);
     let row = crate::repo::session::get_row(&pool.get().unwrap(), &id)
@@ -159,10 +168,21 @@ fn legacy_slot_restart_and_missing_conversation_resume_deliver_member_prompt() {
             .unwrap();
         }
         let spec = fake.last_spawn_spec().unwrap();
-        let body = spec.args.last().unwrap();
-        for text in ["SLOT_BRIEF", "TEAM_RULES", "LATEST_GOAL", "runner msg read"] {
-            assert!(body.contains(text), "missing {text}: {body}");
+        let prompt_pair = spec
+            .args
+            .windows(2)
+            .find(|pair| pair[0] == "--append-system-prompt-file")
+            .expect("Claude Code restart/missing fallback should pass --append-system-prompt-file");
+        let native_body = std::fs::read_to_string(&prompt_pair[1]).unwrap();
+        for text in ["SLOT_BRIEF", "TEAM_RULES", "runner msg read"] {
+            assert!(native_body.contains(text), "missing {text}: {native_body}");
         }
+        assert!(!native_body.contains("LATEST_GOAL"));
+        let turn = spec.args.last().unwrap();
+        assert_eq!(
+            turn,
+            &router::prompt::compose_member_native_first_turn(Some("LATEST_GOAL"))
+        );
         assert!(!spec.args.iter().any(|arg| arg == "--resume"));
         assert!(fake.bytes_writes().is_empty());
         mgr.kill(&id).unwrap();
@@ -190,16 +210,45 @@ fn missing_worker_conversation_resume_delivers_cold_start_first_turn() {
             router::DeliveryReservation::Starting
         );
         let spec = fake.last_spawn_spec().unwrap();
-        let body = router::prompt::compose_member_first_turn(
-            Some("SLOT_BRIEF"),
-            Some("TEAM_RULES"),
-            Some("LATEST_GOAL"),
-        );
-        assert!(
-            spec.args.last().unwrap().starts_with(&body),
-            "{runtime}: {:?}",
-            spec.args
-        );
+        if crate::runtimes::for_key(runtime)
+            .prompt_channels()
+            .is_native()
+        {
+            let expected_turn =
+                router::prompt::compose_member_native_first_turn(Some("LATEST_GOAL"));
+            assert!(
+                spec.args.last().unwrap().starts_with(&expected_turn),
+                "{runtime}: {:?}",
+                spec.args
+            );
+            if runtime == "claude-code" {
+                let prompt_pair = spec
+                    .args
+                    .windows(2)
+                    .find(|pair| pair[0] == "--append-system-prompt-file")
+                    .expect("claude-code native prompt file");
+                let native = std::fs::read_to_string(&prompt_pair[1]).unwrap();
+                assert!(native.contains("SLOT_BRIEF") && native.contains("TEAM_RULES"));
+            } else if runtime == "codex" {
+                let dev = spec
+                    .args
+                    .windows(2)
+                    .find(|pair| pair[0] == "-c" && pair[1].starts_with("developer_instructions="))
+                    .expect("codex native developer_instructions");
+                assert!(dev[1].contains("SLOT_BRIEF") && dev[1].contains("TEAM_RULES"));
+            }
+        } else {
+            let body = router::prompt::compose_member_first_turn(
+                Some("SLOT_BRIEF"),
+                Some("TEAM_RULES"),
+                Some("LATEST_GOAL"),
+            );
+            assert!(
+                spec.args.last().unwrap().starts_with(&body),
+                "{runtime}: {:?}",
+                spec.args
+            );
+        }
         assert!(!spec
             .args
             .iter()

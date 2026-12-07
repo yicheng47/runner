@@ -139,7 +139,7 @@ fn apply_command_env(
     // Reserved env names (PATH) come from the composed result, not
     // from spec.env.
     for (k, v) in &spec.env {
-        if launch::is_reserved_env_name(k) {
+        if launch::is_reserved_env_name_with_fold(k, fold_case) {
             continue;
         }
         if !launch::is_valid_env_name(k) {

@@ -53,6 +53,7 @@ mod input_writer;
 mod lifecycle;
 mod mission_spawn;
 mod output;
+pub(crate) mod prompt_delivery;
 mod resume;
 mod shell;
 mod spawn;
@@ -132,6 +133,8 @@ struct SessionHandle {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// This process's PTY input; dropping the handle drops whatever it has not written.
     input: input_writer::InputQueue,
+    /// Generation-scoped prompt file owned by this live session's forwarder thread.
+    prompt_file: Option<PathBuf>,
 }
 
 #[cfg(all(windows, test))]
@@ -501,6 +504,8 @@ pub struct SessionManager {
     agy_summary_baseline_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     agy_capture_start_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    codex_config_reader: RwLock<Option<prompt_delivery::CodexConfigReadHook>>,
     #[cfg(all(windows, test))]
     windows_first_turn_timing: Mutex<(Duration, Duration, Duration)>,
     #[cfg(all(windows, test))]
@@ -596,7 +601,7 @@ pub(super) struct UnstoppedLateHandle {
     pub(super) role_id: Option<String>,
     pub(super) runtime_session: RuntimeSession,
     pub(super) output: super::runtime::OutputStream,
-    pub(super) app_data_dir: PathBuf,
+    pub(super) prompt_artifact: Option<super::system_prompt::PromptArtifact>,
     pub(super) rollback_pool: Option<Arc<DbPool>>,
 }
 
@@ -726,6 +731,25 @@ pub enum CompleteSpawnOutcome {
 ///
 /// All fields are owned (clones / Arcs) so the value can travel
 /// across thread boundaries into a `spawn_blocking` task.
+pub struct PreparedMissionSession {
+    pub(crate) session_id: String,
+    pub(crate) launch_definition: crate::model::LaunchDefinition,
+    spec: SpawnSpec,
+    mission: Mission,
+    role: Role,
+    slot: crate::model::Slot,
+    size_source: &'static str,
+    plan: router::runtime::ResumePlan,
+    first_turn_delivered_via_argv: bool,
+    queue_first_turn_via_pty: bool,
+    first_turn: Option<String>,
+    resolved_cwd: Option<String>,
+    capture_prompt_marker: Option<String>,
+    prompt_artifact: Option<super::system_prompt::PromptArtifact>,
+    app_data_dir: PathBuf,
+    pool: Arc<DbPool>,
+}
+
 pub struct PendingMissionSpawn {
     pub session_id: String,
     pub(crate) launch_definition: crate::model::LaunchDefinition,
@@ -739,10 +763,12 @@ pub struct PendingMissionSpawn {
     size_source: &'static str,
     plan: router::runtime::ResumePlan,
     first_turn_delivered_via_argv: bool,
+    queue_first_turn_via_pty: bool,
     first_turn: Option<String>,
     resolved_cwd: Option<String>,
     row_started_at: String,
     capture_prompt_marker: Option<String>,
+    prompt_artifact: Option<super::system_prompt::PromptArtifact>,
     app_data_dir: PathBuf,
     pool: Arc<DbPool>,
 }
@@ -829,6 +855,8 @@ impl SessionManager {
             agy_summary_baseline_hooks: Mutex::default(),
             #[cfg(test)]
             agy_capture_start_hooks: Mutex::default(),
+            #[cfg(test)]
+            codex_config_reader: RwLock::new(None),
             #[cfg(all(windows, test))]
             windows_first_turn_timing: Mutex::new((
                 Duration::from_millis(300),
@@ -982,6 +1010,60 @@ impl SessionManager {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_codex_config_reader(
+        &self,
+        reader: Option<prompt_delivery::CodexConfigReadHook>,
+    ) {
+        *self.codex_config_reader.write().unwrap() = reader;
+    }
+
+    #[cfg(test)]
+    pub(super) fn codex_config_reader(&self) -> Option<prompt_delivery::CodexConfigReadHook> {
+        self.codex_config_reader.read().unwrap().clone()
+    }
+
+    pub(crate) fn live_prompt_paths(&self) -> std::collections::HashSet<PathBuf> {
+        let mut live = std::collections::HashSet::new();
+        let states: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
+        for state in states {
+            let state = state.lock().unwrap();
+            if let Some(path) = state
+                .handle
+                .as_ref()
+                .and_then(|handle| handle.prompt_file.as_ref())
+            {
+                live.insert(path.clone());
+            }
+        }
+        let retained: Vec<_> = self
+            .unstopped_late_handles
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| !entry.cleared.load(Ordering::Acquire))
+            .cloned()
+            .collect();
+        for entry in retained {
+            let guard = entry.handle.lock().unwrap();
+            if let Some(path) = guard
+                .as_ref()
+                .and_then(|handle| handle.prompt_artifact.as_ref())
+                .map(|artifact| artifact.path().to_path_buf())
+            {
+                live.insert(path);
+            }
+        }
+        live
+    }
+
+    pub fn clear_orphan_prompt_files(&self, app_data_dir: &Path) {
+        let live = self.live_prompt_paths();
+        if let Err(error) = super::system_prompt::clear_orphans(app_data_dir, &live) {
+            log::warn!("clear stale session prompt files: {error}");
+        }
+    }
+
     pub fn start_runtime_watchers(
         self: &Arc<Self>,
         app_data_dir: &Path,
@@ -992,9 +1074,6 @@ impl SessionManager {
             if let Some(hooks) = crate::runtimes::adapter(runtime).status_hooks() {
                 hooks.cleanup(app_data_dir);
             }
-        }
-        if let Err(error) = super::system_prompt::clear_leftovers(app_data_dir) {
-            log::warn!("clear stale session prompt files: {error}");
         }
         self.init_kitty_relay_store(app_data_dir.join("kitty-relay"));
         for runtime in Runtime::ALL {

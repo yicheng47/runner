@@ -220,7 +220,12 @@ fn spawn_argv_injects_runtime_settings_for_fresh_and_resume() {
     assert!(codex
         .windows(2)
         .any(|args| args == ["-c", "features.tui_workspace=false"]));
-    assert_eq!(codex.last().map(String::as_str), Some("first turn"));
+    assert!(
+        codex
+            .last()
+            .is_some_and(|arg| arg.starts_with("first turn")),
+        "{codex:?}"
+    );
 
     let resumed = compose(
         "codex",
@@ -259,7 +264,12 @@ fn spawn_argv_injects_runtime_settings_for_fresh_and_resume() {
     assert!(!trae_fresh
         .iter()
         .any(|arg| arg.contains("features.tui_workspace")));
-    assert_eq!(trae_fresh.last().map(String::as_str), Some("first turn"));
+    assert!(
+        trae_fresh
+            .last()
+            .is_some_and(|arg| arg.starts_with("first turn")),
+        "{trae_fresh:?}"
+    );
 
     let trae_resumed = compose(
         "trae",

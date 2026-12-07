@@ -59,8 +59,24 @@ fn pi_direct_spawn_and_relocated_agent_dir_resume_use_recorded_prompt_file_and_n
         .unwrap(),
         1
     );
-    let prompt_path = crate::session::system_prompt::path(app_data.path(), &spawned.id);
     let fresh = fake.last_spawn_spec().unwrap();
+    let prompt_path = PathBuf::from(
+        fresh
+            .args
+            .windows(2)
+            .find(|pair| pair[0] == "--append-system-prompt")
+            .map(|pair| pair[1].as_str())
+            .expect("pi fresh spawn should pass --append-system-prompt"),
+    );
+    assert!(prompt_path.starts_with(app_data.path().join("session-prompts")));
+    assert!(
+        prompt_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(
+                |name| name.starts_with(&format!("{}-", spawned.id)) && name.ends_with(".md")
+            )
+    );
     let extension_path = crate::runtimes::pi::pi_status::extension_path(app_data.path());
     assert_eq!(
         fresh.args,
@@ -123,11 +139,21 @@ fn pi_direct_spawn_and_relocated_agent_dir_resume_use_recorded_prompt_file_and_n
     })
     .unwrap();
     let resumed = fake.last_spawn_spec().unwrap();
+    let resumed_prompt_path = PathBuf::from(
+        resumed
+            .args
+            .windows(2)
+            .find(|pair| pair[0] == "--append-system-prompt")
+            .map(|pair| pair[1].as_str())
+            .expect("pi resumed spawn should pass --append-system-prompt"),
+    );
+    assert_ne!(resumed_prompt_path, prompt_path);
+    assert!(resumed_prompt_path.starts_with(app_data.path().join("session-prompts")));
     assert!(has_arg_pair(&resumed.args, "--session-id", &key));
     assert!(has_arg_pair(
         &resumed.args,
         "--append-system-prompt",
-        prompt_path.to_str().unwrap()
+        resumed_prompt_path.to_str().unwrap()
     ));
     assert!(has_arg_pair(
         &resumed.args,
@@ -151,7 +177,10 @@ fn pi_direct_spawn_and_relocated_agent_dir_resume_use_recorded_prompt_file_and_n
     assert!(stale_rekey.exists());
     assert!(!resumed.args.iter().any(|arg| arg == "--"));
     assert!(!resumed.args.iter().any(|arg| arg == "--approve"));
-    assert_eq!(std::fs::read_to_string(&prompt_path).unwrap(), "PERSONA_V1");
+    assert_eq!(
+        std::fs::read_to_string(&resumed_prompt_path).unwrap(),
+        "PERSONA_V1"
+    );
     assert_eq!(
         crate::repo::session::get_row(&pool.get().unwrap(), &spawned.id)
             .unwrap()
@@ -166,11 +195,9 @@ fn pi_direct_spawn_and_relocated_agent_dir_resume_use_recorded_prompt_file_and_n
 
 #[test]
 fn pi_members_share_goal_and_approve_only_the_slot() {
-    let member_body = router::prompt::compose_member_first_turn(
-        Some("ROLE_BRIEF"),
-        Some("TEAM_RULES"),
-        Some("SHARED_GOAL"),
-    );
+    let expected_native =
+        router::prompt::compose_member_native_instructions(Some("ROLE_BRIEF"), Some("TEAM_RULES"));
+    let expected_turn = router::prompt::compose_member_native_first_turn(Some("SHARED_GOAL"));
 
     for lead in [true, false] {
         let pool = pool_with_schema();
@@ -190,9 +217,8 @@ fn pi_members_share_goal_and_approve_only_the_slot() {
             .unwrap();
         let fake = fake_runtime();
         let mgr = mgr_with_fake(None, Arc::clone(&fake));
-        let prompt_channels = (None, Some(member_body.clone()));
         let spawned = mgr
-            .spawn_with_prompt_channels(
+            .spawn_mission_member(
                 &mission,
                 &role,
                 &slot,
@@ -204,8 +230,8 @@ fn pi_members_share_goal_and_approve_only_the_slot() {
                 ),
                 Arc::clone(&pool),
                 capture(),
-                prompt_channels.0.clone(),
-                prompt_channels.1.clone(),
+                Some("TEAM_RULES"),
+                Some("SHARED_GOAL"),
             )
             .unwrap();
         let spec = fake.last_spawn_spec().unwrap();
@@ -239,10 +265,19 @@ fn pi_members_share_goal_and_approve_only_the_slot() {
         assert!(!spec
             .env
             .contains_key(crate::runtimes::pi::pi_status::REKEY_PATH_ENV));
-        assert!(!spec.args.iter().any(|arg| arg == "--append-system-prompt"));
+        let prompt_idx = spec
+            .args
+            .iter()
+            .position(|arg| arg == "--append-system-prompt")
+            .expect("pi member must deliver static instructions natively");
+        let prompt_path = &spec.args[prompt_idx + 1];
+        assert_eq!(
+            std::fs::read_to_string(prompt_path).unwrap(),
+            expected_native
+        );
         assert_eq!(
             &spec.args[spec.args.len() - 2..],
-            ["--", member_body.as_str()]
+            ["--", expected_turn.as_str()]
         );
         mgr.kill(&spawned.id).unwrap();
     }
@@ -272,20 +307,26 @@ fn pi_missing_legacy_conversation_keeps_id_and_resends_member_prompt() {
     let spec = fake.last_spawn_spec().unwrap();
     assert!(has_arg_pair(&spec.args, "--session-id", &key));
     assert!(spec.args.iter().any(|arg| arg == "--approve"));
+    let prompt_pair = spec
+        .args
+        .windows(2)
+        .find(|pair| pair[0] == "--append-system-prompt")
+        .expect("pi missing-history fallback upgrades to native member split");
+    assert_eq!(
+        std::fs::read_to_string(&prompt_pair[1]).unwrap(),
+        router::prompt::compose_member_native_instructions(Some("SLOT_BRIEF"), Some("TEAM_RULES"))
+    );
     assert_eq!(spec.args[spec.args.len() - 2], "--");
     assert_eq!(
         spec.args.last(),
-        Some(&router::prompt::compose_member_first_turn(
-            Some("SLOT_BRIEF"),
-            Some("TEAM_RULES"),
-            Some("LATEST_GOAL"),
-        ))
+        Some(&router::prompt::compose_member_native_first_turn(Some(
+            "LATEST_GOAL"
+        )))
     );
     let persisted = crate::repo::session::get_row(&pool.get().unwrap(), &id)
         .unwrap()
         .unwrap();
     assert_eq!(persisted.agent_session_key.as_deref(), Some(key.as_str()));
-    assert!(!spec.args.iter().any(|arg| arg == "--append-system-prompt"));
     mgr.kill(&id).unwrap();
 }
 
@@ -387,15 +428,24 @@ fn pi_restart_running_member_sends_current_brief_after_old_forwarder_exits() {
     .unwrap();
 
     let spec = fake.last_spawn_spec().unwrap();
+    let prompt_pair = spec
+        .args
+        .windows(2)
+        .find(|pair| pair[0] == "--append-system-prompt")
+        .expect("pi restart should pass updated member brief via --append-system-prompt");
     assert_eq!(
-        spec.args.last(),
-        Some(&router::prompt::compose_member_first_turn(
+        std::fs::read_to_string(&prompt_pair[1]).unwrap(),
+        router::prompt::compose_member_native_instructions(
             Some("UPDATED_BRIEF"),
             Some("TEAM_RULES"),
-            Some("LATEST_GOAL"),
-        ))
+        )
     );
-    assert!(!spec.args.iter().any(|arg| arg == "--append-system-prompt"));
+    assert_eq!(
+        spec.args.last(),
+        Some(&router::prompt::compose_member_native_first_turn(Some(
+            "LATEST_GOAL"
+        )))
+    );
     assert_eq!(fake.spawn_count(), 2);
     mgr.kill(&id).unwrap();
 }
@@ -436,8 +486,19 @@ fn pi_direct_fork_uses_native_args_and_gets_its_own_prompt_file() {
         .unwrap()
         .unwrap();
     let fork_key = row.agent_session_key.unwrap();
-    let prompt_path = crate::session::system_prompt::path(app_data.path(), &forked.id);
     let spec = fake.last_spawn_spec().unwrap();
+    let prompt_path = PathBuf::from(
+        spec.args
+            .windows(2)
+            .find(|pair| pair[0] == "--append-system-prompt")
+            .map(|pair| pair[1].as_str())
+            .expect("pi fork spawn should pass --append-system-prompt"),
+    );
+    assert!(prompt_path.starts_with(app_data.path().join("session-prompts")));
+    assert!(prompt_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with(&format!("{}-", forked.id)) && name.ends_with(".md")));
     assert_eq!(
         &spec.args[..5],
         [
@@ -458,7 +519,17 @@ fn pi_direct_fork_uses_native_args_and_gets_its_own_prompt_file() {
         "FORK_PERSONA"
     );
     assert_ne!(forked.id, source_id);
-    assert!(!crate::session::system_prompt::path(app_data.path(), &source_id).exists());
+    let source_files: Vec<_> = std::fs::read_dir(app_data.path().join("session-prompts"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&format!("{source_id}-"))
+        })
+        .collect();
+    assert!(source_files.is_empty());
     mgr.kill(&forked.id).unwrap();
 }
 
@@ -494,7 +565,18 @@ fn pi_existing_mission_resumes_restore_member_context_without_a_new_turn() {
             assert_eq!(resumed.id, id);
             let spec = fake.last_spawn_spec().unwrap();
             assert!(has_arg_pair(&spec.args, "--session-id", &key));
-            let prompt_path = crate::session::system_prompt::path(data.path(), &id);
+            let prompt_path = PathBuf::from(
+                spec.args
+                    .windows(2)
+                    .find(|pair| pair[0] == "--append-system-prompt")
+                    .map(|pair| pair[1].as_str())
+                    .expect("pi legacy mission resume should pass --append-system-prompt"),
+            );
+            assert!(prompt_path.starts_with(data.path().join("session-prompts")));
+            assert!(prompt_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&format!("{id}-")) && name.ends_with(".md")));
             assert!(has_arg_pair(
                 &spec.args,
                 "--append-system-prompt",

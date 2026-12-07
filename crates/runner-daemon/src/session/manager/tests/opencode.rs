@@ -43,12 +43,21 @@ fn opencode_direct_role_and_concurrent_runtime_chats_persist_exact_keys() {
     assert!(!spec.args.iter().any(|arg| arg == "--session"));
     assert!(!spec.args.iter().any(|arg| arg == "--auto"));
     assert!(!spec.env.contains_key("RUNNER_MISSION_ID"));
-    assert_eq!(spec.args.last().unwrap(), "中文 persona\nmission-free");
+    assert!(!spec.args.iter().any(|arg| arg == "--prompt"));
     let config: serde_json::Value =
         serde_json::from_str(&spec.env["OPENCODE_CONFIG_CONTENT"]).unwrap();
     assert_eq!(config["model"], "p/model");
     assert_eq!(config["permissions"][0]["effect"], "deny");
     assert_eq!(config["plugins"][0]["options"]["model"]["variant"], "high");
+    let instructions = config["instructions"]
+        .as_array()
+        .expect("OpenCode native role instructions must append prompt file path");
+    assert_eq!(instructions.len(), 1);
+    let prompt_path = PathBuf::from(instructions[0].as_str().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(&prompt_path).unwrap(),
+        "中文 persona\nmission-free"
+    );
     let second = mgr
         .spawn_direct(
             &role,
@@ -213,10 +222,17 @@ fn opencode_mission_exact_resume_keeps_bus_permissions_and_omits_first_turn() {
     let config: serde_json::Value =
         serde_json::from_str(&spec.env["OPENCODE_CONFIG_CONTENT"]).unwrap();
     assert_eq!(config["plugins"][0]["options"]["model"]["variant"], "high");
+    let instructions = config["instructions"]
+        .as_array()
+        .expect("OpenCode mission member must append managed instructions path");
+    assert_eq!(instructions.len(), 1);
+    assert!(std::fs::read_to_string(instructions[0].as_str().unwrap())
+        .unwrap()
+        .contains("coordinated by the bundled `runner` CLI"));
     assert!(has_arg_pair(
         &spec.args,
         "--prompt",
-        "中文 goal\ncoordination"
+        "== Mission goal ==\n中文 goal\ncoordination"
     ));
     let path = data.path().join("native-data/opencode/opencode.db");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();

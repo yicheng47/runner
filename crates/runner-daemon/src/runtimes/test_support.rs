@@ -36,7 +36,7 @@ pub(crate) fn infer_permission_mode(runtime: &str, args: &[String]) -> Permissio
 pub(crate) fn system_prompt_args(runtime: &str, system_prompt: Option<&str>) -> Vec<String> {
     selected(runtime)
         .prompt_channels()
-        .system_prompt_args(system_prompt)
+        .system_prompt_args(system_prompt, system_prompt)
 }
 pub(crate) fn first_turn_argv(runtime: &str, body: Option<&str>) -> Vec<String> {
     selected(runtime).first_turn_argv(body)
@@ -84,7 +84,8 @@ pub(crate) fn trailing_runtime_args(
         effort,
         codex_speed,
         codex_tui_workspace: false,
-        system_prompt,
+        system_prompt_body: system_prompt,
+        system_prompt_path: system_prompt,
         first_turn,
     })
 }

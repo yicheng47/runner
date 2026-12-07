@@ -1111,8 +1111,23 @@ fn claude_and_pi_osc7501_chats_and_missions_cover_waits_outcomes_cancel_children
                     .apply(SessionEvent::Viewed, crate::session::clock::state_now());
             };
 
-            // Release startup gate with OSC 7501 idle.
+            // Release startup gate with OSC 7501 (mission members carry an argv Turn-1 kickoff,
+            // so their gate releases once that turn runs confirmed -> working -> idle).
+            if mission {
+                core.sessions.publish_agent_event(
+                    &id,
+                    A::ProgramTurnConfirmed {
+                        conversation_changed: false,
+                        prompt: Some("kickoff".into()),
+                    },
+                    events.as_ref(),
+                );
+                ingest(&format!("state=working:app={app}"));
+            }
             ingest(&format!("state=idle:app={app}"));
+            if mission {
+                clear_unread();
+            }
             assert_eq!(
                 core.sessions.delivery_readiness(&id),
                 router::DeliveryReadiness::Ready { idle: true },
@@ -1378,7 +1393,7 @@ fn pi_retry_claude_no_osc_first_turn_failure_and_pi_untrusted_bridge_unavailable
                 &pi_role,
                 DirectLaunch {
                     cwd: Some(dir.path().to_str().unwrap().into()),
-                    first_turn: Some("first turn".into()),
+                    initial_prompt: Some("first turn".into()),
                     ..Default::default()
                 },
                 dir.path(),
@@ -1464,7 +1479,7 @@ fn pi_retry_claude_no_osc_first_turn_failure_and_pi_untrusted_bridge_unavailable
                 &cc_role,
                 DirectLaunch {
                     cwd: Some(dir.path().to_str().unwrap().into()),
-                    first_turn: Some("first turn".into()),
+                    initial_prompt: Some("first turn".into()),
                     ..Default::default()
                 },
                 dir.path(),
@@ -1569,11 +1584,43 @@ fn pi_retry_claude_no_osc_first_turn_failure_and_pi_untrusted_bridge_unavailable
 
     // 3. Attended pi without real trust flags defaults to untrusted: ProgramIdentityUnavailable
     // before session_start and before OSC 7501 must NOT allow quiet output to release a
-    // report into pi's trust prompt, including when `--approve` or `-a` appears after `--` or as
-    // an option value; explicit parsed trust flags allow fallback.
+    // report into pi's trust prompt, including when `--approve` or `-a` appears as an option
+    // value; explicit parsed trust flags allow fallback. Bare `--` in stored role args is
+    // refused before launch (and also rejected by `starts_trusted`).
+    assert!(!crate::runtimes::adapter(Runtime::Pi).starts_trusted(
+        Some(Path::new("/tmp")),
+        &["--".into(), "--approve".into()],
+        &BTreeMap::new(),
+    ));
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::test_support::test_core_with_runtime(fake_runtime());
+        let events: Arc<dyn SessionEvents> = Arc::new(core.session_events());
+        let mut pi_role = role("pi", &["--", "--approve"]);
+        pi_role.runtime = "pi".into();
+        pi_role.command = "fake".into();
+        insert_role_row(&core.db.get().unwrap(), &pi_role);
+        let err = core
+            .sessions
+            .spawn_direct(
+                &pi_role,
+                DirectLaunch {
+                    cwd: Some(dir.path().to_str().unwrap().into()),
+                    ..Default::default()
+                },
+                dir.path(),
+                Arc::clone(&core.db),
+                Arc::clone(&events),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("stored role args") && err.contains("--"),
+            "{err}"
+        );
+    }
     for (args, approved) in [
         (&[][..], false),
-        (&["--", "--approve"][..], false),
         (&["--name", "-a"][..], false),
         (&["--approve"][..], true),
         (&["-a"][..], true),
@@ -1699,7 +1746,8 @@ fn pi_custom_prompt_overlay_holds_and_releases_mission_delivery_with_dedup_and_s
         );
     };
 
-    // Release startup gate with OSC 7501 idle.
+    // Release startup gate with OSC 7501 (mission member starts with a pending Turn-1 kickoff).
+    ingest("state=working:app=pi");
     ingest("state=idle:app=pi");
     assert_eq!(
         core.sessions.delivery_readiness(&id),
@@ -2143,8 +2191,15 @@ fn grok_and_opencode_osc7501_chats_and_missions_cover_waits_delivery_outcomes_ca
                     .apply(SessionEvent::Viewed, crate::session::clock::state_now());
             };
 
-            // Release startup gate with OSC 7501 idle without fabricating Completed.
+            // Release startup gate with OSC 7501 idle without fabricating Completed
+            // (mission members carry an argv Turn-1 kickoff, so their gate releases once that turn completes).
+            if mission {
+                ingest(&format!("state=working:app={app}"));
+            }
             ingest(&format!("state=idle:app={app}"));
+            if mission {
+                clear_unread();
+            }
             assert_eq!(
                 core.sessions.delivery_readiness(&id),
                 router::DeliveryReadiness::Ready { idle: true },
@@ -2467,7 +2522,7 @@ fn grok_and_opencode_osc7501_chats_and_missions_cover_waits_delivery_outcomes_ca
                 &agent_role,
                 DirectLaunch {
                     cwd: Some(dir.path().to_str().unwrap().into()),
-                    first_turn: Some("first turn".into()),
+                    initial_prompt: Some("first turn".into()),
                     ..Default::default()
                 },
                 dir.path(),
@@ -3488,7 +3543,7 @@ fn grok_unreadable_transcript_path_releases_no_osc_first_turn_while_holding_live
                 &agent_role,
                 DirectLaunch {
                     cwd: Some(dir.path().to_str().unwrap().into()),
-                    first_turn: Some("first turn".into()),
+                    initial_prompt: Some("first turn".into()),
                     ..Default::default()
                 },
                 dir.path(),

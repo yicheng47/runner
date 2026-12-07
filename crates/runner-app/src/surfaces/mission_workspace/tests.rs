@@ -2598,7 +2598,7 @@ fn slot_control_titles_follow_effective_bindings() {
 fn restart_confirmation_names_other_members() {
     assert_eq!(
         restart_confirm_body("worker"),
-        "Its conversation so far is discarded. @worker comes back with its brief, the same first turn a cold start gives it, and the other members get a note that it starts over."
+        "Its conversation so far is discarded. @worker starts a fresh conversation with its current role instructions and the latest mission goal, and the other members get a note that it started over."
     );
 }
 
@@ -2660,7 +2660,7 @@ fn slot_restarted_feed_row_uses_payload_handle_and_describes_fresh_brief() {
     );
     assert_eq!(
         slot_restart_signal_summary(&event).as_deref(),
-        Some("signal · slot_restarted → @worker · fresh conversation, brief re-sent")
+        Some("signal · slot_restarted → @worker · fresh conversation started")
     );
     assert!(slot_restart_signal_summary(&signal("mission_goal", serde_json::json!({}))).is_none());
 }

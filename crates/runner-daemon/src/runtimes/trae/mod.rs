@@ -302,6 +302,7 @@ impl RuntimeAdapter for Trae {
         &self,
         spec: &SpawnSpec,
         plan: &ForkPlan,
+        _system_prompt_body: Option<&str>,
         timeout: Duration,
     ) -> crate::error::Result<String> {
         let sessions_root =
