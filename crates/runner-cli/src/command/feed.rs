@@ -214,7 +214,7 @@ pub(super) async fn follow_feed(
     result.map_err(|error| CliError {
         code: error.code,
         message: format!(
-            "runner mission feed {mission_id}: watch ended: {}. Use the same Runner executable for `mission show {mission_id} --json`; if still active, resume with `mission feed {mission_id} --since {cursor} --oldest-first --follow --json`.",
+            "runner mission feed {mission_id}: watch ended: {}. Use the same Runner executable for `mission show {mission_id} --json`; if still active, resume with `mission feed {mission_id} --since {cursor} --oldest-first --watch --json`.",
             error.message
         ),
     })

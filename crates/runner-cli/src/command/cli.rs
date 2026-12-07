@@ -495,9 +495,9 @@ pub(super) enum MissionCommand {
     /// Print a window from the mission event feed.
     Feed {
         mission: Option<String>,
-        /// Follow pushed events until the mission ends or all its sessions exit.
-        #[arg(long)]
-        follow: bool,
+        /// Watch pushed events until the mission ends or all its sessions exit.
+        #[arg(long, alias = "follow")]
+        watch: bool,
         /// Start after this byte offset.
         #[arg(long)]
         since: Option<u64>,
@@ -516,6 +516,14 @@ pub(super) enum MissionCommand {
         /// Include session_status and inbox_read noise.
         #[arg(long)]
         all: bool,
+    },
+    /// Block until a mission settles, needs you, fails, is interrupted, or ends.
+    Wait {
+        /// Mission ID or unique prefix.
+        mission: String,
+        /// Maximum duration to wait (for example 30s, 5m, 1h30m, 500ms).
+        #[arg(long, value_name = "DURATION")]
+        timeout: Option<String>,
     },
     /// Answer a pending person question.
     Answer {

@@ -236,7 +236,7 @@ pub(super) async fn run_mission(
         }
         MissionCommand::Feed {
             mission,
-            follow: _,
+            watch: _,
             since,
             limit,
             oldest_first,
@@ -257,6 +257,7 @@ pub(super) async fn run_mission(
             )
             .await
         }
+        MissionCommand::Wait { .. } => unreachable!("handled in run_remote"),
         MissionCommand::Answer {
             mission,
             question_id,

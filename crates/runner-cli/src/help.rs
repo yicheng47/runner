@@ -16,7 +16,7 @@ USAGE
   runner project list|show|create|update|rename|delete
   runner role list|show|create|update|delete|export|import
   runner crew list|show|create|update|delete|add|set|remove|order|export|import
-  runner mission list|show|start|stop|resume|archive|unarchive|rename|pin|unpin|move|link|unlink|feed|answer
+  runner mission list|show|start|stop|resume|archive|unarchive|rename|pin|unpin|move|link|unlink|feed|wait|answer
   runner chat start
   runner session list|show|stop|archive|resume|restart
   runner msg post|read
@@ -68,6 +68,8 @@ OUTPUT AND EXITS
   Add --json for structured output. Add -q when only the changed object's id is needed.
   0 success; 1 Runner refused or watch failed; 2 usage or reference error; 3 Runner is not running;
   5 a sandbox kept this command from reaching Runner.
+  For mission wait: 0 settled; 10 needs you; 11 failed; 12 interrupted/stopped/archived;
+  13 --timeout elapsed; 130 interrupted by Ctrl-C.
   On exit 3, ask the user to open Runner. On exit 5, nothing is known about Runner yet:
   run the same command again outside the sandbox (in Codex, request escalated permissions
   for it) before telling the user anything.
@@ -110,6 +112,8 @@ EXTERNAL OPERATOR FLOW (A DIFFERENT MISSION)
   runner mission add-role "$mission" <role> --task-file - < task.md
   runner mission remove-role "$mission" <handle>
   runner mission show "$mission" --json
+  # Outside a Runner chat, block until the mission settles, needs you, fails, or ends:
+  runner mission wait "$mission" --json
   runner mission answer "$mission" <question_id_from_mission_show> <choice>
   # Add --note "<condition>" or --note-file <path|-> when the answer needs a condition.
   # Use a HANDLE from mission show to address a member.
@@ -142,7 +146,11 @@ REPORTS FROM RUNNER
 
 OUTSIDE RUNNER
   Outside a Runner chat there is no link and no report. Tell the person the mission ID and that
-  they can follow the mission in the Runner app.
+  they can follow the mission in the Runner app. An external coordinator or script can block on
+  runner mission wait <id> [--json] [--timeout <duration>] until the mission settles (0), needs
+  you (10), fails (11), is interrupted/stopped/archived (12), or times out (13) instead of
+  polling. Inside a mission, never start mission wait or a feed watcher on your own mission;
+  inside a Runner chat, rely on [runner] reports instead.
 
 IDENTITY
   Inside a mission, mission commands carry the caller's own handle.
@@ -248,6 +256,10 @@ mod tests {
             "pass a condition the choices do not carry with --note",
             "runner mission list --linked-here",
             "Outside a Runner chat there is no link and no report",
+            "runner mission wait <id> [--json] [--timeout <duration>]",
+            "For mission wait: 0 settled; 10 needs you; 11 failed; 12 interrupted/stopped/archived;",
+            "13 --timeout elapsed; 130 interrupted by Ctrl-C.",
+            "Inside a mission, never start mission wait or a feed watcher on your own mission",
         ] {
             assert!(AGENT_GUIDE.contains(rule), "missing rule: {rule}");
         }

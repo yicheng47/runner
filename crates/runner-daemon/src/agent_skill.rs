@@ -200,6 +200,7 @@ mod tests {
                 format!("`{command} mission show <id> --json`"),
                 format!("`{command} mission show <id>` and `{command} mission feed <id>`"),
                 format!("`{command} mission list --linked-here` finds this chat's missions"),
+                format!("`{command} mission wait <id>`"),
             ] {
                 assert!(skill.contains(&rule), "missing {rule}");
             }

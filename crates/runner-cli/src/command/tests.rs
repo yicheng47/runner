@@ -272,13 +272,32 @@ fn feed_request_timeout_has_a_fast_test_seam() {
 
 #[test]
 fn follow_rejects_zero_limit_without_changing_one_shot_feed() {
+    use clap::CommandFactory as _;
+
     let args = ["runner", "mission", "feed", "mission", "--limit", "0"];
     let one_shot = Cli::try_parse_from(args).unwrap();
     validate_remote(&one_shot, &BusContext::OffBus).unwrap();
-    let follow = Cli::try_parse_from(args.into_iter().chain(["--follow"])).unwrap();
-    let error = validate_remote(&follow, &BusContext::OffBus).unwrap_err();
-    assert_eq!(error.code, 2);
-    assert!(error.message.contains("positive --limit"));
+    for flag in ["--watch", "--follow"] {
+        let watch = Cli::try_parse_from(args.into_iter().chain([flag])).unwrap();
+        let error = validate_remote(&watch, &BusContext::OffBus).unwrap_err();
+        assert_eq!(error.code, 2, "{flag}");
+        assert!(
+            error
+                .message
+                .contains("--watch requires a positive --limit"),
+            "{flag}: {}",
+            error.message
+        );
+    }
+    let mut cmd = Cli::command();
+    let feed = cmd
+        .find_subcommand_mut("mission")
+        .unwrap()
+        .find_subcommand_mut("feed")
+        .unwrap();
+    let help = feed.render_help().to_string();
+    assert!(help.contains("--watch"), "{help}");
+    assert!(!help.contains("--follow"), "{help}");
 }
 
 #[test]
@@ -881,7 +900,7 @@ async fn follow_reports_app_disconnect_and_missing_mission_with_recovery_cursor(
         assert!(error.message.contains("Use the same Runner executable"));
         assert!(error
             .message
-            .contains("mission feed mission --since 10 --oldest-first --follow --json"));
+            .contains("mission feed mission --since 10 --oldest-first --watch --json"));
     }
 }
 
@@ -1201,7 +1220,7 @@ async fn follow_disconnect_mid_subscription_preserves_output_and_recovery_cursor
         assert!(error.message.contains("watch ended"));
         assert!(error
             .message
-            .contains("--since 30 --oldest-first --follow --json"));
+            .contains("--since 30 --oldest-first --watch --json"));
         assert_eq!(String::from_utf8(output).unwrap().lines().count(), 2);
         assert_eq!(client.sequence.calls.lock().unwrap().len(), 2);
     }
@@ -2448,6 +2467,7 @@ fn every_command_leaf_parses_without_a_socket() {
         &["mission", "link", "01M", "--chat", "01S"],
         &["mission", "unlink", "01M"],
         &["mission", "feed", "01M", "--oldest-first"],
+        &["mission", "wait", "01M", "--timeout", "5m"],
         &["mission", "answer", "01M", "question", "yes"],
         &["chat", "start", "coder"],
         &["chat", "start", "--runtime", "codex"],
@@ -2748,4 +2768,833 @@ async fn project_update_and_unbound_worktree_validate_flags() {
             "project \"Research\" has no default directory; pass --cwd instead"
         );
     }
+}
+
+fn wait_snapshot(
+    phase: Option<&str>,
+    status: &str,
+    archived_at: Option<&str>,
+    crashed_count: u64,
+    sessions: &[(&str, &str)],
+) -> Value {
+    json!({
+        "mission": {
+            "id": "01M00000000000000000000000",
+            "title": "Test mission",
+            "status": status,
+            "archived_at": archived_at,
+        },
+        "phase": phase,
+        "crashed_session_count": crashed_count,
+        "sessions": sessions.iter().enumerate().map(|(index, (handle, status))| json!({
+            "id": format!("{:026}", index + 1),
+            "handle": handle,
+            "status": status,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+#[test]
+fn parse_duration_accepts_valid_units_and_compounds() {
+    for (input, expected) in [
+        ("1ms", Duration::from_millis(1)),
+        ("500ms", Duration::from_millis(500)),
+        ("30s", Duration::from_secs(30)),
+        ("5m", Duration::from_secs(300)),
+        ("2h", Duration::from_secs(7200)),
+        ("1h30m", Duration::from_secs(5400)),
+        ("2m30s", Duration::from_secs(150)),
+        ("1h2m3s4ms", Duration::from_millis(3_723_004)),
+        ("1m0s", Duration::from_secs(60)),
+        ("271560h", Duration::from_secs(271_560 * 3600)),
+    ] {
+        assert_eq!(parse_duration(input).unwrap(), expected, "{input}");
+    }
+}
+
+#[test]
+fn parse_duration_rejects_invalid_and_overflow_values_with_exit_two() {
+    for invalid in [
+        "",
+        "   ",
+        "0s",
+        "0ms",
+        "0m",
+        "0h",
+        "0h0m0s",
+        "30",
+        "0",
+        "1h30",
+        "s",
+        "ms",
+        "m",
+        "h",
+        "-5s",
+        "+5s",
+        "1.5s",
+        "1h 30m",
+        " 5s",
+        "5s ",
+        "1m2m",
+        "1s1s",
+        "500ms500ms",
+        "1h2m1h",
+        "1d",
+        "1us",
+        "1ns",
+        "1min",
+        "1S",
+        "1H",
+        "10秒",
+        "99999999999999999999s",
+        "18446744073709551615s",
+        "18446744073709551615ms",
+        "18446744073709551615h",
+        "18446744073709551615m",
+        "18446744073709551615s1000ms",
+    ] {
+        let error = parse_duration(invalid).unwrap_err();
+        assert_eq!(error.code, 2, "{invalid}: {}", error.message);
+
+        let timeout_flag = format!("--timeout={invalid}");
+        let cli = Cli::try_parse_from(["runner", "mission", "wait", "01M", &timeout_flag]).unwrap();
+        let validated = validate_remote(&cli, &BusContext::OffBus).unwrap_err();
+        assert_eq!(validated.code, 2, "{invalid}: {}", validated.message);
+    }
+
+    let negative_separate =
+        Cli::try_parse_from(["runner", "mission", "wait", "01M", "--timeout", "-5s"]).unwrap_err();
+    assert_eq!(negative_separate.exit_code(), 2);
+
+    let valid =
+        Cli::try_parse_from(["runner", "mission", "wait", "01M", "--timeout", "1h30m"]).unwrap();
+    validate_remote(&valid, &BusContext::OffBus).unwrap();
+    assert_eq!(output_view(&valid.command), output::View::MissionShow);
+
+    let beyond_thirty_years =
+        Cli::try_parse_from(["runner", "mission", "wait", "01M", "--timeout", "271560h"]).unwrap();
+    validate_remote(&beyond_thirty_years, &BusContext::OffBus).unwrap();
+
+    for blank in ["", "   "] {
+        let cli = Cli::try_parse_from(["runner", "mission", "wait", blank]).unwrap();
+        let error = validate_remote(&cli, &BusContext::OffBus).unwrap_err();
+        assert_eq!(error.code, 2, "{blank:?}");
+    }
+
+    let missing = Cli::try_parse_from(["runner", "mission", "wait"]).unwrap_err();
+    assert_eq!(missing.exit_code(), 2);
+}
+
+#[test]
+fn wait_exit_code_maps_every_phase_and_crash_override() {
+    assert_eq!(
+        wait_exit_code(&wait_snapshot(Some("settled"), "running", None, 0, &[])),
+        Some(WAIT_EXIT_SETTLED)
+    );
+    assert_eq!(
+        wait_exit_code(&wait_snapshot(Some("needs_you"), "running", None, 0, &[])),
+        Some(WAIT_EXIT_NEEDS_YOU)
+    );
+    assert_eq!(
+        wait_exit_code(&wait_snapshot(Some("failed"), "running", None, 0, &[])),
+        Some(WAIT_EXIT_FAILED)
+    );
+    assert_eq!(
+        wait_exit_code(&wait_snapshot(Some("interrupted"), "running", None, 0, &[])),
+        Some(WAIT_EXIT_INTERRUPTED_OR_ENDED)
+    );
+    assert_eq!(
+        wait_exit_code(&wait_snapshot(
+            Some("ended"),
+            "completed",
+            None,
+            0,
+            &[("coder", "stopped")],
+        )),
+        Some(WAIT_EXIT_INTERRUPTED_OR_ENDED)
+    );
+    assert_eq!(
+        wait_exit_code(&wait_snapshot(Some("ended"), "running", None, 1, &[])),
+        Some(WAIT_EXIT_FAILED)
+    );
+    assert_eq!(
+        wait_exit_code(&wait_snapshot(
+            Some("ended"),
+            "running",
+            None,
+            0,
+            &[("coder", "crashed")],
+        )),
+        Some(WAIT_EXIT_FAILED)
+    );
+    assert_eq!(
+        wait_exit_code(&wait_snapshot(
+            Some("working"),
+            "running",
+            Some("2026-12-07T00:00:00Z"),
+            0,
+            &[],
+        )),
+        Some(WAIT_EXIT_INTERRUPTED_OR_ENDED)
+    );
+    assert_eq!(
+        wait_exit_code(&wait_snapshot(
+            None,
+            "completed",
+            Some("2026-12-07T00:00:00Z"),
+            0,
+            &[("coder", "crashed")],
+        )),
+        Some(WAIT_EXIT_FAILED)
+    );
+    assert_eq!(
+        wait_exit_code(&wait_snapshot(Some("working"), "running", None, 0, &[])),
+        None
+    );
+    assert_eq!(
+        wait_exit_code(&wait_snapshot(
+            Some("future_state"),
+            "running",
+            None,
+            0,
+            &[]
+        )),
+        None
+    );
+    assert_eq!(
+        wait_exit_code(&wait_snapshot(None, "running", None, 0, &[])),
+        None
+    );
+    assert_eq!(
+        wait_exit_code(&wait_snapshot(None, "completed", None, 0, &[])),
+        Some(WAIT_EXIT_INTERRUPTED_OR_ENDED)
+    );
+    assert_eq!(
+        wait_exit_code(&wait_snapshot(
+            None,
+            "aborted",
+            None,
+            0,
+            &[("coder", "crashed")],
+        )),
+        Some(WAIT_EXIT_FAILED)
+    );
+}
+
+#[tokio::test]
+async fn wait_mission_returns_immediately_when_already_reportable_or_ended() {
+    for (snapshot, expected_code) in [
+        (wait_snapshot(Some("settled"), "running", None, 0, &[]), 0),
+        (
+            wait_snapshot(Some("needs_you"), "running", None, 0, &[]),
+            10,
+        ),
+        (wait_snapshot(Some("failed"), "running", None, 0, &[]), 11),
+        (
+            wait_snapshot(Some("interrupted"), "running", None, 0, &[]),
+            12,
+        ),
+        (
+            wait_snapshot(Some("ended"), "completed", None, 0, &[("coder", "stopped")]),
+            12,
+        ),
+        (
+            wait_snapshot(Some("ended"), "running", None, 1, &[("coder", "crashed")]),
+            11,
+        ),
+        (
+            wait_snapshot(
+                Some("ended"),
+                "completed",
+                Some("2026-12-07T00:00:00Z"),
+                0,
+                &[],
+            ),
+            12,
+        ),
+    ] {
+        // PushClient asserts subscribe() is called before mission_status(), and empty updates
+        // guarantee recv() is never invoked when the initial snapshot is already reportable.
+        let client = PushClient::new(vec![("mission_status", Ok(snapshot))], vec![]);
+        let (result, code) = wait_mission_until(
+            &client,
+            "01M00000000000000000000000",
+            Some(Duration::from_secs(5)),
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, expected_code);
+        let parsed: Value = serde_json::from_str(&result.raw_json).unwrap();
+        assert!(parsed.is_object());
+        assert_eq!(parsed["mission"]["id"], "01M00000000000000000000000");
+        assert_eq!(client.sequence.calls.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn resolve_wait_mission_distinguishes_missing_full_id_from_usage_errors() {
+    const VALID_MISSING: &str = "01K5ZCJNP00000000000000999";
+    const VALID_ARCHIVED: &str = "01K5ZCJNP00000000000000010";
+
+    // Valid full ULID missing in daemon returns exit 1 for wait (while other commands keep 2).
+    let missing_client = FailingMissionGetClient { code: 1 };
+    let wait_err = resolve_wait_mission(&missing_client, VALID_MISSING)
+        .await
+        .unwrap_err();
+    assert_eq!(wait_err.code, 1);
+    assert!(wait_err.message.contains("mission does not exist"));
+
+    let other_err = resolve_mission(&missing_client, VALID_MISSING)
+        .await
+        .unwrap_err();
+    assert_eq!(other_err.code, 2);
+
+    // Daemon disconnect during mission_get still surfaces exit 3.
+    let disconnected_client = FailingMissionGetClient { code: 3 };
+    let disconnect_err = resolve_wait_mission(&disconnected_client, VALID_MISSING)
+        .await
+        .unwrap_err();
+    assert_eq!(disconnect_err.code, 3);
+
+    // Archived valid full ULID resolves via mission_get.
+    let archived_client = SequenceClient::new(vec![
+        ("mission_list", Ok(json!([]))),
+        ("mission_get", Ok(json!({"id": VALID_ARCHIVED}))),
+    ]);
+    assert_eq!(
+        resolve_wait_mission(&archived_client, VALID_ARCHIVED)
+            .await
+            .unwrap(),
+        VALID_ARCHIVED
+    );
+
+    // Invalid 26-char strings (non-ULID chars or >7 leading char), short missing prefixes,
+    // and ambiguous prefixes return usage exit 2 without invoking mission_get.
+    for invalid_target in [
+        "missing",
+        "01INVALID00000000000000000",
+        "81K5ZCJNP00000000000000000",
+        "not-a-ulid-26-chars-at-all",
+    ] {
+        let client = SequenceClient::new(vec![("mission_list", Ok(json!([])))]);
+        let err = resolve_wait_mission(&client, invalid_target)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, 2, "{invalid_target}: {}", err.message);
+        assert_eq!(client.calls.lock().unwrap().len(), 1);
+    }
+
+    let ambiguous_client = SequenceClient::new(vec![(
+        "mission_list",
+        Ok(json!([
+            {"id": "01K5ZCJNP00000000000000001"},
+            {"id": "01K5ZCJNP00000000000000002"},
+        ])),
+    )]);
+    let ambiguous_err = resolve_wait_mission(&ambiguous_client, "01K5Z")
+        .await
+        .unwrap_err();
+    assert_eq!(ambiguous_err.code, 2);
+    assert!(ambiguous_err.message.contains("ambiguous"));
+
+    let unique_client = SequenceClient::new(vec![(
+        "mission_list",
+        Ok(json!([{"id": "01K5ZCJNP00000000000000001"}])),
+    )]);
+    assert_eq!(
+        resolve_wait_mission(&unique_client, "01K5Z").await.unwrap(),
+        "01K5ZCJNP00000000000000001"
+    );
+}
+
+#[test]
+fn is_wait_trigger_matches_exact_events_and_scopes() {
+    let trigger_names = [
+        "mission/changed",
+        "session/exit",
+        "session/updated",
+        "session/spawned",
+        "session/archived",
+    ];
+    for name in trigger_names {
+        for (payload, expected) in [
+            (json!({"mission_id": "mission-a"}), true),
+            (json!({"mission_id": "mission-b"}), false),
+            (json!({}), true),
+            (Value::Null, true),
+        ] {
+            let event = ClientEvent {
+                name: name.into(),
+                payload: payload.clone(),
+            };
+            assert_eq!(
+                is_wait_trigger(&event, "mission-a"),
+                expected,
+                "{name} with {payload}"
+            );
+        }
+    }
+    for ignored in [
+        "event/appended",
+        "role/changed",
+        "session/status",
+        "daemon/disconnected",
+    ] {
+        for payload in [json!({"mission_id": "mission-a"}), json!({}), Value::Null] {
+            let event = ClientEvent {
+                name: ignored.into(),
+                payload: payload.clone(),
+            };
+            assert!(
+                !is_wait_trigger(&event, "mission-a"),
+                "{ignored} with {payload} should not trigger"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn wait_mission_filters_other_missions_recovers_lag_and_wakes_on_triggers() {
+    use std::sync::Arc;
+
+    type TrackedQueue = Arc<Mutex<VecDeque<(String, Result<ClientEvent, EventError>)>>>;
+
+    struct TrackedSubscription {
+        queue: TrackedQueue,
+        last_event: Arc<Mutex<Option<String>>>,
+    }
+    impl EventSubscription for TrackedSubscription {
+        fn recv(
+            &mut self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<ClientEvent, EventError>> + Send + '_>,
+        > {
+            let (tag, item) = self
+                .queue
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected subscription receive");
+            *self.last_event.lock().unwrap() = Some(tag);
+            Box::pin(async move { item })
+        }
+    }
+    struct TrackedClient {
+        responses: Mutex<VecDeque<Value>>,
+        queue: TrackedQueue,
+        last_event: Arc<Mutex<Option<String>>>,
+        subscribed: Mutex<bool>,
+        triggers_seen: Mutex<Vec<Option<String>>>,
+    }
+    impl Caller for TrackedClient {
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            *self.subscribed.lock().unwrap() = true;
+            Box::new(TrackedSubscription {
+                queue: self.queue.clone(),
+                last_event: self.last_event.clone(),
+            })
+        }
+        async fn call(&self, name: &str, _arguments: Value) -> Result<ToolResponse, CliError> {
+            assert_eq!(name, "mission_status");
+            assert!(
+                *self.subscribed.lock().unwrap(),
+                "subscribe before reading initial snapshot"
+            );
+            self.triggers_seen
+                .lock()
+                .unwrap()
+                .push(self.last_event.lock().unwrap().clone());
+            let next = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected mission_status call");
+            response(next)
+        }
+    }
+
+    let working = wait_snapshot(Some("working"), "running", None, 0, &[("coder", "running")]);
+    let settled = wait_snapshot(Some("settled"), "running", None, 0, &[("coder", "running")]);
+    let queue = Arc::new(Mutex::new(VecDeque::from([
+        (
+            "mission/changed:other".into(),
+            Ok(ClientEvent {
+                name: "mission/changed".into(),
+                payload: json!({"mission_id": "other-mission"}),
+            }),
+        ),
+        (
+            "session/exit:other".into(),
+            Ok(ClientEvent {
+                name: "session/exit".into(),
+                payload: json!({"mission_id": "other-mission"}),
+            }),
+        ),
+        (
+            "session/updated:other".into(),
+            Ok(ClientEvent {
+                name: "session/updated".into(),
+                payload: json!({"mission_id": "other-mission"}),
+            }),
+        ),
+        (
+            "session/spawned:other".into(),
+            Ok(ClientEvent {
+                name: "session/spawned".into(),
+                payload: json!({"mission_id": "other-mission"}),
+            }),
+        ),
+        (
+            "session/archived:other".into(),
+            Ok(ClientEvent {
+                name: "session/archived".into(),
+                payload: json!({"mission_id": "other-mission"}),
+            }),
+        ),
+        (
+            "event/appended:mission".into(),
+            Ok(ClientEvent {
+                name: "event/appended".into(),
+                payload: json!({"mission_id": "mission"}),
+            }),
+        ),
+        (
+            "role/changed:unscoped".into(),
+            Ok(ClientEvent {
+                name: "role/changed".into(),
+                payload: Value::Null,
+            }),
+        ),
+        ("lagged".into(), Err(EventError::Lagged(3))),
+        (
+            "session/archived:mission".into(),
+            Ok(ClientEvent {
+                name: "session/archived".into(),
+                payload: json!({"mission_id": "mission"}),
+            }),
+        ),
+        (
+            "session/updated:unscoped".into(),
+            Ok(ClientEvent {
+                name: "session/updated".into(),
+                payload: json!({}),
+            }),
+        ),
+        (
+            "session/spawned:mission".into(),
+            Ok(ClientEvent {
+                name: "session/spawned".into(),
+                payload: json!({"mission_id": "mission"}),
+            }),
+        ),
+        (
+            "session/exit:mission".into(),
+            Ok(ClientEvent {
+                name: "session/exit".into(),
+                payload: json!({"mission_id": "mission"}),
+            }),
+        ),
+        (
+            "mission/changed:other-between".into(),
+            Ok(ClientEvent {
+                name: "mission/changed".into(),
+                payload: json!({"mission_id": "other-mission"}),
+            }),
+        ),
+        (
+            "mission/changed:mission".into(),
+            Ok(ClientEvent {
+                name: "mission/changed".into(),
+                payload: json!({"mission_id": "mission"}),
+            }),
+        ),
+    ])));
+    let client = TrackedClient {
+        responses: Mutex::new(VecDeque::from([
+            working.clone(),
+            working.clone(),
+            working.clone(),
+            working.clone(),
+            working.clone(),
+            working,
+            settled,
+        ])),
+        queue: queue.clone(),
+        last_event: Arc::new(Mutex::new(None)),
+        subscribed: Mutex::new(false),
+        triggers_seen: Mutex::new(Vec::new()),
+    };
+    let (result, code) = wait_mission_until(&client, "mission", None, std::future::pending())
+        .await
+        .unwrap();
+    assert_eq!(code, WAIT_EXIT_SETTLED);
+    assert_eq!(result.value["phase"], "settled");
+    assert!(
+        queue.lock().unwrap().is_empty(),
+        "every queued event must be processed"
+    );
+    assert_eq!(
+        *client.triggers_seen.lock().unwrap(),
+        vec![
+            None,
+            Some("lagged".into()),
+            Some("session/archived:mission".into()),
+            Some("session/updated:unscoped".into()),
+            Some("session/spawned:mission".into()),
+            Some("session/exit:mission".into()),
+            Some("mission/changed:mission".into()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn wait_mission_timeout_refreshes_snapshot_and_honors_reportable_phase() {
+    struct OneEventThenPending {
+        first: Option<ClientEvent>,
+    }
+    impl EventSubscription for OneEventThenPending {
+        fn recv(
+            &mut self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<ClientEvent, EventError>> + Send + '_>,
+        > {
+            if let Some(event) = self.first.take() {
+                Box::pin(async move { Ok(event) })
+            } else {
+                Box::pin(std::future::pending())
+            }
+        }
+    }
+    struct TimeoutClient {
+        responses: Mutex<VecDeque<Value>>,
+        first_event: Mutex<Option<ClientEvent>>,
+        calls: Mutex<usize>,
+    }
+    impl Caller for TimeoutClient {
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            Box::new(OneEventThenPending {
+                first: self.first_event.lock().unwrap().take(),
+            })
+        }
+        async fn call(&self, name: &str, _arguments: Value) -> Result<ToolResponse, CliError> {
+            assert_eq!(name, "mission_status");
+            *self.calls.lock().unwrap() += 1;
+            let next = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected mission_status call");
+            response(next)
+        }
+    }
+
+    // Offset advances from 10 to 20 via an ordinary event/appended without changing phase:
+    // timeout performs one final mission_status read and prints offset 20 with exit 13.
+    let mut initial = wait_snapshot(Some("working"), "running", None, 0, &[("coder", "running")]);
+    initial["last_event_offset"] = json!(10);
+    let mut refreshed = initial.clone();
+    refreshed["last_event_offset"] = json!(20);
+    let client = TimeoutClient {
+        responses: Mutex::new(VecDeque::from([initial.clone(), refreshed])),
+        first_event: Mutex::new(Some(ClientEvent {
+            name: "event/appended".into(),
+            payload: json!({"mission_id": "01M00000000000000000000000", "next_offset": 20}),
+        })),
+        calls: Mutex::new(0),
+    };
+    let (result, code) = wait_mission_until(
+        &client,
+        "01M00000000000000000000000",
+        Some(Duration::from_millis(20)),
+        std::future::pending(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, WAIT_EXIT_TIMEOUT);
+    assert_eq!(result.value["phase"], "working");
+    assert_eq!(result.value["last_event_offset"], 20);
+    assert_eq!(*client.calls.lock().unwrap(), 2);
+    let parsed: Value = serde_json::from_str(&result.raw_json).unwrap();
+    assert!(parsed.is_object());
+
+    // If the final read at timeout observes a reportable phase, honor it instead of returning 13.
+    let mut settled = wait_snapshot(Some("settled"), "running", None, 0, &[("coder", "running")]);
+    settled["last_event_offset"] = json!(30);
+    let settled_client = TimeoutClient {
+        responses: Mutex::new(VecDeque::from([initial, settled])),
+        first_event: Mutex::new(None),
+        calls: Mutex::new(0),
+    };
+    let (result, code) = wait_mission_until(
+        &settled_client,
+        "01M00000000000000000000000",
+        Some(Duration::from_millis(20)),
+        std::future::pending(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, WAIT_EXIT_SETTLED);
+    assert_eq!(result.value["phase"], "settled");
+    assert_eq!(result.value["last_event_offset"], 30);
+    assert_eq!(*settled_client.calls.lock().unwrap(), 2);
+}
+
+#[tokio::test]
+async fn wait_mission_timeout_during_refetch_finishes_in_flight_refresh() {
+    struct SlowRefetchClient {
+        calls: Mutex<usize>,
+        second_response: Mutex<Option<Value>>,
+        updates: Mutex<Option<VecDeque<Result<ClientEvent, EventError>>>>,
+    }
+    impl Caller for SlowRefetchClient {
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            Box::new(BufferedSubscription(
+                self.updates.lock().unwrap().take().unwrap(),
+            ))
+        }
+        async fn call(&self, name: &str, _arguments: Value) -> Result<ToolResponse, CliError> {
+            assert_eq!(name, "mission_status");
+            let count = {
+                let mut calls = self.calls.lock().unwrap();
+                *calls += 1;
+                *calls
+            };
+            if count == 1 {
+                let mut initial =
+                    wait_snapshot(Some("working"), "running", None, 0, &[("coder", "running")]);
+                initial["last_event_offset"] = json!(10);
+                response(initial)
+            } else {
+                // Finishes after the 10ms wait timeout but well before the 50ms test request timeout.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                response(self.second_response.lock().unwrap().take().unwrap())
+            }
+        }
+    }
+
+    // In-flight refresh returning working with updated offset completes and exits 13 with fresh data.
+    let mut working_updated =
+        wait_snapshot(Some("working"), "running", None, 0, &[("coder", "running")]);
+    working_updated["last_event_offset"] = json!(25);
+    let working_client = SlowRefetchClient {
+        calls: Mutex::new(0),
+        second_response: Mutex::new(Some(working_updated)),
+        updates: Mutex::new(Some(VecDeque::from([Ok(ClientEvent {
+            name: "mission/changed".into(),
+            payload: json!({"mission_id": "01M00000000000000000000000"}),
+        })]))),
+    };
+    let (result, code) = wait_mission_until(
+        &working_client,
+        "01M00000000000000000000000",
+        Some(Duration::from_millis(10)),
+        std::future::pending(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, WAIT_EXIT_TIMEOUT);
+    assert_eq!(result.value["last_event_offset"], 25);
+    assert_eq!(*working_client.calls.lock().unwrap(), 2);
+
+    // In-flight refresh returning settled honors the reportable phase instead of timing out.
+    let mut settled_updated =
+        wait_snapshot(Some("settled"), "running", None, 0, &[("coder", "running")]);
+    settled_updated["last_event_offset"] = json!(35);
+    let settled_client = SlowRefetchClient {
+        calls: Mutex::new(0),
+        second_response: Mutex::new(Some(settled_updated)),
+        updates: Mutex::new(Some(VecDeque::from([Ok(ClientEvent {
+            name: "mission/changed".into(),
+            payload: json!({"mission_id": "01M00000000000000000000000"}),
+        })]))),
+    };
+    let (result, code) = wait_mission_until(
+        &settled_client,
+        "01M00000000000000000000000",
+        Some(Duration::from_millis(10)),
+        std::future::pending(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, WAIT_EXIT_SETTLED);
+    assert_eq!(result.value["phase"], "settled");
+    assert_eq!(result.value["last_event_offset"], 35);
+    assert_eq!(*settled_client.calls.lock().unwrap(), 2);
+}
+
+#[tokio::test]
+async fn wait_mission_disconnect_and_closed_subscription_return_exit_three() {
+    let working = wait_snapshot(Some("working"), "running", None, 0, &[("coder", "running")]);
+    for disconnect in [
+        Err(EventError::Closed),
+        Ok(ClientEvent {
+            name: "daemon/disconnected".into(),
+            payload: Value::Null,
+        }),
+    ] {
+        let client = PushClient::new(
+            vec![("mission_status", Ok(working.clone()))],
+            vec![disconnect],
+        );
+        let error = wait_mission_until(&client, "mission", None, std::future::pending())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, 3);
+        assert!(error
+            .message
+            .contains(runner_cli::client::NOT_RUNNING_MESSAGE));
+    }
+}
+
+#[tokio::test]
+async fn wait_mission_ctrl_c_returns_exit_130() {
+    struct PendingSubscription;
+    impl EventSubscription for PendingSubscription {
+        fn recv(
+            &mut self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<ClientEvent, EventError>> + Send + '_>,
+        > {
+            Box::pin(std::future::pending())
+        }
+    }
+    struct WorkingClient;
+    impl Caller for WorkingClient {
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            Box::new(PendingSubscription)
+        }
+        async fn call(&self, _name: &str, _arguments: Value) -> Result<ToolResponse, CliError> {
+            response(wait_snapshot(Some("working"), "running", None, 0, &[]))
+        }
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel::<std::io::Result<()>>();
+    tx.send(Ok(())).unwrap();
+    let error = wait_mission_until(
+        &WorkingClient,
+        "mission",
+        None,
+        async move { rx.await.unwrap() },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, WAIT_EXIT_SIGINT);
+    assert!(error.message.contains("interrupted"));
+}
+
+#[tokio::test]
+async fn wait_mission_unresponsive_daemon_returns_exit_one() {
+    struct UnresponsiveClient;
+    impl Caller for UnresponsiveClient {
+        async fn call(&self, _name: &str, _arguments: Value) -> Result<ToolResponse, CliError> {
+            std::future::pending().await
+        }
+    }
+    let error = wait_mission_until(&UnresponsiveClient, "mission", None, std::future::pending())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, 1);
+    assert!(error.message.contains("timed out"));
 }

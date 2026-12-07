@@ -762,6 +762,49 @@ $ runner mission feed mission-fixture --oldest-first --json
 exit 0
 {"mission_id":"mission-fixture","events":[{"next_offset":221,"event":{"id":"01K5ZCJNP00000000000000001","ts":"2026-09-18T10:20:30Z","crew_id":"crew-fixture","mission_id":"mission-fixture","kind":"message","from":"reviewer","to":"coder","payload":{"text":"Ready for review\nChecks passed"}}},{"next_offset":471,"event":{"id":"01K5ZCJNP00000000000000002","ts":"2026-09-18T10:20:30Z","crew_id":"crew-fixture","mission_id":"mission-fixture","kind":"signal","from":"coder","to":null,"type":"human_question","payload":{"prompt":"Ship?","choices":["yes","no"],"on_behalf_of":"coder"}}},{"next_offset":692,"event":{"id":"01K5ZCJNP00000000000000003","ts":"2026-09-18T10:20:30Z","crew_id":"crew-fixture","mission_id":"mission-fixture","kind":"signal","from":"coder","to":null,"type":"session_status","payload":{"state":"idle","source":"fixture"}}}],"next_offset":692,"skipped":[]}
 
+$ runner mission wait mission-fixture
+exit 12
+ID          mission-fixture
+TITLE       Fixture mission
+STATUS      completed
+STATE       ended
+CREW        Peer
+PROJECT     project-fixture
+CWD         <ROOT>
+STARTED     2026-09-18T10:20:30Z
+STARTED BY  -
+LINKED TO   -
+
+HANDLE  ROLE   RUNTIME  STATUS   STATE  SESSION ID
+coder   coder  codex    stopped  idle   session-mission
+
+QUESTION ID                 ASKER  PROMPT  CHOICES
+01K5ZCJNP00000000000000002  coder  Ship?   yes, no
+
+$ runner mission wait mission-fixture --json
+exit 12
+{"mission":{"id":"mission-fixture","crew_id":"crew-fixture","project_id":"project-fixture","title":"Fixture mission","status":"completed","goal_override":"Fixture goal","cwd":"<ROOT>","started_at":"2026-09-18T10:20:30Z","stopped_at":"2026-09-18T10:20:30Z","pinned_at":null,"archived_at":null,"linked_chat":null},"phase":"ended","started_by":null,"crew":{"id":"crew-fixture","name":"Peer","system_prompt_addendum":"Fixture crew conventions","created_at":"2026-09-18T10:20:30Z","updated_at":"2026-09-18T10:20:30Z"},"sessions":[{"id":"session-mission","mission_id":"mission-fixture","role_id":"role-coder","slot_id":"slot-coder","cwd":"<ROOT>","status":"stopped","pid":null,"started_at":"2026-09-18T10:20:30Z","stopped_at":"2026-09-18T10:20:30Z","live_title":null,"handle":"coder","role_handle":"coder","runtime":"codex","agent_model":"fixture-model","agent_effort":"high","lead":false,"agent_session_key":null}],"latest_session_status_by_handle":{"coder":{"state":"idle","event_id":"01K5ZCJNP00000000000000003","ts":"2026-09-18T10:20:30Z","source":"fixture"}},"pending_asks":[{"question_id":"01K5ZCJNP00000000000000002","asker":"coder","prompt":"Ship?","choices":["yes","no"],"on_behalf_of":"coder","event_id":"01K5ZCJNP00000000000000002","ts":"2026-09-18T10:20:30Z"}],"pending_ask_count":1,"live_session_count":0,"stopped_session_count":1,"crashed_session_count":0,"recent_warnings":[],"last_event_id":"01K5ZCJNP00000000000000003","last_event_offset":692,"skipped_event_count":0}
+
+$ runner mission wait mission-running
+exit 10
+ID          mission-running
+TITLE       Active fixture
+STATUS      running
+STATE       needs you
+CREW        Peer
+PROJECT     -
+CWD         <ROOT>
+STARTED     2026-09-18T10:20:30Z
+STARTED BY  -
+LINKED TO   -
+
+QUESTION ID                 ASKER  PROMPT  CHOICES
+01K5ZCJNP00000000000000002  coder  Ship?   yes, no
+
+$ runner mission wait mission-running --json
+exit 10
+{"mission":{"id":"mission-running","crew_id":"crew-fixture","project_id":null,"title":"Active fixture","status":"running","goal_override":null,"cwd":"<ROOT>","started_at":"2026-09-18T10:20:30Z","stopped_at":null,"pinned_at":null,"archived_at":null,"linked_chat":null},"phase":"needs_you","started_by":null,"crew":{"id":"crew-fixture","name":"Peer","system_prompt_addendum":"Fixture crew conventions","created_at":"2026-09-18T10:20:30Z","updated_at":"2026-09-18T10:20:30Z"},"sessions":[],"latest_session_status_by_handle":{},"pending_asks":[{"question_id":"01K5ZCJNP00000000000000002","asker":"coder","prompt":"Ship?","choices":["yes","no"],"on_behalf_of":"coder","event_id":"01K5ZCJNP00000000000000002","ts":"2026-09-18T10:20:30Z"}],"pending_ask_count":1,"live_session_count":0,"stopped_session_count":0,"crashed_session_count":0,"recent_warnings":[],"last_event_id":"01K5ZCJNP00000000000000002","last_event_offset":250,"skipped_event_count":0}
+
 $ runner mission answer mission-fixture 01K5ZCJNP00000000000000002 yes
 exit 1
 [stderr]
@@ -1274,6 +1317,12 @@ exit 2
 runner mission link without --chat is for a Runner chat; outside one, pass --chat <session>
 
 # context: not running
+$ runner mission wait mission-fixture --timeout 0s
+exit 2
+[stderr]
+runner mission wait: invalid --timeout "0s": duration must be greater than zero
+
+# context: not running
 $ runner help
 exit 0
 runner — operate Runner from a shell or a mission session
@@ -1284,7 +1333,7 @@ USAGE
   runner project list|show|create|update|rename|delete
   runner role list|show|create|update|delete|export|import
   runner crew list|show|create|update|delete|add|set|remove|order|export|import
-  runner mission list|show|start|stop|resume|archive|unarchive|rename|pin|unpin|move|link|unlink|feed|answer
+  runner mission list|show|start|stop|resume|archive|unarchive|rename|pin|unpin|move|link|unlink|feed|wait|answer
   runner chat start
   runner session list|show|stop|archive|resume|restart
   runner msg post|read
@@ -1331,6 +1380,8 @@ OUTPUT AND EXITS
   Add --json for structured output. Add -q when only the changed object's id is needed.
   0 success; 1 Runner refused or watch failed; 2 usage or reference error; 3 Runner is not running;
   5 a sandbox kept this command from reaching Runner.
+  For mission wait: 0 settled; 10 needs you; 11 failed; 12 interrupted/stopped/archived;
+  13 --timeout elapsed; 130 interrupted by Ctrl-C.
   On exit 3, ask the user to open Runner. On exit 5, nothing is known about Runner yet:
   run the same command again outside the sandbox (in Codex, request escalated permissions
   for it) before telling the user anything.
@@ -1373,6 +1424,8 @@ EXTERNAL OPERATOR FLOW (A DIFFERENT MISSION)
   runner mission add-role "$mission" <role> --task-file - < task.md
   runner mission remove-role "$mission" <handle>
   runner mission show "$mission" --json
+  # Outside a Runner chat, block until the mission settles, needs you, fails, or ends:
+  runner mission wait "$mission" --json
   runner mission answer "$mission" <question_id_from_mission_show> <choice>
   # Add --note "<condition>" or --note-file <path|-> when the answer needs a condition.
   # Use a HANDLE from mission show to address a member.
@@ -1405,7 +1458,11 @@ REPORTS FROM RUNNER
 
 OUTSIDE RUNNER
   Outside a Runner chat there is no link and no report. Tell the person the mission ID and that
-  they can follow the mission in the Runner app.
+  they can follow the mission in the Runner app. An external coordinator or script can block on
+  runner mission wait <id> [--json] [--timeout <duration>] until the mission settles (0), needs
+  you (10), fails (11), is interrupted/stopped/archived (12), or times out (13) instead of
+  polling. Inside a mission, never start mission wait or a feed watcher on your own mission;
+  inside a Runner chat, rely on [runner] reports instead.
 
 IDENTITY
   Inside a mission, mission commands carry the caller's own handle.
@@ -1783,6 +1840,7 @@ Commands:
   link         Link a mission to a chat, which Runner then tells when it needs you, fails or settles
   unlink       Remove a mission's link to its chat
   feed         Print a window from the mission event feed
+  wait         Block until a mission settles, needs you, fails, is interrupted, or ends
   answer       Answer a pending person question
 
 Options:
@@ -2566,8 +2624,8 @@ Arguments:
   [MISSION]  
 
 Options:
-      --follow         Follow pushed events until the mission ends or all its sessions exit
       --json           Print the tool result as exact JSON
+      --watch          Watch pushed events until the mission ends or all its sessions exit
   -q                   Print only result IDs
       --since <SINCE>  Start after this byte offset
       --limit <LIMIT>  Maximum events to return
@@ -2576,6 +2634,22 @@ Options:
       --from <FROM>    Include only events from this handle
       --all            Include session_status and inbox_read noise
   -h, --help           Print help
+
+# context: not running
+$ runner mission wait --help
+exit 0
+Block until a mission settles, needs you, fails, is interrupted, or ends
+
+Usage: runner mission wait [OPTIONS] <MISSION>
+
+Arguments:
+  <MISSION>  Mission ID or unique prefix
+
+Options:
+      --json                Print the tool result as exact JSON
+      --timeout <DURATION>  Maximum duration to wait (for example 30s, 5m, 1h30m, 500ms)
+  -q                        Print only result IDs
+  -h, --help                Print help
 
 # context: not running
 $ runner mission answer --help
