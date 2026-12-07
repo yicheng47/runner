@@ -10,14 +10,14 @@ Use [Full smoke test procedure](../full-smoke-test.md) for authorization, candid
 | --- | --- | ---: | ---: | ---: |
 | Runtime lifecycle, conversation identity, status and hooks | [runtimes.md](runtimes.md) | 63 | 10 | 53 |
 | Native terminal rendering, input, resize, history, find, clipboard and settings | [terminal.md](terminal.md) | 58 | 5 | 53 |
-| Windows, tabs, panes, sidebar and its Active view, cwd, drawers, worktrees and side panel files and changes | [workspace.md](workspace.md) | 84 | 6 | 78 |
+| Windows, tabs, panes, sidebar and its Active view, cwd, drawers, worktrees and right sidebar files and changes | [workspace.md](workspace.md) | 91 | 6 | 85 |
 | Crews, missions, membership, delivery, asks, feed, linked chats and reports | [missions.md](missions.md) | 57 | 5 | 52 |
-| Quit, daemon lifetime, reconnect and recovery | [daemon.md](daemon.md) | 23 | 4 | 19 |
-| Agents, first-run setup, Claude accounts, settings, themes, list preferences, language, notifications, privacy, skills, MCP, side panel, launch flags, installation and updates | [settings.md](settings.md) | 89 | 4 | 85 |
+| Quit, daemon lifetime, reconnect and recovery | [daemon.md](daemon.md) | 24 | 4 | 20 |
+| Agents, first-run setup, Claude accounts, settings, themes, list preferences, language, notifications, privacy, skills, MCP, right sidebar, launch flags, installation and updates | [settings.md](settings.md) | 90 | 4 | 86 |
 | Candidate CLI commands, output, feeds and connection | [cli.md](cli.md) | 17 | 4 | 13 |
-| Remote access: account, pairing, remote windows, terminals and missions | [remote.md](remote.md) | 59 | 6 | 53 |
+| Remote access: account, pairing, remote windows, terminals and missions | [remote.md](remote.md) | 62 | 6 | 56 |
 | Linux desktop, input, packages, updates, service and hosted remote acceptance | [linux.md](linux.md) | 8 | 0 | 8 |
-| **Total** | | **458** | **44** | **414** |
+| **Total** | | **470** | **44** | **426** |
 
 `regression/` holds this README and one table file per area, with feature sections. Historical feature records remain in `../archive/` and are never edited to turn their old result into a current result. New run results live separately under `docs/tests/runs/`: feature/bug QA runs use `<issue>-<slug>-<platform>.md`, and full smoke or release runs use `YYYY-MM-DD-<platform>.md`, where platform is `mac`, `win`, `linux` or `both`. Repeated runs on the same issue or smoke date append a separately identified candidate/attempt block to that file. Existing dated filenames remain stable. No run record is needed merely to edit this suite.
 
@@ -67,6 +67,8 @@ Follow the results table with findings (expected/actual, minimal repro, severity
 When a feature's test record is archived in a [release's docs sweep](../../../AGENTS.md#docs-sweep-at-release), add its lasting live checks here, or have the record state why none apply. Trace every promoted case to its record/spec/issue/code, reconcile its expectation with current code, set platform/needs/tier and retain the evidence requirements. Results, temporary investigation recipes and automated-only assertions stay with the run/archive or owning test. Change navigation/counts when adding or retiring rows, check all relative links with a script and review at least two cases per area against origin and current code.
 
 ## Not carried over
+
+The 0.21.2 sweep added 13 full-tier cases and retired 1 superseded one (net +12): `WS-CREATE-22` from #1555 (#1583), `WS-CREATE-23`, `WS-SIDEBAR-07` and `REMOTE-WS-06` from #1590/#1417 (#1591), `WS-SIDEBAR-08` and `SET-SIDEBAR-01` from #1330 Phase 1a (#1574, #1582), `WS-FEEDBACK-01` from #1529 (#1603), `WS-PALETTE-03` from #1482 (#1589), `WS-PALETTE-04` replacing retired `WS-PALETTE-01` for #1576 (#1600), `WS-CHROME-09` from #1577 (#1581), `DAE-IO-01` and `REMOTE-WS-05` from #1511/#1507 (#1587), and `REMOTE-TERM-13` from #1518/#1592 (#1598, #1594). `TERM-GFX-01` now points to the archived [#1489 spec](../../features/archive/1489-kitty-graphics-protocol.md). Promotion establishes no new pass: recorded run gaps — including native Windows and Linux live checks across this release's changes (#1330/#1582, #1590/#1417, #1529, #1482, #1576, #1577, #1555, #1511/#1507, #1592), physical MacBook sleep/DarkWake/FullWake and display-sleep/clamshell checks (#1518), live Wi-Fi/proxy transitions and 3 s silent-socket probe timeouts (#1592), the live hosted-relay retryable placement Retry toast (#1529), native macOS IME composition in the inline project editor (#1590), held-modifier shortcut pill capture (#1330), and waived hover-tooltip variants (#1482) — remain in their run records and PRs.
 
 The 0.21.1 sweep added 8 full-tier cases and retired 1 superseded one (net +7): `WS-PALETTE-01` and `WS-PALETTE-02` from #559 (#1571), `WS-SIDEBAR-06` from #1567, `TERM-RENDER-08` from #1551/#1549 (#1554), `TERM-FONT-02` replacing retired `TERM-FONT-01` for #1154 (#1557, also dropping the Appearance text preview removed in #1319), `DAE-STOP-03` from #1512 (#1570), `MIS-DRAFT-09` from #1404 (#1562), and `REMOTE-TERM-12` from #1535 (#1578). #1248's two archived mechanical-refactor records ([inline test extraction](../archive/1248-extract-inline-tests.md) and [Files module split](../archive/1248-files-modules.md)) change no production behavior and add no live cases. Promotion establishes no new pass: recorded run gaps — including #1567's unrun live check, #1551's 100%/125% Windows DPI, 1×/2× display move, macOS 125% zoom and Linux fractional scaling checks (and pre-existing Windows Pinyin cross-pane focus bug #1564), #1154's installed Nerd-Font-patched system font priority check, and native Windows/Linux runs for #1512, #1535 and #1404 — remain in their run records and PRs.
 

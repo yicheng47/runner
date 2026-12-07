@@ -1,6 +1,6 @@
 # 1330 — Views-first sidebar
 
-Tracking issue: [#1330](https://github.com/yicheng47/runner/issues/1330) (supersedes [#990](https://github.com/yicheng47/runner/issues/990)). Status: design signed off 2026-12-02; Phase 1a shipped in [#1574](https://github.com/yicheng47/runner/pull/1574) ([brief](../impls/briefs/1330-customizable-sidebar.md)), and Phase 1b is next. Phase 2, custom views, is split out to [#1586](https://github.com/yicheng47/runner/issues/1586) and needs its own design. Design source: `runner/desktop/specs/1330-customizable-sidebar.pen` in `yeelinks_design` (`7039106`), with board PNGs in `runner/desktop/specs/exports/1330-customizable-sidebar/`.
+Tracking issue: [#1330](https://github.com/yicheng47/runner/issues/1330) (supersedes [#990](https://github.com/yicheng47/runner/issues/990)). Status: design signed off 2026-12-02; Phase 1a shipped in [#1574](https://github.com/yicheng47/runner/pull/1574) ([brief at v0.21.2](https://github.com/yicheng47/runner/blob/v0.21.2/docs/impls/briefs/1330-customizable-sidebar.md)), and Phase 1b is next. Phase 2, custom views, is split out to [#1586](https://github.com/yicheng47/runner/issues/1586) and needs its own design. Design source: `runner/desktop/specs/1330-customizable-sidebar.pen` in `yeelinks_design` (`7039106`), with board PNGs in `runner/desktop/specs/exports/1330-customizable-sidebar/`.
 
 ## Motivation
 
