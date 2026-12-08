@@ -69,6 +69,8 @@ pub(crate) struct WindowCoordinator {
     refresh_windows_pending: bool,
     pub(crate) in_flight: bool,
     task: Option<Task<()>>,
+    #[cfg(test)]
+    pub(crate) batch_gates: std::collections::VecDeque<crate::test_support::StagedReplyGate>,
 }
 
 struct WindowBatchOp {
@@ -303,7 +305,14 @@ impl AppStore {
         self.window_coordinator.in_flight = true;
         self.window_entries_epoch = self.window_entries_epoch.wrapping_add(1);
         let client = self.client.clone();
+        #[cfg(test)]
+        let batch_gate = self.window_coordinator.batch_gates.pop_front();
         let bg = cx.background_spawn(async move {
+            #[cfg(test)]
+            let _ack = match batch_gate {
+                Some(gate) => Some(gate.wait().await),
+                None => None,
+            };
             let mut errors = Vec::new();
             let mut viewed_outcomes = Vec::new();
             for label in unregisters {

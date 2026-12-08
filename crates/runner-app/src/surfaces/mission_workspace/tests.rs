@@ -9569,7 +9569,7 @@ fn async_bridge_attach_transitions_chat_and_mission_panes_from_attaching_1626() 
             let gate = self.gates.lock().unwrap().remove(id);
             if let Some((entered, release)) = gate {
                 let _ = entered.send(());
-                let _ = release.recv_timeout(Duration::from_secs(10));
+                let _ = release.recv();
             }
             self.inner.attach(id)
         }
@@ -9581,7 +9581,7 @@ fn async_bridge_attach_transitions_chat_and_mission_panes_from_attaching_1626() 
             let gate = self.gates.lock().unwrap().remove(id);
             if let Some((entered, release)) = gate {
                 let _ = entered.send(());
-                let _ = release.recv_timeout(Duration::from_secs(10));
+                let _ = release.recv();
             }
             self.inner.attach_with_visibility(id, visible)
         }
@@ -9857,6 +9857,736 @@ fn async_bridge_attach_transitions_chat_and_mission_panes_from_attaching_1626() 
         "background-ready pane wake in MissionWorkspace must not issue session_take_resume_on_launch RPCs"
     );
 
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn mission_open_and_grid_hint_never_block_main_thread_1626() {
+    use crate::theme_snapshot::ThemeGuard;
+    use gpui::{AppContext as _, TestAppContext, VisualTestContext};
+    use runner_core::protocol::terminal::{TerminalAttachment, TerminalLifecycle};
+    use runner_core::protocol::window::Subject;
+    use runner_core::protocol::{
+        ClientError, DaemonClient, EventSubscription, Request, Response, Transport,
+    };
+    use runner_daemon::{db, session, shell_path};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Mutex, RwLock};
+
+    struct RecordingMissionTransport {
+        inner: runner_daemon::daemon::InProcessTransport,
+        forbid_foreground_rpcs: AtomicBool,
+        fail_next_grid_hint: AtomicBool,
+        window_set_mission_calls: AtomicUsize,
+        grid_hints: Mutex<Vec<(u16, u16)>>,
+    }
+    impl Transport for RecordingMissionTransport {
+        fn call(&self, request: Request) -> Result<Response, ClientError> {
+            let forbidden = self.forbid_foreground_rpcs.load(Ordering::Acquire);
+            match request {
+                Request::window_set_mission { .. } => {
+                    assert!(
+                        !forbidden,
+                        "window_set_mission must never run synchronously on the foreground turn"
+                    );
+                    self.window_set_mission_calls.fetch_add(1, Ordering::SeqCst);
+                    self.inner.call(request)
+                }
+                Request::report_subjects { .. }
+                | Request::mark_focused { .. }
+                | Request::mark_blurred { .. } => {
+                    assert!(
+                        !forbidden,
+                        "window coordination RPC must never run synchronously on the foreground turn"
+                    );
+                    self.inner.call(request)
+                }
+                Request::mission_grid_hint_set { cols, rows } => {
+                    assert!(
+                        !forbidden,
+                        "mission_grid_hint_set must never run synchronously on the foreground turn"
+                    );
+                    self.grid_hints.lock().unwrap().push((cols, rows));
+                    if self.fail_next_grid_hint.swap(false, Ordering::AcqRel) {
+                        return Err(ClientError::msg("transient mission_grid_hint_set error"));
+                    }
+                    self.inner.call(request)
+                }
+                other => self.inner.call(other),
+            }
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            self.inner.subscribe()
+        }
+        fn attach(&self, id: &str) -> Result<TerminalAttachment, ClientError> {
+            self.inner.attach(id)
+        }
+        fn attach_with_visibility(
+            &self,
+            id: &str,
+            visible: bool,
+        ) -> Result<TerminalAttachment, ClientError> {
+            self.inner.attach_with_visibility(id, visible)
+        }
+        fn observe_terminals(&self, observer: std::sync::Weak<dyn TerminalLifecycle>) {
+            self.inner.observe_terminals(observer);
+        }
+    }
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let env = Arc::new(RwLock::new(shell_path::LoginShellEnv::default()));
+    let discovery = Arc::new(RwLock::new(shell_path::DiscoveryState::startup(None, None)));
+    let core = crate::test_support::core(
+        Arc::new(db::open_fixture_pool(&temp.path().join("runner.db")).unwrap()),
+        temp.path().into(),
+        session::SessionManager::new(
+            env.clone(),
+            discovery.clone(),
+            Arc::new(session::pty_runtime::PtyRuntime::new()),
+        ),
+        env,
+        discovery,
+    );
+    let transport = Arc::new(RecordingMissionTransport {
+        inner: runner_daemon::daemon::InProcessTransport(core.clone()),
+        forbid_foreground_rpcs: AtomicBool::new(false),
+        fail_next_grid_hint: AtomicBool::new(false),
+        window_set_mission_calls: AtomicUsize::new(0),
+        grid_hints: Mutex::default(),
+    });
+    let client = DaemonClient::new(transport.clone());
+
+    let mut cx = TestAppContext::single();
+    let prepared = AppStore::prepare_initial(client.clone(), &core.app_data_dir);
+    let store = cx.new(|cx| {
+        AppStore::from_prepared(
+            core.clone(),
+            client.clone(),
+            prepared,
+            None,
+            None,
+            temp.path().join("settings.json"),
+            AppSettings::default(),
+            None,
+            cx,
+        )
+    });
+    store.update(&mut cx, |store, cx| {
+        crate::app_store::seed_mixed_working_sessions(store);
+        store
+            .test_core
+            .db
+            .get()
+            .unwrap()
+            .execute(
+                "INSERT INTO missions (id, crew_id, title, status, started_at)
+                 VALUES ('second-mission', 'test-crew', 'Second', 'running', '2026-10-06T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        store.refresh(crate::app_store::StoreRefreshKind::Missions, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        cx.set_global(crate::app_store::GlobalAppStore(store.clone()));
+        cx.set_global(crate::WindowLayoutCheckpoint::default());
+        cx.set_global(runner_app::lifecycle::QuitState::default());
+        #[cfg(target_os = "macos")]
+        let updater = cx.new(|cx| crate::Updater::new(false, cx));
+        #[cfg(any(windows, target_os = "linux"))]
+        let updater = cx.new(|cx| crate::Updater::new(false, temp.path().join("updates"), cx));
+        cx.set_global(crate::GlobalUpdater(updater));
+        cx.set_global(GlobalNativePaths(NativePaths::new(
+            temp.path().into(),
+            temp.path().join("logs"),
+        )));
+        cx.set_app_identity("com.wycstudios.runner-dev", "Runner");
+        crate::notifications::install(cx);
+    });
+    let host = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "mission-bg-rpc-1626".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1440.), px(900.)));
+    host.update(&mut visual, |root, window, cx| {
+        window.activate_window();
+        root.sync_window_activation(window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+
+    // 1. `open_mission` routes subjects + focus through `AppStore`'s ordered `WindowCoordinator`
+    //    (zero foreground RPCs, zero uncoordinated `window_set_mission`). Gating an actual
+    //    pending batch while navigating to another mission and blurring the window must converge
+    //    the daemon's final subjects and focus to the newer state.
+    let (batch_gate, batch_handle) = crate::test_support::StagedReplyGate::pair();
+    store.update(&mut visual, |store, _| {
+        store.window_coordinator.batch_gates.push_back(batch_gate);
+    });
+    transport
+        .forbid_foreground_rpcs
+        .store(true, Ordering::Release);
+    host.update(&mut visual, |root, window, cx| {
+        assert!(window.is_window_active());
+        root.open_mission("stale-mission".into(), window, cx);
+    })
+    .unwrap();
+    transport
+        .forbid_foreground_rpcs
+        .store(false, Ordering::Release);
+
+    visual.run_until_parked();
+    assert!(
+        batch_handle.is_entered(),
+        "first open_mission WindowCoordinator batch must enter gate before writing to daemon"
+    );
+    let snapshot_before = core.windows.snapshot();
+    assert!(
+        !snapshot_before.iter().any(|entry| {
+            entry.label == "mission-bg-rpc-1626"
+                && entry
+                    .subjects
+                    .contains(&Subject::Mission("stale-mission".into()))
+        }),
+        "stale-mission subject must remain parked behind WindowCoordinator gate"
+    );
+
+    // While `stale-mission`'s active WindowCoordinator batch is still parked in flight:
+    //   (a) navigate to `test-mission`, and
+    //   (b) blur `host`.
+    transport
+        .forbid_foreground_rpcs
+        .store(true, Ordering::Release);
+    host.update(&mut visual, |root, window, cx| {
+        root.open_mission("test-mission".into(), window, cx);
+    })
+    .unwrap();
+    visual.deactivate_window();
+    host.update(&mut visual, |root, window, cx| {
+        assert!(
+            !window.is_window_active(),
+            "deactivate_window must blur host"
+        );
+        root.sync_window_activation(window, cx);
+    })
+    .unwrap();
+    transport
+        .forbid_foreground_rpcs
+        .store(false, Ordering::Release);
+
+    let batch_applied = batch_handle.release();
+    visual.run_until_parked();
+    assert!(batch_applied.is_applied());
+    assert_eq!(
+        transport.window_set_mission_calls.load(Ordering::SeqCst),
+        0,
+        "open_mission must route through WindowCoordinator rather than uncoordinated window_set_mission"
+    );
+    let final_entry = core
+        .windows
+        .snapshot()
+        .into_iter()
+        .find(|entry| entry.label == "mission-bg-rpc-1626")
+        .expect("host window entry registered in daemon");
+    assert_eq!(
+        final_entry.subjects,
+        vec![Subject::Mission("test-mission".into())],
+        "daemon subjects must converge to test-mission after release"
+    );
+    assert!(
+        !final_entry.focused,
+        "daemon focus must reflect blur rather than open_mission's earlier active snapshot"
+    );
+    assert_eq!(
+        host.read_with(&visual, |root, cx| {
+            root.mission_workspace
+                .read(cx)
+                .mission
+                .as_ref()
+                .map(|m| m.id.clone())
+        })
+        .unwrap()
+        .as_deref(),
+        Some("test-mission")
+    );
+
+    // Also verify navigating away from a mission to Chat while a mission batch is parked
+    // leaves the daemon on Chat (not the stale mission).
+    host.update(&mut visual, |root, window, cx| {
+        window.activate_window();
+        root.sync_window_activation(window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let (nav_gate, nav_handle) = crate::test_support::StagedReplyGate::pair();
+    store.update(&mut visual, |store, _| {
+        store.window_coordinator.batch_gates.push_back(nav_gate);
+    });
+    host.update(&mut visual, |root, window, cx| {
+        root.open_mission("stale-mission".into(), window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert!(nav_handle.is_entered());
+    host.update(&mut visual, |root, _, cx| {
+        root.set_route(AppRoute::Chat, cx);
+    })
+    .unwrap();
+    let nav_applied = nav_handle.release();
+    visual.run_until_parked();
+    assert!(nav_applied.is_applied());
+    let chat_entry = core
+        .windows
+        .snapshot()
+        .into_iter()
+        .find(|entry| entry.label == "mission-bg-rpc-1626")
+        .expect("host window entry after chat navigation");
+    assert!(
+        !chat_entry
+            .subjects
+            .contains(&Subject::Mission("stale-mission".into())),
+        "stale mission batch must not overwrite subsequent Chat navigation"
+    );
+
+    // 2. `AppStore` owns a single persistent serialized `GridHintCoordinator`:
+    //    - Zero foreground RPCs.
+    //    - Switching missions while a write is parked in flight does NOT drop the barrier or let
+    //      the earlier write overwrite the new mission's size.
+    //    - Inactive/secondary workspaces do not poison deduplication; resuming sends the size.
+    host.update(&mut visual, |root, window, cx| {
+        root.open_mission("test-mission".into(), window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+
+    visual.simulate_resize(gpui::size(px(1000.), px(680.)));
+    let size_first = host
+        .update(&mut visual, |root, window, cx| {
+            root.mission_workspace
+                .read(cx)
+                .current_mission_terminal_size(window, cx)
+        })
+        .unwrap();
+    let (hint_gate, hint_handle) = crate::test_support::StagedReplyGate::pair();
+    transport.grid_hints.lock().unwrap().clear();
+    store.update(&mut visual, |store, _| {
+        store.grid_hint.confirmed = None;
+        store.grid_hint.gates.push_back(hint_gate);
+    });
+    host.update(&mut visual, |root, _, cx| {
+        root.mission_workspace.update(cx, |ws, _| {
+            ws.last_grid_hint = None;
+        });
+    })
+    .unwrap();
+    transport
+        .forbid_foreground_rpcs
+        .store(true, Ordering::Release);
+    host.update(&mut visual, |root, window, cx| {
+        root.mission_workspace.update(cx, |ws, cx| {
+            ws.sync_mission_grid_hint(window, cx);
+        });
+    })
+    .unwrap();
+    transport
+        .forbid_foreground_rpcs
+        .store(false, Ordering::Release);
+    assert!(transport.grid_hints.lock().unwrap().is_empty());
+
+    visual.run_until_parked();
+    assert!(
+        hint_handle.is_entered(),
+        "first mission_grid_hint_set must park on AppStore GridHintCoordinator gate"
+    );
+    assert!(transport.grid_hints.lock().unwrap().is_empty());
+
+    // Switch missions AND resize while the first write is still parked in flight.
+    visual.simulate_resize(gpui::size(px(1600.), px(960.)));
+    let size_second = host
+        .update(&mut visual, |root, window, cx| {
+            root.mission_workspace
+                .read(cx)
+                .current_mission_terminal_size(window, cx)
+        })
+        .unwrap();
+    assert_ne!(size_first, size_second);
+    transport
+        .forbid_foreground_rpcs
+        .store(true, Ordering::Release);
+    host.update(&mut visual, |root, window, cx| {
+        root.open_mission("stale-mission".into(), window, cx);
+        root.mission_workspace.update(cx, |ws, cx| {
+            ws.sync_mission_grid_hint(window, cx);
+        });
+    })
+    .unwrap();
+    transport
+        .forbid_foreground_rpcs
+        .store(false, Ordering::Release);
+    visual.run_until_parked();
+    assert!(
+        transport.grid_hints.lock().unwrap().is_empty(),
+        "second mission's grid hint must wait behind the in-flight write"
+    );
+
+    let hint_applied = hint_handle.release();
+    visual.run_until_parked();
+    assert!(hint_applied.is_applied());
+    let recorded_hints = transport.grid_hints.lock().unwrap().clone();
+    assert_eq!(
+        recorded_hints,
+        vec![size_first, size_second],
+        "AppStore GridHintCoordinator must serialize earlier then newer size across mission switch"
+    );
+    assert_eq!(
+        *core.mission_grid_hint.lock().unwrap(),
+        Some(size_second),
+        "daemon's final global grid hint must match the newer mission's size"
+    );
+    store.read_with(&visual, |store, _| {
+        assert!(!store.grid_hint.in_flight);
+        assert!(store.grid_hint.task.is_none());
+        assert_eq!(store.grid_hint.confirmed, Some(size_second));
+    });
+
+    // Secondary workspace skips publishing without poisoning `confirmed`; once it becomes
+    // primary again at that size, `sync_mission_grid_hint` publishes it.
+    visual.simulate_resize(gpui::size(px(1200.), px(760.)));
+    let size_resumed = host
+        .update(&mut visual, |root, window, cx| {
+            root.mission_workspace
+                .read(cx)
+                .current_mission_terminal_size(window, cx)
+        })
+        .unwrap();
+    assert_ne!(size_resumed, size_second);
+    transport.grid_hints.lock().unwrap().clear();
+    host.update(&mut visual, |root, window, cx| {
+        root.mission_workspace.update(cx, |ws, cx| {
+            ws.secondary = true;
+            ws.sync_mission_grid_hint(window, cx);
+        });
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert!(
+        transport.grid_hints.lock().unwrap().is_empty(),
+        "secondary workspace must not send a grid hint"
+    );
+    store.read_with(&visual, |store, _| {
+        assert_eq!(
+            store.grid_hint.confirmed,
+            Some(size_second),
+            "skipped secondary update must not poison confirmed grid hint"
+        );
+    });
+    host.update(&mut visual, |root, window, cx| {
+        root.mission_workspace.update(cx, |ws, cx| {
+            ws.secondary = false;
+            ws.sync_mission_grid_hint(window, cx);
+        });
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        *transport.grid_hints.lock().unwrap(),
+        vec![size_resumed],
+        "resuming as primary at the previously skipped size must publish it"
+    );
+    assert_eq!(*core.mission_grid_hint.lock().unwrap(), Some(size_resumed));
+
+    // 3. Two differently sized mission windows (both primary for distinct missions) must NOT
+    //    ping-pong on repeated store notifications, a real resize in one window must not be
+    //    overwritten by an unchanged background window, and a failed publish must retry on
+    //    the failing workspace without waking the unchanged sibling window.
+    let second_window = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "mission-second-window-1626".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let mut visual_b = VisualTestContext::from_window(second_window.into(), &cx);
+    visual_b.simulate_resize(gpui::size(px(1560.), px(940.)));
+    host.update(&mut visual, |root, window, cx| {
+        root.open_mission("test-mission".into(), window, cx);
+    })
+    .unwrap();
+    second_window
+        .update(&mut visual_b, |root, window, cx| {
+            root.open_mission("second-mission".into(), window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    visual_b.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        root.mission_workspace.update(cx, |ws, cx| {
+            assert!(!ws.secondary);
+            ws.sync_mission_grid_hint(window, cx);
+        });
+    })
+    .unwrap();
+    second_window
+        .update(&mut visual_b, |root, window, cx| {
+            root.mission_workspace.update(cx, |ws, cx| {
+                assert!(!ws.secondary);
+                ws.sync_mission_grid_hint(window, cx);
+            });
+        })
+        .unwrap();
+    visual.run_until_parked();
+    visual_b.run_until_parked();
+    let size_win_a = host
+        .update(&mut visual, |root, window, cx| {
+            root.mission_workspace
+                .read(cx)
+                .current_mission_terminal_size(window, cx)
+        })
+        .unwrap();
+    let size_win_b = second_window
+        .update(&mut visual_b, |root, window, cx| {
+            root.mission_workspace
+                .read(cx)
+                .current_mission_terminal_size(window, cx)
+        })
+        .unwrap();
+    assert_ne!(size_win_a, size_win_b);
+    assert_eq!(*core.mission_grid_hint.lock().unwrap(), Some(size_win_b));
+
+    // Repeated store notifications and unchanged sync callbacks on both windows emit zero RPCs.
+    transport.grid_hints.lock().unwrap().clear();
+    for _ in 0..3 {
+        store.update(&mut visual, |store, cx| {
+            store.revisions.activity = store.revisions.activity.wrapping_add(1);
+            cx.notify();
+        });
+        host.update(&mut visual, |root, window, cx| {
+            root.mission_workspace
+                .update(cx, |ws, cx| ws.sync_mission_grid_hint(window, cx));
+        })
+        .unwrap();
+        second_window
+            .update(&mut visual_b, |root, window, cx| {
+                root.mission_workspace
+                    .update(cx, |ws, cx| ws.sync_mission_grid_hint(window, cx));
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual_b.run_until_parked();
+    }
+    assert!(
+        transport.grid_hints.lock().unwrap().is_empty(),
+        "unchanged differently sized mission windows must not ping-pong grid hints"
+    );
+    assert_eq!(*core.mission_grid_hint.lock().unwrap(), Some(size_win_b));
+
+    // A genuine resize in Window A publishes A2; subsequent unchanged callbacks from Window B
+    // must NOT overwrite A2 with B's older size.
+    visual.simulate_resize(gpui::size(px(1100.), px(700.)));
+    let size_win_a2 = host
+        .update(&mut visual, |root, window, cx| {
+            root.mission_workspace
+                .read(cx)
+                .current_mission_terminal_size(window, cx)
+        })
+        .unwrap();
+    assert_ne!(size_win_a2, size_win_a);
+    assert_ne!(size_win_a2, size_win_b);
+    host.update(&mut visual, |root, window, cx| {
+        root.mission_workspace
+            .update(cx, |ws, cx| ws.sync_mission_grid_hint(window, cx));
+    })
+    .unwrap();
+    visual.run_until_parked();
+    second_window
+        .update(&mut visual_b, |root, window, cx| {
+            root.mission_workspace
+                .update(cx, |ws, cx| ws.sync_mission_grid_hint(window, cx));
+        })
+        .unwrap();
+    visual_b.run_until_parked();
+    assert_eq!(*transport.grid_hints.lock().unwrap(), vec![size_win_a2]);
+    assert_eq!(*core.mission_grid_hint.lock().unwrap(), Some(size_win_a2));
+
+    // A transient publish failure on Window A retries on Window A's next unchanged callback
+    // while unchanged Window B stays silent.
+    transport.grid_hints.lock().unwrap().clear();
+    transport.fail_next_grid_hint.store(true, Ordering::Release);
+    visual.simulate_resize(gpui::size(px(1260.), px(800.)));
+    let size_win_a3 = host
+        .update(&mut visual, |root, window, cx| {
+            root.mission_workspace
+                .read(cx)
+                .current_mission_terminal_size(window, cx)
+        })
+        .unwrap();
+    assert_ne!(size_win_a3, size_win_a2);
+    host.update(&mut visual, |root, window, cx| {
+        root.mission_workspace
+            .update(cx, |ws, cx| ws.sync_mission_grid_hint(window, cx));
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert_eq!(*transport.grid_hints.lock().unwrap(), vec![size_win_a3]);
+    assert_eq!(*core.mission_grid_hint.lock().unwrap(), Some(size_win_a2));
+
+    // Unchanged Window B still does not overwrite; Window A retries and confirms `size_win_a3`.
+    second_window
+        .update(&mut visual_b, |root, window, cx| {
+            root.mission_workspace
+                .update(cx, |ws, cx| ws.sync_mission_grid_hint(window, cx));
+        })
+        .unwrap();
+    visual_b.run_until_parked();
+    assert_eq!(*transport.grid_hints.lock().unwrap(), vec![size_win_a3]);
+
+    host.update(&mut visual, |root, window, cx| {
+        root.mission_workspace
+            .update(cx, |ws, cx| ws.sync_mission_grid_hint(window, cx));
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        *transport.grid_hints.lock().unwrap(),
+        vec![size_win_a3, size_win_a3]
+    );
+    assert_eq!(*core.mission_grid_hint.lock().unwrap(), Some(size_win_a3));
+
+    // When Window A fails and Window B then genuinely resizes (while Window B's write is
+    // still parked in flight), Window A's obsolete retry eligibility must retire immediately
+    // so an unchanged callback from Window A cannot queue behind Window B and overwrite B.
+    transport.grid_hints.lock().unwrap().clear();
+    transport.fail_next_grid_hint.store(true, Ordering::Release);
+    visual.simulate_resize(gpui::size(px(1180.), px(740.)));
+    let size_win_a4 = host
+        .update(&mut visual, |root, window, cx| {
+            root.mission_workspace
+                .read(cx)
+                .current_mission_terminal_size(window, cx)
+        })
+        .unwrap();
+    assert_ne!(size_win_a4, size_win_a3);
+    host.update(&mut visual, |root, window, cx| {
+        root.mission_workspace
+            .update(cx, |ws, cx| ws.sync_mission_grid_hint(window, cx));
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert_eq!(*transport.grid_hints.lock().unwrap(), vec![size_win_a4]);
+    assert_eq!(*core.mission_grid_hint.lock().unwrap(), Some(size_win_a3));
+
+    let (win_b_gate, win_b_handle) = crate::test_support::StagedReplyGate::pair();
+    store.update(&mut visual_b, |store, _| {
+        store.grid_hint.gates.push_back(win_b_gate);
+    });
+    visual_b.simulate_resize(gpui::size(px(1640.), px(980.)));
+    let size_win_b2 = second_window
+        .update(&mut visual_b, |root, window, cx| {
+            root.mission_workspace
+                .read(cx)
+                .current_mission_terminal_size(window, cx)
+        })
+        .unwrap();
+    assert_ne!(size_win_b2, size_win_b);
+    assert_ne!(size_win_b2, size_win_a4);
+    second_window
+        .update(&mut visual_b, |root, window, cx| {
+            root.mission_workspace
+                .update(cx, |ws, cx| ws.sync_mission_grid_hint(window, cx));
+        })
+        .unwrap();
+    visual_b.run_until_parked();
+    assert!(
+        win_b_handle.is_entered(),
+        "Window B's newer resize write must park behind its staged gate"
+    );
+
+    // Unchanged callback from Window A while Window B's newer write is parked must NOT
+    // re-queue Window A's obsolete failed size behind Window B.
+    host.update(&mut visual, |root, window, cx| {
+        root.mission_workspace
+            .update(cx, |ws, cx| ws.sync_mission_grid_hint(window, cx));
+    })
+    .unwrap();
+    visual.run_until_parked();
+
+    let win_b_applied = win_b_handle.release();
+    visual.run_until_parked();
+    visual_b.run_until_parked();
+    assert!(win_b_applied.is_applied());
+    assert_eq!(
+        *transport.grid_hints.lock().unwrap(),
+        vec![size_win_a4, size_win_b2],
+        "obsolete failed Window A must not queue behind Window B's newer resize"
+    );
+    assert_eq!(
+        *core.mission_grid_hint.lock().unwrap(),
+        Some(size_win_b2),
+        "daemon must retain Window B's newer size"
+    );
+
+    // 4. Remote MissionWorkspace retry/enqueue must never publish a remote mission ID into
+    //    the local daemon's window registry.
+    let snapshot_state = |entries: Vec<runner_core::protocol::WindowEntry>| {
+        entries
+            .into_iter()
+            .map(|e| (e.label, e.subjects, e.focused))
+            .collect::<Vec<_>>()
+    };
+    let snapshot_before_remote_retry = snapshot_state(core.windows.snapshot());
+    host.update(&mut visual, |_, window, cx| {
+        let access = crate::surfaces::front_page::RemoteAccess::new(
+            crate::surfaces::front_page::FrontPageTarget::Remote {
+                computer: "host-remote".into(),
+                fingerprint: "fp-remote".into(),
+                generation: 1,
+            },
+        );
+        let remote_client = crate::surfaces::front_page::FrontPageClient::remote(
+            store.read(cx).client.clone(),
+            access,
+        );
+        let shell = cx.weak_entity();
+        let remote_ws = cx.new(|ws_cx| {
+            MissionWorkspace::new_remote(
+                "mission-bg-rpc-1626".into(),
+                shell,
+                store.clone(),
+                remote_client,
+                window,
+                ws_cx,
+            )
+        });
+        remote_ws.update(cx, |ws, ws_cx| {
+            ws.enqueue_mission_window_state("remote-mission-99", window, ws_cx);
+            ws.open_mission("remote-mission-99".into(), window, ws_cx);
+        });
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        snapshot_state(core.windows.snapshot()),
+        snapshot_before_remote_retry,
+        "remote mission retry must leave the local daemon window registry unchanged"
+    );
+
+    second_window
+        .update(&mut visual_b, |_, window, _| window.remove_window())
+        .unwrap();
     host.update(&mut visual, |_, window, _| window.remove_window())
         .unwrap();
 }

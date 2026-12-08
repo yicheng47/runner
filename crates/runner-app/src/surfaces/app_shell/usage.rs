@@ -8,9 +8,6 @@ pub(crate) struct UsageState {
     pub(crate) claude_account_picker: Option<Entity<runner_app::ui::select::StyledSelect>>,
     pub(crate) anchor: Option<Bounds<Pixels>>,
     pub(crate) installed: Vec<Runtime>,
-    pub(crate) checked: Option<Vec<Runtime>>,
-    pub(crate) sidebar: Option<Vec<Runtime>>,
-    pub(crate) enabled: Option<Vec<Runtime>>,
 }
 
 impl UsageState {
@@ -30,12 +27,6 @@ impl UsageState {
         self.open
     }
 
-    pub(crate) fn clear_daemon_sync(&mut self) {
-        self.checked = None;
-        self.sidebar = None;
-        self.enabled = None;
-    }
-
     pub(crate) fn visible_runtimes(&self, enabled: &[Runtime]) -> Vec<Runtime> {
         visible_usage_runtimes(&self.installed, enabled)
     }
@@ -47,18 +38,15 @@ impl UsageState {
 
 /// Agents whose remote latest version (npm or release manifest) is newer than
 /// the installed version.
-pub(crate) fn agents_with_updates(core: &DaemonClient) -> Vec<Runtime> {
-    core.runtime_status_list()
-        .ok()
-        .map(|status| {
-            status
-                .runtimes
-                .into_iter()
-                .filter(|runtime| runtime.available_version.is_some())
-                .map(|runtime| runtime.name)
-                .collect()
-        })
-        .unwrap_or_default()
+pub(crate) fn agents_with_updates_from_status(
+    status: &runner_core::protocol::RuntimeStatusResponse,
+) -> Vec<Runtime> {
+    status
+        .runtimes
+        .iter()
+        .filter(|runtime| runtime.available_version.is_some())
+        .map(|runtime| runtime.name)
+        .collect()
 }
 
 /// The Agents settings link carries a dot while an enabled agent has an update.
@@ -74,27 +62,24 @@ pub(crate) fn update_dot_visible(
     })
 }
 
-pub(crate) fn usage_installed(core: &DaemonClient) -> Vec<Runtime> {
-    core.runtime_status_list()
-        .ok()
-        .map(|status| {
-            status
-                .runtimes
-                .into_iter()
-                .filter(|runtime| {
-                    crate::runtime_ui::catalog_capabilities(&[], runtime.name.key()).usage
-                        && matches!(
-                            runtime.effective_source,
-                            Some(
-                                runner_core::protocol::RuntimeCommandSource::Detected
-                                    | runner_core::protocol::RuntimeCommandSource::Override
-                            )
-                        )
-                })
-                .map(|runtime| runtime.name)
-                .collect()
+pub(crate) fn usage_installed_from_status(
+    status: &runner_core::protocol::RuntimeStatusResponse,
+) -> Vec<Runtime> {
+    status
+        .runtimes
+        .iter()
+        .filter(|runtime| {
+            crate::runtime_ui::catalog_capabilities(&[], runtime.name.key()).usage
+                && matches!(
+                    runtime.effective_source,
+                    Some(
+                        runner_core::protocol::RuntimeCommandSource::Detected
+                            | runner_core::protocol::RuntimeCommandSource::Override
+                    )
+                )
         })
-        .unwrap_or_default()
+        .map(|runtime| runtime.name)
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

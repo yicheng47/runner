@@ -107,71 +107,144 @@ impl NativeRoot {
                 while let Ok(pending) = runtime_event_rx.try_recv() {
                     events.push(pending);
                 }
-                let runtime_changed = events.iter().any(|event| event.name == "runtime/changed");
+                let mut runtime_changed = false;
                 if weak
                     .update_in(cx, |this, window, cx| {
                         for event in &events {
-                            if event.name == "runtime/task-changed" {
-                                if let Ok(tasks) = serde_json::from_value(event.payload.clone()) {
-                                    this.apply_agent_tasks(tasks, window, cx);
+                            match event.name.as_str() {
+                                "runtime/task-changed" => {
+                                    if let Ok(tasks) =
+                                        serde_json::from_value(event.payload.clone())
+                                    {
+                                        this.apply_agent_tasks(tasks, window, cx);
+                                    }
                                 }
+                                "runtime/changed" => {
+                                    runtime_changed = true;
+                                }
+                                _ => {}
                             }
                         }
                         if runtime_changed {
-                            this.refresh_start_chat_runtimes(cx);
-                            this.refresh_role_form_runtimes(cx);
-                            this.refresh_add_slot_runtimes(cx);
-                            this.refresh_slot_override_runtimes(cx);
-                            this.refresh_agents_pane(cx);
-                            if !this.remote_client.is_active() {
-                                this.setup.refresh(&this.app_store, cx);
-                            }
-                            this.usage.installed =
-                                crate::surfaces::app_shell::usage_installed(this.core(cx));
-                            let runtimes = this
-                                .core(cx)
-                                .runtime_status_list()
-                                .ok()
-                                .into_iter()
-                                .flat_map(|status| status.runtimes)
-                                .collect::<Vec<_>>();
-                            let supported = runtimes
-                                .iter()
-                                .filter(|runtime| !runtime.below_minimum)
-                                .map(|runtime| runtime.name)
-                                .collect::<Vec<_>>();
-                            let verified_supported = runtimes
-                                .iter()
-                                .filter(|runtime| {
-                                    runtime.installed_version.is_some() && !runtime.below_minimum
-                                })
-                                .map(|runtime| runtime.name)
-                                .collect::<Vec<_>>();
-                            this.clear_unblocked_gates(
-                                &surfaces::front_page::FrontPageTarget::Local,
-                                &supported,
-                            );
-                            this.retire_obsolete_startup_errors(
-                                &surfaces::front_page::FrontPageTarget::Local,
-                                &verified_supported,
-                                cx,
-                            );
-                            this.agent_tasks.minimums = runtimes
-                                .into_iter()
-                                .filter(|runtime| runtime.below_minimum)
-                                .filter_map(|runtime| {
-                                    Some((
-                                        runtime.name,
-                                        runner_core::protocol::RuntimeVersionGate {
-                                            runtime: runtime.name,
-                                            installed_version: runtime.installed_version?,
-                                            min_version: runtime.min_version?,
-                                        },
-                                    ))
-                                })
-                                .collect();
-                            this.agent_updates =
-                                crate::surfaces::app_shell::agents_with_updates(this.core(cx));
+                            this.runtime_changed_generation =
+                                this.runtime_changed_generation.wrapping_add(1);
+                            let generation = this.runtime_changed_generation;
+                            let client = this.core(cx).clone();
+                            #[cfg(test)]
+                            let gate = this.runtime_changed_gates.lock().unwrap().pop_front();
+                            this.runtime_changed_task =
+                                Some(cx.spawn_in(window, async move |weak, cx| {
+                                    let (status, checking, catalog) = cx
+                                        .background_spawn(async move {
+                                            #[cfg(test)]
+                                            let _ack = match gate {
+                                                Some(gate) => Some(gate.wait().await),
+                                                None => None,
+                                            };
+                                            let status = client
+                                                .runtime_status_list()
+                                                .map_err(|error| error.to_string());
+                                            let checking = client
+                                                .discovery_snapshot()
+                                                .is_ok_and(|state| state.checking);
+                                            let catalog = client
+                                                .runtime_catalog()
+                                                .map_err(|error| error.to_string());
+                                            (status, checking, catalog)
+                                        })
+                                        .await;
+                                    let _ = weak.update_in(cx, |this, _, cx| {
+                                        if this.runtime_changed_generation != generation {
+                                            return;
+                                        }
+                                        this.runtime_changed_task = None;
+                                        let (selectable, _, selectable_error) =
+                                            crate::surfaces::start_chat::selectable_runtimes_from_catalog(
+                                                catalog.clone(),
+                                                checking,
+                                                this.settings(cx),
+                                            );
+                                        this.refresh_start_chat_runtimes_with(
+                                            selectable,
+                                            selectable_error,
+                                            cx,
+                                        );
+                                        this.refresh_role_form_runtimes_with(
+                                            &catalog, checking, cx,
+                                        );
+                                        this.refresh_add_slot_runtimes_with(&catalog, cx);
+                                        this.refresh_slot_override_runtimes_with(
+                                            &catalog, checking, cx,
+                                        );
+                                        this.refresh_agents_pane_with(
+                                            status.clone(),
+                                            catalog.clone(),
+                                            cx,
+                                        );
+                                        let status = status.ok();
+                                        if !this.remote_client.is_active() {
+                                            this.setup.refresh_with(
+                                                &this.app_store,
+                                                status.clone(),
+                                                catalog.unwrap_or_default(),
+                                                cx,
+                                            );
+                                        }
+                                        this.usage.installed = status
+                                            .as_ref()
+                                            .map(
+                                                crate::surfaces::app_shell::usage_installed_from_status,
+                                            )
+                                            .unwrap_or_default();
+                                        this.agent_updates = status
+                                            .as_ref()
+                                            .map(
+                                                crate::surfaces::app_shell::agents_with_updates_from_status,
+                                            )
+                                            .unwrap_or_default();
+                                        let runtimes = status
+                                            .map(|status| status.runtimes)
+                                            .unwrap_or_default();
+                                        let supported = runtimes
+                                            .iter()
+                                            .filter(|runtime| !runtime.below_minimum)
+                                            .map(|runtime| runtime.name)
+                                            .collect::<Vec<_>>();
+                                        let verified_supported = runtimes
+                                            .iter()
+                                            .filter(|runtime| {
+                                                runtime.installed_version.is_some()
+                                                    && !runtime.below_minimum
+                                            })
+                                            .map(|runtime| runtime.name)
+                                            .collect::<Vec<_>>();
+                                        this.clear_unblocked_gates(
+                                            &surfaces::front_page::FrontPageTarget::Local,
+                                            &supported,
+                                        );
+                                        this.retire_obsolete_startup_errors(
+                                            &surfaces::front_page::FrontPageTarget::Local,
+                                            &verified_supported,
+                                            cx,
+                                        );
+                                        this.agent_tasks.minimums = runtimes
+                                            .into_iter()
+                                            .filter(|runtime| runtime.below_minimum)
+                                            .filter_map(|runtime| {
+                                                Some((
+                                                    runtime.name,
+                                                    runner_core::protocol::RuntimeVersionGate {
+                                                        runtime: runtime.name,
+                                                        installed_version: runtime
+                                                            .installed_version?,
+                                                        min_version: runtime.min_version?,
+                                                    },
+                                                ))
+                                            })
+                                            .collect();
+                                        cx.notify();
+                                    });
+                                }));
                         }
                         cx.notify();
                     })
@@ -319,6 +392,31 @@ impl NativeRoot {
             window,
             cx,
         );
+        let initial_runtime_status = core.runtime_status_list().ok();
+        let initial_usage_installed = initial_runtime_status
+            .as_ref()
+            .map(crate::surfaces::app_shell::usage_installed_from_status)
+            .unwrap_or_default();
+        let initial_agent_updates = initial_runtime_status
+            .as_ref()
+            .map(crate::surfaces::app_shell::agents_with_updates_from_status)
+            .unwrap_or_default();
+        let initial_minimums = initial_runtime_status
+            .into_iter()
+            .flat_map(|status| status.runtimes)
+            .filter(|runtime| runtime.below_minimum)
+            .filter_map(|runtime| {
+                Some((
+                    runtime.name,
+                    runner_core::protocol::RuntimeVersionGate {
+                        runtime: runtime.name,
+                        installed_version: runtime.installed_version?,
+                        min_version: runtime.min_version?,
+                    },
+                ))
+            })
+            .collect();
+
         let mut root = Self {
             remote_client,
             composition,
@@ -357,28 +455,18 @@ impl NativeRoot {
             panes: surfaces::panes::PaneState::default(),
             #[cfg(test)]
             archive_check_gates: std::collections::VecDeque::new(),
+            runtime_changed_generation: 0,
+            runtime_changed_task: None,
+            #[cfg(test)]
+            runtime_changed_gates: Arc::new(std::sync::Mutex::new(
+                std::collections::VecDeque::new(),
+            )),
             tab_landed_at: None,
             update_popover: crate::surfaces::update_ui::UpdatePopoverState::new(cx),
             quit_dialog: None,
             agent_tasks: surfaces::background_tasks::BackgroundTasks {
                 tasks: core.runtime_task_list().unwrap_or_default(),
-                minimums: core
-                    .runtime_status_list()
-                    .ok()
-                    .into_iter()
-                    .flat_map(|status| status.runtimes)
-                    .filter(|runtime| runtime.below_minimum)
-                    .filter_map(|runtime| {
-                        Some((
-                            runtime.name,
-                            runner_core::protocol::RuntimeVersionGate {
-                                runtime: runtime.name,
-                                installed_version: runtime.installed_version?,
-                                min_version: runtime.min_version?,
-                            },
-                        ))
-                    })
-                    .collect(),
+                minimums: initial_minimums,
                 ..Default::default()
             },
             setup: Default::default(),
@@ -393,10 +481,8 @@ impl NativeRoot {
             route: initial_route.clone(),
             settings_return_route: initial_route,
             settings_return_remote_drawer_shell: None,
-            usage: surfaces::app_shell::UsageState::new(
-                crate::surfaces::app_shell::usage_installed(&core),
-            ),
-            agent_updates: crate::surfaces::app_shell::agents_with_updates(&core),
+            usage: surfaces::app_shell::UsageState::new(initial_usage_installed),
+            agent_updates: initial_agent_updates,
             runtime_navigation_history,
             runtime_navigation_index,
             sidebar_collapsed,

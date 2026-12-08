@@ -1509,9 +1509,16 @@ impl NativeRoot {
         }
     }
 
-    pub(crate) fn refresh_agents_pane(&self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_agents_pane_with(
+        &self,
+        status: Result<runner_core::protocol::RuntimeStatusResponse, String>,
+        catalog: Result<Vec<runner_core::protocol::runtime::RuntimeCatalogEntry>, String>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(agents) = self.settings_page.agents.clone() {
-            agents.update(cx, |pane, pane_cx| pane.refresh(pane_cx));
+            agents.update(cx, |pane, pane_cx| {
+                pane.refresh_with(status, catalog, pane_cx);
+            });
         }
     }
 

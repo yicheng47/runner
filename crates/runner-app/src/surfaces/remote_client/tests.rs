@@ -10887,6 +10887,73 @@ fn duplicate_remote_chat_across_windows_arbitrates_ownership_and_transfers_on_fo
         .unwrap();
     cx.run_until_parked();
 
+    let wait_strictly_later_focus =
+        |store: &Entity<AppStore>, visual: &VisualTestContext, label: &str| {
+            let prev = store.read_with(visual, |store, _| {
+                store
+                    .test_core
+                    .windows
+                    .snapshot()
+                    .into_iter()
+                    .find(|entry| entry.label == label)
+                    .map(|entry| entry.focused_at)
+            });
+            if let Some(prev) = prev {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                while chrono::Utc::now() <= prev {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "clock failed to advance past previous focus timestamp for {label}"
+                    );
+                    std::thread::yield_now();
+                }
+            }
+        };
+    let wait_interactive_and_focused =
+        |handle: gpui::WindowHandle<NativeRoot>, visual: &mut VisualTestContext, label: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                visual.run_until_parked();
+                if let Some(terminal) = handle
+                    .read_with(visual, |root, _| {
+                        root.remote_client
+                            .workspace()
+                            .and_then(|ws| ws.terminals.get("s"))
+                            .map(|pane| pane.attachment.terminal.clone())
+                    })
+                    .unwrap()
+                {
+                    terminal.flush();
+                }
+                visual.run_until_parked();
+                visual
+                    .executor()
+                    .advance_clock(std::time::Duration::from_millis(4));
+                visual.run_until_parked();
+                let ready = handle
+                    .update(visual, |root, window, cx| {
+                        root.session_is_interactive("s", cx)
+                            && root
+                                .remote_client
+                                .workspace()
+                                .and_then(|ws| ws.terminals.get("s"))
+                                .is_some_and(|pane| {
+                                    pane.last_label.2.desktop()
+                                        && pane.attachment.terminal_focus.is_focused(window)
+                                })
+                    })
+                    .unwrap();
+                if ready {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{label} must reach interactive rendered + focused state"
+                );
+                std::thread::yield_now();
+            }
+        };
+
     let mut vis_other = VisualTestContext::from_window(other_host.into(), &cx);
     vis_other.update(|window, _| window.activate_window());
     vis_other.run_until_parked();
@@ -10895,7 +10962,7 @@ fn duplicate_remote_chat_across_windows_arbitrates_ownership_and_transfers_on_fo
     vis_secondary.update(|window, _| window.activate_window());
     vis_secondary.run_until_parked();
 
-    std::thread::sleep(std::time::Duration::from_millis(2));
+    wait_strictly_later_focus(&store, &vis_secondary, "remote-dup-secondary");
     let mut vis_primary = VisualTestContext::from_window(primary.into(), &cx);
     vis_primary.update(|window, _| window.activate_window());
     vis_primary.run_until_parked();
@@ -10983,22 +11050,11 @@ fn duplicate_remote_chat_across_windows_arbitrates_ownership_and_transfers_on_fo
     // automatically so keystrokes route to `secondary` without an extra terminal click.
     *fake.controller.lock().unwrap() = TerminalController::None;
     let claims_before = fake.claims.lock().unwrap().len();
-    std::thread::sleep(std::time::Duration::from_millis(2));
+    wait_strictly_later_focus(&store, &vis_primary, "remote-dup-primary");
     vis_primary.deactivate_window();
     vis_primary.run_until_parked();
     vis_secondary.update(|window, _| window.activate_window());
-    for _ in 0..200 {
-        vis_secondary.run_until_parked();
-        let ready = secondary
-            .read_with(&vis_secondary, |root, cx| {
-                root.session_is_interactive("s", cx)
-            })
-            .unwrap();
-        if ready {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    wait_interactive_and_focused(secondary, &mut vis_secondary, "secondary");
     vis_primary.run_until_parked();
 
     assert!(vis_secondary
@@ -11021,23 +11077,13 @@ fn duplicate_remote_chat_across_windows_arbitrates_ownership_and_transfers_on_fo
     // Switching ownership back to `primary` restores terminal keyboard focus on `primary`
     // without calling `focus_remote_terminal`, and `secondary` receives no keystrokes.
     *fake.controller.lock().unwrap() = TerminalController::None;
-    std::thread::sleep(std::time::Duration::from_millis(2));
+    wait_strictly_later_focus(&store, &vis_secondary, "remote-dup-secondary");
     vis_secondary.deactivate_window();
     vis_secondary.run_until_parked();
     vis_primary.update(|window, _| window.activate_window());
-    for _ in 0..200 {
-        vis_primary.run_until_parked();
-        let ready = primary
-            .read_with(&vis_primary, |root, cx| {
-                root.session_is_interactive("s", cx)
-            })
-            .unwrap();
-        if ready {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    wait_interactive_and_focused(primary, &mut vis_primary, "primary");
     vis_secondary.run_until_parked();
+    assert!(vis_primary.debug_bounds("DUPLICATE_SUBJECT_CARD").is_none());
     assert!(vis_secondary
         .debug_bounds("DUPLICATE_SUBJECT_CARD")
         .is_some());
@@ -15971,7 +16017,7 @@ fn host_store_syncs_sidebar_and_full_enabled_runtimes_and_resyncs_after_disconne
     let (store, _fake, _) = fixture(&mut cx, temp.path());
     let core = store.read_with(&cx, |store, _| store.test_core.clone());
 
-    let window = add_window(&mut cx, &store, temp.path(), "host-daemon-sync");
+    let _window = add_window(&mut cx, &store, temp.path(), "host-daemon-sync");
     cx.run_until_parked();
 
     store.update(&mut cx, |store, cx| {
@@ -16002,13 +16048,11 @@ fn host_store_syncs_sidebar_and_full_enabled_runtimes_and_resyncs_after_disconne
         cx.notify();
     });
     cx.run_until_parked();
-    window
-        .read_with(&cx, |root, _| {
-            assert!(root.usage.enabled.is_none());
-            assert!(root.usage.sidebar.is_none());
-            assert!(root.usage.checked.is_none());
-        })
-        .unwrap();
+    store.read_with(&cx, |store, _| {
+        assert!(store.usage_sync.confirmed_enabled.is_none());
+        assert!(store.usage_sync.confirmed_sidebar.is_none());
+        assert!(store.usage_sync.confirmed_checked.is_none());
+    });
 
     store.update(&mut cx, |store, cx| {
         store.daemon_disconnected = false;

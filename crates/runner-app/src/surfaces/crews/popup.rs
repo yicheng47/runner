@@ -875,7 +875,12 @@ impl NativeRoot {
         cx.notify();
     }
 
-    pub(crate) fn refresh_slot_override_runtimes(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_slot_override_runtimes_with(
+        &mut self,
+        catalog: &Result<Vec<runner_core::protocol::RuntimeCatalogEntry>, String>,
+        checking: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(slot) = self.popup_slot() else {
             return;
         };
@@ -883,11 +888,14 @@ impl NativeRoot {
             return;
         }
         let (mut runtimes, _, error) =
-            crate::surfaces::start_chat::load_selectable_runtimes(self.core(cx), self.settings(cx));
+            crate::surfaces::start_chat::selectable_runtimes_from_catalog(
+                catalog.clone(),
+                checking,
+                self.settings(cx),
+            );
         if error.is_some() {
             return;
         }
-        let core = self.core(cx).clone();
         let Some(form) = self.slot_override_form() else {
             return;
         };
@@ -895,8 +903,18 @@ impl NativeRoot {
             .runtime
             .clone()
             .unwrap_or_else(|| slot.role.runtime.clone());
-        ensure_runtime_present(&core, &mut runtimes, &slot.role.runtime);
-        ensure_runtime_present(&core, &mut runtimes, &runtime);
+        if let Ok(full_catalog) = catalog {
+            crate::surfaces::roles::logic::ensure_runtime_present_from_catalog(
+                full_catalog,
+                &mut runtimes,
+                &slot.role.runtime,
+            );
+            crate::surfaces::roles::logic::ensure_runtime_present_from_catalog(
+                full_catalog,
+                &mut runtimes,
+                &runtime,
+            );
+        }
         let options = slot_runtime_options(&runtimes, &slot.role.runtime, &runtime);
         form.runtimes = runtimes;
         form.runtime_select.update(cx, |select, select_cx| {

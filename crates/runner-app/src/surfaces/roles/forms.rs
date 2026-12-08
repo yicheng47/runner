@@ -63,8 +63,35 @@ impl NativeRoot {
     }
 
     pub(crate) fn refresh_role_form_runtimes(&mut self, cx: &mut Context<Self>) {
+        if self.role_surfaces.create.is_none() && self.role_surfaces.edit.is_none() {
+            return;
+        }
+        let checking = self
+            .core(cx)
+            .discovery_snapshot()
+            .is_ok_and(|state| state.checking);
+        let catalog = self
+            .core(cx)
+            .runtime_catalog()
+            .map_err(|error| error.to_string());
+        self.refresh_role_form_runtimes_with(&catalog, checking, cx);
+    }
+
+    pub(crate) fn refresh_role_form_runtimes_with(
+        &mut self,
+        catalog: &Result<Vec<runner_core::protocol::RuntimeCatalogEntry>, String>,
+        checking: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.role_surfaces.create.is_none() && self.role_surfaces.edit.is_none() {
+            return;
+        }
         let (selectable, agents_checking, agents_error) =
-            crate::surfaces::start_chat::load_selectable_runtimes(self.core(cx), self.settings(cx));
+            crate::surfaces::start_chat::selectable_runtimes_from_catalog(
+                catalog.clone(),
+                checking,
+                self.settings(cx),
+            );
         let catalog_loaded = agents_error.is_none();
         let placeholder = if agents_checking {
             crate::i18n::message("ui.detecting_agents")
@@ -125,14 +152,23 @@ impl NativeRoot {
             }
         }
 
-        let core = self.core(cx).clone();
         if let Some(form) = self.role_surfaces.edit.as_mut() {
             form.agents_checking = agents_checking;
             form.agents_error = agents_error;
             if catalog_loaded {
                 let mut runtimes = selectable;
-                ensure_runtime_present(&core, &mut runtimes, &form.role.runtime);
-                ensure_runtime_present(&core, &mut runtimes, &form.runtime);
+                if let Ok(full_catalog) = catalog {
+                    crate::surfaces::roles::logic::ensure_runtime_present_from_catalog(
+                        full_catalog,
+                        &mut runtimes,
+                        &form.role.runtime,
+                    );
+                    crate::surfaces::roles::logic::ensure_runtime_present_from_catalog(
+                        full_catalog,
+                        &mut runtimes,
+                        &form.runtime,
+                    );
+                }
                 form.runtimes = runtimes;
                 let options = role_edit_runtime_options(&form.runtimes, &form.role, &form.runtime);
                 form.runtime_select.update(cx, |select, select_cx| {

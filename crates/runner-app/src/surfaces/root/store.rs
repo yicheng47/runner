@@ -3,43 +3,8 @@ use super::*;
 impl NativeRoot {
     pub(crate) fn handle_app_store_update(&mut self, cx: &mut Context<Self>) {
         let _turn = crate::stall_watchdog::enter_turn("root.store_update");
-        let core = self.core(cx).clone();
-        let enabled = self.settings(cx).enabled_runtimes();
-        let sidebar = self.settings(cx).usage.sidebar_runtimes();
-        let checked: Vec<_> = self
-            .settings(cx)
-            .model_runtimes()
-            .into_iter()
-            .filter(|runtime| {
-                self.settings(cx)
-                    .usage
-                    .checks(*runtime, self.settings(cx).notifications.usage.near_limit)
-            })
-            .collect();
-        let store = self.app_store.read(cx);
-        if store.daemon_disconnected || store.revisions.restart != self.store_revisions.restart {
-            self.usage.clear_daemon_sync();
-        }
-        if !store.daemon_disconnected
-            && self.usage.checked.as_ref() != Some(&checked)
-            && core.usage_set_checked(checked.clone()).is_ok()
-        {
-            self.usage.checked = Some(checked);
-        }
-        if !store.daemon_disconnected
-            && self.usage.sidebar.as_ref() != Some(&sidebar)
-            && core.usage_set_sidebar(sidebar.clone()).is_ok()
-        {
-            self.usage.sidebar = Some(sidebar);
-        }
-        if !store.daemon_disconnected && self.usage.enabled.as_ref() != Some(&enabled) {
-            if let Ok(changed) = core.usage_set_enabled(enabled.clone()) {
-                self.usage.enabled = Some(enabled);
-                if changed {
-                    cx.notify();
-                }
-            }
-        }
+        self.app_store
+            .update(cx, |store, store_cx| store.sync_usage_to_daemon(store_cx));
         let revisions = self.app_store.read(cx).revisions;
         let previous = self.store_revisions;
         self.store_revisions = revisions;

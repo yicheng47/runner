@@ -293,14 +293,18 @@ impl NativeRoot {
         cx.notify();
     }
 
-    pub(crate) fn refresh_add_slot_runtimes(&mut self, cx: &mut Context<Self>) {
-        let Ok(catalog) = self.core(cx).runtime_catalog() else {
+    pub(crate) fn refresh_add_slot_runtimes_with(
+        &mut self,
+        catalog: &Result<Vec<runner_core::protocol::RuntimeCatalogEntry>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(catalog) = catalog else {
             return;
         };
         let Some(form) = self.crew_surfaces.add_slot.as_mut() else {
             return;
         };
-        form.runtimes = catalog;
+        form.runtimes = catalog.clone();
         let options = add_slot_runtime_options(&form.runtimes, selected_add_slot_role(form));
         form.runtime_select.update(cx, |select, select_cx| {
             select.set_options(options, select_cx)

@@ -22,11 +22,6 @@ impl MissionWorkspace {
             return;
         }
         self.active = true;
-        let _ = self.core(cx).window_set_mission(
-            &self.window_label,
-            &mission_id,
-            window.is_window_active(),
-        );
         let generation = self.prepare_mission(mission_id.clone());
         self.composer_input.update(cx, |input, input_cx| {
             input.reset("", input_cx);
@@ -366,16 +361,34 @@ impl MissionWorkspace {
         });
     }
 
-    fn sync_mission_grid_hint(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn enqueue_mission_window_state(
+        &self,
+        mission_id: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.presentation.is_remote() {
+            return;
+        }
+        let label = self.window_label.clone();
+        let subjects = vec![Subject::Mission(mission_id.to_owned())];
+        let active = window.is_window_active();
+        self.app_store.update(cx, |store, store_cx| {
+            store.enqueue_window_state(&label, subjects, None, Some(active), None, store_cx);
+        });
+    }
+
+    pub(super) fn sync_mission_grid_hint(&mut self, window: &Window, cx: &mut Context<Self>) {
         if !self.is_active(cx) || self.secondary {
+            self.last_grid_hint = None;
             return;
         }
         let (cols, rows) = self.current_mission_terminal_size(window, cx);
-        if self.last_grid_hint == Some((cols, rows)) {
-            return;
-        }
-        self.last_grid_hint = Some((cols, rows));
-        let _ = self.core(cx).mission_grid_hint_set(cols, rows);
+        let publisher = cx.entity_id();
+        let last_sent = self.last_grid_hint;
+        self.last_grid_hint = self.app_store.update(cx, |store, store_cx| {
+            store.sync_mission_grid_hint_for_workspace(publisher, cols, rows, last_sent, store_cx)
+        });
     }
 
     pub(super) fn unattached_ready_mission_session_ids(&self, cx: &App) -> Vec<String> {
@@ -690,6 +703,7 @@ impl MissionWorkspace {
             return;
         }
         if !active {
+            self.last_grid_hint = None;
             return;
         }
         let Some(mission_id) = self.mission_id.as_ref() else {
@@ -704,11 +718,13 @@ impl MissionWorkspace {
         );
         let secondary = state.secondary;
         let primary = state.primary_label;
+        let became_primary = self.secondary && !secondary;
         if secondary != self.secondary || resumed {
             self.secondary = secondary;
             self.duplicate_dismissed = false;
             self.primary_label = primary;
             if secondary {
+                self.last_grid_hint = None;
                 self.attached.clear();
                 window.focus(&self.root_focus, cx);
             } else if let Err(error) = self.ensure_mission_terminals_attached(window, cx) {
@@ -717,6 +733,9 @@ impl MissionWorkspace {
             cx.notify();
         } else {
             self.primary_label = primary;
+        }
+        if became_primary && !resumed {
+            self.schedule_mission_grid_hint(window, cx);
         }
         if resumed {
             if !self.loading && self.mission.is_some() {

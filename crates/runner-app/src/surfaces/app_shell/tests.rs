@@ -3562,3 +3562,601 @@ fn feedback_banners_and_inline_alerts_theme_and_dismiss_across_variants_and_zoom
     host.update(&mut visual, |_, window, _| window.remove_window())
         .unwrap();
 }
+
+#[test]
+fn store_update_and_runtime_changed_never_block_on_usage_or_runtime_rpcs_1626() {
+    use crate::theme_snapshot::ThemeGuard;
+    use gpui::{AppContext as _, TestAppContext, VisualTestContext};
+    use runner_core::protocol::model::Runtime;
+    use runner_core::protocol::terminal::{TerminalAttachment, TerminalLifecycle};
+    use runner_core::protocol::{
+        ClientError, DaemonClient, EventSubscription, Request, Response, RuntimeCommandSource,
+        Transport,
+    };
+    use runner_daemon::{db, session, shell_path};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Mutex, RwLock};
+
+    struct RecordingRpcInProcess {
+        inner: runner_daemon::daemon::InProcessTransport,
+        forbid_foreground_rpcs: AtomicBool,
+        patch_codex_update: AtomicBool,
+        fail_next_checked: AtomicBool,
+        status_calls: AtomicUsize,
+        catalog_calls: AtomicUsize,
+        models_calls: AtomicUsize,
+        checked_history: Mutex<Vec<Vec<Runtime>>>,
+        sidebar_history: Mutex<Vec<Vec<Runtime>>>,
+        enabled_history: Mutex<Vec<Vec<Runtime>>>,
+    }
+    impl Transport for RecordingRpcInProcess {
+        fn call(&self, request: Request) -> Result<Response, ClientError> {
+            let forbidden = self.forbid_foreground_rpcs.load(Ordering::Acquire);
+            match request {
+                Request::usage_set_checked { ref runtimes } => {
+                    assert!(
+                        !forbidden,
+                        "usage_set_checked must never run synchronously on the foreground turn"
+                    );
+                    self.checked_history.lock().unwrap().push(runtimes.clone());
+                    if self.fail_next_checked.swap(false, Ordering::AcqRel) {
+                        return Err(ClientError::msg("transient usage_set_checked timeout"));
+                    }
+                    self.inner.call(request)
+                }
+                Request::usage_set_sidebar { ref runtimes } => {
+                    assert!(
+                        !forbidden,
+                        "usage_set_sidebar must never run synchronously on the foreground turn"
+                    );
+                    self.sidebar_history.lock().unwrap().push(runtimes.clone());
+                    self.inner.call(request)
+                }
+                Request::usage_set_enabled { ref runtimes } => {
+                    assert!(
+                        !forbidden,
+                        "usage_set_enabled must never run synchronously on the foreground turn"
+                    );
+                    self.enabled_history.lock().unwrap().push(runtimes.clone());
+                    self.inner.call(request)
+                }
+                Request::runtime_status_list {} => {
+                    assert!(
+                        !forbidden,
+                        "runtime_status_list must never run synchronously on the foreground turn"
+                    );
+                    self.status_calls.fetch_add(1, Ordering::SeqCst);
+                    let mut response = self.inner.call(request)?;
+                    if self.patch_codex_update.load(Ordering::Acquire) {
+                        if let Response::runtime_status_list(Ok(status)) = &mut response {
+                            if let Some(codex) = status
+                                .runtimes
+                                .iter_mut()
+                                .find(|entry| entry.name == Runtime::Codex)
+                            {
+                                codex.effective_source = Some(RuntimeCommandSource::Detected);
+                                codex.installed_version = Some("1.0.0".into());
+                                codex.available_version = Some("9.9.9".into());
+                                codex.below_minimum = false;
+                            }
+                        }
+                    }
+                    Ok(response)
+                }
+                Request::runtime_catalog {} => {
+                    assert!(
+                        !forbidden,
+                        "runtime_catalog must never run synchronously on the foreground turn"
+                    );
+                    self.catalog_calls.fetch_add(1, Ordering::SeqCst);
+                    self.inner.call(request)
+                }
+                Request::runtime_request_models { .. } => {
+                    assert!(
+                        !forbidden,
+                        "runtime_request_models must never run synchronously on the foreground turn"
+                    );
+                    self.models_calls.fetch_add(1, Ordering::SeqCst);
+                    self.inner.call(request)
+                }
+                other => self.inner.call(other),
+            }
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            self.inner.subscribe()
+        }
+        fn attach(&self, id: &str) -> Result<TerminalAttachment, ClientError> {
+            self.inner.attach(id)
+        }
+        fn attach_with_visibility(
+            &self,
+            id: &str,
+            visible: bool,
+        ) -> Result<TerminalAttachment, ClientError> {
+            self.inner.attach_with_visibility(id, visible)
+        }
+        fn observe_terminals(&self, observer: std::sync::Weak<dyn TerminalLifecycle>) {
+            self.inner.observe_terminals(observer);
+        }
+    }
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let env = Arc::new(RwLock::new(shell_path::LoginShellEnv::default()));
+    let discovery = Arc::new(RwLock::new(shell_path::DiscoveryState::startup(None, None)));
+    let core = crate::test_support::core(
+        Arc::new(db::open_fixture_pool(&temp.path().join("runner.db")).unwrap()),
+        temp.path().into(),
+        session::SessionManager::new(
+            env.clone(),
+            discovery.clone(),
+            Arc::new(session::pty_runtime::PtyRuntime::new()),
+        ),
+        env,
+        discovery,
+    );
+    let events = core.events.clone();
+    let transport = Arc::new(RecordingRpcInProcess {
+        inner: runner_daemon::daemon::InProcessTransport(core.clone()),
+        forbid_foreground_rpcs: AtomicBool::new(false),
+        patch_codex_update: AtomicBool::new(false),
+        fail_next_checked: AtomicBool::new(false),
+        status_calls: AtomicUsize::new(0),
+        catalog_calls: AtomicUsize::new(0),
+        models_calls: AtomicUsize::new(0),
+        checked_history: Mutex::default(),
+        sidebar_history: Mutex::default(),
+        enabled_history: Mutex::default(),
+    });
+    let client = DaemonClient::new(transport.clone());
+
+    let mut cx = TestAppContext::single();
+    let prepared = AppStore::prepare_initial(client.clone(), &core.app_data_dir);
+    let store = cx.new(|cx| {
+        AppStore::from_prepared(
+            core.clone(),
+            client.clone(),
+            prepared,
+            None,
+            None,
+            temp.path().join("settings.json"),
+            AppSettings::default(),
+            None,
+            cx,
+        )
+    });
+    cx.update(|cx| {
+        cx.set_global(crate::app_store::GlobalAppStore(store.clone()));
+        cx.set_global(crate::WindowLayoutCheckpoint::default());
+        cx.set_global(runner_app::lifecycle::QuitState::default());
+        #[cfg(target_os = "macos")]
+        let updater = cx.new(|cx| crate::Updater::new(false, cx));
+        #[cfg(any(windows, target_os = "linux"))]
+        let updater = cx.new(|cx| crate::Updater::new(false, temp.path().join("updates"), cx));
+        cx.set_global(crate::GlobalUpdater(updater));
+        cx.set_global(GlobalNativePaths(NativePaths::new(
+            temp.path().into(),
+            temp.path().join("logs"),
+        )));
+        cx.set_app_identity("com.wycstudios.runner-dev", "Runner");
+        crate::notifications::install(cx);
+    });
+    let host_a = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "async-rpcs-1626-a".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let host_b = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "async-rpcs-1626-b".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    transport.checked_history.lock().unwrap().clear();
+    transport.sidebar_history.lock().unwrap().clear();
+    transport.enabled_history.lock().unwrap().clear();
+
+    // 1. AppStore owns a single serialized usage writer across windows:
+    //    - `handle_app_store_update` runs zero synchronous `usage_set_checked`/`sidebar`/`enabled` RPCs.
+    //    - Gating the first RPC across a daemon disconnect, a settings change, a daemon
+    //      reconnect/restart, and closing one of two windows must never launch a concurrent
+    //      writer or let stale pre-disconnect calls overwrite the newer settings on the daemon.
+    let (sync_gate, sync_handle) = crate::test_support::StagedReplyGate::pair();
+    store.update(&mut cx, |store, _| {
+        store.usage_sync.sync_gates.push_back(sync_gate);
+    });
+
+    transport
+        .forbid_foreground_rpcs
+        .store(true, Ordering::Release);
+    store.update(&mut cx, |store, cx| {
+        store.settings.notifications.usage.near_limit = false;
+        store
+            .settings
+            .disabled_agents
+            .insert(Runtime::Codex.key().to_owned());
+        store.settings.usage.codex = false;
+        store.revisions.settings = store.revisions.settings.wrapping_add(1);
+        cx.notify();
+    });
+    transport
+        .forbid_foreground_rpcs
+        .store(false, Ordering::Release);
+
+    cx.run_until_parked();
+    assert!(
+        sync_handle.is_entered(),
+        "background usage_set_checked must reach its staged gate"
+    );
+    assert!(
+        transport.checked_history.lock().unwrap().is_empty(),
+        "usage_set_checked must stay parked behind the background gate"
+    );
+    assert!(
+        transport.sidebar_history.lock().unwrap().is_empty(),
+        "usage_set_sidebar must stay parked behind the background gate"
+    );
+    assert!(
+        transport.enabled_history.lock().unwrap().is_empty(),
+        "usage_set_enabled must stay parked behind the background gate"
+    );
+
+    // While `usage_set_checked(B)` is still parked in flight:
+    //   (a) daemon disconnects,
+    //   (b) settings flip to C (Codex re-enabled),
+    //   (c) daemon reconnects + restarts,
+    //   (d) window A closes while window B stays open.
+    events.emit(
+        "daemon/disconnected",
+        &serde_json::json!({ "restart_limit": false, "in_use": false, "transport_limit": false }),
+    );
+    cx.run_until_parked();
+
+    transport
+        .forbid_foreground_rpcs
+        .store(true, Ordering::Release);
+    store.update(&mut cx, |store, cx| {
+        store.settings.disabled_agents.remove(Runtime::Codex.key());
+        store.settings.usage.codex = true;
+        store.revisions.settings = store.revisions.settings.wrapping_add(1);
+        cx.notify();
+    });
+    transport
+        .forbid_foreground_rpcs
+        .store(false, Ordering::Release);
+
+    events.emit(
+        "daemon/reconnected",
+        &serde_json::json!({ "same_daemon": false }),
+    );
+    events.emit("daemon/restarted", &serde_json::json!({ "count": 0 }));
+    host_a
+        .update(&mut cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    assert!(
+        transport.checked_history.lock().unwrap().is_empty(),
+        "post-reconnect usage sync must serialize behind the still-in-flight RPC"
+    );
+    assert!(
+        transport.sidebar_history.lock().unwrap().is_empty(),
+        "post-reconnect sidebar sync must serialize behind the still-in-flight RPC"
+    );
+    assert!(
+        transport.enabled_history.lock().unwrap().is_empty(),
+        "post-reconnect enabled sync must serialize behind the still-in-flight RPC"
+    );
+
+    let applied = sync_handle.release();
+    cx.run_until_parked();
+    assert!(applied.is_applied());
+    store.read_with(&cx, |store, _| {
+        assert!(store.usage_sync.task.is_none());
+        assert!(!store.usage_sync.in_flight);
+        assert!(
+            store
+                .usage_sync
+                .confirmed_checked
+                .as_ref()
+                .is_some_and(|v| v.contains(&Runtime::Codex)),
+            "usage_sync.confirmed_checked must converge to the post-reconnect settings"
+        );
+        assert!(
+            store
+                .usage_sync
+                .confirmed_sidebar
+                .as_ref()
+                .is_some_and(|v| v.contains(&Runtime::Codex)),
+            "usage_sync.confirmed_sidebar must converge to the post-reconnect settings"
+        );
+        assert!(
+            store
+                .usage_sync
+                .confirmed_enabled
+                .as_ref()
+                .is_some_and(|v| v.contains(&Runtime::Codex)),
+            "usage_sync.confirmed_enabled must converge to the post-reconnect settings"
+        );
+    });
+    let history = transport.checked_history.lock().unwrap();
+    assert_eq!(
+        history.len(),
+        2,
+        "expected parked pre-disconnect checked call followed by final post-reconnect checked call"
+    );
+    assert!(!history[0].contains(&Runtime::Codex));
+    assert!(history[1].contains(&Runtime::Codex));
+    drop(history);
+    let sidebar_history = transport.sidebar_history.lock().unwrap();
+    assert_eq!(
+        sidebar_history.len(),
+        1,
+        "stale pre-disconnect usage_set_sidebar must never run after disconnect/reconnect"
+    );
+    assert!(sidebar_history[0].contains(&Runtime::Codex));
+    drop(sidebar_history);
+    let enabled_history = transport.enabled_history.lock().unwrap();
+    assert_eq!(
+        enabled_history.len(),
+        1,
+        "stale pre-disconnect usage_set_enabled must never run after disconnect/reconnect"
+    );
+    assert!(enabled_history[0].contains(&Runtime::Codex));
+    drop(enabled_history);
+    assert!(
+        core.usage.shows_in_sidebar(Runtime::Codex),
+        "mock daemon's final sidebar runtimes must reflect the newer settings"
+    );
+    assert!(
+        core.usage.enabled().contains(&Runtime::Codex),
+        "mock daemon's final enabled runtimes must reflect the newer settings"
+    );
+
+    // 1b. Transient `usage_set_checked` error must NOT tight-loop the current drain,
+    //     must preserve the succeeded `usage_set_sidebar`/`usage_set_enabled` confirmations, and
+    //     must retry ONLY the failed field on a subsequent store update with an unchanged settings revision.
+    transport.checked_history.lock().unwrap().clear();
+    transport.sidebar_history.lock().unwrap().clear();
+    transport.enabled_history.lock().unwrap().clear();
+    transport.fail_next_checked.store(true, Ordering::Release);
+    store.update(&mut cx, |store, cx| {
+        store
+            .settings
+            .disabled_agents
+            .insert(Runtime::Codex.key().to_owned());
+        store.settings.usage.codex = false;
+        store.revisions.settings = store.revisions.settings.wrapping_add(1);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let settings_rev_after_failure = store.read_with(&cx, |store, _| {
+        assert!(!store.usage_sync.in_flight);
+        assert!(store.usage_sync.task.is_none());
+        assert!(
+            store.usage_sync.confirmed_checked.is_none(),
+            "failed usage_set_checked must stay unconfirmed"
+        );
+        assert!(
+            store
+                .usage_sync
+                .confirmed_sidebar
+                .as_ref()
+                .is_some_and(|v| !v.contains(&Runtime::Codex)),
+            "succeeded usage_set_sidebar must stay confirmed"
+        );
+        assert!(
+            store
+                .usage_sync
+                .confirmed_enabled
+                .as_ref()
+                .is_some_and(|v| !v.contains(&Runtime::Codex)),
+            "succeeded usage_set_enabled must stay confirmed"
+        );
+        store.revisions.settings
+    });
+    assert_eq!(
+        transport.checked_history.lock().unwrap().len(),
+        1,
+        "failed usage_set_checked must attempt once per drain without tight-looping"
+    );
+    assert_eq!(
+        transport.sidebar_history.lock().unwrap().len(),
+        1,
+        "usage_set_sidebar must run once and succeed"
+    );
+    assert_eq!(
+        transport.enabled_history.lock().unwrap().len(),
+        1,
+        "usage_set_enabled must run once and succeed"
+    );
+
+    // Trigger an unrelated store update with the exact same `revisions.settings`.
+    store.update(&mut cx, |store, cx| {
+        store.revisions.activity = store.revisions.activity.wrapping_add(1);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    store.read_with(&cx, |store, _| {
+        assert_eq!(store.revisions.settings, settings_rev_after_failure);
+        assert!(!store.usage_sync.in_flight);
+        assert!(store.usage_sync.task.is_none());
+        assert!(
+            store
+                .usage_sync
+                .confirmed_checked
+                .as_ref()
+                .is_some_and(|v| !v.contains(&Runtime::Codex)),
+            "later store update must retry and confirm the failed usage_set_checked field"
+        );
+    });
+    assert_eq!(
+        transport.checked_history.lock().unwrap().len(),
+        2,
+        "unchanged-settings store update must retry the failed usage_set_checked field"
+    );
+    assert_eq!(
+        transport.sidebar_history.lock().unwrap().len(),
+        1,
+        "already-confirmed usage_set_sidebar must stay deduplicated during retry"
+    );
+    assert_eq!(
+        transport.enabled_history.lock().unwrap().len(),
+        1,
+        "already-confirmed usage_set_enabled must stay deduplicated during retry"
+    );
+    // One more unrelated store update now that both fields succeeded must emit zero RPCs.
+    store.update(&mut cx, |store, cx| {
+        store.revisions.activity = store.revisions.activity.wrapping_add(1);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(transport.checked_history.lock().unwrap().len(), 2);
+    assert_eq!(transport.enabled_history.lock().unwrap().len(), 1);
+    // Restore Codex enabled for the `runtime/changed` and `request_model_catalog` checks below.
+    store.update(&mut cx, |store, cx| {
+        store.settings.disabled_agents.remove(Runtime::Codex.key());
+        store.settings.usage.codex = true;
+        store.revisions.settings = store.revisions.settings.wrapping_add(1);
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    // 2. With Settings > Agents instantiated, `runtime/changed` fetches `runtime_status_list`
+    //    and `runtime_catalog` once on the background task (zero foreground RPCs, zero duplicate
+    //    AgentsPane refetch), keeps UI turns responsive while gated, and updates AgentsPane once
+    //    released.
+    let mut visual = VisualTestContext::from_window(host_b.into(), &cx);
+    host_b
+        .update(&mut visual, |root, window, cx| {
+            root.enter_settings_pane(crate::SettingsPane::Agents, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(host_b
+        .read_with(&visual, |root, _| root.agents_pane_for_test().is_some())
+        .unwrap());
+
+    transport.patch_codex_update.store(true, Ordering::Release);
+    let status_calls_before = transport.status_calls.load(Ordering::SeqCst);
+    let catalog_calls_before = transport.catalog_calls.load(Ordering::SeqCst);
+    let (rt_gate, rt_handle) = crate::test_support::StagedReplyGate::pair();
+    host_b
+        .read_with(&visual, |root, _| {
+            root.runtime_changed_gates
+                .lock()
+                .unwrap()
+                .push_back(rt_gate);
+        })
+        .unwrap();
+
+    events.emit("runtime/changed", &serde_json::Value::Null);
+    visual.run_until_parked();
+    assert!(
+        rt_handle.is_entered(),
+        "runtime/changed background fetch must reach its staged gate"
+    );
+    assert_eq!(
+        transport.status_calls.load(Ordering::SeqCst),
+        status_calls_before,
+        "runtime_status_list must wait behind background gate"
+    );
+    assert_eq!(
+        transport.catalog_calls.load(Ordering::SeqCst),
+        catalog_calls_before,
+        "runtime_catalog must wait behind background gate"
+    );
+
+    // Foreground store update + render run cleanly with zero RPCs while `runtime/changed`
+    // is parked in the background.
+    transport
+        .forbid_foreground_rpcs
+        .store(true, Ordering::Release);
+    host_b
+        .update(&mut visual, |root, _, cx| {
+            root.handle_app_store_update(cx);
+            cx.notify();
+        })
+        .unwrap();
+    visual.refresh().unwrap();
+    transport
+        .forbid_foreground_rpcs
+        .store(false, Ordering::Release);
+
+    let rt_applied = rt_handle.release();
+    visual.run_until_parked();
+    assert!(rt_applied.is_applied());
+    host_b
+        .read_with(&visual, |root, cx| {
+            assert!(
+                root.usage.installed.contains(&Runtime::Codex),
+                "usage.installed must converge from background RuntimeStatusResponse"
+            );
+            assert!(
+                root.agent_updates.contains(&Runtime::Codex),
+                "agent_updates must converge from background RuntimeStatusResponse"
+            );
+            let agents_entity = root
+                .agents_pane_for_test()
+                .expect("AgentsPane stays instantiated");
+            let agents = agents_entity.read(cx);
+            let codex = agents
+                .status()
+                .expect("AgentsPane must apply prefetched RuntimeStatusResponse")
+                .runtimes
+                .iter()
+                .find(|entry| entry.name == Runtime::Codex)
+                .expect("Codex entry");
+            assert_eq!(codex.available_version.as_deref(), Some("9.9.9"));
+        })
+        .unwrap();
+    assert_eq!(
+        transport.status_calls.load(Ordering::SeqCst) - status_calls_before,
+        1,
+        "runtime/changed must call runtime_status_list once even with Settings > Agents open"
+    );
+    assert_eq!(
+        transport.catalog_calls.load(Ordering::SeqCst) - catalog_calls_before,
+        1,
+        "runtime/changed must call runtime_catalog once even with Settings > Agents open"
+    );
+
+    // 3. `request_model_catalog` dispatches `runtime_request_models` off the main thread.
+    let models_before = transport.models_calls.load(Ordering::SeqCst);
+    transport
+        .forbid_foreground_rpcs
+        .store(true, Ordering::Release);
+    host_b
+        .update(&mut visual, |root, _, cx| {
+            root.request_model_catalog("codex", cx);
+        })
+        .unwrap();
+    transport
+        .forbid_foreground_rpcs
+        .store(false, Ordering::Release);
+    assert_eq!(
+        transport.models_calls.load(Ordering::SeqCst),
+        models_before,
+        "request_model_catalog must not call runtime_request_models synchronously"
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        transport.models_calls.load(Ordering::SeqCst),
+        models_before + 1
+    );
+
+    host_b
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}

@@ -744,6 +744,16 @@ fn composition_started_before_takeover_clears_authoritative_drafting_on_desktop_
             change(&tx, &ack, 3, TerminalController::Desktop);
             (None, tx.clone())
         };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while host.input_observation.lock().unwrap().unwrap().composing
+            || host.calls.lock().unwrap().is_empty()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "authoritative preedit must clear on Desktop acknowledgment"
+            );
+            std::thread::yield_now();
+        }
         let observation = host.input_observation.lock().unwrap().unwrap();
         assert!(
             !observation.composing,

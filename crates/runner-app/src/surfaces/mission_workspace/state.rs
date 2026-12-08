@@ -501,6 +501,7 @@ impl MissionWorkspace {
 
     pub(crate) fn release_window(&mut self, cx: &mut Context<Self>) {
         self.active = false;
+        self.last_grid_hint = None;
         self.drawer_was_focused = false;
         self.drawer_close_focus_token = self.drawer_close_focus_token.wrapping_add(1);
         self.drawer_close_focus_subscription = None;
