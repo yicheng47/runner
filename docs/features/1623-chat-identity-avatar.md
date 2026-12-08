@@ -1,6 +1,6 @@
 # 1623 — One chat identity, static avatar colors and one-paint avatars
 
-Tracking issues: [#1623](https://github.com/yicheng47/runner/issues/1623), with [#1584](https://github.com/yicheng47/runner/issues/1584) folded in because both rewrite `crates/runner-app/src/ui/avatar.rs`. Status: assessed against `main` at `84b97140` on 2026-12-08; ready for implementation. No design: nothing the user sees may change.
+Tracking issues: [#1623](https://github.com/yicheng47/runner/issues/1623), with [#1584](https://github.com/yicheng47/runner/issues/1584) folded in because both rewrite `crates/runner-app/src/ui/avatar.rs`. Status: assessed against `main` at `84b97140` on 2026-12-08; ready for implementation. No design: §§1–3 preserve behavior, and §4 uses one seamless device-pixel-snapped 5×5 grid formula across all sizes, fixing GPUI's per-cell rounding artifacts at non-multiple-of-5 sizes (12, 24, 26, 28, and 96 px) (Jason, 2026-12-08).
 
 ## Motivation
 
@@ -25,7 +25,7 @@ Each claim in the issues was checked against `84b97140`.
 
 ## Scope
 
-The change must preserve behavior. No user-visible UI, UX, protocol, daemon, CLI or storage changes, and no guide pages change.
+Sections 1–3 preserve behavior. Section 4 replaces the old per-cell div rounding artifacts at non-multiple-of-5 sizes with an evenly filled, centered 5×5 grid (see §4). No protocol, daemon, CLI, storage or guide changes.
 
 ### 1. One chat identity (`chat_icon.rs`)
 
@@ -86,6 +86,7 @@ pub fn avatar_colors() -> AvatarColors; // active variant
 
 - `RoleAvatar` renders one sized element. The tile is a rounded `avatar_bg()` fill. The painted cells come from one `canvas` paint call. The 25 cell divs and 5 row divs go.
 - Put the cell geometry in a pure function that returns the painted cell rectangles for a given size and scale factor, for example `painted_cell_bounds(seed, origin, size, scale_factor)`. Snap each cell edge to the device-pixel grid so adjacent painted cells share an edge with no seam or overlap. Merging horizontal runs into one quad is allowed. Cells stay square-cornered: do not round the corner cells.
+- Expected geometry across sizes (Jason, 2026-12-08): one formula governs every size — snapping the tile's outer bounds to device pixels and dividing the snapped span evenly into 5 columns and 5 rows produces a centered, mirror-symmetric, seamless 5×5 grid at every size. All non-multiple-of-5 sizes (12, 24, 26, 28, and 96 px) render as that evenly filled, centered 5×5 grid (`[2, 3, 2, 3, 2]` at 12 px/1×, `[6, 5, 6, 5, 6]` at 28 px/1×, `[19, 19, 20, 19, 19]` at 96 px/1×, `[38, 39, 38, 39, 38]` at 96 px/2×); the baseline's 10-of-12-column footprint and row gaps at 12 px, clipped 4 px right column and overlapping rows at 28 px/1×, and 1–2 dp right-edge shortfalls / row seams at 28 px/2× and 96 px (including the visible 1 px horizontal seam at `y = 57` on 96 px/1×) were GPUI/Taffy per-cell rounding artifacts. Only sizes divisible by 5 (such as 15, 20, 25, 35, and 40 px) remain pixel-identical to the baseline.
 - Unchanged: hue, cells, `avatar_bg()` fill, size in rems, corner radius `max(2, round(size × 0.23))`, and the 0.45 dimming that `ChatIcon::render` applies around the avatar for stopped and archived chats.
 - Delete `RolePresence` and `RoleAvatar::presence` (dead code) and their re-export.
 - Out of scope: virtualizing any list, rounding corner cells, crew-picture layout.
@@ -97,7 +98,7 @@ One pull request with two commits, each building and passing its tests:
 1. `refactor(ui): derive chat icons from one chat identity and static avatar colors (#1623)`: Scope §§1–3, with this spec, the `docs/features/README.md` entry and the mission brief folded in.
 2. `perf(ui): paint role avatar cells in one canvas (#1584)`: Scope §4.
 
-PR labels: `no-behavior-change`, `risk-medium`, `needs-live-test`. Body: `Fixes #1623`, `Fixes #1584`.
+PR labels: `frontend-only`, `risk-medium`, `needs-live-test`. Body: `Fixes #1623`, `Fixes #1584`, the generated light avatar color table, and a note explaining the change at non-multiple-of-5 sizes from the old per-cell rounding artifacts (10-of-12-column footprint and row gaps at 12 px; 1 px/1 dp row seams and 1–2 dp right-edge shortfalls at 28/96 px) to an evenly filled, centered 5×5 grid.
 
 ## Verification
 
@@ -108,19 +109,19 @@ PR labels: `no-behavior-change`, `risk-medium`, `needs-live-test`. Body: `Fixes 
   - `ChatIdentity::direct` / `::remote` normalization: role chat, plain chat, orphaned role, blank or whitespace handle, blank role id, mission `Agent` kind, shell kind, and an older host with no handle.
   - `icon()` mapping.
   - Dark avatar colors exact; light ≥ 3:1.
-  - Cell geometry: painted rectangles match `cells_for_seed`, edges land on device pixels at scale factors 1 and 2, adjacent painted cells share edges, and everything stays inside the tile. Cover sizes 12, 28 and 96.
+  - Cell geometry: painted rectangles match `cells_for_seed`, edges land on device pixels at scale factors 1 and 2, adjacent painted cells share edges, and everything stays inside the tile across sizes 12, 28 and 96, plus an independent literal-coordinate fixture for `reviewer` at 12 px (1× and 2×), 40 px (1×) and 96 px (1× and 2×).
 - Every existing chat-icon, sidebar, pane, palette, archived, remote-client and avatar test passes. A test whose call shape changed keeps an assertion of equal strength. The new tests are pure, with no daemon, watcher or timer, so no stress loop is needed.
 
 ### Live (macOS, development app)
 
-Every check compares the candidate with a baseline built from the base commit `84b97140` in the same worktree and the same development data. Capture the baseline with `git switch --detach 84b97140` and `make run` before testing the candidate, then `git switch` back and confirm the branch head and a clean tree. "Same" means no visible difference at normal zoom.
+Every check compares the candidate with a baseline built from the base commit `84b97140` in the same worktree and the same development data. Capture the baseline with `git switch --detach 84b97140` and `make run` before testing the candidate, then `git switch` back and confirm the branch head and a clean tree. "Same" means no visible difference at normal zoom, except for the intentional non-multiple-of-5 rounding fix described in §4 and L4.
 
 | Check | Reason |
 |---|---|
 | **L1 Local identity surfaces** (Carbon and Runner Light). Use one role chat and one plain chat, both Codex on a cheap model at low effort, in a fresh `/tmp` project. Check the Projects and Active rows (selected and unselected), the pane header mark and drag ghost, a split tab's split glyph, ⌘K Search results, the Link to chat picker (dismiss it without linking), and the title Info header (role: avatar, display name, `@handle`, runtime line; plain: runtime tile). Stop the role chat and check its dimmed mark. Archive both chats, then check Settings → Archived rows and the archived role chat's read-only header. | Every one of these now derives its icon from `ChatIdentity` (§1). The local Info slot was extracted (§2). These are subsets of the #1619 run's `WS-SIDEBAR-01`, `WS-PANE-03`, `WS-PANE-05` and `WS-PANE-09` cases. |
 | **L2 Remote parity** on the [same-Mac two-host relay fixture](../tests/full-smoke-test.md#same-mac-two-host-relay-fixture-macos). With the L1 role and plain chats on the host, check the client's sidebar rows, pane header, remote Info card (`@handle` over the runtime line), remote Search and remote Link to chat (dismiss). | `ChatIdentity::remote` replaces three remote normalizers, and the remote Info slot was extracted. These are subsets of `REMOTE-WIN-02`, `REMOTE-WS-04` and `REMOTE-LINK-01`. |
 | **L3 Light avatar colors.** Check the Roles list and a selected sidebar role-chat row in Runner Light, Solarized Light and Catppuccin Latte, then Carbon. | The static palette replaces the solver (§3). Colors must match the baseline. |
-| **L4 One-paint avatars at their sizes** (Carbon and Runner Light). Check the 12 px sidebar mark, the 28 px Info card, crew pictures on the launcher's Crews step and the Crews page list (26 px), the Crews or Roles left-sidebar view (24 px), the Roles list (40 px) and a role's detail (96 px). Look for seams or gaps between painted cells, the corner shape (painted corner cells square, as before), the dimmed stopped and archived marks, and redraw while scrolling the Crews and Roles lists. | The canvas replaces the per-cell divs (§4). |
+| **L4 One-paint avatars at their sizes** (Carbon and Runner Light). Check the 12 px sidebar mark, the 28 px Info card, crew pictures on the launcher's Crews step and the Crews page list (26 px), the Crews or Roles left-sidebar view (24 px), the Roles list (40 px) and a role's detail (96 px). At small sizes (12/24/26/28 px), verify the avatar looks like a scaled-down large avatar — evenly filled, centered, seamless, same pattern and colors — rather than pixel-identical to the baseline's 10-of-12-column footprint and rounding gaps. At 40 px (divisible by 5), verify no visible difference from baseline. At 96 px, verify no seam line and a full right edge, with the same pattern and colors as baseline. Also check square painted corner cells, dimmed stopped and archived marks, and redraw while scrolling the Crews and Roles lists. | The canvas replaces the per-cell divs (§4) with one seamless 5×5 grid formula across all sizes, fixing GPUI's per-cell rounding artifacts at non-multiple-of-5 sizes. |
 
 Skipped, to be recorded as gaps: Windows and Linux (the change touches no platform code), deleted-role and older-host variants (covered by unit tests), and the mission feed and rail avatars (the same `RoleAvatar`, reached only through a running mission).
 
