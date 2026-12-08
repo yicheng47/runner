@@ -22,6 +22,7 @@ impl NativeRoot {
                 .into_any_element();
         };
         let label = session_label(detail);
+        let header_icon = ChatIcon::for_direct_session(detail);
         let session_id = detail.session_id.clone();
         let is_chat = detail.agent_runtime != "shell";
         let back_label = if detail.handle.is_some() {
@@ -104,13 +105,11 @@ impl NativeRoot {
             )
             .children(sidebar_toggle)
             .children(sidebar_divider)
-            .child(
-                svg()
-                    .path("terminal.svg")
-                    .size(rems(15. / 16.))
-                    .flex_none()
-                    .text_color(theme::accent()),
-            )
+            .child(header_icon.render(
+                rems(15. / 16.),
+                header_icon.color(theme::faint(), false),
+                false,
+            ))
             .child(if let Some(menu) = archived_menu {
                 div()
                     .min_w(px(0.))

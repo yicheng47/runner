@@ -32,7 +32,7 @@ fn zoom_from_rem_size(rem_size: Pixels) -> f32 {
     f32::from(rem_size) / 16.
 }
 
-pub use avatar::{cells_for_seed, hue_for_seed, AvatarHue, RoleAvatar, RolePresence};
+pub use avatar::{avatar_bg, cells_for_seed, hue_for_seed, AvatarHue, RoleAvatar, RolePresence};
 pub use button::{
     focus_ring, focus_ring_with_offset, Button, ButtonSize, ButtonVariant, IconButton,
     IconButtonSize, PressHandler,

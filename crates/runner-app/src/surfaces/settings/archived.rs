@@ -69,6 +69,7 @@ enum ArchivedKind {
 struct ArchivedItem {
     kind: ArchivedKind,
     runtime: Option<String>,
+    role_handle: Option<String>,
     id: String,
     project_id: Option<String>,
     title: String,
@@ -84,6 +85,9 @@ struct ArchivedRestoreFallback {
 
 impl ArchivedItem {
     fn icon(&self) -> ChatIcon {
+        if let Some(handle) = self.role_handle.as_deref() {
+            return ChatIcon::for_role_avatar(handle.to_owned());
+        }
         self.runtime
             .as_deref()
             .map_or_else(|| ChatIcon::generic("rocket.svg"), ChatIcon::for_runtime)
@@ -433,6 +437,7 @@ impl ArchivedPane {
         let selector_id = item.id.clone();
         let restoring = self.restoring.contains(&(item.kind, item.id.clone()));
         let cwd = item.cwd.as_deref().map(cwd_basename);
+        let icon = item.icon();
         div()
             .id(SharedString::from(format!(
                 "archived-{}-{}",
@@ -449,11 +454,7 @@ impl ArchivedPane {
             .cursor(CursorStyle::PointingHand)
             .hover(|row| row.bg(theme::with_alpha(theme::raised(), 0.4)))
             .focus(|row| row.bg(theme::with_alpha(theme::raised(), 0.4)))
-            .child(item.icon().render(
-                rems(14. / 16.),
-                item.icon().color(theme::faint(), false),
-                false,
-            ))
+            .child(icon.render(rems(14. / 16.), icon.color(theme::faint(), false), false))
             .child(
                 div()
                     .min_w_0()
@@ -754,6 +755,7 @@ fn merge_archived_items(missions: &[Mission], chats: &[DirectSessionEntry]) -> V
             mission.archived_at.map(|archived_at| ArchivedItem {
                 kind: ArchivedKind::Mission,
                 runtime: None,
+                role_handle: None,
                 id: mission.id.clone(),
                 project_id: mission.project_id.clone(),
                 title: mission.title.clone(),
@@ -765,6 +767,11 @@ fn merge_archived_items(missions: &[Mission], chats: &[DirectSessionEntry]) -> V
             chat.archived_at.map(|archived_at| ArchivedItem {
                 kind: ArchivedKind::Chat,
                 runtime: Some(chat.agent_runtime.clone()),
+                role_handle: crate::chat_icon::role_avatar_seed_for_session(
+                    chat.role_id.as_deref(),
+                    chat.handle.as_deref(),
+                )
+                .map(str::to_owned),
                 id: chat.session_id.clone(),
                 project_id: chat.project_id.clone(),
                 title: chat_title(chat),
@@ -905,15 +912,34 @@ mod tests {
     }
 
     #[test]
-    fn archived_chat_marks_keep_the_runtime_and_draw_neutral() {
+    fn archived_chat_marks_use_role_avatar_for_role_chats_and_runtime_fallback_otherwise() {
         let _theme = crate::theme_snapshot::ThemeGuard::new();
-        let mut chat = chat(
+        let mut role_chat = chat(
+            "c-role",
+            Some("Role chat"),
+            "/work/chat",
+            "2026-08-21T01:00:00Z",
+        );
+        role_chat.role_id = Some("role".into());
+        role_chat.handle = Some("coder".into());
+        let role_items = merge_archived_items(&[], std::slice::from_ref(&role_chat));
+        assert_eq!(role_items[0].icon().role_avatar_seed(), Some("coder"));
+
+        // Deleted/missing role (role_id set without handle) falls back to runtime mark.
+        let mut orphaned = role_chat.clone();
+        orphaned.handle = None;
+        let orphaned_items = merge_archived_items(&[], std::slice::from_ref(&orphaned));
+        assert_eq!(orphaned_items[0].icon().role_avatar_seed(), None);
+        assert_eq!(orphaned_items[0].icon().asset_path(), "openai.svg");
+
+        let mut plain_chat = chat(
             "c1",
             Some("Renamed chat"),
             "/work/chat",
             "2026-08-21T01:00:00Z",
         );
-        chat.role_id = Some("role".into());
+        plain_chat.role_id = None;
+        plain_chat.handle = None;
         for (runtime, path) in [
             ("claude-code", "claude.svg"),
             ("codex", "openai.svg"),
@@ -922,16 +948,17 @@ mod tests {
             ("pi", "pi.svg"),
             ("antigravity", "antigravity-icon.png"),
         ] {
-            chat.agent_runtime = runtime.into();
-            let items = merge_archived_items(&[], std::slice::from_ref(&chat));
+            plain_chat.agent_runtime = runtime.into();
+            let items = merge_archived_items(&[], std::slice::from_ref(&plain_chat));
             assert_eq!(items[0].runtime.as_deref(), Some(runtime));
+            assert_eq!(items[0].icon().role_avatar_seed(), None);
             assert_eq!(items[0].icon().asset_path(), path);
             assert_eq!(
                 items[0].icon().color(theme::faint(), false),
                 theme::with_alpha(theme::text(), 0.45)
             );
         }
-        chat.agent_runtime = "unknown".into();
+        plain_chat.agent_runtime = "unknown".into();
         let items = merge_archived_items(
             &[mission(
                 "m1",
@@ -939,7 +966,7 @@ mod tests {
                 "/work/mission",
                 "2026-08-20T01:00:00Z",
             )],
-            &[chat],
+            &[plain_chat],
         );
         assert_eq!(items[0].icon().asset_path(), "message-square.svg");
         assert_eq!(items[1].icon().asset_path(), "rocket.svg");

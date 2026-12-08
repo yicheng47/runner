@@ -8,6 +8,7 @@ use std::collections::HashSet;
 pub(crate) struct SessionDisplay {
     pub(crate) session_id: String,
     pub(crate) agent_runtime: String,
+    pub(crate) role_handle: Option<String>,
     pub(crate) status: runner_core::protocol::model::SessionStatus,
     pub(crate) title: Option<String>,
     pub(crate) cwd: Option<String>,
@@ -24,6 +25,11 @@ impl SessionDisplay {
         Self {
             session_id: entry.session_id.clone(),
             agent_runtime: entry.agent_runtime.clone(),
+            role_handle: crate::chat_icon::role_avatar_seed_for_session(
+                entry.role_id.as_deref(),
+                entry.handle.as_deref(),
+            )
+            .map(str::to_owned),
             status: entry.status,
             title: entry.title.clone(),
             cwd: entry.cwd.clone(),
@@ -51,6 +57,12 @@ impl SessionDisplay {
             } else {
                 session.runtime.clone().unwrap_or_default()
             },
+            role_handle: (session.kind != SessionKind::Agent)
+                .then_some(session.role_handle.as_deref())
+                .flatten()
+                .map(str::trim)
+                .filter(|handle| !handle.is_empty())
+                .map(str::to_owned),
             status: match session.status.status.effective() {
                 Status::Stopped => runner_core::protocol::model::SessionStatus::Stopped,
                 Status::Error => runner_core::protocol::model::SessionStatus::Crashed,
@@ -83,6 +95,10 @@ impl SessionDisplay {
         } else {
             crate::surfaces::roles::logic::runtime_display_name(&self.agent_runtime)
         }
+    }
+
+    pub(crate) fn role_avatar_seed(&self) -> Option<&str> {
+        self.role_handle.as_deref()
     }
 }
 

@@ -222,10 +222,7 @@ impl Render for LinkPicker {
                         .cursor_pointer()
                         .when(active, |row| row.bg(theme::sidebar_selected()))
                         .hover(|row| row.bg(theme::sidebar_selected()))
-                        .child(super::elements::sidebar_icon(
-                            ChatIcon::for_runtime(&chat.runtime),
-                            true,
-                        ))
+                        .child(super::elements::sidebar_icon(&chat.icon(), true))
                         .child(
                             div()
                                 .flex_1()

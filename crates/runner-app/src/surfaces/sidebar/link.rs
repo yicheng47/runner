@@ -198,9 +198,19 @@ pub(crate) struct ChatChoice {
     pub(crate) session_id: String,
     pub(crate) title: String,
     pub(crate) runtime: String,
+    pub(crate) role_handle: Option<String>,
     /// When the chat last did anything, for the recency hint and order.
     pub(crate) active_at: Option<i64>,
     pub(crate) missions: usize,
+}
+
+impl ChatChoice {
+    pub(crate) fn icon(&self) -> crate::chat_icon::ChatIcon {
+        match self.role_handle.as_deref() {
+            Some(handle) => crate::chat_icon::ChatIcon::for_role_avatar(handle.to_owned()),
+            None => crate::chat_icon::ChatIcon::for_runtime(&self.runtime),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -398,7 +408,7 @@ fn collect_pane_sessions(pane: &runner_core::companion::Pane, out: &mut Vec<Stri
 impl super::Sidebar {
     /// The agent chats a mission in `project_id` can link to: unarchived direct
     /// chats in the same project, or in none. `only` narrows them to a tab's.
-    pub(super) fn chat_choices(
+    pub(crate) fn chat_choices(
         &self,
         project_id: Option<&str>,
         only: Option<&[String]>,
@@ -436,6 +446,7 @@ impl super::Sidebar {
                     Some(ChatChoice {
                         title: display.label(self.live_title(&session_id, cx).as_deref()),
                         runtime: session.runtime.clone().unwrap_or_default(),
+                        role_handle: display.role_handle,
                         active_at: None,
                         missions: missions
                             .get(session_id.as_str())
@@ -474,6 +485,11 @@ impl super::Sidebar {
                     self.live_title(&entry.session_id, cx).as_deref(),
                 ),
                 runtime: entry.agent_runtime.clone(),
+                role_handle: crate::chat_icon::role_avatar_seed_for_session(
+                    entry.role_id.as_deref(),
+                    entry.handle.as_deref(),
+                )
+                .map(str::to_owned),
                 active_at: chat_active_at(entry, &store.nodes),
                 missions: missions
                     .get(entry.session_id.as_str())

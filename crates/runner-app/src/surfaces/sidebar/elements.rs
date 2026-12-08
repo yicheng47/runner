@@ -101,7 +101,7 @@ pub(crate) fn sidebar_item_row_with(
                 .flex_none()
                 .child(pin_indicator())
         }))
-        .child(sidebar_mark(id, sidebar_icon(item.icon, item.live)))
+        .child(sidebar_mark(id, sidebar_icon(&item.icon, item.live)))
         .map(|row| match subtitle {
             Some(subtitle) => row.child(
                 div()
@@ -409,11 +409,11 @@ pub(crate) fn project_children() -> gpui::Div {
         .border_color(theme::chrome_border())
 }
 
-pub(crate) fn sidebar_icon(icon: ChatIcon, live: bool) -> AnyElement {
+pub(crate) fn sidebar_icon(icon: &ChatIcon, live: bool) -> AnyElement {
     icon.render(rems(12. / 16.), sidebar_icon_color(icon, live), live)
 }
 
-pub(super) fn sidebar_icon_color(icon: ChatIcon, live: bool) -> Hsla {
+pub(super) fn sidebar_icon_color(icon: &ChatIcon, live: bool) -> Hsla {
     icon.color(
         theme::with_alpha(theme::text(), if live { 1. } else { 0.45 }),
         live,

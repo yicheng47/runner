@@ -755,6 +755,15 @@ fn overview(core: &AppCore) -> crate::error::Result<Overview> {
                     )
                 })
                 .flatten();
+            let role_handle = if row.mission_id.is_none() {
+                handle
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|handle| !handle.is_empty())
+                    .map(str::to_owned)
+            } else {
+                None
+            };
             pending_sessions.push((
                 id,
                 row.project_id,
@@ -762,6 +771,7 @@ fn overview(core: &AppCore) -> crate::error::Result<Overview> {
                     kind,
                     title,
                     runtime: runtime.filter(|_| !shell),
+                    role_handle,
                     model,
                     effort,
                     cwd: row.cwd,
@@ -1621,5 +1631,82 @@ mod tests {
         assert_eq!(ov.sessions["s-sh"].runtime, None);
         assert_eq!(ov.sessions["s-sh"].model, None);
         assert_eq!(ov.sessions["s-sh"].effort, None);
+        assert_eq!(ov.sessions["s-rev"].role_handle, None);
+    }
+
+    #[test]
+    fn overview_carries_role_handle_for_direct_role_chats_even_after_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::test_support::test_core_in(dir.path().into());
+        let conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(
+            &conn,
+            "r-arch",
+            "architect",
+            "claude-code",
+            "claude",
+        );
+        crate::test_support::insert_test_role(&conn, "r-shell", "shell-ops", "shell", "/bin/sh");
+
+        let mut role_chat = repo::session::SessionRowDb::new_running("s-role".into());
+        role_chat.role_id = Some("r-arch".into());
+        role_chat.title = Some("Renamed design thread".into());
+        role_chat.agent_runtime = Some("claude-code".into());
+        role_chat.launch_definition = Some(crate::test_support::session_definition(
+            "claude-code",
+            "claude",
+        ));
+        repo::session::insert(&conn, &role_chat).unwrap();
+
+        let mut plain_chat = repo::session::SessionRowDb::new_running("s-plain".into());
+        plain_chat.title = Some("Plain chat".into());
+        plain_chat.agent_runtime = Some("codex".into());
+        plain_chat.launch_definition =
+            Some(crate::test_support::session_definition("codex", "codex"));
+        repo::session::insert(&conn, &plain_chat).unwrap();
+
+        let mut role_shell = repo::session::SessionRowDb::new_running("s-role-shell".into());
+        role_shell.role_id = Some("r-shell".into());
+        role_shell.title = Some("Ops shell".into());
+        role_shell.agent_runtime = Some("shell".into());
+        role_shell.launch_definition =
+            Some(crate::test_support::session_definition("shell", "/bin/sh"));
+        repo::session::insert(&conn, &role_shell).unwrap();
+
+        let mut shell = repo::session::SessionRowDb::new_running("s-shell".into());
+        shell.agent_runtime = Some("shell".into());
+        shell.launch_definition = Some(crate::test_support::session_definition("shell", "/bin/sh"));
+        repo::session::insert(&conn, &shell).unwrap();
+
+        for (id, name, idx) in [
+            ("s-role", "Renamed design thread", 0),
+            ("s-plain", "Plain chat", 1),
+            ("s-role-shell", "Ops shell", 2),
+            ("s-shell", "Shell", 3),
+        ] {
+            let layout = serde_json::json!({
+                "preset": "single",
+                "slots": [id],
+                "sizes": {},
+            })
+            .to_string();
+            repo::node::create_tab(&conn, None, name, idx, &layout).unwrap();
+        }
+        drop(conn);
+
+        let ov = overview(&core).unwrap();
+        assert_eq!(ov.sessions["s-role"].title, "Renamed design thread");
+        assert_eq!(
+            ov.sessions["s-role"].role_handle.as_deref(),
+            Some("architect")
+        );
+        assert_eq!(ov.sessions["s-plain"].role_handle, None);
+        assert_eq!(ov.sessions["s-role-shell"].kind, SessionKind::Shell);
+        assert_eq!(
+            ov.sessions["s-role-shell"].role_handle.as_deref(),
+            Some("shell-ops")
+        );
+        assert_eq!(ov.sessions["s-shell"].kind, SessionKind::Shell);
+        assert_eq!(ov.sessions["s-shell"].role_handle, None);
     }
 }

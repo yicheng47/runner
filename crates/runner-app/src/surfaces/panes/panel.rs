@@ -312,6 +312,7 @@ pub(super) fn render_s2_remote_chat_info_card(
     shortcut_hint: Option<String>,
 ) -> AnyElement {
     let runtime = &session.agent_runtime;
+    let role_handle = session.role_avatar_seed();
     let location = resolve_info_location_rows(session.cwd.as_deref(), branch.as_ref());
     div()
         .when(cfg!(test), |el| {
@@ -333,16 +334,69 @@ pub(super) fn render_s2_remote_chat_info_card(
                         .flex()
                         .items_center()
                         .gap(rems(8. / 16.))
-                        .child(runtime_mark(runtime, 24.))
                         .child(
+                            div()
+                                .flex_none()
+                                .size(rems(28. / 16.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(cfg!(test), |identity| {
+                                    let selector = role_handle
+                                        .map(|handle| format!("CHAT_PANEL_AVATAR {handle}"))
+                                        .unwrap_or_else(|| format!("CHAT_PANEL_MARK {runtime}"));
+                                    identity.debug_selector(move || selector.clone())
+                                })
+                                .child(if let Some(handle) = role_handle {
+                                    RoleAvatar::new(handle.to_owned(), 28.).into_any_element()
+                                } else {
+                                    runtime_mark(runtime, 24.)
+                                }),
+                        )
+                        .child(if let Some(handle) = role_handle {
+                            let label = format!("@{handle}");
+                            div()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .min_w(px(0.))
+                                        .truncate()
+                                        .text_size(theme::text_body())
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::text())
+                                        .child(label),
+                                )
+                                .when(!runtime.is_empty(), |col| {
+                                    col.child(
+                                        div()
+                                            .min_w(px(0.))
+                                            .flex()
+                                            .items_center()
+                                            .gap(rems(4. / 16.))
+                                            .child(runtime_mark(runtime, 12.))
+                                            .child(
+                                                div()
+                                                    .min_w(px(0.))
+                                                    .truncate()
+                                                    .text_size(theme::text_caption())
+                                                    .text_color(theme::muted())
+                                                    .child(runtime_display_name(runtime)),
+                                            ),
+                                    )
+                                })
+                                .into_any_element()
+                        } else {
                             div()
                                 .min_w(px(0.))
                                 .truncate()
                                 .text_size(theme::text_body())
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::text())
-                                .child(runtime_display_name(runtime)),
-                        ),
+                                .child(runtime_display_name(runtime))
+                                .into_any_element()
+                        }),
                 )
                 .children(shortcut_hint.map(|hint| {
                     div()
