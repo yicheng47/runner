@@ -378,6 +378,83 @@ impl MissionWorkspace {
         let _ = self.core(cx).mission_grid_hint_set(cols, rows);
     }
 
+    pub(super) fn unattached_ready_mission_session_ids(&self, cx: &App) -> Vec<String> {
+        let secondary = self.secondary_state(cx).secondary;
+        let store = self.app_store.read(cx);
+        let mut ready = Vec::new();
+        for session in &self.sessions {
+            if session.session.status != SessionStatus::Running {
+                continue;
+            }
+            let Some(mirror) = store.bridge.session(&session.session.id) else {
+                continue;
+            };
+            if secondary && mirror.control().desktop() {
+                continue;
+            }
+            if !self.open_tabs.contains(&session.session.id) && mirror.control().desktop() {
+                continue;
+            }
+            if self
+                .attached
+                .get(&session.session.id)
+                .is_none_or(|chat| chat.terminal.mirror_id() != mirror.mirror_id())
+            {
+                ready.push(session.session.id.clone());
+            }
+        }
+        for session_id in self.layout.drawer.shells() {
+            if self
+                .drawer_session_entry(session_id, cx)
+                .is_none_or(|entry| entry.status != SessionStatus::Running)
+            {
+                continue;
+            }
+            let Some(mirror) = store.bridge.session(session_id) else {
+                continue;
+            };
+            if secondary && mirror.control().desktop() {
+                continue;
+            }
+            if self
+                .attached
+                .get(session_id)
+                .is_none_or(|chat| chat.terminal.mirror_id() != mirror.mirror_id())
+                && !ready.iter().any(|existing| existing == session_id)
+            {
+                ready.push(session_id.clone());
+            }
+        }
+        ready
+    }
+
+    pub(super) fn attach_ready_mission_sessions(
+        &mut self,
+        ready_ids: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if self.presentation.is_remote() || self.archived() {
+            return Ok(());
+        }
+        let mut errors = Vec::new();
+        for session_id in ready_ids {
+            if let Err(error) = self.ensure_mission_terminal_attached(
+                session_id,
+                SessionStatus::Running,
+                window,
+                cx,
+            ) {
+                errors.push(error.to_string());
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            anyhow::bail!(errors.join("\n"))
+        }
+    }
+
     pub(super) fn ensure_mission_terminals_attached(
         &mut self,
         window: &mut Window,
@@ -486,8 +563,18 @@ impl MissionWorkspace {
         {
             return Ok(());
         }
-        if self.attached.contains_key(session_id) {
-            return Ok(());
+        if let Some(existing) = self.attached.get(session_id) {
+            let stale = status == SessionStatus::Running
+                && self
+                    .app_store
+                    .read(cx)
+                    .bridge
+                    .session(session_id)
+                    .is_some_and(|mirror| mirror.mirror_id() != existing.terminal.mirror_id());
+            if !stale {
+                return Ok(());
+            }
+            self.attached.remove(session_id);
         }
         let input_session_id = session_id.to_owned();
         if let Some(attached) = AttachedChat::for_session(

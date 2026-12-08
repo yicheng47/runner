@@ -2664,3 +2664,112 @@ fn async_settings_save_preserves_ordering_with_user_edits_and_quit_flush_1510() 
     let final_loaded = AppSettings::load(&settings_path).unwrap();
     assert_eq!(final_loaded.app_zoom, 1.5);
 }
+
+#[test]
+fn wake_task_notifies_on_new_mirror_with_empty_labels_and_respawn_1626() {
+    use gpui::TestAppContext;
+    use runner_core::protocol::ClientEvent;
+    use std::time::{Duration, Instant};
+
+    let root = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    cx.background_executor.allow_parking();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, root.path());
+    store.update(&mut cx, |store, _| {
+        crate::app_store::seed_mixed_working_sessions(store);
+    });
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+    let session_events: Arc<dyn runner_daemon::session::manager::SessionEvents> =
+        Arc::new(core.session_events());
+    core.sessions
+        .prepare_unlisted_terminal("direct-agent", (80, 24), &core.db, &session_events)
+        .unwrap();
+    cx.run_until_parked();
+
+    let wake_rev_before = store.read_with(&cx, |store, _| {
+        assert!(store.bridge.session("direct-agent").is_none());
+        store.revisions.terminal_wake
+    });
+
+    // Trigger background attach for a newly spawned mirror with empty title, no cwd,
+    // and default desktop control. Even though all visible labels are empty/default,
+    // `mirror_id` inclusion must flip `labels_changed` and bump `revisions.terminal_wake`.
+    store.read_with(&cx, |store, _| {
+        store.bridge.handle_event(&ClientEvent {
+            name: "session/spawned".into(),
+            payload: serde_json::json!({"session_id": "direct-agent"}),
+        });
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let first_mirror = loop {
+        if let Some(mirror) = store.read_with(&cx, |store, _| store.bridge.session("direct-agent"))
+        {
+            break mirror;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "background attach for direct-agent timed out"
+        );
+        std::thread::yield_now();
+    };
+    assert!(first_mirror.title().is_empty());
+    assert!(first_mirror.live_cwd().is_none());
+    assert!(first_mirror.control().desktop());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while store.read_with(&cx, |store, _| {
+        store.revisions.terminal_wake == wake_rev_before
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "wake_task must bump terminal_wake when a new empty-label mirror attaches"
+        );
+        cx.background_executor
+            .advance_clock(Duration::from_millis(10));
+        cx.run_until_parked();
+        std::thread::yield_now();
+    }
+    let wake_rev_after_first = store.read_with(&cx, |store, _| store.revisions.terminal_wake);
+    assert!(wake_rev_after_first > wake_rev_before);
+
+    // Respawn on the same session ID (still empty title/cwd/default control) gets a new
+    // `mirror_id` and must bump `revisions.terminal_wake` again so panes rebind.
+    let first_id = first_mirror.mirror_id();
+    store.read_with(&cx, |store, _| {
+        store.bridge.handle_event(&ClientEvent {
+            name: "session/spawned".into(),
+            payload: serde_json::json!({"session_id": "direct-agent"}),
+        });
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let ready = store.read_with(&cx, |store, _| {
+            store
+                .bridge
+                .session("direct-agent")
+                .is_some_and(|m| m.mirror_id() != first_id)
+        });
+        if ready {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "background respawn attach for direct-agent timed out"
+        );
+        std::thread::yield_now();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while store.read_with(&cx, |store, _| {
+        store.revisions.terminal_wake == wake_rev_after_first
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "wake_task must bump terminal_wake when a respawned mirror replaces mirror_id"
+        );
+        cx.background_executor
+            .advance_clock(Duration::from_millis(10));
+        cx.run_until_parked();
+        std::thread::yield_now();
+    }
+}

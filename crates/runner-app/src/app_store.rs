@@ -323,6 +323,7 @@ pub(crate) struct AppStore {
     terminal_labels: BTreeMap<
         String,
         (
+            u64,
             String,
             Option<PathBuf>,
             runner_terminal::terminal::TerminalControl,
@@ -620,8 +621,12 @@ impl AppStore {
                         for id in changed {
                             match this.bridge.session(&id) {
                                 Some(terminal) => {
-                                    let label =
-                                        (terminal.title(), terminal.live_cwd(), terminal.control());
+                                    let label = (
+                                        terminal.mirror_id(),
+                                        terminal.title(),
+                                        terminal.live_cwd(),
+                                        terminal.control(),
+                                    );
                                     if this.terminal_labels.get(&id) != Some(&label) {
                                         this.terminal_labels.insert(id.clone(), label);
                                         labels_changed = true;
@@ -1828,7 +1833,7 @@ impl AppStore {
     pub(crate) fn live_terminal_cwd(&self, session_id: &str) -> Option<&Path> {
         self.terminal_labels
             .get(session_id)
-            .and_then(|(_, cwd, _)| cwd.as_deref())
+            .and_then(|(_, _, cwd, _)| cwd.as_deref())
     }
 
     pub(crate) fn working_agent_count(&self) -> usize {

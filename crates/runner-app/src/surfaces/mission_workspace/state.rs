@@ -388,6 +388,17 @@ impl MissionWorkspace {
             mark_viewed_task: None,
             _store_subscription: cx.observe_in(&app_store, window, |this, _, window, cx| {
                 this.handle_app_store_update(cx);
+                if this.is_active(cx) && !this.presentation.is_remote() && !this.archived() {
+                    let ready_ids = this.unattached_ready_mission_session_ids(cx);
+                    if !ready_ids.is_empty() {
+                        if let Err(error) =
+                            this.attach_ready_mission_sessions(&ready_ids, window, cx)
+                        {
+                            this.report_error(error.to_string(), cx);
+                        }
+                        cx.notify();
+                    }
+                }
                 this.schedule_mission_grid_hint(window, cx);
             }),
         }

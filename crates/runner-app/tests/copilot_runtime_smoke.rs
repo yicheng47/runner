@@ -165,7 +165,7 @@ fn copilot_real_binary_direct_mission_and_relaunch_resume() {
         .agent_session_key
         .unwrap();
     println!("Direct key persisted: {key}");
-    let terminal = bridge.session(&direct.id).unwrap();
+    let terminal = bridge.attach(&direct.id).unwrap();
     let view = terminal.view();
     wait_for_turn(&terminal, &home, &key, "RUNNER_COPILOT_DIRECT_OK");
     core.sessions.kill(&direct.id).unwrap();
@@ -194,7 +194,7 @@ fn copilot_real_binary_direct_mission_and_relaunch_resume() {
     cleanup
         .0
         .push((relaunched.sessions.clone(), direct.id.clone()));
-    let resumed = resumed_bridge.session(&direct.id).unwrap();
+    let resumed = resumed_bridge.attach(&direct.id).unwrap();
     let resumed_view = resumed.view();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {

@@ -9530,4 +9530,180 @@ mod tests {
         assert_eq!(cell_color(&dark_snap, 5), expected_dark_dim);
         assert_eq!(cell_color(&dark_snap, 13), expected_dark_inv_dim);
     }
+
+    #[test]
+    fn prepaint_and_attached_chat_stay_fast_while_resync_rpc_is_stalled_1626() {
+        use runner_core::protocol::terminal::{
+            FrameSink, SnapshotFormat, TerminalAttachment, TerminalFrame, TerminalMetadata,
+            TerminalSnapshot, TerminalSubscription,
+        };
+        use runner_core::protocol::{
+            ClientError, DaemonClient, EventSubscription, Request, Response, Transport,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc::{self, Receiver, Sender};
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        type SharedSink = Arc<dyn Fn(Option<TerminalFrame>) -> bool + Send + Sync>;
+        struct PushQueue {
+            sink: Mutex<Option<SharedSink>>,
+        }
+        struct PushFrames(Arc<PushQueue>);
+        impl TerminalSubscription for PushFrames {
+            fn recv(&mut self) -> Result<TerminalFrame, ClientError> {
+                Err(ClientError::msg("push-only"))
+            }
+            fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+                Arc::new(|| {})
+            }
+            fn install_sink(&mut self, sink: FrameSink) -> bool {
+                *self.0.sink.lock().unwrap() = Some(Arc::from(sink));
+                true
+            }
+        }
+
+        struct StalledResyncTransport {
+            attaches: AtomicUsize,
+            resync_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+            queues: Mutex<Vec<Arc<PushQueue>>>,
+        }
+        impl Transport for StalledResyncTransport {
+            fn call(&self, request: Request) -> Result<Response, ClientError> {
+                match request {
+                    Request::terminal_metadata { .. } => {
+                        Ok(Response::terminal_metadata(Ok(TerminalMetadata::default())))
+                    }
+                    Request::terminal_configure { .. } => Ok(Response::terminal_configure(Ok(()))),
+                    _ => Err(ClientError::msg("unexpected request")),
+                }
+            }
+            fn subscribe(&self) -> Box<dyn EventSubscription> {
+                unreachable!()
+            }
+            fn attach(&self, _: &str) -> Result<TerminalAttachment, ClientError> {
+                let n = self.attaches.fetch_add(1, Ordering::SeqCst);
+                if n >= 1 {
+                    let gate = self.resync_gate.lock().unwrap().take();
+                    if let Some((entered, release)) = gate {
+                        let _ = entered.send(());
+                        let _ = release.recv_timeout(Duration::from_secs(10));
+                    }
+                }
+                let q = Arc::new(PushQueue {
+                    sink: Mutex::new(None),
+                });
+                self.queues.lock().unwrap().push(Arc::clone(&q));
+                Ok(TerminalAttachment {
+                    subscriber_id: (n + 1) as u64,
+                    snapshot: TerminalSnapshot {
+                        seq: (n + 1) as u64,
+                        format: SnapshotFormat::Vt,
+                        unavailable: false,
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 0,
+                        cell_height: 0,
+                        bytes: b"VISIBLE_BEFORE_RESYNC".to_vec(),
+                        title_stack: Vec::new(),
+                        stream: None,
+                        unfinished_len: 0,
+                        preceding_char: None,
+                        activity: None,
+                        controller: Default::default(),
+                    },
+                    frames: Box::new(PushFrames(q)),
+                })
+            }
+        }
+
+        struct StalledPaneHost {
+            attached: crate::AttachedChat,
+            style: TerminalStyle,
+        }
+        impl Render for StalledPaneHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(400.)).h(px(240.)).child(TerminalElement::new(
+                    Arc::clone(&self.attached.terminal),
+                    self.attached.terminal_interaction.clone(),
+                    self.attached.terminal_input.clone(),
+                    self.attached.terminal_focus.clone(),
+                    true,
+                    true,
+                    self.style.clone(),
+                ))
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let transport = Arc::new(StalledResyncTransport {
+            attaches: AtomicUsize::new(0),
+            resync_gate: Mutex::new(Some((entered_tx, release_rx))),
+            queues: Mutex::new(Vec::new()),
+        });
+        let mirror = TerminalMirror::attach(
+            DaemonClient::new(transport.clone()),
+            "stalled-resync-prepaint".into(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+
+        // Trigger an async resync and wait until its RPC is actively blocked on the transport.
+        let sink = transport.queues.lock().unwrap()[0]
+            .sink
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        assert!(!sink(Some(TerminalFrame::Resync)));
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("mirror resync RPC must enter stalled transport");
+
+        let mut cx = TestAppContext::single();
+        cx.background_executor.allow_parking();
+        let settings = crate::app_settings::AppSettings::default();
+        let attach_elapsed = Arc::new(Mutex::new(Duration::ZERO));
+        let attach_elapsed_out = Arc::clone(&attach_elapsed);
+        let mirror_for_window = Arc::clone(&mirror);
+        let window = cx.add_window(move |_, cx| {
+            let style = TerminalStyle {
+                palette: runner_terminal::palette::RUNNER,
+                font: settings.terminal_font_family.font(cx),
+                font_size: 14.,
+                app_zoom: 1.,
+                line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
+                copy_on_select: false,
+            };
+            let started = Instant::now();
+            let attached =
+                crate::AttachedChat::new(mirror_for_window, &style, &settings, cx, |_, _, _| {});
+            *attach_elapsed_out.lock().unwrap() = started.elapsed();
+            StalledPaneHost { attached, style }
+        });
+        let attached_elapsed = *attach_elapsed.lock().unwrap();
+        assert!(
+            attached_elapsed < Duration::from_secs(2),
+            "AttachedChat::new must stay under 2 s while resync RPC is stalled, took {:?}",
+            attached_elapsed
+        );
+
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        visual.simulate_resize(gpui::size(px(420.), px(260.)));
+        let prepaint_started = Instant::now();
+        paint_window(&mut visual, window);
+        let prepaint_elapsed = prepaint_started.elapsed();
+        assert!(
+            prepaint_elapsed < Duration::from_secs(2),
+            "TerminalElement prepaint/paint must stay under 2 s while resync RPC is stalled, took {:?}",
+            prepaint_elapsed
+        );
+
+        window
+            .update(&mut visual, |_, window, _| window.remove_window())
+            .unwrap();
+        drop(mirror);
+        let _ = release_tx.send(());
+    }
 }

@@ -447,6 +447,51 @@ impl NativeRoot {
                         }
                         this.ensure_active_chat_detail(cx);
                         cx.notify();
+                    } else if let Some((_, ids)) = next_tab.as_ref() {
+                        let ready_unattached: Vec<String> = ids
+                            .iter()
+                            .filter(|id| {
+                                this.session_entry(id, cx)
+                                    .is_some_and(|entry| entry.status == SessionStatus::Running)
+                                    && this.app_store.read(cx).bridge.session(id).is_some_and(
+                                        |mirror| {
+                                            (!this.chat_secondary_state(id, cx).secondary
+                                                || !mirror.control().desktop())
+                                                && this.attached.get(*id).is_none_or(|chat| {
+                                                    chat.terminal.mirror_id() != mirror.mirror_id()
+                                                })
+                                        },
+                                    )
+                            })
+                            .cloned()
+                            .collect();
+                        if !ready_unattached.is_empty() {
+                            if let Err(error) =
+                                this.attach_ready_active_tab_sessions(&ready_unattached, window, cx)
+                            {
+                                this.show_chat_error(error.to_string(), cx);
+                            }
+                            let focused_session = this.active_focused_session_id();
+                            if focused_session
+                                .as_deref()
+                                .is_some_and(|id| ready_unattached.iter().any(|ready| ready == id))
+                                && this.chat_focus.is_focused(window)
+                            {
+                                this.focus_active_terminal(window, cx);
+                            } else if let Some(drawer_id) = this
+                                .tabs
+                                .active()
+                                .and_then(|layout| layout.active_drawer_shell())
+                                .map(str::to_owned)
+                            {
+                                if ready_unattached.iter().any(|ready| ready == &drawer_id)
+                                    && this.drawer_focus.is_focused(window)
+                                {
+                                    this.focus_drawer_terminal(&drawer_id, window, cx);
+                                }
+                            }
+                            cx.notify();
+                        }
                     }
                 } else if prev_tab.is_some() && this.remote_client.is_local() {
                     this.report_current_subjects(cx);

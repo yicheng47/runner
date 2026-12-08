@@ -9522,3 +9522,341 @@ fn warm_sessions_rail_collapsed_tracks_root_changes_between_git_and_non_git() {
         .update(&mut visual, |_, window, _| window.remove_window())
         .unwrap();
 }
+
+#[test]
+fn async_bridge_attach_transitions_chat_and_mission_panes_from_attaching_1626() {
+    use crate::theme_snapshot::ThemeGuard;
+    use gpui::{AppContext as _, TestAppContext, VisualTestContext};
+    use runner_core::protocol::terminal::{TerminalAttachment, TerminalLifecycle};
+    use runner_core::protocol::{
+        ClientError, ClientEvent, DaemonClient, EventSubscription, Request, Response, Transport,
+    };
+    use runner_daemon::{db, session, shell_path};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Mutex, RwLock};
+    use std::time::{Duration, Instant};
+
+    type AttachGate = (Sender<()>, Receiver<()>);
+    struct GatedAttachInProcess {
+        inner: runner_daemon::daemon::InProcessTransport,
+        gates: Mutex<HashMap<String, AttachGate>>,
+        resume_on_launch_calls: AtomicUsize,
+    }
+    impl GatedAttachInProcess {
+        fn arm_gate(&self, id: &str) -> (Receiver<()>, Sender<()>) {
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            self.gates
+                .lock()
+                .unwrap()
+                .insert(id.to_owned(), (entered_tx, release_rx));
+            (entered_rx, release_tx)
+        }
+    }
+    impl Transport for GatedAttachInProcess {
+        fn call(&self, request: Request) -> Result<Response, ClientError> {
+            if matches!(request, Request::session_take_resume_on_launch { .. }) {
+                self.resume_on_launch_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.call(request)
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            self.inner.subscribe()
+        }
+        fn attach(&self, id: &str) -> Result<TerminalAttachment, ClientError> {
+            let gate = self.gates.lock().unwrap().remove(id);
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.recv_timeout(Duration::from_secs(10));
+            }
+            self.inner.attach(id)
+        }
+        fn attach_with_visibility(
+            &self,
+            id: &str,
+            visible: bool,
+        ) -> Result<TerminalAttachment, ClientError> {
+            let gate = self.gates.lock().unwrap().remove(id);
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.recv_timeout(Duration::from_secs(10));
+            }
+            self.inner.attach_with_visibility(id, visible)
+        }
+        fn input(&self, id: &str, bytes: &[u8]) -> Result<(), ClientError> {
+            self.inner.input(id, bytes)
+        }
+        fn resize(
+            &self,
+            id: &str,
+            origin: u64,
+            cols: u16,
+            rows: u16,
+            cell_width: u16,
+            cell_height: u16,
+        ) {
+            self.inner
+                .resize(id, origin, cols, rows, cell_width, cell_height);
+        }
+        fn set_visibility(&self, id: &str, subscriber: u64, visible: bool) {
+            self.inner.set_visibility(id, subscriber, visible);
+        }
+        fn observe_terminals(&self, observer: std::sync::Weak<dyn TerminalLifecycle>) {
+            self.inner.observe_terminals(observer);
+        }
+    }
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let env = Arc::new(RwLock::new(shell_path::LoginShellEnv::default()));
+    let discovery = Arc::new(RwLock::new(shell_path::DiscoveryState::startup(None, None)));
+    let core = crate::test_support::core(
+        Arc::new(db::open_fixture_pool(&temp.path().join("runner.db")).unwrap()),
+        temp.path().into(),
+        session::SessionManager::new(
+            env.clone(),
+            discovery.clone(),
+            Arc::new(session::pty_runtime::PtyRuntime::new()),
+        ),
+        env,
+        discovery,
+    );
+    let transport = Arc::new(GatedAttachInProcess {
+        inner: runner_daemon::daemon::InProcessTransport(core.clone()),
+        gates: Mutex::default(),
+        resume_on_launch_calls: AtomicUsize::new(0),
+    });
+    let client = DaemonClient::new(transport.clone());
+
+    let mut cx = TestAppContext::single();
+    cx.background_executor.allow_parking();
+    let prepared = AppStore::prepare_initial(client.clone(), &core.app_data_dir);
+    let store = cx.new(|cx| {
+        AppStore::from_prepared(
+            core.clone(),
+            client.clone(),
+            prepared,
+            None,
+            None,
+            temp.path().join("settings.json"),
+            AppSettings::default(),
+            None,
+            cx,
+        )
+    });
+    store.update(&mut cx, |store, cx| {
+        crate::app_store::seed_mixed_working_sessions(store);
+        let conn = store.test_core.db.get().unwrap();
+        conn.execute_batch(
+            "INSERT INTO sessions (id, role_id, mission_id, slot_id, status, agent_runtime, agent_command)
+             VALUES ('ended-chat-drawer', 'test-shell-role', NULL, NULL, 'stopped', 'shell', 'shell'),
+                    ('ended-mission-drawer', 'test-shell-role', NULL, NULL, 'stopped', 'shell', 'shell');",
+        )
+        .unwrap();
+        store.refresh_sessions(cx);
+        runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "",
+            0,
+            &runner_app::pane_layout::PaneLayout::single(
+                Some("direct-agent"),
+                &["direct-agent".into()],
+            )
+            .serialize()
+            .unwrap(),
+        )
+        .unwrap();
+        let nodes = runner_daemon::repo::node::list(&conn).unwrap();
+        store.replace_nodes(nodes, cx);
+    });
+    let session_events: Arc<dyn runner_daemon::session::manager::SessionEvents> =
+        Arc::new(core.session_events());
+    for id in ["direct-agent", "mission-agent"] {
+        core.sessions
+            .prepare_unlisted_terminal(id, (80, 24), &core.db, &session_events)
+            .unwrap();
+    }
+    cx.update(|cx| {
+        cx.set_global(crate::app_store::GlobalAppStore(store.clone()));
+        cx.set_global(crate::WindowLayoutCheckpoint::default());
+        cx.set_global(runner_app::lifecycle::QuitState::default());
+        #[cfg(target_os = "macos")]
+        let updater = cx.new(|cx| crate::Updater::new(false, cx));
+        #[cfg(any(windows, target_os = "linux"))]
+        let updater = cx.new(|cx| crate::Updater::new(false, temp.path().join("updates"), cx));
+        cx.set_global(crate::GlobalUpdater(updater));
+        cx.set_global(GlobalNativePaths(NativePaths::new(
+            temp.path().into(),
+            temp.path().join("logs"),
+        )));
+        cx.set_app_identity("com.wycstudios.runner-dev", "Runner");
+        crate::notifications::install(cx);
+    });
+    let host = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "async-attach-1626".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1440.), px(900.)));
+    visual.run_until_parked();
+
+    // Part A: Direct chat pane in NativeRoot starts unattached while `TerminalBridge`'s
+    // background `session/spawned` attach is gated, then attaches automatically once released.
+    let (chat_entered, chat_release) = transport.arm_gate("direct-agent");
+    store.read_with(&visual, |store, _| {
+        store.bridge.handle_event(&ClientEvent {
+            name: "session/spawned".into(),
+            payload: serde_json::json!({"session_id": "direct-agent"}),
+        });
+    });
+    chat_entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("direct-agent background attach must enter gate");
+
+    host.update(&mut visual, |root, window, cx| {
+        if let Some(layout) = root.tabs.active_mut() {
+            layout.add_drawer_shell("ended-chat-drawer".into());
+            layout.set_drawer_open(true);
+        }
+        assert!(root.open_chat_session("direct-agent", window, cx));
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert!(
+        host.read_with(&visual, |root, _| !root
+            .attached
+            .contains_key("direct-agent"))
+            .unwrap(),
+        "direct chat pane must remain in attaching state while bridge attach is gated"
+    );
+
+    assert!(
+        transport.resume_on_launch_calls.swap(0, Ordering::SeqCst) > 0,
+        "initial open_chat_session with open ended drawer must preserve drawer launch claim"
+    );
+
+    chat_release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host
+        .read_with(&visual, |root, _| {
+            !root.attached.contains_key("direct-agent")
+        })
+        .unwrap()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "NativeRoot pane failed to transition out of attaching once bridge finished"
+        );
+        visual
+            .background_executor
+            .advance_clock(Duration::from_millis(10));
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        transport.resume_on_launch_calls.load(Ordering::SeqCst),
+        0,
+        "background-ready pane wake in NativeRoot must not issue session_take_resume_on_launch RPCs"
+    );
+
+    // Part B: Mission workspace slot starts unattached while `TerminalBridge`'s background
+    // `session/spawned` attach is gated, then attaches automatically once released.
+    let (slot_entered, slot_release) = transport.arm_gate("mission-agent");
+    store.read_with(&visual, |store, _| {
+        store.bridge.handle_event(&ClientEvent {
+            name: "session/spawned".into(),
+            payload: serde_json::json!({"session_id": "mission-agent"}),
+        });
+    });
+    slot_entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("mission-agent background attach must enter gate");
+
+    host.update(&mut visual, |root, window, cx| {
+        root.open_mission("test-mission".into(), window, cx);
+    })
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host
+        .read_with(&visual, |root, cx| {
+            root.mission_workspace.read(cx).mission.is_none()
+        })
+        .unwrap()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "mission workspace failed to load"
+        );
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    host.update(&mut visual, |root, window, cx| {
+        root.mission_workspace.update(cx, |ws, cx| {
+            if !ws.open_tabs.iter().any(|id| id == "mission-agent") {
+                ws.open_tabs.push("mission-agent".into());
+            }
+            ws.layout.drawer.add("ended-mission-drawer".into());
+            ws.layout.drawer.set_open(true);
+            let _ = ws.ensure_mission_terminals_attached(window, cx);
+            cx.notify();
+        });
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert!(
+        transport.resume_on_launch_calls.swap(0, Ordering::SeqCst) > 0,
+        "explicit ensure_mission_terminals_attached with open ended drawer must preserve drawer launch claim"
+    );
+    assert!(
+        host.read_with(&visual, |root, cx| {
+            !root
+                .mission_workspace
+                .read(cx)
+                .attached
+                .contains_key("mission-agent")
+        })
+        .unwrap(),
+        "mission slot pane must remain unattached while bridge attach is gated"
+    );
+
+    slot_release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host
+        .read_with(&visual, |root, cx| {
+            !root
+                .mission_workspace
+                .read(cx)
+                .attached
+                .contains_key("mission-agent")
+        })
+        .unwrap()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "MissionWorkspace pane failed to transition out of attaching once bridge finished"
+        );
+        visual
+            .background_executor
+            .advance_clock(Duration::from_millis(10));
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        transport.resume_on_launch_calls.load(Ordering::SeqCst),
+        0,
+        "background-ready pane wake in MissionWorkspace must not issue session_take_resume_on_launch RPCs"
+    );
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
