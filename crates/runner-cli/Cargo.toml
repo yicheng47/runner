@@ -37,6 +37,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 
 [dev-dependencies]
 regex = "1"
+runner-core = { path = "../runner-core", features = ["test-support"] }
 runner-daemon = { path = "../runner-daemon", features = ["test-support"] }
 runner-terminal = { path = "../runner-terminal" }
 toml_edit = "0.25"

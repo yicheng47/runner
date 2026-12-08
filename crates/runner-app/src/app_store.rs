@@ -661,6 +661,8 @@ impl AppStore {
                         Some(DaemonEvent::Disconnected(
                             if event.payload["in_use"].as_bool().unwrap_or(false) {
                                 runner_app::lifecycle::DaemonNotice::InUse
+                            } else if event.payload["transport_limit"].as_bool().unwrap_or(false) {
+                                runner_app::lifecycle::DaemonNotice::TransportLost
                             } else if event.payload["restart_limit"].as_bool().unwrap_or(false) {
                                 runner_app::lifecycle::DaemonNotice::Repeated
                             } else {
@@ -671,7 +673,9 @@ impl AppStore {
                     Ok(event) if event.name == "daemon/reconnected" => Some((
                         Some(StoreRefreshKind::All),
                         EntityRefreshKind::All,
-                        Some(DaemonEvent::Reconnected),
+                        Some(DaemonEvent::Reconnected {
+                            same_daemon: event.payload["same_daemon"].as_bool().unwrap_or(false),
+                        }),
                     )),
                     Ok(event) if event.name == "daemon/restarted" => Some((
                         Some(StoreRefreshKind::All),
@@ -757,17 +761,20 @@ impl AppStore {
                                     this.error = None;
                                     this.revisions.error = this.revisions.error.wrapping_add(1);
                                 }
-                                DaemonEvent::Reconnected => {
+                                DaemonEvent::Reconnected { same_daemon } => {
                                     notify_for_daemon = true;
                                     reconnected = true;
                                     this.daemon_disconnected = false;
-                                    if matches!(
-                                        this.daemon_notice,
-                                        Some(
-                                            runner_app::lifecycle::DaemonNotice::Repeated
-                                                | runner_app::lifecycle::DaemonNotice::InUse
+                                    if same_daemon
+                                        || matches!(
+                                            this.daemon_notice,
+                                            Some(
+                                                runner_app::lifecycle::DaemonNotice::Repeated
+                                                    | runner_app::lifecycle::DaemonNotice::InUse
+                                                    | runner_app::lifecycle::DaemonNotice::TransportLost
+                                            )
                                         )
-                                    ) {
+                                    {
                                         this.daemon_notice = None;
                                         this.error = None;
                                     } else if this.daemon_notice
@@ -2123,7 +2130,7 @@ mod tests;
 #[derive(Clone)]
 enum DaemonEvent {
     Disconnected(runner_app::lifecycle::DaemonNotice),
-    Reconnected,
+    Reconnected { same_daemon: bool },
     Lagged,
     Restarted(usize),
     FilesRootChanged(PathBuf),

@@ -1232,10 +1232,12 @@ fn connection_cleanup_and_attachments_drop_do_not_block_single_tokio_worker_1377
 
     rt.block_on(async {
             let reader = tokio::spawn(std::future::pending::<()>());
+            let writer = tokio::spawn(std::future::pending::<()>());
             let cleanup = ConnectionCleanup {
                 cancel: CancellationToken::new(),
                 attachments: attachments.clone(),
                 reader: reader.abort_handle(),
+                writer: writer.abort_handle(),
                 windows: Arc::new(ConnectionWindows {
                     core: core.clone(),
                     owners: Arc::new(Mutex::default()),
@@ -4688,7 +4690,7 @@ async fn eight_stalled_requests_time_out_free_slots_and_discard_late_replies_151
     let dispatched_ids = Arc::new(Mutex::new(Vec::<u64>::new()));
     let observer_dispatched = dispatched_ids.clone();
     let observer: DispatchObserver = Arc::new(move |id, stage| match stage {
-        DispatchStage::Submitted => {}
+        DispatchStage::Queued | DispatchStage::Submitted => {}
         DispatchStage::Entered => {
             observer_dispatched.lock().unwrap().push(id);
             let _ = entered_tx.send(id);
@@ -4732,6 +4734,7 @@ async fn eight_stalled_requests_time_out_free_slots_and_discard_late_replies_151
                 request_timeout: Duration::from_secs(5),
                 deadline_overrides: Some(server_deadlines),
                 dispatch_observer: Some(server_observer),
+                ..Default::default()
             },
         )
         .await
@@ -5015,6 +5018,7 @@ fn blocking_worker_starting_after_expiry_emits_timeout_error_1511() {
         let sem = Arc::new(Semaphore::new(1));
         let permit = sem.clone().acquire_owned().await.unwrap();
         let (tx, mut rx) = mpsc::channel(4);
+        let reply_slot = tx.clone().reserve_owned().await.unwrap();
         let cancel = CancellationToken::new();
         let timeout = Duration::from_millis(120);
         let deadline = tokio::time::Instant::now() + timeout;
@@ -5047,8 +5051,8 @@ fn blocking_worker_starting_after_expiry_emits_timeout_error_1511() {
         spawn_connection_request_with_timer(
             queued,
             permit,
+            reply_slot,
             windows,
-            tx,
             cancel,
             Some(observer),
             async move {
@@ -5130,6 +5134,7 @@ fn late_completed_reply_after_deadline_emits_timeout_error_1511() {
         let sem = Arc::new(Semaphore::new(1));
         let permit = sem.clone().acquire_owned().await.unwrap();
         let (tx, mut rx) = mpsc::channel(4);
+        let reply_slot = tx.clone().reserve_owned().await.unwrap();
         let cancel = CancellationToken::new();
         let timeout = Duration::from_millis(120);
         let deadline = tokio::time::Instant::now() + timeout;
@@ -5147,8 +5152,8 @@ fn late_completed_reply_after_deadline_emits_timeout_error_1511() {
         spawn_connection_request_with_timer(
             queued,
             permit,
+            reply_slot,
             windows,
-            tx,
             cancel,
             Some(observer),
             async move {
@@ -5769,4 +5774,1399 @@ fn live_ipc_usage_set_enabled_and_usage_set_sidebar_update_daemon_visibility() {
     assert!(!core.usage.shows_in_sidebar(Runtime::ClaudeCode));
     client.usage_set_sidebar(Vec::new()).unwrap();
     assert!(!core.usage.shows_in_sidebar(Runtime::Codex));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_client_reader_write_timeout_warns_once_without_stream_spam_1626() {
+    use crate::session::runtime::{
+        OutputStream, RuntimeError, RuntimeOutput, RuntimeResult, RuntimeSession, SessionRuntime,
+        SessionStatus, SpawnSpec,
+    };
+
+    struct StreamRuntime {
+        streams: Mutex<Vec<std::sync::mpsc::Sender<RuntimeOutput>>>,
+    }
+    impl SessionRuntime for StreamRuntime {
+        fn spawn(&self, spec: SpawnSpec) -> RuntimeResult<(RuntimeSession, OutputStream)> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.streams.lock().unwrap().push(tx);
+            Ok((
+                RuntimeSession {
+                    runtime: "test".into(),
+                    session_id: spec.session_id,
+                },
+                OutputStream::new(rx, Arc::new(std::sync::atomic::AtomicBool::new(false))),
+            ))
+        }
+        fn stop(&self, _: &RuntimeSession) -> RuntimeResult<()> {
+            self.streams.lock().unwrap().clear();
+            Ok(())
+        }
+        fn send_bytes(&self, _: &RuntimeSession, _: &[u8]) -> RuntimeResult<()> {
+            Ok(())
+        }
+        fn send_key(&self, _: &RuntimeSession, _: &str) -> RuntimeResult<()> {
+            Err(RuntimeError::Msg("unused".into()))
+        }
+        fn resize(&self, _: &RuntimeSession, _: u16, _: u16, _: u16, _: u16) -> RuntimeResult<()> {
+            Ok(())
+        }
+        fn status(&self, _: &RuntimeSession) -> RuntimeResult<Option<SessionStatus>> {
+            Ok(Some(SessionStatus {
+                alive: true,
+                ..Default::default()
+            }))
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(StreamRuntime {
+        streams: Mutex::new(Vec::new()),
+    });
+    let core =
+        crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
+    let role = {
+        let conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "stream", "stream", "shell", "/bin/sh");
+        crate::ops::role::get(&conn, "stream").unwrap()
+    };
+    let session = core
+        .sessions
+        .spawn_direct(
+            &role,
+            crate::session::manager::DirectLaunch {
+                cwd: Some(root.path().to_str().unwrap().into()),
+                cols: Some(80),
+                rows: Some(24),
+                ..Default::default()
+            },
+            &core.app_data_dir,
+            core.db.clone(),
+            Arc::new(core.session_events()),
+        )
+        .unwrap();
+
+    #[cfg(unix)]
+    let endpoint = IpcEndpoint(root.path().join("write-timeout-1626.sock"));
+    #[cfg(windows)]
+    let endpoint = IpcEndpoint(std::path::PathBuf::from(format!(
+        r"\\.\pipe\runner-write-timeout-1626-{}",
+        root.path().file_name().unwrap().to_string_lossy()
+    )));
+    let mut listener = IpcListener::bind(&endpoint).unwrap();
+    let shutdown = CancellationToken::new();
+    let logs = Arc::new(Mutex::new(Vec::<(log::Level, String)>::new()));
+    let observer_logs = Arc::clone(&logs);
+    let log_observer: ConnectionLogObserver = Arc::new(move |level, message| {
+        observer_logs.lock().unwrap().push((level, message));
+    });
+    let (forwarder_done_tx, mut forwarder_done_rx) = mpsc::unbounded_channel();
+    let server_core = core.clone();
+    let server_shutdown = shutdown.clone();
+    let server = tokio::spawn(async move {
+        let stream = listener.accept().await.unwrap();
+        let windows = Arc::new(ConnectionWindows {
+            core: server_core.clone(),
+            owners: Arc::new(Mutex::default()),
+            id: 7,
+            closed: CancellationToken::new(),
+        });
+        let (_report, resume_report) = tokio::sync::watch::channel(None);
+        connection_with_limits(
+            stream,
+            server_core,
+            wire::Welcome {
+                exe_sha256: "hash".into(),
+                pid: 1,
+                started_at: "now".into(),
+                app_clients: 0,
+            },
+            Default::default(),
+            server_shutdown,
+            true,
+            windows,
+            resume_report,
+            ConnectionRequestLimits {
+                write_timeout: Duration::from_millis(150),
+                log_observer: Some(log_observer),
+                forwarder_done: Some(forwarder_done_tx),
+                ..Default::default()
+            },
+        )
+        .await
+    });
+
+    #[cfg(unix)]
+    let mut client = tokio::net::UnixStream::connect(&endpoint.0).await.unwrap();
+    #[cfg(windows)]
+    let mut client = tokio::net::windows::named_pipe::ClientOptions::new()
+        .open(&endpoint.0)
+        .unwrap();
+    write_frame(
+        &mut client,
+        Frame::json(
+            wire::HELLO,
+            &wire::Hello {
+                exe_sha256: "hash".into(),
+                client: "app".into(),
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read_frame(&mut client).await.unwrap().kind, wire::WELCOME);
+
+    let mut attach = wire::numbered(wire::ATTACH, 11);
+    attach
+        .payload
+        .extend(wire::session_payload(&session.id).unwrap());
+    write_frame(&mut client, attach).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = read_frame(&mut client).await.unwrap();
+            if frame.kind == wire::SNAPSHOT_DATA {
+                let mut binary = Binary(&frame.payload);
+                let _id = binary.u64().unwrap();
+                let last = binary.take(1).unwrap()[0] != 0;
+                if last {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("initial attach snapshot must arrive before stalling reader");
+
+    // Stop reading from `client` and flood terminal output + events to fill kernel buffers
+    // so `write_frame_with_timeout` trips its 150 ms deadline.
+    let chunk = vec![b'X'; 32 * 1024];
+    let session_events = core.session_events();
+    for _ in 0..64 {
+        core.sessions
+            .ingest_output_chunk(&session.id, None, &chunk, &session_events);
+    }
+    let big_event = "e".repeat(16 * 1024);
+    for seq in 0..64 {
+        core.events.emit(
+            "test/flood",
+            &serde_json::json!({"seq": seq, "pad": big_event}),
+        );
+    }
+
+    let err = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("stalled reader connection must time out promptly")
+        .unwrap()
+        .expect_err("write timeout must return Err");
+    assert!(
+        err.to_string().contains("write_frame timed out"),
+        "unexpected error: {err}"
+    );
+    let _ = core.sessions.kill_many(std::slice::from_ref(&session.id));
+    drop(client);
+    let exited_stream = tokio::time::timeout(Duration::from_secs(5), forwarder_done_rx.recv())
+        .await
+        .expect("detached forwarder must finish before log inspection")
+        .expect("forwarder channel must report stream exit");
+    assert_eq!(exited_stream, 11);
+
+    let recorded = logs.lock().unwrap();
+    let warns: Vec<_> = recorded
+        .iter()
+        .filter(|(level, _)| *level == log::Level::Warn)
+        .map(|(_, msg)| msg.as_str())
+        .collect();
+    assert!(
+        warns
+            .iter()
+            .any(|msg| msg.contains("connection=7") && msg.contains("write_frame timed out")),
+        "expected connection-level WARN naming connection=7 and write_frame timeout, got: {warns:?}"
+    );
+    assert!(
+        !warns
+            .iter()
+            .any(|msg| msg.contains("forwarding failed") || msg.contains("channel closed")),
+        "teardown must not emit per-stream WARN spam: {warns:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clean_client_eof_stays_silent_at_warn_with_attached_terminal_1626() {
+    use crate::session::runtime::{
+        OutputStream, RuntimeError, RuntimeOutput, RuntimeResult, RuntimeSession, SessionRuntime,
+        SessionStatus, SpawnSpec,
+    };
+
+    struct StreamRuntime {
+        streams: Mutex<Vec<std::sync::mpsc::Sender<RuntimeOutput>>>,
+    }
+    impl SessionRuntime for StreamRuntime {
+        fn spawn(&self, spec: SpawnSpec) -> RuntimeResult<(RuntimeSession, OutputStream)> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.streams.lock().unwrap().push(tx);
+            Ok((
+                RuntimeSession {
+                    runtime: "test".into(),
+                    session_id: spec.session_id,
+                },
+                OutputStream::new(rx, Arc::new(std::sync::atomic::AtomicBool::new(false))),
+            ))
+        }
+        fn stop(&self, _: &RuntimeSession) -> RuntimeResult<()> {
+            self.streams.lock().unwrap().clear();
+            Ok(())
+        }
+        fn send_bytes(&self, _: &RuntimeSession, _: &[u8]) -> RuntimeResult<()> {
+            Ok(())
+        }
+        fn send_key(&self, _: &RuntimeSession, _: &str) -> RuntimeResult<()> {
+            Err(RuntimeError::Msg("unused".into()))
+        }
+        fn resize(&self, _: &RuntimeSession, _: u16, _: u16, _: u16, _: u16) -> RuntimeResult<()> {
+            Ok(())
+        }
+        fn status(&self, _: &RuntimeSession) -> RuntimeResult<Option<SessionStatus>> {
+            Ok(Some(SessionStatus {
+                alive: true,
+                ..Default::default()
+            }))
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(StreamRuntime {
+        streams: Mutex::new(Vec::new()),
+    });
+    let core =
+        crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
+    let role = {
+        let conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "eof", "eof", "shell", "/bin/sh");
+        crate::ops::role::get(&conn, "eof").unwrap()
+    };
+    let session = core
+        .sessions
+        .spawn_direct(
+            &role,
+            crate::session::manager::DirectLaunch {
+                cwd: Some(root.path().to_str().unwrap().into()),
+                cols: Some(80),
+                rows: Some(24),
+                ..Default::default()
+            },
+            &core.app_data_dir,
+            core.db.clone(),
+            Arc::new(core.session_events()),
+        )
+        .unwrap();
+
+    #[cfg(unix)]
+    let endpoint = IpcEndpoint(root.path().join("clean-eof-1626.sock"));
+    #[cfg(windows)]
+    let endpoint = IpcEndpoint(std::path::PathBuf::from(format!(
+        r"\\.\pipe\runner-clean-eof-1626-{}",
+        root.path().file_name().unwrap().to_string_lossy()
+    )));
+    let mut listener = IpcListener::bind(&endpoint).unwrap();
+    let shutdown = CancellationToken::new();
+    let logs = Arc::new(Mutex::new(Vec::<(log::Level, String)>::new()));
+    let observer_logs = Arc::clone(&logs);
+    let log_observer: ConnectionLogObserver = Arc::new(move |level, message| {
+        observer_logs.lock().unwrap().push((level, message));
+    });
+    let (forwarder_done_tx, mut forwarder_done_rx) = mpsc::unbounded_channel();
+    let server_core = core.clone();
+    let server_shutdown = shutdown.clone();
+    let server = tokio::spawn(async move {
+        let stream = listener.accept().await.unwrap();
+        let windows = Arc::new(ConnectionWindows {
+            core: server_core.clone(),
+            owners: Arc::new(Mutex::default()),
+            id: 9,
+            closed: CancellationToken::new(),
+        });
+        let (_report, resume_report) = tokio::sync::watch::channel(None);
+        connection_with_limits(
+            stream,
+            server_core,
+            wire::Welcome {
+                exe_sha256: "hash".into(),
+                pid: 1,
+                started_at: "now".into(),
+                app_clients: 0,
+            },
+            Default::default(),
+            server_shutdown,
+            true,
+            windows,
+            resume_report,
+            ConnectionRequestLimits {
+                log_observer: Some(log_observer),
+                forwarder_done: Some(forwarder_done_tx),
+                ..Default::default()
+            },
+        )
+        .await
+    });
+
+    #[cfg(unix)]
+    let client = tokio::net::UnixStream::connect(&endpoint.0).await.unwrap();
+    #[cfg(windows)]
+    let client = tokio::net::windows::named_pipe::ClientOptions::new()
+        .open(&endpoint.0)
+        .unwrap();
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    write_frame(
+        &mut client_write,
+        Frame::json(
+            wire::HELLO,
+            &wire::Hello {
+                exe_sha256: "hash".into(),
+                client: "app".into(),
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_frame(&mut client_read).await.unwrap().kind,
+        wire::WELCOME
+    );
+
+    let mut attach = wire::numbered(wire::ATTACH, 12);
+    attach
+        .payload
+        .extend(wire::session_payload(&session.id).unwrap());
+    write_frame(&mut client_write, attach).await.unwrap();
+    // Wait for both the final snapshot frame and the writer's follow-up
+    // `test/terminal-written` event so no outbound test event is left racing teardown.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut saw_last_snapshot = false;
+        let mut saw_terminal_written = false;
+        while !(saw_last_snapshot && saw_terminal_written) {
+            let frame = read_frame(&mut client_read).await.unwrap();
+            if frame.kind == wire::SNAPSHOT_DATA {
+                let mut binary = Binary(&frame.payload);
+                let _id = binary.u64().unwrap();
+                let last = binary.take(1).unwrap()[0] != 0;
+                if last {
+                    saw_last_snapshot = true;
+                }
+            } else if frame.kind == wire::EVENT {
+                let event: wire::Event = frame.decode().unwrap();
+                if event.event.as_ref().is_some_and(|e| {
+                    e.name == "test/terminal-written"
+                        && e.payload["kind"].as_u64() == Some(wire::SNAPSHOT_DATA as u64)
+                }) {
+                    saw_terminal_written = true;
+                }
+            }
+        }
+    })
+    .await
+    .expect("initial attach snapshot and terminal-written event must arrive");
+
+    // Establish a clean read-side EOF while keeping the peer able to drain any
+    // remaining server writes on Unix (named pipes have no half-close on Windows).
+    #[cfg(unix)]
+    let drain_task = {
+        let drain =
+            tokio::spawn(async move { while read_frame(&mut client_read).await.is_ok() {} });
+        client_write.shutdown().await.unwrap();
+        drain
+    };
+    #[cfg(windows)]
+    drop((client_read, client_write));
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("clean EOF connection must exit promptly")
+        .unwrap();
+    assert!(
+        outcome
+            .as_ref()
+            .err()
+            .is_some_and(|err| err.is::<CleanClientDisconnect>()),
+        "expected CleanClientDisconnect, got: {outcome:?}"
+    );
+    let _ = core.sessions.kill_many(std::slice::from_ref(&session.id));
+    let exited_stream = tokio::time::timeout(Duration::from_secs(5), forwarder_done_rx.recv())
+        .await
+        .expect("detached forwarder must finish before log inspection")
+        .expect("forwarder channel must report stream exit");
+    assert_eq!(exited_stream, 12);
+    #[cfg(unix)]
+    {
+        drop(client_write);
+        tokio::time::timeout(Duration::from_secs(5), drain_task)
+            .await
+            .expect("client drain task must finish on server close")
+            .unwrap();
+    }
+
+    let recorded = logs.lock().unwrap();
+    let warns: Vec<_> = recorded
+        .iter()
+        .filter(|(level, _)| *level <= log::Level::Info)
+        .collect();
+    assert!(
+        warns.is_empty(),
+        "clean client EOF must stay silent at INFO/WARN: {warns:?}"
+    );
+    assert!(
+        recorded
+            .iter()
+            .any(|(level, msg)| *level == log::Level::Debug && msg.contains("connection=9")),
+        "expected DEBUG log for clean client EOF: {recorded:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_outbound_writes_do_not_starve_incoming_requests_1626() {
+    let root = tempfile::tempdir().unwrap();
+    let core = crate::test_support::test_core_in(root.path().to_owned());
+    #[cfg(unix)]
+    let endpoint = IpcEndpoint(root.path().join("backpressure-1626.sock"));
+    #[cfg(windows)]
+    let endpoint = IpcEndpoint(std::path::PathBuf::from(format!(
+        r"\\.\pipe\runner-backpressure-1626-{}",
+        root.path().file_name().unwrap().to_string_lossy()
+    )));
+    let mut listener = IpcListener::bind(&endpoint).unwrap();
+    let shutdown = CancellationToken::new();
+    let logs = Arc::new(Mutex::new(Vec::<(log::Level, String)>::new()));
+    let observer_logs = Arc::clone(&logs);
+    let log_observer: ConnectionLogObserver = Arc::new(move |level, message| {
+        observer_logs.lock().unwrap().push((level, message));
+    });
+    let (finished_tx, mut finished_rx) = mpsc::unbounded_channel();
+    let dispatch_observer: DispatchObserver = Arc::new(move |id, stage| {
+        if stage == DispatchStage::Finished {
+            let _ = finished_tx.send(id);
+        }
+    });
+    let (write_entered_tx, write_entered_rx) = tokio::sync::oneshot::channel();
+    let (write_release_tx, write_release_rx) = tokio::sync::watch::channel(false);
+    let write_gate = Arc::new(WriteGate {
+        target_kind: wire::EVENT,
+        entered: Mutex::new(Some(write_entered_tx)),
+        release: write_release_rx,
+    });
+    let server_core = core.clone();
+    let server_shutdown = shutdown.clone();
+    let server = tokio::spawn(async move {
+        let stream = listener.accept().await.unwrap();
+        let windows = Arc::new(ConnectionWindows {
+            core: server_core.clone(),
+            owners: Arc::new(Mutex::default()),
+            id: 15,
+            closed: CancellationToken::new(),
+        });
+        let (_report, resume_report) = tokio::sync::watch::channel(None);
+        connection_with_limits(
+            stream,
+            server_core,
+            wire::Welcome {
+                exe_sha256: "hash".into(),
+                pid: 1,
+                started_at: "now".into(),
+                app_clients: 0,
+            },
+            Default::default(),
+            server_shutdown,
+            true,
+            windows,
+            resume_report,
+            ConnectionRequestLimits {
+                write_timeout: Duration::from_secs(5),
+                dispatch_observer: Some(dispatch_observer),
+                log_observer: Some(log_observer),
+                write_gate: Some(write_gate),
+                ..Default::default()
+            },
+        )
+        .await
+    });
+
+    #[cfg(unix)]
+    let client = tokio::net::UnixStream::connect(&endpoint.0).await.unwrap();
+    #[cfg(windows)]
+    let client = tokio::net::windows::named_pipe::ClientOptions::new()
+        .open(&endpoint.0)
+        .unwrap();
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    write_frame(
+        &mut client_write,
+        Frame::json(
+            wire::HELLO,
+            &wire::Hello {
+                exe_sha256: "hash".into(),
+                client: "app".into(),
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_frame(&mut client_read).await.unwrap().kind,
+        wire::WELCOME
+    );
+
+    // Complete one request first so `core.events.subscribe()` and the writer task
+    // are guaranteed live before triggering the outbound write gate.
+    write_frame(
+        &mut client_write,
+        Frame::json(
+            wire::REQUEST,
+            &wire::Call {
+                id: 1,
+                request: Request::app_version {},
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let priming = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut client_read))
+        .await
+        .expect("priming request must succeed")
+        .unwrap();
+    assert_eq!(priming.kind, wire::RESPONSE);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), finished_rx.recv())
+            .await
+            .unwrap(),
+        Some(1)
+    );
+
+    // Gate the outbound writer in a known pending state on an event frame.
+    core.events
+        .emit("test/block-writer", &serde_json::json!({"blocked": true}));
+    tokio::time::timeout(Duration::from_secs(5), write_entered_rx)
+        .await
+        .expect("outbound writer must reach the gated event write")
+        .unwrap();
+
+    // Send a bounded window of 48 requests (<= max_queued = 64, ~96 KiB total, well
+    // over macOS's 8 KiB AF_UNIX socket buffer) while the writer is paused. With a
+    // decoupled writer, the connection drains and dispatches all 48 without stalling.
+    let request_count = 48u64;
+    let label_pad = "w".repeat(2048);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        for id in 2..=(request_count + 1) {
+            write_frame(
+                &mut client_write,
+                Frame::json(
+                    wire::REQUEST,
+                    &wire::Call {
+                        id,
+                        request: Request::window_register {
+                            label: format!("win-{id}-{label_pad}"),
+                        },
+                    },
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+    })
+    .await
+    .expect("client writes must not stall while daemon outbound writes are gated");
+
+    let mut dispatched = 0u64;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while dispatched < request_count {
+            if finished_rx.recv().await.is_some() {
+                dispatched += 1;
+            }
+        }
+    })
+    .await
+    .expect("daemon must drain and dispatch all bounded requests while writer is paused");
+
+    // Release the outbound writer and verify every reply arrives without overflow or WARN.
+    write_release_tx.send(true).unwrap();
+    let mut replies = 0u64;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while replies < request_count {
+            let frame = read_frame(&mut client_read).await.unwrap();
+            assert_ne!(
+                frame.kind,
+                wire::REQUEST_ERROR,
+                "bounded request window must not produce overflow errors"
+            );
+            if frame.kind == wire::RESPONSE {
+                replies += 1;
+            }
+        }
+    })
+    .await
+    .expect("all 48 responses must arrive once writer resumes");
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drop((client_read, client_write));
+
+    let warns: Vec<_> = logs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(level, _)| *level == log::Level::Warn)
+        .cloned()
+        .collect();
+    assert!(warns.is_empty(), "expected zero WARN logs: {warns:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_writer_bounds_completed_replies_per_connection_1626() {
+    let root = tempfile::tempdir().unwrap();
+    let core = crate::test_support::test_core_in(root.path().to_owned());
+    #[cfg(unix)]
+    let endpoint = IpcEndpoint(root.path().join("bounded-replies-1626.sock"));
+    #[cfg(windows)]
+    let endpoint = IpcEndpoint(std::path::PathBuf::from(format!(
+        r"\\.\pipe\runner-bounded-replies-1626-{}",
+        root.path().file_name().unwrap().to_string_lossy()
+    )));
+    let mut listener = IpcListener::bind(&endpoint).unwrap();
+    let shutdown = CancellationToken::new();
+    let logs = Arc::new(Mutex::new(Vec::<(log::Level, String)>::new()));
+    let observer_logs = Arc::clone(&logs);
+    let log_observer: ConnectionLogObserver = Arc::new(move |level, message| {
+        observer_logs.lock().unwrap().push((level, message));
+    });
+    let (stage_tx, mut stage_rx) = mpsc::unbounded_channel();
+    let dispatch_observer: DispatchObserver = Arc::new(move |id, stage| {
+        let _ = stage_tx.send((id, stage));
+    });
+    let (write_entered_tx, write_entered_rx) = tokio::sync::oneshot::channel();
+    let (write_release_tx, write_release_rx) = tokio::sync::watch::channel(false);
+    let write_gate = Arc::new(WriteGate {
+        target_kind: wire::EVENT,
+        entered: Mutex::new(Some(write_entered_tx)),
+        release: write_release_rx,
+    });
+    let server_core = core.clone();
+    let server_shutdown = shutdown.clone();
+    let server = tokio::spawn(async move {
+        let stream = listener.accept().await.unwrap();
+        let windows = Arc::new(ConnectionWindows {
+            core: server_core.clone(),
+            owners: Arc::new(Mutex::default()),
+            id: 16,
+            closed: CancellationToken::new(),
+        });
+        let (_report, resume_report) = tokio::sync::watch::channel(None);
+        connection_with_limits(
+            stream,
+            server_core,
+            wire::Welcome {
+                exe_sha256: "hash".into(),
+                pid: 1,
+                started_at: "now".into(),
+                app_clients: 0,
+            },
+            Default::default(),
+            server_shutdown,
+            true,
+            windows,
+            resume_report,
+            ConnectionRequestLimits {
+                max_in_flight: 2,
+                max_queued: 4,
+                control_capacity: 4,
+                write_timeout: Duration::from_secs(5),
+                dispatch_observer: Some(dispatch_observer),
+                log_observer: Some(log_observer),
+                write_gate: Some(write_gate),
+                ..Default::default()
+            },
+        )
+        .await
+    });
+
+    #[cfg(unix)]
+    let client = tokio::net::UnixStream::connect(&endpoint.0).await.unwrap();
+    #[cfg(windows)]
+    let client = tokio::net::windows::named_pipe::ClientOptions::new()
+        .open(&endpoint.0)
+        .unwrap();
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    write_frame(
+        &mut client_write,
+        Frame::json(
+            wire::HELLO,
+            &wire::Hello {
+                exe_sha256: "hash".into(),
+                client: "app".into(),
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_frame(&mut client_read).await.unwrap().kind,
+        wire::WELCOME
+    );
+
+    // Prime the connection so `events` subscription and writer task are active.
+    write_frame(
+        &mut client_write,
+        Frame::json(
+            wire::REQUEST,
+            &wire::Call {
+                id: 1,
+                request: Request::app_version {},
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_frame(&mut client_read).await.unwrap().kind,
+        wire::RESPONSE
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some((1, DispatchStage::Finished)) = stage_rx.recv().await {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    // Pause the writer inside outbound event delivery.
+    core.events
+        .emit("test/block-writer", &serde_json::json!({"blocked": true}));
+    tokio::time::timeout(Duration::from_secs(5), write_entered_rx)
+        .await
+        .expect("writer must reach outbound gate")
+        .unwrap();
+
+    // Fill all 4 `control_tx` slots with completed replies (ids 2..=5).
+    for id in 2..=5u64 {
+        write_frame(
+            &mut client_write,
+            Frame::json(
+                wire::REQUEST,
+                &wire::Call {
+                    id,
+                    request: Request::app_version {},
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+    let mut finished = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while finished.len() < 4 {
+            if let Some((id, DispatchStage::Finished)) = stage_rx.recv().await {
+                finished.push(id);
+            }
+        }
+    })
+    .await
+    .expect("first 4 requests must fill control_tx capacity");
+
+    // Send 2 more requests (ids 6..=7). Because `control_tx` is full, both must sit
+    // in `request_queue` without dispatching or spawning parked reply tasks.
+    for id in 6..=7u64 {
+        write_frame(
+            &mut client_write,
+            Frame::json(
+                wire::REQUEST,
+                &wire::Call {
+                    id,
+                    request: Request::app_version {},
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+    let mut queued = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while queued.len() < 2 {
+            let (id, stage) = stage_rx.recv().await.unwrap();
+            assert!(
+                !(id >= 6 && stage != DispatchStage::Queued),
+                "request {id} dispatched ({stage:?}) while control_tx was full"
+            );
+            if id >= 6 && stage == DispatchStage::Queued {
+                queued.push(id);
+            }
+        }
+    })
+    .await
+    .expect("requests 6 and 7 must queue while control_tx is full");
+    assert_eq!(queued, vec![6, 7]);
+    while let Ok((id, stage)) = stage_rx.try_recv() {
+        assert!(
+            id < 6,
+            "request {id} must stay queued while writer is stalled, saw {stage:?}"
+        );
+    }
+
+    // Release the writer and verify all 6 replies (ids 2..=7) drain cleanly.
+    write_release_tx.send(true).unwrap();
+    let mut reply_ids = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while reply_ids.len() < 6 {
+            let frame = read_frame(&mut client_read).await.unwrap();
+            if frame.kind == wire::RESPONSE {
+                let reply: wire::Reply = frame.decode().unwrap();
+                reply_ids.push(reply.id);
+            }
+        }
+    })
+    .await
+    .expect("all 6 responses must drain once writer resumes");
+    reply_ids.sort_unstable();
+    assert_eq!(reply_ids, vec![2, 3, 4, 5, 6, 7]);
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drop((client_read, client_write));
+
+    let warns: Vec<_> = logs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(level, _)| *level == log::Level::Warn)
+        .cloned()
+        .collect();
+    assert!(warns.is_empty(), "expected zero WARN logs: {warns:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hook_boundary_eof_logs_debug_while_truncated_frame_warns_1626() {
+    let root = tempfile::tempdir().unwrap();
+    let core = crate::test_support::test_core_in(root.path().to_owned());
+    #[cfg(unix)]
+    let endpoint = IpcEndpoint(root.path().join("hook-eof-1626.sock"));
+    #[cfg(windows)]
+    let endpoint = IpcEndpoint(std::path::PathBuf::from(format!(
+        r"\\.\pipe\runner-hook-eof-1626-{}",
+        root.path().file_name().unwrap().to_string_lossy()
+    )));
+    let mut listener = IpcListener::bind(&endpoint).unwrap();
+    let shutdown = CancellationToken::new();
+
+    // Case 1: clean frame-boundary EOF after Hello -> CleanClientDisconnect + DEBUG, zero WARN.
+    let clean_logs = Arc::new(Mutex::new(Vec::<(log::Level, String)>::new()));
+    let observer_logs = Arc::clone(&clean_logs);
+    let clean_observer: ConnectionLogObserver = Arc::new(move |level, message| {
+        observer_logs.lock().unwrap().push((level, message));
+    });
+    let server_core = core.clone();
+    let server_shutdown = shutdown.clone();
+    let clean_server = tokio::spawn(async move {
+        let stream = listener.accept().await.unwrap();
+        let windows = Arc::new(ConnectionWindows {
+            core: server_core.clone(),
+            owners: Arc::new(Mutex::default()),
+            id: 21,
+            closed: CancellationToken::new(),
+        });
+        let (_report, resume_report) = tokio::sync::watch::channel(None);
+        let result = connection_with_limits(
+            stream,
+            server_core,
+            wire::Welcome {
+                exe_sha256: "hash".into(),
+                pid: 1,
+                started_at: "now".into(),
+                app_clients: 0,
+            },
+            Default::default(),
+            server_shutdown,
+            true,
+            windows,
+            resume_report,
+            ConnectionRequestLimits {
+                log_observer: Some(clean_observer),
+                ..Default::default()
+            },
+        )
+        .await;
+        (listener, result)
+    });
+
+    #[cfg(unix)]
+    let mut clean_client = tokio::net::UnixStream::connect(&endpoint.0).await.unwrap();
+    #[cfg(windows)]
+    let mut clean_client = tokio::net::windows::named_pipe::ClientOptions::new()
+        .open(&endpoint.0)
+        .unwrap();
+    write_frame(
+        &mut clean_client,
+        Frame::json(
+            wire::HELLO,
+            &wire::Hello {
+                exe_sha256: "hash".into(),
+                client: "hook".into(),
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_frame(&mut clean_client).await.unwrap().kind,
+        wire::WELCOME
+    );
+    drop(clean_client);
+
+    let (mut listener, clean_result) = tokio::time::timeout(Duration::from_secs(5), clean_server)
+        .await
+        .expect("clean hook EOF must exit promptly")
+        .unwrap();
+    assert!(
+        clean_result
+            .as_ref()
+            .err()
+            .is_some_and(|err| err.is::<CleanClientDisconnect>()),
+        "expected CleanClientDisconnect for hook boundary EOF, got: {clean_result:?}"
+    );
+    {
+        let recorded = clean_logs.lock().unwrap();
+        assert!(
+            recorded.iter().all(|(level, _)| *level > log::Level::Info),
+            "hook boundary EOF must stay silent at INFO/WARN: {recorded:?}"
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|(level, msg)| *level == log::Level::Debug && msg.contains("connection=21")),
+            "expected DEBUG log for hook boundary EOF: {recorded:?}"
+        );
+    }
+
+    // Case 2: truncated frame header after Hello -> non-clean error + WARN.
+    let truncated_logs = Arc::new(Mutex::new(Vec::<(log::Level, String)>::new()));
+    let observer_logs = Arc::clone(&truncated_logs);
+    let truncated_observer: ConnectionLogObserver = Arc::new(move |level, message| {
+        observer_logs.lock().unwrap().push((level, message));
+    });
+    let server_core = core.clone();
+    let server_shutdown = shutdown.clone();
+    let truncated_server = tokio::spawn(async move {
+        let stream = listener.accept().await.unwrap();
+        let windows = Arc::new(ConnectionWindows {
+            core: server_core.clone(),
+            owners: Arc::new(Mutex::default()),
+            id: 22,
+            closed: CancellationToken::new(),
+        });
+        let (_report, resume_report) = tokio::sync::watch::channel(None);
+        connection_with_limits(
+            stream,
+            server_core,
+            wire::Welcome {
+                exe_sha256: "hash".into(),
+                pid: 1,
+                started_at: "now".into(),
+                app_clients: 0,
+            },
+            Default::default(),
+            server_shutdown,
+            true,
+            windows,
+            resume_report,
+            ConnectionRequestLimits {
+                log_observer: Some(truncated_observer),
+                ..Default::default()
+            },
+        )
+        .await
+    });
+
+    #[cfg(unix)]
+    let mut truncated_client = tokio::net::UnixStream::connect(&endpoint.0).await.unwrap();
+    #[cfg(windows)]
+    let mut truncated_client = tokio::net::windows::named_pipe::ClientOptions::new()
+        .open(&endpoint.0)
+        .unwrap();
+    write_frame(
+        &mut truncated_client,
+        Frame::json(
+            wire::HELLO,
+            &wire::Hello {
+                exe_sha256: "hash".into(),
+                client: "hook".into(),
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_frame(&mut truncated_client).await.unwrap().kind,
+        wire::WELCOME
+    );
+    truncated_client.write_all(&[0x10, 0x00]).await.unwrap();
+    drop(truncated_client);
+
+    let truncated_result = tokio::time::timeout(Duration::from_secs(5), truncated_server)
+        .await
+        .expect("truncated hook frame must exit promptly")
+        .unwrap();
+    let err = truncated_result.expect_err("truncated hook frame must return Err");
+    assert!(
+        !err.is::<CleanClientDisconnect>(),
+        "truncated hook frame must not be classified as CleanClientDisconnect"
+    );
+    let recorded = truncated_logs.lock().unwrap();
+    assert!(
+        recorded
+            .iter()
+            .any(|(level, msg)| *level == log::Level::Warn && msg.contains("connection=22")),
+        "expected WARN log for truncated hook frame: {recorded:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_app_client_close_during_gated_event_write_logs_debug_not_warn_1626() {
+    let root = tempfile::tempdir().unwrap();
+    let core = crate::test_support::test_core_in(root.path().to_owned());
+    let shutdown = CancellationToken::new();
+    // Subcase A: non-app ("cli") client closes while the server's writer task is paused mid-event
+    // write and before the reader task sees EOF. The BrokenPipe/ConnectionReset write failure must
+    // classify as CleanClientDisconnect (DEBUG), with zero WARN lines.
+    {
+        #[cfg(unix)]
+        let endpoint = IpcEndpoint(root.path().join("non-app-write-close-1626-a.sock"));
+        #[cfg(windows)]
+        let endpoint = IpcEndpoint(std::path::PathBuf::from(format!(
+            r"\\.\pipe\runner-non-app-write-close-1626-a-{}",
+            root.path().file_name().unwrap().to_string_lossy()
+        )));
+        let mut listener = IpcListener::bind(&endpoint).unwrap();
+        let logs = Arc::new(Mutex::new(Vec::<(log::Level, String)>::new()));
+        let observer_logs = Arc::clone(&logs);
+        let log_observer: ConnectionLogObserver = Arc::new(move |level, message| {
+            observer_logs.lock().unwrap().push((level, message));
+        });
+        let (read_entered_tx, read_entered_rx) = tokio::sync::oneshot::channel();
+        let (read_release_tx, read_release_rx) = tokio::sync::watch::channel(false);
+        let read_gate = Arc::new(ReadGate {
+            entered: Mutex::new(Some(read_entered_tx)),
+            release: read_release_rx,
+        });
+        let (write_entered_tx, write_entered_rx) = tokio::sync::oneshot::channel();
+        let (write_release_tx, write_release_rx) = tokio::sync::watch::channel(false);
+        let write_gate = Arc::new(WriteGate {
+            target_kind: wire::EVENT,
+            entered: Mutex::new(Some(write_entered_tx)),
+            release: write_release_rx,
+        });
+        let server_core = core.clone();
+        let server_shutdown = shutdown.clone();
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            let windows = Arc::new(ConnectionWindows {
+                core: server_core.clone(),
+                owners: Arc::new(Mutex::default()),
+                id: 23,
+                closed: CancellationToken::new(),
+            });
+            let (_report, resume_report) = tokio::sync::watch::channel(None);
+            connection_with_limits(
+                stream,
+                server_core,
+                wire::Welcome {
+                    exe_sha256: "hash".into(),
+                    pid: 1,
+                    started_at: "now".into(),
+                    app_clients: 0,
+                },
+                Default::default(),
+                server_shutdown,
+                true,
+                windows,
+                resume_report,
+                ConnectionRequestLimits {
+                    write_timeout: Duration::from_secs(5),
+                    log_observer: Some(log_observer),
+                    read_gate: Some(read_gate),
+                    write_gate: Some(write_gate),
+                    ..Default::default()
+                },
+            )
+            .await
+        });
+
+        #[cfg(unix)]
+        let client = tokio::net::UnixStream::connect(&endpoint.0).await.unwrap();
+        #[cfg(windows)]
+        let client = tokio::net::windows::named_pipe::ClientOptions::new()
+            .open(&endpoint.0)
+            .unwrap();
+        let (mut client_read, mut client_write) = tokio::io::split(client);
+        write_frame(
+            &mut client_write,
+            Frame::json(
+                wire::HELLO,
+                &wire::Hello {
+                    exe_sha256: "hash".into(),
+                    client: "cli".into(),
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read_frame(&mut client_read).await.unwrap().kind,
+            wire::WELCOME
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), read_entered_rx)
+            .await
+            .expect("reader must pause before reading EOF")
+            .unwrap();
+        let payload = serde_json::json!({ "blob": "x".repeat(64 * 1024) });
+        core.events.emit("test/non-app-close-1", &payload);
+        core.events.emit("test/non-app-close-2", &payload);
+        tokio::time::timeout(Duration::from_secs(5), write_entered_rx)
+            .await
+            .expect("writer must enter gated event write")
+            .unwrap();
+
+        // Close the non-app client while the event write is gated and reader is held.
+        drop(client_read);
+        drop(client_write);
+        let _ = write_release_tx.send(true);
+
+        let result = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server connection must finish promptly after non-app close")
+            .unwrap();
+        let _ = read_release_tx.send(true);
+        let err = result.expect_err("closed peer write must return CleanClientDisconnect");
+        assert!(
+            err.is::<CleanClientDisconnect>(),
+            "non-app peer-close write error must classify as CleanClientDisconnect, got: {err:?}"
+        );
+        let recorded = logs.lock().unwrap();
+        assert!(
+            !recorded.iter().any(|(level, _)| *level == log::Level::Warn),
+            "non-app client close during event write must not log WARN: {recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(|(level, msg)| {
+                *level == log::Level::Debug
+                    && msg.contains("connection=23")
+                    && msg.contains("client disconnected:")
+            }),
+            "expected DEBUG CleanClientDisconnect log for connection=23: {recorded:?}"
+        );
+    }
+
+    // Subcase B: an app ("app") client encountering a write failure while its reader is still
+    // live (has not seen EOF) must still log at WARN.
+    {
+        #[cfg(unix)]
+        let endpoint = IpcEndpoint(root.path().join("non-app-write-close-1626-b.sock"));
+        #[cfg(windows)]
+        let endpoint = IpcEndpoint(std::path::PathBuf::from(format!(
+            r"\\.\pipe\runner-non-app-write-close-1626-b-{}",
+            root.path().file_name().unwrap().to_string_lossy()
+        )));
+        let mut listener = IpcListener::bind(&endpoint).unwrap();
+        let logs = Arc::new(Mutex::new(Vec::<(log::Level, String)>::new()));
+        let observer_logs = Arc::clone(&logs);
+        let log_observer: ConnectionLogObserver = Arc::new(move |level, message| {
+            observer_logs.lock().unwrap().push((level, message));
+        });
+        let (read_entered_tx, read_entered_rx) = tokio::sync::oneshot::channel();
+        let (read_release_tx, read_release_rx) = tokio::sync::watch::channel(false);
+        let read_gate = Arc::new(ReadGate {
+            entered: Mutex::new(Some(read_entered_tx)),
+            release: read_release_rx,
+        });
+        let (write_entered_tx, write_entered_rx) = tokio::sync::oneshot::channel();
+        let (write_release_tx, write_release_rx) = tokio::sync::watch::channel(false);
+        let write_gate = Arc::new(WriteGate {
+            target_kind: wire::EVENT,
+            entered: Mutex::new(Some(write_entered_tx)),
+            release: write_release_rx,
+        });
+        let server_core = core.clone();
+        let server_shutdown = shutdown.clone();
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            let windows = Arc::new(ConnectionWindows {
+                core: server_core.clone(),
+                owners: Arc::new(Mutex::default()),
+                id: 24,
+                closed: CancellationToken::new(),
+            });
+            let (_report, resume_report) = tokio::sync::watch::channel(None);
+            connection_with_limits(
+                stream,
+                server_core,
+                wire::Welcome {
+                    exe_sha256: "hash".into(),
+                    pid: 1,
+                    started_at: "now".into(),
+                    app_clients: 0,
+                },
+                Default::default(),
+                server_shutdown,
+                true,
+                windows,
+                resume_report,
+                ConnectionRequestLimits {
+                    write_timeout: Duration::from_secs(5),
+                    log_observer: Some(log_observer),
+                    read_gate: Some(read_gate),
+                    write_gate: Some(write_gate),
+                    ..Default::default()
+                },
+            )
+            .await
+        });
+
+        #[cfg(unix)]
+        let client = tokio::net::UnixStream::connect(&endpoint.0).await.unwrap();
+        #[cfg(windows)]
+        let client = tokio::net::windows::named_pipe::ClientOptions::new()
+            .open(&endpoint.0)
+            .unwrap();
+        let (mut client_read, mut client_write) = tokio::io::split(client);
+        write_frame(
+            &mut client_write,
+            Frame::json(
+                wire::HELLO,
+                &wire::Hello {
+                    exe_sha256: "hash".into(),
+                    client: "app".into(),
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read_frame(&mut client_read).await.unwrap().kind,
+            wire::WELCOME
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), read_entered_rx)
+            .await
+            .expect("reader must pause before reading EOF")
+            .unwrap();
+        let payload = serde_json::json!({ "blob": "x".repeat(64 * 1024) });
+        core.events.emit("test/app-write-fail-1", &payload);
+        core.events.emit("test/app-write-fail-2", &payload);
+        tokio::time::timeout(Duration::from_secs(5), write_entered_rx)
+            .await
+            .expect("writer must enter gated event write")
+            .unwrap();
+
+        drop(client_read);
+        drop(client_write);
+        let _ = write_release_tx.send(true);
+
+        let result = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server connection must finish promptly after app write failure")
+            .unwrap();
+        let _ = read_release_tx.send(true);
+        let err = result.expect_err("app write failure with live reader must error");
+        assert!(
+            !err.is::<CleanClientDisconnect>(),
+            "app write failure while reader has not seen EOF must stay WARN, got CleanClientDisconnect"
+        );
+        let recorded = logs.lock().unwrap();
+        assert!(
+            recorded.iter().any(|(level, msg)| {
+                *level == log::Level::Warn
+                    && msg.contains("connection=24")
+                    && msg.contains("write_frame failed:")
+            }),
+            "expected WARN log for app write failure while reader is live: {recorded:?}"
+        );
+    }
+
+    // Subcase C: direct classification matrix across peer-close ErrorKinds, non-peer IO errors,
+    // write timeouts, client types, and reader EOF state.
+    for kind in [
+        std::io::ErrorKind::BrokenPipe,
+        std::io::ErrorKind::ConnectionReset,
+        std::io::ErrorKind::UnexpectedEof,
+    ] {
+        let non_app = classify_write_outcome(
+            Err(WriteFrameIoError(std::io::Error::new(kind, "peer closed")).into()),
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(non_app.is::<CleanClientDisconnect>(), "{kind:?} non-app");
+
+        let app_after_eof = classify_write_outcome(
+            Err(WriteFrameIoError(std::io::Error::new(kind, "peer closed")).into()),
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            app_after_eof.is::<CleanClientDisconnect>(),
+            "{kind:?} app after reader EOF"
+        );
+
+        let app_live_reader = classify_write_outcome(
+            Err(WriteFrameIoError(std::io::Error::new(kind, "peer closed")).into()),
+            true,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            !app_live_reader.is::<CleanClientDisconnect>(),
+            "{kind:?} app with live reader must stay WARN"
+        );
+    }
+
+    for (is_app, reader_eof) in [(false, false), (false, true), (true, false), (true, true)] {
+        let timeout_err = classify_write_outcome(
+            Err(anyhow::anyhow!("write_frame timed out after 10000 ms")),
+            is_app,
+            reader_eof,
+        )
+        .unwrap_err();
+        assert!(
+            !timeout_err.is::<CleanClientDisconnect>(),
+            "write timeout must stay WARN (is_app={is_app}, reader_eof={reader_eof})"
+        );
+
+        let other_io = classify_write_outcome(
+            Err(WriteFrameIoError(std::io::Error::other("disk/socket fault")).into()),
+            is_app,
+            reader_eof,
+        )
+        .unwrap_err();
+        assert!(
+            !other_io.is::<CleanClientDisconnect>(),
+            "non-peer IO error must stay WARN (is_app={is_app}, reader_eof={reader_eof})"
+        );
+    }
 }

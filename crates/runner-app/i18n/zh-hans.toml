@@ -954,6 +954,7 @@
 "ui.runner_checks_for_new_windows_builds_at_startup_and_every_six_hours_downloads_them_in_the" = "Runner 在启动时及此后每六小时检查 Windows 新版本，在后台下载，并在你选择后安装。"
 "ui.runner_couldn_t_attach_this_mission" = "Runner 无法连接此任务。"
 "ui.runner_follows_macos_reduce_transparency_when_enabled_glass_uses_the_solid_appearance" = "Runner 遵循 macOS“降低透明度”设置。启用时玻璃材质使用实色外观。"
+"ui.runner_lost_connection_to_background_service_repeatedly" = "Runner 多次断开与后台服务的连接。正在运行的会话未被停止。"
 "ui.runner_recorded_an_update_during_a_background_check" = "Runner 在后台检查时记录了一次更新。"
 "ui.runner_skill_for_agents" = "供智能体使用的 Runner 技能"
 "ui.runner_was_not_allowed_to_read_claude_code_s_sign_in_from_the_keychain" = "Runner 未获准从钥匙串读取 Claude Code 的登录信息。"

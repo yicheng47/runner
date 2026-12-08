@@ -216,6 +216,114 @@ fn daemon_notice_survives_refresh_errors_and_clears_on_reconnect() {
 }
 
 #[test]
+fn same_daemon_reconnect_suppresses_stopped_session_toast_and_transport_limit_clears() {
+    use gpui::{AppContext as _, TestAppContext};
+    use runner_daemon::{db, session, shell_path};
+    use std::sync::RwLock;
+    let root = tempfile::tempdir().unwrap();
+    let env = Arc::new(RwLock::new(shell_path::LoginShellEnv::default()));
+    let discovery = Arc::new(RwLock::new(shell_path::DiscoveryState::startup(None, None)));
+    let core = crate::test_support::core(
+        Arc::new(db::open_fixture_pool(&root.path().join("runner.db")).unwrap()),
+        root.path().into(),
+        session::SessionManager::new(
+            env.clone(),
+            discovery.clone(),
+            Arc::new(session::pty_runtime::PtyRuntime::new()),
+        ),
+        env,
+        discovery,
+    );
+    let events = core.events.clone();
+    let mut cx = TestAppContext::single();
+    let store = cx.new(|cx| {
+        AppStore::new(
+            core,
+            None,
+            None,
+            root.path().join("settings.json"),
+            AppSettings::default(),
+            None,
+            cx,
+        )
+    });
+    store.update(&mut cx, |store, _| {
+        store.live_session_count = 4;
+        store.stopped_session_count = 4;
+    });
+
+    // Live-daemon reconnect (`same_daemon: true`) clears disconnect with zero toast.
+    events.emit("daemon/disconnected", &serde_json::Value::Null);
+    cx.run_until_parked();
+    store.read_with(&cx, |store, _| {
+        assert!(store.daemon_disconnected);
+        assert_eq!(
+            store.daemon_notice,
+            Some(runner_app::lifecycle::DaemonNotice::Stopped)
+        );
+    });
+    events.emit(
+        "daemon/reconnected",
+        &serde_json::json!({"same_daemon": true}),
+    );
+    cx.run_until_parked();
+    store.read_with(&cx, |store, _| {
+        assert!(!store.daemon_disconnected);
+        assert!(store.daemon_notice.is_none());
+        assert!(store.error.is_none());
+    });
+
+    // Real crash reconnect (`same_daemon: false`) still sets the stopped-session error toast.
+    store.update(&mut cx, |store, _| {
+        store.live_session_count = 4;
+        store.stopped_session_count = 4;
+    });
+    events.emit("daemon/disconnected", &serde_json::Value::Null);
+    cx.run_until_parked();
+    events.emit(
+        "daemon/reconnected",
+        &serde_json::json!({"same_daemon": false}),
+    );
+    cx.run_until_parked();
+    store.read_with(&cx, |store, _| {
+        assert!(!store.daemon_disconnected);
+        assert_eq!(
+            store
+                .error
+                .as_ref()
+                .map(|error| error.resolve().to_string())
+                .as_deref(),
+            Some("Background service restarted · 4 sessions stopped")
+        );
+    });
+
+    // Repeated same-daemon drops (`transport_limit: true`) map to TransportLost and clear cleanly.
+    events.emit(
+        "daemon/disconnected",
+        &serde_json::json!({"transport_limit": true}),
+    );
+    cx.run_until_parked();
+    store.read_with(&cx, |store, _| {
+        assert!(store.daemon_disconnected);
+        assert_eq!(
+            store.daemon_notice,
+            Some(runner_app::lifecycle::DaemonNotice::TransportLost)
+        );
+        assert!(store.error.is_none());
+    });
+    events.emit(
+        "daemon/reconnected",
+        &serde_json::json!({"same_daemon": true}),
+    );
+    cx.run_until_parked();
+    store.read_with(&cx, |store, _| {
+        assert!(!store.daemon_disconnected);
+        assert!(store.daemon_notice.is_none());
+        assert!(store.error.is_none());
+    });
+}
+
+#[test]
 fn refresh_kinds_preserve_each_data_dependency() {
     assert_eq!(
         StoreRefreshKind::for_event(&event("window_focus_map")),

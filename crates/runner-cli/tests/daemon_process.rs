@@ -1251,6 +1251,449 @@ fn failed_automatic_replacement_waits_for_explicit_retry() {
 }
 
 #[test]
+fn same_daemon_socket_drops_preserve_sessions_and_pause_at_transport_limit() {
+    use runner_core::protocol::managed::{
+        ManagedTestPolicy, ManagedTransport, TRANSPORT_LIMIT_NOTICE,
+    };
+    let daemon = Daemon::new();
+    let managed = ManagedTransport::connect_with_policy_for_test(
+        daemon.launch.clone(),
+        daemon.hash.clone(),
+        ManagedTestPolicy {
+            backoff_3rd: Duration::ZERO,
+            backoff_4th: Duration::ZERO,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let initial_pid = managed.active_pid_for_test();
+    let session = daemon.shell(&managed.client());
+    let mut events = managed.client().subscribe();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+
+    // Drops 1..=4 against a still-live daemon recover automatically with same_daemon=true
+    // without tripping RESTART_LIMIT_NOTICE or stopping running sessions.
+    for drop_num in 1..=4 {
+        managed.drop_active_socket_for_test();
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let event = events.recv().await.unwrap();
+                    if event.name == "daemon/disconnected" {
+                        assert_ne!(
+                            event.payload["restart_limit"], true,
+                            "drop {drop_num} against live daemon must not trip restart_limit"
+                        );
+                        assert_ne!(
+                            event.payload["transport_limit"], true,
+                            "drop {drop_num} must not trip transport_limit before 5th drop"
+                        );
+                    }
+                    if event.name == "daemon/reconnected" {
+                        assert_eq!(
+                            event.payload["same_daemon"], true,
+                            "drop {drop_num} must report same_daemon=true"
+                        );
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("drop {drop_num} auto-reconnect timed out"));
+        });
+        assert_eq!(managed.active_pid_for_test(), initial_pid);
+        assert_eq!(
+            managed.client().session_live_ids().unwrap().as_slice(),
+            std::slice::from_ref(&session.id)
+        );
+    }
+
+    // 5th drop within the 60 s window pauses with transport_limit and TRANSPORT_LIMIT_NOTICE
+    // while runnerd and its live shell stay untouched.
+    managed.drop_active_socket_for_test();
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                assert_ne!(
+                    event.name, "daemon/reconnected",
+                    "5th same-daemon drop must pause instead of auto-reconnecting"
+                );
+                if event.name == "daemon/disconnected" {
+                    assert_ne!(event.payload["restart_limit"], true);
+                    if event.payload["transport_limit"] == true {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("5th same-daemon drop must emit transport_limit");
+    });
+    assert_eq!(
+        managed.client().role_list().unwrap_err().message,
+        TRANSPORT_LIMIT_NOTICE
+    );
+    let direct = daemon.connect();
+    assert_eq!(direct.welcome.pid, initial_pid);
+    assert_eq!(
+        direct.client().session_live_ids().unwrap().as_slice(),
+        std::slice::from_ref(&session.id)
+    );
+    drop(direct);
+
+    // Explicit Try again recovers to the same live daemon with same_daemon=true and
+    // resets the same-daemon drop window without arming crash probation.
+    managed.client().reconnect().unwrap();
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if event.name == "daemon/reconnected" {
+                    assert_eq!(event.payload["same_daemon"], true);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("manual reconnect after transport_limit must emit daemon/reconnected");
+    });
+    assert_eq!(managed.active_pid_for_test(), initial_pid);
+    assert_eq!(
+        managed.client().session_live_ids().unwrap().as_slice(),
+        std::slice::from_ref(&session.id)
+    );
+
+    // A subsequent drop after recovering from transport_limit auto-recovers again.
+    managed.drop_active_socket_for_test();
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if event.name == "daemon/reconnected" {
+                    assert_eq!(event.payload["same_daemon"], true);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("post-recovery same-daemon drop must auto-reconnect");
+    });
+    assert_eq!(managed.active_pid_for_test(), initial_pid);
+    managed.shutdown().unwrap();
+}
+
+#[test]
+fn manual_retry_probation_expires_after_restart_window() {
+    use runner_core::protocol::managed::{
+        ManagedTestPolicy, ManagedTransport, RESTART_LIMIT_NOTICE,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let kill_pid = |pid: u32| {
+        #[cfg(unix)]
+        unsafe {
+            assert_eq!(libc::kill(pid as i32, libc::SIGKILL), 0);
+        }
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+            };
+            let process = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            assert!(!process.is_null());
+            assert_ne!(TerminateProcess(process, 1), 0);
+            CloseHandle(process);
+        }
+    };
+
+    let daemon = Daemon::new();
+    let base = Instant::now();
+    let offset_secs = Arc::new(AtomicU64::new(0));
+    let clock_offset = Arc::clone(&offset_secs);
+    let managed = ManagedTransport::connect_with_policy_for_test(
+        daemon.launch.clone(),
+        daemon.hash.clone(),
+        ManagedTestPolicy {
+            now: Arc::new(move || base + Duration::from_secs(clock_offset.load(Ordering::Acquire))),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut events = managed.client().subscribe();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+
+    // Two real crashes auto-recover; the 3rd trips RESTART_LIMIT_NOTICE.
+    for crash in 1..=2 {
+        let old_pid = managed.active_pid_for_test();
+        kill_pid(old_pid);
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    let event = events.recv().await.unwrap();
+                    if event.name == "daemon/reconnected" {
+                        assert_eq!(
+                            event.payload["same_daemon"], false,
+                            "real crash {crash} must report same_daemon=false"
+                        );
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("real crash {crash} auto-recovery timed out"));
+        });
+        assert_ne!(managed.active_pid_for_test(), old_pid);
+    }
+
+    let capped_pid = managed.active_pid_for_test();
+    kill_pid(capped_pid);
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                assert_ne!(event.name, "daemon/reconnected");
+                if event.name == "daemon/disconnected" && event.payload["restart_limit"] == true {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("3rd real crash must trip restart_limit");
+    });
+    assert_eq!(
+        managed.client().role_list().unwrap_err().message,
+        RESTART_LIMIT_NOTICE
+    );
+
+    // Explicit Try again recovers and arms manual_retry_at at t=0.
+    managed.client().reconnect().unwrap();
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if event.name == "daemon/reconnected" {
+                    assert_eq!(event.payload["same_daemon"], false);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("manual reconnect must emit daemon/reconnected");
+    });
+    let recovered_pid = managed.active_pid_for_test();
+    assert_ne!(recovered_pid, capped_pid);
+
+    // Advance clock past the 300 s restart window: manual_retry_at must expire so
+    // a later real crash gets normal automatic recovery instead of immediate re-cap.
+    offset_secs.store(301, Ordering::Release);
+    kill_pid(recovered_pid);
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if event.name == "daemon/disconnected" {
+                    assert_ne!(
+                        event.payload["restart_limit"], true,
+                        "crash after 300 s probation expiry must not immediately re-cap"
+                    );
+                }
+                if event.name == "daemon/reconnected" {
+                    assert_eq!(event.payload["same_daemon"], false);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("post-window real crash must auto-recover");
+    });
+    assert_ne!(managed.active_pid_for_test(), recovered_pid);
+    assert!(managed.client().role_list().is_ok());
+    managed.shutdown().unwrap();
+}
+
+#[test]
+fn disconnect_overlapping_backoff_reprobe_stops_without_reconnecting_or_spawning() {
+    use runner_core::protocol::managed::{ManagedTestPolicy, ManagedTransport};
+    use std::sync::Mutex;
+
+    // Case 1: quit overlaps a backoff re-probe whose handshake succeeds against the
+    // live daemon. Must NOT install the new socket or emit `daemon/reconnected`.
+    {
+        let daemon = Daemon::new();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let release_rx = Mutex::new(release_rx);
+        let managed = ManagedTransport::connect_with_policy_for_test(
+            daemon.launch.clone(),
+            daemon.hash.clone(),
+            ManagedTestPolicy {
+                backoff_3rd: Duration::ZERO,
+                backoff_4th: Duration::ZERO,
+                before_reprobe: Some(Arc::new(move || {
+                    if let Some(tx) = entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = release_rx.lock().unwrap().recv();
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut events = managed.client().subscribe();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+
+        for drop_num in 1..=2 {
+            managed.drop_active_socket_for_test();
+            runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let event = events.recv().await.unwrap();
+                        if event.name == "daemon/reconnected" {
+                            break;
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("drop {drop_num} auto-reconnect timed out"));
+            });
+        }
+        let gen_before_drop3 = managed.connection_generation();
+        managed.drop_active_socket_for_test();
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("3rd drop must enter backoff re-probe gate");
+
+        managed.disconnect();
+        release_tx.send(()).unwrap();
+        assert!(
+            managed.wait_reconnect_exit_for_test(Duration::from_secs(10)),
+            "reconnect thread must exit after disconnect during live re-probe"
+        );
+        assert_eq!(
+            managed.connection_generation(),
+            gen_before_drop3,
+            "disconnect during re-probe must not install the newly probed socket"
+        );
+        drop(managed);
+        runtime.block_on(async {
+            while let Ok(event) = events.recv().await {
+                assert_ne!(
+                    event.name, "daemon/reconnected",
+                    "disconnect during re-probe must not emit daemon/reconnected"
+                );
+            }
+        });
+        let stop = daemon.connect();
+        stop.shutdown(true).unwrap();
+        daemon_process::wait_unlocked(
+            &daemon.launch.paths.app_data_dir,
+            daemon_process::DAEMON_STOP_TIMEOUT,
+        )
+        .unwrap();
+        drop(stop);
+    }
+
+    // Case 2: quit overlaps a backoff re-probe whose handshake fails because runnerd
+    // exited. Must NOT fall through to `connect_or_spawn_with_restart` and spawn a replacement.
+    {
+        let daemon = Daemon::new();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let release_rx = Mutex::new(release_rx);
+        let managed = ManagedTransport::connect_with_policy_for_test(
+            daemon.launch.clone(),
+            daemon.hash.clone(),
+            ManagedTestPolicy {
+                backoff_3rd: Duration::ZERO,
+                backoff_4th: Duration::ZERO,
+                before_reprobe: Some(Arc::new(move || {
+                    if let Some(tx) = entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = release_rx.lock().unwrap().recv();
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut events = managed.client().subscribe();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+
+        for drop_num in 1..=2 {
+            managed.drop_active_socket_for_test();
+            runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let event = events.recv().await.unwrap();
+                        if event.name == "daemon/reconnected" {
+                            break;
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("drop {drop_num} auto-reconnect timed out"));
+            });
+        }
+        managed.drop_active_socket_for_test();
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("3rd drop must enter backoff re-probe gate");
+
+        // Stop the live daemon while the reconnect thread is paused at the re-probe gate,
+        // then disconnect the client so the failed re-probe sees `stopping == true`.
+        let stop =
+            SocketTransport::connect(&daemon.launch.daemon_endpoint, daemon.hello("")).unwrap();
+        stop.shutdown(true).unwrap();
+        daemon_process::wait_unlocked(
+            &daemon.launch.paths.app_data_dir,
+            daemon_process::DAEMON_STOP_TIMEOUT,
+        )
+        .unwrap();
+        drop(stop);
+
+        managed.disconnect();
+        release_tx.send(()).unwrap();
+        assert!(
+            managed.wait_reconnect_exit_for_test(Duration::from_secs(10)),
+            "reconnect thread must exit after disconnect during failed re-probe"
+        );
+        assert!(
+            matches!(
+                SocketTransport::connect(
+                    &daemon.launch.daemon_endpoint,
+                    daemon.hello(&daemon.hash)
+                ),
+                Err(ConnectError::NotRunning)
+            ),
+            "quitting client must not spawn a replacement daemon after failed re-probe"
+        );
+        drop(managed);
+        runtime.block_on(async {
+            while let Ok(event) = events.recv().await {
+                assert_ne!(event.name, "daemon/reconnected");
+                assert_ne!(event.payload["restart_limit"], true);
+            }
+        });
+    }
+}
+
+#[test]
 fn slow_sqlite_request_does_not_block_another_request() {
     let mut daemon = Daemon::new();
     let socket = daemon.start();

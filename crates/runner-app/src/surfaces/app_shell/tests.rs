@@ -583,6 +583,76 @@ fn failed_automatic_restart_offers_persistent_banner_until_reconnect() {
 }
 
 #[test]
+fn transport_limit_banner_renders_notice_and_clears_on_try_again() {
+    use crate::theme_snapshot::ThemeGuard;
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let events = store.read_with(&cx, |store, _| store.test_core.events.clone());
+    let window = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "transport-limit-banner".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    store.update(&mut cx, |store, _| {
+        store.client = runner_core::protocol::DaemonClient::new(Arc::new(RetryService {
+            core: runner_daemon::daemon::InProcessTransport(store.test_core.clone()),
+            down: AtomicBool::new(true),
+            error: runner_core::protocol::managed::TRANSPORT_LIMIT_NOTICE,
+            fail_once: AtomicBool::new(false),
+            attempts: attempts.clone(),
+        }));
+    });
+    events.emit(
+        "daemon/disconnected",
+        &serde_json::json!({"transport_limit": true}),
+    );
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    assert!(visual.debug_bounds("DAEMON_CRASH_BANNER").is_some());
+    assert!(visual.debug_bounds("DAEMON_OPEN_LOG").is_some());
+    assert!(visual.debug_bounds("DAEMON_TRY_AGAIN").is_some());
+    assert!(visual.debug_bounds("GLOBAL_TOAST").is_none());
+    window
+        .read_with(&cx, |root, cx| {
+            crate::i18n::testing::with_locale(crate::i18n::Locale::English, || {
+                assert_eq!(
+                    root.daemon_banner_message(cx),
+                    Some(runner_core::protocol::managed::TRANSPORT_LIMIT_NOTICE)
+                );
+            });
+            crate::i18n::testing::with_locale(crate::i18n::Locale::SimplifiedChinese, || {
+                let zh = root.daemon_banner_message(cx).unwrap();
+                assert_ne!(zh, runner_core::protocol::managed::TRANSPORT_LIMIT_NOTICE);
+                assert!(zh.contains("Runner"));
+            });
+        })
+        .unwrap();
+
+    let retry = visual.debug_bounds("DAEMON_TRY_AGAIN").unwrap();
+    visual.simulate_click(retry.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(attempts.load(Ordering::Acquire), 1);
+    assert!(visual.debug_bounds("DAEMON_CRASH_BANNER").is_none());
+    assert!(visual.debug_bounds("GLOBAL_TOAST").is_none());
+    store.read_with(&cx, |store, _| {
+        assert!(!store.daemon_disconnected);
+        assert!(store.daemon_notice.is_none() && store.error.is_none());
+    });
+}
+
+#[test]
 fn capped_service_has_one_notice_on_cached_and_unloaded_entity_lists() {
     use crate::theme_snapshot::ThemeGuard;
     use gpui::{Modifiers, TestAppContext, VisualTestContext};

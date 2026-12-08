@@ -191,6 +191,7 @@ pub enum DaemonNotice {
     Stopped,
     Repeated,
     InUse,
+    TransportLost,
 }
 
 #[cfg(test)]

@@ -292,6 +292,9 @@ impl TerminalSubscription for Subscription {
     }
 }
 
+#[cfg(test)]
+type DisconnectLogObserver = Arc<dyn Fn(log::Level, String) + Send + Sync>;
+
 pub struct SocketTransport {
     write: mpsc::SyncSender<Frame>,
     next: AtomicU64,
@@ -306,6 +309,9 @@ pub struct SocketTransport {
     launch_resume_report: Mutex<Option<AutoResumeReport>>,
     observer: Mutex<Option<Weak<dyn TerminalLifecycle>>>,
     closed: AtomicBool,
+    intentional_close: AtomicBool,
+    #[cfg(test)]
+    disconnect_log_observer: Mutex<Option<DisconnectLogObserver>>,
     timeout: Duration,
     interrupt: Stream,
     pub welcome: wire::Welcome,
@@ -380,6 +386,9 @@ impl SocketTransport {
             launch_resume_report: Mutex::default(),
             observer: Mutex::default(),
             closed: AtomicBool::new(false),
+            intentional_close: AtomicBool::new(false),
+            #[cfg(test)]
+            disconnect_log_observer: Mutex::default(),
             timeout,
             interrupt,
             welcome,
@@ -398,7 +407,7 @@ impl SocketTransport {
                     match frame.and_then(|frame| owner.receive(frame)) {
                         Ok(()) => (),
                         Err(error) => {
-                            owner.disconnect(&error.to_string());
+                            owner.disconnect("reader", &error.to_string());
                             break;
                         }
                     }
@@ -413,7 +422,7 @@ impl SocketTransport {
                 while let Ok(frame) = requests.recv() {
                     if let Err(error) = frame.write(&mut writer) {
                         if let Some(owner) = weak.upgrade() {
-                            owner.disconnect(&error.to_string());
+                            owner.disconnect("writer", &error.to_string());
                         }
                         break;
                     }
@@ -461,6 +470,13 @@ impl SocketTransport {
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
+    pub(crate) fn mark_intentional_close(&self) {
+        self.intentional_close.store(true, Ordering::Release);
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn interrupt_for_test(&self) {
+        interrupt(&self.interrupt);
+    }
     fn send(&self, frame: Frame) -> Result<(), ClientError> {
         if self.is_closed() {
             return Err(ClientError::msg("runnerd connection closed"));
@@ -486,6 +502,9 @@ impl SocketTransport {
     }
     fn send_shutdown(&self, shutdown: wire::Shutdown) -> Result<(), ClientError> {
         let mut frame = Frame::json(wire::SHUTDOWN, &shutdown).map_err(client_error)?;
+        if shutdown.stop_sessions {
+            self.intentional_close.store(true, Ordering::Release);
+        }
         let deadline = Instant::now() + self.timeout;
         loop {
             if self.is_closed() {
@@ -505,9 +524,20 @@ impl SocketTransport {
             }
         }
     }
-    fn disconnect(&self, reason: &str) {
+    fn disconnect(&self, source: &'static str, reason: &str) {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
+        }
+        if !self.intentional_close.load(Ordering::Acquire) {
+            let message = format!(
+                "runnerd socket disconnected (source={source}, pid={}): {reason}",
+                self.welcome.pid
+            );
+            log::warn!("{message}");
+            #[cfg(test)]
+            if let Some(observer) = self.disconnect_log_observer.lock().unwrap().as_ref() {
+                observer(log::Level::Warn, message);
+            }
         }
         interrupt(&self.interrupt);
         for (_, pending) in self.pending.lock().unwrap().drain() {
@@ -786,6 +816,7 @@ fn interrupt(stream: &Stream) {
 }
 impl Drop for SocketTransport {
     fn drop(&mut self) {
+        self.intentional_close.store(true, Ordering::Release);
         interrupt(&self.interrupt);
     }
 }
@@ -1935,6 +1966,189 @@ mod snapshot_stream_tests {
         drop((attach_a, attach_b));
         let _ = close_tx.send(());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn unexpected_disconnect_warns_with_source_and_reason_while_intentional_close_stays_quiet() {
+        let welcome_frame = || {
+            Frame::json(
+                wire::WELCOME,
+                &wire::Welcome {
+                    exe_sha256: "hash".into(),
+                    pid: 4242,
+                    started_at: "now".into(),
+                    app_clients: 0,
+                },
+            )
+            .unwrap()
+        };
+        let hello = || wire::Hello {
+            exe_sha256: "hash".into(),
+            client: "test".into(),
+        };
+
+        // 1. Unexpected reader disconnect (peer closes socket abruptly).
+        {
+            let root = tempfile::tempdir().unwrap();
+            let endpoint = IpcEndpoint(root.path().join("reader-drop.sock"));
+            let listener = std::os::unix::net::UnixListener::bind(&endpoint.0).unwrap();
+            let (drop_tx, drop_rx) = mpsc::channel();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                assert_eq!(Frame::read(&mut stream).unwrap().kind, wire::HELLO);
+                welcome_frame().write(&mut stream).unwrap();
+                drop_rx.recv_timeout(REQUEST_TIMEOUT).unwrap();
+                drop(stream);
+            });
+            let socket = SocketTransport::connect(&endpoint, hello()).unwrap();
+            let mut events = socket.event_stream();
+            let logs = Arc::new(Mutex::new(Vec::<(log::Level, String)>::new()));
+            let logs_ref = Arc::clone(&logs);
+            *socket.disconnect_log_observer.lock().unwrap() = Some(Arc::new(move |level, msg| {
+                logs_ref.lock().unwrap().push((level, msg));
+            }));
+            drop_tx.send(()).unwrap();
+            loop {
+                let event = events.blocking_recv().unwrap();
+                if event
+                    .event
+                    .as_ref()
+                    .is_some_and(|e| e.name == "daemon/disconnected")
+                {
+                    break;
+                }
+            }
+            server.join().unwrap();
+            let recorded = logs.lock().unwrap();
+            assert_eq!(recorded.len(), 1, "expected one WARN log: {recorded:?}");
+            assert_eq!(recorded[0].0, log::Level::Warn);
+            assert!(
+                recorded[0].1.contains("source=reader") && recorded[0].1.contains("pid=4242"),
+                "unexpected reader WARN log: {}",
+                recorded[0].1
+            );
+        }
+
+        // 2. Unexpected writer disconnect (peer stops reading -> write timeout).
+        {
+            let root = tempfile::tempdir().unwrap();
+            let endpoint = IpcEndpoint(root.path().join("writer-timeout.sock"));
+            let listener = std::os::unix::net::UnixListener::bind(&endpoint.0).unwrap();
+            let (done_tx, done_rx) = mpsc::channel();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                assert_eq!(Frame::read(&mut stream).unwrap().kind, wire::HELLO);
+                welcome_frame().write(&mut stream).unwrap();
+                let _ = done_rx.recv_timeout(REQUEST_TIMEOUT);
+                drop(stream);
+            });
+            let socket = SocketTransport::connect_with_timeout(
+                &endpoint,
+                hello(),
+                Duration::from_millis(100),
+            )
+            .unwrap();
+            let mut events = socket.event_stream();
+            let logs = Arc::new(Mutex::new(Vec::<(log::Level, String)>::new()));
+            let logs_ref = Arc::clone(&logs);
+            *socket.disconnect_log_observer.lock().unwrap() = Some(Arc::new(move |level, msg| {
+                logs_ref.lock().unwrap().push((level, msg));
+            }));
+            // Saturate kernel AF_UNIX buffers so runnerd-writer blocks until SO_SNDTIMEO.
+            let chunk = vec![b'x'; 32 * 1024];
+            for _ in 0..64 {
+                if socket.input("sess-1", &chunk).is_err() {
+                    break;
+                }
+            }
+            loop {
+                let event = events.blocking_recv().unwrap();
+                if event
+                    .event
+                    .as_ref()
+                    .is_some_and(|e| e.name == "daemon/disconnected")
+                {
+                    break;
+                }
+            }
+            let _ = done_tx.send(());
+            server.join().unwrap();
+            let recorded = logs.lock().unwrap();
+            assert_eq!(recorded.len(), 1, "expected one WARN log: {recorded:?}");
+            assert_eq!(recorded[0].0, log::Level::Warn);
+            assert!(
+                recorded[0].1.contains("source=writer") && recorded[0].1.contains("pid=4242"),
+                "unexpected writer WARN log: {}",
+                recorded[0].1
+            );
+        }
+
+        // 3. Intentional shutdown stays silent at WARN.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let endpoint = IpcEndpoint(root.path().join("intentional-shutdown.sock"));
+            let listener = std::os::unix::net::UnixListener::bind(&endpoint.0).unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                assert_eq!(Frame::read(&mut stream).unwrap().kind, wire::HELLO);
+                welcome_frame().write(&mut stream).unwrap();
+                assert_eq!(Frame::read(&mut stream).unwrap().kind, wire::SHUTDOWN);
+                drop(stream);
+            });
+            let socket = SocketTransport::connect(&endpoint, hello()).unwrap();
+            let mut events = socket.event_stream();
+            let logs = Arc::new(Mutex::new(Vec::<(log::Level, String)>::new()));
+            let logs_ref = Arc::clone(&logs);
+            *socket.disconnect_log_observer.lock().unwrap() = Some(Arc::new(move |level, msg| {
+                logs_ref.lock().unwrap().push((level, msg));
+            }));
+            socket.shutdown(true).unwrap();
+            loop {
+                let event = events.blocking_recv().unwrap();
+                if event
+                    .event
+                    .as_ref()
+                    .is_some_and(|e| e.name == "daemon/disconnected")
+                {
+                    break;
+                }
+            }
+            server.join().unwrap();
+            assert!(
+                logs.lock().unwrap().is_empty(),
+                "intentional shutdown must not log WARN: {:?}",
+                logs.lock().unwrap()
+            );
+        }
+
+        // 4. Intentional Drop stays silent at WARN.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let endpoint = IpcEndpoint(root.path().join("intentional-drop.sock"));
+            let listener = std::os::unix::net::UnixListener::bind(&endpoint.0).unwrap();
+            let (eof_tx, eof_rx) = mpsc::channel();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                assert_eq!(Frame::read(&mut stream).unwrap().kind, wire::HELLO);
+                welcome_frame().write(&mut stream).unwrap();
+                assert!(Frame::read(&mut stream).is_err());
+                let _ = eof_tx.send(());
+            });
+            let socket = SocketTransport::connect(&endpoint, hello()).unwrap();
+            let logs = Arc::new(Mutex::new(Vec::<(log::Level, String)>::new()));
+            let logs_ref = Arc::clone(&logs);
+            *socket.disconnect_log_observer.lock().unwrap() = Some(Arc::new(move |level, msg| {
+                logs_ref.lock().unwrap().push((level, msg));
+            }));
+            drop(socket);
+            eof_rx.recv_timeout(REQUEST_TIMEOUT).unwrap();
+            server.join().unwrap();
+            assert!(
+                logs.lock().unwrap().is_empty(),
+                "intentional Drop must not log WARN: {:?}",
+                logs.lock().unwrap()
+            );
+        }
     }
 }
 

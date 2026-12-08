@@ -1,20 +1,27 @@
 use super::*;
 
 impl NativeRoot {
-    pub(crate) fn render_daemon_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(crate) fn daemon_banner_message(&self, cx: &App) -> Option<&'static str> {
         let store = self.app_store.read(cx);
         if !store.daemon_disconnected {
             return None;
         }
-        let message = match store.daemon_notice {
+        match store.daemon_notice {
             Some(runner_app::lifecycle::DaemonNotice::Repeated) => {
-                runner_core::protocol::managed::RESTART_LIMIT_NOTICE
+                Some(runner_core::protocol::managed::RESTART_LIMIT_NOTICE)
             }
             Some(runner_app::lifecycle::DaemonNotice::InUse) => {
-                runner_core::protocol::managed::IN_USE_NOTICE
+                Some(runner_core::protocol::managed::IN_USE_NOTICE)
             }
-            _ => return None,
-        };
+            Some(runner_app::lifecycle::DaemonNotice::TransportLost) => Some(crate::i18n::text(
+                "ui.runner_lost_connection_to_background_service_repeatedly",
+            )),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn render_daemon_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let message = self.daemon_banner_message(cx)?;
         let root = cx.weak_entity();
         let log_path = self.log_dir.join("runnerd.log");
         Some(
