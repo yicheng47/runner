@@ -12,11 +12,13 @@ use super::{MissionSummary, SessionDisplay, Sidebar, SidebarRow};
 use crate::surfaces::sidebar::logic::{AttentionState, DropKind};
 use crate::theme;
 
-/// The label a reorder line carries when its drop would change a mission's
-/// link: the chat it would link to, or the one it would leave.
+/// The label a drop carries when it would change a mission's link: same-project
+/// link, cross-project move-and-link (#1588), or unlinking from its current chat.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum DropHint {
     Link(String),
+    MoveAndLinkProject(String),
+    MoveAndLinkRecents,
     Unlink(String),
 }
 
@@ -268,13 +270,72 @@ pub(super) fn link_change(target_group: Option<&str>, head: Option<&str>) -> Opt
     }
 }
 
-/// A drop between a several-chat group's rows: the move waits for the chat to be
-/// picked, and is dropped with the picker.
-#[derive(Clone)]
+/// How a deferred `move_item` positions the mission inside its destination
+/// scope when resolved from current sidebar state at pick or commit time (#1588).
+#[derive(Clone, Debug)]
+pub(super) enum PendingPlacement {
+    /// Direct drop onto a chat tab: preserve current destination order and
+    /// place the mission into its destination scope.
+    ScopeEnd,
+    /// Between-row drop inside a linked group (`PendingMove::target_tab_node_id`):
+    /// preserve the relative slot against live group members at execution time.
+    GroupAnchor {
+        before_mission_node: Option<String>,
+        after_mission_node: Option<String>,
+        fallback_index: usize,
+    },
+}
+
+/// A drop that defers resolving `move_item` until execution time (immediately
+/// for single-chat drops, or when the user picks a chat in a multi-chat tab's
+/// picker), and is discarded if the picker is cancelled.
+#[derive(Clone, Debug)]
 pub(super) struct PendingMove {
+    pub(super) mission_node_id: String,
+    pub(super) target_tab_node_id: String,
+    pub(super) target_parent_id: Option<String>,
+    pub(super) placement: PendingPlacement,
+}
+
+impl PendingMove {
+    pub(super) fn group_anchor(
+        mission_node_id: String,
+        target_parent_id: Option<String>,
+        target_tab_node_id: String,
+        visible_group: &[String],
+        requested_index: usize,
+    ) -> Self {
+        let others = visible_group
+            .iter()
+            .filter(|id| id.as_str() != mission_node_id)
+            .collect::<Vec<_>>();
+        let clamped = requested_index.min(others.len());
+        let before_mission_node = others.get(clamped).map(|id| (*id).clone());
+        let after_mission_node = clamped
+            .checked_sub(1)
+            .and_then(|index| others.get(index))
+            .map(|id| (*id).clone());
+        Self {
+            mission_node_id,
+            target_tab_node_id,
+            target_parent_id,
+            placement: PendingPlacement::GroupAnchor {
+                before_mission_node,
+                after_mission_node,
+                fallback_index: clamped,
+            },
+        }
+    }
+}
+
+/// Concrete move/link steps resolved from live sidebar state right before
+/// writing to the daemon or remote companion (#1588).
+#[derive(Clone)]
+pub(super) struct ResolvedMove {
     pub(super) node: super::NodeRow,
     pub(super) project: Option<super::NodeRow>,
-    pub(super) order: Vec<super::NodeRow>,
+    pub(super) pre_link_order: Option<Vec<super::NodeRow>>,
+    pub(super) post_link_order: Option<Vec<super::NodeRow>>,
 }
 
 /// Where the picker opens: beside its menu row as a submenu, or at the pointer
@@ -456,8 +517,19 @@ impl super::Sidebar {
                     )
                 })
         };
-        let Some((project_id, linked_session_id)) = mission_info else {
+        let Some((mission_project_id, linked_session_id)) = mission_info else {
             return;
+        };
+        // Cross-project drops onto a multi-chat tab list the target tab's project chats (#1588).
+        let project_id = if let Some(pending) = &pending {
+            pending.target_parent_id.as_deref().and_then(|parent_id| {
+                self.source_nodes(cx)
+                    .into_iter()
+                    .find(|node| node.id == parent_id)
+                    .and_then(|node| node.ref_id)
+            })
+        } else {
+            mission_project_id
         };
         let chats = self.chat_choices(project_id.as_deref(), only.as_deref(), cx);
         let scope = project_id
@@ -507,47 +579,41 @@ impl super::Sidebar {
                     pick_root.update(cx, |this, cx| {
                         this.close_link_picker(cx);
                         this.close_context_menu(window, cx);
+                        if let Some(pending) = &pending {
+                            match this.resolve_pending_move(pending, cx) {
+                                Ok(resolved) => {
+                                    this.execute_resolved_link_move(
+                                        resolved,
+                                        pick_mission.clone(),
+                                        session,
+                                        cx,
+                                    );
+                                }
+                                Err(error) => {
+                                    this.refresh_store(crate::app_store::StoreRefreshKind::All, cx);
+                                    this.report_error(error, cx);
+                                }
+                            }
+                            return;
+                        }
                         if this.front_page.is_remote() {
                             if let Some(shell) = this.shell.upgrade() {
-                                let pending = pending.clone();
                                 let pick_mission = pick_mission.clone();
                                 shell.update(cx, |root, cx| {
-                                    if let Some(pending) = pending {
-                                        root.remote_client.remote_action(
-                                            "sidebar-order".into(),
-                                            &["linkMission", "move"],
-                                            move |client| {
-                                                client.link_mission(pick_mission, session)?;
-                                                client.move_item(
-                                                    &pending.node,
-                                                    pending.project.as_ref(),
-                                                    &pending.order,
-                                                )?;
-                                                Ok(Default::default())
-                                            },
-                                            cx,
-                                        );
-                                    } else {
-                                        root.remote_client.remote_action(
-                                            format!("mission:{pick_mission}"),
-                                            &["linkMission"],
-                                            move |client| {
-                                                client.link_mission(pick_mission, session)?;
-                                                Ok(Default::default())
-                                            },
-                                            cx,
-                                        );
-                                    }
+                                    root.remote_client.remote_action(
+                                        format!("mission:{pick_mission}"),
+                                        &["linkMission"],
+                                        move |client| {
+                                            client.link_mission(pick_mission, session)?;
+                                            Ok(Default::default())
+                                        },
+                                        cx,
+                                    );
                                 });
                             }
                             return;
                         }
-                        // A rejected link leaves the mission where it was.
-                        if this.link_mission_to(pick_mission.clone(), session, cx) {
-                            if let Some(pending) = &pending {
-                                this.apply_pending_move(pending, cx);
-                            }
-                        }
+                        this.link_mission_to(pick_mission.clone(), session, cx);
                     });
                 }),
                 std::rc::Rc::new(move |window, cx| {
@@ -566,18 +632,285 @@ impl super::Sidebar {
         cx.notify();
     }
 
-    fn apply_pending_move(&mut self, pending: &PendingMove, cx: &mut gpui::Context<Self>) {
-        match self
-            .front_page
-            .move_item(&pending.node, pending.project.as_ref(), &pending.order)
-        {
-            Ok(nodes) => {
-                if let (Some(nodes), Some(shell)) = (nodes, self.shell.upgrade()) {
-                    shell.update(cx, |shell, cx| shell.replace_tab_rows(&nodes, cx));
+    /// Resolve a deferred move from live sidebar/daemon node state right before
+    /// execution so intervening reorders or insertions in another window are
+    /// preserved and between-row group anchors stay intact (#1588).
+    pub(super) fn resolve_pending_move(
+        &self,
+        pending: &PendingMove,
+        cx: &gpui::App,
+    ) -> Result<ResolvedMove, String> {
+        let fresh_nodes: Vec<super::NodeRow> = if self.front_page.is_remote() {
+            self.source_nodes(cx)
+        } else {
+            self.front_page
+                .local_daemon()
+                .node_list()
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .map(Into::into)
+                .collect()
+        };
+        let node = fresh_nodes
+            .iter()
+            .find(|node| node.id == pending.mission_node_id)
+            .cloned()
+            .ok_or_else(|| crate::i18n::text("ui.mission_unavailable").to_owned())?;
+        let target_tab = fresh_nodes
+            .iter()
+            .find(|item| {
+                item.id == pending.target_tab_node_id
+                    && item.node_type == runner_core::protocol::node::NodeType::Tab
+            })
+            .ok_or_else(|| crate::i18n::text("ui.target_tab_moved_or_unavailable").to_owned())?;
+        if target_tab.parent_id != pending.target_parent_id {
+            return Err(crate::i18n::text("ui.target_tab_moved_or_unavailable").to_owned());
+        }
+        let project = match pending.target_parent_id.as_deref() {
+            Some(parent_id) => Some(
+                fresh_nodes
+                    .iter()
+                    .find(|item| {
+                        item.id == parent_id
+                            && item.node_type == runner_core::protocol::node::NodeType::Project
+                    })
+                    .cloned()
+                    .ok_or_else(|| crate::i18n::text("ui.project_unavailable").to_owned())?,
+            ),
+            None => None,
+        };
+        let target_parent = pending.target_parent_id.as_deref();
+        let cross_project = node.parent_id.as_deref() != target_parent;
+        let was_pinned = node.pinned_position.is_some();
+        let mut unpinned_nodes = fresh_nodes.clone();
+        if let Some(item) = unpinned_nodes.iter_mut().find(|item| item.id == node.id) {
+            item.pinned_position = None;
+        }
+        let ordered = |ids: Vec<String>| {
+            ids.into_iter()
+                .filter_map(|id| fresh_nodes.iter().find(|item| item.id == id).cloned())
+                .collect::<Vec<_>>()
+        };
+
+        let (pre_link_order, post_link_order) = match &pending.placement {
+            PendingPlacement::ScopeEnd => {
+                if !cross_project {
+                    (None, None)
+                } else {
+                    let order = ordered(super::logic::complete_unpinned_scope_order(
+                        &fresh_nodes,
+                        target_parent,
+                        &node.id,
+                        std::slice::from_ref(&node.id),
+                    ));
+                    (Some(order), None)
                 }
+            }
+            PendingPlacement::GroupAnchor {
+                before_mission_node,
+                after_mission_node,
+                fallback_index,
+            } => {
+                let rows = self.sidebar_rows_for_drag(cx);
+                let groups = LinkGroups::of(&rows);
+                let mut current_group = groups
+                    .missions(&pending.target_tab_node_id)
+                    .iter()
+                    .filter(|id| id.as_str() != node.id)
+                    .filter_map(|id| {
+                        fresh_nodes
+                            .iter()
+                            .find(|item| {
+                                item.id == *id && item.parent_id.as_deref() == target_parent
+                            })
+                            .map(|item| (item.position, item.id.clone()))
+                    })
+                    .collect::<Vec<_>>();
+                current_group.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                let current_group = current_group
+                    .into_iter()
+                    .map(|(_, id)| id)
+                    .collect::<Vec<_>>();
+                let insert_index = before_mission_node
+                    .as_deref()
+                    .and_then(|before| current_group.iter().position(|id| id == before))
+                    .or_else(|| {
+                        after_mission_node
+                            .as_deref()
+                            .and_then(|after| current_group.iter().position(|id| id == after))
+                            .map(|pos| pos + 1)
+                    })
+                    .unwrap_or_else(|| (*fallback_index).min(current_group.len()));
+                let visible_with_dragged = super::logic::ordered_visible_node_ids_after_drop(
+                    &current_group,
+                    &node.id,
+                    insert_index,
+                );
+                let positioned = ordered(super::logic::complete_unpinned_scope_order(
+                    &unpinned_nodes,
+                    target_parent,
+                    &node.id,
+                    &visible_with_dragged,
+                ));
+                match (cross_project, was_pinned) {
+                    // Cross-project pinned mission: move to the target project first while
+                    // keeping target's unpinned order, link (which atomically clears the pin),
+                    // then position the now-unpinned mission at the requested group slot.
+                    (true, true) => {
+                        let pre = ordered(super::logic::complete_unpinned_scope_order(
+                            &fresh_nodes,
+                            target_parent,
+                            &node.id,
+                            &[],
+                        ));
+                        (Some(pre), Some(positioned))
+                    }
+                    (true, false) => (Some(positioned), None),
+                    (false, _) => (None, Some(positioned)),
+                }
+            }
+        };
+
+        Ok(ResolvedMove {
+            node,
+            project,
+            pre_link_order,
+            post_link_order,
+        })
+    }
+
+    /// Execute a resolved move/link sequence locally or over the companion
+    /// channel (#1588). Cross-project moves run before `link_mission` to
+    /// satisfy the daemon's same-project invariant; same-project moves run
+    /// after `link_mission` so a rejected link leaves order untouched.
+    pub(super) fn execute_resolved_link_move(
+        &mut self,
+        resolved: ResolvedMove,
+        mission_id: String,
+        session_id: String,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if self.front_page.is_remote() {
+            if let Some(shell) = self.shell.upgrade() {
+                let needs_move =
+                    resolved.pre_link_order.is_some() || resolved.post_link_order.is_some();
+                shell.update(cx, |root, cx| {
+                    if !needs_move {
+                        root.remote_client.remote_action(
+                            format!("mission:{mission_id}"),
+                            &["linkMission"],
+                            move |client| {
+                                client.link_mission(mission_id, session_id)?;
+                                Ok(Default::default())
+                            },
+                            cx,
+                        );
+                    } else {
+                        let features: &[&str] = if resolved.pre_link_order.is_some() {
+                            &["move", "linkMission"]
+                        } else {
+                            &["linkMission", "move"]
+                        };
+                        root.remote_client.remote_action(
+                            "sidebar-order".into(),
+                            features,
+                            move |client| {
+                                if let Some(pre) = &resolved.pre_link_order {
+                                    client.move_item(
+                                        &resolved.node,
+                                        resolved.project.as_ref(),
+                                        pre,
+                                    )?;
+                                }
+                                client.link_mission(mission_id, session_id)?;
+                                if let Some(post) = &resolved.post_link_order {
+                                    client.move_item(
+                                        &resolved.node,
+                                        resolved.project.as_ref(),
+                                        post,
+                                    )?;
+                                }
+                                Ok(Default::default())
+                            },
+                            cx,
+                        );
+                    }
+                });
+            }
+            return;
+        }
+        if let Some(pre) = &resolved.pre_link_order {
+            match self
+                .front_page
+                .move_item(&resolved.node, resolved.project.as_ref(), pre)
+            {
+                Ok(nodes) => {
+                    if let Some(nodes) = nodes {
+                        if let Some(shell) = self.shell.upgrade() {
+                            shell.update(cx, |shell, cx| shell.replace_tab_rows(&nodes, cx));
+                        }
+                        self.app_store
+                            .update(cx, |store, store_cx| store.replace_nodes(nodes, store_cx));
+                    }
+                }
+                Err(error) => {
+                    self.report_error(error.to_string(), cx);
+                    return;
+                }
+            }
+            if let Err(error) = self.front_page.link_mission(mission_id, session_id) {
+                self.refresh_store(crate::app_store::StoreRefreshKind::All, cx);
+                self.report_error(error.to_string(), cx);
+                return;
+            }
+            if let Some(post) = &resolved.post_link_order {
+                match self
+                    .front_page
+                    .move_item(&resolved.node, resolved.project.as_ref(), post)
+                {
+                    Ok(nodes) => {
+                        if let Some(nodes) = nodes {
+                            if let Some(shell) = self.shell.upgrade() {
+                                shell.update(cx, |shell, cx| shell.replace_tab_rows(&nodes, cx));
+                            }
+                            self.app_store
+                                .update(cx, |store, store_cx| store.replace_nodes(nodes, store_cx));
+                        }
+                        self.refresh_store(crate::app_store::StoreRefreshKind::All, cx);
+                    }
+                    Err(error) => {
+                        self.refresh_store(crate::app_store::StoreRefreshKind::All, cx);
+                        self.report_error(error.to_string(), cx);
+                    }
+                }
+            } else {
                 self.refresh_store(crate::app_store::StoreRefreshKind::All, cx);
             }
-            Err(error) => self.report_error(error.to_string(), cx),
+            return;
+        }
+        // Same-project link: a rejected link leaves the mission where it was.
+        if self.link_mission_to(mission_id, session_id, cx) {
+            if let Some(post) = &resolved.post_link_order {
+                match self
+                    .front_page
+                    .move_item(&resolved.node, resolved.project.as_ref(), post)
+                {
+                    Ok(nodes) => {
+                        if let Some(nodes) = nodes {
+                            if let Some(shell) = self.shell.upgrade() {
+                                shell.update(cx, |shell, cx| shell.replace_tab_rows(&nodes, cx));
+                            }
+                            self.app_store
+                                .update(cx, |store, store_cx| store.replace_nodes(nodes, store_cx));
+                        }
+                        self.refresh_store(crate::app_store::StoreRefreshKind::All, cx);
+                    }
+                    Err(error) => {
+                        self.refresh_store(crate::app_store::StoreRefreshKind::All, cx);
+                        self.report_error(error.to_string(), cx);
+                    }
+                }
+            }
         }
     }
 
@@ -812,9 +1145,12 @@ impl Sidebar {
                     layout,
                     members,
                     ..
-                } if node.id == tab => {
-                    Some(DropHint::Link(self.tab_link_label(layout, members, cx)))
-                }
+                } if node.id == tab => Some(self.link_drop_hint(
+                    dragged,
+                    &node.id,
+                    self.tab_link_label(layout, members, cx),
+                    cx,
+                )),
                 _ => None,
             }),
             LinkChange::Unlink => summary
@@ -1078,6 +1414,7 @@ impl Sidebar {
 
 /// The Active view's linked group: the chat's row and its active missions in
 /// one outline, joined by link lines, as in Projects; collapsed, the chat's row alone.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn active_link_group(
     tab_id: &str,
     head: AnyElement,
@@ -1085,7 +1422,8 @@ pub(super) fn active_link_group(
     missions: Vec<AnyElement>,
     selected: bool,
     pinned: bool,
-) -> AnyElement {
+    line_after: Option<Vec<AnyElement>>,
+) -> gpui::Div {
     let mark = ACTIVE_HEAD_SHIFT + mark_x(pinned);
     let last = missions.len().saturating_sub(1);
     let collapsed = missions.is_empty();
@@ -1112,7 +1450,7 @@ pub(super) fn active_link_group(
             linked_mission(mission, tab_id, index, mark, index == last, 0.)
         }))
         .child(group_outline(tab_id, selected))
-        .into_any_element()
+        .children(line_after.into_iter().flatten())
 }
 
 /// Sidebar geometry, in 1/16 rem: a row's border and padding put its mark's centre

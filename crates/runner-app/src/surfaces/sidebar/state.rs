@@ -48,6 +48,7 @@ impl Sidebar {
             drop_target: None,
             drop_marker: None,
             link_drop: None,
+            active_drop: None,
             drop_hint: None,
             link_picker: None,
             hovered_row: None,

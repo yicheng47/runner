@@ -418,6 +418,47 @@ pub(crate) fn list_drop_target_with_pinned(
     })
 }
 
+/// Between-row drop into another chat's linked mission group (#748, #1588).
+/// Eligible for any mission (pinned or unpinned, with `PINNED` on or off)
+/// because linking removes the mission's standalone pin and places it in the
+/// group's unpinned mission list at the requested slot.
+pub(crate) fn group_link_drop_target(
+    nodes: &[impl Clone + Into<crate::surfaces::front_page::model::SidebarNodeDisplay>],
+    parent_id: Option<&str>,
+    visible_ids: &[String],
+    dragged_id: &str,
+    hovered_id: &str,
+    after: bool,
+    group: String,
+) -> Option<DropTarget> {
+    let nodes = nodes
+        .iter()
+        .cloned()
+        .map(Into::into)
+        .collect::<Vec<crate::surfaces::front_page::model::SidebarNodeDisplay>>();
+    let dragged = node(&nodes, dragged_id)?;
+    if dragged.node_type != NodeType::Mission {
+        return None;
+    }
+    if let Some(parent_id) = parent_id {
+        if !node(&nodes, parent_id).is_some_and(|parent| parent.node_type == NodeType::Project) {
+            return None;
+        }
+    }
+    let hovered = visible_ids.iter().position(|id| id == hovered_id)?;
+    let original_index = hovered + usize::from(after);
+    let index = visible_ids[..original_index]
+        .iter()
+        .filter(|id| id.as_str() != dragged_id)
+        .count();
+    Some(DropTarget {
+        kind: DropKind::Leaf,
+        parent_id: parent_id.map(str::to_owned),
+        index,
+        group: Some(group),
+    })
+}
+
 #[cfg(test)]
 pub(crate) fn container_drop_target(
     nodes: &[impl Clone + Into<crate::surfaces::front_page::model::SidebarNodeDisplay>],

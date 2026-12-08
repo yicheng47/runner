@@ -356,7 +356,8 @@ fn the_picker_hint_says_how_long_ago_a_chat_was_active() {
 }
 
 #[test]
-fn a_mission_drags_onto_a_chat_in_its_own_place_that_it_is_not_linked_to() {
+fn a_mission_drags_onto_a_chat_in_same_or_other_project_that_it_is_not_linked_to() {
+    use super::link::DropHint;
     let temp = tempfile::tempdir().unwrap();
     let mut cx = TestAppContext::single();
     let (store, tab) = store_with_group(&mut cx, temp.path(), &[("chat", "codex")]);
@@ -366,6 +367,10 @@ fn a_mission_drags_onto_a_chat_in_its_own_place_that_it_is_not_linked_to() {
     let chats = vec![("chat".to_owned(), "chat title".to_owned())];
     sidebar.update(&mut cx, |sidebar, cx| {
         assert!(sidebar.can_link_drop(&m1, &tab, &chats, cx));
+        assert_eq!(
+            sidebar.link_drop_hint(&m1, &tab, "chat title".into(), cx),
+            DropHint::Link("chat title".into())
+        );
         assert!(
             !sidebar.can_link_drop(&m2, &tab, &chats, cx),
             "already linked there"
@@ -374,9 +379,13 @@ fn a_mission_drags_onto_a_chat_in_its_own_place_that_it_is_not_linked_to() {
             !sidebar.can_link_drop(&tab, &tab, &chats, cx),
             "only a mission links"
         );
+        assert!(
+            !sidebar.can_link_drop(&m1, &tab, &[], cx),
+            "terminal/empty tabs never accept link drops"
+        );
     });
     let core = store.read_with(&cx, |store, _| store.test_core.clone());
-    {
+    let project_node = {
         let conn = core.db.get().unwrap();
         let project =
             runner_daemon::repo::project::create(&conn, "Elsewhere", Some("/tmp/else")).unwrap();
@@ -386,12 +395,42 @@ fn a_mission_drags_onto_a_chat_in_its_own_place_that_it_is_not_linked_to() {
             project.id
         ))
         .unwrap();
-    }
-    store.update(&mut cx, |store, cx| store.refresh_nodes(cx).unwrap());
+        project.id
+    };
+    store.update(&mut cx, |store, cx| {
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+    });
+    cx.run_until_parked();
     sidebar.update(&mut cx, |sidebar, cx| {
         assert!(
-            !sidebar.can_link_drop(&m1, &tab, &chats, cx),
-            "a mission links only within its own project"
+            sidebar.can_link_drop(&m1, &tab, &chats, cx),
+            "a mission can drag onto a chat in Recents for 1-step move+link (#1588)"
+        );
+        assert_eq!(
+            sidebar.link_drop_hint(&m1, &tab, "chat title".into(), cx),
+            DropHint::MoveAndLinkRecents
+        );
+    });
+    {
+        let conn = core.db.get().unwrap();
+        conn.execute_batch(&format!(
+            "UPDATE nodes SET parent_id = '{project_node}' WHERE id = '{tab}';
+             UPDATE nodes SET parent_id = NULL WHERE id = '{m1}'"
+        ))
+        .unwrap();
+    }
+    store.update(&mut cx, |store, cx| {
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+    });
+    cx.run_until_parked();
+    sidebar.update(&mut cx, |sidebar, cx| {
+        assert!(
+            sidebar.can_link_drop(&m1, &tab, &chats, cx),
+            "a mission in Recents can drag onto a chat in a project"
+        );
+        assert_eq!(
+            sidebar.link_drop_hint(&m1, &tab, "chat title".into(), cx),
+            DropHint::MoveAndLinkProject("Elsewhere".into())
         );
     });
 }
@@ -3368,4 +3407,2830 @@ fn split_tab_single_pane_close_scopes_linked_missions_to_that_pane() {
             .is_none(),
         "chat-b's linked mission m2 stays unarchived"
     );
+}
+
+/// Multi-project local fixture for #1588 Active drag and 1-step cross-project link tests.
+struct ActiveDragFixture {
+    store: Entity<AppStore>,
+    sidebar: Entity<Sidebar>,
+    visual: VisualTestContext,
+    proj_a_id: String,
+    proj_a_node: String,
+    proj_b_id: String,
+    proj_b_node: String,
+    tab_a: String,
+    tab_b: String,
+    tab_b_split: String,
+    tab_recents: String,
+    tab_shell: String,
+    m_a: String,
+    m_b1: String,
+    m_b2: String,
+    m_recents: String,
+}
+
+impl ActiveDragFixture {
+    fn new(cx: &mut TestAppContext, temp: &std::path::Path) -> Self {
+        let store = crate::app_store::test_lifecycle_store(cx, temp);
+        let core = store.read_with(cx, |store, _| store.test_core.clone());
+        let (
+            proj_a_id,
+            proj_a_node,
+            proj_b_id,
+            proj_b_node,
+            tab_a,
+            tab_b,
+            tab_b_split,
+            tab_recents,
+            tab_shell,
+            m_a,
+            m_b1,
+            m_b2,
+            m_recents,
+        ) = {
+            let conn = core.db.get().unwrap();
+            let proj_a =
+                runner_daemon::repo::project::create(&conn, "Alpha", Some("/tmp/alpha")).unwrap();
+            let proj_a_node =
+                runner_daemon::repo::node::ensure_project_node(&conn, &proj_a.id).unwrap();
+            let proj_b =
+                runner_daemon::repo::project::create(&conn, "Beta", Some("/tmp/beta")).unwrap();
+            let proj_b_node =
+                runner_daemon::repo::node::ensure_project_node(&conn, &proj_b.id).unwrap();
+
+            conn.execute_batch(
+                "INSERT INTO crews (id, name, created_at, updated_at)
+                 VALUES ('crew', 'Crew', '2026-12-08T00:00:00Z', '2026-12-08T00:00:00Z')",
+            )
+            .unwrap();
+
+            let sql_opt = |value: Option<&str>| match value {
+                Some(v) => format!("'{v}'"),
+                None => "NULL".to_owned(),
+            };
+            let insert_session = |id: &str,
+                                  runtime: &str,
+                                  title: &str,
+                                  project_id: Option<&str>| {
+                let project = sql_opt(project_id);
+                conn.execute_batch(&format!(
+                    "INSERT INTO sessions (id, project_id, status, agent_runtime, agent_command, title, started_at)
+                     VALUES ('{id}', {project}, 'running', '{runtime}', '{runtime}', '{title}', '2026-12-08T00:00:00Z')"
+                ))
+                .unwrap();
+            };
+            insert_session("chat-a", "codex", "Chat A", Some(&proj_a.id));
+            insert_session("chat-b", "codex", "Chat B", Some(&proj_b.id));
+            insert_session("chat-b2", "claude-code", "Chat B2", Some(&proj_b.id));
+            insert_session("chat-b3", "codex", "Chat B3", Some(&proj_b.id));
+            insert_session("chat-recents", "codex", "Recents Chat", None);
+            insert_session("shell-1", "shell", "zsh", Some(&proj_a.id));
+
+            let tab_a = runner_daemon::repo::node::create_tab(
+                &conn,
+                Some(&proj_a_node.id),
+                "Chat A",
+                0,
+                &PaneLayout::single(Some("chat-a"), &["chat-a".into()])
+                    .serialize()
+                    .unwrap(),
+            )
+            .unwrap()
+            .id;
+            let tab_b = runner_daemon::repo::node::create_tab(
+                &conn,
+                Some(&proj_b_node.id),
+                "Chat B",
+                0,
+                &PaneLayout::single(Some("chat-b"), &["chat-b".into()])
+                    .serialize()
+                    .unwrap(),
+            )
+            .unwrap()
+            .id;
+            let mut split = PaneLayout::single(Some("chat-b2"), &["chat-b2".into()]);
+            let p2 = split
+                .split("p1", runner_core::pane_layout::SplitOrientation::Row)
+                .unwrap();
+            split.assign_session(&p2, "chat-b3").unwrap();
+            let tab_b_split = runner_daemon::repo::node::create_tab(
+                &conn,
+                Some(&proj_b_node.id),
+                "Split B",
+                1,
+                &split.serialize().unwrap(),
+            )
+            .unwrap()
+            .id;
+            let tab_recents = runner_daemon::repo::node::create_tab(
+                &conn,
+                None,
+                "Recents Chat",
+                2,
+                &PaneLayout::single(Some("chat-recents"), &["chat-recents".into()])
+                    .serialize()
+                    .unwrap(),
+            )
+            .unwrap()
+            .id;
+            let tab_shell = runner_daemon::repo::node::create_tab(
+                &conn,
+                Some(&proj_a_node.id),
+                "zsh",
+                1,
+                &PaneLayout::single(Some("shell-1"), &["shell-1".into()])
+                    .serialize()
+                    .unwrap(),
+            )
+            .unwrap()
+            .id;
+
+            let insert_mission = |id: &str, title: &str, project_id: Option<&str>, sec: u8| {
+                let project = sql_opt(project_id);
+                conn.execute_batch(&format!(
+                    "INSERT INTO missions (id, crew_id, project_id, title, status, started_at)
+                     VALUES ('{id}', 'crew', {project}, '{title}', 'running', '2026-12-08T00:00:{sec:02}Z');
+                     INSERT INTO sessions (id, mission_id, slot_id, project_id, status, agent_runtime, agent_command, started_at)
+                     VALUES ('{id}-member', '{id}', 'coder', {project}, 'running', 'codex', 'codex', '2026-12-08T00:00:00Z')"
+                ))
+                .unwrap();
+                runner_daemon::repo::node::ensure_mission_node(&conn, id, project_id)
+                    .unwrap()
+                    .id
+            };
+            let m_a = insert_mission("m-a", "Mission A", Some(&proj_a.id), 1);
+            let m_b1 = insert_mission("m-b1", "Mission B1", Some(&proj_b.id), 2);
+            let m_b2 = insert_mission("m-b2", "Mission B2", Some(&proj_b.id), 3);
+            let m_recents = insert_mission("m-recents", "Mission Recents", None, 4);
+
+            (
+                proj_a.id,
+                proj_a_node.id,
+                proj_b.id,
+                proj_b_node.id,
+                tab_a,
+                tab_b,
+                tab_b_split,
+                tab_recents,
+                tab_shell,
+                m_a,
+                m_b1,
+                m_b2,
+                m_recents,
+            )
+        };
+
+        let window =
+            crate::surfaces::remote_client::tests::add_window(cx, &store, temp, "active-drag");
+        let sidebar = window
+            .update(cx, |root, _, _| root.sidebar.clone())
+            .unwrap();
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(size(px(1000.), px(900.)));
+        store.update(&mut visual, |store, cx| {
+            store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        });
+        let mut fixture = Self {
+            store,
+            sidebar,
+            visual,
+            proj_a_id,
+            proj_a_node,
+            proj_b_id,
+            proj_b_node,
+            tab_a,
+            tab_b,
+            tab_b_split,
+            tab_recents,
+            tab_shell,
+            m_a,
+            m_b1,
+            m_b2,
+            m_recents,
+        };
+        let expected_m_a = fixture.m_a.clone();
+        let expected_tab_shell = fixture.tab_shell.clone();
+        fixture.wait_until("initial daemon-backed store refresh", move |f| {
+            f.store.read_with(&f.visual, |store, _| {
+                store.projects.len() >= 2
+                    && store.nodes.iter().any(|n| n.id == expected_m_a)
+                    && store.nodes.iter().any(|n| n.id == expected_tab_shell)
+                    && store.missions.iter().any(|m| m.mission.id == "m-a")
+            })
+        });
+        window
+            .update(&mut fixture.visual, |root, _, cx| {
+                root.reload_tabs(cx).unwrap();
+            })
+            .unwrap();
+        fixture.refresh_ui();
+        fixture
+    }
+
+    fn wait_until(&mut self, what: &str, mut ready: impl FnMut(&mut Self) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            self.visual.run_until_parked();
+            self.visual.update(|window, _| window.refresh());
+            self.visual.run_until_parked();
+            if ready(self) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    fn select_view(&mut self, preset: crate::app_settings::PresetKind) {
+        self.sidebar.update(&mut self.visual, |sidebar, cx| {
+            sidebar.select_sidebar_view(crate::app_settings::SidebarSelection::View(preset), cx);
+        });
+        self.refresh_ui();
+    }
+
+    fn set_active_pinned_section(&mut self, enabled: bool) {
+        self.set_pinned_section(crate::app_settings::PresetKind::Active, enabled);
+    }
+
+    fn set_pinned_section(&mut self, preset: crate::app_settings::PresetKind, enabled: bool) {
+        self.sidebar.update(&mut self.visual, |sidebar, cx| {
+            sidebar.update_app_settings(cx, true, |settings| {
+                if let Some(view) = settings
+                    .sidebar
+                    .views
+                    .iter_mut()
+                    .find(|v| v.preset == preset)
+                {
+                    view.pinned_section = enabled;
+                }
+                true
+            });
+        });
+        self.refresh_ui();
+    }
+
+    fn refresh_ui(&mut self) {
+        self.visual.update(|window, _| window.refresh());
+        self.visual.run_until_parked();
+    }
+
+    fn store_mission_project_and_link(&self, mission: &str) -> (Option<String>, Option<String>) {
+        self.store.read_with(&self.visual, |store, _| {
+            store
+                .missions
+                .iter()
+                .find(|m| m.mission.id == mission)
+                .map(|m| {
+                    (
+                        m.mission.project_id.clone(),
+                        m.mission.linked_chat.as_ref().map(|c| c.session_id.clone()),
+                    )
+                })
+                .unwrap_or((None, None))
+        })
+    }
+
+    fn link(&mut self, mission: &str, session: &str) {
+        self.sidebar.update(&mut self.visual, |sidebar, cx| {
+            sidebar
+                .front_page
+                .link_mission(mission.into(), session.into())
+                .unwrap();
+            sidebar.refresh_store(crate::app_store::StoreRefreshKind::All, cx);
+        });
+        let mission = mission.to_owned();
+        let session = session.to_owned();
+        self.wait_until("linked mission refreshed in store", move |f| {
+            f.store_mission_project_and_link(&mission).1.as_deref() == Some(session.as_str())
+        });
+    }
+
+    fn unlink(&mut self, mission: &str) {
+        self.sidebar.update(&mut self.visual, |sidebar, cx| {
+            sidebar.unlink_mission(mission.into(), cx);
+        });
+        let mission = mission.to_owned();
+        self.wait_until("unlinked mission refreshed in store", move |f| {
+            f.store_mission_project_and_link(&mission).1.is_none()
+        });
+    }
+
+    fn pin_node(&mut self, node_id: &str, pinned: bool) {
+        self.sidebar.update(&mut self.visual, |sidebar, cx| {
+            let node = sidebar
+                .source_nodes(cx)
+                .into_iter()
+                .find(|node| node.id == node_id)
+                .unwrap();
+            sidebar.front_page.pin(&node, pinned).unwrap();
+            sidebar.refresh_store(crate::app_store::StoreRefreshKind::All, cx);
+        });
+        let node_id = node_id.to_owned();
+        self.wait_until("pin state refreshed in store", move |f| {
+            f.store.read_with(&f.visual, |store, _| {
+                store
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == node_id)
+                    .is_some_and(|n| n.pinned_position.is_some() == pinned)
+            })
+        });
+    }
+
+    fn wait_pinned_ids(&mut self, expected: &[String], what: &str) {
+        let expected = expected.to_vec();
+        self.wait_until(what, move |f| f.pinned_ids() == expected);
+    }
+
+    fn wait_mission_state(
+        &mut self,
+        mission: &str,
+        node_id: &str,
+        expected_project: Option<&str>,
+        expected_link: Option<&str>,
+        expected_parent: Option<&str>,
+        what: &str,
+    ) {
+        let mission = mission.to_owned();
+        let node_id = node_id.to_owned();
+        let expected_project = expected_project.map(str::to_owned);
+        let expected_link = expected_link.map(str::to_owned);
+        let expected_parent = expected_parent.map(str::to_owned);
+        self.wait_until(what, move |f| {
+            f.mission_project_and_link(&mission)
+                == (expected_project.clone(), expected_link.clone())
+                && f.store_mission_project_and_link(&mission)
+                    == (expected_project.clone(), expected_link.clone())
+                && f.node_parent(&node_id) == expected_parent
+        });
+    }
+
+    fn wait_group_order(&mut self, tab_id: &str, expected: &[String], what: &str) {
+        let tab_id = tab_id.to_owned();
+        let expected = expected.to_vec();
+        self.wait_until(what, move |f| {
+            f.sidebar.update(&mut f.visual, |sidebar, cx| {
+                LinkGroups::of(&sidebar.resolved_sidebar_rows(cx))
+                    .missions(&tab_id)
+                    .to_vec()
+                    == expected
+            })
+        });
+    }
+
+    fn pinned_ids(&mut self) -> Vec<String> {
+        self.store.read_with(&self.visual, |store, _| {
+            let mut pinned = store
+                .nodes
+                .iter()
+                .filter(|node| node.pinned_position.is_some())
+                .collect::<Vec<_>>();
+            pinned.sort_by_key(|node| node.pinned_position);
+            pinned.into_iter().map(|node| node.id.clone()).collect()
+        })
+    }
+
+    fn mission_project_and_link(&mut self, mission: &str) -> (Option<String>, Option<String>) {
+        let core = self
+            .store
+            .read_with(&self.visual, |store, _| store.test_core.clone());
+        let m = runner_daemon::ops::mission::mission_get(&core, mission).unwrap();
+        (m.project_id, m.linked_chat.map(|chat| chat.session_id))
+    }
+
+    fn node_parent(&self, node_id: &str) -> Option<String> {
+        self.store.read_with(&self.visual, |store, _| {
+            store
+                .nodes
+                .iter()
+                .find(|node| node.id == node_id)
+                .and_then(|node| node.parent_id.clone())
+        })
+    }
+
+    fn bounds(&mut self, selector: &str) -> gpui::Bounds<gpui::Pixels> {
+        self.visual
+            .debug_bounds(leak(selector.to_owned()))
+            .unwrap_or_else(|| panic!("missing debug bounds: {selector}"))
+    }
+
+    fn has_bounds(&mut self, selector: &str) -> bool {
+        self.visual
+            .debug_bounds(leak(selector.to_owned()))
+            .is_some()
+    }
+
+    fn begin_pointer_drag(&mut self, from: gpui::Point<gpui::Pixels>) {
+        let none = gpui::Modifiers::default();
+        let left = gpui::MouseButton::Left;
+        self.visual.simulate_mouse_move(from, None, none);
+        self.visual.simulate_mouse_down(from, left, none);
+        self.visual
+            .simulate_mouse_move(gpui::point(from.x, from.y + px(5.)), Some(left), none);
+        self.visual.run_until_parked();
+        self.refresh_ui();
+    }
+
+    fn drag_move_to(&mut self, to: gpui::Point<gpui::Pixels>) {
+        self.visual.simulate_mouse_move(
+            to,
+            Some(gpui::MouseButton::Left),
+            gpui::Modifiers::default(),
+        );
+        self.visual.run_until_parked();
+        self.refresh_ui();
+    }
+
+    fn drop_at(&mut self, to: gpui::Point<gpui::Pixels>) {
+        self.drag_move_to(to);
+        self.visual
+            .simulate_mouse_up(to, gpui::MouseButton::Left, gpui::Modifiers::default());
+        self.visual.run_until_parked();
+        self.refresh_ui();
+    }
+}
+
+#[test]
+fn active_empty_pinned_drop_to_pin_follows_option_p1_and_pinned_section_setting() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let mut f = ActiveDragFixture::new(&mut cx, temp.path());
+    f.select_view(crate::app_settings::PresetKind::Active);
+
+    // Hidden at rest when PINNED is empty.
+    assert!(!f.has_bounds("ACTIVE_DROP_TO_PIN"));
+    assert!(f.pinned_ids().is_empty());
+
+    // Starting a drag reveals dashed Drop to pin at top.
+    let tab_a_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_a));
+    f.begin_pointer_drag(tab_a_bounds.center());
+    assert!(
+        f.has_bounds("ACTIVE_DROP_TO_PIN"),
+        "Drop to pin reveals while dragging when PINNED is enabled and empty"
+    );
+
+    // Cancelling outside hides Drop to pin cleanly via render backstop (no stale drag).
+    f.visual.simulate_mouse_up(
+        gpui::point(px(900.), px(800.)),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    f.visual.run_until_parked();
+    f.refresh_ui();
+    assert!(
+        !f.has_bounds("ACTIVE_DROP_TO_PIN"),
+        "cancelling drag hides Drop to pin and clears stale state"
+    );
+    assert!(f
+        .sidebar
+        .read_with(&f.visual, |s, _| s.dragged_id.is_none()));
+
+    // With Pinned section turned off, Drop to pin never appears even while dragging a mission.
+    f.set_active_pinned_section(false);
+    let m_a_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.m_a));
+    f.begin_pointer_drag(m_a_bounds.center());
+    assert!(
+        !f.has_bounds("ACTIVE_DROP_TO_PIN"),
+        "Drop to pin never shows when Pinned section is off"
+    );
+    f.visual.simulate_mouse_up(
+        gpui::point(px(900.), px(800.)),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    f.visual.run_until_parked();
+    f.refresh_ui();
+
+    // Re-enable Pinned section: dropping a linked mission onto Drop to pin unlinks + pins it.
+    f.set_active_pinned_section(true);
+    f.link("m-a", "chat-a");
+    let m_a_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.m_a));
+    f.begin_pointer_drag(m_a_bounds.center());
+    let pin_zone = f.bounds("ACTIVE_DROP_TO_PIN");
+    f.drag_move_to(pin_zone.center());
+    assert!(
+        f.has_bounds("ACTIVE_DROP_TO_PIN_ACTIVE"),
+        "hovering Drop to pin activates the zone"
+    );
+    f.drop_at(pin_zone.center());
+    let expected_pinned = [f.m_a.clone()];
+    f.wait_pinned_ids(&expected_pinned, "linked mission pinned via Drop to pin");
+    f.wait_mission_state(
+        "m-a",
+        &f.m_a.clone(),
+        Some(&f.proj_a_id.clone()),
+        None,
+        Some(&f.proj_a_node.clone()),
+        "dropping a linked mission onto Drop to pin unlinks it first",
+    );
+    assert!(
+        !f.has_bounds("ACTIVE_DROP_TO_PIN"),
+        "Drop to pin hides once PINNED is populated"
+    );
+
+    // Unpin it so PINNED is empty again, then drop an unpinned tab onto Drop to pin.
+    f.pin_node(&f.m_a.clone(), false);
+    f.wait_pinned_ids(&[], "PINNED empty after unpin");
+    let tab_a_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_a));
+    f.begin_pointer_drag(tab_a_bounds.center());
+    let pin_zone = f.bounds("ACTIVE_DROP_TO_PIN");
+    f.drop_at(pin_zone.center());
+    let expected_pinned = [f.tab_a.clone()];
+    f.wait_pinned_ids(&expected_pinned, "tab pinned via Drop to pin");
+}
+
+#[test]
+fn active_pinned_reorder_pin_at_index_and_option_a1_unpin_including_all_pinned_and_collapsed() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let mut f = ActiveDragFixture::new(&mut cx, temp.path());
+    f.select_view(crate::app_settings::PresetKind::Active);
+    f.pin_node(&f.tab_a.clone(), true);
+    f.pin_node(&f.tab_b.clone(), true);
+    assert_eq!(f.pinned_ids(), [f.tab_a.clone(), f.tab_b.clone()]);
+
+    // 1. Reorder inside PINNED: drag tab_b before tab_a.
+    let tab_b_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_b));
+    let tab_a_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_a));
+    f.begin_pointer_drag(tab_b_bounds.center());
+    f.drop_at(gpui::point(
+        tab_a_bounds.center().x,
+        tab_a_bounds.top() + px(3.),
+    ));
+    let expected = [f.tab_b.clone(), f.tab_a.clone()];
+    f.wait_pinned_ids(&expected, "PINNED reorder persists in store");
+
+    // 2. Drag unpinned terminal tab from TERMINALS between tab_b and tab_a in PINNED.
+    let shell_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_shell));
+    let tab_b_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_b));
+    f.begin_pointer_drag(shell_bounds.center());
+    f.drop_at(gpui::point(
+        tab_b_bounds.center().x,
+        tab_b_bounds.bottom() - px(3.),
+    ));
+    let expected = [f.tab_b.clone(), f.tab_shell.clone(), f.tab_a.clone()];
+    f.wait_pinned_ids(&expected, "unpinned row pins at exact dropped index");
+
+    // 3. Option A1 Unpin: dragging pinned agent tab_a over AGENTS shows outline + Unpin pill
+    //    with ZERO layout shift of rows in AGENTS, and dropping unpins it.
+    let agents_row_before = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_recents));
+    let tab_a_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_a));
+    f.begin_pointer_drag(tab_a_bounds.center());
+    f.drag_move_to(agents_row_before.center());
+    assert!(f.has_bounds("ACTIVE_SECTION_OUTLINE agents"));
+    assert!(f.has_bounds("ACTIVE_SECTION_PILL agents Unpin"));
+    let agents_row_during = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_recents));
+    assert_eq!(
+        agents_row_before, agents_row_during,
+        "Option A1 section outline and header pill must cause zero layout shift"
+    );
+    f.drop_at(agents_row_before.center());
+    let expected = [f.tab_b.clone(), f.tab_shell.clone()];
+    f.wait_pinned_ids(&expected, "dropping on AGENTS unpins the agent tab");
+
+    // 4. All terminals are currently pinned (tab_shell is the only terminal):
+    //    TERMINALS is hidden at rest, reveals fallback drop zone while dragging tab_shell,
+    //    and rejects AGENTS while accepting TERMINALS to unpin.
+    assert!(!f.has_bounds("ACTIVE_GROUP_TOGGLE terminals"));
+    let shell_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_shell));
+    let agents_row = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_recents));
+    f.begin_pointer_drag(shell_bounds.center());
+    assert!(
+        f.has_bounds("ACTIVE_EMPTY_SECTION_DROP terminals"),
+        "when all terminals are pinned, dragging a pinned terminal reveals a fallback TERMINALS unpin target"
+    );
+    f.drag_move_to(agents_row.center());
+    assert!(
+        !f.has_bounds("ACTIVE_SECTION_OUTLINE agents"),
+        "a pinned terminal does not unpin onto AGENTS"
+    );
+    let term_drop = f.bounds("ACTIVE_EMPTY_SECTION_DROP terminals");
+    f.drag_move_to(term_drop.center());
+    assert!(f.has_bounds("ACTIVE_SECTION_OUTLINE terminals"));
+    assert!(f.has_bounds("ACTIVE_SECTION_PILL terminals Unpin"));
+    f.drop_at(term_drop.center());
+    let expected = [f.tab_b.clone()];
+    f.wait_pinned_ids(
+        &expected,
+        "dropping on fallback TERMINALS target unpins the terminal",
+    );
+    assert!(f.has_bounds("ACTIVE_GROUP_TOGGLE terminals"));
+
+    // 5. Collapsed AGENTS section still accepts unpin drops on its header.
+    let agents_toggle = f.bounds("ACTIVE_GROUP_TOGGLE agents");
+    f.visual
+        .simulate_click(agents_toggle.center(), gpui::Modifiers::default());
+    f.visual.run_until_parked();
+    f.refresh_ui();
+    assert!(!f.has_bounds(&format!("SIDEBAR_ROW active-{}", f.tab_recents)));
+    let tab_b_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_b));
+    let collapsed_header = f.bounds("ACTIVE_SECTION agents");
+    f.begin_pointer_drag(tab_b_bounds.center());
+    f.drag_move_to(collapsed_header.center());
+    assert!(f.has_bounds("ACTIVE_SECTION_OUTLINE agents"));
+    assert!(f.has_bounds("ACTIVE_SECTION_PILL agents Unpin"));
+    f.drop_at(collapsed_header.center());
+    f.wait_pinned_ids(&[], "dropping onto collapsed AGENTS header unpins tab_b");
+    // 6. Dragging a linked mission into populated PINNED shows "Unlink from <chat>"
+    //    on the reorder line, unlinks it, and pins it at the exact dropped index.
+    f.pin_node(&f.tab_a.clone(), true);
+    f.pin_node(&f.tab_b.clone(), true);
+    f.link("m-a", "chat-a");
+    let m_a_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.m_a));
+    let tab_b_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_b));
+    let between_a_and_b = gpui::point(tab_b_bounds.center().x, tab_b_bounds.top() + px(2.));
+    f.begin_pointer_drag(m_a_bounds.center());
+    f.drag_move_to(between_a_and_b);
+    assert!(
+        f.has_bounds("SIDEBAR_DROP_PILL Unlink from Chat A"),
+        "dropping a linked mission into populated PINNED previews Unlink from <chat>"
+    );
+    f.drop_at(between_a_and_b);
+    let expected = [f.tab_a.clone(), f.m_a.clone(), f.tab_b.clone()];
+    f.wait_pinned_ids(
+        &expected,
+        "linked mission dropped into populated PINNED pins at exact dropped index",
+    );
+    f.wait_mission_state(
+        "m-a",
+        &f.m_a.clone(),
+        Some(&f.proj_a_id.clone()),
+        None,
+        Some(&f.proj_a_node.clone()),
+        "linked mission dropped into populated PINNED is unlinked",
+    );
+
+    // 7. Inline-renaming a row in Active disables dragging that row.
+    f.visual.update(|window, cx| {
+        f.sidebar.update(cx, |sidebar, cx| {
+            sidebar.begin_sidebar_rename(
+                super::SidebarRenameTarget::Mission {
+                    mission_id: "m-a".into(),
+                    original: "Mission A".into(),
+                },
+                "Mission A".into(),
+                "Mission name".into(),
+                window,
+                cx,
+            );
+        });
+    });
+    f.refresh_ui();
+    let rename_bounds = f.bounds(&format!("ACTIVE_RENAME {}", f.m_a));
+    f.begin_pointer_drag(rename_bounds.center());
+    assert!(
+        f.sidebar
+            .read_with(&f.visual, |s, _| s.dragged_id.is_none()),
+        "an inline-renaming row in Active must not start a drag"
+    );
+    f.visual.simulate_mouse_up(
+        rename_bounds.center(),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    f.visual.run_until_parked();
+}
+
+#[test]
+fn active_link_full_row_in_agents_split_zones_in_pinned_and_option_a1_unlink() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let mut f = ActiveDragFixture::new(&mut cx, temp.path());
+    f.select_view(crate::app_settings::PresetKind::Active);
+    f.pin_node(&f.tab_b.clone(), true);
+
+    // 1. In AGENTS, dragging m_a onto the TOP edge of chat tab_a still links (full-row target,
+    //    no between-row reorder lines in AGENTS).
+    let m_a_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.m_a));
+    let tab_a_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_a));
+    f.begin_pointer_drag(m_a_bounds.center());
+    // Hover top quarter of tab_a in AGENTS: must link, NOT reorder!
+    let top_edge = gpui::point(tab_a_bounds.center().x, tab_a_bounds.top() + px(2.));
+    f.drag_move_to(top_edge);
+    assert!(f.has_bounds(&format!("SIDEBAR_LINK_DROP {}", f.tab_a)));
+    assert!(f.has_bounds("SIDEBAR_DROP_PILL Link to Chat A"));
+    assert!(f
+        .sidebar
+        .read_with(&f.visual, |s, _| s.drop_target.is_none()));
+    // Hover terminal tab: must reject link drop.
+    let shell_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_shell));
+    f.drag_move_to(shell_bounds.center());
+    assert!(!f.has_bounds(&format!("SIDEBAR_LINK_DROP {}", f.tab_shell)));
+    // Drop on top edge of tab_a -> links m_a to chat-a.
+    f.drop_at(top_edge);
+    f.wait_mission_state(
+        "m-a",
+        &f.m_a.clone(),
+        Some(&f.proj_a_id.clone()),
+        Some("chat-a"),
+        Some(&f.proj_a_node.clone()),
+        "top edge of chat in AGENTS links mission",
+    );
+
+    // 2. Linked mission m_a inside AGENTS:
+    //    - Hovering over its OWN group shows NO unlink outline and NO link target.
+    //    - Hovering over AGENTS outside its group (e.g. another mission row m_recents) shows
+    //      Option A1 outline + "Unlink from Chat A" pill with zero layout shift.
+    let m_a_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.m_a));
+    let tab_a_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_a));
+    let m_recents_before = f.bounds(&format!("SIDEBAR_ROW active-{}", f.m_recents));
+    f.begin_pointer_drag(m_a_bounds.center());
+    f.drag_move_to(tab_a_bounds.center());
+    assert!(
+        !f.has_bounds("ACTIVE_SECTION_OUTLINE agents"),
+        "hovering own group must not trigger unlink"
+    );
+    assert!(
+        !f.has_bounds(&format!("SIDEBAR_LINK_DROP {}", f.tab_a)),
+        "own linked chat rejects link drop"
+    );
+    f.drag_move_to(m_recents_before.center());
+    assert!(f.has_bounds("ACTIVE_SECTION_OUTLINE agents"));
+    assert!(f.has_bounds("ACTIVE_SECTION_PILL agents Unlink from Chat A"));
+    assert_eq!(
+        f.bounds(&format!("SIDEBAR_ROW active-{}", f.m_recents)),
+        m_recents_before,
+        "Option A1 unlink outline must cause zero layout shift"
+    );
+    f.drop_at(m_recents_before.center());
+    f.wait_mission_state(
+        "m-a",
+        &f.m_a.clone(),
+        Some(&f.proj_a_id.clone()),
+        None,
+        Some(&f.proj_a_node.clone()),
+        "dropping linked mission on AGENTS unlinks it",
+    );
+
+    // 3. In PINNED, agent chat tab_b keeps #748's chat_row_zone split:
+    //    - Top quarter sets DropKind::Pinned reorder/pin line (pinned:<id>:false).
+    //    - Middle half sets cross-project link drop ("Move to Beta & link").
+    let m_a_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.m_a));
+    let tab_b_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_b));
+    f.begin_pointer_drag(m_a_bounds.center());
+    let pinned_top = gpui::point(tab_b_bounds.center().x, tab_b_bounds.top() + px(2.));
+    f.drag_move_to(pinned_top);
+    assert_eq!(
+        f.sidebar.read_with(&f.visual, |s, _| s.drop_marker.clone()),
+        Some(format!("pinned:{}:false", f.tab_b)),
+        "top quarter of pinned chat row keeps PINNED reorder marker"
+    );
+    f.drag_move_to(tab_b_bounds.center());
+    assert!(f.has_bounds(&format!("SIDEBAR_LINK_DROP {}", f.tab_b)));
+    assert!(f.has_bounds("SIDEBAR_DROP_PILL Move to Beta & link"));
+    // Drop on middle of pinned tab_b -> moves m-a to Beta AND links to chat-b!
+    f.drop_at(tab_b_bounds.center());
+    f.wait_mission_state(
+        "m-a",
+        &f.m_a.clone(),
+        Some(&f.proj_b_id.clone()),
+        Some("chat-b"),
+        Some(&f.proj_b_node.clone()),
+        "middle of pinned chat moves and links mission",
+    );
+
+    // 4. Dragging m-a out of the PINNED group onto AGENTS unlinks it and leaves it unpinned!
+    let m_a_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.m_a));
+    let m_recents_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.m_recents));
+    f.begin_pointer_drag(m_a_bounds.center());
+    f.drag_move_to(m_recents_bounds.center());
+    assert!(f.has_bounds("ACTIVE_SECTION_OUTLINE agents"));
+    assert!(f.has_bounds("ACTIVE_SECTION_PILL agents Unlink from Chat B"));
+    f.drop_at(m_recents_bounds.center());
+    f.wait_mission_state(
+        "m-a",
+        &f.m_a.clone(),
+        Some(&f.proj_b_id.clone()),
+        None,
+        Some(&f.proj_b_node.clone()),
+        "unlinking from a pinned group keeps the mission in its project unpinned",
+    );
+    let expected = [f.tab_b.clone()];
+    f.wait_pinned_ids(&expected, "group head remains pinned after mission unlinks");
+
+    // 5. Runner Light parity: Option A1 outline + cross-project link overlay render under
+    //    ThemeVariant::RunnerLight using live theme tokens.
+    crate::theme::set_active_variant(crate::theme::ThemeVariant::RunnerLight);
+    f.refresh_ui();
+    let m_a_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.m_a));
+    let tab_a_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_a));
+    f.begin_pointer_drag(m_a_bounds.center());
+    f.drag_move_to(tab_a_bounds.center());
+    assert!(f.has_bounds(&format!("SIDEBAR_LINK_DROP {}", f.tab_a)));
+    assert!(f.has_bounds("SIDEBAR_DROP_PILL Move to Alpha & link"));
+    f.visual.simulate_mouse_up(
+        gpui::point(px(900.), px(800.)),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    f.visual.run_until_parked();
+}
+
+#[test]
+fn linked_mission_dropped_on_center_of_own_chat_rejects_in_active_pinned_and_projects() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let mut f = ActiveDragFixture::new(&mut cx, temp.path());
+    f.select_view(crate::app_settings::PresetKind::Active);
+    f.pin_node(&f.tab_a.clone(), true);
+    f.pin_node(&f.tab_b.clone(), true);
+    f.link("m-a", "chat-a");
+
+    // 1. In Active PINNED, dragging linked child m_a into the center (and slightly past
+    //    center within the middle half) of its own pinned chat head tab_a MUST reject
+    //    without drawing an Unlink reorder line or unlinking on release.
+    let m_a_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.m_a));
+    let tab_a_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_a));
+    let own_chat_center = gpui::point(tab_a_bounds.center().x, tab_a_bounds.center().y + px(2.));
+    f.begin_pointer_drag(m_a_bounds.center());
+    f.drag_move_to(own_chat_center);
+    assert!(
+        !f.has_bounds("SIDEBAR_DROP_PILL Unlink from Chat A"),
+        "center of own pinned chat head must not preview Unlink reorder line"
+    );
+    assert!(
+        !f.has_bounds(&format!("SIDEBAR_LINK_DROP {}", f.tab_a)),
+        "center of own pinned chat head must not accept link drop"
+    );
+    assert!(
+        f.sidebar.read_with(&f.visual, |s, _| {
+            s.drop_target.is_none() && s.drop_marker.is_none() && s.link_drop.is_none()
+        }),
+        "center of own pinned chat head clears drop state cleanly"
+    );
+    f.drop_at(own_chat_center);
+    assert_eq!(
+        f.mission_project_and_link("m-a"),
+        (Some(f.proj_a_id.clone()), Some("chat-a".into())),
+        "releasing on own pinned chat head preserves link and project"
+    );
+    let expected_pinned = [f.tab_a.clone(), f.tab_b.clone()];
+    f.wait_pinned_ids(
+        &expected_pinned,
+        "releasing on own pinned chat head does not standalone-pin the mission",
+    );
+
+    // 2. Deliberate drag of the linked child beside ANOTHER pinned row still unlinks + pins.
+    let m_a_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.m_a));
+    let tab_b_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_b));
+    let before_tab_b = gpui::point(tab_b_bounds.center().x, tab_b_bounds.top() + px(2.));
+    f.begin_pointer_drag(m_a_bounds.center());
+    f.drag_move_to(before_tab_b);
+    assert!(
+        f.has_bounds("SIDEBAR_DROP_PILL Unlink from Chat A"),
+        "deliberate drop beside another pinned row still previews Unlink from <chat>"
+    );
+    f.drop_at(before_tab_b);
+    let expected_pinned = [f.tab_a.clone(), f.m_a.clone(), f.tab_b.clone()];
+    f.wait_pinned_ids(
+        &expected_pinned,
+        "deliberate drop beside another pinned row unlinks and pins at index",
+    );
+    f.wait_mission_state(
+        "m-a",
+        &f.m_a.clone(),
+        Some(&f.proj_a_id.clone()),
+        None,
+        Some(&f.proj_a_node.clone()),
+        "deliberate pinned drop unlinks mission",
+    );
+
+    // 3. In Projects too, dragging a linked mission into the middle half of its own chat row
+    //    rejects cleanly and preserves the link.
+    f.link("m-a", "chat-a");
+    f.select_view(crate::app_settings::PresetKind::Projects);
+    let m_a_bounds = f.bounds("SIDEBAR_ROW sidebar-mission-m-a");
+    let tab_a_bounds = f.bounds(&format!("SIDEBAR_ROW sidebar-tab-{}", f.tab_a));
+    let own_center = gpui::point(tab_a_bounds.center().x, tab_a_bounds.center().y + px(2.));
+    f.begin_pointer_drag(m_a_bounds.center());
+    f.drag_move_to(own_center);
+    assert!(
+        f.sidebar.read_with(&f.visual, |s, _| {
+            s.drop_target.is_none() && s.drop_marker.is_none() && s.link_drop.is_none()
+        }),
+        "Projects center of own chat row rejects without falling through to unlink reorder"
+    );
+    f.drop_at(own_center);
+    assert_eq!(
+        f.mission_project_and_link("m-a"),
+        (Some(f.proj_a_id.clone()), Some("chat-a".into())),
+        "releasing on own chat center in Projects preserves link"
+    );
+}
+
+#[test]
+fn active_a1_unlink_pill_fits_ordinary_chat_title_at_220px_without_overlap_or_shift() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let mut f = ActiveDragFixture::new(&mut cx, temp.path());
+    f.select_view(crate::app_settings::PresetKind::Active);
+    f.sidebar.update(&mut f.visual, |sidebar, cx| {
+        sidebar.update_app_settings(cx, true, |settings| {
+            settings.sidebar_width = 220.0;
+            true
+        });
+    });
+    let core = f.store.read_with(&f.visual, |s, _| s.test_core.clone());
+    core.db
+        .get()
+        .unwrap()
+        .execute_batch("UPDATE sessions SET title = 'Alpha Chat' WHERE id = 'chat-a'")
+        .unwrap();
+    f.store.update(&mut f.visual, |store, cx| {
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+    });
+    f.link("m-a", "chat-a");
+    f.wait_until("Alpha Chat title reflected in store", |f| {
+        f.store.read_with(&f.visual, |store, _| {
+            store
+                .missions
+                .iter()
+                .find(|m| m.mission.id == "m-a")
+                .and_then(|m| m.mission.linked_chat.as_ref())
+                .is_some_and(|c| c.title == "Alpha Chat")
+        })
+    });
+
+    // Pin tab_b so Option P1's empty Drop to pin strip does not appear; that lets us assert
+    // exact zero vertical shift from the A1 section outline and header pill at 220px width.
+    f.pin_node(&f.tab_b.clone(), true);
+    let m_a_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.m_a));
+    let m_recents_before = f.bounds(&format!("SIDEBAR_ROW active-{}", f.m_recents));
+    f.begin_pointer_drag(m_a_bounds.center());
+    f.drag_move_to(m_recents_before.center());
+    assert!(f.has_bounds("ACTIVE_SECTION_OUTLINE agents"));
+    let toggle = f.bounds("ACTIVE_GROUP_TOGGLE agents");
+    let pill = f.bounds("ACTIVE_SECTION_PILL agents Unlink from Alpha Chat");
+    let section = f.bounds("ACTIVE_SECTION agents");
+    assert!(
+        toggle.right() <= pill.left(),
+        "AGENTS toggle ({toggle:?}) and unlink pill ({pill:?}) must not overlap at 220px"
+    );
+    assert!(
+        pill.right() <= section.right(),
+        "unlink pill ({pill:?}) must stay inside 220px section ({section:?})"
+    );
+    assert!(
+        pill.size.width >= px(134.),
+        "unlink pill at 220px should have room for ordinary chat title 'Alpha Chat' without clipping, got {:?}",
+        pill.size.width
+    );
+    assert_eq!(
+        f.bounds(&format!("SIDEBAR_ROW active-{}", f.m_recents)),
+        m_recents_before,
+        "A1 unlink header pill must cause zero vertical row shift at 220px"
+    );
+    f.visual.simulate_mouse_up(
+        gpui::point(px(900.), px(800.)),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    f.visual.run_until_parked();
+}
+
+#[test]
+fn cross_project_one_step_move_and_link_works_in_projects_and_active_single_multi_and_group_drops()
+{
+    use super::link::DropHint;
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let mut f = ActiveDragFixture::new(&mut cx, temp.path());
+    f.select_view(crate::app_settings::PresetKind::Projects);
+
+    // 1. Projects single-chat cross-project drop: Alpha mission -> Beta chat.
+    let m_a_bounds = f.bounds("SIDEBAR_ROW sidebar-mission-m-a");
+    let tab_b_bounds = f.bounds(&format!("SIDEBAR_ROW sidebar-tab-{}", f.tab_b));
+    f.begin_pointer_drag(m_a_bounds.center());
+    f.drag_move_to(tab_b_bounds.center());
+    assert!(f.has_bounds(&format!("SIDEBAR_LINK_DROP {}", f.tab_b)));
+    assert!(f.has_bounds("SIDEBAR_DROP_PILL Move to Beta & link"));
+    f.drop_at(tab_b_bounds.center());
+    f.wait_mission_state(
+        "m-a",
+        &f.m_a.clone(),
+        Some(&f.proj_b_id.clone()),
+        Some("chat-b"),
+        Some(&f.proj_b_node.clone()),
+        "Projects single-chat cross-project drop moves and links",
+    );
+
+    // 2. Projects cross-project drop to Recents: Beta linked mission m-a -> Recents chat.
+    let m_a_bounds = f.bounds("SIDEBAR_ROW sidebar-mission-m-a");
+    let recents_bounds = f.bounds(&format!("SIDEBAR_ROW sidebar-tab-{}", f.tab_recents));
+    f.begin_pointer_drag(m_a_bounds.center());
+    f.drag_move_to(recents_bounds.center());
+    assert!(f.has_bounds("SIDEBAR_DROP_PILL Move to Recents & link"));
+    f.drop_at(recents_bounds.center());
+    f.wait_mission_state(
+        "m-a",
+        &f.m_a.clone(),
+        None,
+        Some("chat-recents"),
+        None,
+        "Projects cross-project drop to Recents moves and links",
+    );
+
+    // 3. Projects cross-project drop onto multi-chat split tab in Beta:
+    //    - Picker lists Beta's split chats (chat-b2, chat-b3), NOT Recents chats.
+    //    - Escape cancels without moving OR linking.
+    //    - Picking chat-b3 moves to Beta AND links to chat-b3.
+    let m_recents_bounds = f.bounds("SIDEBAR_ROW sidebar-mission-m-recents");
+    let split_b_bounds = f.bounds(&format!("SIDEBAR_ROW sidebar-tab-{}", f.tab_b_split));
+    f.begin_pointer_drag(m_recents_bounds.center());
+    f.drag_move_to(split_b_bounds.center());
+    assert!(f.has_bounds("SIDEBAR_DROP_PILL Move to Beta & link"));
+    f.drop_at(split_b_bounds.center());
+    assert!(f
+        .sidebar
+        .read_with(&f.visual, |s, _| s.link_picker.is_some()));
+    let placeholder = f.sidebar.read_with(&f.visual, |s, cx| {
+        s.link_picker
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .search_placeholder(cx)
+    });
+    assert_eq!(placeholder, "Search chats in Beta");
+    assert!(f.has_bounds("LINK_PICKER_CHAT chat-b2"));
+    assert!(f.has_bounds("LINK_PICKER_CHAT chat-b3"));
+    assert!(!f.has_bounds("LINK_PICKER_CHAT chat-recents"));
+
+    // Escape cancels: neither move nor link happens.
+    f.visual.simulate_keystrokes("escape");
+    f.visual.run_until_parked();
+    f.refresh_ui();
+    assert!(f
+        .sidebar
+        .read_with(&f.visual, |s, _| s.link_picker.is_none()));
+    assert_eq!(f.mission_project_and_link("m-recents"), (None, None));
+    assert_eq!(f.node_parent(&f.m_recents), None);
+
+    // Drop again and pick chat-b3.
+    let m_recents_bounds = f.bounds("SIDEBAR_ROW sidebar-mission-m-recents");
+    let split_b_bounds = f.bounds(&format!("SIDEBAR_ROW sidebar-tab-{}", f.tab_b_split));
+    f.begin_pointer_drag(m_recents_bounds.center());
+    f.drop_at(split_b_bounds.center());
+    let chat_b3_row = f.bounds("LINK_PICKER_CHAT chat-b3");
+    f.visual
+        .simulate_click(chat_b3_row.center(), gpui::Modifiers::default());
+    f.wait_mission_state(
+        "m-recents",
+        &f.m_recents.clone(),
+        Some(&f.proj_b_id.clone()),
+        Some("chat-b3"),
+        Some(&f.proj_b_node.clone()),
+        "picker choice moves and links Recents mission into Beta",
+    );
+
+    // 4. Projects between-row group drop (cross-project LinkChange::Link):
+    //    Link m-b1 and m-b2 to chat-b (single-chat group in Beta), then drag m-a (in Recents)
+    //    between m-b1 and m-b2.
+    f.link("m-b1", "chat-b");
+    f.link("m-b2", "chat-b");
+    let m_a = f.m_a.clone();
+    let tab_b = f.tab_b.clone();
+    let proj_b_node = f.proj_b_node.clone();
+    let initial_group = [f.m_b2.clone(), f.m_b1.clone()];
+    f.wait_group_order(&tab_b, &initial_group, "initial Beta chat-b group order");
+    let first = initial_group[0].clone();
+    let second = initial_group[1].clone();
+    let hint = f.sidebar.update(&mut f.visual, |sidebar, cx| {
+        sidebar.start_sidebar_drag(m_a.clone(), cx);
+        sidebar.update_row_drop_target(
+            &m_a,
+            DropKind::Leaf,
+            Some(&proj_b_node),
+            &initial_group,
+            &first,
+            true,
+            format!("leaf:{first}:true"),
+            Some(tab_b.clone()),
+            cx,
+        );
+        let rows = sidebar.resolved_sidebar_rows(cx);
+        let hint = sidebar.drop_hint(&rows, &LinkGroups::of(&rows), cx);
+        sidebar.clear_sidebar_drag("test", cx);
+        hint
+    });
+    assert_eq!(
+        hint,
+        Some(DropHint::MoveAndLinkProject("Beta".into())),
+        "cross-project between-row group drop hint names destination project"
+    );
+    f.visual.update(|window, cx| {
+        f.sidebar.update(cx, |sidebar, cx| {
+            sidebar.start_sidebar_drag(m_a.clone(), cx);
+            sidebar.update_row_drop_target(
+                &m_a,
+                DropKind::Leaf,
+                Some(&proj_b_node),
+                &initial_group,
+                &first,
+                true,
+                format!("leaf:{first}:true"),
+                Some(tab_b.clone()),
+                cx,
+            );
+            sidebar.commit_sidebar_drop(&m_a, window, cx);
+        });
+    });
+    f.wait_mission_state(
+        "m-a",
+        &f.m_a.clone(),
+        Some(&f.proj_b_id.clone()),
+        Some("chat-b"),
+        Some(&f.proj_b_node.clone()),
+        "cross-project group drop moves and links",
+    );
+    f.wait_group_order(
+        &tab_b,
+        &[first, m_a, second],
+        "cross-project group drop lands at exact dropped position between group missions",
+    );
+
+    // 5. Active view cross-project drop onto multi-chat split tab + pinned unlinked mission
+    //    cross-project drop!
+    f.select_view(crate::app_settings::PresetKind::Active);
+    // Unlink m-a and move it back to Alpha, pin it in PINNED, then drag onto Beta split tab.
+    f.unlink("m-a");
+    let m_a_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.m_a));
+    f.begin_pointer_drag(m_a_bounds.center());
+    // Re-read tab_a bounds after drag starts because Option P1 reveals Drop to pin at top.
+    let tab_a_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_a));
+    f.drag_move_to(tab_a_bounds.center());
+    assert!(f.has_bounds("SIDEBAR_DROP_PILL Move to Alpha & link"));
+    f.drop_at(tab_a_bounds.center());
+    f.wait_mission_state(
+        "m-a",
+        &f.m_a.clone(),
+        Some(&f.proj_a_id.clone()),
+        Some("chat-a"),
+        Some(&f.proj_a_node.clone()),
+        "Active cross-project drop moves mission back to Alpha",
+    );
+    // Unlink and pin m-a in Alpha, then drag from PINNED onto Beta split tab in AGENTS.
+    f.unlink("m-a");
+    f.pin_node(&f.m_a.clone(), true);
+    let m_a_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.m_a));
+    let split_b_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_b_split));
+    f.begin_pointer_drag(m_a_bounds.center());
+    f.drag_move_to(split_b_bounds.center());
+    assert!(f.has_bounds("SIDEBAR_DROP_PILL Move to Beta & link"));
+    f.drop_at(split_b_bounds.center());
+    let chat_b2_row = f.bounds("LINK_PICKER_CHAT chat-b2");
+    f.visual
+        .simulate_click(chat_b2_row.center(), gpui::Modifiers::default());
+    f.wait_mission_state(
+        "m-a",
+        &f.m_a.clone(),
+        Some(&f.proj_b_id.clone()),
+        Some("chat-b2"),
+        Some(&f.proj_b_node.clone()),
+        "pinned mission dragged cross-project onto multi-chat tab moves, unpins, and links",
+    );
+    f.wait_pinned_ids(&[], "linking pinned mission clears its pin");
+
+    // 6. Projects cross-project between-row drop onto a MULTI-CHAT split tab's group:
+    //    Escape leaves project & link untouched; picking a chat moves AND links at the dropped position.
+    f.select_view(crate::app_settings::PresetKind::Projects);
+    // Move m-a back to Alpha (unlinked) while m-recents is linked to chat-b3 in tab_b_split.
+    f.unlink("m-a");
+    let m_a = f.m_a.clone();
+    let tab_a = f.tab_a.clone();
+    f.visual.update(|window, cx| {
+        f.sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_link_drop(
+                super::link::LinkDrop {
+                    mission_node: m_a.clone(),
+                    tab_node: tab_a.clone(),
+                    chats: vec![("chat-a".into(), "Chat A".into())],
+                },
+                cx,
+            );
+            sidebar.commit_sidebar_drop(&m_a, window, cx);
+        });
+    });
+    f.wait_mission_state(
+        "m-a",
+        &m_a,
+        Some(&f.proj_a_id.clone()),
+        Some("chat-a"),
+        Some(&f.proj_a_node.clone()),
+        "moved m-a back to Alpha",
+    );
+    f.unlink("m-a");
+
+    // Drop m-a (in Alpha) into tab_b_split's group (in Beta, which holds m-recents).
+    let tab_b_split = f.tab_b_split.clone();
+    let m_recents = f.m_recents.clone();
+    let proj_b_node = f.proj_b_node.clone();
+    f.visual.update(|window, cx| {
+        f.sidebar.update(cx, |sidebar, cx| {
+            sidebar.start_sidebar_drag(m_a.clone(), cx);
+            sidebar.update_row_drop_target(
+                &m_a,
+                DropKind::Leaf,
+                Some(&proj_b_node),
+                std::slice::from_ref(&m_recents),
+                &m_recents,
+                true,
+                format!("leaf:{m_recents}:true"),
+                Some(tab_b_split.clone()),
+                cx,
+            );
+            sidebar.commit_sidebar_drop(&m_a, window, cx);
+        });
+    });
+    f.visual.run_until_parked();
+    f.refresh_ui();
+    assert!(f.has_bounds("LINK_PICKER_CHAT chat-b2"));
+    assert!(f.has_bounds("LINK_PICKER_CHAT chat-b3"));
+    // Escape cancels neither moving nor linking.
+    f.visual.simulate_keystrokes("escape");
+    f.visual.run_until_parked();
+    f.refresh_ui();
+    assert_eq!(
+        f.mission_project_and_link("m-a"),
+        (Some(f.proj_a_id.clone()), None)
+    );
+    assert_eq!(f.node_parent(&f.m_a), Some(f.proj_a_node.clone()));
+
+    // Drop again and pick chat-b2 -> moves to Beta and links to chat-b2 at exact group position.
+    f.visual.update(|window, cx| {
+        f.sidebar.update(cx, |sidebar, cx| {
+            sidebar.start_sidebar_drag(m_a.clone(), cx);
+            sidebar.update_row_drop_target(
+                &m_a,
+                DropKind::Leaf,
+                Some(&proj_b_node),
+                std::slice::from_ref(&m_recents),
+                &m_recents,
+                true,
+                format!("leaf:{m_recents}:true"),
+                Some(tab_b_split.clone()),
+                cx,
+            );
+            sidebar.commit_sidebar_drop(&m_a, window, cx);
+        });
+    });
+    f.visual.run_until_parked();
+    f.refresh_ui();
+    let chat_b2_row = f.bounds("LINK_PICKER_CHAT chat-b2");
+    f.visual
+        .simulate_click(chat_b2_row.center(), gpui::Modifiers::default());
+    f.wait_mission_state(
+        "m-a",
+        &m_a,
+        Some(&f.proj_b_id.clone()),
+        Some("chat-b2"),
+        Some(&f.proj_b_node.clone()),
+        "multi-chat split group drop moves and links",
+    );
+    f.wait_group_order(
+        &tab_b_split,
+        &[m_recents, m_a],
+        "multi-chat split group drop lands after m_recents",
+    );
+
+    // 7. If link_mission fails after move_item succeeds (e.g. target chat archived while picker
+    //    was open), the store still refreshes cleanly and surfaces the error.
+    let m_a_id = f.m_a.clone();
+    let tab_a_id = f.tab_a.clone();
+    f.visual.update(|window, cx| {
+        f.sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_link_drop(
+                super::link::LinkDrop {
+                    mission_node: m_a_id.clone(),
+                    tab_node: tab_a_id.clone(),
+                    chats: vec![("chat-a".into(), "Chat A".into())],
+                },
+                cx,
+            );
+            sidebar.commit_sidebar_drop(&m_a_id, window, cx);
+        });
+    });
+    f.wait_mission_state(
+        "m-a",
+        &m_a_id,
+        Some(&f.proj_a_id.clone()),
+        Some("chat-a"),
+        Some(&f.proj_a_node.clone()),
+        "moved m-a to Alpha before archive-race check",
+    );
+    f.unlink("m-a");
+    let m_a_bounds = f.bounds("SIDEBAR_ROW sidebar-mission-m-a");
+    let split_b_bounds = f.bounds(&format!("SIDEBAR_ROW sidebar-tab-{}", f.tab_b_split));
+    f.begin_pointer_drag(m_a_bounds.center());
+    f.drop_at(split_b_bounds.center());
+    assert!(f.has_bounds("LINK_PICKER_CHAT chat-b3"));
+    // Archive chat-b3 directly in SQLite before clicking it in the picker.
+    let core = f.store.read_with(&f.visual, |s, _| s.test_core.clone());
+    core.db
+        .get()
+        .unwrap()
+        .execute_batch(
+            "UPDATE sessions SET archived_at = '2026-12-08T01:00:00Z' WHERE id = 'chat-b3'",
+        )
+        .unwrap();
+    let chat_b3_row = f.bounds("LINK_PICKER_CHAT chat-b3");
+    f.visual
+        .simulate_click(chat_b3_row.center(), gpui::Modifiers::default());
+    f.wait_mission_state(
+        "m-a",
+        &f.m_a.clone(),
+        Some(&f.proj_b_id.clone()),
+        None,
+        Some(&f.proj_b_node.clone()),
+        "after move succeeds and link fails, store refreshes to reflect committed move unlinked",
+    );
+}
+
+#[test]
+fn projects_leaving_chat_row_into_blank_space_clears_link_drop_without_committing() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let mut f = ActiveDragFixture::new(&mut cx, temp.path());
+    f.select_view(crate::app_settings::PresetKind::Projects);
+    f.link("m-a", "chat-a");
+
+    // Hover Beta chat row -> activates cross-project link drop marker.
+    let m_a_bounds = f.bounds("SIDEBAR_ROW sidebar-mission-m-a");
+    let tab_b_bounds = f.bounds(&format!("SIDEBAR_ROW sidebar-tab-{}", f.tab_b));
+    let last_recents = f.bounds("SIDEBAR_ROW sidebar-mission-m-recents");
+    f.begin_pointer_drag(m_a_bounds.center());
+    f.drag_move_to(tab_b_bounds.center());
+    assert!(f.has_bounds(&format!("SIDEBAR_LINK_DROP {}", f.tab_b)));
+    assert!(f.has_bounds("SIDEBAR_DROP_PILL Move to Beta & link"));
+
+    // Move directly from Beta's chat row into blank space below the last Recents row
+    // and release: the exiting row must clear its own link marker so the scroll
+    // container does NOT commit a stale move/link.
+    let blank_below_recents = gpui::point(last_recents.center().x, last_recents.bottom() + px(80.));
+    f.drag_move_to(blank_below_recents);
+    assert!(
+        !f.has_bounds(&format!("SIDEBAR_LINK_DROP {}", f.tab_b)),
+        "leaving chat row into blank space clears link drop highlight"
+    );
+    assert!(
+        f.sidebar.read_with(&f.visual, |s, _| s.link_drop.is_none()
+            && s.drop_marker.is_none()
+            && s.drop_target.is_none()),
+        "leaving chat row into blank space clears link_drop and drop_marker"
+    );
+    f.visual.simulate_mouse_up(
+        blank_below_recents,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    f.visual.run_until_parked();
+    f.refresh_ui();
+    assert_eq!(
+        f.mission_project_and_link("m-a"),
+        (Some(f.proj_a_id.clone()), Some("chat-a".into())),
+        "releasing in blank space preserves original project and link"
+    );
+    assert_eq!(f.node_parent(&f.m_a), Some(f.proj_a_node.clone()));
+}
+
+#[test]
+fn split_tab_picker_resolves_fresh_destination_order_after_intervening_reorder_and_insertion() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let mut f = ActiveDragFixture::new(&mut cx, temp.path());
+    f.select_view(crate::app_settings::PresetKind::Projects);
+
+    let core = f.store.read_with(&f.visual, |s, _| s.test_core.clone());
+
+    // 1. Direct cross-project drop onto multi-chat split tab in Beta:
+    //    While picker is open, another writer reorders Beta's rows AND inserts a new chat tab.
+    let m_a_bounds = f.bounds("SIDEBAR_ROW sidebar-mission-m-a");
+    let split_b_bounds = f.bounds(&format!("SIDEBAR_ROW sidebar-tab-{}", f.tab_b_split));
+    f.begin_pointer_drag(m_a_bounds.center());
+    f.drop_at(split_b_bounds.center());
+    assert!(f.has_bounds("LINK_PICKER_CHAT chat-b3"));
+
+    // Simulate another window inserting a new chat tab into Beta and reversing Beta's order.
+    let extra_tab = {
+        let conn = core.db.get().unwrap();
+        conn.execute_batch(&format!(
+            "INSERT INTO sessions (id, project_id, status, agent_runtime, agent_command, title, started_at)
+             VALUES ('chat-b-new', '{}', 'running', 'codex', 'codex', 'New Beta Chat', '2026-12-08T00:05:00Z')",
+            f.proj_b_id
+        ))
+        .unwrap();
+        runner_daemon::repo::node::create_tab(
+            &conn,
+            Some(&f.proj_b_node),
+            "New Beta Chat",
+            99,
+            &PaneLayout::single(Some("chat-b-new"), &["chat-b-new".into()])
+                .serialize()
+                .unwrap(),
+        )
+        .unwrap()
+        .id
+    };
+    let reordered_beta = vec![
+        extra_tab.clone(),
+        f.tab_b_split.clone(),
+        f.tab_b.clone(),
+        f.m_b1.clone(),
+        f.m_b2.clone(),
+    ];
+    runner_daemon::ops::node::node_move(
+        &core,
+        extra_tab.clone(),
+        Some(f.proj_b_node.clone()),
+        reordered_beta.clone(),
+    )
+    .unwrap();
+
+    // Pick chat-b3: must resolve live Beta order from daemon, succeed despite the new tab,
+    // preserve the other window's reorder, and link m-a to chat-b3.
+    let chat_b3_row = f.bounds("LINK_PICKER_CHAT chat-b3");
+    f.visual
+        .simulate_click(chat_b3_row.center(), gpui::Modifiers::default());
+    f.wait_mission_state(
+        "m-a",
+        &f.m_a.clone(),
+        Some(&f.proj_b_id.clone()),
+        Some("chat-b3"),
+        Some(&f.proj_b_node.clone()),
+        "picker resolves live destination order after concurrent reorder and insertion",
+    );
+    let beta_children: Vec<String> = {
+        let conn = core.db.get().unwrap();
+        let mut nodes = runner_daemon::repo::node::list(&conn)
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.parent_id.as_deref() == Some(f.proj_b_node.as_str()))
+            .collect::<Vec<_>>();
+        nodes.sort_by_key(|n| n.position);
+        nodes.into_iter().map(|n| n.id).collect()
+    };
+    assert_eq!(
+        beta_children,
+        [
+            extra_tab.clone(),
+            f.tab_b_split.clone(),
+            f.tab_b.clone(),
+            f.m_b1.clone(),
+            f.m_b2.clone(),
+            f.m_a.clone()
+        ],
+        "intervening reorder and newly inserted tab in Beta must be preserved"
+    );
+
+    // 2. Between-row group drop onto multi-chat split tab's group:
+    //    Link m-b1 to chat-b2 so tab_b_split has group [m_b1, m_a], then drag m-recents between
+    //    m_b1 and m_a; while picker is open, another writer inserts ANOTHER chat tab into Beta and
+    //    moves tab_b ahead of extra_tab; picking chat-b2 preserves BOTH the intervening reorder/insert
+    //    AND the between-row anchor [m_b1, m_recents, m_a]!
+    f.link("m-b1", "chat-b2");
+    let tab_b_split = f.tab_b_split.clone();
+    let expected_initial = [f.m_b1.clone(), f.m_a.clone()];
+    f.wait_group_order(&tab_b_split, &expected_initial, "split group [m_b1, m_a]");
+
+    let m_recents = f.m_recents.clone();
+    let proj_b_node = f.proj_b_node.clone();
+    let m_b1 = f.m_b1.clone();
+    f.visual.update(|window, cx| {
+        f.sidebar.update(cx, |sidebar, cx| {
+            sidebar.start_sidebar_drag(m_recents.clone(), cx);
+            sidebar.update_row_drop_target(
+                &m_recents,
+                DropKind::Leaf,
+                Some(&proj_b_node),
+                &expected_initial,
+                &m_b1,
+                true,
+                format!("leaf:{m_b1}:true"),
+                Some(tab_b_split.clone()),
+                cx,
+            );
+            sidebar.commit_sidebar_drop(&m_recents, window, cx);
+        });
+    });
+    f.visual.run_until_parked();
+    f.refresh_ui();
+    assert!(f.has_bounds("LINK_PICKER_CHAT chat-b2"));
+
+    let extra_tab_2 = {
+        let conn = core.db.get().unwrap();
+        conn.execute_batch(&format!(
+            "INSERT INTO sessions (id, project_id, status, agent_runtime, agent_command, title, started_at)
+             VALUES ('chat-b-new-2', '{}', 'running', 'codex', 'codex', 'New Beta Chat 2', '2026-12-08T00:06:00Z')",
+            f.proj_b_id
+        ))
+        .unwrap();
+        runner_daemon::repo::node::create_tab(
+            &conn,
+            Some(&f.proj_b_node),
+            "New Beta Chat 2",
+            100,
+            &PaneLayout::single(Some("chat-b-new-2"), &["chat-b-new-2".into()])
+                .serialize()
+                .unwrap(),
+        )
+        .unwrap()
+        .id
+    };
+    let concurrent_order = vec![
+        f.tab_b.clone(),
+        extra_tab_2.clone(),
+        extra_tab.clone(),
+        f.tab_b_split.clone(),
+        f.m_b1.clone(),
+        f.m_b2.clone(),
+        f.m_a.clone(),
+    ];
+    runner_daemon::ops::node::node_move(
+        &core,
+        f.tab_b.clone(),
+        Some(f.proj_b_node.clone()),
+        concurrent_order,
+    )
+    .unwrap();
+
+    let chat_b2_row = f.bounds("LINK_PICKER_CHAT chat-b2");
+    f.visual
+        .simulate_click(chat_b2_row.center(), gpui::Modifiers::default());
+    f.wait_mission_state(
+        "m-recents",
+        &m_recents,
+        Some(&f.proj_b_id.clone()),
+        Some("chat-b2"),
+        Some(&f.proj_b_node.clone()),
+        "group drop picker succeeds after concurrent reorder and insertion",
+    );
+    f.wait_group_order(
+        &tab_b_split,
+        &[f.m_b1.clone(), m_recents.clone(), f.m_a.clone()],
+        "group drop picker preserves exact between-row anchor",
+    );
+    let beta_children: Vec<String> = {
+        let conn = core.db.get().unwrap();
+        let mut nodes = runner_daemon::repo::node::list(&conn)
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.parent_id.as_deref() == Some(f.proj_b_node.as_str()))
+            .collect::<Vec<_>>();
+        nodes.sort_by_key(|n| n.position);
+        nodes.into_iter().map(|n| n.id).collect()
+    };
+    assert_eq!(
+        beta_children,
+        [
+            f.tab_b.clone(),
+            extra_tab_2,
+            extra_tab,
+            f.tab_b_split.clone(),
+            f.m_b1.clone(),
+            f.m_b2.clone(),
+            m_recents,
+            f.m_a.clone(),
+        ],
+        "group drop preserves concurrent reorder, inserted tab, and exact anchor before m_a"
+    );
+}
+
+#[test]
+fn projects_pinned_standalone_mission_drops_between_other_project_group_missions() {
+    for pinned_section in [true, false] {
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        let mut f = ActiveDragFixture::new(&mut cx, temp.path());
+        f.select_view(crate::app_settings::PresetKind::Projects);
+        f.set_pinned_section(crate::app_settings::PresetKind::Projects, pinned_section);
+
+        // Pin standalone mission m-a in Alpha; link m-b1 and m-b2 to chat-b in Beta.
+        f.pin_node(&f.m_a.clone(), true);
+        f.link("m-b1", "chat-b");
+        f.link("m-b2", "chat-b");
+        let tab_b = f.tab_b.clone();
+        let initial_group = [f.m_b2.clone(), f.m_b1.clone()];
+        f.wait_group_order(
+            &tab_b,
+            &initial_group,
+            "initial Beta group before pinned mission drop",
+        );
+
+        // Real Projects pointer drag from pinned m-a onto the bottom half of m-b2
+        // (between m-b2 and m-b1 in Beta's group).
+        let m_a_bounds = f.bounds("SIDEBAR_ROW sidebar-mission-m-a");
+        let m_b2_bounds = f.bounds("SIDEBAR_ROW sidebar-mission-m-b2");
+        let between_b2_and_b1 = gpui::point(m_b2_bounds.center().x, m_b2_bounds.bottom() - px(2.));
+        f.begin_pointer_drag(m_a_bounds.center());
+        f.drag_move_to(between_b2_and_b1);
+        assert!(
+            f.has_bounds("SIDEBAR_DROP_PILL Move to Beta & link"),
+            "pinned standalone mission dragged between Beta group rows shows Move to Beta & link (pinned_section={pinned_section})"
+        );
+        f.drop_at(between_b2_and_b1);
+        f.wait_mission_state(
+            "m-a",
+            &f.m_a.clone(),
+            Some(&f.proj_b_id.clone()),
+            Some("chat-b"),
+            Some(&f.proj_b_node.clone()),
+            "pinned standalone mission moves to Beta and links (pinned_section)",
+        );
+        f.wait_pinned_ids(&[], "linking pinned standalone mission clears its pin");
+        f.wait_group_order(
+            &tab_b,
+            &[f.m_b2.clone(), f.m_a.clone(), f.m_b1.clone()],
+            "pinned standalone mission lands at exact requested group position between m-b2 and m-b1",
+        );
+    }
+}
+
+#[test]
+fn split_tab_picker_aborts_without_breaking_link_when_target_tab_moves_project() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let mut f = ActiveDragFixture::new(&mut cx, temp.path());
+    f.select_view(crate::app_settings::PresetKind::Projects);
+    f.link("m-a", "chat-a");
+
+    let core = f.store.read_with(&f.visual, |s, _| s.test_core.clone());
+
+    // 1. Direct cross-project drop (ScopeEnd): drag linked Alpha mission onto Beta's split tab.
+    let m_a_bounds = f.bounds("SIDEBAR_ROW sidebar-mission-m-a");
+    let split_b_bounds = f.bounds(&format!("SIDEBAR_ROW sidebar-tab-{}", f.tab_b_split));
+    f.begin_pointer_drag(m_a_bounds.center());
+    f.drop_at(split_b_bounds.center());
+    assert!(f.has_bounds("LINK_PICKER_CHAT chat-b3"));
+
+    // Move the split tab from Beta to Recents in another window while the picker is open.
+    let root_order = {
+        let conn = core.db.get().unwrap();
+        let mut root_ids = runner_daemon::repo::node::list(&conn)
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.parent_id.is_none() && n.pinned_position.is_none())
+            .collect::<Vec<_>>();
+        root_ids.sort_by_key(|n| n.position);
+        let mut ids = root_ids.into_iter().map(|n| n.id).collect::<Vec<_>>();
+        ids.push(f.tab_b_split.clone());
+        ids
+    };
+    runner_daemon::ops::node::node_move(&core, f.tab_b_split.clone(), None, root_order).unwrap();
+
+    // Picking chat-b3 must abort BEFORE writing move_item or link_mission, preserving Alpha + chat-a!
+    let chat_b3_row = f.bounds("LINK_PICKER_CHAT chat-b3");
+    f.visual
+        .simulate_click(chat_b3_row.center(), gpui::Modifiers::default());
+    f.wait_until("picker closes and store reflects moved split tab", |f| {
+        f.sidebar
+            .read_with(&f.visual, |s, _| s.link_picker.is_none())
+            && f.node_parent(&f.tab_b_split).is_none()
+    });
+    assert_eq!(
+        f.mission_project_and_link("m-a"),
+        (Some(f.proj_a_id.clone()), Some("chat-a".into())),
+        "aborting after target split tab moved preserves original project and link"
+    );
+    assert_eq!(f.node_parent(&f.m_a), Some(f.proj_a_node.clone()));
+
+    // 2. Between-row group drop (GroupAnchor): move tab_b_split back to Beta, link m-b1 to it,
+    //    open picker from a group drop of linked Alpha mission m-a, then move tab_b_split to Recents
+    //    before picking -> must also abort with Alpha + chat-a preserved!
+    let beta_order = {
+        let conn = core.db.get().unwrap();
+        let mut beta_ids = runner_daemon::repo::node::list(&conn)
+            .unwrap()
+            .into_iter()
+            .filter(|n| {
+                n.parent_id.as_deref() == Some(f.proj_b_node.as_str())
+                    && n.pinned_position.is_none()
+            })
+            .collect::<Vec<_>>();
+        beta_ids.sort_by_key(|n| n.position);
+        let mut ids = beta_ids.into_iter().map(|n| n.id).collect::<Vec<_>>();
+        ids.push(f.tab_b_split.clone());
+        ids
+    };
+    runner_daemon::ops::node::node_move(
+        &core,
+        f.tab_b_split.clone(),
+        Some(f.proj_b_node.clone()),
+        beta_order,
+    )
+    .unwrap();
+    f.store.update(&mut f.visual, |store, cx| {
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+    });
+    let proj_b_node = f.proj_b_node.clone();
+    let tab_b_split = f.tab_b_split.clone();
+    f.wait_until("split tab back in Beta", move |f| {
+        f.node_parent(&tab_b_split) == Some(proj_b_node.clone())
+    });
+    f.link("m-b1", "chat-b2");
+    let m_a = f.m_a.clone();
+    let m_b1 = f.m_b1.clone();
+    let proj_b_node = f.proj_b_node.clone();
+    let tab_b_split = f.tab_b_split.clone();
+    f.wait_group_order(
+        &tab_b_split,
+        std::slice::from_ref(&m_b1),
+        "m-b1 in split group",
+    );
+    f.visual.update(|window, cx| {
+        f.sidebar.update(cx, |sidebar, cx| {
+            sidebar.start_sidebar_drag(m_a.clone(), cx);
+            sidebar.update_row_drop_target(
+                &m_a,
+                DropKind::Leaf,
+                Some(&proj_b_node),
+                std::slice::from_ref(&m_b1),
+                &m_b1,
+                true,
+                format!("leaf:{m_b1}:true"),
+                Some(tab_b_split.clone()),
+                cx,
+            );
+            sidebar.commit_sidebar_drop(&m_a, window, cx);
+        });
+    });
+    f.visual.run_until_parked();
+    f.refresh_ui();
+    assert!(f.has_bounds("LINK_PICKER_CHAT chat-b2"));
+
+    // Move tab_b_split to Recents again before clicking chat-b2.
+    let root_order = {
+        let conn = core.db.get().unwrap();
+        let mut root_ids = runner_daemon::repo::node::list(&conn)
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.parent_id.is_none() && n.pinned_position.is_none())
+            .collect::<Vec<_>>();
+        root_ids.sort_by_key(|n| n.position);
+        let mut ids = root_ids.into_iter().map(|n| n.id).collect::<Vec<_>>();
+        ids.push(f.tab_b_split.clone());
+        ids
+    };
+    runner_daemon::ops::node::node_move(&core, f.tab_b_split.clone(), None, root_order).unwrap();
+
+    let chat_b2_row = f.bounds("LINK_PICKER_CHAT chat-b2");
+    f.visual
+        .simulate_click(chat_b2_row.center(), gpui::Modifiers::default());
+    f.wait_until(
+        "group picker closes and store reflects moved split tab",
+        |f| {
+            f.sidebar
+                .read_with(&f.visual, |s, _| s.link_picker.is_none())
+                && f.node_parent(&f.tab_b_split).is_none()
+        },
+    );
+    assert_eq!(
+        f.mission_project_and_link("m-a"),
+        (Some(f.proj_a_id.clone()), Some("chat-a".into())),
+        "group drop picker also preserves original project and link when target split tab moved"
+    );
+    assert_eq!(f.node_parent(&f.m_a), Some(f.proj_a_node.clone()));
+}
+
+#[test]
+fn remote_active_drag_and_cross_project_link_enforce_capability_gates_and_move_before_link_order() {
+    use crate::surfaces::remote_client::tests as remote_test;
+    use runner_core::protocol::ClientError;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = remote_test::fixture(&mut cx, temp.path());
+    remote_test::enable_missions(&fake);
+
+    let overview_with = |pinned_tab_pinned: bool| -> runner_core::companion::Overview {
+        serde_json::from_value(serde_json::json!({
+            "projects": [
+                {"id": "proj-a", "name": "Alpha"},
+                {"id": "proj-b", "name": "Beta"}
+            ],
+            "tabs": [
+                {
+                    "id": "tab-a",
+                    "project": "proj-a",
+                    "name": "Chat A",
+                    "pinned": false,
+                    "panes": {"session": "chat-a"},
+                    "shells": []
+                },
+                {
+                    "id": "tab-b",
+                    "project": "proj-b",
+                    "name": "Chat B",
+                    "pinned": false,
+                    "panes": {"session": "chat-b"},
+                    "shells": []
+                },
+                {
+                    "id": "tab-b-split",
+                    "project": "proj-b",
+                    "name": "Split B",
+                    "pinned": false,
+                    "panes": {
+                        "split": "column",
+                        "sizes": [0.5, 0.5],
+                        "a": {"session": "chat-b2"},
+                        "b": {"session": "chat-b3"}
+                    },
+                    "shells": []
+                },
+                {
+                    "id": "pinned-tab",
+                    "project": "proj-a",
+                    "name": "Pinned Chat",
+                    "pinned": pinned_tab_pinned,
+                    "panes": {"session": "chat-p"},
+                    "shells": []
+                },
+                {
+                    "id": "shell-tab",
+                    "project": "proj-a",
+                    "name": "zsh",
+                    "pinned": false,
+                    "panes": {"session": "shell-1"},
+                    "shells": []
+                }
+            ],
+            "missions": [
+                {
+                    "id": "m-a",
+                    "project": "proj-a",
+                    "title": "Mission A",
+                    "crew": "Duo",
+                    "state": "running",
+                    "pinned": false,
+                    "members": [{"handle": "coder", "session": "m-a-coder", "lead": true}],
+                    "asks": [],
+                    "shells": []
+                },
+                {
+                    "id": "m-pinned-a",
+                    "project": "proj-a",
+                    "title": "Pinned A",
+                    "crew": "Duo",
+                    "state": "running",
+                    "pinned": pinned_tab_pinned,
+                    "members": [],
+                    "asks": [],
+                    "shells": []
+                },
+                {
+                    "id": "m-linked",
+                    "project": "proj-a",
+                    "title": "Linked A",
+                    "crew": "Duo",
+                    "state": "running",
+                    "pinned": false,
+                    "linkedChat": {"sessionId": "chat-a", "title": "Chat A", "archived": false, "reports": true},
+                    "members": [],
+                    "asks": [],
+                    "shells": []
+                },
+                {
+                    "id": "m-b",
+                    "project": "proj-b",
+                    "title": "Mission B",
+                    "crew": "Duo",
+                    "state": "running",
+                    "pinned": false,
+                    "linkedChat": {"sessionId": "chat-b", "title": "Chat B", "archived": false, "reports": true},
+                    "members": [],
+                    "asks": [],
+                    "shells": []
+                },
+                {
+                    "id": "m-b2",
+                    "project": "proj-b",
+                    "title": "Mission B2",
+                    "crew": "Duo",
+                    "state": "running",
+                    "pinned": false,
+                    "linkedChat": {"sessionId": "chat-b", "title": "Chat B", "archived": false, "reports": true},
+                    "members": [],
+                    "asks": [],
+                    "shells": []
+                }
+            ],
+            "sessions": {
+                "chat-a": {"kind": "chat", "title": "Chat A", "runtime": "codex", "status": "working", "unread": false},
+                "chat-b": {"kind": "chat", "title": "Chat B", "runtime": "codex", "status": "working", "unread": false},
+                "chat-b2": {"kind": "chat", "title": "Chat B2", "runtime": "codex", "status": "working", "unread": false},
+                "chat-b3": {"kind": "chat", "title": "Chat B3", "runtime": "claude", "status": "working", "unread": false},
+                "chat-p": {"kind": "chat", "title": "Pinned Chat", "runtime": "codex", "status": "working", "unread": false},
+                "m-a-coder": {"kind": "missionSlot", "title": "Coder", "runtime": "codex", "status": "working", "unread": false},
+                "shell-1": {"kind": "shell", "title": "zsh", "status": "working", "unread": false}
+            }
+        }))
+        .unwrap()
+    };
+    fake.set_overview(overview_with(true));
+
+    let window = remote_test::add_window(&mut cx, &store, temp.path(), "remote-active-drag");
+    window
+        .update(&mut cx, |root, window, cx| {
+            remote_test::choose_host(root, window, cx);
+        })
+        .unwrap();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(size(px(1000.), px(900.)));
+
+    fn wait_remote(
+        visual: &mut VisualTestContext,
+        what: &str,
+        mut ready: impl FnMut(&mut VisualTestContext) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            visual.run_until_parked();
+            visual.update(|window, _| window.refresh());
+            visual.run_until_parked();
+            if ready(visual) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+    wait_remote(&mut visual, "remote workspace and overview", |v| {
+        window
+            .read_with(v, |root, cx| {
+                root.remote_client
+                    .workspace()
+                    .is_some_and(|ws| !ws.sidebar.read(cx).source_nodes(cx).is_empty())
+            })
+            .unwrap()
+    });
+    let sidebar = window
+        .read_with(&visual, |root, _| {
+            root.remote_client.workspace().unwrap().sidebar.clone()
+        })
+        .unwrap();
+    sidebar.update(&mut visual, |sidebar, cx| {
+        sidebar.select_sidebar_view(
+            crate::app_settings::SidebarSelection::View(crate::app_settings::PresetKind::Active),
+            cx,
+        );
+    });
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+
+    let wait_actions = |visual: &mut VisualTestContext,
+                        seq_before: usize,
+                        expected_count: usize,
+                        what: &str|
+     -> Vec<serde_json::Value> {
+        let fake_ref = fake.clone();
+        wait_remote(visual, what, |_| {
+            remote_test::action_sequence(&fake_ref).len() >= seq_before + expected_count
+        });
+        remote_test::action_sequence(&fake)[seq_before..].to_vec()
+    };
+
+    let chats_a = vec![("chat-a".into(), "Chat A".into())];
+    let chats_b = vec![("chat-b".into(), "Chat B".into())];
+
+    // 1. Capability gate checks: missing `move` rejects cross-project link but keeps same-project.
+    fake.set_features(&["linkMission"]);
+    window
+        .update(&mut visual, |root, _, _| {
+            root.remote_client
+                .workspace()
+                .unwrap()
+                .front_page
+                .discover()
+                .unwrap();
+        })
+        .unwrap();
+    sidebar.read_with(&visual, |sidebar, cx| {
+        assert!(
+            sidebar.can_link_drop("m-a", "tab-a", &chats_a, cx),
+            "same-project link only requires linkMission"
+        );
+        assert!(
+            !sidebar.can_link_drop("m-a", "tab-b", &chats_b, cx),
+            "cross-project link rejects when move capability is missing"
+        );
+        assert!(
+            sidebar.active_empty_pin_drop("tab-a", cx).is_none(),
+            "Drop to pin rejects when pin is missing"
+        );
+        assert!(
+            sidebar
+                .active_section_drop("pinned-tab", super::active::ActiveGroup::Agents, cx)
+                .is_none(),
+            "Unpin rejects when pin is missing"
+        );
+        assert!(
+            sidebar
+                .active_section_drop("m-linked", super::active::ActiveGroup::Agents, cx)
+                .is_none(),
+            "Unlink rejects when unlinkMission is missing"
+        );
+    });
+
+    // Missing `linkMission` with `move` + `pin` (NO `reorderPinned`):
+    // - Populated PINNED (expanded OR collapsed) rejects drops because `reorderPinned` is missing,
+    //   and `active_empty_pin_drop` returns `None` while PINNED is populated.
+    fake.set_features(&["move", "pin"]);
+    window
+        .update(&mut visual, |root, _, _| {
+            root.remote_client
+                .workspace()
+                .unwrap()
+                .front_page
+                .discover()
+                .unwrap();
+        })
+        .unwrap();
+    sidebar.read_with(&visual, |sidebar, cx| {
+        assert!(!sidebar.can_link_drop("m-a", "tab-b", &chats_b, cx));
+        assert!(
+            sidebar.active_empty_pin_drop("tab-a", cx).is_none(),
+            "active_empty_pin_drop must not apply when PINNED is populated"
+        );
+        assert!(
+            sidebar
+                .active_section_drop("pinned-tab", super::active::ActiveGroup::Agents, cx)
+                .is_some(),
+            "Unpin only needs pin"
+        );
+    });
+    // Collapse populated PINNED and drag tab-a over its header with only `pin` (no `reorderPinned`):
+    // must reject just like expanded populated PINNED.
+    let pinned_toggle = visual.debug_bounds("ACTIVE_GROUP_TOGGLE pinned").unwrap();
+    visual.simulate_click(pinned_toggle.center(), gpui::Modifiers::default());
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+    let tab_a_bounds = visual.debug_bounds("SIDEBAR_ROW active-tab-a").unwrap();
+    let collapsed_pinned = visual.debug_bounds("ACTIVE_SECTION pinned").unwrap();
+    let none = gpui::Modifiers::default();
+    let left = gpui::MouseButton::Left;
+    visual.simulate_mouse_move(tab_a_bounds.center(), None, none);
+    visual.simulate_mouse_down(tab_a_bounds.center(), left, none);
+    visual.simulate_mouse_move(
+        gpui::point(tab_a_bounds.center().x, tab_a_bounds.center().y + px(5.)),
+        Some(left),
+        none,
+    );
+    visual.simulate_mouse_move(collapsed_pinned.center(), Some(left), none);
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+    assert!(
+        visual
+            .debug_bounds("ACTIVE_SECTION_OUTLINE pinned")
+            .is_none(),
+        "collapsed populated PINNED rejects pin-only remote host without reorderPinned"
+    );
+    assert!(sidebar.read_with(&visual, |s, _| s.drop_target.is_none()
+        && s.active_drop.is_none()));
+    visual.simulate_mouse_up(collapsed_pinned.center(), left, none);
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+
+    // Populated expanded PINNED drop also rejects without reorderPinned.
+    sidebar.update(&mut visual, |sidebar, cx| {
+        sidebar.update_row_drop_target(
+            "tab-a",
+            DropKind::Pinned,
+            None,
+            &["pinned-tab".into()],
+            "pinned-tab",
+            true,
+            "pinned:pinned-tab:true".into(),
+            None,
+            cx,
+        );
+        assert!(
+            sidebar.drop_target.is_none(),
+            "dropping unpinned row into populated PINNED requires reorderPinned as well as pin"
+        );
+    });
+
+    // When PINNED is ACTUALLY empty, `pin`-only host accepts Drop to pin for unpinned rows,
+    // while linked missions still require `unlinkMission` + `pin`.
+    fake.set_overview(overview_with(false));
+    wait_remote(&mut visual, "empty PINNED remote overview", |v| {
+        sidebar.read_with(v, |s, cx| {
+            s.source_nodes(cx)
+                .iter()
+                .all(|n| n.pinned_position.is_none())
+        })
+    });
+    sidebar.read_with(&visual, |sidebar, cx| {
+        assert!(
+            sidebar.active_empty_pin_drop("tab-a", cx).is_some(),
+            "unpinned row Drop to pin only needs pin when PINNED is empty"
+        );
+        assert!(
+            sidebar.active_empty_pin_drop("m-linked", cx).is_none(),
+            "linked mission Drop to pin also requires unlinkMission"
+        );
+    });
+
+    // Restore full mission features while PINNED is empty to verify linked Drop to pin -> unlinkMission + pin.
+    remote_test::enable_missions(&fake);
+    window
+        .update(&mut visual, |root, _, _| {
+            root.remote_client
+                .workspace()
+                .unwrap()
+                .front_page
+                .discover()
+                .unwrap();
+        })
+        .unwrap();
+    let seq_before = remote_test::action_sequence(&fake).len();
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            let drop = sidebar
+                .active_empty_pin_drop("m-linked", cx)
+                .expect("linked mission can Drop to pin when PINNED is empty and unlinkMission+pin supported");
+            sidebar.set_active_drop("m-linked", drop, "active:pin".into(), cx);
+            sidebar.commit_sidebar_drop("m-linked", window, cx);
+        });
+    });
+    let seq = wait_actions(
+        &mut visual,
+        seq_before,
+        2,
+        "remote empty Drop to pin linked",
+    );
+    let types: Vec<&str> = seq.iter().filter_map(|req| req["type"].as_str()).collect();
+    assert_eq!(types, ["unlinkMission", "pin"]);
+    assert_eq!(seq[1]["pinned"], true);
+
+    // Restore populated PINNED overview for populated collapsed/expanded & cross-project checks.
+    fake.set_overview(overview_with(true));
+    wait_remote(&mut visual, "populated PINNED remote overview", |v| {
+        sidebar.read_with(v, |s, cx| {
+            s.source_nodes(cx)
+                .iter()
+                .any(|n| n.id == "pinned-tab" && n.pinned_position.is_some())
+        })
+    });
+
+    // With full features, dropping onto collapsed populated PINNED uses the populated end-drop
+    // path and sends `pin` -> `reorderPinned`.
+    let seq_before = remote_test::action_sequence(&fake).len();
+    let tab_a_bounds = visual.debug_bounds("SIDEBAR_ROW active-tab-a").unwrap();
+    let collapsed_pinned = visual.debug_bounds("ACTIVE_SECTION pinned").unwrap();
+    visual.simulate_mouse_move(tab_a_bounds.center(), None, none);
+    visual.simulate_mouse_down(tab_a_bounds.center(), left, none);
+    visual.simulate_mouse_move(
+        gpui::point(tab_a_bounds.center().x, tab_a_bounds.center().y + px(5.)),
+        Some(left),
+        none,
+    );
+    visual.simulate_mouse_move(collapsed_pinned.center(), Some(left), none);
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+    assert!(
+        visual
+            .debug_bounds("ACTIVE_SECTION_OUTLINE pinned")
+            .is_some(),
+        "collapsed populated PINNED accepts when pin+reorderPinned are supported"
+    );
+    visual.simulate_mouse_up(collapsed_pinned.center(), left, none);
+    let seq = wait_actions(
+        &mut visual,
+        seq_before,
+        2,
+        "remote collapsed populated PINNED drop",
+    );
+    let types: Vec<&str> = seq.iter().filter_map(|req| req["type"].as_str()).collect();
+    assert_eq!(
+        types,
+        ["pin", "reorderPinned"],
+        "collapsed populated PINNED uses populated end-drop path"
+    );
+
+    // Expand PINNED back for remaining Active checks.
+    let pinned_toggle = visual.debug_bounds("ACTIVE_GROUP_TOGGLE pinned").unwrap();
+    visual.simulate_click(pinned_toggle.center(), gpui::Modifiers::default());
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+
+    // 2. Remote cross-project single-chat link drop sends `move` BEFORE `linkMission`.
+    let seq_before = remote_test::action_sequence(&fake).len();
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_link_drop(
+                super::link::LinkDrop {
+                    mission_node: "m-a".into(),
+                    tab_node: "tab-b".into(),
+                    chats: chats_b.clone(),
+                },
+                cx,
+            );
+            sidebar.commit_sidebar_drop("m-a", window, cx);
+        });
+    });
+    let seq = wait_actions(
+        &mut visual,
+        seq_before,
+        2,
+        "remote single cross-project link",
+    );
+    let types: Vec<&str> = seq.iter().filter_map(|req| req["type"].as_str()).collect();
+    assert_eq!(
+        types,
+        ["move", "linkMission"],
+        "cross-project remote link drop MUST send move before linkMission"
+    );
+    assert_eq!(seq[0]["project"], "proj-b");
+    assert_eq!(seq[1]["mission"], "m-a");
+    assert_eq!(seq[1]["session"], "chat-b");
+
+    // 3. If remote `move` fails during cross-project drop, `linkMission` is NEVER sent.
+    let seq_before = remote_test::action_sequence(&fake).len();
+    fake.queue_result("move", Err(ClientError::msg("move rejected")));
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_link_drop(
+                super::link::LinkDrop {
+                    mission_node: "m-a".into(),
+                    tab_node: "tab-b".into(),
+                    chats: chats_b.clone(),
+                },
+                cx,
+            );
+            sidebar.commit_sidebar_drop("m-a", window, cx);
+        });
+    });
+    let seq = wait_actions(&mut visual, seq_before, 1, "remote failed move");
+    let types: Vec<&str> = seq.iter().filter_map(|req| req["type"].as_str()).collect();
+    assert_eq!(
+        types,
+        ["move"],
+        "failed move short-circuits without sending linkMission"
+    );
+
+    // 4. Remote cross-project multi-chat split tab drop opens picker for proj-b, sends move -> linkMission on pick.
+    let seq_before = remote_test::action_sequence(&fake).len();
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_link_drop(
+                super::link::LinkDrop {
+                    mission_node: "m-a".into(),
+                    tab_node: "tab-b-split".into(),
+                    chats: vec![
+                        ("chat-b2".into(), "Chat B2".into()),
+                        ("chat-b3".into(), "Chat B3".into()),
+                    ],
+                },
+                cx,
+            );
+            sidebar.commit_sidebar_drop("m-a", window, cx);
+        });
+    });
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+    let b3_row = visual.debug_bounds("LINK_PICKER_CHAT chat-b3").unwrap();
+    visual.simulate_click(b3_row.center(), gpui::Modifiers::default());
+    let seq = wait_actions(&mut visual, seq_before, 2, "remote split picker move+link");
+    let types: Vec<&str> = seq.iter().filter_map(|req| req["type"].as_str()).collect();
+    assert_eq!(
+        types,
+        ["move", "linkMission"],
+        "remote multi-chat cross-project picker sends move before linkMission"
+    );
+
+    // 5. Remote Active unpinned tab dropped into populated PINNED sends pin -> reorderPinned.
+    let seq_before = remote_test::action_sequence(&fake).len();
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.update_row_drop_target(
+                "tab-a",
+                DropKind::Pinned,
+                None,
+                &["pinned-tab".into()],
+                "pinned-tab",
+                false,
+                "pinned:pinned-tab:false".into(),
+                None,
+                cx,
+            );
+            assert!(sidebar.drop_target.is_some());
+            sidebar.commit_sidebar_drop("tab-a", window, cx);
+        });
+    });
+    let seq = wait_actions(
+        &mut visual,
+        seq_before,
+        2,
+        "remote populated PINNED pin+reorder",
+    );
+    let types: Vec<&str> = seq.iter().filter_map(|req| req["type"].as_str()).collect();
+    assert_eq!(
+        types,
+        ["pin", "reorderPinned"],
+        "dropping unpinned tab into populated PINNED sends pin then reorderPinned"
+    );
+
+    // 6. Remote Projects cross-project between-row group drops:
+    //    6a. Unpinned mission sends move -> linkMission.
+    //    6b. Pinned standalone mission (with PINNED both on and off) is eligible and sends
+    //        move (without pinned mission) -> linkMission (unpins) -> move (exact group position)!
+    sidebar.update(&mut visual, |sidebar, cx| {
+        sidebar.select_sidebar_view(
+            crate::app_settings::SidebarSelection::View(crate::app_settings::PresetKind::Projects),
+            cx,
+        );
+    });
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+    let seq_before = remote_test::action_sequence(&fake).len();
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.update_row_drop_target(
+                "m-a",
+                DropKind::Leaf,
+                Some("proj-b"),
+                &["m-b".into(), "m-b2".into()],
+                "m-b",
+                true,
+                "leaf:m-b:true".into(),
+                Some("tab-b".into()),
+                cx,
+            );
+            assert!(sidebar.drop_target.is_some());
+            sidebar.commit_sidebar_drop("m-a", window, cx);
+        });
+    });
+    let seq = wait_actions(
+        &mut visual,
+        seq_before,
+        2,
+        "remote unpinned cross-project group drop",
+    );
+    let types: Vec<&str> = seq.iter().filter_map(|req| req["type"].as_str()).collect();
+    assert_eq!(
+        types,
+        ["move", "linkMission"],
+        "remote Projects unpinned cross-project group drop sends move before linkMission"
+    );
+
+    for pinned_section in [true, false] {
+        sidebar.update(&mut visual, |sidebar, cx| {
+            sidebar.update_app_settings(cx, true, |settings| {
+                if let Some(view) = settings
+                    .sidebar
+                    .views
+                    .iter_mut()
+                    .find(|v| v.preset == crate::app_settings::PresetKind::Projects)
+                {
+                    view.pinned_section = pinned_section;
+                }
+                true
+            });
+        });
+        let seq_before = remote_test::action_sequence(&fake).len();
+        visual.update(|window, cx| {
+            sidebar.update(cx, |sidebar, cx| {
+                sidebar.update_row_drop_target(
+                    "m-pinned-a",
+                    DropKind::Leaf,
+                    Some("proj-b"),
+                    &["m-b".into(), "m-b2".into()],
+                    "m-b",
+                    true,
+                    "leaf:m-b:true".into(),
+                    Some("tab-b".into()),
+                    cx,
+                );
+                assert!(
+                    sidebar.drop_target.is_some(),
+                    "pinned standalone mission must be eligible for cross-project group drop (pinned_section={pinned_section})"
+                );
+                sidebar.commit_sidebar_drop("m-pinned-a", window, cx);
+            });
+        });
+        let seq = wait_actions(
+            &mut visual,
+            seq_before,
+            3,
+            "remote pinned cross-project group drop",
+        );
+        let types: Vec<&str> = seq.iter().filter_map(|req| req["type"].as_str()).collect();
+        assert_eq!(
+            types,
+            ["move", "linkMission", "move"],
+            "remote pinned cross-project group drop moves project, links (unpinning), then positions at group slot (pinned_section={pinned_section})"
+        );
+        let first_order: Vec<&str> = seq[0]["order"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["id"].as_str())
+            .collect();
+        assert!(
+            !first_order.contains(&"m-pinned-a"),
+            "first move preserves target unpinned order without still-pinned mission"
+        );
+        assert_eq!(seq[1]["mission"], "m-pinned-a");
+        assert_eq!(seq[1]["session"], "chat-b");
+        let second_order: Vec<&str> = seq[2]["order"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["id"].as_str())
+            .collect();
+        let pos_b = second_order.iter().position(|id| *id == "m-b").unwrap();
+        let pos_p = second_order
+            .iter()
+            .position(|id| *id == "m-pinned-a")
+            .unwrap();
+        let pos_b2 = second_order.iter().position(|id| *id == "m-b2").unwrap();
+        assert!(
+            pos_b < pos_p && pos_p < pos_b2,
+            "second move places newly unpinned mission between m-b and m-b2: {second_order:?}"
+        );
+    }
+
+    // 7. Remote Active actions:
+    //    linked mission into populated PINNED -> unlinkMission + pin + reorderPinned;
+    //    Active Unpin -> pin(false); Active Unlink -> unlinkMission.
+    sidebar.update(&mut visual, |sidebar, cx| {
+        sidebar.select_sidebar_view(
+            crate::app_settings::SidebarSelection::View(crate::app_settings::PresetKind::Active),
+            cx,
+        );
+    });
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+
+    let seq_before = remote_test::action_sequence(&fake).len();
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.update_row_drop_target(
+                "m-linked",
+                DropKind::Pinned,
+                None,
+                &["pinned-tab".into()],
+                "pinned-tab",
+                true,
+                "pinned:pinned-tab:true".into(),
+                None,
+                cx,
+            );
+            assert!(sidebar.drop_target.is_some());
+            sidebar.commit_sidebar_drop("m-linked", window, cx);
+        });
+    });
+    let seq = wait_actions(
+        &mut visual,
+        seq_before,
+        3,
+        "remote linked mission into populated PINNED",
+    );
+    let types: Vec<&str> = seq.iter().filter_map(|req| req["type"].as_str()).collect();
+    assert_eq!(types, ["unlinkMission", "pin", "reorderPinned"]);
+
+    let seq_before = remote_test::action_sequence(&fake).len();
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            let unpin = sidebar
+                .active_section_drop("pinned-tab", super::active::ActiveGroup::Agents, cx)
+                .expect("pinned agent tab can unpin onto AGENTS");
+            sidebar.set_active_drop("pinned-tab", unpin, "active:agents".into(), cx);
+            sidebar.commit_sidebar_drop("pinned-tab", window, cx);
+        });
+    });
+    let seq = wait_actions(&mut visual, seq_before, 1, "remote Active Unpin");
+    let types: Vec<&str> = seq.iter().filter_map(|req| req["type"].as_str()).collect();
+    assert_eq!(types, ["pin"]);
+    assert_eq!(seq[0]["pinned"], false);
+
+    let seq_before = remote_test::action_sequence(&fake).len();
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            let unlink = sidebar
+                .active_section_drop("m-linked", super::active::ActiveGroup::Agents, cx)
+                .expect("linked mission can unlink onto AGENTS");
+            sidebar.set_active_drop("m-linked", unlink, "active:agents".into(), cx);
+            sidebar.commit_sidebar_drop("m-linked", window, cx);
+        });
+    });
+    let seq = wait_actions(&mut visual, seq_before, 1, "remote Active Unlink");
+    let types: Vec<&str> = seq.iter().filter_map(|req| req["type"].as_str()).collect();
+    assert_eq!(types, ["unlinkMission"]);
+
+    // 8. Remote split-tab picker aborts without sending move or linkMission when an updated
+    //    overview moves the target split tab to Recents while the picker is open.
+    let seq_before = remote_test::action_sequence(&fake).len();
+    visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_link_drop(
+                super::link::LinkDrop {
+                    mission_node: "m-linked".into(),
+                    tab_node: "tab-b-split".into(),
+                    chats: vec![
+                        ("chat-b2".into(), "Chat B2".into()),
+                        ("chat-b3".into(), "Chat B3".into()),
+                    ],
+                },
+                cx,
+            );
+            sidebar.commit_sidebar_drop("m-linked", window, cx);
+        });
+    });
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("LINK_PICKER_CHAT chat-b3").is_some());
+
+    // Push a remote overview where tab-b-split moved from proj-b to Recents (project: null).
+    let mut moved_overview = overview_with(true);
+    for tab in &mut moved_overview.tabs {
+        if tab.id == "tab-b-split" {
+            tab.project = None;
+        }
+    }
+    fake.set_overview(moved_overview);
+    wait_remote(
+        &mut visual,
+        "remote overview moves tab-b-split to Recents",
+        |v| {
+            sidebar.read_with(v, |s, cx| {
+                s.source_nodes(cx)
+                    .iter()
+                    .find(|n| n.id == "tab-b-split")
+                    .is_some_and(|n| n.parent_id.is_none())
+            })
+        },
+    );
+
+    let b3_row = visual.debug_bounds("LINK_PICKER_CHAT chat-b3").unwrap();
+    visual.simulate_click(b3_row.center(), gpui::Modifiers::default());
+    wait_remote(
+        &mut visual,
+        "remote picker closes on moved tab abort",
+        |v| sidebar.read_with(v, |s, _| s.link_picker.is_none()),
+    );
+    assert_eq!(
+        remote_test::action_sequence(&fake).len(),
+        seq_before,
+        "remote picker must send neither move nor linkMission when target tab moved project"
+    );
+
+    // 9. Chat middle-half reservation when `linkMission` is unavailable (real pointer drag):
+    //    9a. Projects (`move`-only remote host, NO `linkMission`): dragging unlinked `m-a` onto
+    //        the center of standalone chat `tab-b-split` in Beta clears target and sends NO action,
+    //        while dragging onto its top quarter still moves `m-a` (`["move"]`).
+    //    9b. Active PINNED (`pin`+`reorderPinned`, NO `linkMission`): dragging `m-a` onto the
+    //        center of pinned chat `pinned-tab` clears target and sends NO action, while dragging
+    //        onto its top quarter still pins `m-a` (`["pin", "reorderPinned"]`).
+    fake.set_overview(overview_with(true));
+    wait_remote(
+        &mut visual,
+        "restored remote overview for center reservation",
+        |v| {
+            sidebar.read_with(v, |s, cx| {
+                s.source_nodes(cx)
+                    .iter()
+                    .find(|n| n.id == "tab-b-split")
+                    .is_some_and(|n| n.parent_id.as_deref() == Some("proj-b"))
+            })
+        },
+    );
+    let pointer_drag = |visual: &mut VisualTestContext,
+                        from: gpui::Point<gpui::Pixels>,
+                        to: gpui::Point<gpui::Pixels>| {
+        visual.simulate_mouse_move(from, None, none);
+        visual.simulate_mouse_down(from, left, none);
+        visual.simulate_mouse_move(gpui::point(from.x, from.y + px(5.)), Some(left), none);
+        visual.simulate_mouse_move(to, Some(left), none);
+        visual.update(|window, _| window.refresh());
+        visual.run_until_parked();
+    };
+
+    // 9a. Projects with `move` only (no `linkMission`).
+    fake.set_features(&["move"]);
+    window
+        .update(&mut visual, |root, _, _| {
+            root.remote_client
+                .workspace()
+                .unwrap()
+                .front_page
+                .discover()
+                .unwrap();
+        })
+        .unwrap();
+    sidebar.update(&mut visual, |sidebar, cx| {
+        sidebar.select_sidebar_view(
+            crate::app_settings::SidebarSelection::View(crate::app_settings::PresetKind::Projects),
+            cx,
+        );
+    });
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+
+    let m_a_bounds = visual.debug_bounds("SIDEBAR_DRAG_ROW m-a").unwrap();
+    let tab_a_bounds = visual.debug_bounds("SIDEBAR_DRAG_ROW tab-a").unwrap();
+    let split_b_bounds = visual.debug_bounds("SIDEBAR_DRAG_ROW tab-b-split").unwrap();
+    let seq_before = remote_test::action_sequence(&fake).len();
+    pointer_drag(&mut visual, m_a_bounds.center(), split_b_bounds.center());
+    assert!(
+        sidebar.read_with(&visual, |s, _| {
+            s.drop_marker.is_none() && s.drop_target.is_none() && s.link_drop.is_none()
+        }),
+        "Projects chat center must reject mission drop when linkMission is missing"
+    );
+    visual.simulate_mouse_up(split_b_bounds.center(), left, none);
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+    assert_eq!(
+        remote_test::action_sequence(&fake).len(),
+        seq_before,
+        "releasing on chat center without linkMission must not fall back to move"
+    );
+
+    // Control 1: top quarter of the same chat row still accepts ordinary move for a mission.
+    let split_b_top = gpui::point(split_b_bounds.center().x, split_b_bounds.top() + px(2.));
+    pointer_drag(&mut visual, m_a_bounds.center(), split_b_top);
+    assert_eq!(
+        sidebar.read_with(&visual, |s, _| s.drop_marker.clone()),
+        Some("leaf:tab-b-split:false".to_owned()),
+        "top quarter of chat row keeps move marker when linkMission is missing"
+    );
+    visual.simulate_mouse_up(split_b_top, left, none);
+    let seq = wait_actions(
+        &mut visual,
+        seq_before,
+        1,
+        "Projects top-quarter move control",
+    );
+    let types: Vec<&str> = seq.iter().filter_map(|req| req["type"].as_str()).collect();
+    assert_eq!(types, ["move"]);
+
+    // Control 2: dragging a non-mission tab onto the chat center still reorders/moves normally.
+    let seq_before = remote_test::action_sequence(&fake).len();
+    pointer_drag(&mut visual, tab_a_bounds.center(), split_b_bounds.center());
+    assert_eq!(
+        sidebar.read_with(&visual, |s, _| s.drop_marker.clone()),
+        Some("leaf:tab-b-split:false".to_owned()),
+        "non-mission tab drag onto chat center keeps ordinary reorder/move marker"
+    );
+    visual.simulate_mouse_up(split_b_bounds.center(), left, none);
+    let seq = wait_actions(
+        &mut visual,
+        seq_before,
+        1,
+        "Projects non-mission center move control",
+    );
+    let types: Vec<&str> = seq.iter().filter_map(|req| req["type"].as_str()).collect();
+    assert_eq!(types, ["move"]);
+
+    // 9b. Active PINNED with `pin` + `reorderPinned` only (no `linkMission`).
+    fake.set_features(&["pin", "reorderPinned"]);
+    window
+        .update(&mut visual, |root, _, _| {
+            root.remote_client
+                .workspace()
+                .unwrap()
+                .front_page
+                .discover()
+                .unwrap();
+        })
+        .unwrap();
+    sidebar.update(&mut visual, |sidebar, cx| {
+        sidebar.select_sidebar_view(
+            crate::app_settings::SidebarSelection::View(crate::app_settings::PresetKind::Active),
+            cx,
+        );
+    });
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+
+    let m_a_bounds = visual.debug_bounds("SIDEBAR_ROW active-m-a").unwrap();
+    let tab_a_bounds = visual.debug_bounds("SIDEBAR_ROW active-tab-a").unwrap();
+    let pinned_chat_bounds = visual
+        .debug_bounds("SIDEBAR_ROW active-pinned-tab")
+        .unwrap();
+    let seq_before = remote_test::action_sequence(&fake).len();
+    pointer_drag(
+        &mut visual,
+        m_a_bounds.center(),
+        pinned_chat_bounds.center(),
+    );
+    assert!(
+        sidebar.read_with(&visual, |s, _| {
+            s.drop_marker.is_none() && s.drop_target.is_none() && s.link_drop.is_none()
+        }),
+        "Active PINNED chat center must reject mission drop when linkMission is missing"
+    );
+    visual.simulate_mouse_up(pinned_chat_bounds.center(), left, none);
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+    assert_eq!(
+        remote_test::action_sequence(&fake).len(),
+        seq_before,
+        "releasing on Active PINNED chat center without linkMission must not fall back to pin"
+    );
+
+    // Control 1: top quarter of the same pinned chat row still accepts pin + reorderPinned.
+    let pinned_chat_top = gpui::point(
+        pinned_chat_bounds.center().x,
+        pinned_chat_bounds.top() + px(2.),
+    );
+    pointer_drag(&mut visual, m_a_bounds.center(), pinned_chat_top);
+    assert_eq!(
+        sidebar.read_with(&visual, |s, _| s.drop_marker.clone()),
+        Some("pinned:pinned-tab:false".to_owned()),
+        "top quarter of Active PINNED chat keeps reorder/pin marker when linkMission is missing"
+    );
+    visual.simulate_mouse_up(pinned_chat_top, left, none);
+    let seq = wait_actions(
+        &mut visual,
+        seq_before,
+        2,
+        "Active PINNED top-quarter pin control",
+    );
+    let types: Vec<&str> = seq.iter().filter_map(|req| req["type"].as_str()).collect();
+    assert_eq!(types, ["pin", "reorderPinned"]);
+
+    // Control 2: dragging a non-mission tab onto the pinned chat center still pins + reorders.
+    let seq_before = remote_test::action_sequence(&fake).len();
+    pointer_drag(
+        &mut visual,
+        tab_a_bounds.center(),
+        pinned_chat_bounds.center(),
+    );
+    assert_eq!(
+        sidebar.read_with(&visual, |s, _| s.drop_marker.clone()),
+        Some("pinned:pinned-tab:false".to_owned()),
+        "non-mission tab drag onto Active PINNED chat center keeps reorder/pin marker"
+    );
+    visual.simulate_mouse_up(pinned_chat_bounds.center(), left, none);
+    let seq = wait_actions(
+        &mut visual,
+        seq_before,
+        2,
+        "Active PINNED non-mission center pin control",
+    );
+    let types: Vec<&str> = seq.iter().filter_map(|req| req["type"].as_str()).collect();
+    assert_eq!(types, ["pin", "reorderPinned"]);
+}
+
+#[test]
+fn active_drag_and_cross_project_i18n_keys_resolve_in_english_and_chinese() {
+    crate::i18n::testing::with_locale(crate::i18n::Locale::English, || {
+        assert_eq!(crate::i18n::text("ui.drop_to_pin"), "Drop to pin");
+        assert_eq!(
+            crate::i18n::tf(
+                "format.move_to_project_and_link",
+                &[("project", "quill".into())]
+            ),
+            "Move to quill & link"
+        );
+        assert_eq!(
+            crate::i18n::text("ui.move_to_recents_and_link"),
+            "Move to Recents & link"
+        );
+        assert_eq!(
+            crate::i18n::text("ui.project_unavailable"),
+            "Project unavailable"
+        );
+        assert_eq!(
+            crate::i18n::text("ui.target_tab_moved_or_unavailable"),
+            "The target tab moved or is no longer available."
+        );
+    });
+    crate::i18n::testing::with_locale(crate::i18n::Locale::SimplifiedChinese, || {
+        assert_eq!(crate::i18n::text("ui.drop_to_pin"), "拖放至此置顶");
+        assert_eq!(
+            crate::i18n::tf(
+                "format.move_to_project_and_link",
+                &[("project", "quill".into())]
+            ),
+            "移至 quill 并关联"
+        );
+        assert_eq!(
+            crate::i18n::text("ui.move_to_recents_and_link"),
+            "移至最近并关联"
+        );
+        assert_eq!(crate::i18n::text("ui.project_unavailable"), "项目不可用");
+        assert_eq!(
+            crate::i18n::text("ui.target_tab_moved_or_unavailable"),
+            "目标标签页已移动或不再可用。"
+        );
+    });
 }
