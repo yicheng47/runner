@@ -209,6 +209,17 @@ pub(crate) fn usage_popover_runtimes(installed: &[Runtime], enabled: &[Runtime])
     runtimes
 }
 
+pub(super) fn latest_usage_update(
+    snapshot: &UsageSnapshot,
+    runtimes: &[Runtime],
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    runtimes
+        .iter()
+        .filter_map(|runtime| snapshot.get(*runtime))
+        .map(|usage| usage.updated_at)
+        .max()
+}
+
 fn estimated_badge_text_width(text: &str) -> f32 {
     text.chars()
         .map(|ch| match ch {
@@ -1060,13 +1071,19 @@ impl NativeRoot {
                 }
             }
         }
+        let runtimes = if readonly {
+            let agents: Vec<_> = snapshot.runtimes.keys().copied().collect();
+            usage_popover_runtimes(&agents, &agents)
+        } else {
+            let settings = self.settings(cx);
+            self.usage
+                .popover_runtimes(&settings.model_runtimes())
+                .into_iter()
+                .filter(|runtime| settings.usage.shows(*runtime))
+                .collect()
+        };
         let now = chrono::Utc::now();
-        let updated = snapshot
-            .runtimes
-            .values()
-            .filter_map(|entry| entry.value.as_ref())
-            .map(|usage| usage.updated_at)
-            .max();
+        let updated = latest_usage_update(&snapshot, &runtimes);
         let age = if snapshot.refreshing {
             crate::i18n::text("ui.updating").to_owned()
         } else if let Some(updated) = updated {
@@ -1137,7 +1154,9 @@ impl NativeRoot {
                         .text_color(theme::muted()),
                 ),
         );
-        let mut account_picker = if readonly {
+        let mut account_picker = if !runtimes.contains(&Runtime::ClaudeCode) {
+            None
+        } else if readonly {
             remote
                 .as_ref()
                 .and_then(|(usage, _, _)| usage.active_claude_account.as_ref())
@@ -1153,13 +1172,6 @@ impl NativeRoot {
                 })
         } else {
             self.render_claude_usage_picker(cx)
-        };
-        let runtimes = if readonly {
-            let agents: Vec<_> = snapshot.runtimes.keys().copied().collect();
-            usage_popover_runtimes(&agents, &agents)
-        } else {
-            self.usage
-                .popover_runtimes(&self.settings(cx).model_runtimes())
         };
         let sections: Vec<AnyElement> = runtimes
             .into_iter()

@@ -1646,6 +1646,155 @@ fn usage_popover_keeps_provider_order_for_installed_and_enabled_subsets() {
 }
 
 #[test]
+fn latest_usage_update_ignores_hidden_runtimes() {
+    let older = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    let newer = chrono::DateTime::from_timestamp(1_700_000_600, 0).unwrap();
+    let mut snapshot = UsageSnapshot::default();
+    snapshot.runtimes.insert(
+        Runtime::Codex,
+        runner_core::protocol::RuntimeUsage {
+            value: Some(AgentUsage {
+                windows: Vec::new(),
+                credits: None,
+                updated_at: older,
+            }),
+            error: None,
+        },
+    );
+    snapshot.runtimes.insert(
+        Runtime::ClaudeCode,
+        runner_core::protocol::RuntimeUsage {
+            value: Some(AgentUsage {
+                windows: Vec::new(),
+                credits: None,
+                updated_at: newer,
+            }),
+            error: None,
+        },
+    );
+    assert_eq!(
+        latest_usage_update(&snapshot, &[Runtime::ClaudeCode, Runtime::Codex]),
+        Some(newer)
+    );
+    assert_eq!(
+        latest_usage_update(&snapshot, &[Runtime::Codex]),
+        Some(older)
+    );
+    assert_eq!(
+        latest_usage_update(&snapshot, &[Runtime::Antigravity]),
+        None
+    );
+}
+
+#[test]
+fn usage_popover_hides_agents_disabled_in_usage_settings() {
+    use gpui::{size, TestAppContext, VisualTestContext};
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let now = chrono::Utc::now();
+    store.update(&mut cx, |store, _| {
+        for (runtime, window_name, percent) in [
+            (Runtime::ClaudeCode, "Week", 12.),
+            (Runtime::Codex, "Week", 9.),
+            (Runtime::Antigravity, "Gemini Models · Week used", 25.),
+        ] {
+            store.usage.runtimes.insert(
+                runtime,
+                runner_core::protocol::RuntimeUsage {
+                    value: Some(AgentUsage {
+                        windows: vec![UsageWindow {
+                            name: window_name.into(),
+                            used_percent: percent,
+                            resets_at: Some(now + chrono::TimeDelta::days(3)),
+                        }],
+                        credits: None,
+                        updated_at: now,
+                    }),
+                    error: None,
+                },
+            );
+        }
+    });
+    let host = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "usage-popover-filter".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.usage.installed = vec![Runtime::Codex, Runtime::ClaudeCode, Runtime::Antigravity];
+        root
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1200.), px(900.)));
+    visual.run_until_parked();
+
+    let usage = visual.debug_bounds("SIDEBAR_USAGE").unwrap();
+    visual.simulate_click(usage.center(), Default::default());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("USAGE_POPOVER_PANEL").is_some());
+    assert!(visual.debug_bounds("USAGE_SECTION_claude-code").is_some());
+    assert!(visual.debug_bounds("USAGE_SECTION_codex").is_some());
+    assert!(visual.debug_bounds("USAGE_SECTION_antigravity").is_some());
+
+    let set_toggles =
+        |visual: &mut VisualTestContext, claude: bool, codex: bool, antigravity: bool| {
+            store.update(visual, |store, cx| {
+                store.update_settings(
+                    |s| {
+                        s.usage.claude_code = claude;
+                        s.usage.codex = codex;
+                        s.usage.antigravity = antigravity;
+                        true
+                    },
+                    false,
+                    cx,
+                );
+            });
+            visual.run_until_parked();
+        };
+
+    set_toggles(&mut visual, false, true, true);
+    assert!(visual.debug_bounds("USAGE_POPOVER_PANEL").is_some());
+    assert!(visual
+        .debug_bounds("SIDEBAR_USAGE_VALUE_claude-code")
+        .is_none());
+    assert!(visual.debug_bounds("USAGE_SECTION_claude-code").is_none());
+    assert!(visual.debug_bounds("USAGE_SECTION_codex").is_some());
+    assert!(visual.debug_bounds("USAGE_SECTION_antigravity").is_some());
+
+    set_toggles(&mut visual, false, false, true);
+    assert!(visual.debug_bounds("USAGE_POPOVER_PANEL").is_some());
+    assert!(visual.debug_bounds("USAGE_SECTION_claude-code").is_none());
+    assert!(visual.debug_bounds("USAGE_SECTION_codex").is_none());
+    assert!(visual.debug_bounds("USAGE_SECTION_antigravity").is_some());
+
+    set_toggles(&mut visual, true, false, true);
+    assert!(visual.debug_bounds("USAGE_POPOVER_PANEL").is_some());
+    assert!(visual.debug_bounds("USAGE_SECTION_claude-code").is_some());
+    assert!(visual.debug_bounds("USAGE_SECTION_codex").is_none());
+    assert!(visual.debug_bounds("USAGE_SECTION_antigravity").is_some());
+
+    set_toggles(&mut visual, false, false, false);
+    assert!(visual.debug_bounds("SIDEBAR_USAGE").is_none());
+    assert!(visual.debug_bounds("USAGE_POPOVER_PANEL").is_none());
+
+    set_toggles(&mut visual, false, true, true);
+    host.update(&mut visual, |root, window, cx| {
+        root.enter_settings_pane(SettingsPane::Usage, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("USAGE_BADGE_ROW_claude-code").is_some());
+    assert!(visual.debug_bounds("USAGE_SECTION_claude-code").is_some());
+}
+
+#[test]
 fn sidebar_resize_strip_centres_on_the_island_border_at_each_zoom() {
     use crate::theme_snapshot::ThemeGuard;
     use gpui::{px, size, TestAppContext, VisualTestContext};
