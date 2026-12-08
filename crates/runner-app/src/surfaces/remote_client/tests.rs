@@ -6498,6 +6498,15 @@ pub(crate) fn action_trace(fake: &Fake, kind: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
+pub(crate) fn action_sequence(fake: &Fake) -> Vec<serde_json::Value> {
+    fake.action_requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, request)| request.clone())
+        .collect()
+}
+
 #[test]
 fn remote_layout_waits_for_topology_push_and_serializes_each_tab() {
     let _theme = crate::theme_snapshot::ThemeGuard::new();

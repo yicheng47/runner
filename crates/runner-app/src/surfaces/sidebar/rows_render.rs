@@ -57,27 +57,89 @@ pub(super) fn group_state_glyph(id: &str, attention: AttentionState) -> gpui::Di
         .child(super::link::mission_attention_indicator(attention))
 }
 
-/// The accent label a drop shows: Link to <chat> inside a chat row, or on a
-/// reorder line whose drop would link or unlink the dragged mission.
-fn drop_pill(icon: &'static str, label: String) -> gpui::Div {
+/// The accent label a drop shows: inside a chat row, in an Active section
+/// header, or on a reorder line whose drop would link or unlink a mission.
+pub(super) fn drop_pill(icon: &'static str, label: String) -> gpui::Div {
     div()
-        .flex_none()
+        .min_w(px(0.))
+        .max_w_full()
         .px(rems(6. / 16.))
-        .py(rems(1. / 16.))
+        .py(rems(2. / 16.))
         .flex()
         .items_center()
         .gap(rems(4. / 16.))
         .rounded_full()
         .bg(theme::accent())
         .text_size(theme::text_caption())
+        .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(theme::accent_ink())
         .child(
             svg()
+                .flex_none()
                 .path(icon)
                 .size(rems(10. / 16.))
                 .text_color(theme::accent_ink()),
         )
-        .child(label)
+        .child(div().min_w(px(0.)).truncate().child(label))
+}
+
+pub(super) fn drop_hint_label(hint: &super::link::DropHint) -> (&'static str, String) {
+    match hint {
+        super::link::DropHint::Link(chat) => (
+            "link.svg",
+            crate::i18n::tf("format.link_to_chat_named", &[("chat", chat.clone())]),
+        ),
+        super::link::DropHint::MoveAndLinkProject(project) => (
+            "link.svg",
+            crate::i18n::tf(
+                "format.move_to_project_and_link",
+                &[("project", project.clone())],
+            ),
+        ),
+        super::link::DropHint::MoveAndLinkRecents => (
+            "link.svg",
+            crate::i18n::text("ui.move_to_recents_and_link").to_owned(),
+        ),
+        super::link::DropHint::Unlink(chat) => (
+            "link-2-off.svg",
+            crate::i18n::tf("format.unlink_from_chat", &[("chat", chat.clone())]),
+        ),
+    }
+}
+
+pub(super) fn drop_hint_pill(hint: &super::link::DropHint) -> gpui::Div {
+    let (icon, label) = drop_hint_label(hint);
+    drop_pill(icon, label)
+}
+
+/// Overlay highlighting a chat row for a mission link drop (1 px `$accent`
+/// border, faint accent tint, and right-aligned pill, with zero layout shift).
+pub(super) fn link_drop_overlay(
+    tab_node_id: &str,
+    hint: &super::link::DropHint,
+    rounded_md: bool,
+) -> AnyElement {
+    let (_, label) = drop_hint_label(hint);
+    let tab_id = tab_node_id.to_owned();
+    div()
+        .debug_selector(move || format!("SIDEBAR_LINK_DROP {tab_id}"))
+        .absolute()
+        .inset_0()
+        .rounded(if rounded_md {
+            rems(6. / 16.)
+        } else {
+            rems(4. / 16.)
+        })
+        .border_1()
+        .border_color(theme::accent())
+        .bg(theme::with_alpha(theme::accent(), 0.06))
+        .flex()
+        .items_center()
+        .justify_end()
+        .pl(rems(6. / 16.))
+        .pr(rems(6. / 16.))
+        .child(drop_hint_pill(hint).debug_selector(move || format!("SIDEBAR_DROP_PILL {label}")))
+        .into_any_element()
 }
 
 /// A reorder line as an element of its own, with its link hint centred on it.
@@ -92,22 +154,16 @@ pub(super) fn drop_line(hint: Option<&super::link::DropHint>, below: bool) -> Ve
         .bg(theme::accent());
     let line = if below { line.bottom_0() } else { line.top_0() };
     let pill = hint.map(|hint| {
-        let pill = match hint {
-            super::link::DropHint::Link(chat) => drop_pill(
-                "link.svg",
-                crate::i18n::tf("format.link_to_chat_named", &[("chat", chat.clone())]),
-            ),
-            super::link::DropHint::Unlink(chat) => drop_pill(
-                "link-2-off.svg",
-                crate::i18n::tf("format.unlink_from_chat", &[("chat", chat.clone())]),
-            ),
-        }
-        .absolute()
-        .right(rems(6. / 16.));
+        let (_, label) = drop_hint_label(hint);
+        let pill = drop_hint_pill(hint)
+            .debug_selector(move || format!("SIDEBAR_DROP_PILL {label}"))
+            .max_w(rems(200. / 16.))
+            .absolute()
+            .right(rems(6. / 16.));
         let pill = if below {
-            pill.bottom(rems(-7. / 16.))
+            pill.bottom(rems(-8. / 16.))
         } else {
-            pill.top(rems(-7. / 16.))
+            pill.top(rems(-8. / 16.))
         };
         // Above the hover-preview sidebar (1) that may hold this row, below menus (8).
         gpui::deferred(pill).with_priority(2).into_any_element()
@@ -339,7 +395,11 @@ impl Sidebar {
     }
 
     /// A tab's agent chats by session, each with its title.
-    fn tab_link_chats(&self, members: &[SessionDisplay], cx: &App) -> Vec<(String, String)> {
+    pub(super) fn tab_link_chats(
+        &self,
+        members: &[SessionDisplay],
+        cx: &App,
+    ) -> Vec<(String, String)> {
         members
             .iter()
             .filter(|member| super::link::is_agent_chat(member))
@@ -679,8 +739,13 @@ impl Sidebar {
             node.id
         )))
         .child(header);
+        let container_marker = format!("container:{}", node.id);
+        let before_marker = format!("project:{}:false", node.id);
+        let after_marker = format!("project:{}:true", node.id);
         if !editing {
             let drag = SidebarNodeDrag::new(drag_node_id, drag_label, None);
+            let clear_before = before_marker.clone();
+            let clear_after = after_marker.clone();
             header_wrap = header_wrap
                 .child(drag.measure())
                 .on_drag(drag, move |drag: &SidebarNodeDrag, _, _, cx| {
@@ -692,6 +757,13 @@ impl Sidebar {
                 .on_drag_move::<SidebarNodeDrag>(cx.listener(
                     move |this, event: &DragMoveEvent<SidebarNodeDrag>, _, cx| {
                         if !event.bounds.contains(&event.event.position) {
+                            if matches!(
+                                this.drop_marker.as_deref(),
+                                Some(marker) if marker == clear_before || marker == clear_after
+                            ) {
+                                let dragged = event.drag(cx).node_id.clone();
+                                this.clear_drop_target(&dragged, cx);
+                            }
                             return;
                         }
                         let dragged = event.drag(cx).node_id.clone();
@@ -727,9 +799,6 @@ impl Sidebar {
                     this.commit_sidebar_drop(&drag.node_id, window, cx);
                 }));
         }
-        let container_marker = format!("container:{}", node.id);
-        let before_marker = format!("project:{}:false", node.id);
-        let after_marker = format!("project:{}:true", node.id);
         if self.drop_marker.as_deref() == Some(container_marker.as_str()) {
             header_wrap = header_wrap.child(
                 div()
@@ -923,10 +992,13 @@ impl Sidebar {
             .h(rems(6. / 16.))
             .on_drag_move::<SidebarNodeDrag>(cx.listener(
                 move |this, event: &DragMoveEvent<SidebarNodeDrag>, _, cx| {
+                    let dragged = event.drag(cx).node_id.clone();
                     if !event.bounds.contains(&event.event.position) {
+                        if this.drop_marker.as_deref() == Some(drop_marker.as_str()) {
+                            this.clear_drop_target(&dragged, cx);
+                        }
                         return;
                     }
-                    let dragged = event.drag(cx).node_id.clone();
                     this.update_row_drop_target(
                         &dragged,
                         kind,
@@ -979,20 +1051,26 @@ impl Sidebar {
         let marker_prefix = marker_prefix(kind);
         let marker_before = format!("{marker_prefix}:{}:false", node.id);
         let marker_after = format!("{marker_prefix}:{}:true", node.id);
+        let link_marker = format!("link:{}", node.id);
         let active_before = self.drop_marker.as_deref() == Some(marker_before.as_str());
         let active_after =
             !after_group && self.drop_marker.as_deref() == Some(marker_after.as_str());
-        let link_active = self.drop_marker.as_deref() == Some(format!("link:{}", node.id).as_str());
+        let link_active = self.drop_marker.as_deref() == Some(link_marker.as_str());
+        let clear_before = marker_before.clone();
+        let clear_after = marker_after.clone();
+        let clear_link = link_marker.clone();
         let link_label = match link_chats.as_slice() {
             [(_, title)] => title.clone(),
             _ => label,
         };
         let dragged_here = node.node_type == NodeType::Mission
             && self.dragged_id.as_deref() == Some(node.id.as_str());
+        let drag_selector_id = node.id.clone();
         let mut wrapper = crate::platform_ui::sidebar_row_wrapper(SharedString::from(format!(
             "sidebar-drag-{}",
             node.id
         )))
+        .debug_selector(move || format!("SIDEBAR_DRAG_ROW {drag_selector_id}"))
         .relative()
         .cursor_move()
         .when(dragged_here, |wrapper| wrapper.opacity(0.45))
@@ -1007,27 +1085,39 @@ impl Sidebar {
         .on_drag_move::<SidebarNodeDrag>(cx.listener(
             move |this, event: &DragMoveEvent<SidebarNodeDrag>, _, cx| {
                 if !event.bounds.contains(&event.event.position) {
+                    if matches!(
+                        this.drop_marker.as_deref(),
+                        Some(marker)
+                            if marker == clear_before
+                                || marker == clear_after
+                                || marker == clear_link
+                    ) {
+                        let dragged = event.drag(cx).node_id.clone();
+                        this.clear_drop_target(&dragged, cx);
+                    }
                     return;
                 }
                 let dragged = event.drag(cx).node_id.clone();
                 let mut after = event.event.position.y > event.bounds.center().y;
-                if !link_chats.is_empty()
-                    && this.can_link_drop(&dragged, &hovered_id, &link_chats, cx)
-                {
+                if !link_chats.is_empty() && this.is_mission_node(&dragged, cx) {
                     match super::link::chat_row_zone(
                         f32::from(event.event.position.y),
                         f32::from(event.bounds.top()),
                         f32::from(event.bounds.size.height),
                     ) {
                         super::link::ChatRowZone::Link => {
-                            this.set_link_drop(
-                                super::link::LinkDrop {
-                                    mission_node: dragged,
-                                    tab_node: hovered_id.clone(),
-                                    chats: link_chats.clone(),
-                                },
-                                cx,
-                            );
+                            if this.can_link_drop(&dragged, &hovered_id, &link_chats, cx) {
+                                this.set_link_drop(
+                                    super::link::LinkDrop {
+                                        mission_node: dragged,
+                                        tab_node: hovered_id.clone(),
+                                        chats: link_chats.clone(),
+                                    },
+                                    cx,
+                                );
+                            } else {
+                                this.clear_drop_target(&dragged, cx);
+                            }
                             return;
                         }
                         zone => after = zone == super::link::ChatRowZone::After,
@@ -1050,23 +1140,14 @@ impl Sidebar {
             this.commit_sidebar_drop(&drag.node_id, window, cx);
         }));
         if link_active {
-            wrapper = wrapper
-                .border_1()
-                .border_color(theme::accent())
-                .rounded_sm()
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .pr(rems(6. / 16.))
-                        .child(drop_pill(
-                            "link.svg",
-                            crate::i18n::tf("format.link_to_chat_named", &[("chat", link_label)]),
-                        )),
-                );
+            let hint = self
+                .link_drop
+                .as_ref()
+                .map(|drop| {
+                    self.link_drop_hint(&drop.mission_node, &drop.tab_node, link_label.clone(), cx)
+                })
+                .unwrap_or_else(|| super::link::DropHint::Link(link_label));
+            wrapper = wrapper.child(link_drop_overlay(&node.id, &hint, false));
         } else if active_before || active_after {
             wrapper = match &self.drop_hint {
                 Some(hint) => wrapper.children(drop_line(Some(hint), active_after)),

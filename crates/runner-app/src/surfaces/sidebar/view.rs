@@ -86,8 +86,13 @@ impl Sidebar {
     }
 
     pub(crate) fn render_sidebar_contents(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        if self.drop_marker.is_some()
-            && !indicator_visible(self.drop_marker.as_deref(), cx.has_active_drag())
+        let has_active_drag = cx.has_active_drag();
+        if (self.drop_marker.is_some()
+            && !indicator_visible(self.drop_marker.as_deref(), has_active_drag))
+            || (!has_active_drag
+                && (self.dragged_id.is_some()
+                    || self.link_drop.is_some()
+                    || self.active_drop.is_some()))
         {
             tracing::debug!(
                 target: "sidebar::drag",
@@ -102,17 +107,16 @@ impl Sidebar {
                 &mut self.drop_target,
                 &mut self.drop_marker,
             );
+            self.link_drop = None;
+            self.active_drop = None;
         }
         let session_view = self.active_session_view(cx);
         let is_projects = session_view.preset == PresetKind::Projects;
         let launcher_row = self.launcher_row_scope(cx);
-        let mut scroll = sidebar_scroll_container("sidebar-node-scroll", &self.scroll).when(
-            is_projects,
-            |scroll| {
-                scroll.on_drop(cx.listener(|this, drag: &SidebarNodeDrag, window, cx| {
-                    this.commit_sidebar_drop(&drag.node_id, window, cx);
-                }))
-            },
+        let mut scroll = sidebar_scroll_container("sidebar-node-scroll", &self.scroll).on_drop(
+            cx.listener(|this, drag: &SidebarNodeDrag, window, cx| {
+                this.commit_sidebar_drop(&drag.node_id, window, cx);
+            }),
         );
         if is_projects {
             let rows = self.projected_projects_rows(&session_view, cx);
@@ -494,6 +498,14 @@ impl Sidebar {
             );
         } else {
             let projection = self.resolved_active_projection(&session_view, cx);
+            let all_sources = projection
+                .pinned
+                .iter()
+                .chain(projection.rows.iter())
+                .map(|row| row.source.clone())
+                .collect::<Vec<_>>();
+            let groups = super::link::LinkGroups::of(&all_sources);
+            self.drop_hint = self.drop_hint(&all_sources, &groups, cx);
             scroll = scroll.child(self.render_active_groups(projection, cx));
         }
         sidebar_contents(

@@ -275,6 +275,8 @@ pub(crate) struct Sidebar {
     drop_marker: Option<String>,
     /// A dragged mission over the middle of a chat's row links to it (#748).
     link_drop: Option<link::LinkDrop>,
+    /// An Active view section or empty-PINNED drop target (#1588).
+    active_drop: Option<active::ActiveDrop>,
     /// How the current reorder drop would change the dragged mission's link.
     drop_hint: Option<link::DropHint>,
     link_picker: Option<Entity<link_picker::LinkPicker>>,
