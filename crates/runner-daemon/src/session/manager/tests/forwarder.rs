@@ -71,7 +71,6 @@ fn forward_queued_output(items: Vec<RuntimeOutput>) -> Vec<ForwardedEvent> {
     fake.close_spawn(0);
     let capture = Arc::new(ForwarderCapture::default());
     capture.subscribe(&mgr, &rt_session.session_id);
-    let app_data = tempfile::tempdir().unwrap();
     mgr.start_forwarder_thread(
         rt_session.session_id.clone(),
         String::new(),
@@ -84,7 +83,6 @@ fn forward_queued_output(items: Vec<RuntimeOutput>) -> Vec<ForwardedEvent> {
         None,
         false,
         None,
-        app_data.path().to_path_buf(),
     )
     .join()
     .unwrap();
@@ -130,7 +128,6 @@ fn codex_session_starts_rekey_current_running_row_for_direct_and_mission() {
             }
             fake.close_spawn(0);
             let events = capture();
-            let app_data = tempfile::tempdir().unwrap();
             mgr.start_forwarder_thread(
                 id.clone(),
                 started_at.clone(),
@@ -143,7 +140,6 @@ fn codex_session_starts_rekey_current_running_row_for_direct_and_mission() {
                 None,
                 false,
                 None,
-                app_data.path().to_path_buf(),
             )
             .join()
             .unwrap();
@@ -216,7 +212,6 @@ fn codex_session_starts_cannot_rekey_older_or_stopped_rows() {
             .unwrap();
         fake.close_spawn(0);
         let events = capture();
-        let app_data = tempfile::tempdir().unwrap();
         mgr.start_forwarder_thread(
             id.clone(),
             started_at,
@@ -229,7 +224,6 @@ fn codex_session_starts_cannot_rekey_older_or_stopped_rows() {
             None,
             false,
             None,
-            app_data.path().to_path_buf(),
         )
         .join()
         .unwrap();
@@ -283,7 +277,6 @@ fn forwarder_delivers_a_cursor_burst_without_waiting_for_eof() {
     fake.push_output(0, restore);
     let capture = Arc::new(ForwarderCapture::default());
     capture.subscribe(&mgr, &rt_session.session_id);
-    let app_data = tempfile::tempdir().unwrap();
     let forwarder = mgr.start_forwarder_thread(
         rt_session.session_id.clone(),
         String::new(),
@@ -296,7 +289,6 @@ fn forwarder_delivers_a_cursor_burst_without_waiting_for_eof() {
         None,
         false,
         None,
-        app_data.path().to_path_buf(),
     );
     let deadline = Instant::now() + Duration::from_secs(2);
     while {
@@ -475,7 +467,6 @@ fn early_resume_exit_clears_the_key_only_for_a_confirmed_missing_conversation() 
             .unwrap();
         fake.close_spawn(0);
         let events = capture();
-        let app_data = tempfile::tempdir().unwrap();
         let mut codex = role("codex", &[]);
         codex.runtime = "codex".into();
         mgr.start_forwarder_thread(
@@ -490,7 +481,6 @@ fn early_resume_exit_clears_the_key_only_for_a_confirmed_missing_conversation() 
             Some(Box::new(move || conversation)),
             false,
             None,
-            app_data.path().to_path_buf(),
         )
         .join()
         .unwrap();
@@ -549,7 +539,6 @@ fn only_an_early_failed_codex_config_exit_gets_startup_recovery() {
         fake.close_spawn(0);
         let mut role = role(runtime, &[]);
         role.runtime = runtime.into();
-        let data = tempfile::tempdir().unwrap();
         manager
             .start_forwarder_thread(
                 row.id.clone(),
@@ -563,7 +552,6 @@ fn only_an_early_failed_codex_config_exit_gets_startup_recovery() {
                 None,
                 false,
                 None,
-                data.path().into(),
             )
             .join()
             .unwrap();

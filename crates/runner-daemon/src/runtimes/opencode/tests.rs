@@ -669,3 +669,251 @@ cleanup();const total=attempts.length;tick();assert.equal(attempts.length,total)
         .unwrap();
     assert!(output.status.success(), "{output:?}");
 }
+
+#[test]
+fn opencode_instructions_merge_preserves_config_deduplicates_and_handles_windows_case_folding() {
+    let root = tempfile::tempdir().unwrap();
+    let prompt_a = "/tmp/session-prompts/s1-g1.md";
+    let env = BTreeMap::from([(
+        "OpenCode_Config_Content".into(),
+        r#"{"update":"custom","instructions":["/existing.md","/tmp/session-prompts/s1-g1.md"],"theme":"catppuccin","permissions":[{"action":"edit","effect":"deny","resource":"*"}]}"#.into(),
+    )]);
+    let mut ctx = LaunchContext {
+        default_model: None,
+        env: &env,
+        cwd: None,
+        role_args: &[],
+        app_data_dir: root.path(),
+        session_id: "runner-session",
+        resuming: false,
+        mission: false,
+        model: Some("deepseek/deepseek-flash"),
+        effort: Some("high"),
+        codex_speed: None,
+        codex_tui_workspace: false,
+        system_prompt: Some(prompt_a),
+        first_turn: None,
+    };
+
+    // Windows ASCII case-folding finds `OpenCode_Config_Content`, preserves keys, deduplicates path.
+    let fresh_win = OpenCode.launch_context_env_with_case(&ctx, true);
+    let doc = config::parse(&fresh_win["OPENCODE_CONFIG_CONTENT"]).unwrap();
+    assert_eq!(doc["update"], "disable");
+    assert_eq!(doc["theme"], "catppuccin");
+    assert_eq!(doc["model"], "deepseek/deepseek-flash");
+    assert_eq!(doc["permissions"][0]["effect"], "deny");
+    assert_eq!(doc["plugins"][0]["options"]["model"]["variant"], "high");
+    assert_eq!(doc["instructions"], json!(["/existing.md", prompt_a]));
+
+    // A new generation path appends after existing instructions on both fresh and resume.
+    let prompt_b = "/tmp/session-prompts/s1-g2.md";
+    ctx.system_prompt = Some(prompt_b);
+    ctx.resuming = true;
+    let resume_win = OpenCode.launch_context_env_with_case(&ctx, true);
+    let doc = config::parse(&resume_win["OPENCODE_CONFIG_CONTENT"]).unwrap();
+    assert_eq!(doc["update"], "disable");
+    assert_eq!(doc["theme"], "catppuccin");
+    assert!(doc.get("model").is_none());
+    assert_eq!(
+        doc["instructions"],
+        json!(["/existing.md", prompt_a, prompt_b])
+    );
+
+    // Case-folded role-over-shell precedence and apply_launch_env_map replace prior mixed-case key
+    // without touching non-OpenCode mixed-case keys like HTTPS_PROXY / https_proxy.
+    let shell_vars = BTreeMap::from([
+        (
+            "opencode_config_content".into(),
+            r#"{"instructions":["/from-shell.md"],"shellKey":1}"#.into(),
+        ),
+        ("https_proxy".into(), "http://shell-proxy".into()),
+    ]);
+    let role_env = HashMap::from([
+        (
+            "OpenCode_Config_Content".into(),
+            r#"{"instructions":["/from-role.md"],"roleKey":2}"#.into(),
+        ),
+        ("HTTPS_PROXY".into(), "http://role-proxy".into()),
+    ]);
+    let mut merged = crate::session::manager::spawn_spec::agent_env_with_case(
+        shell_vars,
+        &role_env,
+        BTreeMap::new(),
+        "opencode",
+        true,
+    );
+    assert_eq!(
+        merged
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case("OPENCODE_CONFIG_CONTENT"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        merged["OpenCode_Config_Content"],
+        r#"{"instructions":["/from-role.md"],"roleKey":2}"#
+    );
+    assert_eq!(merged["HTTPS_PROXY"], "http://role-proxy");
+    assert_eq!(merged["https_proxy"], "http://shell-proxy");
+
+    let launch_env = OpenCode.launch_context_env_with_case(
+        &LaunchContext {
+            env: &merged,
+            system_prompt: Some(prompt_b),
+            resuming: false,
+            model: None,
+            effort: None,
+            ..ctx
+        },
+        true,
+    );
+    crate::session::manager::spawn_spec::apply_launch_env_map(&mut merged, launch_env, true);
+    assert!(!merged.contains_key("OpenCode_Config_Content"));
+    assert_eq!(
+        merged
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case("OPENCODE_CONFIG_CONTENT"))
+            .count(),
+        1
+    );
+    let final_doc = config::parse(&merged["OPENCODE_CONFIG_CONTENT"]).unwrap();
+    assert_eq!(final_doc["roleKey"], 2);
+    assert!(final_doc.get("shellKey").is_none());
+    assert_eq!(
+        final_doc["instructions"],
+        json!(["/from-role.md", prompt_b])
+    );
+
+    // Malformed JSON, non-object JSON, and non-array `instructions` are detected as conflicts
+    // and left intact by launch_context_env.
+    for raw in [
+        "{not valid json",
+        "[1, 2, 3]",
+        r#""string""#,
+        r#"{"instructions":"/single-string.md"}"#,
+        r#"{"instructions":42}"#,
+    ] {
+        let bad_env = BTreeMap::from([("opencode_config_content".into(), raw.to_string())]);
+        assert!(
+            config::config_content_conflict_with_case(&bad_env, true).is_some(),
+            "expected conflict for {raw}"
+        );
+        let out = OpenCode.launch_context_env_with_case(
+            &LaunchContext {
+                env: &bad_env,
+                system_prompt: Some(prompt_b),
+                resuming: false,
+                model: Some("deepseek/deepseek-flash"),
+                effort: Some("high"),
+                ..ctx
+            },
+            true,
+        );
+        assert!(
+            out.is_empty(),
+            "malformed/non-array OPENCODE_CONFIG_CONTENT must be left untouched: {raw} -> {out:?}"
+        );
+    }
+
+    // Mixed-case XDG/DB keys must NOT suppress canonical process-env insertion (only
+    // OPENCODE_CONFIG_CONTENT uses case-folded lookup in effective_env_with_case).
+    let mixed_only = BTreeMap::from([
+        ("xdg_data_home".into(), "/wrong-case".into()),
+        ("opencode_db".into(), "/wrong.db".into()),
+        ("opencode_config_content".into(), r#"{"a":1}"#.into()),
+    ]);
+    let effective = crate::golden::with_config_env(
+        BTreeMap::from([
+            ("XDG_DATA_HOME", std::ffi::OsString::from("/real-xdg")),
+            ("OPENCODE_DB", std::ffi::OsString::from("/real.db")),
+            (
+                "OPENCODE_CONFIG_CONTENT",
+                std::ffi::OsString::from(r#"{"from":"process"}"#),
+            ),
+        ]),
+        || config::effective_env_with_case(&mixed_only, true),
+    );
+    assert_eq!(
+        effective.get("XDG_DATA_HOME").map(String::as_str),
+        Some("/real-xdg"),
+        "mixed-case xdg_data_home must not suppress canonical XDG_DATA_HOME"
+    );
+    assert_eq!(
+        effective.get("OPENCODE_DB").map(String::as_str),
+        Some("/real.db"),
+        "mixed-case opencode_db must not suppress canonical OPENCODE_DB"
+    );
+    assert_eq!(
+        config::env_value(&effective, "OPENCODE_CONFIG_CONTENT", true),
+        Some(r#"{"a":1}"#),
+        "mixed-case opencode_config_content still overrides process OPENCODE_CONFIG_CONTENT"
+    );
+    assert!(!effective.contains_key("OPENCODE_CONFIG_CONTENT"));
+
+    // Multiple differently-cased OPENCODE_CONFIG_CONTENT keys inside one role.env resolve
+    // deterministically to the lexicographically last matching spelling (preserving prior
+    // Windows BTreeMap iteration precedence), while role always beats shell.
+    let shell_vars = BTreeMap::from([(
+        "opencode_config_content".into(),
+        r#"{"source":"shell"}"#.into(),
+    )]);
+    for _ in 0..20 {
+        let mut with_upper_and_lower = HashMap::new();
+        with_upper_and_lower.insert(
+            "opencode_config_content".into(),
+            r#"{"source":"lower"}"#.into(),
+        );
+        with_upper_and_lower.insert(
+            "OPENCODE_CONFIG_CONTENT".into(),
+            r#"{"source":"upper"}"#.into(),
+        );
+        let merged = crate::session::manager::spawn_spec::agent_env_with_case(
+            shell_vars.clone(),
+            &with_upper_and_lower,
+            BTreeMap::new(),
+            "opencode",
+            true,
+        );
+        assert_eq!(
+            merged.get("opencode_config_content").map(String::as_str),
+            Some(r#"{"source":"lower"}"#)
+        );
+        assert_eq!(
+            config::env_value(&merged, "OPENCODE_CONFIG_CONTENT", true),
+            Some(r#"{"source":"lower"}"#)
+        );
+        assert_eq!(
+            merged
+                .keys()
+                .filter(|k| k.eq_ignore_ascii_case("OPENCODE_CONFIG_CONTENT"))
+                .count(),
+            1
+        );
+
+        let mut upper_only_role = HashMap::new();
+        upper_only_role.insert(
+            "OPENCODE_CONFIG_CONTENT".into(),
+            r#"{"source":"role-upper"}"#.into(),
+        );
+        let merged_role_wins = crate::session::manager::spawn_spec::agent_env_with_case(
+            shell_vars.clone(),
+            &upper_only_role,
+            BTreeMap::new(),
+            "opencode",
+            true,
+        );
+        assert_eq!(
+            merged_role_wins
+                .get("OPENCODE_CONFIG_CONTENT")
+                .map(String::as_str),
+            Some(r#"{"source":"role-upper"}"#)
+        );
+        assert_eq!(
+            merged_role_wins
+                .keys()
+                .filter(|k| k.eq_ignore_ascii_case("OPENCODE_CONFIG_CONTENT"))
+                .count(),
+            1
+        );
+    }
+}

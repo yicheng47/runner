@@ -22,11 +22,12 @@ fn direct_chat_persona_lands_as_trailing_positional_argv_without_worker_preamble
     // isn't on PATH for direct chats; the preamble's verbs
     // would mislead the agent).
     let pool = pool_with_schema();
+    let app_data = tempfile::tempdir().unwrap();
     let role_id = ulid::Ulid::new().to_string();
     let mut role = role("/bin/sh", &["-c", "cat"]);
     role.id = role_id;
-    role.handle = "cc-argv".into();
-    role.runtime = "claude-code".into();
+    role.handle = "codex-argv".into();
+    role.runtime = "codex".into();
     role.system_prompt = Some("DIRECT_PERSONA".into());
     insert_role_row(&pool.get().unwrap(), &role);
 
@@ -48,7 +49,7 @@ fn direct_chat_persona_lands_as_trailing_positional_argv_without_worker_preamble
                 first_turn: Some(body.clone()),
                 ..Default::default()
             },
-            std::path::Path::new("/tmp"),
+            app_data.path(),
             Arc::clone(&pool),
             capture(),
         )
@@ -80,6 +81,49 @@ fn direct_chat_persona_lands_as_trailing_positional_argv_without_worker_preamble
     );
 
     mgr.kill(&spawned.id).unwrap();
+
+    // Native file-backed direct chats (Claude Code) deliver persona via
+    // `--append-system-prompt-file`, stay off-bus, and start quietly without arming a turn.
+    let mut claude_role = crate::session::manager::tests::role("/bin/sh", &["-c", "cat"]);
+    claude_role.id = ulid::Ulid::new().to_string();
+    claude_role.handle = "cc-native".into();
+    claude_role.runtime = "claude-code".into();
+    claude_role.system_prompt = Some("DIRECT_PERSONA".into());
+    insert_role_row(&pool.get().unwrap(), &claude_role);
+    let claude_spawned = mgr
+        .spawn_direct(
+            &claude_role,
+            DirectLaunch {
+                cwd: Some("/tmp".into()),
+                first_turn: Some(body),
+                ..Default::default()
+            },
+            app_data.path(),
+            Arc::clone(&pool),
+            capture(),
+        )
+        .unwrap();
+    let claude_spec = fake.last_spawn_spec().expect("claude spawn was called");
+    let prompt_pair = claude_spec
+        .args
+        .windows(2)
+        .find(|pair| pair[0] == "--append-system-prompt-file")
+        .expect("claude-code direct chat must pass --append-system-prompt-file");
+    let prompt_path = std::path::PathBuf::from(&prompt_pair[1]);
+    assert_eq!(
+        std::fs::read_to_string(&prompt_path).unwrap(),
+        "DIRECT_PERSONA"
+    );
+    assert!(!claude_spec
+        .args
+        .iter()
+        .any(|arg| arg.contains("DIRECT_PERSONA")));
+    assert!(
+        !mgr.take_completion_armed(std::slice::from_ref(&claude_spawned.id)),
+        "quiet native direct start must not arm an initial busy turn",
+    );
+    mgr.kill(&claude_spawned.id).unwrap();
+    assert!(!prompt_path.exists());
 }
 
 #[test]

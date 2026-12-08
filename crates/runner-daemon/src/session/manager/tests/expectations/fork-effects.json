@@ -63,7 +63,7 @@
         "PI_SKIP_VERSION_CHECK": "1",
         "RUNNER_HANDLE": "tester",
         "RUNNER_HOOK_EXECUTABLE": "<TMP>/bin/runner",
-        "RUNNER_HOOK_GENERATION": "<ID4>",
+        "RUNNER_HOOK_GENERATION": "<ID5>",
         "RUNNER_HOOK_SESSION": "<ID3>",
         "RUNNER_SESSION_CLI": "<TMP>/bin/runner",
         "RUNNER_SESSION_ID": "<ID3>",

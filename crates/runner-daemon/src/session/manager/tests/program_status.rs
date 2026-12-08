@@ -1378,7 +1378,7 @@ fn pi_retry_claude_no_osc_first_turn_failure_and_pi_untrusted_bridge_unavailable
                 &pi_role,
                 DirectLaunch {
                     cwd: Some(dir.path().to_str().unwrap().into()),
-                    first_turn: Some("first turn".into()),
+                    initial_prompt: Some("first turn".into()),
                     ..Default::default()
                 },
                 dir.path(),
@@ -1464,7 +1464,7 @@ fn pi_retry_claude_no_osc_first_turn_failure_and_pi_untrusted_bridge_unavailable
                 &cc_role,
                 DirectLaunch {
                     cwd: Some(dir.path().to_str().unwrap().into()),
-                    first_turn: Some("first turn".into()),
+                    initial_prompt: Some("first turn".into()),
                     ..Default::default()
                 },
                 dir.path(),
@@ -2467,7 +2467,7 @@ fn grok_and_opencode_osc7501_chats_and_missions_cover_waits_delivery_outcomes_ca
                 &agent_role,
                 DirectLaunch {
                     cwd: Some(dir.path().to_str().unwrap().into()),
-                    first_turn: Some("first turn".into()),
+                    initial_prompt: Some("first turn".into()),
                     ..Default::default()
                 },
                 dir.path(),
@@ -3488,7 +3488,7 @@ fn grok_unreadable_transcript_path_releases_no_osc_first_turn_while_holding_live
                 &agent_role,
                 DirectLaunch {
                     cwd: Some(dir.path().to_str().unwrap().into()),
-                    first_turn: Some("first turn".into()),
+                    initial_prompt: Some("first turn".into()),
                     ..Default::default()
                 },
                 dir.path(),

@@ -17,6 +17,7 @@ mod mission_lifecycle;
 mod mission_roles;
 #[cfg(unix)]
 mod mission_roster;
+mod native_prompt_delivery;
 mod opencode;
 mod permissions;
 mod pi;
@@ -757,6 +758,7 @@ fn install_test_session_handle(manager: &SessionManager, session_id: &str) {
         rollout_capture: None,
         forwarder: None,
         input: Default::default(),
+        system_prompt_path: None,
         stop: Arc::new(AtomicBool::new(false)),
     });
 }

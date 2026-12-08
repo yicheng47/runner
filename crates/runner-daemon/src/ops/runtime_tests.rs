@@ -1327,3 +1327,190 @@ fn failed_claude_auth_status_probe_caches_error_without_looping_until_explicit_r
     }
     assert!(!emitted.contains(&"claude_accounts/changed"));
 }
+
+#[test]
+fn command_preview_shows_native_role_instruction_placeholders_and_writes_no_files() {
+    use runner_core::protocol::runtime::RuntimeCommandNote;
+
+    let app_data = tempfile::tempdir().unwrap();
+    let state = crate::test_support::test_core_in(app_data.path().to_path_buf());
+    // Seed a secret value in shell env to prove OpenCode's preview row stays redacted.
+    state.runtime_shell_env.write().unwrap().vars.insert(
+        "OPENCODE_CONFIG_CONTENT".into(),
+        r#"{"apiKey":"SUPER_SECRET_TOKEN","instructions":["/private/secret.md"]}"#.into(),
+    );
+
+    for mission in [false, true] {
+        let expected_turn_text = if mission {
+            "<mission goal or kickoff>"
+        } else {
+            "<first message>"
+        };
+        let expected_turn_note = if mission {
+            RuntimeCommandNote::FirstTurn
+        } else {
+            RuntimeCommandNote::FromChat
+        };
+
+        // Claude Code: `--append-system-prompt-file <role instruction file>` grouped with FromRole.
+        let claude = runtime_command_preview(&state, Runtime::ClaudeCode, mission).unwrap();
+        let claude_role_line = claude
+            .lines
+            .iter()
+            .find(|line| {
+                line.command.trim() == "--append-system-prompt-file <role instruction file>"
+            })
+            .unwrap_or_else(|| panic!("missing Claude role file line: {:?}", claude.lines));
+        assert_eq!(claude_role_line.note, RuntimeCommandNote::FromRole);
+        let claude_turn = claude
+            .lines
+            .iter()
+            .find(|line| line.command.trim() == expected_turn_text)
+            .unwrap_or_else(|| panic!("missing Claude turn line: {:?}", claude.lines));
+        assert_eq!(claude_turn.note, expected_turn_note);
+
+        // pi: `--append-system-prompt <role instruction file>` grouped with FromRole.
+        let pi = runtime_command_preview(&state, Runtime::Pi, mission).unwrap();
+        let pi_role_line = pi
+            .lines
+            .iter()
+            .find(|line| line.command.trim() == "--append-system-prompt <role instruction file>")
+            .unwrap_or_else(|| panic!("missing pi role file line: {:?}", pi.lines));
+        assert_eq!(pi_role_line.note, RuntimeCommandNote::FromRole);
+        let pi_turn = pi
+            .lines
+            .iter()
+            .find(|line| line.command.trim() == format!("-- {expected_turn_text}"))
+            .unwrap_or_else(|| panic!("missing pi turn line: {:?}", pi.lines));
+        assert_eq!(pi_turn.note, expected_turn_note);
+
+        // OpenCode: prepended redacted OPENCODE_CONFIG_CONTENT row with FromRole, zero secret leaks.
+        let opencode = runtime_command_preview(&state, Runtime::OpenCode, mission).unwrap();
+        assert_eq!(
+            opencode.lines[0].command,
+            r#"OPENCODE_CONFIG_CONTENT={"update":"disable","instructions":["<role instruction file>"],…}"#
+        );
+        assert_eq!(opencode.lines[0].note, RuntimeCommandNote::FromRole);
+        let opencode_turn = opencode
+            .lines
+            .iter()
+            .find(|line| line.command.trim() == format!("--prompt {expected_turn_text}"))
+            .unwrap_or_else(|| panic!("missing opencode turn line: {:?}", opencode.lines));
+        assert_eq!(opencode_turn.note, expected_turn_note);
+        for line in &opencode.lines {
+            assert!(!line.command.contains("SUPER_SECRET_TOKEN"));
+            assert!(!line.command.contains("/private/secret.md"));
+        }
+
+        // Fallback runtime (Codex): no `<role instruction file>` placeholder.
+        let codex = runtime_command_preview(&state, Runtime::Codex, mission).unwrap();
+        assert!(!codex
+            .lines
+            .iter()
+            .any(|line| line.command.contains("<role instruction file>")));
+        let expected_codex_turn = if mission {
+            "<role prompt, crew notes and mission goal>"
+        } else {
+            "<first message>"
+        };
+        assert!(codex
+            .lines
+            .iter()
+            .any(|line| line.command.trim() == expected_codex_turn
+                && line.note == expected_turn_note));
+    }
+
+    // Command Preview must never create any files under `session-prompts/`.
+    let prompt_dir = state.app_data_dir.join("session-prompts");
+    let created = std::fs::read_dir(&prompt_dir)
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(created, 0, "command preview must not write prompt files");
+}
+
+#[test]
+fn command_preview_reflects_saved_prompt_conflicts_and_malformed_opencode_env() {
+    use runner_core::protocol::runtime::RuntimeCommandNote;
+
+    let app_data = tempfile::tempdir().unwrap();
+    let state = crate::test_support::test_core_in(app_data.path().to_path_buf());
+
+    // 1. Saved Claude Code `--agent custom` switches preview to Turn-1 fallback.
+    crate::db::set_runtime_custom_flags(&state.db, Runtime::ClaudeCode, "--agent custom").unwrap();
+    for mission in [false, true] {
+        let claude = runtime_command_preview(&state, Runtime::ClaudeCode, mission).unwrap();
+        assert!(
+            !claude
+                .lines
+                .iter()
+                .any(|line| line.command.contains("--append-system-prompt-file")
+                    || line.command.contains("<role instruction file>")),
+            "conflicting Claude custom flags must omit native file line: {:?}",
+            claude.lines
+        );
+        assert!(claude
+            .lines
+            .iter()
+            .any(|line| line.command.trim() == "--agent custom"
+                && line.note == RuntimeCommandNote::CustomFlags));
+        let expected_turn = if mission {
+            "<role prompt, crew notes and mission goal>"
+        } else {
+            "<first message>"
+        };
+        assert!(
+            claude
+                .lines
+                .iter()
+                .any(|line| line.command.trim() == expected_turn),
+            "mission={mission}: {:?}",
+            claude.lines
+        );
+    }
+
+    // 2. Saved pi `--system-prompt custom` switches preview to Turn-1 fallback.
+    crate::db::set_runtime_custom_flags(&state.db, Runtime::Pi, "--system-prompt custom").unwrap();
+    let pi_mission = runtime_command_preview(&state, Runtime::Pi, true).unwrap();
+    assert!(!pi_mission
+        .lines
+        .iter()
+        .any(|line| line.command.contains("--append-system-prompt")
+            || line.command.contains("<role instruction file>")));
+    assert!(pi_mission
+        .lines
+        .iter()
+        .any(|line| line.command.trim() == "-- <role prompt, crew notes and mission goal>"));
+
+    // 3. Malformed or non-array OpenCode config omits the prepended native env row,
+    //    falls back to full mission prompt placeholder, and leaks no raw env content.
+    for raw in [
+        "{broken-SECRET_VALUE",
+        r#"{"instructions":"not-an-array","apiKey":"SECRET_VALUE"}"#,
+    ] {
+        state
+            .runtime_shell_env
+            .write()
+            .unwrap()
+            .vars
+            .insert("OPENCODE_CONFIG_CONTENT".into(), raw.into());
+        for mission in [false, true] {
+            let oc = runtime_command_preview(&state, Runtime::OpenCode, mission).unwrap();
+            assert!(
+                !oc.lines
+                    .iter()
+                    .any(|line| line.command.contains("OPENCODE_CONFIG_CONTENT")),
+                "malformed OpenCode env must omit native env preview row ({raw}): {:?}",
+                oc.lines
+            );
+            for line in &oc.lines {
+                assert!(!line.command.contains("SECRET_VALUE"));
+                assert!(!line.command.contains("not-an-array"));
+            }
+            if mission {
+                assert!(oc.lines.iter().any(|line| {
+                    line.command.trim() == "--prompt <role prompt, crew notes and mission goal>"
+                }));
+            }
+        }
+    }
+}

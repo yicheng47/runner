@@ -132,6 +132,16 @@ struct SessionHandle {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// This process's PTY input; dropping the handle drops whatever it has not written.
     input: input_writer::InputQueue,
+    /// Generation-scoped native role instruction file owned by this live process.
+    system_prompt_path: Option<PathBuf>,
+}
+
+impl Drop for SessionHandle {
+    fn drop(&mut self) {
+        if let Some(path) = self.system_prompt_path.take() {
+            crate::session::system_prompt::remove_file(&path);
+        }
+    }
 }
 
 #[cfg(all(windows, test))]
@@ -304,6 +314,7 @@ struct SessionState {
     pending_resize: Option<PendingResize>,
     resuming: bool,
     killed: bool,
+    killed_generation: Option<Arc<AtomicBool>>,
     last_exit_was_killed: bool,
 }
 
@@ -596,8 +607,8 @@ pub(super) struct UnstoppedLateHandle {
     pub(super) role_id: Option<String>,
     pub(super) runtime_session: RuntimeSession,
     pub(super) output: super::runtime::OutputStream,
-    pub(super) app_data_dir: PathBuf,
     pub(super) rollback_pool: Option<Arc<DbPool>>,
+    pub(super) system_prompt_path: Option<PathBuf>,
 }
 
 pub(super) struct RetainedLateHandleEntry {
@@ -745,6 +756,7 @@ pub struct PendingMissionSpawn {
     capture_prompt_marker: Option<String>,
     app_data_dir: PathBuf,
     pool: Arc<DbPool>,
+    system_prompt_file: Option<crate::session::system_prompt::PromptFile>,
 }
 
 impl SessionManager {

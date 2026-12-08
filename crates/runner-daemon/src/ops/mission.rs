@@ -797,34 +797,20 @@ pub async fn mission_start_impl_with_size(
         &out.mission.id,
     );
     let log_arc = crate::router::open_log_for_mission(&mission_dir)?;
-    let prompt_channels: Vec<_> = roster
-        .iter()
-        .map(|member| {
-            let adapter = crate::runtimes::for_key(
-                member
-                    .slot
-                    .runtime_override
-                    .as_deref()
-                    .unwrap_or(&member.role.runtime),
-            );
-            crate::router::prompt::member_prompt_channels(
-                adapter,
-                member,
-                &loaded.file,
-                &log_arc,
-                false,
-            )
-        })
-        .collect();
-
-    // Enforce the composed-body argv ceiling before spawning any PTY.
-    // Per-field persist caps don't compose to this bound (see
-    // `ensure_first_turn_fits`); on overflow, roll the half-open mission
-    // back to `aborted` and surface an actionable error rather than
-    // booting an agent with an empty first turn.
-    for (member, (_, first_turn)) in roster.iter().zip(&prompt_channels) {
-        if let Some(first_turn) = first_turn {
-            if let Err(e) = ensure_first_turn_fits(&member.slot.slot_handle, first_turn) {
+    let mission_goal = crate::router::LaunchInputs::latest_mission_goal_text(&log_arc);
+    let mut prompt_plans = Vec::with_capacity(roster.len());
+    // Resolve effective runtime, conflicts, and composed-body argv ceiling
+    // before registering any session or writing any prompt file.
+    for member in &roster {
+        match state.sessions.plan_fresh_member_prompt(
+            &state.db,
+            &member.role,
+            &member.slot,
+            loaded.file.crew_addendum.as_deref(),
+            Some(&mission_goal),
+        ) {
+            Ok(plan) => prompt_plans.push(plan),
+            Err(e) => {
                 if let Ok(conn) = state.db.get() {
                     let _ = repo::mission::abort(&conn, &out.mission.id, Utc::now());
                 }
@@ -844,17 +830,15 @@ pub async fn mission_start_impl_with_size(
     // so the Start-mission RPC returns in ~milliseconds instead of
     // ~1.5s × (claude_workers). See issue #171.
     //
-    for (idx, member) in roster.iter().enumerate() {
-        let (system_prompt, first_turn) = prompt_channels.get(idx).cloned().unwrap_or_default();
-        let register_res = state.sessions.register_mission_session(
+    for (member, prompt_plan) in roster.iter().zip(prompt_plans) {
+        let register_res = state.sessions.register_mission_session_with_plan(
             &out.mission,
             &member.role,
             &member.slot,
             &state.app_data_dir,
             events_log_path.clone(),
             state.db.clone(),
-            system_prompt,
-            first_turn,
+            prompt_plan,
             initial_size,
             size_source,
         );
@@ -867,33 +851,23 @@ pub async fn mission_start_impl_with_size(
                 pendings.push(pending);
             }
             Err(e) => {
-                // Rollback: DELETE the session rows registered so far
-                // (no PTYs spawned yet — register is row-insert-only),
-                // mark the mission aborted, surface the original
-                // error. Bus and router aren't mounted yet so no
-                // event-side cleanup.
+                // Rollback: dropping `pendings` removes any already-written
+                // generation prompt files; DELETE the registered session rows
+                // and mark the mission aborted.
+                drop(pendings);
                 if let Ok(mut conn) = state.db.get() {
                     let _ = abort_start(&mut conn, &out.mission.id);
-                }
-                for (_, session_id) in &spawned_pairs {
-                    crate::session::system_prompt::remove(&state.app_data_dir, session_id);
                 }
                 return Err(e);
             }
         }
     }
     if let Err(e) = mount_mission_router(state, &out.mission, Mount::Fresh(&spawned_pairs)) {
-        // Bus didn't attach — drop the pending PTY spawns, DELETE the
-        // session rows (no PTYs ever forked for them at this point),
-        // abort the mission. `pendings` going out of scope releases
-        // any held resources without ever firing
-        // `complete_mission_session_spawn`.
+        // Bus didn't attach — drop the pending PTY spawns (which also removes
+        // their generation prompt files), DELETE the session rows, and abort.
         drop(pendings);
         if let Ok(mut conn) = state.db.get() {
             let _ = abort_start(&mut conn, &out.mission.id);
-        }
-        for (_, session_id) in &spawned_pairs {
-            crate::session::system_prompt::remove(&state.app_data_dir, session_id);
         }
         return Err(e);
     }

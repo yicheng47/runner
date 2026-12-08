@@ -231,6 +231,7 @@ impl SessionManager {
                 .apply(SessionEvent::Attached, super::super::clock::state_now());
             state_guard.mission_status_sink = mission_status_sink;
             state_guard.killed = false;
+            state_guard.killed_generation = None;
 
             let requested_size = state_guard.last_requested_size;
             let requested_cell = state_guard.last_requested_cell_size;

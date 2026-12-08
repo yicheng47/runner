@@ -14,7 +14,9 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_rusqlite::{from_row, to_params_named};
 
-use crate::model::{CodexSpeed, LaunchDefinition, Session, SessionStatus, Timestamp};
+use crate::model::{
+    CodexSpeed, LaunchDefinition, PromptDelivery, Session, SessionStatus, Timestamp,
+};
 
 use super::{de_err, insert_sql, qualified_select_list, select_list, ser_err};
 
@@ -30,6 +32,10 @@ struct LaunchDefinitionRow {
     effort: Option<String>,
     runtime_options: serde_json::Value,
     system_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "PromptDelivery::is_legacy")]
+    prompt_delivery: PromptDelivery,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_member_instructions: Option<String>,
 }
 
 impl From<&LaunchDefinition> for LaunchDefinitionRow {
@@ -46,6 +52,8 @@ impl From<&LaunchDefinition> for LaunchDefinitionRow {
                 .map(|json| serde_json::from_str(&json).expect("runtime options serialize"))
                 .unwrap_or_else(|| serde_json::json!({})),
             system_prompt: definition.system_prompt.clone(),
+            prompt_delivery: definition.prompt_delivery,
+            native_member_instructions: definition.native_member_instructions.clone(),
         }
     }
 }
@@ -77,6 +85,8 @@ impl TryFrom<LaunchDefinitionRow> for LaunchDefinition {
             effort: row.effort,
             codex_speed,
             system_prompt: row.system_prompt,
+            prompt_delivery: row.prompt_delivery,
+            native_member_instructions: row.native_member_instructions,
         })
     }
 }
@@ -1361,6 +1371,8 @@ mod tests {
                 effort: Some("max".into()),
                 codex_speed: Some(CodexSpeed::Fast),
                 system_prompt: Some("Persona".into()),
+                prompt_delivery: PromptDelivery::Legacy,
+                native_member_instructions: None,
             }),
             last_cols: Some(132),
             last_rows: Some(41),
@@ -2157,6 +2169,8 @@ mod launch_definition_tests {
             effort: None,
             codex_speed: None,
             system_prompt: None,
+            prompt_delivery: PromptDelivery::Legacy,
+            native_member_instructions: None,
             claude_account: Some(runner_core::protocol::ClaudeSessionAccount {
                 account_id: Some("work".into()),
                 folder: work.clone(),
@@ -2239,6 +2253,8 @@ mod launch_definition_tests {
             effort: None,
             codex_speed: None,
             system_prompt: None,
+            prompt_delivery: PromptDelivery::Legacy,
+            native_member_instructions: None,
         };
         set_launch(&conn, &row.id, "codex", &definition).unwrap();
         let stored = get_row(&conn, &row.id).unwrap().unwrap();
@@ -2317,5 +2333,66 @@ mod launch_definition_tests {
             assert_eq!(row.pid, Some(i64::from(pid)));
             assert_eq!(row.agent_command.as_deref(), Some(executable));
         }
+    }
+
+    #[test]
+    fn launch_definition_prompt_delivery_and_snapshot_preserve_legacy_json_decoding() {
+        let pool = crate::db::open_in_memory().unwrap();
+        let conn = pool.get().unwrap();
+        let mut row = SessionRowDb::new_running("legacy-prompt".into());
+        row.agent_runtime = Some("claude-code".into());
+        insert(&conn, &row).unwrap();
+
+        // Pre-#1602 JSON omits `prompt_delivery` and `native_member_instructions`.
+        conn.execute(
+            "UPDATE sessions SET launch_definition_json = ?1 WHERE id = 'legacy-prompt'",
+            [r#"{"version":1,"command":"claude","args":["--debug"],"env":{},"model":null,"effort":null,"runtime_options":{},"system_prompt":"LEGACY_ROLE"}"#],
+        )
+        .unwrap();
+        let decoded = get_row(&conn, "legacy-prompt")
+            .unwrap()
+            .unwrap()
+            .launch_definition
+            .unwrap();
+        assert_eq!(decoded.prompt_delivery, PromptDelivery::Legacy);
+        assert_eq!(decoded.native_member_instructions, None);
+        assert_eq!(decoded.system_prompt.as_deref(), Some("LEGACY_ROLE"));
+
+        // Re-serializing Legacy omits the optional keys for backwards compatibility.
+        set_launch(&conn, "legacy-prompt", "claude-code", &decoded).unwrap();
+        let legacy_json: String = conn
+            .query_row(
+                "SELECT launch_definition_json FROM sessions WHERE id = 'legacy-prompt'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let legacy_val: serde_json::Value = serde_json::from_str(&legacy_json).unwrap();
+        assert!(legacy_val.get("prompt_delivery").is_none());
+        assert!(legacy_val.get("native_member_instructions").is_none());
+
+        // NativeFile + snapshotted member instructions round-trip losslessly.
+        let mut native = decoded.clone();
+        native.prompt_delivery = PromptDelivery::NativeFile;
+        native.native_member_instructions =
+            Some("PREAMBLE\n\n== Team conventions ==\nRULES".into());
+        set_launch(&conn, "legacy-prompt", "claude-code", &native).unwrap();
+        let round_trip = get_row(&conn, "legacy-prompt")
+            .unwrap()
+            .unwrap()
+            .launch_definition
+            .unwrap();
+        assert_eq!(round_trip, native);
+
+        // FirstTurn delivery also round-trips cleanly.
+        let mut fallback = decoded;
+        fallback.prompt_delivery = PromptDelivery::FirstTurn;
+        set_launch(&conn, "legacy-prompt", "claude-code", &fallback).unwrap();
+        let round_trip = get_row(&conn, "legacy-prompt")
+            .unwrap()
+            .unwrap()
+            .launch_definition
+            .unwrap();
+        assert_eq!(round_trip, fallback);
     }
 }

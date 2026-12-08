@@ -93,7 +93,7 @@
         "--thinking",
         "high",
         "--append-system-prompt",
-        "<TMP>/session-prompts/<ID3>.md"
+        "<TMP>/session-prompts/<ID3>-<ID4>.md"
       ],
       "env_keys": [
         "CODEX_HOME",

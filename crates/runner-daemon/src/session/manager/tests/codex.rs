@@ -1271,7 +1271,6 @@ fn codex_native_forwarder_publishes_without_a_mounted_client_for_chats_and_missi
                 None,
                 false,
                 sink,
-                root.path().to_path_buf(),
             )
             .join()
             .unwrap();
@@ -1953,7 +1952,6 @@ fn codex_mixed_ready_or_title_idle_with_blocked_installs_wait_before_heuristic_t
             })
             .unwrap_or_else(|_| panic!("{label}"));
         }
-        let root = tempfile::tempdir().unwrap();
         let forwarder = core.sessions.start_forwarder_thread(
             id.clone(),
             String::new(),
@@ -1966,7 +1964,6 @@ fn codex_mixed_ready_or_title_idle_with_blocked_installs_wait_before_heuristic_t
             None,
             false,
             None,
-            root.path().to_path_buf(),
         );
         fence_rx
             .recv_timeout(Duration::from_secs(5))

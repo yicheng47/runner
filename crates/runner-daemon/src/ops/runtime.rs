@@ -214,6 +214,15 @@ pub fn runtime_command_preview(
         .map_err(|_| Error::msg("runtime shell environment lock poisoned"))?
         .vars
         .clone();
+    let words = crate::runtimes::custom_flags::parse_lossy(&options.custom_flags);
+    let opencode_native_preview = runtime == Runtime::OpenCode
+        && crate::runtimes::custom_flags::detect_prompt_conflict(
+            Some(Runtime::OpenCode),
+            &words,
+            &[],
+            &env,
+        )
+        .is_none();
     let mut preview = state.sessions.command_preview(
         runtime,
         &command,
@@ -222,7 +231,6 @@ pub fn runtime_command_preview(
         &state.app_data_dir,
         env,
     );
-    let words = crate::runtimes::custom_flags::parse_lossy(&options.custom_flags);
     if !words.is_empty() {
         let listed = crate::runtime_status::versions::probe_help_flags(
             runtime,
@@ -249,6 +257,16 @@ pub fn runtime_command_preview(
                 },
             );
         }
+    }
+    if opencode_native_preview {
+        preview.lines.insert(
+            0,
+            runner_core::protocol::runtime::RuntimeCommandLine {
+                command: r#"OPENCODE_CONFIG_CONTENT={"update":"disable","instructions":["<role instruction file>"],…}"#.into(),
+                note: runner_core::protocol::runtime::RuntimeCommandNote::FromRole,
+                option: None,
+            },
+        );
     }
     Ok(preview)
 }

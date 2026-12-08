@@ -177,7 +177,6 @@ fn cursor_closed_conversation_clears_key_without_stopping_output_forwarder() {
             .unwrap();
     }
     fake.close_spawn(0);
-    let data = tempfile::tempdir().unwrap();
     let events = capture();
     mgr.start_forwarder_thread(
         row.id.clone(),
@@ -191,7 +190,6 @@ fn cursor_closed_conversation_clears_key_without_stopping_output_forwarder() {
         None,
         false,
         None,
-        data.path().to_path_buf(),
     )
     .join()
     .unwrap();

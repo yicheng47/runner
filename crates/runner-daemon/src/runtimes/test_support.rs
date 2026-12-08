@@ -34,9 +34,7 @@ pub(crate) fn infer_permission_mode(runtime: &str, args: &[String]) -> Permissio
     selected(runtime).permissions().infer(args)
 }
 pub(crate) fn system_prompt_args(runtime: &str, system_prompt: Option<&str>) -> Vec<String> {
-    selected(runtime)
-        .prompt_channels()
-        .system_prompt_args(system_prompt)
+    selected(runtime).system_prompt_args(system_prompt)
 }
 pub(crate) fn first_turn_argv(runtime: &str, body: Option<&str>) -> Vec<String> {
     selected(runtime).first_turn_argv(body)

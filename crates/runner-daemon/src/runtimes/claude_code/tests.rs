@@ -192,13 +192,15 @@ fn claude_canonical_windows_paths_use_ordinary_disk_and_unc_spellings() {
 }
 
 #[test]
-fn claude_code_returns_no_argv_for_system_prompt() {
-    // claude-code's --append-system-prompt is SDK-only; the
-    // interactive TUI ignores it. The argv path returns empty,
-    // and call sites fold the prompt into first-turn delivery
-    // instead.
-    let args = system_prompt_args(Runtime::ClaudeCode.key(), Some("be helpful"));
-    assert!(args.is_empty());
+fn claude_code_emits_append_system_prompt_file_for_system_prompt() {
+    assert_eq!(
+        system_prompt_args(Runtime::ClaudeCode.key(), Some("/tmp/role.md")),
+        vec![
+            "--append-system-prompt-file".to_string(),
+            "/tmp/role.md".to_string()
+        ]
+    );
+    assert!(system_prompt_args(Runtime::ClaudeCode.key(), None).is_empty());
 }
 
 #[test]
@@ -639,10 +641,9 @@ fn strip_permission_flags_drops_claude_code_permission_mode() {
 
 #[test]
 fn claude_code_trailing_args_unaffected_by_resume_flag_when_first_turn_absent() {
-    // claude-code's `system_prompt_args` is empty (the persona
-    // stub rides via stdin). With `first_turn = None`, the
-    // `plan_resuming` flag has no effect — the trailing args
-    // are just the model/effort pair.
+    // Both fresh and resuming Claude Code spawns carry `--append-system-prompt-file`
+    // when a prompt file path is supplied, so with `first_turn = None`, the
+    // `plan_resuming` flag leaves the trailing args identical.
     let fresh = trailing_runtime_args(
         Runtime::ClaudeCode.key(),
         &[],

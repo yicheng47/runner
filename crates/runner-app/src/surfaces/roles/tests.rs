@@ -462,6 +462,8 @@ fn chat_launch_definition(role: &Role) -> runner_daemon::model::LaunchDefinition
         effort: role.effort.clone(),
         codex_speed: role.codex_speed,
         system_prompt: role.system_prompt.clone(),
+        prompt_delivery: runner_daemon::model::PromptDelivery::Legacy,
+        native_member_instructions: None,
     }
 }
 

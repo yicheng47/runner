@@ -283,6 +283,169 @@ pub(crate) fn reserved_flags(runtime: Runtime) -> ReservedFlags {
     reserved
 }
 
+const CLAUDE_CONFLICTING_PROMPT_FLAGS: &[&str] = &[
+    "--append-system-prompt-file",
+    "--append-system-prompt",
+    "--system-prompt",
+    "--system-prompt-file",
+    "--system-prompt-snapshot",
+    "--agent",
+];
+
+const PI_CONFLICTING_PROMPT_FLAGS: &[&str] = &[
+    "--append-system-prompt",
+    "--system-prompt",
+    "--system-prompt-file",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PromptConflictSource {
+    CustomFlags,
+    RoleArgs,
+    OpenCodeConfigEnv,
+}
+
+impl PromptConflictSource {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::CustomFlags => "Settings → Agents → Custom flags",
+            Self::RoleArgs => "stored role args",
+            Self::OpenCodeConfigEnv => "OPENCODE_CONFIG_CONTENT",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PromptConflict {
+    pub(crate) option: String,
+    pub(crate) source: PromptConflictSource,
+    pub(crate) detail: Option<String>,
+}
+
+fn first_matching_flag(args: &[String], flags: &[&str]) -> Option<String> {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if arg.starts_with('-') {
+            let name = flag_name(arg);
+            if flags.contains(&name) {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn detect_prompt_conflict(
+    runtime: Option<Runtime>,
+    custom_flags: &[String],
+    role_args: &[String],
+    env: &BTreeMap<String, String>,
+) -> Option<PromptConflict> {
+    match runtime? {
+        Runtime::ClaudeCode => first_matching_flag(custom_flags, CLAUDE_CONFLICTING_PROMPT_FLAGS)
+            .map(|option| PromptConflict {
+                option,
+                source: PromptConflictSource::CustomFlags,
+                detail: None,
+            })
+            .or_else(|| {
+                first_matching_flag(role_args, CLAUDE_CONFLICTING_PROMPT_FLAGS).map(|option| {
+                    PromptConflict {
+                        option,
+                        source: PromptConflictSource::RoleArgs,
+                        detail: None,
+                    }
+                })
+            }),
+        Runtime::Pi => first_matching_flag(custom_flags, PI_CONFLICTING_PROMPT_FLAGS)
+            .map(|option| PromptConflict {
+                option,
+                source: PromptConflictSource::CustomFlags,
+                detail: None,
+            })
+            .or_else(|| {
+                first_matching_flag(role_args, PI_CONFLICTING_PROMPT_FLAGS).map(|option| {
+                    PromptConflict {
+                        option,
+                        source: PromptConflictSource::RoleArgs,
+                        detail: None,
+                    }
+                })
+            }),
+        Runtime::OpenCode => {
+            crate::runtimes::opencode::config::config_content_conflict(env).map(|detail| {
+                PromptConflict {
+                    option: "OPENCODE_CONFIG_CONTENT".into(),
+                    source: PromptConflictSource::OpenCodeConfigEnv,
+                    detail: Some(detail),
+                }
+            })
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static NATIVE_PROMPT_WARNINGS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_native_prompt_warnings() -> Vec<String> {
+    NATIVE_PROMPT_WARNINGS.with_borrow_mut(std::mem::take)
+}
+
+pub(crate) fn warn_prompt_fallback(runtime: &str, session_id: &str, conflict: &PromptConflict) {
+    let message = match conflict.source {
+        PromptConflictSource::OpenCodeConfigEnv => {
+            let detail = conflict.detail.as_deref().unwrap_or("is invalid");
+            format!(
+                "falling back to first-turn prompt delivery for {runtime} session {session_id}: {} {detail}; leaving environment variable intact",
+                conflict.option
+            )
+        }
+        PromptConflictSource::CustomFlags | PromptConflictSource::RoleArgs => format!(
+            "falling back to first-turn prompt delivery for {runtime} session {session_id}: conflicting flag `{}` in {}",
+            conflict.option,
+            conflict.source.label()
+        ),
+    };
+    log::warn!("{message}");
+    #[cfg(test)]
+    NATIVE_PROMPT_WARNINGS.with_borrow_mut(|warnings| warnings.push(message));
+}
+
+pub(crate) fn pinned_resume_conflict_error(
+    session_id: &str,
+    conflict: &PromptConflict,
+) -> crate::error::Error {
+    let message = match conflict.source {
+        PromptConflictSource::CustomFlags => format!(
+            "cannot resume session {session_id}: conflicting flag `{}` in {} blocks native role instructions. Remove `{}` in Settings → Agents → Launch → Custom flags and retry.",
+            conflict.option,
+            conflict.source.label(),
+            conflict.option
+        ),
+        PromptConflictSource::RoleArgs => format!(
+            "cannot resume session {session_id}: conflicting flag `{}` in {} blocks native role instructions. Remove `{}` from the role's arguments or start a fresh chat / restart the slot.",
+            conflict.option,
+            conflict.source.label(),
+            conflict.option
+        ),
+        PromptConflictSource::OpenCodeConfigEnv => {
+            let detail = conflict.detail.as_deref().unwrap_or("is invalid");
+            format!(
+                "cannot resume session {session_id}: {} ({detail}) blocks native role instructions. Fix or unset OPENCODE_CONFIG_CONTENT (use a JSON object whose `instructions`, if present, is an array) and retry.",
+                conflict.option
+            )
+        }
+    };
+    crate::error::Error::msg(message)
+}
+
 pub(crate) fn check_reserved_flags(
     runtime: Runtime,
     words: &[String],
@@ -1213,5 +1376,114 @@ mod tests {
         // Unreadable help (`None`) produces no warning.
         let (_, warning) = validate_save(Runtime::Codex, "--serch", || None).unwrap();
         assert_eq!(warning, None);
+    }
+
+    #[test]
+    fn native_prompt_flags_are_reserved_on_save_and_competing_flags_are_detected() {
+        for (runtime, raw, expected_flag) in [
+            (
+                Runtime::ClaudeCode,
+                "--append-system-prompt-file /tmp/a.md",
+                "--append-system-prompt-file",
+            ),
+            (
+                Runtime::ClaudeCode,
+                "--append-system-prompt-file=/tmp/a.md",
+                "--append-system-prompt-file",
+            ),
+            (
+                Runtime::Pi,
+                "--append-system-prompt /tmp/a.md",
+                "--append-system-prompt",
+            ),
+            (
+                Runtime::Pi,
+                "--append-system-prompt=/tmp/a.md",
+                "--append-system-prompt",
+            ),
+        ] {
+            let err = validate_save(runtime, raw, || None).unwrap_err();
+            assert_eq!(err.code, "reserved_flag", "{runtime} {raw}");
+            assert_eq!(err.message, format!("Runner already sets {expected_flag}."));
+        }
+
+        // Competing Claude Code flags across both sources and `=value` syntax.
+        for flag in [
+            "--append-system-prompt-file",
+            "--append-system-prompt",
+            "--system-prompt",
+            "--system-prompt-file",
+            "--system-prompt-snapshot",
+            "--agent",
+        ] {
+            let custom = vec![format!("{flag}=custom")];
+            let c1 =
+                detect_prompt_conflict(Some(Runtime::ClaudeCode), &custom, &[], &BTreeMap::new())
+                    .expect(flag);
+            assert_eq!(c1.option, flag);
+            assert_eq!(c1.source, PromptConflictSource::CustomFlags);
+
+            let role_args = vec![flag.into(), "val".into()];
+            let c2 = detect_prompt_conflict(
+                Some(Runtime::ClaudeCode),
+                &[],
+                &role_args,
+                &BTreeMap::new(),
+            )
+            .expect(flag);
+            assert_eq!(c2.option, flag);
+            assert_eq!(c2.source, PromptConflictSource::RoleArgs);
+        }
+
+        // Competing pi flags across both sources; `--` stops flag scanning.
+        for flag in [
+            "--append-system-prompt",
+            "--system-prompt",
+            "--system-prompt-file",
+        ] {
+            let c1 = detect_prompt_conflict(
+                Some(Runtime::Pi),
+                &[flag.into(), "x".into()],
+                &[],
+                &BTreeMap::new(),
+            )
+            .expect(flag);
+            assert_eq!(c1.option, flag);
+            assert_eq!(c1.source, PromptConflictSource::CustomFlags);
+
+            let c2 = detect_prompt_conflict(
+                Some(Runtime::Pi),
+                &[],
+                &[format!("{flag}=x")],
+                &BTreeMap::new(),
+            )
+            .expect(flag);
+            assert_eq!(c2.option, flag);
+            assert_eq!(c2.source, PromptConflictSource::RoleArgs);
+        }
+        assert_eq!(
+            detect_prompt_conflict(
+                Some(Runtime::Pi),
+                &["--".into(), "--system-prompt".into()],
+                &[],
+                &BTreeMap::new(),
+            ),
+            None
+        );
+
+        // OpenCode malformed JSON and non-array instructions report OpenCodeConfigEnv conflict;
+        // valid JSON object with array instructions reports None.
+        let bad = BTreeMap::from([("OPENCODE_CONFIG_CONTENT".into(), "{oops".into())]);
+        let c = detect_prompt_conflict(Some(Runtime::OpenCode), &[], &[], &bad).unwrap();
+        assert_eq!(c.source, PromptConflictSource::OpenCodeConfigEnv);
+        assert_eq!(c.option, "OPENCODE_CONFIG_CONTENT");
+        let good = BTreeMap::from([(
+            "OPENCODE_CONFIG_CONTENT".into(),
+            r#"{"instructions":["/a.md"]}"#.into(),
+        )]);
+        assert_eq!(
+            detect_prompt_conflict(Some(Runtime::OpenCode), &[], &[], &good),
+            None
+        );
     }
 }

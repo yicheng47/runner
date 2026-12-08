@@ -185,13 +185,46 @@ impl SessionManager {
             direct_env,
         );
 
-        if crate::db::runtime_launch_options(&pool)?
+        let launch_options = crate::db::runtime_launch_options(&pool)?
             .get(&role.runtime)
-            .is_some_and(|options| !options.remote_plugin_catalog)
-        {
+            .cloned()
+            .unwrap_or_default();
+        let custom_flags = crate::runtimes::custom_flags::parse_lossy(&launch_options.custom_flags);
+        if !launch_options.remote_plugin_catalog {
             spec.env
                 .insert(crate::runtimes::REMOTE_PLUGIN_ENV.into(), "false".into());
         }
+        let direct_system_prompt = match &plan {
+            router::runtime::ForkPlan::Direct(_) => {
+                let use_native = match fork_definition.prompt_delivery {
+                    crate::model::PromptDelivery::NativeFile => true,
+                    crate::model::PromptDelivery::Legacy => role.runtime == Runtime::Pi.key(),
+                    crate::model::PromptDelivery::FirstTurn => false,
+                };
+                let prompt = use_native
+                    .then(|| {
+                        router::prompt::compose_direct_first_turn(role.system_prompt.as_deref())
+                    })
+                    .flatten();
+                if fork_definition.prompt_delivery == crate::model::PromptDelivery::NativeFile
+                    && prompt.is_some()
+                {
+                    if let Some(conflict) = crate::runtimes::custom_flags::detect_prompt_conflict(
+                        Runtime::parse(&role.runtime),
+                        &custom_flags,
+                        &role.args,
+                        &spec.env,
+                    ) {
+                        return Err(crate::runtimes::custom_flags::pinned_resume_conflict_error(
+                            source_session_id,
+                            &conflict,
+                        ));
+                    }
+                }
+                prompt
+            }
+            router::runtime::ForkPlan::Headless { .. } => None,
+        };
         let assigned_key = match &plan {
             router::runtime::ForkPlan::Direct(plan) => plan.assigned_key.clone(),
             router::runtime::ForkPlan::Headless { .. } => None,
@@ -251,22 +284,14 @@ impl SessionManager {
 
         match plan {
             router::runtime::ForkPlan::Direct(plan) => {
-                let system_prompt = if crate::runtimes::for_key(&role.runtime)
-                    .prompt_channels()
-                    .system_prompt
-                {
-                    router::prompt::compose_direct_first_turn(role.system_prompt.as_deref())
-                } else {
-                    None
-                };
-                let system_prompt_path = match system_prompt
+                let prompt_file = match direct_system_prompt
                     .as_deref()
                     .map(|body| {
                         crate::session::system_prompt::write(app_data_dir, &session_id, body)
                     })
                     .transpose()
                 {
-                    Ok(path) => path,
+                    Ok(file) => file,
                     Err(error) => {
                         let _ = delete_failed_fork(&pool, &session_id);
                         events.updated(&SessionUpdatedEvent {
@@ -276,15 +301,18 @@ impl SessionManager {
                         return Err(error);
                     }
                 };
-                let _ = self.apply_runtime_args(
+                let _ = self.apply_runtime_args_with_options(
                     &mut spec,
                     &role,
                     &plan,
                     app_data_dir,
-                    system_prompt_path.as_deref(),
+                    prompt_file
+                        .as_ref()
+                        .and_then(crate::session::system_prompt::PromptFile::path),
                     None,
                     None,
                     Some(&pool),
+                    &launch_options,
                 );
                 if let Some(accounts) = adapter.accounts() {
                     if let Err(error) =
@@ -307,7 +335,6 @@ impl SessionManager {
                     None,
                     &spec.env,
                 ) {
-                    crate::session::system_prompt::remove(app_data_dir, &session_id);
                     let _ = delete_failed_fork(&pool, &session_id);
                     events.updated(&SessionUpdatedEvent {
                         session_id: session_id.clone(),
@@ -318,6 +345,12 @@ impl SessionManager {
                 let direct_spawn_started_at = Instant::now();
                 let spawning = self.shutdown.read().unwrap();
                 if *spawning {
+                    drop(spawning);
+                    let _ = delete_failed_fork(&pool, &session_id);
+                    events.updated(&SessionUpdatedEvent {
+                        session_id: session_id.clone(),
+                        mission_id: None,
+                    });
                     return Err(Error::msg("runnerd is stopping"));
                 }
                 let status_hooks_enabled = crate::runtimes::status_hooks_enabled(&spec.env);
@@ -338,7 +371,6 @@ impl SessionManager {
                                 role.command,
                             )));
                         }
-                        crate::session::system_prompt::remove(app_data_dir, &session_id);
                         events.updated(&SessionUpdatedEvent {
                             session_id: session_id.clone(),
                             mission_id: None,
@@ -354,7 +386,6 @@ impl SessionManager {
                         );
                     }
                     let _ = delete_failed_fork(&pool, &session_id);
-                    crate::session::system_prompt::remove(app_data_dir, &session_id);
                     events.updated(&SessionUpdatedEvent {
                         session_id: session_id.clone(),
                         mission_id: None,
@@ -397,6 +428,8 @@ impl SessionManager {
                         forwarder: None,
                         input: Default::default(),
                         stop: output.stop_flag(),
+                        system_prompt_path: prompt_file
+                            .and_then(crate::session::system_prompt::PromptFile::into_path),
                     },
                     None,
                     initial_size,
@@ -443,7 +476,6 @@ impl SessionManager {
                     resume_check,
                     source.role_id.is_some(),
                     None,
-                    app_data_dir.to_path_buf(),
                 );
                 self.install_forwarder(&session_id, forwarder);
                 if source.role_id.is_some() {

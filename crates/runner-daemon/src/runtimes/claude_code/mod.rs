@@ -376,6 +376,20 @@ impl RuntimeAdapter for ClaudeCode {
         }
         out
     }
+    fn prompt_channels(&self) -> PromptChannels {
+        PromptChannels {
+            system_prompt: true,
+            resend_persona_on_fresh: false,
+        }
+    }
+    fn system_prompt_args(&self, prompt: Option<&str>) -> Vec<String> {
+        match prompt {
+            Some(prompt) if !prompt.trim().is_empty() => {
+                strings(&["--append-system-prompt-file", prompt])
+            }
+            _ => Vec::new(),
+        }
+    }
     fn first_turn_argv(&self, body: Option<&str>) -> Vec<String> {
         positional_first_turn(body)
     }
@@ -445,6 +459,7 @@ impl RuntimeAdapter for ClaudeCode {
         let mut out = Vec::new();
         out.extend(self.model_effort_args(ctx.model, ctx.effort));
         out.extend(claude_launch_settings(ctx.role_args, ctx.app_data_dir));
+        out.extend(self.system_prompt_args(ctx.system_prompt));
         out.extend(self.first_turn_argv(if ctx.resuming { None } else { ctx.first_turn }));
         out
     }

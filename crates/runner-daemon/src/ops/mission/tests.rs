@@ -1135,12 +1135,19 @@ fn a_resumed_member_keeps_empty_mission_goal() {
         &out.mission.id,
     ))
     .unwrap();
-    let (system_prompt, first_turn) = crate::router::prompt::member_prompt_channels(
-        crate::runtimes::for_key(Runtime::ClaudeCode.key()),
-        &roster[0],
-        &roster::snapshot(Some(&crew), &roster),
-        &log,
-        false,
+    let goal = crate::router::LaunchInputs::latest_mission_goal_text(&log);
+    let snapshot = roster::snapshot(Some(&crew), &roster);
+    let (system_prompt, first_turn) = crate::runtimes::for_key(Runtime::ClaudeCode.key())
+        .prompt_channels()
+        .member(
+            roster[0].role.system_prompt.as_deref(),
+            snapshot.crew_addendum.as_deref(),
+            Some(&goal),
+            false,
+        );
+    assert_eq!(
+        first_turn.as_deref(),
+        Some(crate::router::prompt::NATIVE_EMPTY_GOAL_KICKOFF)
     );
     let prompt = format!(
         "{}{}",

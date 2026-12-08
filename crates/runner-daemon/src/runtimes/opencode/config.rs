@@ -1,7 +1,29 @@
 use super::*;
 use crate::error::{Error, Result};
 
+pub(super) fn env_value<'a>(
+    env: &'a BTreeMap<String, String>,
+    key: &str,
+    fold_case: bool,
+) -> Option<&'a str> {
+    if fold_case {
+        env.iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(key))
+            .max_by_key(|(name, _)| *name)
+            .map(|(_, value)| value.as_str())
+    } else {
+        env.get(key).map(String::as_str)
+    }
+}
+
 pub(super) fn effective_env(input: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    effective_env_with_case(input, cfg!(windows))
+}
+
+pub(super) fn effective_env_with_case(
+    input: &BTreeMap<String, String>,
+    fold_case: bool,
+) -> BTreeMap<String, String> {
     #[cfg(test)]
     use crate::golden::config_var_os as var_os;
     #[cfg(not(test))]
@@ -14,13 +36,47 @@ pub(super) fn effective_env(input: &BTreeMap<String, String>) -> BTreeMap<String
         "OPENCODE_CLI_CONFIG_CONTENT",
         "OPENCODE_DB",
     ] {
-        if !env.contains_key(key) {
+        // Only OPENCODE_CONFIG_CONTENT is read case-insensitively on Windows;
+        // other readers fetch canonical uppercase keys from the merged map.
+        let present = if key == "OPENCODE_CONFIG_CONTENT" {
+            env_value(&env, key, fold_case).is_some()
+        } else {
+            env.contains_key(key)
+        };
+        if !present {
             if let Some(value) = var_os(key).and_then(|v| v.into_string().ok()) {
                 env.insert(key.into(), value);
             }
         }
     }
     env
+}
+
+pub(crate) fn config_content_conflict(env: &BTreeMap<String, String>) -> Option<String> {
+    config_content_conflict_with_case(env, cfg!(windows))
+}
+
+pub(crate) fn config_content_conflict_with_case(
+    env: &BTreeMap<String, String>,
+    fold_case: bool,
+) -> Option<String> {
+    let inherited = effective_env_with_case(env, fold_case);
+    let raw = env_value(&inherited, "OPENCODE_CONFIG_CONTENT", fold_case)?;
+    match parse(raw) {
+        Err(_) => Some("is not valid JSON".into()),
+        Ok(value) => {
+            let Some(object) = value.as_object() else {
+                return Some("must be a JSON object".into());
+            };
+            if object
+                .get("instructions")
+                .is_some_and(|instructions| !instructions.is_array())
+            {
+                return Some("has a non-array `instructions` field".into());
+            }
+            None
+        }
+    }
 }
 
 pub(super) fn config_dir(env: &BTreeMap<String, String>, home: Option<&Path>) -> Option<PathBuf> {
@@ -61,7 +117,7 @@ pub(super) fn defaults(
             }
         }
     }
-    if let Some(raw) = env.get("OPENCODE_CONFIG_CONTENT") {
+    if let Some(raw) = env_value(&env, "OPENCODE_CONFIG_CONTENT", cfg!(windows)) {
         if let Ok(value) = parse(raw) {
             model = model_value(&value).or(model);
         }

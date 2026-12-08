@@ -43,12 +43,23 @@ fn opencode_direct_role_and_concurrent_runtime_chats_persist_exact_keys() {
     assert!(!spec.args.iter().any(|arg| arg == "--session"));
     assert!(!spec.args.iter().any(|arg| arg == "--auto"));
     assert!(!spec.env.contains_key("RUNNER_MISSION_ID"));
-    assert_eq!(spec.args.last().unwrap(), "中文 persona\nmission-free");
+    assert!(!spec.args.iter().any(|arg| arg == "--prompt"));
     let config: serde_json::Value =
         serde_json::from_str(&spec.env["OPENCODE_CONFIG_CONTENT"]).unwrap();
     assert_eq!(config["model"], "p/model");
     assert_eq!(config["permissions"][0]["effect"], "deny");
     assert_eq!(config["plugins"][0]["options"]["model"]["variant"], "high");
+    let instruction_path = std::path::PathBuf::from(
+        config["instructions"]
+            .as_array()
+            .and_then(|items| items.first())
+            .and_then(serde_json::Value::as_str)
+            .expect("opencode native direct role must append prompt file to instructions"),
+    );
+    assert_eq!(
+        std::fs::read_to_string(&instruction_path).unwrap(),
+        "中文 persona\nmission-free"
+    );
     let second = mgr
         .spawn_direct(
             &role,
@@ -94,6 +105,7 @@ fn opencode_direct_role_and_concurrent_runtime_chats_persist_exact_keys() {
     fake.close_spawn(1);
     wait_for_session_exit(&mgr, &pool, &first.id);
     wait_for_session_exit(&mgr, &pool, &second.id);
+    assert!(!instruction_path.exists());
     assert_eq!(key(&first.id).as_deref(), Some(native_keys[0]));
     assert_eq!(key(&second.id).as_deref(), Some(native_keys[1]));
     assert_ne!(key(&first.id), key(&second.id));

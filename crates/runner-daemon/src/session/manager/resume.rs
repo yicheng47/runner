@@ -572,47 +572,172 @@ impl SessionManager {
                 &ctx.mission_id,
             )
         });
-        let (system_prompt, first_turn) = if !plan.resuming
-            || adapter.prompt_channels().system_prompt
-        {
-            if let Some(ctx) = mission_ctx.as_ref() {
-                let mut roster = ctx.roster.slots.clone();
-                let member = roster
-                    .iter_mut()
-                    .find(|member| member.slot.slot_handle == ctx.slot_handle)
-                    .ok_or_else(|| Error::msg("mission member missing from roster"))?;
-                member.role.system_prompt.clone_from(&role.system_prompt);
-                let member = member.clone();
-                let log =
-                    open_mission_event_log(app_data_dir, ctx.crew_id.as_deref(), &ctx.mission_id)
-                        .ok_or_else(|| Error::msg("mission event log unavailable"))?;
-                router::prompt::member_prompt_channels(
-                    adapter,
-                    &member,
-                    &ctx.roster.file,
-                    &log,
-                    plan.resuming,
-                )
-            } else {
-                // A fresh agy conversation has no persona unless it is resent: agy
-                // takes no system prompt, and its lost conversation held the first turn.
-                adapter.prompt_channels().split(
-                    router::prompt::SessionPromptKind::Direct,
-                    adapter
-                        .prompt_channels()
-                        .resend_persona_on_fresh
-                        .then(|| {
-                            router::prompt::compose_direct_first_turn(role.system_prompt.as_deref())
-                        })
-                        .flatten(),
-                )
+        let launch_options = Self::runtime_launch_options(&pool, &role.runtime);
+        let custom_flags = crate::runtimes::custom_flags::parse_lossy(&launch_options.custom_flags);
+        let (system_prompt, first_turn) = if fresh {
+            let ctx = mission_ctx
+                .as_ref()
+                .ok_or_else(|| Error::msg("only mission slots can be restarted"))?;
+            let log = open_mission_event_log(app_data_dir, ctx.crew_id.as_deref(), &ctx.mission_id)
+                .ok_or_else(|| Error::msg("mission event log unavailable"))?;
+            let goal = router::LaunchInputs::latest_mission_goal_text(&log);
+            let planned = Self::plan_fresh_member_prompt_for_effective(
+                &role,
+                &ctx.slot_handle,
+                ctx.roster.file.crew_addendum.as_deref(),
+                Some(&goal),
+                &custom_flags,
+                &spec.env,
+            )?;
+            if let Some(conflict) = planned.conflict.as_ref() {
+                crate::runtimes::custom_flags::warn_prompt_fallback(
+                    &role.runtime,
+                    session_id,
+                    conflict,
+                );
             }
+            if let Some(definition) = new_definition.as_mut() {
+                definition.prompt_delivery = planned.delivery;
+                definition.native_member_instructions = (planned.delivery
+                    == crate::model::PromptDelivery::NativeFile)
+                    .then(|| planned.system_prompt.clone())
+                    .flatten();
+            }
+            (planned.system_prompt, planned.first_turn)
         } else {
-            (None, None)
+            let recorded = snap.launch_definition.as_ref().ok_or_else(|| {
+                Error::msg(format!("session {session_id} has no launch definition"))
+            })?;
+            match recorded.prompt_delivery {
+                crate::model::PromptDelivery::NativeFile => {
+                    if let Some(ctx) = mission_ctx.as_ref() {
+                        let instructions = recorded
+                            .native_member_instructions
+                            .clone()
+                            .unwrap_or_else(|| {
+                                router::prompt::compose_member_native_instructions(
+                                    role.system_prompt.as_deref(),
+                                    ctx.roster.file.crew_addendum.as_deref(),
+                                )
+                            });
+                        if let Some(conflict) =
+                            crate::runtimes::custom_flags::detect_prompt_conflict(
+                                Runtime::parse(&role.runtime),
+                                &custom_flags,
+                                &role.args,
+                                &spec.env,
+                            )
+                        {
+                            return Err(
+                                crate::runtimes::custom_flags::pinned_resume_conflict_error(
+                                    session_id, &conflict,
+                                ),
+                            );
+                        }
+                        let first_turn = if plan.resuming {
+                            None
+                        } else {
+                            let log = open_mission_event_log(
+                                app_data_dir,
+                                ctx.crew_id.as_deref(),
+                                &ctx.mission_id,
+                            )
+                            .ok_or_else(|| Error::msg("mission event log unavailable"))?;
+                            let goal = router::LaunchInputs::latest_mission_goal_text(&log);
+                            let body =
+                                router::prompt::compose_member_native_first_turn(Some(&goal));
+                            crate::ops::mission::ensure_first_turn_fits(&ctx.slot_handle, &body)?;
+                            Some(body)
+                        };
+                        (Some(instructions), first_turn)
+                    } else {
+                        let instructions = router::prompt::compose_direct_first_turn(
+                            role.system_prompt.as_deref(),
+                        );
+                        if instructions.is_some() {
+                            if let Some(conflict) =
+                                crate::runtimes::custom_flags::detect_prompt_conflict(
+                                    Runtime::parse(&role.runtime),
+                                    &custom_flags,
+                                    &role.args,
+                                    &spec.env,
+                                )
+                            {
+                                return Err(
+                                    crate::runtimes::custom_flags::pinned_resume_conflict_error(
+                                        session_id, &conflict,
+                                    ),
+                                );
+                            }
+                        }
+                        (instructions, None)
+                    }
+                }
+                crate::model::PromptDelivery::Legacy if role.runtime == Runtime::Pi.key() => {
+                    if let Some(ctx) = mission_ctx.as_ref() {
+                        let log = open_mission_event_log(
+                            app_data_dir,
+                            ctx.crew_id.as_deref(),
+                            &ctx.mission_id,
+                        )
+                        .ok_or_else(|| Error::msg("mission event log unavailable"))?;
+                        let goal = router::LaunchInputs::latest_mission_goal_text(&log);
+                        let body = router::prompt::compose_member_first_turn(
+                            role.system_prompt.as_deref(),
+                            ctx.roster.file.crew_addendum.as_deref(),
+                            Some(&goal),
+                        );
+                        if plan.resuming {
+                            (Some(body), None)
+                        } else {
+                            crate::ops::mission::ensure_first_turn_fits(&ctx.slot_handle, &body)?;
+                            (None, Some(body))
+                        }
+                    } else {
+                        (
+                            router::prompt::compose_direct_first_turn(
+                                role.system_prompt.as_deref(),
+                            ),
+                            None,
+                        )
+                    }
+                }
+                crate::model::PromptDelivery::FirstTurn | crate::model::PromptDelivery::Legacy => {
+                    if plan.resuming {
+                        (None, None)
+                    } else if let Some(ctx) = mission_ctx.as_ref() {
+                        let log = open_mission_event_log(
+                            app_data_dir,
+                            ctx.crew_id.as_deref(),
+                            &ctx.mission_id,
+                        )
+                        .ok_or_else(|| Error::msg("mission event log unavailable"))?;
+                        let goal = router::LaunchInputs::latest_mission_goal_text(&log);
+                        let body = router::prompt::compose_member_first_turn(
+                            role.system_prompt.as_deref(),
+                            ctx.roster.file.crew_addendum.as_deref(),
+                            Some(&goal),
+                        );
+                        crate::ops::mission::ensure_first_turn_fits(&ctx.slot_handle, &body)?;
+                        (None, Some(body))
+                    } else {
+                        let body = adapter
+                            .prompt_channels()
+                            .resend_persona_on_fresh
+                            .then(|| {
+                                router::prompt::compose_direct_first_turn(
+                                    role.system_prompt.as_deref(),
+                                )
+                            })
+                            .flatten();
+                        if let Some(body) = body.as_deref() {
+                            spawn_spec::ensure_direct_first_turn_fits(body)?;
+                        }
+                        (None, body)
+                    }
+                }
+            }
         };
-        if let (Some(ctx), Some(body)) = (mission_ctx.as_ref(), first_turn.as_deref()) {
-            crate::ops::mission::ensure_first_turn_fits(&ctx.slot_handle, body)?;
-        }
         // A new marker prevents the reused row from capturing its previous rollout.
         let marker_id = ulid::Ulid::new().to_string();
         let (first_turn, capture_prompt_marker) =
@@ -622,35 +747,35 @@ impl SessionManager {
             self.kill(session_id)?;
         }
 
-        let system_prompt_path = system_prompt
+        let prompt_file = system_prompt
             .as_deref()
             .map(|body| crate::session::system_prompt::write(app_data_dir, session_id, body))
             .transpose()?;
-        let first_turn_delivered_via_argv = self.apply_runtime_args(
+        let first_turn_delivered_via_argv = self.apply_runtime_args_with_options(
             &mut spec,
             &role,
             &plan,
             app_data_dir,
-            system_prompt_path.as_deref(),
+            prompt_file
+                .as_ref()
+                .and_then(crate::session::system_prompt::PromptFile::path),
             first_turn.as_deref(),
             mission_bus_dir.as_deref(),
             Some(&pool),
+            &launch_options,
         );
         if let (Some(accounts), Some(definition)) = (accounts, new_definition.as_ref()) {
             accounts.apply_spawn_spec(&pool, definition, &role, &mut spec)?;
         }
 
-        if let Err(error) = check_aborted() {
-            crate::session::system_prompt::remove(app_data_dir, session_id);
-            return Err(error);
-        }
+        check_aborted()?;
 
         // Seed project trust and capture any external summary baseline before
         // spawning or acquiring the publication gate so a stalled workspace or
         // HOME volume never blocks shutdown or leaves a phantom `running` row.
         #[cfg(test)]
         self.run_resume_trust_hook(session_id);
-        let starts_trusted = match self.seed_runtime_project_trust(
+        let starts_trusted = self.seed_runtime_project_trust(
             session_id,
             &role.runtime,
             spec.cwd.as_deref(),
@@ -658,13 +783,7 @@ impl SessionManager {
             crate::runtimes::claude_code::spawned_config_dir(&spec.env),
             Some(&spec.args),
             &spec.env,
-        ) {
-            Ok(trusted) => trusted,
-            Err(error) => {
-                crate::session::system_prompt::remove(app_data_dir, session_id);
-                return Err(error);
-            }
-        };
+        )?;
         let capture_root =
             match crate::runtimes::for_key(&role.runtime).key_capture_for_spawn(&spec) {
                 crate::runtimes::KeyCapture::RolloutScan { sessions_root } => sessions_root,
@@ -738,10 +857,7 @@ impl SessionManager {
                 Some(result) => result,
                 None => Err(Error::msg("runnerd is stopping")),
             };
-            if let Err(error) = resume_result {
-                crate::session::system_prompt::remove(app_data_dir, session_id);
-                return Err(error);
-            }
+            resume_result?;
         }
 
         if !plan.resuming {
@@ -761,7 +877,6 @@ impl SessionManager {
                     );
                 }
             }
-            crate::session::system_prompt::remove(app_data_dir, session_id);
         };
         // Re-check cancellation right before `spawn_runtime` so shutdown or
         // timeout revocation that completed during trust/capture setup or the
@@ -807,8 +922,8 @@ impl SessionManager {
                 snap.role_id.clone(),
                 rt_session,
                 output,
-                app_data_dir,
                 (!defer_running_until_publish).then_some(Arc::clone(&pool)),
+                prompt_file.and_then(crate::session::system_prompt::PromptFile::into_path),
                 "shutdown",
             );
             return Err(Error::msg("runnerd is stopping"));
@@ -824,8 +939,8 @@ impl SessionManager {
                     snap.role_id.clone(),
                     rt_session,
                     output,
-                    app_data_dir,
                     (!defer_running_until_publish).then_some(Arc::clone(&pool)),
+                    prompt_file.and_then(crate::session::system_prompt::PromptFile::into_path),
                     "timed-out",
                 );
                 return Err(Error::msg("launch resume timed out"));
@@ -842,8 +957,8 @@ impl SessionManager {
                     snap.role_id.clone(),
                     rt_session,
                     output,
-                    app_data_dir,
                     None,
+                    prompt_file.and_then(crate::session::system_prompt::PromptFile::into_path),
                     "ineligible",
                 );
                 return Err(error);
@@ -867,8 +982,8 @@ impl SessionManager {
                     snap.role_id.clone(),
                     rt_session,
                     output,
-                    app_data_dir,
                     Some(Arc::clone(&pool)),
+                    prompt_file.and_then(crate::session::system_prompt::PromptFile::into_path),
                     "mission-archived",
                 );
                 return Err(Error::msg("mission is not running"));
@@ -966,6 +1081,8 @@ impl SessionManager {
                 forwarder: None,
                 input: Default::default(),
                 stop: output.stop_flag(),
+                system_prompt_path: prompt_file
+                    .and_then(crate::session::system_prompt::PromptFile::into_path),
             },
             resume_emit_ctx.clone(),
             Some(initial_size),
@@ -1019,7 +1136,6 @@ impl SessionManager {
             resume_check,
             snap.role_id.is_some(),
             resume_emit_ctx,
-            app_data_dir.to_path_buf(),
         );
         self.install_forwarder(session_id, forwarder);
         drop(publishing);
@@ -1072,8 +1188,8 @@ impl SessionManager {
         role_id: Option<String>,
         rt_session: RuntimeSession,
         output: super::super::runtime::OutputStream,
-        app_data_dir: &Path,
         rollback_pool: Option<Arc<DbPool>>,
+        system_prompt_path: Option<PathBuf>,
         reason: &str,
     ) {
         // Keep `output` alive with its stop flag clear until `runtime.stop`
@@ -1093,7 +1209,9 @@ impl SessionManager {
                         );
                     }
                 }
-                crate::session::system_prompt::remove(app_data_dir, session_id);
+                if let Some(path) = system_prompt_path.as_deref() {
+                    crate::session::system_prompt::remove_file(path);
+                }
             }
             Err(error) => {
                 log::warn!(
@@ -1105,8 +1223,8 @@ impl SessionManager {
                     role_id,
                     runtime_session: rt_session,
                     output,
-                    app_data_dir: app_data_dir.to_path_buf(),
                     rollback_pool,
+                    system_prompt_path,
                 });
             }
         }

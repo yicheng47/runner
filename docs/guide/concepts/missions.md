@@ -8,7 +8,7 @@ A mission tab has one island for its header, member tabs, feed and composer, bes
 
 ## Goal and membership
 
-For a crew mission, Runner starts a session per slot and delivers the goal to every member, together with their role instructions, team conventions and coordination instructions. Members act on their own part and wait for any required handoff. The mission captures its own roster, so the crew remains a reusable template.
+For a crew mission, Runner starts a session per slot and delivers the goal to every member, together with their role instructions, team conventions and coordination instructions. On **Claude Code**, **pi** and **OpenCode v2**, Runner places the coordination rules, team conventions and role brief into the CLI's native instruction file and sends only the mission goal (or a short kickoff when the goal is blank) as the first turn, so team conventions and coordination rules survive compaction while `runner mission feed` always holds the latest goal; other runtimes receive the full brief in Turn 1. Members act on their own part and wait for any required handoff. The mission captures its own roster, so the crew remains a reusable template.
 
 An **Empty mission** starts without sessions. Empty missions are available on this computer; a remote mission requires a crew. Add a role from the mission and give it a task. Each joins as a member and receives the shared mission context. The person controlling the mission can add or remove any member while it runs. Removing a member stops its session but keeps the mission's history.
 
@@ -53,7 +53,7 @@ The **Bypass** switch in **Settings → Agents → Launch** and Copilot CLI’s 
 
 ## Stop, resume and archive
 
-- **Stop a slot** to halt just that agent. **Resume** continues its saved conversation; **Restart** starts that mission slot with a fresh conversation.
+- **Stop a slot** to halt just that agent. **Resume** continues its saved conversation with its snapshotted instructions; **Restart** starts that mission slot with a fresh conversation using the current role settings, the mission's captured team conventions and the latest goal.
 - **Stop the mission** to halt its members. **Resume** resumes stopped sessions.
 - **Archive** stops active members and removes the mission from active lists; if archiving leaves a Runner-managed `.worktrees/` folder with no other active chats or missions, the confirmation offers to remove the clean folder while keeping its branch. Its feed remains available under **Settings → Archived**. **Restore** reopens it with all members stopped (offering **Restore in main checkout** if a missing worktree’s branch is gone or ambiguous, noting that a Claude chat starts without its history). Use **Resume** to continue their saved conversations. The feed records each reopen.
 

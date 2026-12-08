@@ -1,6 +1,6 @@
 use super::manager::{resolve_runtime_override, runtime_direct_role};
 use crate::error::{Error, Result};
-use crate::model::{CodexSpeed, LaunchDefinition, Role, Runtime};
+use crate::model::{CodexSpeed, LaunchDefinition, PromptDelivery, Role, Runtime};
 
 pub(crate) fn from_effective(role: &Role) -> LaunchDefinition {
     LaunchDefinition {
@@ -16,6 +16,8 @@ pub(crate) fn from_effective(role: &Role) -> LaunchDefinition {
         effort: role.effort.clone(),
         codex_speed: role.codex_speed,
         system_prompt: role.system_prompt.clone(),
+        prompt_delivery: PromptDelivery::Legacy,
+        native_member_instructions: None,
     }
 }
 
