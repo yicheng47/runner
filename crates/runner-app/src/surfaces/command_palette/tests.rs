@@ -936,7 +936,41 @@ fn search_pill_is_strictly_places_only_and_preserves_runtime_icons_and_context()
     // Zero command matches inside [Search].
     assert!(build_visible_palette(&items, "zoom", &[]).is_empty());
 
-    // Provider marks and liveness match session state.
+    // Role chats display their role avatar and preserve liveness.
+    for status in [
+        SessionStatus::Running,
+        SessionStatus::Stopped,
+        SessionStatus::Crashed,
+    ] {
+        chat.status = status;
+        let items = local_search_items(&[], std::slice::from_ref(&chat), &[], &[], &[]);
+        let result = &items[0];
+        let PaletteLeading::Icon(icon) = &result.leading else {
+            panic!("expected icon");
+        };
+        assert_eq!(icon.role_avatar_seed(), Some("coder"));
+        assert_eq!(result.live, status == SessionStatus::Running);
+    }
+
+    // Deleted/missing role (role_id set without a handle) falls back to the runtime mark.
+    let mut orphaned_role_chat = chat.clone();
+    orphaned_role_chat.handle = None;
+    let items = local_search_items(
+        &[],
+        std::slice::from_ref(&orphaned_role_chat),
+        &[],
+        &[],
+        &[],
+    );
+    let PaletteLeading::Icon(icon) = &items[0].leading else {
+        panic!("expected icon");
+    };
+    assert_eq!(icon.role_avatar_seed(), None);
+    assert_eq!(icon.asset_path(), "openai.svg");
+
+    // Plain chats keep provider marks and liveness matching session state.
+    chat.role_id = None;
+    chat.handle = None;
     for (runtime, path) in [
         ("claude-code", "claude.svg"),
         ("codex", "openai.svg"),
@@ -967,6 +1001,7 @@ fn search_pill_is_strictly_places_only_and_preserves_runtime_icons_and_context()
             let PaletteLeading::Icon(icon) = &result.leading else {
                 panic!("expected icon");
             };
+            assert_eq!(icon.role_avatar_seed(), None);
             assert_eq!(icon.asset_path(), path);
             assert_eq!(result.live, status == SessionStatus::Running);
         }
@@ -3204,4 +3239,83 @@ mod remote_isolation_tests {
                 .unwrap();
         }
     }
+}
+
+#[test]
+fn remote_search_uses_role_avatar_for_renamed_role_chats_and_runtime_for_older_hosts() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let overview: runner_core::companion::Overview = serde_json::from_value(serde_json::json!({
+        "projects": [{"id": "p1", "name": "runner"}],
+        "tabs": [
+            {"id": "tab-role", "project": "p1", "name": "Renamed design thread", "pinned": false, "panes": {"session": "s-role"}, "shells": []},
+            {"id": "tab-legacy", "project": "p1", "name": "Legacy host chat", "pinned": false, "panes": {"session": "s-legacy"}, "shells": []},
+            {"id": "tab-role-shell", "project": "p1", "name": "Ops shell", "pinned": false, "panes": {"session": "s-role-shell"}, "shells": []},
+            {"id": "tab-shell", "project": "p1", "name": "Shell", "pinned": false, "panes": {"session": "s-shell"}, "shells": []}
+        ],
+        "missions": [],
+        "sessions": {
+            "s-role": {
+                "kind": "chat",
+                "title": "Renamed design thread",
+                "runtime": "claude-code",
+                "roleHandle": "architect",
+                "status": "idle",
+                "unread": false
+            },
+            "s-legacy": {
+                "kind": "chat",
+                "title": "Legacy host chat",
+                "runtime": "codex",
+                "status": "stopped",
+                "unread": false
+            },
+            "s-role-shell": {
+                "kind": "shell",
+                "title": "Ops shell",
+                "roleHandle": "shell-ops",
+                "status": "idle",
+                "unread": false
+            },
+            "s-shell": {
+                "kind": "shell",
+                "title": "Shell",
+                "status": "idle",
+                "unread": false
+            }
+        }
+    }))
+    .unwrap();
+
+    let items = remote_search_items(&overview);
+    let role_item = items.iter().find(|item| item.id == "s-role").unwrap();
+    assert_eq!(role_item.label, "Renamed design thread");
+    assert!(role_item.live);
+    let PaletteLeading::Icon(role_icon) = &role_item.leading else {
+        panic!("expected role chat icon");
+    };
+    assert_eq!(role_icon.role_avatar_seed(), Some("architect"));
+
+    let legacy_item = items.iter().find(|item| item.id == "s-legacy").unwrap();
+    assert_eq!(legacy_item.label, "Legacy host chat");
+    assert!(!legacy_item.live);
+    let PaletteLeading::Icon(legacy_icon) = &legacy_item.leading else {
+        panic!("expected legacy chat icon");
+    };
+    assert_eq!(legacy_icon.role_avatar_seed(), None);
+    assert_eq!(legacy_icon.asset_path(), "openai.svg");
+
+    let role_shell_item = items.iter().find(|item| item.id == "s-role-shell").unwrap();
+    assert_eq!(role_shell_item.group, PaletteGroup::Terminals);
+    let PaletteLeading::Icon(role_shell_icon) = &role_shell_item.leading else {
+        panic!("expected role shell icon");
+    };
+    assert_eq!(role_shell_icon.role_avatar_seed(), Some("shell-ops"));
+
+    let shell_item = items.iter().find(|item| item.id == "s-shell").unwrap();
+    assert_eq!(shell_item.group, PaletteGroup::Terminals);
+    let PaletteLeading::Icon(shell_icon) = &shell_item.leading else {
+        panic!("expected shell icon");
+    };
+    assert_eq!(shell_icon.role_avatar_seed(), None);
+    assert_eq!(shell_icon.asset_path(), "square-terminal.svg");
 }

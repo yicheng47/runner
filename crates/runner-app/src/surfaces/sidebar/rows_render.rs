@@ -8,7 +8,7 @@ use super::elements::sidebar_row_trailing_slot;
 use super::elements::sidebar_tab_target;
 use super::elements::tab_label_live;
 use super::elements::tab_shortcut_pill;
-use super::menus::sidebar_tab_icon;
+use super::menus::sidebar_tab_icon_for_member;
 use super::menus::MenuOrigin;
 
 use super::*;
@@ -242,10 +242,8 @@ impl Sidebar {
         let target = sidebar_tab_target(&layout, &members);
         let click_tab = node.id.clone();
         let click_session = target.session_id.clone();
-        let single_runtime = (pane_count == 1)
-            .then(|| members.first().map(|member| member.agent_runtime.as_str()))
-            .flatten();
-        let leaf_icon = sidebar_tab_icon(pane_count, single_runtime);
+        let single_member = (pane_count == 1).then(|| members.first()).flatten();
+        let leaf_icon = sidebar_tab_icon_for_member(pane_count, single_member);
         let location = self.tab_location(&node, &members, cx);
         let menu_node = node.clone();
         let menu_layout = layout.clone();
@@ -259,7 +257,7 @@ impl Sidebar {
                 NodeType::Tab,
                 &node.id,
                 None,
-                (leaf_icon, live),
+                (leaf_icon.clone(), live),
                 attention,
                 shortcut_index,
                 active,
@@ -321,7 +319,7 @@ impl Sidebar {
                 SharedString::from(format!("sidebar-tab-{}", node.id)),
                 &SidebarItemView {
                     title: label.clone(),
-                    icon: leaf_icon,
+                    icon: leaf_icon.clone(),
                     live,
                     selected: active,
                     pinned: node.pinned_position.is_some(),
@@ -634,7 +632,7 @@ impl Sidebar {
                     })
                     .group_hover("sidebar-row-actions", |icon| icon.text_color(theme::text())),
             )
-            .child(sidebar_icon(project_header_icon(collapsed), live))
+            .child(sidebar_icon(&project_header_icon(collapsed), live))
             .child(match project.cwd.clone() {
                 Some(cwd) => Tooltip::new(
                     SharedString::from(format!("project-cwd-{}", project.id)),
@@ -1199,7 +1197,7 @@ impl Sidebar {
             }))
             .child(super::elements::sidebar_mark(
                 row_id,
-                sidebar_icon(icon, live),
+                sidebar_icon(&icon, live),
             ))
             .map(|row| match group.summary {
                 Some(summary) => row.child(field.flex().flex_col().child(summary)),

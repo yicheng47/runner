@@ -1800,3 +1800,27 @@ fn lightweight_project_actions_and_catalog_path_compat() {
         serde_json::from_value(legacy_wire["projects"].clone()).unwrap();
     assert_eq!(modern_from_legacy, modern_projects);
 }
+
+#[test]
+fn overview_session_role_handle_round_trips_and_defaults_when_omitted() {
+    let old: Session = serde_json::from_value(json!({
+        "kind": "chat",
+        "title": "Renamed chat",
+        "runtime": "codex",
+        "cwd": "/tmp",
+        "status": "idle",
+        "reason": null,
+        "unread": false
+    }))
+    .unwrap();
+    assert_eq!(old.role_handle, None);
+    let old_wire = serde_json::to_value(&old).unwrap();
+    assert!(old_wire.get("roleHandle").is_none());
+
+    let mut role_chat = old;
+    role_chat.role_handle = Some("architect".into());
+    let wire = serde_json::to_value(&role_chat).unwrap();
+    assert_eq!(wire["roleHandle"], "architect");
+    let decoded: Session = serde_json::from_value(wire).unwrap();
+    assert_eq!(decoded, role_chat);
+}

@@ -634,7 +634,7 @@ pub(crate) fn local_search_items(
         let destination = PaletteDestination::Chat(chat.session_id.clone());
         PaletteItem {
             group,
-            leading: PaletteLeading::Icon(ChatIcon::for_runtime(&chat.agent_runtime)),
+            leading: PaletteLeading::Icon(ChatIcon::for_direct_session(chat)),
             live: chat.status == SessionStatus::Running,
             id: chat.session_id.clone(),
             recent_key: place_recent_key(&destination).unwrap_or_default(),
@@ -787,9 +787,15 @@ pub(crate) fn remote_search_items(overview: &runner_core::companion::Overview) -
                 )
                 .to_lowercase();
                 let destination = PaletteDestination::Chat(id.clone());
+                let role_handle = (session.kind != runner_core::companion::SessionKind::Agent)
+                    .then_some(session.role_handle.as_deref())
+                    .flatten();
                 PaletteItem {
                     group: session_palette_group(runtime),
-                    leading: PaletteLeading::Icon(ChatIcon::for_runtime(runtime)),
+                    leading: PaletteLeading::Icon(ChatIcon::for_remote_session(
+                        runtime,
+                        role_handle,
+                    )),
                     live: !matches!(
                         session.status.status.effective(),
                         runner_core::companion::Status::Stopped

@@ -220,6 +220,9 @@ pub struct Session {
     pub kind: SessionKind,
     pub title: String,
     pub runtime: Option<String>,
+    /// Role handle for a role-backed direct chat (#1619); older hosts send none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_handle: Option<String>,
     /// Effective model from the session's launch definition (#1332); older hosts send none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,

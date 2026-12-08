@@ -2969,28 +2969,42 @@ fn starting_overlay_names_fork_materialization_before_normal_startup() {
 
 #[test]
 fn pane_identity_branches_for_chat_terminal_and_empty_panes() {
-    assert_eq!(pane_identity_icon(Some("codex")).asset_path(), "openai.svg");
     assert_eq!(
-        pane_identity_icon(Some("claude-code")).asset_path(),
+        pane_identity_icon(Some("codex"), None).asset_path(),
+        "openai.svg"
+    );
+    assert_eq!(
+        pane_identity_icon(Some("codex"), Some("architect")).role_avatar_seed(),
+        Some("architect")
+    );
+    assert_eq!(
+        pane_identity_icon(Some("codex"), Some("  ")).asset_path(),
+        "openai.svg"
+    );
+    assert_eq!(
+        pane_identity_icon(Some("claude-code"), None).asset_path(),
         "claude.svg"
     );
-    assert_eq!(pane_identity_icon(Some("trae")).asset_path(), "trae.svg");
     assert_eq!(
-        pane_identity_icon(Some("copilot")).asset_path(),
+        pane_identity_icon(Some("trae"), None).asset_path(),
+        "trae.svg"
+    );
+    assert_eq!(
+        pane_identity_icon(Some("copilot"), None).asset_path(),
         "copilot.svg"
     );
-    assert_eq!(pane_identity_icon(Some("pi")).asset_path(), "pi.svg");
+    assert_eq!(pane_identity_icon(Some("pi"), None).asset_path(), "pi.svg");
     assert_eq!(
-        pane_identity_icon(Some("antigravity")).asset_path(),
+        pane_identity_icon(Some("antigravity"), None).asset_path(),
         "antigravity-icon.png"
     );
     assert_eq!(
-        pane_identity_icon(Some("unknown")).asset_path(),
+        pane_identity_icon(Some("unknown"), None).asset_path(),
         "message-square.svg"
     );
 
     assert_eq!(
-        pane_identity_icon(Some("shell")).asset_path(),
+        pane_identity_icon(Some("shell"), None).asset_path(),
         "square-terminal.svg"
     );
     assert_eq!(side_panel_surface(true), PanelSurface::Terminal);
@@ -3030,7 +3044,11 @@ fn pane_identity_branches_for_chat_terminal_and_empty_panes() {
     assert!(!side_panel_available(&both_off, PanelSurface::Chat));
     assert!(side_panel_available(&both_off, PanelSurface::Mission));
 
-    assert_eq!(pane_identity_icon(None).asset_path(), "plus.svg");
+    assert_eq!(pane_identity_icon(None, None).asset_path(), "plus.svg");
+    assert_eq!(
+        pane_identity_icon(None, Some("architect")).asset_path(),
+        "plus.svg"
+    );
     assert_eq!(pane_close_behavior(None), PaneCloseBehavior::LayoutOnly);
 }
 
@@ -7555,6 +7573,159 @@ fn open_command_palette_updates_pin_tab_label_when_pin_state_settles() {
             .unwrap()
         },
     );
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn role_chat_renders_role_avatar_in_sidebar_pane_header_and_archived_header() {
+    use std::time::{Duration, Instant};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::Builder::new()
+        .prefix("1619-role-chat-avatar-")
+        .tempdir()
+        .unwrap();
+    let mut cx = gpui::TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let conn = store.read_with(&cx, |s, _| s.test_core.db.get().unwrap());
+    conn.execute_batch(
+        "INSERT INTO roles (id, handle, display_name, runtime, command, created_at, updated_at)
+             VALUES ('role-arch', 'architect', 'Architect', 'claude-code', 'claude', '2026-12-08T00:00:00Z', '2026-12-08T00:00:00Z'),
+                    ('role-rev', 'reviewer', 'Reviewer', 'codex', 'codex', '2026-12-08T00:00:00Z', '2026-12-08T00:00:00Z');
+         INSERT INTO sessions (id, role_id, title, status, agent_runtime, agent_command, cwd, archived_at)
+             VALUES ('role-chat', 'role-arch', 'Architect Chat', 'running', 'claude-code', 'claude', '/tmp/role-chat', NULL),
+                    ('plain-chat', NULL, 'Plain Chat', 'running', 'codex', 'codex', '/tmp/plain-chat', NULL),
+                    ('archived-role-chat', 'role-rev', 'Archived Role Chat', 'stopped', 'codex', 'codex', '/tmp/archived-role', '2026-12-08T01:00:00Z');",
+    )
+    .unwrap();
+    let role_tab = runner_daemon::repo::node::create_tab(
+        &conn,
+        None,
+        "Architect Chat",
+        0,
+        &PaneLayout::single(Some("role-chat"), &["role-chat".into()])
+            .serialize()
+            .unwrap(),
+    )
+    .unwrap();
+    let plain_tab = runner_daemon::repo::node::create_tab(
+        &conn,
+        None,
+        "Plain Chat",
+        1,
+        &PaneLayout::single(Some("plain-chat"), &["plain-chat".into()])
+            .serialize()
+            .unwrap(),
+    )
+    .unwrap();
+    drop(conn);
+
+    store.update(&mut cx, |store, cx| {
+        store.settings.show_side_panel = false;
+        store.roles = store.client.role_list().unwrap();
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+    });
+    cx.run_until_parked();
+    let host = crate::surfaces::remote_client::tests::add_window(
+        &mut cx,
+        &store,
+        temp.path(),
+        "role-chat-avatar",
+    );
+    let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1400.), px(900.)));
+
+    let wait = |visual: &mut gpui::VisualTestContext,
+                what: &str,
+                pred: &dyn Fn(&mut gpui::VisualTestContext) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !pred(visual) {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::yield_now();
+            visual.update(|window, _| window.refresh());
+            visual.run_until_parked();
+        }
+    };
+
+    wait(&mut visual, "store sessions and tabs loaded", &|v| {
+        store.read_with(v, |s, _| {
+            s.sessions.iter().any(|d| d.session_id == "role-chat")
+                && s.sessions.iter().any(|d| d.session_id == "plain-chat")
+                && s.nodes.iter().any(|n| n.id == role_tab.id)
+                && s.nodes.iter().any(|n| n.id == plain_tab.id)
+        })
+    });
+
+    // 1. Activate plain chat while sidebar is visible: only the role chat's sidebar row
+    // renders `CHAT_ROLE_AVATAR:architect` at 12×12 inside its `SIDEBAR_MARK`.
+    host.update(&mut visual, |root, _, cx| {
+        root.apply_tab_rows(cx);
+        root.set_route(crate::AppRoute::Chat, cx);
+        root.tabs.activate(&plain_tab.id);
+        root.sync_active_chat_detail(cx);
+        cx.notify();
+    })
+    .unwrap();
+    let sidebar_mark_selector: &'static str =
+        Box::leak(format!("SIDEBAR_MARK sidebar-tab-{}", role_tab.id).into_boxed_str());
+    wait(&mut visual, "role chat avatar in sidebar row", &|v| {
+        v.debug_bounds(sidebar_mark_selector).is_some()
+            && v.debug_bounds("CHAT_ROLE_AVATAR:architect").is_some()
+            && v.debug_bounds("PANE_RUNTIME_MARK:p1").is_some()
+    });
+    let sidebar_mark = visual.debug_bounds(sidebar_mark_selector).unwrap();
+    let sidebar_avatar = visual.debug_bounds("CHAT_ROLE_AVATAR:architect").unwrap();
+    let plain_pane_mark = visual.debug_bounds("PANE_RUNTIME_MARK:p1").unwrap();
+    assert_eq!(sidebar_avatar.size, size(px(12.), px(12.)));
+    assert!(
+        sidebar_avatar.left() >= sidebar_mark.left() - px(0.5)
+            && sidebar_avatar.right() <= sidebar_mark.right() + px(0.5),
+        "role avatar {sidebar_avatar:?} should sit inside sidebar mark {sidebar_mark:?}"
+    );
+    assert!(
+        sidebar_avatar.right() < plain_pane_mark.left(),
+        "plain chat pane mark {plain_pane_mark:?} must not render role avatar {sidebar_avatar:?}"
+    );
+
+    // 2. Collapse sidebar and activate the role chat: the pane header renders
+    // `CHAT_ROLE_AVATAR:architect` at 15×15 inside `PANE_RUNTIME_MARK:p1`.
+    host.update(&mut visual, |root, _, cx| {
+        root.set_sidebar_collapsed(true, false, cx);
+        root.tabs.activate(&role_tab.id);
+        root.sync_active_chat_detail(cx);
+        cx.notify();
+    })
+    .unwrap();
+    wait(&mut visual, "role chat avatar in pane header", &|v| {
+        v.debug_bounds(sidebar_mark_selector).is_none()
+            && v.debug_bounds("PANE_RUNTIME_MARK:p1").is_some()
+            && v.debug_bounds("CHAT_ROLE_AVATAR:architect")
+                .is_some_and(|b| (f32::from(b.size.width) - 15.).abs() < 0.5)
+    });
+    let pane_mark = visual.debug_bounds("PANE_RUNTIME_MARK:p1").unwrap();
+    let pane_avatar = visual.debug_bounds("CHAT_ROLE_AVATAR:architect").unwrap();
+    assert_eq!(pane_avatar.size, size(px(15.), px(15.)));
+    assert!(
+        pane_avatar.left() >= pane_mark.left() - px(0.5)
+            && pane_avatar.right() <= pane_mark.right() + px(0.5),
+        "role avatar {pane_avatar:?} should sit inside pane mark {pane_mark:?}"
+    );
+
+    // 3. Open an archived role chat: its header renders `CHAT_ROLE_AVATAR:reviewer` at 15×15.
+    let archived_entry = store.read_with(&visual, |s, _| {
+        s.client.session_get("archived-role-chat").unwrap().unwrap()
+    });
+    host.update(&mut visual, |root, window, cx| {
+        root.open_archived_chat(archived_entry, window, cx);
+    })
+    .unwrap();
+    wait(&mut visual, "archived role chat avatar in header", &|v| {
+        v.debug_bounds("CHAT_ROLE_AVATAR:reviewer").is_some()
+    });
+    let archived_avatar = visual.debug_bounds("CHAT_ROLE_AVATAR:reviewer").unwrap();
+    assert_eq!(archived_avatar.size, size(px(15.), px(15.)));
 
     host.update(&mut visual, |_, window, _| window.remove_window())
         .unwrap();

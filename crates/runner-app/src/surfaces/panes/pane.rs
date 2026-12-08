@@ -43,8 +43,10 @@ impl NativeRoot {
             let rename_input = entry
                 .as_ref()
                 .and_then(|entry| self.panes.rename_input_for(&entry.session_id));
-            let mark_icon =
-                pane_identity_icon(entry.as_ref().map(|entry| entry.agent_runtime.as_str()));
+            let mark_icon = pane_identity_icon(
+                entry.as_ref().map(|entry| entry.agent_runtime.as_str()),
+                entry.as_ref().and_then(SessionDisplay::role_avatar_seed),
+            );
             let mark_live = entry
                 .as_ref()
                 .is_some_and(|entry| entry.status == SessionStatus::Running);
@@ -96,7 +98,7 @@ impl NativeRoot {
                                 tab_id: layout.id.clone(),
                                 pane_id: pane_id.clone(),
                                 label: mark_label,
-                                icon: mark_icon,
+                                icon: mark_icon.clone(),
                                 live: mark_live,
                             },
                             |drag: &PaneDrag, _, _, cx: &mut App| cx.new(|_| drag.clone()),

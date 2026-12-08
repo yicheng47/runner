@@ -868,12 +868,32 @@ pub(super) fn tab_menu_entries(
     entries
 }
 
-pub(super) fn sidebar_tab_icon(pane_count: usize, single_runtime: Option<&str>) -> ChatIcon {
+pub(super) fn sidebar_tab_icon(
+    pane_count: usize,
+    single_runtime: Option<&str>,
+    single_role_handle: Option<&str>,
+) -> ChatIcon {
     if pane_count > 1 {
         ChatIcon::split()
+    } else if let Some(handle) = single_role_handle
+        .map(str::trim)
+        .filter(|handle| !handle.is_empty())
+    {
+        ChatIcon::for_role_avatar(handle.to_owned())
     } else {
         ChatIcon::for_runtime(single_runtime.unwrap_or_default())
     }
+}
+
+pub(super) fn sidebar_tab_icon_for_member(
+    pane_count: usize,
+    single_member: Option<&SessionDisplay>,
+) -> ChatIcon {
+    sidebar_tab_icon(
+        pane_count,
+        single_member.map(|member| member.agent_runtime.as_str()),
+        single_member.and_then(SessionDisplay::role_avatar_seed),
+    )
 }
 
 pub(super) fn mission_menu_entries(

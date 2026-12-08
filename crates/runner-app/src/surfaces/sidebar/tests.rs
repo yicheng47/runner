@@ -1328,10 +1328,18 @@ fn tab_and_mission_menus_have_the_trimmed_item_lists() {
         (Some("unknown"), "message-square.svg"),
         (None, "message-square.svg"),
     ] {
-        assert_eq!(sidebar_tab_icon(1, runtime).asset_path(), path);
+        assert_eq!(sidebar_tab_icon(1, runtime, None).asset_path(), path);
+        assert_eq!(
+            sidebar_tab_icon(1, runtime, Some("architect")).role_avatar_seed(),
+            Some("architect")
+        );
         for panes in [2, 3, 4] {
             assert_eq!(
-                sidebar_tab_icon(panes, runtime).asset_path(),
+                sidebar_tab_icon(panes, runtime, None).asset_path(),
+                "columns-2.svg"
+            );
+            assert_eq!(
+                sidebar_tab_icon(panes, runtime, Some("architect")).asset_path(),
                 "columns-2.svg"
             );
         }
@@ -1771,9 +1779,9 @@ fn sidebar_icons_use_text_opacity_for_liveness_and_provider_tints_only_while_liv
     ] {
         theme::set_active_variant(variant);
         let generic = ChatIcon::generic("message-square.svg");
-        assert_eq!(sidebar_icon_color(generic, true), theme::text());
+        assert_eq!(sidebar_icon_color(&generic, true), theme::text());
         assert_eq!(
-            sidebar_icon_color(generic, false),
+            sidebar_icon_color(&generic, false),
             theme::with_alpha(theme::text(), 0.45)
         );
 
@@ -1782,18 +1790,18 @@ fn sidebar_icons_use_text_opacity_for_liveness_and_provider_tints_only_while_liv
             ChatIcon::split(),
             ChatIcon::for_runtime("shell"),
         ] {
-            assert_eq!(sidebar_icon_color(accented, true), theme::accent());
+            assert_eq!(sidebar_icon_color(&accented, true), theme::accent());
             assert_eq!(
-                sidebar_icon_color(accented, false),
+                sidebar_icon_color(&accented, false),
                 theme::with_alpha(theme::text(), 0.45)
             );
         }
 
         let provider = ChatIcon::for_runtime("claude-code");
         let tint = gpui::rgb(0xd97757).into();
-        assert_eq!(sidebar_icon_color(provider, true), tint);
+        assert_eq!(sidebar_icon_color(&provider, true), tint);
         assert_eq!(
-            sidebar_icon_color(provider, false),
+            sidebar_icon_color(&provider, false),
             theme::with_alpha(theme::text(), 0.45)
         );
     }

@@ -209,7 +209,8 @@ impl Render for SidebarNodeDrag {
             })
             .children(
                 self.icon
-                    .map(|(icon, live)| elements::sidebar_icon(icon, live)),
+                    .as_ref()
+                    .map(|(icon, live)| elements::sidebar_icon(icon, *live)),
             )
             .child(div().min_w(px(0.)).truncate().child(self.label.clone()))
     }

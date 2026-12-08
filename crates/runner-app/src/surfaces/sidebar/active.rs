@@ -106,12 +106,10 @@ impl ActiveSidebarRow {
                 layout, members, ..
             } => {
                 let pane_count = layout.root.leaves().len();
-                let single_runtime = (pane_count == 1)
-                    .then(|| members.first().map(|member| member.agent_runtime.as_str()))
-                    .flatten();
+                let single_member = (pane_count == 1).then(|| members.first()).flatten();
                 (
                     super::elements::tab_label_live(layout, members, live_title),
-                    super::menus::sidebar_tab_icon(pane_count, single_runtime),
+                    super::menus::sidebar_tab_icon_for_member(pane_count, single_member),
                 )
             }
             SidebarRow::Mission { summary, .. } => {
@@ -1310,10 +1308,10 @@ impl Sidebar {
                 )
                 .child(super::elements::sidebar_mark(
                     row_id,
-                    sidebar_icon(icon, live),
+                    sidebar_icon(&icon, live),
                 ))
         } else {
-            super::elements::sidebar_mark(row_id, sidebar_icon(icon, live))
+            super::elements::sidebar_mark(row_id, sidebar_icon(&icon, live))
         };
         let base = sidebar_row_shell(
             SharedString::from(format!("active-{}", shortcut.node_id)),
@@ -1666,12 +1664,10 @@ impl Sidebar {
                     layout, members, ..
                 } => {
                     let pane_count = layout.root.leaves().len();
-                    let single_runtime = (pane_count == 1)
-                        .then(|| members.first().map(|member| member.agent_runtime.as_str()))
-                        .flatten();
+                    let single_member = (pane_count == 1).then(|| members.first()).flatten();
                     (
                         super::elements::tab_label_live(layout, members, &live_title),
-                        super::menus::sidebar_tab_icon(pane_count, single_runtime),
+                        super::menus::sidebar_tab_icon_for_member(pane_count, single_member),
                     )
                 }
                 SidebarRow::Mission { summary, .. } => {

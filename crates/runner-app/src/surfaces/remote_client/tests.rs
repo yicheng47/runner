@@ -15545,3 +15545,272 @@ fn remote_launcher_shell_failures_render_exactly_one_feedback_tier() {
         .update(&mut visual, |_, window, _| window.remove_window())
         .unwrap();
 }
+
+#[test]
+fn remote_role_chat_renders_role_avatar_across_sidebar_pane_info_and_link_picker_with_legacy_fallback(
+) {
+    use std::time::{Duration, Instant};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::Builder::new()
+        .prefix("1619-remote-role-chat-")
+        .tempdir()
+        .unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _clients) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+
+    // Overview carries one renamed role chat with `roleHandle` and one older-host chat
+    // omitting `roleHandle` entirely, plus a mission so link-picker chat choices are populated.
+    let data: Overview = serde_json::from_value(serde_json::json!({
+        "projects": [{"id": "p", "name": "Remote project"}],
+        "tabs": [
+            {"id": "tab-legacy", "project": "p", "name": "Legacy host chat", "pinned": false, "panes": {"session": "s-legacy"}, "shells": []},
+            {"id": "tab-role", "project": "p", "name": "Renamed design thread", "pinned": true, "panes": {"session": "s-role"}, "shells": []},
+            {"id": "tab-role-shell", "project": "p", "name": "Ops shell", "pinned": true, "panes": {"session": "s-role-shell"}, "shells": []},
+            {"id": "tab-shell", "project": "p", "name": "Plain shell", "pinned": true, "panes": {"session": "s-shell"}, "shells": []}
+        ],
+        "missions": [
+            {"id": "m1", "title": "Remote mission", "project": "p", "crew": "Duo", "state": "running", "pinned": false, "members": [], "asks": [], "shells": []}
+        ],
+        "sessions": {
+            "s-legacy": {
+                "kind": "chat",
+                "title": "Legacy host chat",
+                "runtime": "codex",
+                "status": "idle",
+                "unread": false
+            },
+            "s-role": {
+                "kind": "chat",
+                "title": "Renamed design thread",
+                "runtime": "claude-code",
+                "roleHandle": "architect",
+                "status": "idle",
+                "unread": false
+            },
+            "s-role-shell": {
+                "kind": "shell",
+                "title": "Ops shell",
+                "roleHandle": "shell-ops",
+                "status": "idle",
+                "unread": false
+            },
+            "s-shell": {
+                "kind": "shell",
+                "title": "Plain shell",
+                "status": "idle",
+                "unread": false
+            }
+        }
+    }))
+    .unwrap();
+    fake.set_overview(data);
+
+    let window = add_window(&mut cx, &store, temp.path(), "remote-role-chat-avatar");
+    window.update(&mut cx, choose_host).unwrap();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1400.), px(900.)));
+
+    fn wait(
+        visual: &mut VisualTestContext,
+        what: &str,
+        mut ready: impl FnMut(&mut VisualTestContext) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                window.simulate_next_frame(cx);
+            });
+            visual.refresh().unwrap();
+            visual.run_until_parked();
+            if ready(visual) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::yield_now();
+        }
+    }
+
+    wait(&mut visual, "remote overview applied", |v| {
+        v.debug_bounds("SIDEBAR_MARK sidebar-tab-tab-role")
+            .is_some()
+    });
+
+    // 1. Activate legacy (no `roleHandle`) chat while sidebar is expanded:
+    //    - Remote sidebar renders `CHAT_ROLE_AVATAR:architect` at 12×12 inside `tab-role`'s mark.
+    //    - Legacy chat pane header shows no role avatar; its S2 Info popover shows runtime mark.
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.select_remote_item(Item::Tab("tab-legacy".into()), cx);
+        })
+        .unwrap();
+    wait(
+        &mut visual,
+        "remote sidebar role avatar and legacy pane",
+        |v| {
+            v.debug_bounds("SIDEBAR_MARK sidebar-tab-tab-role")
+                .is_some()
+                && v.debug_bounds("CHAT_ROLE_AVATAR:architect").is_some()
+                && v.debug_bounds("PANE_HEADER:s-legacy").is_some()
+                && v.debug_bounds("PANE_RUNTIME_MARK:p1").is_some()
+        },
+    );
+    let sidebar_mark = visual
+        .debug_bounds("SIDEBAR_MARK sidebar-tab-tab-role")
+        .unwrap();
+    let sidebar_avatar = visual.debug_bounds("CHAT_ROLE_AVATAR:architect").unwrap();
+    let legacy_pane_mark = visual.debug_bounds("PANE_RUNTIME_MARK:p1").unwrap();
+    assert_eq!(sidebar_avatar.size, gpui::size(px(12.), px(12.)));
+    assert!(
+        sidebar_avatar.left() >= sidebar_mark.left() - px(0.5)
+            && sidebar_avatar.right() <= sidebar_mark.right() + px(0.5),
+        "remote sidebar avatar {sidebar_avatar:?} should sit inside {sidebar_mark:?}"
+    );
+    assert!(
+        sidebar_avatar.right() < legacy_pane_mark.left(),
+        "legacy pane mark {legacy_pane_mark:?} must not show role avatar {sidebar_avatar:?}"
+    );
+    let role_shell_mark = visual
+        .debug_bounds("SIDEBAR_MARK sidebar-tab-tab-role-shell")
+        .unwrap();
+    let role_shell_avatar = visual.debug_bounds("CHAT_ROLE_AVATAR:shell-ops").unwrap();
+    assert_eq!(role_shell_avatar.size, gpui::size(px(12.), px(12.)));
+    assert!(
+        role_shell_avatar.left() >= role_shell_mark.left() - px(0.5)
+            && role_shell_avatar.right() <= role_shell_mark.right() + px(0.5),
+        "legacy role-backed shell sidebar avatar {role_shell_avatar:?} should sit inside {role_shell_mark:?}"
+    );
+    assert!(
+        visual
+            .debug_bounds("SIDEBAR_MARK sidebar-tab-tab-shell")
+            .is_some(),
+        "plain remote shell tab should stay rendered in sidebar"
+    );
+
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.chat_focus.focus(window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    visual.dispatch_action(crate::ToggleSessionInfo);
+    wait(
+        &mut visual,
+        "legacy remote S2 info shows runtime mark",
+        |v| {
+            v.debug_bounds("S2_CHAT_INFO_CARD").is_some()
+                && v.debug_bounds("CHAT_PANEL_MARK codex").is_some()
+        },
+    );
+    assert!(visual.debug_bounds("CHAT_PANEL_AVATAR architect").is_none());
+    visual.dispatch_action(crate::ToggleSessionInfo);
+    wait(&mut visual, "legacy remote S2 info closes", |v| {
+        v.debug_bounds("S2_CHAT_INFO_CARD").is_none()
+    });
+
+    // 2. Collapse sidebar and activate renamed role chat:
+    //    - Pane header renders `CHAT_ROLE_AVATAR:architect` at 15×15 inside `PANE_RUNTIME_MARK:p1`.
+    //    - Remote S2 Info popover renders `CHAT_PANEL_AVATAR architect` at 28×28.
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.set_sidebar_collapsed(true, false, cx);
+            root.select_remote_item(Item::Tab("tab-role".into()), cx);
+        })
+        .unwrap();
+    wait(&mut visual, "remote role chat avatar in pane header", |v| {
+        v.debug_bounds("SIDEBAR_MARK sidebar-tab-tab-role")
+            .is_none()
+            && v.debug_bounds("PANE_RUNTIME_MARK:p1").is_some()
+            && v.debug_bounds("CHAT_ROLE_AVATAR:architect")
+                .is_some_and(|b| (f32::from(b.size.width) - 15.).abs() < 0.5)
+    });
+    let role_pane_mark = visual.debug_bounds("PANE_RUNTIME_MARK:p1").unwrap();
+    let role_pane_avatar = visual.debug_bounds("CHAT_ROLE_AVATAR:architect").unwrap();
+    assert_eq!(role_pane_avatar.size, gpui::size(px(15.), px(15.)));
+    assert!(
+        role_pane_avatar.left() >= role_pane_mark.left() - px(0.5)
+            && role_pane_avatar.right() <= role_pane_mark.right() + px(0.5),
+        "remote pane avatar {role_pane_avatar:?} should sit inside {role_pane_mark:?}"
+    );
+
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.chat_focus.focus(window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    visual.dispatch_action(crate::ToggleSessionInfo);
+    wait(&mut visual, "remote role S2 info shows role avatar", |v| {
+        v.debug_bounds("S2_CHAT_INFO_CARD").is_some()
+            && v.debug_bounds("CHAT_PANEL_AVATAR architect").is_some()
+    });
+    assert_eq!(
+        visual
+            .debug_bounds("CHAT_PANEL_AVATAR architect")
+            .unwrap()
+            .size,
+        gpui::size(px(28.), px(28.))
+    );
+
+    // 3. Legacy role-backed shell pane renders its role avatar in the pane header while
+    //    keeping terminal close/action behavior; plain shell keeps the shell icon.
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.select_remote_item(Item::Tab("tab-role-shell".into()), cx);
+        })
+        .unwrap();
+    wait(
+        &mut visual,
+        "legacy role-backed remote shell pane header shows role avatar",
+        |v| {
+            v.debug_bounds("PANE_HEADER:s-role-shell").is_some()
+                && v.debug_bounds("CHAT_ROLE_AVATAR:shell-ops")
+                    .is_some_and(|b| (f32::from(b.size.width) - 15.).abs() < 0.5)
+        },
+    );
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.select_remote_item(Item::Tab("tab-shell".into()), cx);
+        })
+        .unwrap();
+    wait(
+        &mut visual,
+        "plain remote shell pane header shows shell mark without role avatar",
+        |v| {
+            v.debug_bounds("PANE_HEADER:s-shell").is_some()
+                && v.debug_bounds("CHAT_ROLE_AVATAR:shell-ops").is_none()
+                && v.debug_bounds("PANE_RUNTIME_MARK:p1").is_some()
+        },
+    );
+
+    // 4. Remote link-to-chat picker choices preserve role_handle for renamed role chats,
+    //    fall back to runtime icon for older hosts without roleHandle, and keep shells out.
+    let choices = window
+        .read_with(&visual, |root, cx| {
+            root.front_page_sidebar()
+                .read(cx)
+                .chat_choices(Some("p"), None, cx)
+        })
+        .unwrap();
+    assert!(!choices
+        .iter()
+        .any(|choice| choice.session_id == "s-role-shell" || choice.session_id == "s-shell"));
+    let role_choice = choices
+        .iter()
+        .find(|choice| choice.session_id == "s-role")
+        .unwrap();
+    assert_eq!(role_choice.title, "Renamed design thread");
+    assert_eq!(role_choice.icon().role_avatar_seed(), Some("architect"));
+    let legacy_choice = choices
+        .iter()
+        .find(|choice| choice.session_id == "s-legacy")
+        .unwrap();
+    assert_eq!(legacy_choice.icon().role_avatar_seed(), None);
+    assert_eq!(legacy_choice.icon().asset_path(), "openai.svg");
+
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}

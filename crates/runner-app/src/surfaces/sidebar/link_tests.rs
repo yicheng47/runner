@@ -297,9 +297,16 @@ fn the_picker_lists_linked_chats_then_five_recent_and_searches_every_chat() {
         session_id: id.into(),
         title: format!("{id} chat"),
         runtime: "codex".into(),
+        role_handle: None,
         active_at: Some(active_at),
         missions,
     };
+    let role_choice = ChatChoice {
+        role_handle: Some("architect".into()),
+        ..choice("role-chat", 10, 0)
+    };
+    assert_eq!(role_choice.icon().role_avatar_seed(), Some("architect"));
+    assert_eq!(choice("plain", 1, 0).icon().asset_path(), "openai.svg");
     let chats = [
         choice("frontman", 1, 2),
         choice("old", 2, 0),
