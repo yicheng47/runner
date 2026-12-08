@@ -2026,7 +2026,7 @@ impl Element for TerminalElement {
                 std::mem::swap(&mut fg, &mut bg);
             }
             if flags.contains(Flags::DIM) {
-                fg = fg * 0.66;
+                fg = fg.dim_toward(bg);
             }
 
             let explicit_bg =
@@ -9396,5 +9396,138 @@ mod tests {
                 assert_eq!(span_gids(&snap_off, 11, "="), plain_eq);
             }
         }
+    }
+
+    #[test]
+    fn dim_text_blends_toward_cell_background_on_light_dark_and_inverse_cells() {
+        struct PaletteCaptureHost {
+            pane: WheelPane,
+            captured: Arc<Mutex<Option<CapturedPrepaint>>>,
+            palette: runner_terminal::palette::TerminalPalette,
+        }
+
+        impl Render for PaletteCaptureHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let style = TerminalStyle {
+                    palette: self.palette,
+                    font: crate::app_settings::AppSettings::default()
+                        .terminal_font_family
+                        .font(cx),
+                    font_size: 13.,
+                    app_zoom: 1.,
+                    line_height_factor: 1.2,
+                    copy_on_select: false,
+                };
+                let el = TerminalElement::new(
+                    Arc::clone(&self.pane.terminal),
+                    self.pane.interaction.clone(),
+                    self.pane.input.clone(),
+                    self.pane.focus.clone(),
+                    true,
+                    true,
+                    style,
+                );
+                div()
+                    .size_full()
+                    .child(div().w(px(600.)).h(px(180.)).child(CaptureTerminal {
+                        inner: el,
+                        out: Arc::clone(&self.captured),
+                    }))
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(RecordingRuntime::default());
+        let core = test_core(temp.path(), Arc::clone(&runtime));
+        let terminal = spawn_terminal(&core, &runtime, &probe_role(&core), temp.path());
+        let _view_lease = terminal.view();
+        let mut cx = TestAppContext::single();
+        cx.background_executor.allow_parking();
+        let pane = wheel_pane(&mut cx, &terminal);
+        let captured = Arc::new(Mutex::new(None));
+        let window = cx.add_window(|_, _| PaletteCaptureHost {
+            pane,
+            captured: Arc::clone(&captured),
+            palette: runner_terminal::palette::ROSE_PINE_DAWN,
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        visual.simulate_resize(gpui::size(px(640.), px(220.)));
+        visual.refresh().unwrap();
+        let target = window
+            .read_with(&visual, |host, cx| host.pane.interaction.read(cx).pane_size)
+            .unwrap()
+            .expect("TerminalElement::prepaint must record measured pane_size");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while terminal.size() != (target.cols, target.rows)
+            || terminal.viewport_snapshot().cols() != target.cols as usize
+            || terminal.viewport_snapshot().rows() != target.rows as usize
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "terminal resize to {target:?} was not published"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        emit_output(
+            &runtime,
+            &terminal,
+            b"\x1b[2J\x1b[Hnorm \x1b[2mdim\x1b[22m \x1b[2;4;9mdec\x1b[0m \x1b[7;2minv\x1b[0m \x1b[2m\xe8\xbf\x99\x1b[0m",
+            |t| snapshot_cell_char(t, 0, 17) == Some('这'),
+        );
+        window.update(&mut visual, |_, _, cx| cx.notify()).unwrap();
+        visual.refresh().unwrap();
+
+        let light = runner_terminal::palette::ROSE_PINE_DAWN;
+        let expected_light_normal = super::to_hsla(light.foreground, 1.);
+        let expected_light_dim = super::to_hsla(light.foreground.dim_toward(light.background), 1.);
+        let expected_light_inv_dim =
+            super::to_hsla(light.background.dim_toward(light.foreground), 1.);
+
+        let snap = captured.lock().unwrap().clone().unwrap();
+        let cell_color = |snap: &CapturedPrepaint, col: usize| -> gpui::Hsla {
+            snap.ascii_spans
+                .iter()
+                .find_map(|span| {
+                    if span.row == 0 && col >= span.col && col < span.col + span.colors.len() {
+                        Some(span.colors[col - span.col])
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| panic!("missing ASCII cell at col {col}"))
+        };
+
+        assert_eq!(cell_color(&snap, 0), expected_light_normal);
+        assert_eq!(cell_color(&snap, 5), expected_light_dim);
+        assert_eq!(cell_color(&snap, 9), expected_light_dim);
+        assert_eq!(cell_color(&snap, 13), expected_light_inv_dim);
+
+        let cjk = snap
+            .non_ascii_cells
+            .iter()
+            .find(|cell| cell.row == 0 && cell.col == 17)
+            .expect("missing dimmed CJK cell");
+        assert_eq!(cjk.color, expected_light_dim);
+
+        assert_eq!(snap.underlines.len(), 1);
+        assert_eq!(snap.underlines[0].style.color, Some(expected_light_dim));
+        assert_eq!(snap.strikethroughs.len(), 1);
+        assert_eq!(snap.strikethroughs[0].style.color, Some(expected_light_dim));
+
+        window
+            .update(&mut visual, |host, _, cx| {
+                host.palette = runner_terminal::palette::RUNNER;
+                cx.notify();
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+
+        let dark = runner_terminal::palette::RUNNER;
+        let expected_dark_dim = super::to_hsla(dark.foreground.dim_toward(dark.background), 1.);
+        let expected_dark_inv_dim = super::to_hsla(dark.background.dim_toward(dark.foreground), 1.);
+        let dark_snap = captured.lock().unwrap().clone().unwrap();
+        assert_eq!(cell_color(&dark_snap, 5), expected_dark_dim);
+        assert_eq!(cell_color(&dark_snap, 13), expected_dark_inv_dim);
     }
 }

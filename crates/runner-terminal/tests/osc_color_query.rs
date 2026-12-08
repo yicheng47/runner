@@ -127,3 +127,52 @@ fn primary_da_query_emits_pty_write() {
         "DA reply should be a CSI ? response, got {reply:?}"
     );
 }
+
+#[test]
+fn osc_overrides_keep_resolve_color_and_query_color_aligned_on_derived_slots() {
+    use runner_terminal::palette::{Color, NamedColor, Rgb};
+
+    let term = feed(b"\x1b]10;#102030\x07\x1b]11;#f0f0f0\x07\x1b]4;2;#208040\x07");
+    let screen = term.screen();
+    let base = palette::base_palette();
+    let theme = palette::RUNNER;
+    let override_fg = Rgb::new(0x10, 0x20, 0x30);
+    let override_bg = Rgb::new(0xf0, 0xf0, 0xf0);
+    let override_green = Rgb::new(0x20, 0x80, 0x40);
+
+    for named in [
+        NamedColor::DimBlack,
+        NamedColor::DimRed,
+        NamedColor::DimGreen,
+        NamedColor::DimYellow,
+        NamedColor::DimBlue,
+        NamedColor::DimMagenta,
+        NamedColor::DimCyan,
+        NamedColor::DimWhite,
+        NamedColor::BrightForeground,
+        NamedColor::DimForeground,
+    ] {
+        assert_eq!(
+            screen.resolve_color(Color::Named(named), &base, theme),
+            screen.query_color(named as usize, &base, theme),
+            "resolve_color and query_color diverged for {named:?}"
+        );
+    }
+
+    assert_eq!(
+        screen.query_color(NamedColor::DimForeground as usize, &base, theme),
+        override_fg.dim_toward(override_bg)
+    );
+    assert_eq!(
+        screen.query_color(NamedColor::DimGreen as usize, &base, theme),
+        override_green.dim_toward(override_bg)
+    );
+    assert_eq!(
+        screen.query_color(NamedColor::DimRed as usize, &base, theme),
+        base[1].dim_toward(override_bg)
+    );
+    assert_eq!(
+        screen.query_color(NamedColor::BrightForeground as usize, &base, theme),
+        theme.foreground
+    );
+}
