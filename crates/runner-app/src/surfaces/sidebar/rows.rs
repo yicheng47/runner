@@ -274,7 +274,7 @@ impl Sidebar {
                     SessionStatus::Stopped => status.lifecycle = Lifecycle::Stopped,
                     SessionStatus::Crashed => status.lifecycle = Lifecycle::Error,
                 }
-                if Runtime::parse(&member.agent_runtime).is_some_and(Runtime::is_shell)
+                if Runtime::parse(&member.identity.runtime).is_some_and(Runtime::is_shell)
                     && status.observation.program_status.is_none()
                     && !status_has_mandatory_attention(member, &status)
                 {

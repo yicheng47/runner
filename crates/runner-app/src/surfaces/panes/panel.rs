@@ -305,14 +305,35 @@ fn render_worktree_row(
     )
 }
 
+fn info_identity_slot(role_handle: Option<&str>, runtime: &str) -> AnyElement {
+    div()
+        .flex_none()
+        .size(rems(28. / 16.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(cfg!(test), |identity| {
+            let selector = role_handle
+                .map(|handle| format!("CHAT_PANEL_AVATAR {handle}"))
+                .unwrap_or_else(|| format!("CHAT_PANEL_MARK {runtime}"));
+            identity.debug_selector(move || selector.clone())
+        })
+        .child(if let Some(handle) = role_handle {
+            RoleAvatar::new(handle.to_owned(), 28.).into_any_element()
+        } else {
+            runtime_mark(runtime, 24.)
+        })
+        .into_any_element()
+}
+
 pub(super) fn render_s2_remote_chat_info_card(
     session: SessionDisplay,
     branch: Option<InfoBranchRow>,
     worktree_copy: Option<Entity<CopyValueButton>>,
     shortcut_hint: Option<String>,
 ) -> AnyElement {
-    let runtime = &session.agent_runtime;
-    let role_handle = session.role_avatar_seed();
+    let runtime = &session.identity.runtime;
+    let role_handle = session.identity.role_handle.as_deref();
     let location = resolve_info_location_rows(session.cwd.as_deref(), branch.as_ref());
     div()
         .when(cfg!(test), |el| {
@@ -334,25 +355,7 @@ pub(super) fn render_s2_remote_chat_info_card(
                         .flex()
                         .items_center()
                         .gap(rems(8. / 16.))
-                        .child(
-                            div()
-                                .flex_none()
-                                .size(rems(28. / 16.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .when(cfg!(test), |identity| {
-                                    let selector = role_handle
-                                        .map(|handle| format!("CHAT_PANEL_AVATAR {handle}"))
-                                        .unwrap_or_else(|| format!("CHAT_PANEL_MARK {runtime}"));
-                                    identity.debug_selector(move || selector.clone())
-                                })
-                                .child(if let Some(handle) = role_handle {
-                                    RoleAvatar::new(handle.to_owned(), 28.).into_any_element()
-                                } else {
-                                    runtime_mark(runtime, 24.)
-                                }),
-                        )
+                        .child(info_identity_slot(role_handle, runtime))
                         .child(if let Some(handle) = role_handle {
                             let label = format!("@{handle}");
                             div()
@@ -463,25 +466,10 @@ pub(super) fn render_s2_chat_info_card(
         .flex()
         .items_center()
         .gap(rems(10. / 16.))
-        .child(
-            div()
-                .flex_none()
-                .size(rems(28. / 16.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(cfg!(test), |identity| {
-                    identity.debug_selector(|| {
-                        role.map(|role| format!("CHAT_PANEL_AVATAR {}", role.handle))
-                            .unwrap_or_else(|| format!("CHAT_PANEL_MARK {}", detail.agent_runtime))
-                    })
-                })
-                .child(if let Some(role) = role {
-                    RoleAvatar::new(role.handle.clone(), 28.).into_any_element()
-                } else {
-                    runtime_mark(&detail.agent_runtime, 24.)
-                }),
-        )
+        .child(info_identity_slot(
+            role.map(|role| role.handle.as_str()),
+            &detail.agent_runtime,
+        ))
         .child(
             div()
                 .min_w(px(0.))

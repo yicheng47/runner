@@ -371,7 +371,7 @@ pub(super) fn sidebar_fork_menu_target(
     }
     let entry = members
         .first()
-        .filter(|entry| !Runtime::parse(&entry.agent_runtime).is_some_and(Runtime::is_shell))?;
+        .filter(|entry| !Runtime::parse(&entry.identity.runtime).is_some_and(Runtime::is_shell))?;
     let (disabled, reason) = if !entry.native_fork {
         (true, None)
     } else if !entry.forkable {

@@ -261,17 +261,8 @@ fn pane_body_opacity(grouped: bool, focused: bool) -> f32 {
     }
 }
 
-fn pane_identity_icon(runtime: Option<&str>, role_handle: Option<&str>) -> ChatIcon {
-    match (
-        runtime,
-        role_handle
-            .map(str::trim)
-            .filter(|handle| !handle.is_empty()),
-    ) {
-        (Some(_), Some(handle)) => ChatIcon::for_role_avatar(handle.to_owned()),
-        (Some(runtime), None) => ChatIcon::for_runtime(runtime),
-        (None, _) => ChatIcon::generic("plus.svg"),
-    }
+fn pane_identity_icon(identity: Option<&ChatIdentity>) -> ChatIcon {
+    identity.map_or_else(|| ChatIcon::generic("plus.svg"), ChatIdentity::icon)
 }
 
 fn starting_overlay_label(runtime: &str, fork_materializing: bool) -> Option<&'static str> {

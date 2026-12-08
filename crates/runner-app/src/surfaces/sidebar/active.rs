@@ -51,7 +51,7 @@ pub(super) fn active_group_for_row(row: &SidebarRow) -> ActiveGroup {
                 .iter()
                 .filter(|session| session.archived_at.is_none())
                 .all(|session| {
-                    Runtime::parse(&session.agent_runtime).is_some_and(Runtime::is_shell)
+                    Runtime::parse(&session.identity.runtime).is_some_and(Runtime::is_shell)
                 });
             if terminals_only {
                 ActiveGroup::Terminals
@@ -106,10 +106,12 @@ impl ActiveSidebarRow {
                 layout, members, ..
             } => {
                 let pane_count = layout.root.leaves().len();
-                let single_member = (pane_count == 1).then(|| members.first()).flatten();
+                let single_identity = (pane_count == 1)
+                    .then(|| members.first().map(|member| &member.identity))
+                    .flatten();
                 (
                     super::elements::tab_label_live(layout, members, live_title),
-                    super::menus::sidebar_tab_icon_for_member(pane_count, single_member),
+                    super::menus::sidebar_tab_icon(pane_count, single_identity),
                 )
             }
             SidebarRow::Mission { summary, .. } => {
@@ -143,7 +145,7 @@ fn active_session_status(
         SessionStatus::Stopped => status.lifecycle = Lifecycle::Stopped,
         SessionStatus::Crashed => status.lifecycle = Lifecycle::Error,
     }
-    if Runtime::parse(&session.agent_runtime).is_some_and(Runtime::is_shell)
+    if Runtime::parse(&session.identity.runtime).is_some_and(Runtime::is_shell)
         && status.observation.program_status.is_none()
     {
         status.observation.activity = if activity == Some(&SessionActivityState::Busy) {
@@ -279,7 +281,7 @@ impl Sidebar {
                     }
                     let mandatory = self.tab_has_mandatory_attention(members.iter().copied(), cx);
                     let is_shell = |session: &SessionDisplay| {
-                        Runtime::parse(&session.agent_runtime).is_some_and(Runtime::is_shell)
+                        Runtime::parse(&session.identity.runtime).is_some_and(Runtime::is_shell)
                     };
                     let terminals_only = members.iter().all(|session| is_shell(session));
                     let entries = members
@@ -1664,10 +1666,12 @@ impl Sidebar {
                     layout, members, ..
                 } => {
                     let pane_count = layout.root.leaves().len();
-                    let single_member = (pane_count == 1).then(|| members.first()).flatten();
+                    let single_identity = (pane_count == 1)
+                        .then(|| members.first().map(|member| &member.identity))
+                        .flatten();
                     (
                         super::elements::tab_label_live(layout, members, &live_title),
-                        super::menus::sidebar_tab_icon_for_member(pane_count, single_member),
+                        super::menus::sidebar_tab_icon(pane_count, single_identity),
                     )
                 }
                 SidebarRow::Mission { summary, .. } => {

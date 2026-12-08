@@ -1328,18 +1328,26 @@ fn tab_and_mission_menus_have_the_trimmed_item_lists() {
         (Some("unknown"), "message-square.svg"),
         (None, "message-square.svg"),
     ] {
-        assert_eq!(sidebar_tab_icon(1, runtime, None).asset_path(), path);
+        let plain = runtime.map(|runtime| ChatIdentity {
+            runtime: runtime.into(),
+            role_handle: None,
+        });
+        let role = ChatIdentity {
+            runtime: runtime.unwrap_or_default().into(),
+            role_handle: Some("architect".into()),
+        };
+        assert_eq!(sidebar_tab_icon(1, plain.as_ref()).asset_path(), path);
         assert_eq!(
-            sidebar_tab_icon(1, runtime, Some("architect")).role_avatar_seed(),
+            sidebar_tab_icon(1, Some(&role)).role_avatar_seed(),
             Some("architect")
         );
         for panes in [2, 3, 4] {
             assert_eq!(
-                sidebar_tab_icon(panes, runtime, None).asset_path(),
+                sidebar_tab_icon(panes, plain.as_ref()).asset_path(),
                 "columns-2.svg"
             );
             assert_eq!(
-                sidebar_tab_icon(panes, runtime, Some("architect")).asset_path(),
+                sidebar_tab_icon(panes, Some(&role)).asset_path(),
                 "columns-2.svg"
             );
         }

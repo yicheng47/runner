@@ -296,13 +296,18 @@ fn the_picker_lists_linked_chats_then_five_recent_and_searches_every_chat() {
     let choice = |id: &str, active_at: i64, missions: usize| ChatChoice {
         session_id: id.into(),
         title: format!("{id} chat"),
-        runtime: "codex".into(),
-        role_handle: None,
+        identity: ChatIdentity {
+            runtime: "codex".into(),
+            role_handle: None,
+        },
         active_at: Some(active_at),
         missions,
     };
     let role_choice = ChatChoice {
-        role_handle: Some("architect".into()),
+        identity: ChatIdentity {
+            runtime: "codex".into(),
+            role_handle: Some("architect".into()),
+        },
         ..choice("role-chat", 10, 0)
     };
     assert_eq!(role_choice.icon().role_avatar_seed(), Some("architect"));

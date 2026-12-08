@@ -293,7 +293,7 @@ impl WorkspaceAction {
                 .iter()
                 .filter_map(|id| {
                     root.front_page_session(id, cx).map(|session| {
-                        let operation = if session.agent_runtime == "shell" {
+                        let operation = if session.identity.runtime == "shell" {
                             ArchiveSessionOperation::CloseTerminal
                         } else {
                             let running = session.status == SessionStatus::Running;
@@ -806,7 +806,7 @@ impl NativeRoot {
                 .focused_session_id()
                 .and_then(|id| self.front_page_session(id, cx))
             {
-                Some(session) if session.agent_runtime == "shell" => {
+                Some(session) if session.identity.runtime == "shell" => {
                     self.request_close_terminal_pane(&pane, &session.session_id, window, cx)
                 }
                 Some(session) => {
@@ -819,7 +819,7 @@ impl NativeRoot {
             .and_then(|id| self.front_page_session(id, cx))
             .filter(|_| layout.all_session_ids().len() == 1)
         {
-            if session.agent_runtime == "shell" {
+            if session.identity.runtime == "shell" {
                 self.request_close_terminal_tab(&layout.id, &session.session_id, window, cx);
             } else {
                 self.request_close_chat_pane(

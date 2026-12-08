@@ -22,7 +22,7 @@ impl NativeRoot {
                 .into_any_element();
         };
         let label = session_label(detail);
-        let header_icon = ChatIcon::for_direct_session(detail);
+        let header_icon = ChatIdentity::direct(detail).icon();
         let session_id = detail.session_id.clone();
         let is_chat = detail.agent_runtime != "shell";
         let back_label = if detail.handle.is_some() {

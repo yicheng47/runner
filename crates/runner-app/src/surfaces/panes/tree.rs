@@ -232,12 +232,12 @@ impl NativeRoot {
         cx: &mut Context<Self>,
     ) -> Option<Entity<PopoverMenu>> {
         let session_id = &entry.session_id;
-        let is_chat = entry.agent_runtime != "shell";
+        let is_chat = entry.identity.runtime != "shell";
         let secondary = self.cached_chat_secondary_state(session_id).secondary;
         let pinned = self.front_page_sidebar().read(cx).tab_pinned(tab_id, cx);
         let client = self.front_page_client(cx);
         let actions = pane_menu_actions(
-            &entry.agent_runtime,
+            &entry.identity.runtime,
             secondary,
             pinned.is_some(),
             |features| client.supports(features),
@@ -352,7 +352,7 @@ impl NativeRoot {
         let pinned = self.front_page_sidebar().read(cx).tab_pinned(&tab_id, cx);
         let client = self.front_page_client(cx);
         let actions = pane_menu_actions(
-            &entry.agent_runtime,
+            &entry.identity.runtime,
             secondary,
             pinned.is_some(),
             |features| client.supports(features),

@@ -549,7 +549,7 @@ impl NativeRoot {
                 .iter()
                 .filter(|id| {
                     self.front_page_session(id, cx)
-                        .is_some_and(|session| session.agent_runtime == "shell")
+                        .is_some_and(|session| session.identity.runtime == "shell")
                 })
                 .count();
             let confirmation_body = super::super::sidebar::archive_confirmation_counts(

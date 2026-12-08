@@ -8,7 +8,7 @@ use super::elements::sidebar_row_trailing_slot;
 use super::elements::sidebar_tab_target;
 use super::elements::tab_label_live;
 use super::elements::tab_shortcut_pill;
-use super::menus::sidebar_tab_icon_for_member;
+use super::menus::sidebar_tab_icon;
 use super::menus::MenuOrigin;
 
 use super::*;
@@ -242,8 +242,10 @@ impl Sidebar {
         let target = sidebar_tab_target(&layout, &members);
         let click_tab = node.id.clone();
         let click_session = target.session_id.clone();
-        let single_member = (pane_count == 1).then(|| members.first()).flatten();
-        let leaf_icon = sidebar_tab_icon_for_member(pane_count, single_member);
+        let single_identity = (pane_count == 1)
+            .then(|| members.first().map(|member| &member.identity))
+            .flatten();
+        let leaf_icon = sidebar_tab_icon(pane_count, single_identity);
         let location = self.tab_location(&node, &members, cx);
         let menu_node = node.clone();
         let menu_layout = layout.clone();
