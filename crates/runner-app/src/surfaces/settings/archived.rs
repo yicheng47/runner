@@ -161,6 +161,10 @@ impl ArchivedPane {
         self.search.read(cx).is_composing()
     }
 
+    pub(crate) fn search_field(&self) -> Entity<TextField> {
+        self.search.clone()
+    }
+
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.loading || !self.restoring.is_empty() || self.confirm.is_submitting() {
             return;

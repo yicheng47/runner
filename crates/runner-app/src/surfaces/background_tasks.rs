@@ -46,6 +46,10 @@ impl BackgroundTasks {
     pub(crate) fn task(&self, runtime: Runtime) -> Option<&RuntimeUpdateTask> {
         self.tasks.iter().find(|task| task.runtime == runtime)
     }
+
+    pub(crate) fn list_open(&self) -> bool {
+        !self.hidden && !self.tasks.is_empty() && self.open
+    }
 }
 
 pub(crate) fn label(task: &RuntimeUpdateTask) -> String {

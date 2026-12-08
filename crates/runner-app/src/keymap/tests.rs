@@ -1938,3 +1938,99 @@ fn saved_0_21_1_windows_shortcuts_are_not_taken_over_by_new_palette_defaults() {
         }
     });
 }
+
+#[test]
+fn find_in_settings_binds_cmd_or_ctrl_f_only_inside_settings_and_suspends_during_recording() {
+    let settings_find = if cfg!(target_os = "macos") {
+        "cmd-f"
+    } else {
+        "ctrl-f"
+    };
+    assert!(entries()
+        .iter()
+        .all(|entry| entry.id != "find-in-settings" && entry.id != "search-settings"));
+
+    let cx = gpui::TestAppContext::single();
+    cx.update(|cx| {
+        for mode in [
+            TerminalCtrlKeys::RunnerFirst,
+            TerminalCtrlKeys::TerminalFirst,
+        ] {
+            install_bindings(cx, &KeymapOverrides::new(), mode, false);
+            for stack in [
+                &["Root", "Settings"][..],
+                &["Root", "Settings", "TextInput"],
+            ] {
+                assert_fires(cx, settings_find, stack, Some(&crate::FindInSettings));
+            }
+            assert_fires(cx, settings_find, SIDEBAR, None);
+            assert_fires(
+                cx,
+                settings_find,
+                &["Root", "FileViewer"],
+                Some(&FindInFile),
+            );
+            #[cfg(target_os = "macos")]
+            assert_fires(cx, settings_find, TERMINAL, Some(&FindInTerminal));
+            #[cfg(any(windows, target_os = "linux"))]
+            {
+                assert_fires(cx, "ctrl-f", TERMINAL, None);
+                assert_fires(cx, "ctrl-shift-f", &["Root", "Settings"], None);
+                assert_fires(cx, "ctrl-shift-f", TERMINAL, Some(&FindInTerminal));
+            }
+        }
+
+        // Inside Settings, FindInSettings still wins over a global shortcut
+        // explicitly rebound to Cmd+F / Ctrl+F.
+        let mut overrides = KeymapOverrides::new();
+        overrides.insert("find-in-terminal".into(), None);
+        let find_combo =
+            combo_from_keystroke(&Keystroke::parse_with_os(settings_find, host_os()).unwrap())
+                .unwrap();
+        overrides.insert("open-settings".into(), Some(find_combo));
+        install_bindings(cx, &overrides, TerminalCtrlKeys::RunnerFirst, false);
+        for stack in [
+            &["Root", "Settings"][..],
+            &["Root", "Settings", "TextInput"],
+        ] {
+            assert_fires(cx, settings_find, stack, Some(&crate::FindInSettings));
+        }
+        assert_fires(cx, settings_find, SIDEBAR, Some(&OpenSettings));
+
+        // Suspending shortcuts during key recording drops FindInSettings so
+        // users can record Cmd+F / Ctrl+F cleanly.
+        install_bindings(
+            cx,
+            &KeymapOverrides::new(),
+            TerminalCtrlKeys::RunnerFirst,
+            true,
+        );
+        let keymap = cx.key_bindings();
+        assert_eq!(
+            keymap
+                .borrow()
+                .bindings_for_action(&crate::FindInSettings)
+                .count(),
+            0
+        );
+        assert_fires(cx, settings_find, &["Root", "Settings"], None);
+    });
+
+    assert!(is_settings_find_keystroke(
+        &Keystroke::parse_with_os(settings_find, host_os()).unwrap()
+    ));
+    assert!(!is_settings_find_keystroke(
+        &Keystroke::parse_with_os("ctrl-shift-f", host_os()).unwrap()
+    ));
+    assert!(!is_settings_find_keystroke(
+        &Keystroke::parse_with_os("shift-cmd-f", host_os()).unwrap()
+    ));
+    #[cfg(target_os = "macos")]
+    assert!(!is_settings_find_keystroke(
+        &Keystroke::parse_with_os("ctrl-f", host_os()).unwrap()
+    ));
+    #[cfg(any(windows, target_os = "linux"))]
+    assert!(!is_settings_find_keystroke(
+        &Keystroke::parse_with_os("cmd-f", host_os()).unwrap()
+    ));
+}

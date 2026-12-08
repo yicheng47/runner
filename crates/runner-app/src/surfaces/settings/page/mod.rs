@@ -398,6 +398,7 @@ impl SettingsState {
     pub(crate) fn new(
         root: Entity<NativeRoot>,
         settings: &AppSettings,
+        window: &Window,
         cx: &mut Context<NativeRoot>,
     ) -> Self {
         let search = cx.new(|input_cx| {
@@ -636,6 +637,26 @@ impl SettingsState {
                 this.schedule_settings_save(cx);
             }
         });
+        // Catch Cmd/Ctrl+F when Settings is open but focus fell outside `SETTINGS_CHROME`
+        // (for example after an unmounted control or window blur), where context-scoped
+        // keybindings do not match.
+        let window_handle = window.window_handle();
+        let find_root = root.downgrade();
+        let find_interceptor = cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() != window_handle
+                || !keymap::is_settings_find_keystroke(&event.keystroke)
+            {
+                return;
+            }
+            let _ = find_root.update(cx, |this, cx| {
+                if this.route == AppRoute::Settings
+                    && !this.settings_page_contains_focused(window, cx)
+                    && this.focus_settings_search(window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            });
+        });
         Self {
             remote: settings::remote::RemotePaneState::new(cx),
             sidebar: SidebarSettingsState::new(settings.sidebar.active_session_preset(), cx),
@@ -682,7 +703,48 @@ impl SettingsState {
                 search_subscription,
                 shortcut_search_subscription,
                 working_dir_subscription,
+                find_interceptor,
             ],
+        }
+    }
+
+    fn has_open_popup(&self, cx: &gpui::App) -> bool {
+        let select_open = |select: &Entity<StyledSelect>| select.read(cx).is_open();
+        match self.pane {
+            SettingsPane::General => {
+                select_open(&self.language)
+                    || select_open(&self.file_link_editor)
+                    || select_open(&self.quit_behavior)
+            }
+            SettingsPane::Missions => select_open(&self.default_crew),
+            SettingsPane::Sidebar => self.sidebar.status_menu_open,
+            SettingsPane::Notifications => select_open(&self.usage_threshold),
+            SettingsPane::Terminal => {
+                select_open(&self.terminal_font)
+                    || select_open(&self.terminal_cursor)
+                    || select_open(&self.terminal_scrollback)
+                    || {
+                        #[cfg(target_os = "macos")]
+                        {
+                            select_open(&self.option_as_meta)
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            false
+                        }
+                    }
+            }
+            SettingsPane::Files => {
+                select_open(&self.file_icons)
+                    || select_open(&self.files_font)
+                    || select_open(&self.markdown_open_as)
+            }
+            SettingsPane::Usage => select_open(&self.usage_interval),
+            SettingsPane::Agents => self
+                .agents
+                .as_ref()
+                .is_some_and(|agents| agents.read(cx).has_open_menu(cx)),
+            _ => false,
         }
     }
 }
@@ -862,6 +924,10 @@ impl NativeRoot {
 
     pub(crate) fn focus_settings_page(&self, window: &mut Window, cx: &mut App) {
         self.settings_page.focus.focus(window, cx);
+    }
+
+    pub(crate) fn settings_page_contains_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.settings_page.focus.contains_focused(window, cx)
     }
 
     pub(crate) fn shortcut_recording_active(&self) -> bool {
@@ -1516,6 +1582,59 @@ impl NativeRoot {
                     .archived
                     .as_ref()
                     .is_some_and(|archived| archived.read(cx).confirm_open()))
+    }
+
+    fn settings_search_blocked(&self, cx: &gpui::App) -> bool {
+        self.shortcut_recording_active()
+            || self.settings_escape_blocked(cx)
+            || self.agent_tasks.list_open()
+            || (self.settings_page.pane == SettingsPane::Archived
+                && self
+                    .settings_page
+                    .archived
+                    .as_ref()
+                    .is_some_and(|archived| archived.read(cx).is_composing(cx)))
+            || self.settings_page.has_open_popup(cx)
+    }
+
+    fn settings_search_target(&self, cx: &gpui::App) -> (Entity<TextField>, bool) {
+        match self.settings_page.pane {
+            SettingsPane::Shortcuts => (self.settings_page.shortcut_search.clone(), true),
+            SettingsPane::Archived => self
+                .settings_page
+                .archived
+                .as_ref()
+                .map(|pane| (pane.read(cx).search_field(), true))
+                .unwrap_or_else(|| (self.settings_page.search.clone(), false)),
+            SettingsPane::Agents => self
+                .settings_page
+                .agents
+                .as_ref()
+                .and_then(|pane| pane.read(cx).visible_search_field(cx))
+                .map(|field| (field, true))
+                .unwrap_or_else(|| (self.settings_page.search.clone(), false)),
+            _ => (self.settings_page.search.clone(), false),
+        }
+    }
+
+    pub(crate) fn focus_settings_search(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.route != AppRoute::Settings || self.settings_search_blocked(cx) {
+            return false;
+        }
+        let (field, in_content_pane) = self.settings_search_target(cx);
+        field.update(cx, |field, field_cx| {
+            field.select_all(field_cx);
+            field.focus_handle().focus(window, field_cx);
+        });
+        if in_content_pane {
+            self.reset_settings_scroll(cx);
+        }
+        cx.notify();
+        true
     }
 
     pub(crate) fn handle_settings_escape(

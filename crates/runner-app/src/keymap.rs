@@ -8,14 +8,15 @@ use crate::{Hide, HideOthers, Minimize, Quit, QuitAndStopSessions};
 
 use crate::{CloseFileTab, FindInFile, NextFileTab, PreviousFileTab};
 use crate::{
-    CloseTab, CloseWindow, CommandPalette, ConfirmStartChat, Copy, FindInTerminal, FocusNextPane,
-    FocusPreviousPane, MissionTabNext, MissionTabPrevious, NavigateNextPage, NavigatePreviousPage,
-    NewMission, NewTab, NewTerminal, NewWindow, OpenCommands, OpenSettings, Paste, PinTab,
-    ReconnectComputer, ResumeFocusedSession, ReturnToThisComputer, SearchFiles, SelectTab1,
-    SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8, SelectTab9,
-    ShowChanges, ShowFiles, ShowSessions, SplitPaneDown, SplitPaneRight, StopFocusedSession,
-    SwitchComputer, SwitchSidebarView, ToggleFullscreen, ToggleMaximizePane, ToggleRightSidebar,
-    ToggleSessionInfo, ToggleSidebar, ToggleTerminalDrawer, ZoomIn, ZoomOut, ZoomReset,
+    CloseTab, CloseWindow, CommandPalette, ConfirmStartChat, Copy, FindInSettings, FindInTerminal,
+    FocusNextPane, FocusPreviousPane, MissionTabNext, MissionTabPrevious, NavigateNextPage,
+    NavigatePreviousPage, NewMission, NewTab, NewTerminal, NewWindow, OpenCommands, OpenSettings,
+    Paste, PinTab, ReconnectComputer, ResumeFocusedSession, ReturnToThisComputer, SearchFiles,
+    SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8,
+    SelectTab9, ShowChanges, ShowFiles, ShowSessions, SplitPaneDown, SplitPaneRight,
+    StopFocusedSession, SwitchComputer, SwitchSidebarView, ToggleFullscreen, ToggleMaximizePane,
+    ToggleRightSidebar, ToggleSessionInfo, ToggleSidebar, ToggleTerminalDrawer, ZoomIn, ZoomOut,
+    ZoomReset,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1423,7 +1424,39 @@ pub(crate) fn install_bindings(
     }
     // After app zoom's own bindings, which a later binding outranks.
     install_file_zoom_bindings(cx, overrides);
+    install_settings_bindings(cx);
     install_modal_bindings(cx);
+}
+
+fn install_settings_bindings(cx: &mut App) {
+    // Double negation checks the whole context stack at the focused control's depth;
+    // loading after user bindings wins ties inside Settings, and staying out of
+    // `install_modal_bindings` keeps shortcut recording free to capture Cmd/Ctrl+F.
+    let context = Some("!(!Settings)");
+    cx.bind_keys([
+        #[cfg(target_os = "macos")]
+        load_binding("cmd-f", FindInSettings, context, cx),
+        #[cfg(any(windows, target_os = "linux"))]
+        load_binding("ctrl-f", FindInSettings, context, cx),
+    ]);
+}
+
+pub(crate) fn is_settings_find_keystroke(keystroke: &Keystroke) -> bool {
+    let modifiers = keystroke.modifiers;
+    let key = keystroke.key.eq_ignore_ascii_case("f");
+    #[cfg(target_os = "macos")]
+    let matches_mods = modifiers.platform
+        && !modifiers.control
+        && !modifiers.alt
+        && !modifiers.shift
+        && !modifiers.function;
+    #[cfg(not(target_os = "macos"))]
+    let matches_mods = modifiers.control
+        && !modifiers.platform
+        && !modifiers.alt
+        && !modifiers.shift
+        && !modifiers.function;
+    key && matches_mods
 }
 
 fn install_modal_bindings(cx: &mut App) {

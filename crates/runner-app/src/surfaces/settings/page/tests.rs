@@ -3451,3 +3451,653 @@ fn unassigned_default_shortcuts_stay_unassigned_and_clear_back_to_unassigned() {
         });
     }
 }
+
+fn settings_find_keystroke() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "cmd-f"
+    } else {
+        "ctrl-f"
+    }
+}
+
+fn test_runtime_status(
+    name: runner_core::Runtime,
+    display_name: &str,
+    command: &str,
+    state: runner_core::protocol::runtime::RuntimeRowState,
+) -> runner_core::protocol::runtime::RuntimeExecutableStatus {
+    runner_core::protocol::runtime::RuntimeExecutableStatus {
+        launch_options: Default::default(),
+        name,
+        display_name: display_name.into(),
+        command: command.into(),
+        default_model: None,
+        default_effort: None,
+        detected_path: (state == runner_core::protocol::runtime::RuntimeRowState::Detected)
+            .then(|| format!("/usr/local/bin/{command}")),
+        override_path: None,
+        effective_command: (state == runner_core::protocol::runtime::RuntimeRowState::Detected)
+            .then(|| format!("/usr/local/bin/{command}")),
+        effective_source: None,
+        state,
+        invalid_reason: None,
+        installed_version: None,
+        available_version: None,
+        min_version: None,
+        below_minimum: false,
+        sign_in: Default::default(),
+    }
+}
+
+#[test]
+fn settings_find_shortcut_focuses_visible_search_selects_query_and_resets_pane_scroll() {
+    use gpui::{point, size, TestAppContext, VisualTestContext};
+    use runner_core::protocol::runtime::{
+        RuntimeRowState, RuntimeStatusResponse, ShellDiscoveryStatus,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    cx.update(|cx| {
+        keymap::install_bindings(
+            cx,
+            &keymap::KeymapOverrides::new(),
+            keymap::TerminalCtrlKeys::RunnerFirst,
+            false,
+        );
+    });
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let host = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "settings-find-shortcut".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1200.), px(900.)));
+    let find_key = settings_find_keystroke();
+
+    // General pane: focuses left-rail "Search settings..." and selects existing query on repeat.
+    host.update(&mut visual, |root, window, cx| {
+        root.enter_settings_pane(SettingsPane::General, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.simulate_keystrokes(find_key);
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        assert!(root.settings_page.search.read(cx).text().is_empty());
+        assert!(root
+            .settings_page
+            .search
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+    })
+    .unwrap();
+    visual.simulate_input("term");
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        assert_eq!(root.settings_page.search.read(cx).text(), "term");
+        root.focus_settings_page(window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.simulate_keystrokes(find_key);
+    visual.run_until_parked();
+    visual.simulate_input("font");
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        assert!(root
+            .settings_page
+            .search
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+        assert_eq!(
+            root.settings_page.search.read(cx).text(),
+            "font",
+            "re-pressing Find should select the existing query so typing replaces it"
+        );
+    })
+    .unwrap();
+
+    // Unfocused and root-focused fallbacks on Settings still reach the search field.
+    host.update(&mut visual, |_, window, cx| {
+        window.blur(cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.simulate_keystrokes(find_key);
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        assert!(root
+            .settings_page
+            .search
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+        root.root_focus.focus(window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.simulate_keystrokes(find_key);
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        assert!(root
+            .settings_page
+            .search
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+    })
+    .unwrap();
+
+    // Shortcuts pane: focuses shortcut_search, resets content scroll, and selects existing query.
+    host.update(&mut visual, |root, window, cx| {
+        root.enter_settings_pane(SettingsPane::Shortcuts, window, cx);
+        root.settings_page
+            .content_scroll
+            .set_offset(point(px(0.), px(-240.)));
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.simulate_keystrokes(find_key);
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        assert!(root
+            .settings_page
+            .shortcut_search
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+        assert!(!root
+            .settings_page
+            .search
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+        assert_eq!(root.settings_page.content_scroll.offset().y, px(0.));
+    })
+    .unwrap();
+    visual.simulate_input("zoom");
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        assert_eq!(root.settings_page.shortcut_search.read(cx).text(), "zoom");
+        root.focus_settings_page(window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.simulate_keystrokes(find_key);
+    visual.run_until_parked();
+    visual.simulate_input("pin");
+    visual.run_until_parked();
+    host.update(&mut visual, |root, _, cx| {
+        assert_eq!(root.settings_page.shortcut_search.read(cx).text(), "pin");
+    })
+    .unwrap();
+
+    // Archived pane: focuses archived search and resets content scroll.
+    host.update(&mut visual, |root, window, cx| {
+        root.enter_settings_pane(SettingsPane::Archived, window, cx);
+        root.settings_page
+            .content_scroll
+            .set_offset(point(px(0.), px(-180.)));
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.simulate_keystrokes(find_key);
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        let archived_search = root
+            .settings_page
+            .archived
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .search_field();
+        assert!(archived_search.read(cx).focus_handle().is_focused(window));
+        assert!(!root
+            .settings_page
+            .search
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+        assert_eq!(root.settings_page.content_scroll.offset().y, px(0.));
+    })
+    .unwrap();
+
+    // Agents pane: list and General tab focus left-rail search; installed Skills/MCP tabs focus
+    // their pane search and reset scroll; uninstalled agent falls back to left-rail search.
+    host.update(&mut visual, |root, window, cx| {
+        root.enter_settings_pane(SettingsPane::Agents, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let agents = host
+        .read_with(&visual, |root, cx| {
+            let agents = root.settings_page.agents.clone().unwrap();
+            assert!(!agents.read(cx).is_loading());
+            agents
+        })
+        .unwrap();
+    agents.update(&mut visual, |pane, cx| {
+        pane.set_status_for_test(
+            RuntimeStatusResponse {
+                shell: ShellDiscoveryStatus {
+                    shell: Some("/bin/zsh".into()),
+                    outcome: None,
+                    duration_ms: None,
+                    checking: false,
+                    using_last_known_good: false,
+                    last_known_good_captured_at: None,
+                },
+                npm_available: false,
+                runtimes: vec![
+                    test_runtime_status(
+                        runner_core::Runtime::Codex,
+                        "Codex",
+                        "codex",
+                        RuntimeRowState::Detected,
+                    ),
+                    test_runtime_status(
+                        runner_core::Runtime::Pi,
+                        "pi",
+                        "pi",
+                        RuntimeRowState::NotFound,
+                    ),
+                ],
+            },
+            cx,
+        );
+    });
+    visual.run_until_parked();
+
+    // Agents list -> left-rail search.
+    visual.simulate_keystrokes(find_key);
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        assert!(root
+            .settings_page
+            .search
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+        root.focus_settings_page(window, cx);
+    })
+    .unwrap();
+
+    // Installed Codex -> General tab -> left-rail search.
+    agents.update(&mut visual, |pane, cx| {
+        pane.open_runtime(runner_core::Runtime::Codex, cx);
+    });
+    visual.run_until_parked();
+    visual.simulate_keystrokes(find_key);
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        assert!(root
+            .settings_page
+            .search
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+        root.focus_settings_page(window, cx);
+    })
+    .unwrap();
+
+    // Installed Codex -> Skills tab -> skills search + scroll reset.
+    agents.update(&mut visual, |pane, cx| {
+        pane.select_tab_for_test(settings::agents::AgentTab::Skills, cx);
+    });
+    host.update(&mut visual, |root, _, _| {
+        root.settings_page
+            .content_scroll
+            .set_offset(point(px(0.), px(-160.)));
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.simulate_keystrokes(find_key);
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        let skills_search = agents.read(cx).skills.read(cx).search_field();
+        assert!(skills_search.read(cx).focus_handle().is_focused(window));
+        assert_eq!(root.settings_page.content_scroll.offset().y, px(0.));
+        root.focus_settings_page(window, cx);
+    })
+    .unwrap();
+
+    // Installed Codex -> MCP tab -> mcp search + scroll reset.
+    agents.update(&mut visual, |pane, cx| {
+        pane.select_tab_for_test(settings::agents::AgentTab::Mcp, cx);
+    });
+    host.update(&mut visual, |root, _, _| {
+        root.settings_page
+            .content_scroll
+            .set_offset(point(px(0.), px(-160.)));
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.simulate_keystrokes(find_key);
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        let mcp_search = agents.read(cx).mcp.read(cx).search_field();
+        assert!(mcp_search.read(cx).focus_handle().is_focused(window));
+        assert_eq!(root.settings_page.content_scroll.offset().y, px(0.));
+        root.focus_settings_page(window, cx);
+    })
+    .unwrap();
+
+    // Uninstalled agent (NotFound) still renders supported Skills/MCP tabs: Skills focuses
+    // skills.search and resets scroll, while General and unsupported MCP fall back to the rail.
+    agents.update(&mut visual, |pane, cx| {
+        pane.open_runtime(runner_core::Runtime::Pi, cx);
+    });
+    visual.run_until_parked();
+    visual.simulate_keystrokes(find_key);
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        assert!(root
+            .settings_page
+            .search
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+        root.focus_settings_page(window, cx);
+    })
+    .unwrap();
+
+    agents.update(&mut visual, |pane, cx| {
+        pane.select_tab_for_test(settings::agents::AgentTab::Skills, cx);
+    });
+    host.update(&mut visual, |root, _, _| {
+        root.settings_page
+            .content_scroll
+            .set_offset(point(px(0.), px(-160.)));
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.simulate_keystrokes(find_key);
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        let skills_search = agents.read(cx).skills.read(cx).search_field();
+        assert!(skills_search.read(cx).focus_handle().is_focused(window));
+        assert!(!root
+            .settings_page
+            .search
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+        assert_eq!(root.settings_page.content_scroll.offset().y, px(0.));
+        root.focus_settings_page(window, cx);
+    })
+    .unwrap();
+
+    agents.update(&mut visual, |pane, cx| {
+        pane.select_tab_for_test(settings::agents::AgentTab::Mcp, cx);
+    });
+    visual.run_until_parked();
+    visual.simulate_keystrokes(find_key);
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        assert!(root
+            .settings_page
+            .search
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+    })
+    .unwrap();
+}
+
+#[test]
+fn settings_find_shortcut_yields_to_recording_popups_and_overlays() {
+    use gpui::{size, TestAppContext, VisualTestContext};
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    cx.update(|cx| {
+        keymap::install_bindings(
+            cx,
+            &keymap::KeymapOverrides::new(),
+            keymap::TerminalCtrlKeys::RunnerFirst,
+            false,
+        );
+    });
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let host = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "settings-find-guards".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1200.), px(900.)));
+    let find_key = settings_find_keystroke();
+
+    // 1. Shortcut recording still captures Cmd+F / Ctrl+F instead of jumping to search.
+    host.update(&mut visual, |root, window, cx| {
+        root.enter_settings_pane(SettingsPane::Shortcuts, window, cx);
+        root.start_shortcut_recording("new-chat", window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.simulate_keystrokes(find_key);
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        assert!(!root
+            .settings_page
+            .shortcut_search
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+        assert!(!root
+            .settings_page
+            .search
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(root.shortcut_recording_active());
+            assert!(root.settings_page.shortcut_conflict.is_some());
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            assert!(!root.shortcut_recording_active());
+            let saved = root
+                .settings(cx)
+                .keymap_overrides
+                .get("new-chat")
+                .and_then(|combo| combo.as_ref())
+                .expect("Ctrl+F should be recorded as the new-chat override");
+            assert_eq!(saved.code, "KeyF");
+            assert!(saved.ctrl);
+        }
+        root.finish_shortcut_recording(window, cx);
+        root.reset_shortcut_overrides(window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+
+    // 2. Open StyledSelect dropdown prevents stealing focus behind the menu.
+    host.update(&mut visual, |root, window, cx| {
+        root.enter_settings_pane(SettingsPane::General, window, cx);
+        root.settings_page
+            .language
+            .read(cx)
+            .focus_handle()
+            .focus(window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.simulate_keystrokes("space");
+    visual.run_until_parked();
+    host.read_with(&visual, |root, cx| {
+        assert!(root.settings_page.language.read(cx).is_open());
+    })
+    .unwrap();
+    visual.simulate_keystrokes(find_key);
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        assert!(root.settings_page.language.read(cx).is_open());
+        assert!(!root
+            .settings_page
+            .search
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+        root.settings_page
+            .language
+            .update(cx, |select, cx| select.close(cx));
+        root.focus_settings_page(window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+
+    // 3. Open Usage popover blocks Find in Settings.
+    host.update(&mut visual, |root, _, _| {
+        root.usage.open = true;
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.simulate_keystrokes(find_key);
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        assert!(!root
+            .settings_page
+            .search
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+        root.usage.close();
+    })
+    .unwrap();
+    visual.run_until_parked();
+
+    // 4. Open Sidebar status menu blocks Find in Settings.
+    host.update(&mut visual, |root, window, cx| {
+        root.enter_settings_pane(SettingsPane::Sidebar, window, cx);
+        root.settings_page.sidebar.status_menu_open = true;
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.simulate_keystrokes(find_key);
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        assert!(!root
+            .settings_page
+            .search
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+        root.settings_page.sidebar.close_status_menu();
+    })
+    .unwrap();
+    visual.run_until_parked();
+
+    // 5. Expanded background-task list mounted outside SETTINGS_CHROME blocks Find (both inside
+    // chrome and on the outside-chrome interceptor path); collapsing to the pill unblocks it.
+    host.update(&mut visual, |root, window, cx| {
+        root.enter_settings_pane(SettingsPane::General, window, cx);
+        root.agent_tasks
+            .apply(vec![runner_core::protocol::RuntimeUpdateTask {
+                id: "codex".into(),
+                runtime: runner_core::Runtime::Codex,
+                kind: runner_core::protocol::RuntimeTaskKind::Update,
+                state: runner_core::protocol::RuntimeUpdateState::Running,
+                from_version: Some("0.166.0".into()),
+                to_version: Some("0.167.0".into()),
+                step: "Updating…".into(),
+                message: None,
+                exit_code: None,
+                installed_version: None,
+                running_sessions: 0,
+            }]);
+        root.agent_tasks.open = true;
+        cx.notify();
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("BACKGROUND_TASK_LIST").is_some());
+
+    // Inside SETTINGS_CHROME -> FindInSettings action yields.
+    visual.simulate_keystrokes(find_key);
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        assert!(!root
+            .settings_page
+            .search
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+        // Outside SETTINGS_CHROME (focused task-list button via Tab navigation) -> interceptor yields.
+        root.root_focus.focus(window, cx);
+        window.focus_prev(cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let task_button_focus = host
+        .update(&mut visual, |root, window, cx| {
+            let focused = window
+                .focused(cx)
+                .expect("focus_prev should focus a background-task button");
+            assert!(
+                !root.settings_page_contains_focused(window, cx),
+                "background-task button focus must sit outside SETTINGS_CHROME"
+            );
+            focused
+        })
+        .unwrap();
+    visual.simulate_keystrokes(find_key);
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        assert!(task_button_focus.is_focused(window));
+        assert!(!root
+            .settings_page
+            .search
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+        // Unfocused outside SETTINGS_CHROME -> interceptor yields while list is open.
+        window.blur(cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.simulate_keystrokes(find_key);
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        assert!(!root
+            .settings_page
+            .search
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+        // Collapsed pill alone does not block Settings search.
+        root.agent_tasks.open = false;
+        cx.notify();
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.simulate_keystrokes(find_key);
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        assert!(root
+            .settings_page
+            .search
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+        root.agent_tasks.apply(Vec::new());
+    })
+    .unwrap();
+}
