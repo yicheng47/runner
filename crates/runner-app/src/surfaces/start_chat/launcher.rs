@@ -122,6 +122,8 @@ pub(crate) struct ChatLauncher {
     host_account: Option<String>,
     loading: bool,
     catalog_requested: bool,
+    catalog_loaded: bool,
+    catalog_gen: u64,
     pending: Option<Choice>,
     launched_session: Option<String>,
     started: Option<(EntryKey, String)>,
@@ -549,6 +551,8 @@ impl ChatLauncher {
             host_account: None,
             loading: remote,
             catalog_requested: false,
+            catalog_loaded: false,
+            catalog_gen: 0,
             pending: None,
             launched_session: None,
             started: None,
@@ -677,123 +681,167 @@ impl ChatLauncher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.fetch_host_catalog(computer, window, cx);
+    }
+
+    fn refresh_host_catalog(
+        &mut self,
+        computer: Option<runner_core::remote::Computer>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.client.is_remote() {
+            return;
+        }
+        self.fetch_host_catalog(computer, window, cx);
+    }
+
+    fn fetch_host_catalog(
+        &mut self,
+        computer: Option<runner_core::remote::Computer>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let client = self.client.clone();
         if !client.supports(&["catalog"]) {
             self.loading = false;
             return;
         }
         self.catalog_requested = true;
-        self.loading = true;
+        self.catalog_gen = self.catalog_gen.wrapping_add(1);
+        let generation = self.catalog_gen;
+        if !self.catalog_loaded {
+            self.loading = true;
+        }
         let task = cx.background_spawn(async move { client.catalog() });
         cx.spawn_in(window, async move |weak, cx| {
             let result = task.await;
             let _ = weak.update_in(cx, |this, _, cx| {
+                if this.catalog_gen != generation {
+                    return;
+                }
                 this.loading = false;
                 if !this.client.valid() {
                     return;
                 }
                 match result {
-                    Ok(catalog) => {
-                        let owner = cx.weak_entity();
-                        this.project = ProjectField::new(
-                            "launcher-project",
-                            ProjectChoice::host(&catalog),
-                            false,
-                            this.initial_project.clone(),
-                            (this.pane.is_some() && !this.default_page)
-                                || this.page_project.is_some(),
-                            Rc::new(move |id, _, cx| {
-                                let _ = owner.update(cx, |this, cx| this.choose_project(&id, cx));
-                            }),
-                            cx,
-                        );
-                        let owner = cx.weak_entity();
-                        this.project.select().update(cx, |select, cx| {
-                            select.set_inline_trigger(true, cx);
-                            select.set_on_close(Rc::new(move |window, cx| {
-                                let _ = owner.update(cx, |this, cx| this.focus(window, cx));
-                            }));
-                        });
-                        if this.page_project.is_some() && this.project.chosen().is_none() {
-                            this.retarget_page(None, false, cx);
-                        }
-                        if this.cwd.read(cx).text().is_empty() {
-                            if let Some(path) = this
-                                .project
-                                .chosen()
-                                .and_then(|project| project.path.clone())
-                            {
-                                this.cwd.update(cx, |input, cx| input.reset(path, cx));
-                            }
-                        } else if this.page_project.is_some()
-                            && this
-                                .project
-                                .chosen()
-                                .is_some_and(|project| project.path.is_none())
-                        {
-                            this.honors_displayed_cwd = true;
-                        }
-                        this.roles = catalog.roles.clone().into_iter().map(Into::into).collect();
-                        this.runtimes = catalog
-                            .runtimes
-                            .iter()
-                            .filter_map(RuntimeChoice::remote)
-                            .collect();
-                        let supported = this
-                            .runtimes
-                            .iter()
-                            .filter(|runtime| !runtime.below_minimum)
-                            .map(|runtime| runtime.name)
-                            .collect::<Vec<_>>();
-                        let target = this.client.target.clone();
-                        let _ = this.root.update(cx, |root, _| {
-                            root.clear_unblocked_gates(&target, &supported)
-                        });
-                        this.crews = mission::host_crews(&catalog);
-                        this.settle_goal_crew(cx);
-                        this.host_account = catalog
-                            .accounts
-                            .iter()
-                            .find(|account| account.id == catalog.active_account)
-                            .map(|account| account.name.clone());
-                        if let Some(computer) = computer {
-                            let input = this.cwd.clone();
-                            let client = this.client.clone();
-                            let popup_width = px(320. * this.store.read(cx).settings.app_zoom);
-                            let picker = cx.new(|cx| {
-                                let mut picker = FolderPicker::new(
-                                    client,
-                                    computer.name,
-                                    computer.info.platform,
-                                    input,
-                                    crate::surfaces::front_page::folder_picker::choices(&catalog),
-                                    cx,
-                                );
-                                picker.set_popup_width(popup_width);
-                                picker.set_align_right(true);
-                                picker
-                            });
-                            this.subscriptions
-                                .push(cx.observe(&picker, |_, _, cx| cx.notify()));
-                            this.subscriptions.push(cx.subscribe(
-                                &picker,
-                                |this, _, _: &FolderChosen, cx| {
-                                    this.changed_directory = true;
-                                    let path = this.cwd.read(cx).text().to_owned();
-                                    this.project.picked(&path, cx);
-                                    this.sync_sample_prompt_to_cwd(cx);
-                                    cx.notify();
-                                },
-                            ));
-                            this.folder_picker = Some(picker);
-                        }
-                    }
+                    Ok(catalog) => this.apply_host_catalog(catalog, computer, cx),
                     Err(error) => this.error = Some(error.to_string()),
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn apply_host_catalog(
+        &mut self,
+        catalog: runner_core::companion::Catalog,
+        computer: Option<runner_core::remote::Computer>,
+        cx: &mut Context<Self>,
+    ) {
+        let initial = !self.catalog_loaded;
+        self.catalog_loaded = true;
+        self.error = None;
+        if initial {
+            let owner = cx.weak_entity();
+            self.project = ProjectField::new(
+                "launcher-project",
+                ProjectChoice::host(&catalog),
+                false,
+                self.initial_project.clone(),
+                (self.pane.is_some() && !self.default_page) || self.page_project.is_some(),
+                Rc::new(move |id, _, cx| {
+                    let _ = owner.update(cx, |this, cx| this.choose_project(&id, cx));
+                }),
+                cx,
+            );
+            let owner = cx.weak_entity();
+            self.project.select().update(cx, |select, cx| {
+                select.set_inline_trigger(true, cx);
+                select.set_on_close(Rc::new(move |window, cx| {
+                    let _ = owner.update(cx, |this, cx| this.focus(window, cx));
+                }));
+            });
+            if self.page_project.is_some() && self.project.chosen().is_none() {
+                self.retarget_page(None, false, cx);
+            }
+            if self.cwd.read(cx).text().is_empty() {
+                if let Some(path) = self
+                    .project
+                    .chosen()
+                    .and_then(|project| project.path.clone())
+                {
+                    self.cwd.update(cx, |input, cx| input.reset(path, cx));
+                }
+            } else if self.page_project.is_some()
+                && self
+                    .project
+                    .chosen()
+                    .is_some_and(|project| project.path.is_none())
+            {
+                self.honors_displayed_cwd = true;
+            }
+        } else {
+            self.project.set_choices(ProjectChoice::host(&catalog), cx);
+            if self.page_project.is_some() && self.project.chosen().is_none() {
+                self.retarget_page(None, false, cx);
+            }
+        }
+        self.roles = catalog.roles.clone().into_iter().map(Into::into).collect();
+        self.runtimes = catalog
+            .runtimes
+            .iter()
+            .filter_map(RuntimeChoice::remote)
+            .collect();
+        let supported = catalog
+            .runtimes
+            .iter()
+            .filter(|runtime| !runtime.below_minimum)
+            .filter_map(|runtime| Runtime::parse(&runtime.name))
+            .collect::<Vec<_>>();
+        let target = self.client.target.clone();
+        let _ = self.root.update(cx, |root, _| {
+            root.clear_unblocked_gates(&target, &supported)
+        });
+        self.crews = mission::host_crews(&catalog);
+        self.settle_goal_crew(cx);
+        self.host_account = catalog
+            .accounts
+            .iter()
+            .find(|account| account.id == catalog.active_account)
+            .map(|account| account.name.clone());
+        if self.folder_picker.is_none() {
+            if let Some(computer) = computer {
+                let input = self.cwd.clone();
+                let client = self.client.clone();
+                let popup_width = px(320. * self.store.read(cx).settings.app_zoom);
+                let picker = cx.new(|cx| {
+                    let mut picker = FolderPicker::new(
+                        client,
+                        computer.name,
+                        computer.info.platform,
+                        input,
+                        crate::surfaces::front_page::folder_picker::choices(&catalog),
+                        cx,
+                    );
+                    picker.set_popup_width(popup_width);
+                    picker.set_align_right(true);
+                    picker
+                });
+                self.subscriptions
+                    .push(cx.observe(&picker, |_, _, cx| cx.notify()));
+                self.subscriptions
+                    .push(cx.subscribe(&picker, |this, _, _: &FolderChosen, cx| {
+                        this.changed_directory = true;
+                        let path = this.cwd.read(cx).text().to_owned();
+                        this.project.picked(&path, cx);
+                        this.sync_sample_prompt_to_cwd(cx);
+                        cx.notify();
+                    }));
+                self.folder_picker = Some(picker);
+            }
+        }
     }
 
     fn rows(&self, cx: &App) -> (Vec<Row>, usize) {
@@ -812,7 +860,7 @@ impl ChatLauncher {
                     entries.extend(
                         self.runtimes
                             .iter()
-                            .filter(|runtime| runtime.available)
+                            .filter(|runtime| runtime.enabled && runtime.available)
                             .map(|runtime| SearchEntry {
                                 key: EntryKey::Agent(runtime.name.to_string()),
                                 name: runtime.display_name.clone(),
@@ -2093,7 +2141,8 @@ impl Render for ChatLauncher {
                         self.runtimes
                             .iter()
                             .find(|runtime| {
-                                runtime.available
+                                runtime.enabled
+                                    && runtime.available
                                     && runtime.below_minimum
                                     && crate::surfaces::agent_recovery::runtime_updatable_for_version(
                                         runtime.name,
@@ -3037,7 +3086,16 @@ impl NativeRoot {
         self.front_page_sidebar().update(cx, |sidebar, cx| {
             sidebar.set_active_project(scope.project_id().map(str::to_owned), cx)
         });
+        let target = self.front_page_client(cx).target;
+        let previous = visible
+            .then(|| self.launchers.page(&target).cloned())
+            .flatten();
+        let was_requested = previous
+            .as_ref()
+            .is_some_and(|page| page.read(cx).catalog_requested);
         let launcher = self.render_launcher(None, true, window, cx);
+        let refresh_cached = was_requested && previous.as_ref() == Some(&launcher);
+        let computer = self.remote_client.computer().cloned();
         launcher.update(cx, |launcher, cx| {
             launcher.open_on_page(
                 (!visible).then_some(origin),
@@ -3047,6 +3105,9 @@ impl NativeRoot {
                 window,
                 cx,
             );
+            if refresh_cached {
+                launcher.refresh_host_catalog(computer, window, cx);
+            }
         });
         cx.notify();
     }

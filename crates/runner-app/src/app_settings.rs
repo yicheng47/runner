@@ -328,6 +328,12 @@ impl UsageSettings {
     pub fn badge(&self, runtime: runner_core::Runtime) -> bool {
         self.sidebar && self.shows(runtime)
     }
+    pub fn sidebar_runtimes(&self) -> Vec<runner_core::Runtime> {
+        runner_core::Runtime::ALL
+            .into_iter()
+            .filter(|runtime| self.badge(*runtime))
+            .collect()
+    }
     pub fn checks(&self, runtime: runner_core::Runtime, alert: bool) -> bool {
         self.badge(runtime) || alert
     }
@@ -1188,6 +1194,19 @@ impl AppSettings {
                 }
             }
         }
+    }
+
+    pub fn enabled_runtimes(&self) -> Vec<Runtime> {
+        Runtime::ALL
+            .into_iter()
+            .filter(|runtime| {
+                !runtime.is_shell()
+                    && self.is_agent_enabled(
+                        *runtime,
+                        runner_core::protocol::runtime_metadata::runtime_default_enabled(*runtime),
+                    )
+            })
+            .collect()
     }
 
     pub fn model_runtimes(&self) -> Vec<Runtime> {

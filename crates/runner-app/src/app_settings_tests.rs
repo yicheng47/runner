@@ -883,6 +883,36 @@ fn cursor_and_grok_model_discovery_follow_defaults_and_explicit_disablement() {
 }
 
 #[test]
+fn enabled_runtimes_and_usage_sidebar_runtimes_follow_settings() {
+    let mut settings = AppSettings::default();
+    assert!(settings.enabled_runtimes().contains(&Runtime::Copilot));
+    assert!(!settings.enabled_runtimes().contains(&Runtime::Trae));
+    assert!(!settings.enabled_runtimes().contains(&Runtime::Shell));
+    assert!(!settings.model_runtimes().contains(&Runtime::Copilot));
+    assert!(!settings.model_runtimes().contains(&Runtime::Trae));
+
+    settings
+        .disabled_agents
+        .insert(Runtime::Copilot.key().into());
+    settings.enabled_agents.insert(Runtime::Trae.key().into());
+    assert!(!settings.enabled_runtimes().contains(&Runtime::Copilot));
+    assert!(settings.enabled_runtimes().contains(&Runtime::Trae));
+    assert!(!settings.model_runtimes().contains(&Runtime::Trae));
+
+    assert_eq!(
+        settings.usage.sidebar_runtimes(),
+        vec![Runtime::Codex, Runtime::ClaudeCode, Runtime::Antigravity]
+    );
+    settings.usage.codex = false;
+    assert_eq!(
+        settings.usage.sidebar_runtimes(),
+        vec![Runtime::ClaudeCode, Runtime::Antigravity]
+    );
+    settings.usage.sidebar = false;
+    assert!(settings.usage.sidebar_runtimes().is_empty());
+}
+
+#[test]
 fn app_font_is_inter_with_the_platform_fallback_chain() {
     let inter = app_font();
     assert_eq!(inter.family.as_ref(), "Inter");

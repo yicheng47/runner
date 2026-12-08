@@ -5679,3 +5679,94 @@ fn changes_viewed_event_routing_performs_no_fs_syscalls_1511() {
     });
     core.files.client_gone(7);
 }
+
+#[test]
+fn boot_settings_parse_usage_sidebar_and_agent_enablement_defaults_and_overrides() {
+    use crate::model::Runtime;
+
+    let dir = tempfile::tempdir().unwrap();
+    let defaults = Settings::load(dir.path());
+    assert_eq!(
+        defaults.usage.sidebar_runtimes(),
+        vec![Runtime::Codex, Runtime::ClaudeCode, Runtime::Antigravity]
+    );
+    let default_runtimes = defaults.runtimes();
+    assert!(default_runtimes.contains(&Runtime::Codex));
+    assert!(default_runtimes.contains(&Runtime::Copilot));
+    assert!(!default_runtimes.contains(&Runtime::Trae));
+    assert!(!default_runtimes.contains(&Runtime::Shell));
+
+    std::fs::write(
+        dir.path().join("ui-settings.json"),
+        serde_json::json!({
+            "disabledAgents": [" codex ", "copilot"],
+            "enabledAgents": [" trae "],
+            "usage": {
+                "codex": false
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let partial = Settings::load(dir.path());
+    assert_eq!(
+        partial.usage.sidebar_runtimes(),
+        vec![Runtime::ClaudeCode, Runtime::Antigravity]
+    );
+    let partial_runtimes = partial.runtimes();
+    assert!(!partial_runtimes.contains(&Runtime::Codex));
+    assert!(!partial_runtimes.contains(&Runtime::Copilot));
+    assert!(partial_runtimes.contains(&Runtime::ClaudeCode));
+    assert!(partial_runtimes.contains(&Runtime::Trae));
+
+    std::fs::write(
+        dir.path().join("ui-settings.json"),
+        serde_json::json!({
+            "usage": {
+                "sidebar": false,
+                "codex": true,
+                "claudeCode": true,
+                "antigravity": true
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let master_off = Settings::load(dir.path());
+    assert!(master_off.usage.sidebar_runtimes().is_empty());
+}
+
+#[test]
+fn live_ipc_usage_set_enabled_and_usage_set_sidebar_update_daemon_visibility() {
+    use crate::model::Runtime;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut core = crate::test_support::test_core_in(root.path().to_owned());
+    core.usage = Arc::new(crate::usage::UsageService::without_fetch());
+    let client = super::super::InProcessTransport::client(core.clone());
+
+    assert!(client
+        .usage_set_enabled(vec![Runtime::Codex, Runtime::Copilot, Runtime::Trae])
+        .unwrap());
+    assert_eq!(
+        core.usage.enabled(),
+        vec![Runtime::Codex, Runtime::Copilot, Runtime::Trae]
+    );
+    assert_eq!(
+        core.usage.model_runtimes(),
+        vec![Runtime::Codex],
+        "model discovery stays scoped away from Copilot and Trae"
+    );
+    assert!(core.usage.is_runtime_enabled(Runtime::Codex, true));
+    assert!(core.usage.is_runtime_enabled(Runtime::Copilot, true));
+    assert!(core.usage.is_runtime_enabled(Runtime::Trae, false));
+    assert!(!core.usage.is_runtime_enabled(Runtime::ClaudeCode, true));
+
+    assert!(core.usage.shows_in_sidebar(Runtime::Codex));
+    assert!(core.usage.shows_in_sidebar(Runtime::ClaudeCode));
+    client.usage_set_sidebar(vec![Runtime::Codex]).unwrap();
+    assert!(core.usage.shows_in_sidebar(Runtime::Codex));
+    assert!(!core.usage.shows_in_sidebar(Runtime::ClaudeCode));
+    client.usage_set_sidebar(Vec::new()).unwrap();
+    assert!(!core.usage.shows_in_sidebar(Runtime::Codex));
+}

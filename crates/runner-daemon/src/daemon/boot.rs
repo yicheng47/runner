@@ -162,7 +162,7 @@ fn boot_inner(
         ops::session::retire_chat_drawers(&mut conn).context("retire chat drawers")?;
         ops::session::close_exited_shells(&mut conn).context("close exited shells")?;
     }
-    core.usage.set_enabled(model_runtimes.clone());
+    core.usage.set_enabled(model_runtimes);
     core.usage.restore(&pool);
     if background {
         runtime_status::start_background_discovery(
@@ -171,7 +171,7 @@ fn boot_inner(
             runtime_shell_env,
             runtime_discovery,
             false,
-            model_runtimes,
+            core.usage.model_runtimes(),
         );
         #[cfg(not(test))]
         core.usage.start_scheduler(core.clone());

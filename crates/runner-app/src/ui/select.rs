@@ -569,6 +569,10 @@ impl StyledSelect {
         self.options.get(self.selected_index())
     }
 
+    pub fn options(&self) -> &[SelectOption] {
+        &self.options
+    }
+
     /// Draws the trigger as the head of a card that supplies the border: the
     /// chosen option's mark at 40 px, its label and its description in
     /// monospace, and an up-down chevron. The menu keeps the trigger's width.

@@ -15814,3 +15814,211 @@ fn remote_role_chat_renders_role_avatar_across_sidebar_pane_info_and_link_picker
         .update(&mut visual, |_, window, _| window.remove_window())
         .unwrap();
 }
+
+#[test]
+fn remote_usage_follows_host_sidebar_toggles_hides_pill_when_all_off_and_keeps_popover_agents() {
+    use runner_core::protocol::model::Runtime;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    fake.set_features(&["overview", "usage"]);
+
+    // 1. Host turns off Claude Code's sidebar badge while keeping it enabled in Agents.
+    let mut partial = host_usage();
+    partial["agents"][0]["sidebar"] = serde_json::json!(false);
+    fake.queue_result("usage", Ok(partial.clone()));
+    // Popover open triggers an immediate usage refresh too.
+    fake.queue_result("usage", Ok(partial));
+
+    let window = add_window(&mut cx, &store, temp.path(), "remote-usage-sidebar-toggles");
+    window.update(&mut cx, choose_host).unwrap();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(size(px(1200.), px(900.)));
+    visual.run_until_parked();
+
+    window
+        .read_with(&visual, |root, cx| {
+            let (snapshot, visible, _) = root.sidebar_usage(cx);
+            assert_eq!(visible, vec![Runtime::Codex]);
+            assert!(snapshot.get(Runtime::Codex).is_some());
+            assert!(snapshot.get(Runtime::ClaudeCode).is_some());
+        })
+        .unwrap();
+    assert!(visual.debug_bounds("SIDEBAR_USAGE").is_some());
+    assert!(visual.debug_bounds("SIDEBAR_USAGE_ENTRY_codex").is_some());
+    assert!(visual
+        .debug_bounds("SIDEBAR_USAGE_ENTRY_claude-code")
+        .is_none());
+
+    // Clicking the sidebar pill opens the popover, which keeps BOTH host-enabled agents.
+    let pill = visual.debug_bounds("SIDEBAR_USAGE").unwrap();
+    visual.simulate_click(pill.center(), Default::default());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("USAGE_POPOVER_PANEL").is_some());
+    assert!(visual.debug_bounds("USAGE_SECTION_codex").is_some());
+    assert!(visual.debug_bounds("USAGE_SECTION_claude-code").is_some());
+
+    // 2. Host turns off Show in left sidebar (all returned agents have sidebar: false).
+    //    The remote pill hides AND the open remote usage popover closes cleanly.
+    let mut all_hidden = host_usage();
+    all_hidden["agents"][0]["sidebar"] = serde_json::json!(false);
+    all_hidden["agents"][1]["sidebar"] = serde_json::json!(false);
+    fake.queue_result("usage", Ok(all_hidden));
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(60));
+    visual.run_until_parked();
+
+    window
+        .read_with(&visual, |root, cx| {
+            let (_, visible, _) = root.sidebar_usage(cx);
+            assert!(visible.is_empty());
+            assert!(!root.usage.open);
+        })
+        .unwrap();
+    assert!(visual.debug_bounds("SIDEBAR_USAGE").is_none());
+    assert!(visual.debug_bounds("USAGE_POPOVER_PANEL").is_none());
+
+    // 3. Host restores sidebar badges (or an older host omits `sidebar`): both badges return.
+    fake.queue_result("usage", Ok(host_usage()));
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(60));
+    visual.run_until_parked();
+
+    window
+        .read_with(&visual, |root, cx| {
+            let (_, visible, _) = root.sidebar_usage(cx);
+            assert_eq!(visible, vec![Runtime::Codex, Runtime::ClaudeCode]);
+        })
+        .unwrap();
+    assert!(visual.debug_bounds("SIDEBAR_USAGE").is_some());
+    assert!(visual.debug_bounds("SIDEBAR_USAGE_ENTRY_codex").is_some());
+    assert!(visual
+        .debug_bounds("SIDEBAR_USAGE_ENTRY_claude-code")
+        .is_some());
+
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn remote_disabled_runtime_preserves_native_fork_for_existing_sessions() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+
+    let mut data = overview();
+    data.sessions.get_mut("s").unwrap().runtime = Some("claude-code".into());
+    fake.set_overview(data);
+    fake.queue_result(
+        "catalog",
+        Ok(serde_json::json!({
+            "roles": [],
+            "runtimes": [
+                {
+                    "name": "claude-code",
+                    "label": "Claude Code",
+                    "available": true,
+                    "enabled": false,
+                    "nativeFork": true,
+                    "defaultModel": null,
+                    "defaultEffort": null,
+                    "models": [],
+                    "efforts": [],
+                    "speeds": []
+                }
+            ],
+            "accounts": [],
+            "activeAccount": "",
+            "crews": [],
+            "projects": [],
+            "recentFolders": []
+        })),
+    );
+
+    let window = add_window(&mut cx, &store, temp.path(), "remote-disabled-native-fork");
+    window.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+
+    window
+        .read_with(&cx, |root, cx| {
+            let session = root.remote_client.session("s", cx).unwrap();
+            assert!(
+                session.native_fork,
+                "existing remote sessions keep native_fork when host disables their runtime"
+            );
+            assert!(session.forkable);
+            let front_page_session = root.front_page_session("s", cx).unwrap();
+            assert!(front_page_session.native_fork);
+            assert!(front_page_session.forkable);
+        })
+        .unwrap();
+}
+
+#[test]
+fn host_store_syncs_sidebar_and_full_enabled_runtimes_and_resyncs_after_disconnect_or_restart() {
+    use runner_core::protocol::model::Runtime;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, _fake, _) = fixture(&mut cx, temp.path());
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+
+    let window = add_window(&mut cx, &store, temp.path(), "host-daemon-sync");
+    cx.run_until_parked();
+
+    store.update(&mut cx, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings.usage.codex = false;
+                settings.disabled_agents.insert("copilot".into());
+                settings.enabled_agents.insert("trae".into());
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    assert!(!core.usage.shows_in_sidebar(Runtime::Codex));
+    assert!(core.usage.shows_in_sidebar(Runtime::ClaudeCode));
+    assert!(!core.usage.is_runtime_enabled(Runtime::Copilot, true));
+    assert!(core.usage.is_runtime_enabled(Runtime::Trae, false));
+    assert!(!core.usage.model_runtimes().contains(&Runtime::Trae));
+
+    // Simulate a daemon restart clearing daemon-side state, then reconnecting.
+    core.usage.set_enabled(Vec::new());
+    core.usage.set_sidebar(vec![Runtime::Codex]);
+    store.update(&mut cx, |store, cx| {
+        store.daemon_disconnected = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    window
+        .read_with(&cx, |root, _| {
+            assert!(root.usage.enabled.is_none());
+            assert!(root.usage.sidebar.is_none());
+            assert!(root.usage.checked.is_none());
+        })
+        .unwrap();
+
+    store.update(&mut cx, |store, cx| {
+        store.daemon_disconnected = false;
+        store.revisions.restart = store.revisions.restart.wrapping_add(1);
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    assert!(!core.usage.shows_in_sidebar(Runtime::Codex));
+    assert!(core.usage.shows_in_sidebar(Runtime::ClaudeCode));
+    assert!(!core.usage.is_runtime_enabled(Runtime::Copilot, true));
+    assert!(core.usage.is_runtime_enabled(Runtime::Trae, false));
+}

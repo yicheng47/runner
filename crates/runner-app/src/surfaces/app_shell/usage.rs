@@ -9,6 +9,7 @@ pub(crate) struct UsageState {
     pub(crate) anchor: Option<Bounds<Pixels>>,
     pub(crate) installed: Vec<Runtime>,
     pub(crate) checked: Option<Vec<Runtime>>,
+    pub(crate) sidebar: Option<Vec<Runtime>>,
     pub(crate) enabled: Option<Vec<Runtime>>,
 }
 
@@ -31,6 +32,7 @@ impl UsageState {
 
     pub(crate) fn clear_daemon_sync(&mut self) {
         self.checked = None;
+        self.sidebar = None;
         self.enabled = None;
     }
 
@@ -923,7 +925,12 @@ impl NativeRoot {
                 || (UsageSnapshot::default(), Vec::new(), false),
                 |(usage, connection, _)| {
                     let snapshot = crate::surfaces::remote_client::usage_snapshot(&usage);
-                    let agents: Vec<_> = snapshot.runtimes.keys().copied().collect();
+                    let agents: Vec<_> = usage
+                        .agents
+                        .iter()
+                        .filter(|agent| agent.sidebar)
+                        .filter_map(|agent| Runtime::parse(&agent.name))
+                        .collect();
                     let visible = visible_usage_runtimes(&agents, &agents);
                     (
                         snapshot,

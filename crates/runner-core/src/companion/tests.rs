@@ -1824,3 +1824,38 @@ fn overview_session_role_handle_round_trips_and_defaults_when_omitted() {
     let decoded: Session = serde_json::from_value(wire).unwrap();
     assert_eq!(decoded, role_chat);
 }
+
+#[test]
+fn usage_agent_sidebar_and_catalog_runtime_enabled_default_to_true_and_round_trip_false() {
+    let HostMessage::Result(result) = decode("result_usage") else {
+        panic!("usage result expected")
+    };
+    let mut usage: Usage = serde_json::from_value(result.result.clone()).unwrap();
+    assert!(usage.agents.iter().all(|agent| agent.sidebar));
+    assert_eq!(serde_json::to_value(&usage).unwrap(), result.result);
+    assert!(result.result["agents"][0].get("sidebar").is_none());
+
+    usage.agents[0].sidebar = false;
+    let wire = serde_json::to_value(&usage).unwrap();
+    assert_eq!(wire["agents"][0]["sidebar"], json!(false));
+    assert!(wire["agents"][1].get("sidebar").is_none());
+    let decoded: Usage = serde_json::from_value(wire).unwrap();
+    assert_eq!(decoded, usage);
+    assert!(!decoded.agents[0].sidebar);
+    assert!(decoded.agents[1].sidebar);
+
+    let HostMessage::Result(result) = decode("result_catalog") else {
+        panic!("catalog result expected")
+    };
+    let mut catalog: Catalog = serde_json::from_value(result.result.clone()).unwrap();
+    assert!(catalog.runtimes.iter().all(|runtime| runtime.enabled));
+    assert_eq!(serde_json::to_value(&catalog).unwrap(), result.result);
+    assert!(result.result["runtimes"][0].get("enabled").is_none());
+
+    catalog.runtimes[0].enabled = false;
+    let wire = serde_json::to_value(&catalog).unwrap();
+    assert_eq!(wire["runtimes"][0]["enabled"], json!(false));
+    let decoded: Catalog = serde_json::from_value(wire).unwrap();
+    assert_eq!(decoded, catalog);
+    assert!(!decoded.runtimes[0].enabled);
+}

@@ -650,6 +650,14 @@ pub struct CatalogRole {
     pub effort: Option<String>,
     pub speed: Option<String>,
 }
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogRuntime {
@@ -665,6 +673,8 @@ pub struct CatalogRuntime {
     pub name: String,
     pub label: String,
     pub available: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
     pub native_fork: bool,
     pub default_model: Option<String>,
     pub default_effort: Option<String>,
@@ -757,6 +767,8 @@ pub struct UsageAgent {
     pub name: String,
     pub value: Option<UsageValue>,
     pub error: Option<UsageUnavailableReason>,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub sidebar: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
