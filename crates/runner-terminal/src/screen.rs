@@ -859,8 +859,7 @@ impl<'a> ScreenView<'a> {
 
     #[inline]
     pub fn query_color(&self, index: usize, base: &[Rgb; 256], theme: TerminalPalette) -> Rgb {
-        self.color_override(index)
-            .unwrap_or_else(|| palette::resolve_index_for(index, base, theme))
+        palette::resolve_index_with_overrides(index, &self.data.colors, base, theme)
     }
 
     #[inline]

@@ -1,6 +1,6 @@
 //! UI-agnostic terminal palettes and color resolution.
 
-use std::ops::Mul;
+pub const DIM_ALPHA: f32 = 0.58;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Rgb {
@@ -14,17 +14,20 @@ impl Rgb {
     pub const fn new(r: u8, g: u8, b: u8) -> Self {
         Self { r, g, b }
     }
-}
 
-impl Mul<f32> for Rgb {
-    type Output = Self;
-
+    /// Blend this color toward `background` so SGR 2 dim text fades on both
+    /// dark and light themes instead of darkening toward black.
     #[inline]
-    fn mul(self, rhs: f32) -> Self::Output {
+    pub fn dim_toward(self, background: Self) -> Self {
+        let blend = |fg: u8, bg: u8| -> u8 {
+            (f32::from(fg) * DIM_ALPHA + f32::from(bg) * (1.0 - DIM_ALPHA))
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
         Self {
-            r: (f32::from(self.r) * rhs).clamp(0.0, 255.0) as u8,
-            g: (f32::from(self.g) * rhs).clamp(0.0, 255.0) as u8,
-            b: (f32::from(self.b) * rhs).clamp(0.0, 255.0) as u8,
+            r: blend(self.r, background.r),
+            g: blend(self.g, background.g),
+            b: blend(self.b, background.b),
         }
     }
 }
@@ -421,9 +424,9 @@ pub fn resolve_index_for(index: usize, palette: &[Rgb; 256], theme: TerminalPale
         256 => theme.foreground,
         257 => theme.background,
         258 => theme.cursor,
-        259..=266 => palette[index - 259] * 0.66,
+        259..=266 => palette[index - 259].dim_toward(theme.background),
         267 => theme.foreground,
-        _ => theme.foreground * 0.66,
+        _ => theme.foreground.dim_toward(theme.background),
     }
 }
 
@@ -483,6 +486,31 @@ impl ScreenColors {
     }
 }
 
+pub(crate) fn resolve_index_with_overrides(
+    index: usize,
+    overrides: &ScreenColors,
+    palette: &[Rgb; 256],
+    theme: TerminalPalette,
+) -> Rgb {
+    match index {
+        0..=255 => overrides.palette[index].unwrap_or(palette[index]),
+        256 => overrides.foreground.unwrap_or(theme.foreground),
+        257 => overrides.background.unwrap_or(theme.background),
+        258 => overrides.cursor.unwrap_or(theme.cursor),
+        259..=266 => {
+            let base_index = index - 259;
+            overrides.palette[base_index]
+                .unwrap_or(palette[base_index])
+                .dim_toward(overrides.background.unwrap_or(theme.background))
+        }
+        267 => theme.foreground,
+        _ => overrides
+            .foreground
+            .unwrap_or(theme.foreground)
+            .dim_toward(overrides.background.unwrap_or(theme.background)),
+    }
+}
+
 pub(crate) fn resolve_with_overrides(
     color: Color,
     overrides: &ScreenColors,
@@ -494,22 +522,9 @@ pub(crate) fn resolve_with_overrides(
         Color::Indexed(index) => {
             overrides.palette[index as usize].unwrap_or(palette[index as usize])
         }
-        Color::Named(named) => overrides
-            .get(named as usize)
-            .unwrap_or_else(|| match named {
-                NamedColor::Foreground | NamedColor::BrightForeground => theme.foreground,
-                NamedColor::DimForeground => theme.foreground * 0.66,
-                NamedColor::Background => theme.background,
-                NamedColor::Cursor => theme.cursor,
-                _ => {
-                    let index = named as usize;
-                    if index < 16 {
-                        palette[index]
-                    } else {
-                        palette[index.saturating_sub(259).min(7)] * 0.66
-                    }
-                }
-            }),
+        Color::Named(named) => {
+            resolve_index_with_overrides(named as usize, overrides, palette, theme)
+        }
     }
 }
 
@@ -583,6 +598,103 @@ mod tests {
         assert_eq!(
             resolve_index_for(258, &base, CATPPUCCIN_MOCHA),
             CATPPUCCIN_MOCHA.cursor
+        );
+    }
+
+    fn luma(color: Rgb) -> f32 {
+        0.2126 * f32::from(color.r) + 0.7152 * f32::from(color.g) + 0.0722 * f32::from(color.b)
+    }
+
+    #[test]
+    fn dim_toward_fades_toward_background_on_light_and_dark_themes() {
+        assert_eq!(
+            ROSE_PINE_DAWN
+                .foreground
+                .dim_toward(ROSE_PINE_DAWN.background),
+            rgb(0x99, 0x95, 0xa9)
+        );
+        assert_eq!(
+            ROSE_PINE_DAWN
+                .background
+                .dim_toward(ROSE_PINE_DAWN.foreground),
+            rgb(0xb3, 0xae, 0xbb)
+        );
+        assert_eq!(
+            RUNNER.foreground.dim_toward(RUNNER.background),
+            rgb(0x88, 0x89, 0x8d)
+        );
+
+        for light in [
+            ROSE_PINE_DAWN,
+            CATPPUCCIN_LATTE,
+            TOKYO_NIGHT_DAY,
+            GRUVBOX_LIGHT,
+            SOLARIZED_LIGHT,
+        ] {
+            let dimmed = light.foreground.dim_toward(light.background);
+            assert!(
+                luma(dimmed) > luma(light.foreground) && luma(dimmed) < luma(light.background),
+                "expected light-theme dim {dimmed:?} strictly between fg {:?} and bg {:?}",
+                light.foreground,
+                light.background
+            );
+        }
+
+        for dark in [
+            RUNNER,
+            CATPPUCCIN_MOCHA,
+            ROSE_PINE_MOON,
+            TOKYO_NIGHT,
+            GRUVBOX_DARK,
+            SOLARIZED_DARK,
+        ] {
+            let dimmed = dark.foreground.dim_toward(dark.background);
+            assert!(
+                luma(dimmed) < luma(dark.foreground) && luma(dimmed) > luma(dark.background),
+                "expected dark-theme dim {dimmed:?} strictly between bg {:?} and fg {:?}",
+                dark.background,
+                dark.foreground
+            );
+        }
+    }
+
+    #[test]
+    fn dim_named_colors_blend_toward_effective_background() {
+        let light_base = base_palette_for(ROSE_PINE_DAWN);
+        assert_eq!(
+            resolve_index_for(268, &light_base, ROSE_PINE_DAWN),
+            ROSE_PINE_DAWN
+                .foreground
+                .dim_toward(ROSE_PINE_DAWN.background)
+        );
+        assert_eq!(
+            resolve_index_for(260, &light_base, ROSE_PINE_DAWN),
+            ROSE_PINE_DAWN.ansi[1].dim_toward(ROSE_PINE_DAWN.background)
+        );
+
+        let mut overrides = ScreenColors {
+            foreground: Some(rgb(0x10, 0x20, 0x30)),
+            background: Some(rgb(0xf0, 0xf0, 0xf0)),
+            ..Default::default()
+        };
+        overrides.palette[2] = Some(rgb(0x20, 0x80, 0x40));
+        assert_eq!(
+            resolve_with_overrides(
+                Color::Named(NamedColor::DimForeground),
+                &overrides,
+                &light_base,
+                RUNNER
+            ),
+            rgb(0x10, 0x20, 0x30).dim_toward(rgb(0xf0, 0xf0, 0xf0))
+        );
+        assert_eq!(
+            resolve_with_overrides(
+                Color::Named(NamedColor::DimGreen),
+                &overrides,
+                &light_base,
+                RUNNER
+            ),
+            rgb(0x20, 0x80, 0x40).dim_toward(rgb(0xf0, 0xf0, 0xf0))
         );
     }
 }
