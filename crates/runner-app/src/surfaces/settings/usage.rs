@@ -75,12 +75,7 @@ impl NativeRoot {
         for runtime in &runtimes {
             let runtime = *runtime;
             let owner = cx.entity();
-            let enabled = match runtime {
-                Runtime::Codex => settings.codex,
-                Runtime::ClaudeCode => settings.claude_code,
-                Runtime::Antigravity => settings.antigravity,
-                _ => false,
-            };
+            let enabled = settings.shows(runtime);
             let row = SettingsRow::new(
                 runtime.display_name(),
                 Toggle::new(format!("usage-badge-{}", runtime.key()), enabled)

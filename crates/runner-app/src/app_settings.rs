@@ -317,14 +317,16 @@ impl Default for UsageSettings {
     }
 }
 impl UsageSettings {
+    pub fn shows(&self, runtime: runner_core::Runtime) -> bool {
+        match runtime {
+            runner_core::Runtime::Codex => self.codex,
+            runner_core::Runtime::ClaudeCode => self.claude_code,
+            runner_core::Runtime::Antigravity => self.antigravity,
+            _ => false,
+        }
+    }
     pub fn badge(&self, runtime: runner_core::Runtime) -> bool {
-        self.sidebar
-            && match runtime {
-                runner_core::Runtime::Codex => self.codex,
-                runner_core::Runtime::ClaudeCode => self.claude_code,
-                runner_core::Runtime::Antigravity => self.antigravity,
-                _ => false,
-            }
+        self.sidebar && self.shows(runtime)
     }
     pub fn checks(&self, runtime: runner_core::Runtime, alert: bool) -> bool {
         self.badge(runtime) || alert
@@ -1526,8 +1528,11 @@ fn usage_preferences_defaults_roundtrip_and_fetching_rules() {
                     ..Default::default()
                 };
                 for runtime in [Runtime::Codex, Runtime::ClaudeCode, Runtime::Antigravity] {
+                    assert_eq!(usage.shows(runtime), agent);
+                    assert_eq!(usage.badge(runtime), badges && agent);
                     assert_eq!(usage.checks(runtime, alert), (badges && agent) || alert);
                 }
+                assert!(!usage.shows(Runtime::Pi));
             }
         }
     }
