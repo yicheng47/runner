@@ -7,6 +7,7 @@ mod panel;
 mod start;
 mod state;
 mod tab;
+mod transition;
 mod tree;
 
 #[cfg(test)]
@@ -19,6 +20,7 @@ pub(crate) use panel::{
 };
 use start::*;
 pub(crate) use state::*;
+pub(crate) use transition::*;
 
 use super::*;
 

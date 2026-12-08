@@ -130,6 +130,9 @@ impl NativeRoot {
             }
             if store.daemon_disconnected {
                 self.panes.clear_maximized();
+                if self.remote_client.is_local() {
+                    self.panes.clear_transition();
+                }
                 self.side_panel.clear_all_maximized();
                 self.dismiss_toast(cx);
             }

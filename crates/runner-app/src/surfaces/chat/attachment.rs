@@ -378,8 +378,12 @@ impl NativeRoot {
             return;
         }
 
+        let switched = self.tabs.active_tab_id() != Some(tab_id);
         if !self.tabs.activate(tab_id) {
             return;
+        }
+        if switched {
+            self.panes.clear_transition();
         }
         self.sync_active_project_from_active_tab(cx);
         match self.ensure_active_tab_attached(window, cx) {

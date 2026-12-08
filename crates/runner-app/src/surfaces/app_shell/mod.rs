@@ -252,6 +252,7 @@ impl NativeRoot {
             .map(|toast| deferred(toast).with_priority(toast_priority));
         let modifier_sidebar = self.front_page_sidebar();
         let key_sidebar = self.front_page_sidebar();
+        let mouse_sidebar = self.front_page_sidebar();
         let usage_root = cx.entity();
 
         div()
@@ -320,7 +321,12 @@ impl NativeRoot {
                     });
                 }
                 key_sidebar.update(cx, |sidebar, sidebar_cx| {
-                    sidebar.handle_shortcut_key_pressed(sidebar_cx);
+                    sidebar.handle_shortcut_interaction(sidebar_cx);
+                });
+            })
+            .capture_any_mouse_down(move |_, _, cx| {
+                mouse_sidebar.update(cx, |sidebar, sidebar_cx| {
+                    sidebar.handle_shortcut_interaction(sidebar_cx);
                 });
             })
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {

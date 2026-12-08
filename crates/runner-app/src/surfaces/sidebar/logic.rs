@@ -136,7 +136,114 @@ pub(crate) fn row_matches_status(
         || (statuses.stopped && !running)
 }
 
-pub(crate) const SHORTCUT_PILL_REVEAL_DELAY: Duration = Duration::from_millis(150);
+pub(crate) const SHORTCUT_PILL_REVEAL_DELAY: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum ShortcutPillState {
+    #[default]
+    Idle,
+    Pending {
+        started_at: Instant,
+    },
+    Shown,
+    Suppressed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ShortcutPillUpdate {
+    pub(crate) arm_timer: Option<Instant>,
+    pub(crate) visibility_changed: bool,
+}
+
+impl ShortcutPillState {
+    pub(crate) fn is_shown(self) -> bool {
+        matches!(self, Self::Shown)
+    }
+
+    pub(crate) fn on_modifiers_changed(
+        &mut self,
+        primary_held: bool,
+        other_modifiers: bool,
+        window_active: bool,
+        now: Instant,
+    ) -> ShortcutPillUpdate {
+        let was_shown = self.is_shown();
+        if !window_active || !primary_held {
+            *self = Self::Idle;
+            return ShortcutPillUpdate {
+                arm_timer: None,
+                visibility_changed: was_shown,
+            };
+        }
+        if other_modifiers {
+            *self = Self::Suppressed;
+            return ShortcutPillUpdate {
+                arm_timer: None,
+                visibility_changed: was_shown,
+            };
+        }
+        match *self {
+            Self::Idle => {
+                *self = Self::Pending { started_at: now };
+                ShortcutPillUpdate {
+                    arm_timer: Some(now),
+                    visibility_changed: false,
+                }
+            }
+            Self::Pending { .. } | Self::Shown | Self::Suppressed => ShortcutPillUpdate {
+                arm_timer: None,
+                visibility_changed: false,
+            },
+        }
+    }
+
+    pub(crate) fn on_interaction(&mut self) -> bool {
+        match *self {
+            Self::Idle | Self::Suppressed => false,
+            Self::Pending { .. } => {
+                *self = Self::Suppressed;
+                false
+            }
+            Self::Shown => {
+                *self = Self::Suppressed;
+                true
+            }
+        }
+    }
+
+    pub(crate) fn clear(&mut self) -> bool {
+        let was_shown = self.is_shown();
+        *self = Self::Idle;
+        was_shown
+    }
+
+    pub(crate) fn on_timer_expired(
+        &mut self,
+        started_at: Instant,
+        now: Instant,
+        primary_held: bool,
+        other_modifiers: bool,
+        window_active: bool,
+    ) -> bool {
+        if !window_active || !primary_held {
+            let was_shown = self.is_shown();
+            *self = Self::Idle;
+            return was_shown;
+        }
+        if other_modifiers {
+            let was_shown = self.is_shown();
+            *self = Self::Suppressed;
+            return was_shown;
+        }
+        if matches!(*self, Self::Pending { started_at: pending } if pending == started_at)
+            && now.saturating_duration_since(started_at) >= SHORTCUT_PILL_REVEAL_DELAY
+        {
+            *self = Self::Shown;
+            return true;
+        }
+        false
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum SidebarActivationTarget {
@@ -235,21 +342,6 @@ pub(crate) fn activation_target_for_index(
     rows.iter()
         .find(|row| row.index == index)
         .map(|row| row.target.clone())
-}
-
-pub(crate) fn should_show_shortcut_pills(
-    command_held_alone_since: Option<Instant>,
-    now: Instant,
-    other_modifiers: bool,
-    key_pressed: bool,
-    window_active: bool,
-) -> bool {
-    window_active
-        && !other_modifiers
-        && !key_pressed
-        && command_held_alone_since.is_some_and(|started_at| {
-            now.saturating_duration_since(started_at) >= SHORTCUT_PILL_REVEAL_DELAY
-        })
 }
 
 pub(crate) fn attention_rollups(
@@ -856,50 +948,148 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_reveal_requires_command_alone_for_the_full_delay() {
-        let started_at = Instant::now();
-        assert!(!should_show_shortcut_pills(
-            Some(started_at),
-            started_at + Duration::from_millis(149),
-            false,
-            false,
-            true,
-        ));
-        assert!(should_show_shortcut_pills(
-            Some(started_at),
-            started_at + SHORTCUT_PILL_REVEAL_DELAY,
-            false,
-            false,
-            true,
-        ));
-        assert!(!should_show_shortcut_pills(
-            None,
-            started_at + SHORTCUT_PILL_REVEAL_DELAY,
-            false,
-            false,
-            true,
-        ));
-        assert!(!should_show_shortcut_pills(
-            Some(started_at),
-            started_at + SHORTCUT_PILL_REVEAL_DELAY,
-            true,
-            false,
-            true,
-        ));
-        assert!(!should_show_shortcut_pills(
-            Some(started_at),
-            started_at + SHORTCUT_PILL_REVEAL_DELAY,
-            false,
-            true,
-            true,
-        ));
-        assert!(!should_show_shortcut_pills(
-            Some(started_at),
-            started_at + SHORTCUT_PILL_REVEAL_DELAY,
-            false,
-            false,
-            false,
-        ));
+    fn shortcut_reveal_latch_enforces_delay_and_suppression_edges() {
+        let t0 = Instant::now();
+        let mut state = ShortcutPillState::default();
+        assert_eq!(state, ShortcutPillState::Idle);
+        assert!(!state.is_shown());
+
+        // Ordinary typing/clicking while Idle must not poison a later bare primary hold.
+        assert!(!state.on_interaction());
+        assert_eq!(state, ShortcutPillState::Idle);
+
+        // Bare primary press from Idle arms timer at t0.
+        let armed = state.on_modifiers_changed(true, false, true, t0);
+        assert_eq!(
+            armed,
+            ShortcutPillUpdate {
+                arm_timer: Some(t0),
+                visibility_changed: false,
+            }
+        );
+        assert_eq!(state, ShortcutPillState::Pending { started_at: t0 });
+
+        // Spurious ModifiersChanged while Pending does not re-arm or reset started_at.
+        let repeat = state.on_modifiers_changed(true, false, true, t0 + Duration::from_millis(100));
+        assert_eq!(
+            repeat,
+            ShortcutPillUpdate {
+                arm_timer: None,
+                visibility_changed: false,
+            }
+        );
+        assert_eq!(state, ShortcutPillState::Pending { started_at: t0 });
+
+        // 499 ms stays hidden; 500 ms transitions Pending -> Shown.
+        assert!(!state.on_timer_expired(t0, t0 + Duration::from_millis(499), true, false, true,));
+        assert_eq!(state, ShortcutPillState::Pending { started_at: t0 });
+        assert!(state.on_timer_expired(t0, t0 + Duration::from_millis(500), true, false, true,));
+        assert_eq!(state, ShortcutPillState::Shown);
+        assert!(state.is_shown());
+
+        // Key or pointer interaction while Shown hides pills and latches Suppressed.
+        assert!(state.on_interaction());
+        assert_eq!(state, ShortcutPillState::Suppressed);
+        assert!(!state.is_shown());
+
+        // Repeated ModifiersChanged while primary stays held remains Suppressed.
+        let still_suppressed =
+            state.on_modifiers_changed(true, false, true, t0 + Duration::from_millis(600));
+        assert_eq!(
+            still_suppressed,
+            ShortcutPillUpdate {
+                arm_timer: None,
+                visibility_changed: false,
+            }
+        );
+        assert_eq!(state, ShortcutPillState::Suppressed);
+
+        // Primary release resets Suppressed -> Idle.
+        let released =
+            state.on_modifiers_changed(false, false, true, t0 + Duration::from_millis(650));
+        assert_eq!(
+            released,
+            ShortcutPillUpdate {
+                arm_timer: None,
+                visibility_changed: false,
+            }
+        );
+        assert_eq!(state, ShortcutPillState::Idle);
+
+        // Pressing Shift then Cmd (primary + other) goes directly to Suppressed,
+        // and releasing Shift before Cmd stays Suppressed until Cmd releases.
+        let chord = state.on_modifiers_changed(true, true, true, t0 + Duration::from_millis(700));
+        assert_eq!(
+            chord,
+            ShortcutPillUpdate {
+                arm_timer: None,
+                visibility_changed: false,
+            }
+        );
+        assert_eq!(state, ShortcutPillState::Suppressed);
+        let shift_up_first =
+            state.on_modifiers_changed(true, false, true, t0 + Duration::from_millis(750));
+        assert_eq!(
+            shift_up_first,
+            ShortcutPillUpdate {
+                arm_timer: None,
+                visibility_changed: false,
+            }
+        );
+        assert_eq!(state, ShortcutPillState::Suppressed);
+        state.on_modifiers_changed(false, false, true, t0 + Duration::from_millis(800));
+        assert_eq!(state, ShortcutPillState::Idle);
+
+        // Pending + second modifier (Cmd then Shift) latches Suppressed and stays Suppressed
+        // when Shift releases while Cmd stays down; stale timer cannot show pills.
+        let t1 = t0 + Duration::from_millis(900);
+        assert_eq!(
+            state.on_modifiers_changed(true, false, true, t1).arm_timer,
+            Some(t1)
+        );
+        state.on_modifiers_changed(true, true, true, t1 + Duration::from_millis(50));
+        assert_eq!(state, ShortcutPillState::Suppressed);
+        state.on_modifiers_changed(true, false, true, t1 + Duration::from_millis(100));
+        assert_eq!(state, ShortcutPillState::Suppressed);
+        assert!(!state.on_timer_expired(t1, t1 + SHORTCUT_PILL_REVEAL_DELAY, true, false, true));
+        assert_eq!(state, ShortcutPillState::Suppressed);
+
+        // Pending + mouse/key down suppresses and prevents timer expiry.
+        state.clear();
+        let t2 = t1 + Duration::from_millis(700);
+        assert_eq!(
+            state.on_modifiers_changed(true, false, true, t2).arm_timer,
+            Some(t2)
+        );
+        assert!(!state.on_interaction());
+        assert_eq!(state, ShortcutPillState::Suppressed);
+        assert!(!state.on_timer_expired(t2, t2 + SHORTCUT_PILL_REVEAL_DELAY, true, false, true));
+        assert_eq!(state, ShortcutPillState::Suppressed);
+
+        // Window blur resets Shown -> Idle and reports visibility change.
+        state.clear();
+        let t3 = t2 + Duration::from_millis(700);
+        state.on_modifiers_changed(true, false, true, t3);
+        assert!(state.on_timer_expired(t3, t3 + SHORTCUT_PILL_REVEAL_DELAY, true, false, true));
+        assert!(state.is_shown());
+        let blurred = state.on_modifiers_changed(true, false, false, t3 + Duration::from_secs(1));
+        assert_eq!(
+            blurred,
+            ShortcutPillUpdate {
+                arm_timer: None,
+                visibility_changed: true,
+            }
+        );
+        assert_eq!(state, ShortcutPillState::Idle);
+
+        // Stale timer with mismatched started_at does not prematurely reveal a newer Pending hold.
+        let t4 = t3 + Duration::from_secs(2);
+        let t5 = t4 + Duration::from_millis(200);
+        state.on_modifiers_changed(true, false, true, t4);
+        state.clear();
+        state.on_modifiers_changed(true, false, true, t5);
+        assert!(!state.on_timer_expired(t4, t4 + SHORTCUT_PILL_REVEAL_DELAY, true, false, true));
+        assert_eq!(state, ShortcutPillState::Pending { started_at: t5 });
     }
 
     #[test]

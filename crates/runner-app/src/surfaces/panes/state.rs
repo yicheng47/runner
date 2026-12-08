@@ -93,12 +93,19 @@ pub(crate) struct PaneState {
     pub(crate) drop_target: Option<(PaneKey, DropSide)>,
     pub(crate) rename: Option<PaneRename>,
     pub(crate) _rename_focus_subscription: Option<Subscription>,
+    pub(crate) next_close_focus_id: u64,
+    pub(crate) pending_close_focus: Option<(u64, crate::surfaces::chat::PaneCloseFocus)>,
     pub(crate) _close_focus_subscription: Option<Subscription>,
     pub(crate) close_confirm: Option<TerminalCloseConfirm>,
     pub(crate) pending_closes: HashMap<String, PendingPaneClose>,
+    pub(crate) pending_close_ghosts: HashMap<PaneKey, ClosingPaneGhost>,
     pub(crate) pending_tab_close: Option<PendingTabClose>,
     pub(crate) split_sizes_dirty: bool,
     pub(crate) resizing_split: Option<String>,
+    pub(crate) transition: Option<PaneTransition>,
+    pub(crate) next_pending_transition_id: u64,
+    pub(crate) pending_transition_token: Option<u64>,
+    pub(crate) pending_transition: Option<PendingPaneTransition>,
 }
 
 impl PaneState {
@@ -269,6 +276,35 @@ impl PaneState {
         self.pending_closes.insert(session_id, close);
     }
 
+    pub(crate) fn set_pending_close_focus(
+        &mut self,
+        focus: crate::surfaces::chat::PaneCloseFocus,
+    ) -> u64 {
+        self.clear_pending_close_focus();
+        self.next_close_focus_id = self.next_close_focus_id.wrapping_add(1);
+        let token = self.next_close_focus_id;
+        self.pending_close_focus = Some((token, focus));
+        token
+    }
+
+    pub(crate) fn clear_pending_close_focus(&mut self) {
+        self.pending_close_focus = None;
+        self._close_focus_subscription = None;
+    }
+
+    pub(crate) fn clear_pending_close_focus_if(&mut self, token: u64) -> bool {
+        if self
+            .pending_close_focus
+            .as_ref()
+            .is_some_and(|(id, _)| *id == token)
+        {
+            self.clear_pending_close_focus();
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn take_pending_closes(
         &mut self,
         attempted: &[String],
@@ -278,9 +314,112 @@ impl PaneState {
             .iter()
             .filter_map(|session_id| {
                 let close = self.pending_closes.remove(session_id)?;
-                removed.contains(session_id).then_some(close)
+                if removed.contains(session_id) {
+                    Some(close)
+                } else {
+                    self.pending_close_ghosts
+                        .remove(&PaneKey::new(&close.tab_id, &close.pane_id));
+                    None
+                }
             })
             .collect()
+    }
+
+    pub(crate) fn record_pending_close_ghost(&mut self, key: PaneKey, ghost: ClosingPaneGhost) {
+        self.pending_close_ghosts.insert(key, ghost);
+    }
+
+    pub(crate) fn take_pending_close_ghost(&mut self, key: &PaneKey) -> Option<ClosingPaneGhost> {
+        self.pending_close_ghosts.remove(key)
+    }
+
+    pub(crate) fn start_transition(
+        &mut self,
+        tab_id: String,
+        kind: PaneTransitionKind,
+        now: Instant,
+        reduce_motion: bool,
+    ) -> bool {
+        self.clear_transition();
+        if reduce_motion {
+            return false;
+        }
+        self.transition = Some(PaneTransition {
+            tab_id,
+            started_at: now,
+            kind,
+        });
+        true
+    }
+
+    pub(crate) fn arm_pending_transition(
+        &mut self,
+        pending: PendingPaneTransition,
+        reduce_motion: bool,
+    ) -> Option<u64> {
+        self.clear_transition();
+        if reduce_motion {
+            return None;
+        }
+        self.next_pending_transition_id = self.next_pending_transition_id.wrapping_add(1);
+        let token = self.next_pending_transition_id;
+        self.pending_transition_token = Some(token);
+        self.pending_transition = Some(pending);
+        Some(token)
+    }
+
+    pub(crate) fn clear_transition(&mut self) -> bool {
+        let had_active = self.transition.take().is_some();
+        self.pending_transition_token = None;
+        let had_pending = self.pending_transition.take().is_some();
+        had_active || had_pending
+    }
+
+    pub(crate) fn clear_pending_transition_if(&mut self, token: u64) -> bool {
+        if self.pending_transition_token == Some(token) {
+            self.pending_transition_token = None;
+            self.pending_transition.take().is_some()
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn clear_transition_for_tab(&mut self, tab_id: &str) -> bool {
+        let mut cleared = false;
+        if self
+            .transition
+            .as_ref()
+            .is_some_and(|transition| transition.tab_id == tab_id)
+        {
+            self.transition = None;
+            cleared = true;
+        }
+        if self
+            .pending_transition
+            .as_ref()
+            .is_some_and(|pending| pending.tab_id() == tab_id)
+        {
+            self.pending_transition_token = None;
+            self.pending_transition = None;
+            cleared = true;
+        }
+        cleared
+    }
+
+    pub(crate) fn step_transition(
+        &mut self,
+        layout: &PaneLayout,
+        now: Instant,
+        reduce_motion: bool,
+    ) -> Option<ActivePaneTransition> {
+        let active = self
+            .transition
+            .as_ref()
+            .and_then(|transition| transition.evaluate(layout, now, reduce_motion));
+        if active.is_none() {
+            self.transition = None;
+        }
+        active
     }
 
     pub(crate) fn set_pending_tab_close(&mut self, tab_id: String) {
@@ -443,5 +582,86 @@ mod tests {
         assert!(state.pending_tab_close.is_some());
         state.clear_pending_tab_close_if(|close| close.tab_id == "tab-2");
         assert!(state.pending_tab_close.is_none());
+    }
+
+    #[test]
+    fn pane_state_tracks_transitions_reduce_motion_and_pending_ghost_cleanup() {
+        let mut state = PaneState::default();
+        let mut layout = PaneLayout::single(Some("chat-a"), &[]);
+        layout.id = "tab-1".into();
+        let incoming = layout.split("p1", SplitOrientation::Row).unwrap();
+        let kind = super::split_transition_from_layout(&layout, &incoming, None, 1.).unwrap();
+        let t0 = Instant::now();
+
+        // reduce_motion skips starting a transition.
+        assert!(!state.start_transition("tab-1".into(), kind.clone(), t0, true));
+        assert!(state.transition.is_none());
+
+        // Normal start advances and clears once settled.
+        assert!(state.start_transition("tab-1".into(), kind.clone(), t0, false));
+        assert!(state.step_transition(&layout, t0, false).is_some());
+        assert!(state
+            .step_transition(
+                &layout,
+                t0 + Duration::from_millis(super::PANE_SPLIT_TRANSITION_MS),
+                false,
+            )
+            .is_none());
+        assert!(state.transition.is_none());
+
+        // clear_transition_for_tab clears only the matching tab.
+        assert!(state.start_transition("tab-1".into(), kind.clone(), t0, false));
+        assert!(!state.clear_transition_for_tab("tab-2"));
+        assert!(state.transition.is_some());
+        assert!(state.clear_transition_for_tab("tab-1"));
+        assert!(state.transition.is_none());
+
+        // Scoped pending transition cleanup refuses stale request tokens.
+        let token_a = state
+            .arm_pending_transition(
+                super::PendingPaneTransition::Close {
+                    tab_id: "tab-1".into(),
+                    closing_pane_id: "p1".into(),
+                    kind: kind.clone(),
+                },
+                false,
+            )
+            .unwrap();
+        let token_b = state
+            .arm_pending_transition(
+                super::PendingPaneTransition::Close {
+                    tab_id: "tab-2".into(),
+                    closing_pane_id: "p1".into(),
+                    kind: kind.clone(),
+                },
+                false,
+            )
+            .unwrap();
+        assert!(!state.clear_pending_transition_if(token_a));
+        assert!(state.pending_transition.is_some());
+        assert!(state.clear_pending_transition_if(token_b));
+        assert!(state.pending_transition.is_none());
+
+        // Failed pending closes also clean up any captured ghost.
+        let key = PaneKey::new("tab-1", "p1");
+        state.record_pending_close_ghost(
+            key.clone(),
+            super::ClosingPaneGhost {
+                icon: ChatIcon::generic("terminal.svg"),
+                live: true,
+                label: "Chat".into(),
+                body_bg: gpui::hsla(0., 0., 0., 1.),
+                target_size: None,
+            },
+        );
+        state.track_pending_close(
+            "s1".into(),
+            PendingPaneClose {
+                tab_id: "tab-1".into(),
+                pane_id: "p1".into(),
+            },
+        );
+        assert!(state.take_pending_closes(&["s1".into()], &[]).is_empty());
+        assert!(state.take_pending_close_ghost(&key).is_none());
     }
 }

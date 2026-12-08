@@ -120,6 +120,10 @@ pub(crate) fn other_shortcut_modifiers_held(modifiers: gpui::Modifiers) -> bool 
     modifiers.control || modifiers.alt || modifiers.shift || modifiers.function
 }
 
+pub(crate) fn system_reduce_motion() -> bool {
+    objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+}
+
 pub(crate) fn sidebar_row_wrapper(id: SharedString) -> gpui::Stateful<Div> {
     div().id(id).relative()
 }

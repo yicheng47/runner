@@ -21,6 +21,18 @@ impl LauncherState {
         self.entries.get(&Self::cache_key(target, None))
     }
 
+    #[cfg(test)]
+    pub(crate) fn pane_query_text(
+        &self,
+        target: &FrontPageTarget,
+        pane: &PaneKey,
+        cx: &App,
+    ) -> Option<String> {
+        self.entries
+            .get(&Self::cache_key(target, Some(pane)))
+            .map(|launcher| launcher.read(cx).query.read(cx).text().to_owned())
+    }
+
     pub(crate) fn page_has_update_retry(&self, target: &FrontPageTarget, cx: &App) -> bool {
         self.page(target)
             .is_some_and(|launcher| launcher.read(cx).has_update_retry())

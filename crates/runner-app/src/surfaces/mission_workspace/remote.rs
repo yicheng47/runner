@@ -406,7 +406,9 @@ impl MissionWorkspace {
             .upgrade()
             .map(|shell| {
                 shell.update(cx, |shell, cx| {
-                    shell.remote_client.render_remote_terminal_content(id, cx)
+                    shell
+                        .remote_client
+                        .render_remote_terminal_content(id, true, cx)
                 })
             })
             .unwrap_or_else(|| div().into_any_element())

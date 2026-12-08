@@ -7733,3 +7733,1166 @@ fn role_chat_renders_role_avatar_in_sidebar_pane_header_and_archived_header() {
     host.update(&mut visual, |_, window, _| window.remove_window())
         .unwrap();
 }
+
+#[test]
+fn split_and_close_animation_suppress_terminal_resizes_until_settle_and_preserve_immediate_typing()
+{
+    use crate::surfaces::root::SidebarVisibilityTransition;
+    use crate::terminal::control::tests::{attached, mirror_named};
+    use crate::theme_snapshot::ThemeGuard;
+    use gpui::{TestAppContext, VisualTestContext};
+    use runner_app::pane_layout::TabSet;
+    use runner_core::protocol::terminal::{TerminalController, TerminalFrame};
+    use std::time::Duration;
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    store.update(&mut cx, |store, _| {
+        crate::app_store::seed_mixed_working_sessions(store);
+        store.settings.show_side_panel = false;
+    });
+    let (host_mirror, mirror, tx, ack) = mirror_named("direct-agent", TerminalController::Desktop);
+    let layout = PaneLayout::single(Some("direct-agent"), &[]);
+    let tab_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned();
+    let row = store.read_with(&cx, |store, _| {
+        store
+            .client
+            .node_tab_upsert(runner_core::protocol::NodeTabUpsertInput {
+                id: tab_id.clone(),
+                parent_id: None,
+                name: String::new(),
+                layout: layout.serialize().unwrap(),
+            })
+            .unwrap()
+    });
+    store.update(&mut cx, |store, cx| {
+        store.replace_nodes(vec![row.clone()], cx);
+    });
+    let window = cx.add_window(|window, cx| {
+        let mut root = crate::NativeRoot::new(
+            "split-close-anim".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.set_sidebar_collapsed(false, false, cx);
+        root.sidebar_visibility = SidebarVisibilityTransition::new(true);
+        root.route = crate::AppRoute::Chat;
+        root.tabs = TabSet::from_rows(&[row]);
+        root.attached
+            .insert("direct-agent".into(), attached(mirror.clone(), cx, 80, 24));
+        root.focus_active_terminal(window, cx);
+        root
+    });
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(size(px(1400.), px(800.)));
+    visual.run_until_parked();
+
+    let ack_settled_size = |visual: &mut VisualTestContext, seq: u64| {
+        let measured = window
+            .read_with(visual, |root, cx| {
+                root.attached["direct-agent"]
+                    .terminal_interaction
+                    .read(cx)
+                    .pane_size
+            })
+            .unwrap()
+            .expect("terminal must have measured pane_size");
+        tx.send(TerminalFrame::Resized {
+            seq,
+            cols: measured.cols,
+            rows: measured.rows,
+            cell_width: measured.cell_width,
+            cell_height: measured.cell_height,
+            controller: TerminalController::Desktop,
+        })
+        .unwrap();
+        ack.recv_timeout(Duration::from_secs(5)).unwrap();
+        visual.run_until_parked();
+        measured
+    };
+
+    let full_grid = ack_settled_size(&mut visual, 1);
+    let full_bounds = visual.debug_bounds("PANE_ISLAND:p1").unwrap();
+    host_mirror.sizes.lock().unwrap().clear();
+    host_mirror.inputs.lock().unwrap().clear();
+
+    // --- Split right ---
+    let incoming_id = window
+        .update(&mut visual, |root, window, cx| {
+            root.split_pane("p1", SplitOrientation::Row, window, cx);
+            assert!(root.panes.transition.is_some());
+            root.tabs.active().unwrap().focused_pane_id.clone()
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let incoming_selector: &'static str =
+        Box::leak(format!("PANE_ISLAND:{incoming_id}").into_boxed_str());
+
+    // Frame 0 (t = 0): zero resize pushes; source is still full width; incoming is ~0 px;
+    // immediate typing lands in the incoming launcher while animating.
+    assert!(
+        host_mirror.sizes.lock().unwrap().is_empty(),
+        "split t=0 must send 0 PTY resizes: {:?}",
+        host_mirror.sizes.lock().unwrap()
+    );
+    let p1_t0 = visual.debug_bounds("PANE_ISLAND:p1").unwrap();
+    assert!((p1_t0.size.width - full_bounds.size.width).abs() < px(1.5));
+    visual.simulate_keystrokes("abc");
+    visual.run_until_parked();
+    let launcher_query = window
+        .read_with(&visual, |root, cx| {
+            let key = super::PaneKey::new(&tab_id, &incoming_id);
+            let target = root.front_page_client(cx).target;
+            root.launchers.pane_query_text(&target, &key, cx)
+        })
+        .unwrap();
+    assert_eq!(
+        launcher_query.as_deref(),
+        Some("abc"),
+        "typing immediately after split must land in the incoming launcher"
+    );
+
+    // Mid-animation (t = 100 ms): shares easing (~75/25), still 0 PTY resizes.
+    visual.executor().advance_clock(Duration::from_millis(100));
+    let callbacks = visual.update(|window, cx| window.simulate_next_frame(cx));
+    assert!(callbacks >= 1);
+    visual.run_until_parked();
+    assert!(
+        host_mirror.sizes.lock().unwrap().is_empty(),
+        "split mid-animation must send 0 PTY resizes: {:?}",
+        host_mirror.sizes.lock().unwrap()
+    );
+    let p1_mid = visual.debug_bounds("PANE_ISLAND:p1").unwrap();
+    let p2_mid = visual.debug_bounds(incoming_selector).unwrap();
+    assert!(p1_mid.size.width < p1_t0.size.width - px(40.));
+    assert!(p2_mid.size.width > px(40.) && p2_mid.size.width < p1_mid.size.width);
+
+    // Settle (t = 200 ms): transition clears, 50/50 settled, exactly 1 PTY resize push.
+    visual.executor().advance_clock(Duration::from_millis(100));
+    visual.update(|window, cx| window.simulate_next_frame(cx));
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, _| {
+            assert!(root.panes.transition.is_none());
+        })
+        .unwrap();
+    let p1_settled = visual.debug_bounds("PANE_ISLAND:p1").unwrap();
+    let p2_settled = visual.debug_bounds(incoming_selector).unwrap();
+    assert!((p1_settled.size.width - p2_settled.size.width).abs() < px(2.));
+    let split_pushes = host_mirror.sizes.lock().unwrap().clone();
+    assert_eq!(
+        split_pushes.len(),
+        1,
+        "split settle must push exactly 1 PTY resize, got {split_pushes:?}"
+    );
+    assert!(split_pushes[0].0 < full_grid.cols);
+    assert_eq!(
+        visual.update(|window, cx| window.simulate_next_frame(cx)),
+        0,
+        "settled split must not schedule extra animation frames"
+    );
+
+    let split_grid = ack_settled_size(&mut visual, 2);
+
+    // --- Close incoming pane from custom 70/30 ratio ---
+    window
+        .update(&mut visual, |root, _, cx| {
+            let split_id = super::find_leaf_parent(&root.tabs.active().unwrap().root, &incoming_id)
+                .unwrap()
+                .split_id;
+            assert!(root
+                .tabs
+                .active_mut()
+                .unwrap()
+                .set_split_sizes(&split_id, [70., 30.]));
+            root.persist_active_tab(cx).unwrap();
+            cx.notify();
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let _custom_grid = ack_settled_size(&mut visual, 3);
+    let p1_custom = visual.debug_bounds("PANE_ISLAND:p1").unwrap();
+    host_mirror.sizes.lock().unwrap().clear();
+    host_mirror.inputs.lock().unwrap().clear();
+
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.close_pane(&incoming_id, window, cx);
+            assert_eq!(root.tabs.active().unwrap().root.leaves().len(), 1);
+            assert!(
+                root.attached["direct-agent"]
+                    .terminal_focus
+                    .is_focused(window),
+                "#1283 focus must transfer to surviving pane immediately at t=0"
+            );
+            assert!(root.panes.transition.is_some());
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    // Frame 0 (t = 0): ghost renders at ~30%, 0 PTY resizes, typing goes to surviving pane!
+    assert!(host_mirror.sizes.lock().unwrap().is_empty());
+    let ghost_t0 = visual
+        .debug_bounds("CLOSING_PANE_GHOST")
+        .expect("closing ghost must render at t=0");
+    let p1_close_t0 = visual.debug_bounds("PANE_ISLAND:p1").unwrap();
+    assert!((p1_close_t0.size.width - p1_custom.size.width).abs() < px(2.));
+    assert!(ghost_t0.size.width > px(100.));
+
+    visual.simulate_keystrokes("x");
+    visual.run_until_parked();
+    assert_eq!(
+        host_mirror.inputs.lock().unwrap().concat(),
+        b"x",
+        "keystrokes at t=0 during close ghost must reach surviving terminal"
+    );
+
+    // Mid-animation (t = 100 ms): ghost shrinks (~15%), 0 PTY resizes, typing still lands in p1.
+    visual.executor().advance_clock(Duration::from_millis(100));
+    visual.update(|window, cx| window.simulate_next_frame(cx));
+    visual.run_until_parked();
+    assert!(host_mirror.sizes.lock().unwrap().is_empty());
+    let ghost_mid = visual
+        .debug_bounds("CLOSING_PANE_GHOST")
+        .expect("closing ghost must remain visible mid-animation");
+    assert!(ghost_mid.size.width < ghost_t0.size.width - px(20.));
+    visual.simulate_keystrokes("y");
+    visual.run_until_parked();
+    assert_eq!(host_mirror.inputs.lock().unwrap().concat(), b"xy");
+
+    // Settle (t = 200 ms): ghost removed, p1 full width, exactly 1 PTY resize push.
+    visual.executor().advance_clock(Duration::from_millis(100));
+    visual.update(|window, cx| window.simulate_next_frame(cx));
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, _| {
+            assert!(root.panes.transition.is_none());
+        })
+        .unwrap();
+    assert!(visual.debug_bounds("CLOSING_PANE_GHOST").is_none());
+    let p1_final = visual.debug_bounds("PANE_ISLAND:p1").unwrap();
+    assert!((p1_final.size.width - full_bounds.size.width).abs() < px(2.));
+    let close_pushes = host_mirror.sizes.lock().unwrap().clone();
+    assert_eq!(
+        close_pushes.len(),
+        1,
+        "close settle must push exactly 1 PTY resize, got {close_pushes:?}"
+    );
+    assert!(close_pushes[0].0 > split_grid.cols);
+    assert_eq!(
+        visual.update(|window, cx| window.simulate_next_frame(cx)),
+        0
+    );
+
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn rapid_splits_closes_and_cancellations_snap_cleanly_without_leaking_ghosts() {
+    use crate::surfaces::root::SidebarVisibilityTransition;
+    use crate::terminal::control::tests::{attached, mirror_named};
+    use crate::theme_snapshot::ThemeGuard;
+    use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext};
+    use runner_app::pane_layout::TabSet;
+    use runner_core::protocol::terminal::TerminalController;
+    use std::time::Duration;
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    store.update(&mut cx, |store, _| {
+        crate::app_store::seed_mixed_working_sessions(store);
+        store.settings.show_side_panel = false;
+    });
+    let (_host, mirror, _tx, _ack) = mirror_named("direct-agent", TerminalController::Desktop);
+    let tab_a = "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned();
+    let tab_b = "01ARZ3NDEKTSV4RRFFQ69G5FAX".to_owned();
+    let layout_a = PaneLayout::single(Some("direct-agent"), &[]);
+    let layout_b = PaneLayout::single(Some("busy-shell"), &[]);
+    let row_a = store.read_with(&cx, |store, _| {
+        store
+            .client
+            .node_tab_upsert(runner_core::protocol::NodeTabUpsertInput {
+                id: tab_a.clone(),
+                parent_id: None,
+                name: String::new(),
+                layout: layout_a.serialize().unwrap(),
+            })
+            .unwrap()
+    });
+    let row_b = store.read_with(&cx, |store, _| {
+        store
+            .client
+            .node_tab_upsert(runner_core::protocol::NodeTabUpsertInput {
+                id: tab_b.clone(),
+                parent_id: None,
+                name: String::new(),
+                layout: layout_b.serialize().unwrap(),
+            })
+            .unwrap()
+    });
+    store.update(&mut cx, |store, cx| {
+        store.replace_nodes(vec![row_a.clone(), row_b.clone()], cx);
+    });
+    let window = cx.add_window(|window, cx| {
+        let mut root = crate::NativeRoot::new(
+            "rapid-transitions".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.set_sidebar_collapsed(false, false, cx);
+        root.sidebar_visibility = SidebarVisibilityTransition::new(true);
+        root.route = crate::AppRoute::Chat;
+        root.tabs = TabSet::from_rows(&[row_a, row_b]);
+        root.attached
+            .insert("direct-agent".into(), attached(mirror.clone(), cx, 80, 24));
+        root
+    });
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(size(px(1400.), px(900.)));
+    visual.run_until_parked();
+
+    // Rapid split -> split mid-animation snaps first and animates only nested branch.
+    let second = window
+        .update(&mut visual, |root, window, cx| {
+            root.split_pane("p1", SplitOrientation::Row, window, cx);
+            root.tabs.active().unwrap().focused_pane_id.clone()
+        })
+        .unwrap();
+    visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_millis(50));
+    let third = window
+        .update(&mut visual, |root, window, cx| {
+            root.split_pane(&second, SplitOrientation::Column, window, cx);
+            assert_eq!(root.tabs.active().unwrap().root.leaves().len(), 3);
+            assert!(matches!(
+                root.panes.transition.as_ref().map(|t| &t.kind),
+                Some(super::PaneTransitionKind::Split {
+                    orientation: SplitOrientation::Column,
+                    ..
+                })
+            ));
+            root.tabs.active().unwrap().focused_pane_id.clone()
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let p1_during_nested_split = visual.debug_bounds("PANE_ISLAND:p1").unwrap();
+
+    // Rapid split -> close mid-animation snaps split and runs close ghost only in right branch.
+    visual.executor().advance_clock(Duration::from_millis(50));
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.close_pane(&third, window, cx);
+            assert_eq!(root.tabs.active().unwrap().root.leaves().len(), 2);
+            assert!(matches!(
+                root.panes.transition.as_ref().map(|t| &t.kind),
+                Some(super::PaneTransitionKind::Close {
+                    orientation: SplitOrientation::Column,
+                    ..
+                })
+            ));
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let p1_during_nested_close = visual.debug_bounds("PANE_ISLAND:p1").unwrap();
+    assert!(
+        (p1_during_nested_close.size.width - p1_during_nested_split.size.width).abs() < px(1.5),
+        "untouched left sibling must stay stationary during right-branch close"
+    );
+    assert!(visual.debug_bounds("CLOSING_PANE_GHOST").is_some());
+
+    // toggle_maximize_pane cancels active close transition immediately.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.toggle_maximize_pane(&second, window, cx);
+            assert!(root.panes.transition.is_none());
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("CLOSING_PANE_GHOST").is_none());
+
+    // Closing a maximized pane skips close animation with no phantom ghost.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.close_pane(&second, window, cx);
+            assert_eq!(root.tabs.active().unwrap().root.leaves().len(), 1);
+            assert!(
+                root.panes.transition.is_none(),
+                "closing a maximized pane must not start a close ghost animation"
+            );
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("CLOSING_PANE_GHOST").is_none());
+
+    // Tab switch cancels an in-flight split transition cleanly.
+    let second_again = window
+        .update(&mut visual, |root, window, cx| {
+            root.split_pane("p1", SplitOrientation::Row, window, cx);
+            assert!(root.panes.transition.is_some());
+            root.tabs.active().unwrap().focused_pane_id.clone()
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.activate_tab(&tab_b, window, cx);
+            assert!(root.panes.transition.is_none());
+            root.activate_tab(&tab_a, window, cx);
+            assert!(root.panes.transition.is_none());
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    // move_pane cancels an in-flight split transition cleanly.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.split_pane(&second_again, SplitOrientation::Column, window, cx);
+            assert!(root.panes.transition.is_some());
+            root.move_pane(&second_again, "p1", DropSide::Left, window, cx);
+            assert!(root.panes.transition.is_none());
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    // Divider drag (resize_split) cancels an in-flight split transition cleanly.
+    let col_pane = window
+        .update(&mut visual, |root, window, cx| {
+            root.split_pane("p1", SplitOrientation::Column, window, cx);
+            assert!(root.panes.transition.is_some());
+            root.tabs.active().unwrap().focused_pane_id.clone()
+        })
+        .unwrap();
+    visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_millis(100));
+    visual.update(|window, cx| window.simulate_next_frame(cx));
+    visual.run_until_parked();
+    let top_bounds = visual.debug_bounds("PANE_ISLAND:p1").unwrap();
+    let gutter_center = point(top_bounds.center().x, top_bounds.bottom() + px(1.));
+    visual.simulate_mouse_down(gutter_center, MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_move(
+        gutter_center - point(px(0.), px(12.)),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    visual.simulate_mouse_move(
+        gutter_center - point(px(0.), px(30.)),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    visual.simulate_mouse_up(
+        gutter_center - point(px(0.), px(30.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, _| {
+            assert!(
+                root.panes.transition.is_none(),
+                "divider drag mid-animation must cancel the active pane transition"
+            );
+        })
+        .unwrap();
+
+    // Route change out of Chat cancels an in-flight transition cleanly.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.close_pane(&col_pane, window, cx);
+            assert!(root.panes.transition.is_some());
+            root.set_route(crate::AppRoute::Settings, cx);
+            assert!(root.panes.transition.is_none());
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn pane_split_and_close_skip_animation_under_reduce_motion() {
+    use crate::surfaces::root::SidebarVisibilityTransition;
+    use crate::terminal::control::tests::{attached, mirror_named};
+    use crate::theme_snapshot::ThemeGuard;
+    use gpui::{TestAppContext, VisualTestContext};
+    use runner_app::pane_layout::TabSet;
+    use runner_core::protocol::terminal::{TerminalController, TerminalFrame};
+    use std::time::Duration;
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    store.update(&mut cx, |store, _| {
+        crate::app_store::seed_mixed_working_sessions(store);
+        store.settings.show_side_panel = false;
+    });
+    let (host_mirror, mirror, tx, ack) = mirror_named("direct-agent", TerminalController::Desktop);
+    let layout = PaneLayout::single(Some("direct-agent"), &[]);
+    let row = store.read_with(&cx, |store, _| {
+        store
+            .client
+            .node_tab_upsert(runner_core::protocol::NodeTabUpsertInput {
+                id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+                parent_id: None,
+                name: String::new(),
+                layout: layout.serialize().unwrap(),
+            })
+            .unwrap()
+    });
+    store.update(&mut cx, |store, cx| {
+        store.replace_nodes(vec![row.clone()], cx);
+    });
+    let window = cx.add_window(|window, cx| {
+        let mut root = crate::NativeRoot::new(
+            "reduce-motion-panes".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.set_sidebar_collapsed(false, false, cx);
+        root.sidebar_visibility = SidebarVisibilityTransition::new(true);
+        root.route = crate::AppRoute::Chat;
+        root.tabs = TabSet::from_rows(&[row]);
+        root.attached
+            .insert("direct-agent".into(), attached(mirror.clone(), cx, 80, 24));
+        root
+    });
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(size(px(1400.), px(800.)));
+    visual.run_until_parked();
+    let initial = window
+        .read_with(&visual, |root, cx| {
+            root.attached["direct-agent"]
+                .terminal_interaction
+                .read(cx)
+                .pane_size
+                .unwrap()
+        })
+        .unwrap();
+    tx.send(TerminalFrame::Resized {
+        seq: 1,
+        cols: initial.cols,
+        rows: initial.rows,
+        cell_width: initial.cell_width,
+        cell_height: initial.cell_height,
+        controller: TerminalController::Desktop,
+    })
+    .unwrap();
+    ack.recv_timeout(Duration::from_secs(5)).unwrap();
+    visual.run_until_parked();
+    let _ = visual.update(|window, cx| window.simulate_next_frame(cx));
+    visual.run_until_parked();
+    host_mirror.sizes.lock().unwrap().clear();
+
+    let incoming = window
+        .update(&mut visual, |root, window, cx| {
+            root.split_pane("p1", SplitOrientation::Row, window, cx);
+            assert!(root.panes.transition.is_none());
+            root.tabs.active().unwrap().focused_pane_id.clone()
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        visual.update(|window, cx| window.simulate_next_frame(cx)),
+        0,
+        "reduce_motion split must request zero animation frames"
+    );
+    let incoming_selector: &'static str =
+        Box::leak(format!("PANE_ISLAND:{incoming}").into_boxed_str());
+    let p1 = visual.debug_bounds("PANE_ISLAND:p1").unwrap();
+    let p2 = visual.debug_bounds(incoming_selector).unwrap();
+    assert!((p1.size.width - p2.size.width).abs() < px(2.));
+    let after_split = window
+        .read_with(&visual, |root, cx| {
+            root.attached["direct-agent"]
+                .terminal_interaction
+                .read(cx)
+                .pane_size
+                .unwrap()
+        })
+        .unwrap();
+    assert!(after_split.cols < initial.cols);
+    let split_pushes = host_mirror.sizes.lock().unwrap().clone();
+    assert!(!split_pushes.is_empty());
+    assert!(
+        split_pushes
+            .iter()
+            .all(|&(cols, rows)| cols == after_split.cols && rows == after_split.rows),
+        "reduce_motion split must only push the final settled grid {after_split:?}, got {split_pushes:?}"
+    );
+
+    tx.send(TerminalFrame::Resized {
+        seq: 2,
+        cols: after_split.cols,
+        rows: after_split.rows,
+        cell_width: after_split.cell_width,
+        cell_height: after_split.cell_height,
+        controller: TerminalController::Desktop,
+    })
+    .unwrap();
+    ack.recv_timeout(Duration::from_secs(5)).unwrap();
+    visual.run_until_parked();
+    host_mirror.sizes.lock().unwrap().clear();
+
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.close_pane(&incoming, window, cx);
+            assert!(root.panes.transition.is_none());
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        visual.update(|window, cx| window.simulate_next_frame(cx)),
+        0,
+        "reduce_motion close must request zero animation frames"
+    );
+    assert!(visual.debug_bounds("CLOSING_PANE_GHOST").is_none());
+    let close_pushes = host_mirror.sizes.lock().unwrap().clone();
+    assert!(!close_pushes.is_empty());
+    assert!(
+        close_pushes
+            .iter()
+            .all(|&(cols, rows)| cols == initial.cols && rows == initial.rows),
+        "reduce_motion close must only push the restored grid {initial:?}, got {close_pushes:?}"
+    );
+
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn archived_chat_pane_close_preserves_ghost_identity_and_collapses_cleanly() {
+    use crate::surfaces::start_chat::{tests::modal_harness, ChatMode};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let mut harness = modal_harness(1400., 900., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let tab_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned();
+    harness.act(|root, window, cx| {
+        root.start_chat_modal = None;
+        let core = root.app_store.read(cx).test_core.clone();
+        let conn = core.db.get().unwrap();
+        conn.execute(
+            "INSERT INTO sessions(id, title, status, agent_runtime, agent_command)
+             VALUES ('closing-chat', 'Design Review', 'stopped', 'codex', 'codex'),
+                    ('surviving-shell', 'Surviving', 'running', 'shell', '/bin/sh')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let events: Arc<dyn runner_daemon::session::manager::SessionEvents> =
+            Arc::new(core.session_events());
+        core.sessions
+            .prepare_unlisted_terminal("surviving-shell", (80, 24), &core.db, &events)
+            .unwrap();
+        root.app_store.update(cx, |store, _| {
+            store.bridge.attach("surviving-shell").unwrap()
+        });
+        let mut layout = PaneLayout::single(Some("closing-chat"), &[]);
+        layout.id = tab_id.clone();
+        let survivor = layout.split("p1", SplitOrientation::Row).unwrap();
+        layout.assign_session(&survivor, "surviving-shell").unwrap();
+        layout.focus_pane("p1");
+        root.core(cx)
+            .node_tab_upsert(layout.upsert_input().unwrap())
+            .unwrap();
+        root.refresh_sessions(cx);
+        root.reload_tabs(cx).unwrap();
+        root.tabs.activate(&tab_id);
+        root.route = crate::AppRoute::Chat;
+        root.ensure_active_tab_attached(window, cx).unwrap();
+        root.focus_active_terminal(window, cx);
+    });
+
+    harness.act(|root, window, cx| {
+        root.request_close_chat_pane("p1", "closing-chat", window, cx);
+        root.confirm_terminal_close(window, cx);
+    });
+    harness.visual.run_until_parked();
+
+    harness.act(|root, window, _| {
+        assert_eq!(root.tabs.active().unwrap().root.leaves().len(), 1);
+        assert!(
+            root.attached["surviving-shell"]
+                .terminal_focus
+                .is_focused(window),
+            "surviving pane must hold focus immediately after archived pane collapses"
+        );
+        match root.panes.transition.as_ref().map(|t| &t.kind) {
+            Some(super::PaneTransitionKind::Close { ghost, .. }) => {
+                assert_eq!(ghost.label, "Design Review");
+                assert_eq!(ghost.icon.asset_path(), "openai.svg");
+            }
+            other => panic!("expected Close transition with preserved chat ghost, got {other:?}"),
+        }
+    });
+    assert!(harness.visual.debug_bounds("CLOSING_PANE_GHOST").is_some());
+
+    harness
+        .visual
+        .executor()
+        .advance_clock(Duration::from_millis(super::PANE_SPLIT_TRANSITION_MS));
+    harness
+        .visual
+        .update(|window, cx| window.simulate_next_frame(cx));
+    harness.visual.run_until_parked();
+    assert!(harness.visual.debug_bounds("CLOSING_PANE_GHOST").is_none());
+    harness.act(|root, _, _| assert!(root.panes.transition.is_none()));
+}
+
+#[test]
+fn native_os_reduce_motion_preference_settles_split_on_first_frame() {
+    use crate::surfaces::root::SidebarVisibilityTransition;
+    use crate::terminal::control::tests::{attached, mirror_named};
+    use crate::theme_snapshot::ThemeGuard;
+    use gpui::{TestAppContext, VisualTestContext};
+    use runner_app::pane_layout::TabSet;
+    use runner_core::protocol::terminal::TerminalController;
+
+    let _theme = ThemeGuard::new();
+    let _native_reduce = crate::platform_ui::set_test_system_reduce_motion(Some(true));
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    store.update(&mut cx, |store, _| {
+        crate::app_store::seed_mixed_working_sessions(store);
+        store.settings.show_side_panel = false;
+    });
+    let (_host, mirror, _tx, _ack) = mirror_named("direct-agent", TerminalController::Desktop);
+    let tab_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned();
+    let layout = PaneLayout::single(Some("direct-agent"), &[]);
+    let row = store.read_with(&cx, |store, _| {
+        store
+            .client
+            .node_tab_upsert(runner_core::protocol::NodeTabUpsertInput {
+                id: tab_id.clone(),
+                parent_id: None,
+                name: String::new(),
+                layout: layout.serialize().unwrap(),
+            })
+            .unwrap()
+    });
+    store.update(&mut cx, |store, cx| {
+        store.replace_nodes(vec![row.clone()], cx);
+    });
+    let window = cx.add_window(|window, cx| {
+        let mut root = crate::NativeRoot::new(
+            "native-reduce-motion".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.set_sidebar_collapsed(false, false, cx);
+        root.sidebar_visibility = SidebarVisibilityTransition::new(true);
+        root.route = crate::AppRoute::Chat;
+        root.tabs = TabSet::from_rows(&[row]);
+        root.attached
+            .insert("direct-agent".into(), attached(mirror.clone(), cx, 80, 24));
+        root
+    });
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(size(px(1400.), px(800.)));
+    visual.run_until_parked();
+    let _ = visual.update(|window, cx| window.simulate_next_frame(cx));
+    visual.run_until_parked();
+    assert!(
+        cx.read(|cx| cx.reduce_motion()),
+        "NativeRoot::new must sync GPUI's reduce_motion flag from the native OS preference"
+    );
+
+    let incoming = window
+        .update(&mut visual, |root, window, cx| {
+            root.split_pane("p1", SplitOrientation::Row, window, cx);
+            assert!(root.panes.transition.is_none());
+            root.tabs.active().unwrap().focused_pane_id.clone()
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        visual.update(|window, cx| window.simulate_next_frame(cx)),
+        0
+    );
+    let incoming_selector: &'static str =
+        Box::leak(format!("PANE_ISLAND:{incoming}").into_boxed_str());
+    let p1 = visual.debug_bounds("PANE_ISLAND:p1").unwrap();
+    let p2 = visual.debug_bounds(incoming_selector).unwrap();
+    assert!((p1.size.width - p2.size.width).abs() < px(2.));
+
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn ended_session_overlay_archive_collapses_split_pane_with_ghost_and_preserves_confirm() {
+    use crate::surfaces::start_chat::{tests::modal_harness, ChatMode};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    // 1. Ended chat in a split without linked missions/worktrees: overlay Archive collapses
+    // immediately with preserved ghost identity and surviving focus (not an empty leaf).
+    let mut harness = modal_harness(1400., 900., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let tab_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned();
+    harness.act(|root, window, cx| {
+        root.start_chat_modal = None;
+        let core = root.app_store.read(cx).test_core.clone();
+        let conn = core.db.get().unwrap();
+        conn.execute(
+            "INSERT INTO sessions(id, title, status, agent_runtime, agent_command)
+             VALUES ('ended-chat', 'Ended Analysis', 'stopped', 'codex', 'codex'),
+                    ('surviving-shell', 'Surviving', 'running', 'shell', '/bin/sh')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let events: Arc<dyn runner_daemon::session::manager::SessionEvents> =
+            Arc::new(core.session_events());
+        core.sessions
+            .prepare_unlisted_terminal("surviving-shell", (80, 24), &core.db, &events)
+            .unwrap();
+        root.app_store.update(cx, |store, _| {
+            store.bridge.attach("surviving-shell").unwrap()
+        });
+        let mut layout = PaneLayout::single(Some("ended-chat"), &[]);
+        layout.id = tab_id.clone();
+        let survivor = layout.split("p1", SplitOrientation::Row).unwrap();
+        layout.assign_session(&survivor, "surviving-shell").unwrap();
+        layout.focus_pane("p1");
+        root.core(cx)
+            .node_tab_upsert(layout.upsert_input().unwrap())
+            .unwrap();
+        root.refresh_sessions(cx);
+        root.reload_tabs(cx).unwrap();
+        root.tabs.activate(&tab_id);
+        root.route = crate::AppRoute::Chat;
+        root.ensure_active_tab_attached(window, cx).unwrap();
+        root.focus_active_terminal(window, cx);
+    });
+
+    harness.act(|root, window, cx| {
+        root.archive_ended_chat_pane(&tab_id, "p1", "ended-chat", window, cx);
+        assert!(
+            root.panes.close_confirm.is_none(),
+            "overlay Archive without linked missions or worktrees must not open a confirmation modal"
+        );
+    });
+    harness.visual.run_until_parked();
+
+    harness.act(|root, window, _| {
+        let active = root.tabs.active().unwrap();
+        assert_eq!(
+            active.root.leaves().len(),
+            1,
+            "overlay Archive in a split must collapse the pane instead of leaving an empty leaf"
+        );
+        assert_eq!(active.focused_session_id(), Some("surviving-shell"));
+        assert!(root.attached["surviving-shell"]
+            .terminal_focus
+            .is_focused(window));
+        match root.panes.transition.as_ref().map(|t| &t.kind) {
+            Some(super::PaneTransitionKind::Close { ghost, .. }) => {
+                assert_eq!(ghost.label, "Ended Analysis");
+                assert_eq!(ghost.icon.asset_path(), "openai.svg");
+            }
+            other => panic!("expected Close ghost from ended overlay archive, got {other:?}"),
+        }
+    });
+    assert!(harness.visual.debug_bounds("CLOSING_PANE_GHOST").is_some());
+
+    harness
+        .visual
+        .executor()
+        .advance_clock(Duration::from_millis(super::PANE_SPLIT_TRANSITION_MS));
+    harness
+        .visual
+        .update(|window, cx| window.simulate_next_frame(cx));
+    harness.visual.run_until_parked();
+    assert!(harness.visual.debug_bounds("CLOSING_PANE_GHOST").is_none());
+
+    // 2. Ended chat with a linked mission: overlay Archive preserves confirmation and carries
+    // PendingPaneClose into confirm_terminal_close so the pane still collapses with a ghost.
+    harness.act(|root, _, cx| {
+        let core = root.app_store.read(cx).test_core.clone();
+        let conn = core.db.get().unwrap();
+        conn.execute_batch(
+            "INSERT INTO crews (id, name, created_at, updated_at)
+             VALUES ('crew', 'Crew', '2026-11-17T00:00:00Z', '2026-11-17T00:00:00Z');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions(id, title, status, agent_runtime, agent_command)
+             VALUES ('linked-ended', 'Linked Chat', 'stopped', 'codex', 'codex')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO missions(id, crew_id, title, status, cwd, started_at, linked_session_id)
+             VALUES ('m-linked', 'crew', 'Linked Mission', 'completed', '/tmp', '2026-11-17T00:00:00Z', 'linked-ended')",
+            [],
+        )
+        .unwrap();
+        runner_daemon::repo::node::ensure_mission_node(&conn, "m-linked", None).unwrap();
+        drop(conn);
+        let mut layout = root.tabs.active().unwrap().clone();
+        let added = layout.split(&layout.focused_pane_id.clone(), SplitOrientation::Row).unwrap();
+        layout.assign_session(&added, "linked-ended").unwrap();
+        layout.focus_pane(&added);
+        root.core(cx)
+            .node_tab_upsert(layout.upsert_input().unwrap())
+            .unwrap();
+        root.refresh_sessions(cx);
+        root.reload_tabs(cx).unwrap();
+        root.app_store.update(cx, |store, cx| {
+            store.refresh_nodes(cx).unwrap();
+            store.missions = store.client.mission_list_summary_impl(None).unwrap();
+            assert_eq!(store.missions.len(), 1);
+            cx.notify();
+        });
+    });
+    harness.visual.run_until_parked();
+    harness.act(|root, window, cx| {
+        root.ensure_active_tab_attached(window, cx).unwrap();
+    });
+    harness.visual.run_until_parked();
+
+    harness.act(|root, window, cx| {
+        let pane_id = root
+            .tabs
+            .active()
+            .unwrap()
+            .root
+            .leaves()
+            .into_iter()
+            .find(|leaf| leaf.session_id.as_deref() == Some("linked-ended"))
+            .unwrap()
+            .id
+            .clone();
+        root.archive_ended_chat_pane(&tab_id, &pane_id, "linked-ended", window, cx);
+        assert!(
+            matches!(
+                root.panes.close_confirm.as_ref().map(|c| &c.target),
+                Some(super::TerminalCloseTarget::ArchiveChatPane { session_id, close })
+                    if session_id == "linked-ended" && close.tab_id == tab_id && close.pane_id == pane_id
+            ),
+            "overlay Archive with linked mission must open ArchiveChatPane confirm carrying pane target"
+        );
+        root.confirm_terminal_close(window, cx);
+    });
+    harness.visual.run_until_parked();
+
+    harness.act(|root, _, _| {
+        assert_eq!(
+            root.tabs.active().unwrap().root.leaves().len(),
+            1,
+            "expected collapsed 1-pane layout, got {:?}, toast={:?}, error={:?}, pending={:?}",
+            root.tabs.active(),
+            root.toasts.active().map(|t| t.message.as_str()),
+            root.error,
+            root.panes.pending_closes,
+        );
+        match root.panes.transition.as_ref().map(|t| &t.kind) {
+            Some(super::PaneTransitionKind::Close { ghost, .. }) => {
+                assert_eq!(ghost.label, "Linked Chat");
+            }
+            other => panic!(
+                "expected Close ghost after confirming linked overlay archive, got {other:?}"
+            ),
+        }
+    });
+}
+
+#[test]
+fn rapid_split_uses_projected_settled_bounds_for_min_width_and_interior_clip() {
+    use crate::surfaces::root::SidebarVisibilityTransition;
+    use crate::terminal::control::tests::{attached, mirror_named};
+    use crate::theme_snapshot::ThemeGuard;
+    use gpui::{TestAppContext, VisualTestContext};
+    use runner_app::pane_layout::TabSet;
+    use runner_core::protocol::terminal::TerminalController;
+    use std::time::Duration;
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    store.update(&mut cx, |store, _| {
+        crate::app_store::seed_mixed_working_sessions(store);
+        store.settings.show_side_panel = false;
+    });
+    let (_host, mirror, _tx, _ack) = mirror_named("direct-agent", TerminalController::Desktop);
+    let tab_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned();
+    let layout = PaneLayout::single(Some("direct-agent"), &[]);
+    let row = store.read_with(&cx, |store, _| {
+        store
+            .client
+            .node_tab_upsert(runner_core::protocol::NodeTabUpsertInput {
+                id: tab_id.clone(),
+                parent_id: None,
+                name: String::new(),
+                layout: layout.serialize().unwrap(),
+            })
+            .unwrap()
+    });
+    store.update(&mut cx, |store, cx| {
+        store.replace_nodes(vec![row.clone()], cx);
+    });
+    let window = cx.add_window(|window, cx| {
+        let mut root = crate::NativeRoot::new(
+            "rapid-bounds-projection".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.set_sidebar_collapsed(true, false, cx);
+        root.sidebar_visibility = SidebarVisibilityTransition::new(false);
+        root.route = crate::AppRoute::Chat;
+        root.tabs = TabSet::from_rows(&[row]);
+        root.attached
+            .insert("direct-agent".into(), attached(mirror.clone(), cx, 80, 24));
+        root
+    });
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+
+    // 1. Narrow ~800 px pane: first Row split (~397 px each) succeeds; rapid second Row split on
+    // either pane before 200 ms must be refused rather than bypassing the 480 px minimum.
+    visual.simulate_resize(size(px(820.), px(800.)));
+    visual.run_until_parked();
+    let narrow_width = window
+        .read_with(&visual, |root, _| {
+            root.front_page_pane_bounds()[&super::PaneKey::new(&tab_id, "p1")].width
+        })
+        .unwrap();
+    assert!(
+        narrow_width >= px(700.) && narrow_width <= px(860.),
+        "expected ~800 px single pane, got {narrow_width:?}"
+    );
+
+    let second = window
+        .update(&mut visual, |root, window, cx| {
+            root.split_pane("p1", SplitOrientation::Row, window, cx);
+            assert_eq!(root.tabs.active().unwrap().root.leaves().len(), 2);
+            assert!(root.panes.transition.is_some());
+            root.tabs.active().unwrap().focused_pane_id.clone()
+        })
+        .unwrap();
+    visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_millis(50));
+    visual.update(|window, cx| window.simulate_next_frame(cx));
+    visual.run_until_parked();
+
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.split_pane("p1", SplitOrientation::Row, window, cx);
+            assert_eq!(
+                root.tabs.active().unwrap().root.leaves().len(),
+                2,
+                "rapid narrow Row split on source pane must be refused against projected settled width"
+            );
+            root.split_pane(&second, SplitOrientation::Row, window, cx);
+            assert_eq!(
+                root.tabs.active().unwrap().root.leaves().len(),
+                2,
+                "rapid narrow Row split on incoming pane must be refused against projected settled width"
+            );
+            assert!(
+                root.panes.transition.is_some(),
+                "refused split must not cancel the active transition"
+            );
+        })
+        .unwrap();
+
+    // Collapse back to single pane and settle at a wide width where rapid right -> right IS legal.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.finish_pane_transition(cx);
+            root.close_pane(&second, window, cx);
+            root.finish_pane_transition(cx);
+        })
+        .unwrap();
+    visual.simulate_resize(size(px(1240.), px(800.)));
+    visual.run_until_parked();
+
+    let wide_width = window
+        .read_with(&visual, |root, _| {
+            root.front_page_pane_bounds()[&super::PaneKey::new(&tab_id, "p1")].width
+        })
+        .unwrap();
+    assert!(wide_width >= px(1100.));
+
+    // 2. Permitted rapid right -> right on the newly created incoming pane before 200 ms:
+    // incoming_target_extent must be Some(settled quarter width), matching post-settle layout.
+    let second_wide = window
+        .update(&mut visual, |root, window, cx| {
+            root.split_pane("p1", SplitOrientation::Row, window, cx);
+            root.tabs.active().unwrap().focused_pane_id.clone()
+        })
+        .unwrap();
+    visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_millis(50));
+    visual.update(|window, cx| window.simulate_next_frame(cx));
+    visual.run_until_parked();
+
+    let (third_wide, planned_extent) = window
+        .update(&mut visual, |root, window, cx| {
+            root.split_pane(&second_wide, SplitOrientation::Row, window, cx);
+            assert_eq!(root.tabs.active().unwrap().root.leaves().len(), 3);
+            let extent = match root.panes.transition.as_ref().map(|t| &t.kind) {
+                Some(super::PaneTransitionKind::Split {
+                    incoming_target_extent,
+                    ..
+                }) => *incoming_target_extent,
+                other => panic!("expected Split transition on rapid split, got {other:?}"),
+            };
+            (root.tabs.active().unwrap().focused_pane_id.clone(), extent)
+        })
+        .unwrap();
+    let planned_extent = planned_extent
+        .expect("permitted rapid split on incoming pane must compute Some(incoming_target_extent)");
+
+    visual
+        .executor()
+        .advance_clock(Duration::from_millis(super::PANE_SPLIT_TRANSITION_MS));
+    visual.update(|window, cx| window.simulate_next_frame(cx));
+    visual.run_until_parked();
+
+    let settled_third_inner = window
+        .read_with(&visual, |root, _| {
+            root.front_page_pane_bounds()[&super::PaneKey::new(&tab_id, &third_wide)].width
+        })
+        .unwrap();
+    assert!(
+        (planned_extent - settled_third_inner).abs() < px(1.5),
+        "rapid split interior extent {planned_extent:?} must match settled inner width {settled_third_inner:?}"
+    );
+
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}

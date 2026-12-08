@@ -423,6 +423,7 @@ impl NativeRoot {
             _activation_subscription: None,
             _visibility_subscription: None,
             _bounds_subscription: None,
+            _shortcut_keystroke_interceptor: None,
             _updater_subscription: cx.observe_in(&updater, window, |root, _, window, cx| {
                 root.handle_updater_change(window, cx);
             }),
@@ -474,9 +475,27 @@ impl NativeRoot {
         root._activation_subscription =
             Some(cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
+                    platform_ui::sync_system_reduce_motion(cx);
                     this.app_store.update(cx, |store, cx| store.sync_locale(cx));
                 }
                 this.sync_sidebar_window_activation(window, cx)
+            }));
+        // Intercept keystrokes before GPUI dispatches key bindings so bound
+        // chords (such as Cmd+D / Cmd+1) latch the sidebar shortcut pill state
+        // without blocking action dispatch.
+        let shortcut_window = window.window_handle();
+        let shortcut_root = cx.weak_entity();
+        root._shortcut_keystroke_interceptor =
+            Some(cx.intercept_keystrokes(move |event, window, cx| {
+                if window.window_handle() != shortcut_window || event.keystroke.is_modifier_key() {
+                    return;
+                }
+                let _ = shortcut_root.update(cx, |this, cx| {
+                    let sidebar = this.front_page_sidebar();
+                    sidebar.update(cx, |sidebar, sidebar_cx| {
+                        sidebar.handle_shortcut_interaction(sidebar_cx);
+                    });
+                });
             }));
         root._visibility_subscription =
             Some(window.observe_window_visibility(|visibility, _, cx| {
@@ -484,6 +503,7 @@ impl NativeRoot {
                     crate::notifications::view_changed(cx);
                 }
             }));
+        platform_ui::sync_system_reduce_motion(cx);
         platform_ui::sync_traffic_lights(window, root.settings(cx).app_zoom);
         root.sync_theme(window, cx);
         root.app_store

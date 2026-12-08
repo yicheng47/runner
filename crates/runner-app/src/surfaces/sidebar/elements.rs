@@ -506,6 +506,7 @@ pub(super) fn other_modifiers_held(modifiers: gpui::Modifiers) -> bool {
     crate::platform_ui::other_shortcut_modifiers_held(modifiers)
 }
 
+#[cfg(test)]
 pub(super) fn command_held_alone(modifiers: gpui::Modifiers) -> bool {
     crate::platform_ui::primary_modifier_held(modifiers) && !other_modifiers_held(modifiers)
 }

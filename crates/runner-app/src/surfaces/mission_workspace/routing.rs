@@ -17,6 +17,7 @@ impl NativeRoot {
                 }
                 AppRoute::Settings if self.route != AppRoute::Settings => {
                     self.update_popover.close_without_focus();
+                    self.panes.clear_transition();
                     self.route = AppRoute::Settings;
                     cx.notify();
                 }
@@ -41,6 +42,7 @@ impl NativeRoot {
         }
         if self.route != AppRoute::Chat {
             self.attached.clear();
+            self.panes.clear_transition();
         }
         if !matches!(self.route, AppRoute::Chat | AppRoute::ArchivedChat) {
             self.side_panel.files.hide(cx);

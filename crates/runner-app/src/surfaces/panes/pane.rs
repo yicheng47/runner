@@ -8,6 +8,8 @@ impl NativeRoot {
         &mut self,
         leaf: &PaneLeaf,
         layout: &PaneLayout,
+        allow_resize: bool,
+        incoming_clip: Option<(SplitOrientation, Pixels)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -603,7 +605,7 @@ impl NativeRoot {
                     .into_any_element()
             } else if self.remote_client.is_active() {
                 self.remote_client
-                    .render_remote_terminal_content(&session_id, cx)
+                    .render_remote_terminal_content(&session_id, allow_resize, cx)
             } else if let Some(chat) = self.attached.get(&session_id) {
                 let terminal = Arc::clone(&chat.terminal);
                 let terminal_interaction = chat.terminal_interaction.clone();
@@ -611,7 +613,8 @@ impl NativeRoot {
                 let terminal_input = chat.terminal_input.clone();
                 let terminal_focus = chat.terminal_focus.clone();
                 let terminal_find = chat.terminal_find.clone();
-                let resize_owner = scrollable
+                let resize_owner = allow_resize
+                    && scrollable
                     && !secondary_state.secondary
                     && layout.is_resize_owner(&pane_id, &session_id);
                 let key_session_id = session_id.clone();
@@ -803,6 +806,8 @@ impl NativeRoot {
                                     let archive_root = resume_root.clone();
                                     let resume_id = session_id.clone();
                                     let archive_id = session_id.clone();
+                                    let archive_tab = layout.id.clone();
+                                    let archive_pane = pane_id.clone();
                                     let resume_pane = pane_id.clone();
                                     Some(
                                         SessionOverlay::ended(
@@ -842,8 +847,10 @@ impl NativeRoot {
                                             },
                                             move |window, cx| {
                                                 archive_root.update(cx, |this, cx| {
-                                                    this.archive_chat_sessions(
-                                                        vec![archive_id.clone()],
+                                                    this.archive_ended_chat_pane(
+                                                        &archive_tab,
+                                                        &archive_pane,
+                                                        &archive_id,
                                                         window,
                                                         cx,
                                                     )
@@ -907,7 +914,32 @@ impl NativeRoot {
         let measured = PaneKey::new(&layout.id, &pane_id);
         let drop_key = measured.clone();
         let preview = self.panes.drop_preview_for(&drop_key);
-        div()
+        let measure_canvas = allow_resize.then(|| {
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, _, cx| {
+                    measure_root.update(cx, |this, this_cx| {
+                        if this.front_page_pane_bounds().get(&measured) == Some(&bounds.size) {
+                            return;
+                        }
+                        this.front_page_pane_bounds_mut()
+                            .insert(measured.clone(), bounds.size);
+                        this_cx.notify();
+                    });
+                },
+            )
+            .absolute()
+            .inset_0()
+        });
+        let body_wrap = div()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .opacity(pane_body_opacity(grouped, focused))
+            .child(body);
+        let card = div()
             .id(SharedString::from(format!("pane-{pane_id}")))
             .debug_selector({
                 let pane_id = pane_id.clone();
@@ -935,88 +967,74 @@ impl NativeRoot {
                 theme::border()
             })
             .bg(theme::bg())
-            .pb(rems(8. / 16.))
-            .child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, _, cx| {
-                        measure_root.update(cx, |this, this_cx| {
-                            if this.front_page_pane_bounds().get(&measured) == Some(&bounds.size) {
-                                return;
-                            }
-                            this.front_page_pane_bounds_mut()
-                                .insert(measured.clone(), bounds.size);
-                            this_cx.notify();
-                        });
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            )
-            .child(header)
-            .child(
+            .children(measure_canvas);
+        let card = match incoming_clip {
+            Some((orientation, target_extent)) => card.items_start().child(
                 div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .min_h(px(0.))
+                    .flex_none()
+                    .when(orientation == SplitOrientation::Row, |inner| {
+                        inner.w(target_extent).h_full()
+                    })
+                    .when(orientation == SplitOrientation::Column, |inner| {
+                        inner.w_full().h(target_extent)
+                    })
                     .flex()
                     .flex_col()
-                    .opacity(pane_body_opacity(grouped, focused))
-                    .child(body),
-            )
-            .children(preview.map(|side| {
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, _| {
-                        window.paint_quad(quad(
-                            drop_preview(bounds, side),
-                            px(0.),
-                            theme::with_alpha(theme::accent(), 0.12),
-                            px(1.),
-                            theme::accent(),
-                            BorderStyle::Solid,
-                        ));
-                    },
-                )
-                .absolute()
-                .inset_0()
-            }))
-            .on_drag_move::<PaneDrag>(cx.listener(
-                move |this, event: &DragMoveEvent<PaneDrag>, _, cx| {
-                    let drag = event.drag(cx);
-                    let next = if event.bounds.contains(&event.event.position) {
-                        let side = drop_side(event.bounds, event.event.position);
-                        (drag.tab_id == drop_key.tab_id
-                            && drag.pane_id != drop_key.pane_id
-                            && drop_allowed(
-                                Some(event.bounds.size),
-                                side,
-                                this.settings(cx).app_zoom,
-                            ))
-                        .then(|| (drop_key.clone(), side))
-                    } else if this.panes.is_drop_target(&drop_key) {
-                        None
-                    } else {
-                        return;
-                    };
-                    if this.panes.update_drop_target(next) {
-                        cx.notify();
-                    }
+                    .pb(rems(8. / 16.))
+                    .child(header)
+                    .child(body_wrap),
+            ),
+            None => card.pb(rems(8. / 16.)).child(header).child(body_wrap),
+        };
+        card.children(preview.map(|side| {
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    window.paint_quad(quad(
+                        drop_preview(bounds, side),
+                        px(0.),
+                        theme::with_alpha(theme::accent(), 0.12),
+                        px(1.),
+                        theme::accent(),
+                        BorderStyle::Solid,
+                    ));
                 },
-            ))
-            .on_drop(cx.listener(|this, drag: &PaneDrag, window, cx| {
-                this.apply_pane_drop(drag, window, cx);
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    if let Some(session_id) = pane_session_for_focus.as_deref() {
-                        this.focus_terminal(&pane_id_for_focus, session_id, window, cx);
-                    } else {
-                        this.focus_pane(&pane_id_for_focus, cx);
-                    }
-                }),
             )
-            .into_any_element()
+            .absolute()
+            .inset_0()
+        }))
+        .on_drag_move::<PaneDrag>(cx.listener(
+            move |this, event: &DragMoveEvent<PaneDrag>, _, cx| {
+                let drag = event.drag(cx);
+                let next = if event.bounds.contains(&event.event.position) {
+                    let side = drop_side(event.bounds, event.event.position);
+                    (drag.tab_id == drop_key.tab_id
+                        && drag.pane_id != drop_key.pane_id
+                        && drop_allowed(Some(event.bounds.size), side, this.settings(cx).app_zoom))
+                    .then(|| (drop_key.clone(), side))
+                } else if this.panes.is_drop_target(&drop_key) {
+                    None
+                } else {
+                    return;
+                };
+                if this.panes.update_drop_target(next) {
+                    cx.notify();
+                }
+            },
+        ))
+        .on_drop(cx.listener(|this, drag: &PaneDrag, window, cx| {
+            this.apply_pane_drop(drag, window, cx);
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, window, cx| {
+                if let Some(session_id) = pane_session_for_focus.as_deref() {
+                    this.focus_terminal(&pane_id_for_focus, session_id, window, cx);
+                } else {
+                    this.focus_pane(&pane_id_for_focus, cx);
+                }
+            }),
+        )
+        .into_any_element()
     }
 }

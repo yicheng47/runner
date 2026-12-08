@@ -58,6 +58,8 @@ impl TerminalSubscription for Frames {
 type MarkViewedHook = Box<dyn FnMut(&Fake, &str) + Send>;
 type ClaimHook = Box<dyn FnMut(&Fake) + Send>;
 
+type InputSentSender = mpsc::Sender<(String, Vec<u8>)>;
+
 pub(crate) struct Fake {
     base: runner_daemon::daemon::InProcessTransport,
     status: Mutex<RemoteStatus>,
@@ -76,6 +78,7 @@ pub(crate) struct Fake {
     refusal: Mutex<Option<String>>,
     attaches: Mutex<Vec<RemoteTerminal>>,
     pub(crate) input: Mutex<Vec<(String, Vec<u8>)>>,
+    input_sent: Mutex<Option<InputSentSender>>,
     sizes: Mutex<Vec<(String, u16, u16)>>,
     takes: Mutex<Vec<(String, String, u16, u16)>>,
     claims: Mutex<Vec<(String, String, u16, u16)>>,
@@ -528,6 +531,9 @@ impl Transport for Fake {
             .lock()
             .unwrap()
             .push((address.into(), bytes.into()));
+        if let Some(sent) = self.input_sent.lock().unwrap().as_ref() {
+            let _ = sent.send((address.into(), bytes.into()));
+        }
         if self.fail_input.load(Ordering::SeqCst) {
             Err(ClientError::msg("input was discarded"))
         } else {
@@ -679,6 +685,7 @@ pub(crate) fn fixture(
         refusal: Mutex::default(),
         attaches: Mutex::default(),
         input: Mutex::default(),
+        input_sent: Mutex::default(),
         sizes: Mutex::default(),
         takes: Mutex::default(),
         claims: Mutex::default(),
@@ -15880,6 +15887,813 @@ fn remote_role_chat_renders_role_avatar_across_sidebar_pane_info_and_link_picker
         .unwrap();
     assert_eq!(legacy_choice.icon().role_avatar_seed(), None);
     assert_eq!(legacy_choice.icon().asset_path(), "openai.svg");
+
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn remote_split_close_and_rollback_drive_pane_transitions_cleanly() {
+    use std::time::Duration;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+    let mut data = overview();
+    data.tabs[0].panes = serde_json::from_value(serde_json::json!({"session":"s"})).unwrap();
+    fake.set_overview(data);
+
+    let window = add_window(&mut cx, &store, temp.path(), "remote-pane-transitions");
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(size(px(1400.), px(800.)));
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.choose_computer(computers()[1].clone(), false, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    // 1. Remote chat split arms pending transition, then promotes once overview arrives.
+    let first_pane = window
+        .update(&mut visual, |root, window, cx| {
+            let pane = root.front_page_layout().unwrap().focused_pane_id.clone();
+            root.split_pane(&pane, SplitOrientation::Row, window, cx);
+            assert!(root.panes.pending_transition.is_some());
+            pane
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let mut split_overview = fake.overview.lock().unwrap().clone();
+    split_overview.tabs[0].panes = serde_json::from_value(serde_json::json!({
+        "split": "row",
+        "sizes": [0.5, 0.5],
+        "a": {"session": "s"},
+        "b": {"session": null}
+    }))
+    .unwrap();
+    fake.set_overview(split_overview);
+    visual.run_until_parked();
+    let second_pane = window
+        .read_with(&visual, |root, _| {
+            assert!(
+                matches!(
+                    root.panes.transition.as_ref().map(|t| &t.kind),
+                    Some(crate::surfaces::panes::PaneTransitionKind::Split {
+                        orientation: SplitOrientation::Row,
+                        ..
+                    })
+                ),
+                "remote split overview should promote pending Split transition"
+            );
+            root.front_page_layout()
+                .unwrap()
+                .root
+                .leaves()
+                .into_iter()
+                .find(|leaf| leaf.id != first_pane)
+                .unwrap()
+                .id
+                .clone()
+        })
+        .unwrap();
+
+    // Settle split transition.
+    visual.executor().advance_clock(Duration::from_millis(
+        crate::surfaces::panes::PANE_SPLIT_TRANSITION_MS,
+    ));
+    visual.update(|window, cx| window.simulate_next_frame(cx));
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, _| assert!(root.panes.transition.is_none()))
+        .unwrap();
+
+    // 2. Remote failure rolls back pending transition without leaving a ghost.
+    fake.action_results
+        .lock()
+        .unwrap()
+        .entry("layout".into())
+        .or_default()
+        .push_back(Err(ClientError::msg("layout rejected")));
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.close_pane(&second_pane, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, _| {
+            assert!(
+                root.panes.transition.is_none() && root.panes.pending_transition.is_none(),
+                "failed remote layout must clear pending and active transitions"
+            );
+        })
+        .unwrap();
+
+    // 3. Successful remote close promotes Close transition with ghost and settles cleanly.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.close_pane(&second_pane, window, cx);
+            assert!(root.panes.pending_transition.is_some());
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let mut closed_overview = fake.overview.lock().unwrap().clone();
+    closed_overview.tabs[0].panes =
+        serde_json::from_value(serde_json::json!({"session": "s"})).unwrap();
+    fake.set_overview(closed_overview);
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, _| {
+            assert!(matches!(
+                root.panes.transition.as_ref().map(|t| &t.kind),
+                Some(crate::surfaces::panes::PaneTransitionKind::Close {
+                    orientation: SplitOrientation::Row,
+                    ..
+                })
+            ));
+        })
+        .unwrap();
+    assert!(visual.debug_bounds("CLOSING_PANE_GHOST").is_some());
+
+    visual.executor().advance_clock(Duration::from_millis(
+        crate::surfaces::panes::PANE_SPLIT_TRANSITION_MS,
+    ));
+    visual.update(|window, cx| window.simulate_next_frame(cx));
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("CLOSING_PANE_GHOST").is_none());
+    window
+        .read_with(&visual, |root, _| assert!(root.panes.transition.is_none()))
+        .unwrap();
+
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn remote_ended_session_overlay_archive_collapses_split_pane_with_ghost() {
+    use std::time::Duration;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+    fake.model_session_removal.store(true, Ordering::SeqCst);
+    let mut data = overview();
+    data.sessions.get_mut("s").unwrap().status.status = runner_core::companion::Status::Stopped;
+    let mut survivor = data.sessions["s"].clone();
+    survivor.runtime = Some("shell".into());
+    survivor.status.status = runner_core::companion::Status::Idle;
+    data.sessions.insert("survivor".into(), survivor);
+    data.tabs[0].panes = serde_json::from_value(serde_json::json!({
+        "split": "row",
+        "sizes": [0.5, 0.5],
+        "a": {"session": "s"},
+        "b": {"session": "survivor"}
+    }))
+    .unwrap();
+    fake.set_overview(data);
+
+    let window = add_window(&mut cx, &store, temp.path(), "remote-ended-overlay-archive");
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(size(px(1400.), px(800.)));
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.choose_computer(computers()[1].clone(), false, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    let (tab_id, closing_pane) = window
+        .update(&mut visual, |root, window, cx| {
+            let layout = root.front_page_layout().unwrap().clone();
+            let closing = layout
+                .root
+                .leaves()
+                .into_iter()
+                .find(|leaf| leaf.session_id.as_deref() == Some("s"))
+                .unwrap()
+                .id
+                .clone();
+            root.focus_pane(&closing, cx);
+            root.focus_active_terminal(window, cx);
+            (layout.id.clone(), closing)
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    fake.action_requests.lock().unwrap().clear();
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.archive_ended_chat_pane(&tab_id, &closing_pane, "s", window, cx);
+            assert!(root.panes.close_confirm.is_none());
+            assert!(
+                root.panes.pending_transition.is_some(),
+                "remote ended overlay Archive must arm a pending Close transition"
+            );
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    let sent_kinds: Vec<String> = fake
+        .action_requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(_, req)| req["type"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        sent_kinds.iter().any(|kind| kind == "archive")
+            && sent_kinds.iter().any(|kind| kind == "layout"),
+        "remote ended overlay Archive in a split must archive AND persist collapsed layout, got {sent_kinds:?}"
+    );
+
+    let mut collapsed = fake.overview.lock().unwrap().clone();
+    collapsed.sessions.remove("s");
+    collapsed.tabs[0].panes =
+        serde_json::from_value(serde_json::json!({"session": "survivor"})).unwrap();
+    fake.set_overview(collapsed);
+    visual.run_until_parked();
+
+    window
+        .read_with(&visual, |root, _| {
+            assert_eq!(root.front_page_layout().unwrap().root.leaves().len(), 1);
+            assert!(matches!(
+                root.panes.transition.as_ref().map(|t| &t.kind),
+                Some(crate::surfaces::panes::PaneTransitionKind::Close {
+                    orientation: SplitOrientation::Row,
+                    ..
+                })
+            ));
+        })
+        .unwrap();
+    assert!(visual.debug_bounds("CLOSING_PANE_GHOST").is_some());
+
+    visual.executor().advance_clock(Duration::from_millis(
+        crate::surfaces::panes::PANE_SPLIT_TRANSITION_MS,
+    ));
+    visual.update(|window, cx| window.simulate_next_frame(cx));
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("CLOSING_PANE_GHOST").is_none());
+
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn remote_close_topology_before_rpc_reply_transfers_focus_and_accepts_keystroke_at_first_ghost_frame(
+) {
+    use std::time::Duration;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    for navigation in ["stay", "find-before"] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        let (store, fake, clients) = fixture(&mut cx, temp.path());
+        enable_front_page(&fake);
+        let mut data = overview();
+        let mut survivor = data.sessions["s"].clone();
+        survivor.runtime = Some("shell".into());
+        data.sessions.insert("survivor".into(), survivor);
+        data.tabs[0].panes = serde_json::from_value(serde_json::json!({
+            "split": "row",
+            "sizes": [0.5, 0.5],
+            "a": {"session": "survivor"},
+            "b": {"session": null}
+        }))
+        .unwrap();
+        fake.set_overview(data);
+
+        let window = add_window(&mut cx, &store, temp.path(), "remote-close-topology-first");
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        visual.simulate_resize(size(px(1400.), px(800.)));
+        visual.update(|window, _| window.activate_window());
+        window
+            .update(&mut visual, |root, window, cx| {
+                root.choose_computer(computers()[1].clone(), false, window, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+
+        // Ensure surviving remote terminal is attached before starting close.
+        window
+            .read_with(&visual, |root, _| {
+                assert!(root
+                    .remote_client
+                    .workspace()
+                    .unwrap()
+                    .terminals
+                    .contains_key("survivor"));
+            })
+            .unwrap();
+
+        let (release_layout, layout_gate) = mpsc::channel();
+        fake.action_gates
+            .lock()
+            .unwrap()
+            .insert("layout".into(), layout_gate);
+
+        let find_focus = window
+            .update(&mut visual, |root, window, cx| {
+                let layout = root.front_page_layout().unwrap().clone();
+                let closing = layout
+                    .root
+                    .leaves()
+                    .into_iter()
+                    .find(|leaf| leaf.session_id.is_none())
+                    .unwrap()
+                    .id
+                    .clone();
+                root.focus_pane(&closing, cx);
+                root.close_pane(&closing, window, cx);
+                assert!(root.remote_client.layout_pending(&layout.id));
+                if navigation == "find-before" {
+                    let find = root.remote_client.workspace().unwrap().terminals["survivor"]
+                        .attachment
+                        .terminal_find
+                        .clone();
+                    find.update(cx, |find, cx| find.open(window, cx));
+                    window.focused(cx)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+
+        // Publish collapsed topology while the close RPC reply is STILL withheld.
+        let mut collapsed = fake.overview.lock().unwrap().clone();
+        collapsed.tabs[0].panes =
+            serde_json::from_value(serde_json::json!({"session": "survivor"})).unwrap();
+        *fake.overview.lock().unwrap() = collapsed.clone();
+        clients.update(&mut visual, |state, cx| {
+            state.apply_event(runner_core::protocol::ClientEvent {
+                name: "remote/overview".into(),
+                payload: serde_json::json!({
+                    "computer": "host",
+                    "overview": collapsed,
+                }),
+            });
+            cx.notify();
+        });
+        visual.refresh().unwrap();
+
+        // First ghost frame: reply is still withheld, ghost is visible.
+        window
+            .read_with(&visual, |root, _| {
+                assert!(
+                    root.remote_client.layout_pending("remote-tab"),
+                    "RPC reply must still be withheld during first ghost frame ({navigation})"
+                );
+                assert!(matches!(
+                    root.panes.transition.as_ref().map(|t| &t.kind),
+                    Some(crate::surfaces::panes::PaneTransitionKind::Close { .. })
+                ));
+            })
+            .unwrap();
+        assert!(visual.debug_bounds("CLOSING_PANE_GHOST").is_some());
+
+        if navigation == "stay" {
+            let survivor_focused = window
+                .update(&mut visual, |root, window, _| {
+                    root.remote_client.workspace().unwrap().terminals["survivor"]
+                        .attachment
+                        .terminal_focus
+                        .is_focused(window)
+                })
+                .unwrap();
+            assert!(
+                survivor_focused,
+                "surviving terminal must already hold focus on the first ghost frame before RPC returns"
+            );
+            let (input_tx, input_rx) = mpsc::channel();
+            *fake.input_sent.lock().unwrap() = Some(input_tx);
+            fake.input.lock().unwrap().clear();
+            let _ = visual.update(|window, cx| {
+                window.dispatch_keystroke(gpui::Keystroke::parse("z").unwrap(), cx)
+            });
+            let (addr, bytes) = input_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("keystroke at first ghost frame must reach surviving remote terminal while RPC reply is withheld");
+            assert!(addr.ends_with("survivor"), "unexpected input target {addr}");
+            assert_eq!(bytes, b"z");
+            *fake.input_sent.lock().unwrap() = None;
+        } else {
+            let focused_now = window
+                .update(&mut visual, |_, window, cx| window.focused(cx))
+                .unwrap();
+            assert_eq!(
+                focused_now, find_focus,
+                "existing Find focus guard must prevent stealing focus when topology arrives before RPC reply"
+            );
+        }
+
+        // Release withheld RPC reply and settle cleanly.
+        release_layout.send(()).unwrap();
+        visual.run_until_parked();
+        window
+            .read_with(&visual, |root, _| {
+                assert!(!root.remote_client.layout_pending("remote-tab"));
+            })
+            .unwrap();
+        visual.executor().advance_clock(Duration::from_millis(
+            crate::surfaces::panes::PANE_SPLIT_TRANSITION_MS,
+        ));
+        visual.update(|window, cx| window.simulate_next_frame(cx));
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("CLOSING_PANE_GHOST").is_none());
+
+        window
+            .update(&mut visual, |_, window, _| window.remove_window())
+            .unwrap();
+    }
+}
+
+#[test]
+fn remote_superseding_other_branch_split_overview_discards_pending_transition() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+    let mut data = overview();
+    let mut other = data.sessions["s"].clone();
+    other.title = "Sibling".into();
+    data.sessions.insert("s2".into(), other);
+    data.tabs[0].panes = serde_json::from_value(serde_json::json!({
+        "split": "row",
+        "sizes": [0.5, 0.5],
+        "a": {"session": "s"},
+        "b": {"session": "s2"}
+    }))
+    .unwrap();
+    fake.set_overview(data);
+
+    let window = add_window(&mut cx, &store, temp.path(), "remote-superseding-branch");
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(size(px(1400.), px(800.)));
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.choose_computer(computers()[1].clone(), false, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    let (release_layout, layout_gate) = mpsc::channel();
+    fake.action_gates
+        .lock()
+        .unwrap()
+        .insert("layout".into(), layout_gate);
+
+    // Local user requests splitting pane A ("s") along Column.
+    window
+        .update(&mut visual, |root, window, cx| {
+            let layout = root.front_page_layout().unwrap().clone();
+            let pane_a = layout
+                .root
+                .leaves()
+                .into_iter()
+                .find(|leaf| leaf.session_id.as_deref() == Some("s"))
+                .unwrap()
+                .id
+                .clone();
+            root.split_pane(&pane_a, SplitOrientation::Column, window, cx);
+            assert!(root.panes.pending_transition.is_some());
+        })
+        .unwrap();
+
+    // Another client pushes a superseding overview that splits pane B ("s2") along Row instead.
+    let mut superseding = fake.overview.lock().unwrap().clone();
+    superseding.tabs[0].panes = serde_json::from_value(serde_json::json!({
+        "split": "row",
+        "sizes": [0.5, 0.5],
+        "a": {"session": "s"},
+        "b": {
+            "split": "row",
+            "sizes": [0.5, 0.5],
+            "a": {"session": "s2"},
+            "b": {"session": null}
+        }
+    }))
+    .unwrap();
+    *fake.overview.lock().unwrap() = superseding.clone();
+    clients.update(&mut visual, |state, cx| {
+        state.apply_event(runner_core::protocol::ClientEvent {
+            name: "remote/overview".into(),
+            payload: serde_json::json!({
+                "computer": "host",
+                "overview": superseding,
+            }),
+        });
+        cx.notify();
+    });
+    visual.refresh().unwrap();
+
+    window
+        .read_with(&visual, |root, _| {
+            assert!(
+                root.panes.transition.is_none(),
+                "superseding other-branch split must not animate the wrong branch"
+            );
+            assert!(
+                root.panes.pending_transition.is_none(),
+                "unmatched pending split must be discarded after a superseding overview"
+            );
+        })
+        .unwrap();
+
+    release_layout.send(()).unwrap();
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn local_shell_exit_while_viewing_remote_host_does_not_cancel_remote_pane_transition() {
+    use std::time::Duration;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+    let mut data = overview();
+    data.tabs[0].panes = serde_json::from_value(serde_json::json!({"session": "s"})).unwrap();
+    fake.set_overview(data);
+
+    // Seed a local 2-pane shell tab in the local DB.
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+    let conn = core.db.get().unwrap();
+    conn.execute_batch(
+        "INSERT INTO sessions(id, title, status, agent_runtime, agent_command)
+         VALUES ('local-shell-1', 'Local 1', 'running', 'shell', '/bin/sh'),
+                ('local-shell-2', 'Local 2', 'running', 'shell', '/bin/sh');",
+    )
+    .unwrap();
+    let mut local_layout = PaneLayout::single(Some("local-shell-1"), &[]);
+    local_layout.id = "01ARZ3NDEKTSV4RRFFQ69G5FAV".into();
+    let second_local = local_layout.split("p1", SplitOrientation::Row).unwrap();
+    local_layout
+        .assign_session(&second_local, "local-shell-2")
+        .unwrap();
+    runner_daemon::repo::node::create_tab(&conn, None, "", 0, &local_layout.serialize().unwrap())
+        .unwrap();
+    drop(conn);
+    store.update(&mut cx, |store, cx| {
+        store.refresh(StoreRefreshKind::All, cx);
+    });
+    cx.run_until_parked();
+
+    let window = add_window(
+        &mut cx,
+        &store,
+        temp.path(),
+        "local-exit-during-remote-anim",
+    );
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(size(px(1400.), px(800.)));
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.route = crate::AppRoute::Chat;
+            root.reload_tabs(cx).unwrap();
+            root.choose_computer(computers()[1].clone(), false, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    // Start an active remote split transition.
+    window
+        .update(&mut visual, |root, window, cx| {
+            let pane = root.front_page_layout().unwrap().focused_pane_id.clone();
+            root.split_pane(&pane, SplitOrientation::Row, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let mut split_overview = fake.overview.lock().unwrap().clone();
+    split_overview.tabs[0].panes = serde_json::from_value(serde_json::json!({
+        "split": "row",
+        "sizes": [0.5, 0.5],
+        "a": {"session": "s"},
+        "b": {"session": null}
+    }))
+    .unwrap();
+    fake.set_overview(split_overview);
+    visual.run_until_parked();
+
+    let active_before = window
+        .read_with(&visual, |root, _| {
+            assert!(root.remote_client.is_active());
+            assert_eq!(root.route, crate::AppRoute::Chat);
+            root.panes
+                .transition
+                .clone()
+                .expect("remote split transition must be active")
+        })
+        .unwrap();
+
+    // Simulate a spontaneous local shell exit event while viewing the remote host.
+    visual.executor().advance_clock(Duration::from_millis(50));
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.handle_chat_lifecycle_event(
+                runner_core::protocol::ClientEvent {
+                    name: "session/exit".into(),
+                    payload: serde_json::json!({
+                        "session_id": "local-shell-2",
+                        "exit_code": 0,
+                    }),
+                },
+                window,
+                cx,
+            );
+            assert_eq!(
+                root.panes.transition,
+                Some(active_before.clone()),
+                "spontaneous local shell exit must not cancel or replace an active remote host animation"
+            );
+            assert!(
+                root.panes.pending_transition.is_none(),
+                "spontaneous local shell exit must not arm a pending local close while viewing remote host"
+            );
+        })
+        .unwrap();
+
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn stale_failed_remote_close_on_tab_a_does_not_clear_tab_b_close_focus_handoff() {
+    use std::time::Duration;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+
+    let mut data = overview();
+    let mut closing_a = data.sessions["s"].clone();
+    closing_a.runtime = Some("shell".into());
+    data.sessions.insert("closing-a".into(), closing_a);
+    let mut survivor_b = data.sessions["s"].clone();
+    survivor_b.runtime = Some("shell".into());
+    data.sessions.insert("survivor-b".into(), survivor_b);
+    data.tabs[0].id = "remote-tab-a".into();
+    data.tabs[0].panes = serde_json::from_value(serde_json::json!({
+        "split": "row",
+        "sizes": [0.5, 0.5],
+        "a": {"session": "s"},
+        "b": {"session": "closing-a"}
+    }))
+    .unwrap();
+    let mut tab_b = data.tabs[0].clone();
+    tab_b.id = "remote-tab-b".into();
+    tab_b.name = "Remote tab B".into();
+    tab_b.pinned = false;
+    tab_b.panes = serde_json::from_value(serde_json::json!({
+        "split": "row",
+        "sizes": [0.5, 0.5],
+        "a": {"session": "survivor-b"},
+        "b": {"session": null}
+    }))
+    .unwrap();
+    data.tabs.push(tab_b);
+    fake.set_overview(data);
+
+    let window = add_window(&mut cx, &store, temp.path(), "remote-stale-close-failure");
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(size(px(1400.), px(800.)));
+    visual.update(|window, _| window.activate_window());
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.choose_computer(computers()[1].clone(), false, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    // Attach survivor-b first by visiting tab B once, then return to tab A.
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.select_remote_item(Item::Tab("remote-tab-b".into()), cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, _| {
+            assert!(root
+                .remote_client
+                .workspace()
+                .unwrap()
+                .terminals
+                .contains_key("survivor-b"));
+        })
+        .unwrap();
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.select_remote_item(Item::Tab("remote-tab-a".into()), cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    // Queue tab A's close RPC to fail, then start closing tab A, switch to tab B, and close tab B.
+    fake.queue_result("close", Err(ClientError::msg("tab-a close failed")));
+    window
+        .update(&mut visual, |root, window, cx| {
+            let layout_a = root.front_page_layout().unwrap().clone();
+            assert_eq!(layout_a.id, "remote-tab-a");
+            let pane_a = layout_a
+                .root
+                .leaves()
+                .into_iter()
+                .find(|leaf| leaf.session_id.as_deref() == Some("closing-a"))
+                .unwrap()
+                .id
+                .clone();
+            root.focus_pane(&pane_a, cx);
+            root.focus_active_terminal(window, cx);
+            root.close_terminal_pane(&pane_a, "closing-a", window, cx);
+
+            // Switch to tab B and start closing its focused empty pane before tab A's failure lands.
+            root.select_remote_item(Item::Tab("remote-tab-b".into()), cx);
+            let layout_b = root.front_page_layout().unwrap().clone();
+            assert_eq!(layout_b.id, "remote-tab-b");
+            let pane_b = layout_b
+                .root
+                .leaves()
+                .into_iter()
+                .find(|leaf| leaf.session_id.is_none())
+                .unwrap()
+                .id
+                .clone();
+            root.focus_pane(&pane_b, cx);
+            root.close_pane(&pane_b, window, cx);
+            assert!(root.panes.pending_close_focus.is_some());
+            assert!(root.panes.pending_transition.is_some());
+        })
+        .unwrap();
+
+    // Tab A's stale close fails first; tab B's close RPC succeeds while tab B's collapsed topology
+    // has not arrived yet. Tab A's failure must NOT clear tab B's pending_close_focus or transition.
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, _| {
+            assert!(
+                root.panes.pending_close_focus.is_some(),
+                "stale tab-A close failure must not clear tab-B's pending close focus"
+            );
+            assert!(
+                root.panes.pending_transition.is_some(),
+                "stale tab-A close failure must not clear tab-B's pending transition"
+            );
+        })
+        .unwrap();
+
+    // Now publish tab B's collapsed topology: tab B's ghost starts AND survivor-b receives focus
+    // and keyboard input on the first ghost frame.
+    let mut collapsed_b = fake.overview.lock().unwrap().clone();
+    collapsed_b
+        .tabs
+        .iter_mut()
+        .find(|tab| tab.id == "remote-tab-b")
+        .unwrap()
+        .panes = serde_json::from_value(serde_json::json!({"session": "survivor-b"})).unwrap();
+    fake.set_overview(collapsed_b);
+    visual.run_until_parked();
+
+    assert!(visual.debug_bounds("CLOSING_PANE_GHOST").is_some());
+    let survivor_focused = window
+        .update(&mut visual, |root, window, _| {
+            root.remote_client.workspace().unwrap().terminals["survivor-b"]
+                .attachment
+                .terminal_focus
+                .is_focused(window)
+        })
+        .unwrap();
+    assert!(
+        survivor_focused,
+        "tab-B surviving terminal must receive focus on the first ghost frame after stale tab-A failure"
+    );
+
+    let (input_tx, input_rx) = mpsc::channel();
+    *fake.input_sent.lock().unwrap() = Some(input_tx);
+    let _ = visual
+        .update(|window, cx| window.dispatch_keystroke(gpui::Keystroke::parse("k").unwrap(), cx));
+    let (addr, bytes) = input_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("keystroke must reach tab-B surviving terminal");
+    assert!(
+        addr.ends_with("survivor-b"),
+        "unexpected input target {addr}"
+    );
+    assert_eq!(bytes, b"k");
+    *fake.input_sent.lock().unwrap() = None;
 
     window
         .update(&mut visual, |_, window, _| window.remove_window())
