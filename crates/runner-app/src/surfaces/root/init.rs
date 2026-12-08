@@ -296,7 +296,7 @@ impl NativeRoot {
         let command_palette = cx.new(move |palette_cx| {
             CommandPaletteState::new(palette_shell, palette_store, palette_cx)
         });
-        let settings_page = SettingsState::new(cx.entity(), &settings, cx);
+        let settings_page = SettingsState::new(cx.entity(), &settings, window, cx);
         let runtime_navigation_history = match &initial_route {
             AppRoute::Chat => active_chat_detail
                 .as_ref()

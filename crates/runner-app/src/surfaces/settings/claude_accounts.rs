@@ -185,6 +185,10 @@ impl AccountsSection {
         self.sign_out_confirmation.is_some() || self.share_confirmation.is_some()
     }
 
+    pub(crate) fn has_open_menu(&self, cx: &gpui::App) -> bool {
+        self.menus.values().any(|menu| menu.read(cx).is_open())
+    }
+
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         self.perform(ClaudeAccountAction::Refresh, cx);
     }

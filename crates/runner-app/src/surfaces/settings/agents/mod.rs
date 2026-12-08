@@ -1045,6 +1045,50 @@ impl AgentsPane {
             || self.accounts.read(cx).confirmation_open()
     }
 
+    pub(crate) fn has_open_menu(&self, cx: &gpui::App) -> bool {
+        self.skills.read(cx).has_open_select(cx)
+            || self.mcp.read(cx).has_open_select(cx)
+            || self.accounts.read(cx).has_open_menu(cx)
+    }
+
+    pub(crate) fn visible_search_field(&self, cx: &gpui::App) -> Option<Entity<TextField>> {
+        let runtime = self.selected_runtime.and_then(|name| {
+            self.status
+                .as_ref()?
+                .runtimes
+                .iter()
+                .find(|runtime| runtime.name == name)
+        })?;
+        if !supports_tab(runtime.name, self.tab) {
+            return None;
+        }
+        match self.tab {
+            AgentTab::Skills => Some(self.skills.read(cx).search_field()),
+            AgentTab::Mcp => Some(self.mcp.read(cx).search_field()),
+            AgentTab::General => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_status_for_test(
+        &mut self,
+        status: RuntimeStatusResponse,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_status(status, cx);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn select_tab_for_test(&mut self, tab: AgentTab, cx: &mut Context<Self>) {
+        self.select_tab(tab, cx);
+    }
+
     #[cfg(test)]
     pub(crate) fn edit_custom_flags_for_test(
         &mut self,

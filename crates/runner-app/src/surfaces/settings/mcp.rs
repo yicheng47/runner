@@ -290,6 +290,14 @@ impl McpPane {
     pub(crate) fn is_composing(&self, cx: &gpui::App) -> bool {
         self.search.read(cx).is_composing() || self.detail.read(cx).editor.read(cx).is_composing()
     }
+
+    pub(crate) fn search_field(&self) -> Entity<TextField> {
+        self.search.clone()
+    }
+
+    pub(crate) fn has_open_select(&self, cx: &gpui::App) -> bool {
+        self.runtime_select.read(cx).is_open() || self.account_select.read(cx).is_open()
+    }
     pub(crate) fn count(&self, cx: &gpui::App) -> usize {
         self.detail
             .read(cx)

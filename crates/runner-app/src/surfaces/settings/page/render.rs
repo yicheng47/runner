@@ -66,6 +66,9 @@ impl NativeRoot {
             .debug_selector(|| "SETTINGS_CHROME".into())
             .key_context("Settings")
             .track_focus(&self.settings_page.focus)
+            .on_action(cx.listener(|this, _: &FindInSettings, window, cx| {
+                this.focus_settings_search(window, cx);
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
                     this.handle_settings_escape(event, window, cx);

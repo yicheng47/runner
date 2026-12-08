@@ -165,6 +165,15 @@ The dialog confirmation binding is fixed. In the launcher, ↑/↓ select rows (
 
 App zoom changes the application controls. Set terminal text size separately in **Settings → Terminal**. Quit behavior follows **Settings → General → When Runner quits**, except the explicit **Quit and Stop Sessions** action.
 
+## Settings
+
+| Action | macOS | Windows / Linux |
+| --- | --- | --- |
+| Focus the visible search input (pane search on Shortcuts, Archived, Skills or MCP; otherwise **Search settings…**) | ⌘F | Ctrl+F |
+| Return to the app | Esc | Esc |
+
+These Settings keys are fixed. Re-pressing **⌘F** / **Ctrl+F** selects the existing query, and pane searches scroll back into view. While recording a shortcut or while a dialog, detail overlay or dropdown menu is open, **⌘F** / **Ctrl+F** stays out of the way.
+
 ## Customize
 
 **Settings → Keyboard shortcuts** groups shortcuts into **Navigation and creation**, **Panes and sessions**, **Right sidebar**, **Missions**, **Terminal**, **Remote access** and **Zoom and window**; search filters the rows within each section and hides a section with no match. Select an editable shortcut and press the new combination. Runner checks conflicts within overlapping contexts. Fixed window and system bindings cannot be reassigned; the tab-selection group can be unbound as a group. Use **Reset all to defaults** to restore the standard map.

@@ -127,6 +127,7 @@ actions!(
         CommandPalette,
         OpenCommands,
         FindInFile,
+        FindInSettings,
         FindInTerminal,
         FocusNextPane,
         FocusPreviousPane,
