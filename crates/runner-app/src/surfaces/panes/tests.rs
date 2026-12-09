@@ -409,11 +409,16 @@ fn a_maximized_pane_splits_by_its_restored_size() {
     let mut layout = PaneLayout::single(Some("chat"), &[]);
     let left = layout.focused_pane_id.clone();
     let right = layout.split(&left, SplitOrientation::Row).unwrap();
-    let restored = super::restored_pane_size(filled, &layout, &left, 1.);
+    let restored = super::restored_pane_size(filled, &layout, &left, 1., px(1.));
     assert_eq!(
         restored,
-        size(px(476.), px(698.)),
+        size(px(475.5), px(698.)),
         "neither the gutter nor the borders are shared"
+    );
+    assert_eq!(
+        super::restored_pane_size(filled, &layout, &left, 1., px(0.5)),
+        size(px(476.), px(698.)),
+        "2x Retina hairline reserves 1 px total border per pane"
     );
     assert!(matches!(
         split_decision(Some(filled), SplitOrientation::Row, 1.),
@@ -431,7 +436,7 @@ fn a_maximized_pane_splits_by_its_restored_size() {
     let lower = layout.split(&right, SplitOrientation::Column).unwrap();
     let gutter = runner_app::ui::work_card::ISLAND_GAP * 1.5;
     assert_eq!(
-        super::restored_pane_size(filled, &layout, &lower, 1.5),
+        super::restored_pane_size(filled, &layout, &lower, 1.5, px(1.)),
         size(px((960. - gutter) / 2. - 2.), px((700. - gutter) / 2. - 2.)),
         "nested splits each take their zoomed gutter"
     );
@@ -575,7 +580,7 @@ fn title_clicks_select_their_pane_and_maximize_respects_split_floors_and_disconn
         window
             .update(&mut visual, |root, window, cx| {
                 let tab = root.tabs.active().unwrap().id.clone();
-                let restored = root.split_pane_bounds(&tab, "p1", cx).unwrap();
+                let restored = root.split_pane_bounds(&tab, "p1", window, cx).unwrap();
                 assert!(
                     (restored.width - split.width).abs() < px(0.5)
                         && (restored.height - split.height).abs() < px(0.5),
@@ -918,7 +923,7 @@ fn island_status_details_truncate_inside_the_header_without_displacing_controls(
                 assert!(
                         lifecycle.left() >= status.right() && lifecycle.right() <= actions.left(), "pane={pane_width}, status={status:?}, action={lifecycle:?}, controls={actions:?}, identity={:?}", visual.debug_bounds("ISLAND_HEADER_IDENTITY")
                     );
-                assert!((actions.left() - lifecycle.right() - px(8. * zoom + 1.)).abs() < px(0.5));
+                assert!((actions.left() - lifecycle.right() - px(8. * zoom)).abs() < px(0.5));
                 assert!(actions.right() <= header.right() && header.right() < pane.right());
                 host.update(&mut visual, |_, _, cx| {
                     store.update(cx, |store, _| {
@@ -1608,8 +1613,8 @@ fn chat_panel_activity_bar_switches_files_and_changes_in_both_themes() {
                 files.left() - panel.left() <= px(16.),
                 "{files:?} {panel:?}"
             );
-            assert_eq!(files.size, gpui::size(px(28.), px(28.)));
-            assert_eq!(changes.size, gpui::size(px(28.), px(28.)));
+            assert_eq!(files.size, gpui::size(px(24.), px(24.)));
+            assert_eq!(changes.size, gpui::size(px(24.), px(24.)));
             assert!(files.right() < changes.left());
             assert_eq!(files.center().y, changes.center().y);
             assert!(
@@ -2603,6 +2608,7 @@ fn claude_header_preserves_account_spacing_and_controls_in_narrow_panes() {
             if let Some(chip) = chip {
                 assert!(chip.top() >= header.top() && chip.bottom() <= header.bottom());
                 assert!((chip.left() - name.right() - px(8. * zoom)).abs() < px(1.));
+                crate::theme_snapshot::assert_fill_color(&mut visual, "CHAT_ACCOUNT_CHIP", None);
             }
             assert_eq!(chip.is_some(), width >= 360.);
             let indicator = visual.debug_bounds("ISLAND_STATUS_INDICATOR").unwrap();
@@ -3057,10 +3063,57 @@ fn pane_identity_branches_for_chat_terminal_and_empty_panes() {
 
 #[test]
 fn only_unfocused_panes_in_a_split_are_faded() {
-    assert_eq!(UNFOCUSED_PANE_OPACITY, 0.7);
+    assert_eq!(UNFOCUSED_PANE_OPACITY, 0.85);
     assert_eq!(pane_body_opacity(true, false), UNFOCUSED_PANE_OPACITY);
     assert_eq!(pane_body_opacity(true, true), 1.);
     assert_eq!(pane_body_opacity(false, false), 1.);
+}
+
+#[test]
+fn pane_island_background_blends_matching_light_session_panes_and_guards_polarity_mismatch() {
+    let cream = gpui::Hsla::from(gpui::Rgba {
+        r: runner_terminal::palette::ROSE_PINE_DAWN.background.r as f32 / 255.,
+        g: runner_terminal::palette::ROSE_PINE_DAWN.background.g as f32 / 255.,
+        b: runner_terminal::palette::ROSE_PINE_DAWN.background.b as f32 / 255.,
+        a: 1.,
+    });
+    let light_bg =
+        gpui::rgb(crate::theme::colors_for(crate::theme::ThemeVariant::RunnerLight).bg).into();
+    let carbon_bg =
+        gpui::rgb(crate::theme::colors_for(crate::theme::ThemeVariant::Carbon).bg).into();
+
+    assert_eq!(
+        super::pane_island_background(
+            true,
+            &runner_terminal::palette::ROSE_PINE_DAWN,
+            crate::theme::ThemeVariant::RunnerLight,
+        ),
+        cream
+    );
+    assert_eq!(
+        super::pane_island_background(
+            false,
+            &runner_terminal::palette::ROSE_PINE_DAWN,
+            crate::theme::ThemeVariant::RunnerLight,
+        ),
+        light_bg
+    );
+    assert_eq!(
+        super::pane_island_background(
+            true,
+            &runner_terminal::palette::RUNNER,
+            crate::theme::ThemeVariant::RunnerLight,
+        ),
+        light_bg
+    );
+    assert_eq!(
+        super::pane_island_background(
+            true,
+            &runner_terminal::palette::ROSE_PINE_DAWN,
+            crate::theme::ThemeVariant::Carbon,
+        ),
+        carbon_bg
+    );
 }
 
 #[test]
@@ -5248,8 +5301,8 @@ fn narrow_archived_chat_reserves_zero_width_when_closed_and_isolates_live_tab_pa
     });
     let archived_header = visual.debug_bounds("CHAT_PANEL_HEADER").unwrap();
     assert!(
-        (f32::from(archived_header.size.height) - 40.).abs() <= 1.,
-        "archived activity bar height must be 40 px: {archived_header:?}"
+        (f32::from(archived_header.size.height) - 34.).abs() <= 1.,
+        "archived activity bar height must be 34 px: {archived_header:?}"
     );
     click_selector(&mut visual, "PANEL_ACTIVITY Changes");
     assert!(visual
@@ -9082,5 +9135,132 @@ fn rapid_split_uses_projected_settled_bounds_for_min_width_and_interior_clip() {
 
     window
         .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn runner_light_session_pane_blends_with_cream_terminal_while_launcher_stays_cool_gray() {
+    use crate::theme::{DarkTheme, LightTheme, ThemeIntent, ThemeVariant};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = gpui::TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    store.update(&mut cx, |store, cx| {
+        crate::app_store::seed_mixed_working_sessions(store);
+        let conn = store.test_core.db.get().unwrap();
+        let layout = PaneLayout::single(Some("direct-agent"), &[]);
+        runner_daemon::repo::node::create_tab(&conn, None, "", 0, &layout.serialize().unwrap())
+            .unwrap();
+        drop(conn);
+        store.update_settings(
+            |settings| {
+                settings.app_theme = ThemeIntent::Light;
+                settings.light_app_theme = LightTheme::RunnerLight;
+                settings.dark_app_theme = DarkTheme::Runner;
+                true
+            },
+            false,
+            cx,
+        );
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+    });
+    cx.run_until_parked();
+    let host = cx.add_window(|window, cx| {
+        let mut root = crate::NativeRoot::new(
+            "light-pane-ground".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.tabs.activate_session("direct-agent");
+        root.route = crate::AppRoute::Chat;
+        root
+    });
+    let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1200.), px(800.)));
+    visual.run_until_parked();
+
+    assert_eq!(crate::theme::active_variant(), ThemeVariant::RunnerLight);
+    const {
+        assert!(
+            crate::surfaces::panes::TERMINAL_SURFACE_PADDING_BOTTOM
+                >= runner_app::ui::work_card::ISLAND_CORNER_RADIUS,
+        );
+    }
+    let inner_radius =
+        visual.update(|window, _| runner_app::ui::work_card::island_inner_corner_radius(window));
+    assert_eq!(
+        crate::theme_snapshot::recorded_bottom_corners("PANE_TERMINAL_BODY"),
+        Some((Some(inner_radius.into()), Some(inner_radius.into())))
+    );
+    let header = visual.debug_bounds("PANE_HEADER:direct-agent").unwrap();
+    assert!((header.size.height - px(crate::surfaces::root::PANE_HEADER_HEIGHT)).abs() < px(0.5));
+    let bg = runner_terminal::palette::ROSE_PINE_DAWN.background;
+    let cream = gpui::Hsla::from(gpui::Rgba {
+        r: bg.r as f32 / 255.,
+        g: bg.g as f32 / 255.,
+        b: bg.b as f32 / 255.,
+        a: 1.,
+    });
+    assert_eq!(
+        crate::theme_snapshot::recorded_fill("PANE_ISLAND_FOCUSED"),
+        Some(gpui::Fill::from(cream))
+    );
+    assert_eq!(
+        crate::theme_snapshot::recorded_border("PANE_ISLAND_FOCUSED"),
+        Some(runner_app::ui::work_card::island_border_color(true))
+    );
+    assert!(visual.debug_bounds("SIDEBAR_NEW_TAB").is_some());
+    assert_eq!(
+        crate::theme_snapshot::recorded_text("SIDEBAR_NEW_TAB_ICON"),
+        Some(crate::theme::accent())
+    );
+
+    // Launcher stays on crisp cool gray RUNNER_LIGHT.bg (#F2F3F5).
+    let new_tab = visual.debug_bounds("SIDEBAR_NEW_TAB").unwrap();
+    visual.simulate_click(new_tab.center(), gpui::Modifiers::default());
+    visual.run_until_parked();
+    crate::theme_snapshot::assert_fill(
+        &mut visual,
+        "LAUNCHER_PAGE",
+        crate::theme::colors_for(ThemeVariant::RunnerLight).bg,
+    );
+
+    // Switching back to the chat in Dark mode paints elevated True Carbon bg (#1C1D23).
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings.app_theme = ThemeIntent::Dark;
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    host.update(&mut visual, |root, window, cx| {
+        root.close_launcher_page(window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert_eq!(crate::theme::active_variant(), ThemeVariant::Carbon);
+    let carbon_bg: gpui::Hsla = gpui::rgb(crate::theme::colors_for(ThemeVariant::Carbon).bg).into();
+    assert_eq!(
+        crate::theme_snapshot::recorded_fill("PANE_ISLAND_FOCUSED"),
+        Some(gpui::Fill::from(carbon_bg))
+    );
+    assert_eq!(
+        crate::theme_snapshot::recorded_border("PANE_ISLAND_FOCUSED"),
+        Some(runner_app::ui::work_card::island_border_color(true))
+    );
+    assert_eq!(
+        crate::theme_snapshot::recorded_text("SIDEBAR_NEW_TAB_ICON"),
+        Some(crate::theme::accent())
+    );
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
         .unwrap();
 }

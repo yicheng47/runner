@@ -1,4 +1,4 @@
-//! The right side panel's tools, Orca-style 40 px icon activity bar, and
+//! The right side panel's tools, Orca-style 34 px icon activity bar, and
 //! docked-vs-overlay-sheet geometry (#1403, #1331).
 
 use std::collections::{HashMap, HashSet};
@@ -9,7 +9,7 @@ use gpui::{
     div, prelude::*, px, rems, svg, AnyElement, App, BoxShadow, Div, ElementId, FocusHandle,
     MouseButton, Window,
 };
-use runner_app::ui::{ButtonVariant, IconButton, Tooltip};
+use runner_app::ui::{ButtonVariant, IconButton, IconButtonSize, Tooltip};
 use runner_core::pane_layout::{PaneLayout, PaneNode, SplitOrientation};
 
 use crate::app_settings::{AppSettings, DiffViewMode};
@@ -829,6 +829,7 @@ pub(crate) fn maximize_button(control: MaximizeControl, settings: &AppSettings) 
                     "maximize-2.svg"
                 },
             )
+            .size(IconButtonSize::Sm)
             .when(maximized, |button| button.variant(ButtonVariant::Secondary))
             .tooltip(tooltip)
             .on_press(move |window, cx| on_toggle(window, cx)),
@@ -850,7 +851,7 @@ pub(crate) enum ChangesGitState {
     NotGit,
 }
 
-/// Orca-style 40 px top icon activity bar: fixed icon buttons (`Sessions`,
+/// Orca-style 34 px top icon activity bar: fixed icon buttons (`Sessions`,
 /// `Files`, `Changes` with amber dirty dot), active raised tile + 2 px bottom
 /// accent indicator, optional `Maximize`, and `Collapse`.
 #[allow(clippy::too_many_arguments)]
@@ -934,9 +935,9 @@ fn record(
     element
 }
 
-/// One activity-bar icon button: 28×28 tile (`theme::raised()` when active),
+/// One activity-bar icon button: 24×24 tile (`theme::raised()` when active),
 /// optional amber dirty dot on Changes, and a 2 px bottom `theme::accent()` bar
-/// flush with the 40 px header divider when active.
+/// flush with the 34 px header divider when active.
 fn activity_button(
     view: &'static PanelView,
     active: bool,
@@ -965,7 +966,7 @@ fn activity_button(
     let debug_shortcut = shortcut.clone();
     let tile = stop_titlebar_drag(div().id(view_element_id("activity", view)))
         .relative()
-        .size(rems(28. / 16.))
+        .size(rems(24. / 16.))
         .flex()
         .items_center()
         .justify_center()
@@ -985,7 +986,7 @@ fn activity_button(
             svg()
                 .flex_none()
                 .path(view.icon)
-                .size(rems(15. / 16.))
+                .size(rems(14. / 16.))
                 .text_color(ink),
         )
         .when(dirty_dot && interactive, |el| {
@@ -995,8 +996,8 @@ fn activity_button(
                         dot.debug_selector(|| "PANEL_CHANGES_DIRTY_DOT".into())
                     })
                     .absolute()
-                    .top(rems(4. / 16.))
-                    .right(rems(4. / 16.))
+                    .top(rems(3. / 16.))
+                    .right(rems(3. / 16.))
                     .size(rems(6. / 16.))
                     .rounded_full()
                     .bg(theme::warning()),

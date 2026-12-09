@@ -337,13 +337,13 @@ impl FilesView {
             .border_color(gpui::transparent_black())
             .cursor_pointer()
             .text_size(theme::text_ui())
-            .when(selected, |element| element.bg(theme::sidebar_selected()))
+            .when(selected, |element| element.bg(theme::surface_selected()))
             .when(selected && focused, |element| {
                 element.border_color(theme::faint())
             })
             .when(!selected, |element| {
                 element
-                    .hover(|element| element.bg(theme::with_alpha(theme::sidebar_selected(), 0.6)))
+                    .hover(|element| element.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
             })
             .map(|element| {
                 #[cfg(test)]
@@ -645,9 +645,9 @@ impl FilesView {
             .gap(px(6.))
             .cursor_pointer()
             .text_size(theme::text_ui())
-            .when(is_selected, |el| el.bg(theme::sidebar_selected()))
+            .when(is_selected, |el| el.bg(theme::surface_selected()))
             .when(!is_selected, |el| {
-                el.hover(|el| el.bg(theme::with_alpha(theme::sidebar_selected(), 0.6)))
+                el.hover(|el| el.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
             })
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.focus.focus(window, cx);

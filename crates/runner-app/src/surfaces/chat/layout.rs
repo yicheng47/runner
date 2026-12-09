@@ -102,7 +102,7 @@ impl NativeRoot {
         }
         let was_maximized = self.panes.is_pane_maximized(&original, pane_id);
         let zoom = self.settings(cx).app_zoom;
-        let bounds = self.split_pane_bounds(&original.id, pane_id, cx);
+        let bounds = self.split_pane_bounds(&original.id, pane_id, window, cx);
         if !matches!(
             split_decision(bounds, orientation, zoom),
             SplitDecision::Allowed
@@ -120,6 +120,7 @@ impl NativeRoot {
                     &original,
                     pane_id,
                     zoom,
+                    runner_app::ui::work_card::island_hairline(window),
                 );
             }
             cx.notify();
@@ -163,8 +164,10 @@ impl NativeRoot {
             }
         };
         let tab_id = draft.id.clone();
-        let split_kind =
-            crate::surfaces::panes::split_transition_from_layout(&draft, &next, bounds, zoom);
+        let hairline = runner_app::ui::work_card::island_hairline(window);
+        let split_kind = crate::surfaces::panes::split_transition_from_layout(
+            &draft, &next, bounds, zoom, hairline,
+        );
         let target_sizes = match &split_kind {
             Some(crate::surfaces::panes::PaneTransitionKind::Split { target_sizes, .. }) => {
                 *target_sizes
@@ -206,6 +209,7 @@ impl NativeRoot {
                         orientation,
                         target_sizes,
                         zoom,
+                        hairline,
                     );
                     if self.tabs.active().is_some_and(|layout| {
                         layout.id == tab_id && kind.is_valid_for(&layout.root)
@@ -248,6 +252,7 @@ impl NativeRoot {
                     orientation,
                     target_sizes,
                     zoom,
+                    hairline,
                 );
                 if let Some(kind) = split_kind {
                     if self.tabs.active().is_some_and(|layout| {

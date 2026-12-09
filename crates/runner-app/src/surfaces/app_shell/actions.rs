@@ -35,10 +35,10 @@ impl NativeRoot {
     pub(crate) fn workspace_titlebar_padding(&self, window: &Window, cx: &App) -> f32 {
         let zoom = self.settings(cx).app_zoom;
         if self.front_page_sidebar_collapsed() && cfg!(target_os = "macos") {
-            // The card's scaled inset and unscaled edge already consume part of the window anchor.
+            // The card's scaled inset and unscaled hairline edge already consume part of the window anchor.
             platform_ui::navigation_left(window, zoom)
                 - runner_app::ui::work_card::ISLAND_MARGIN * zoom
-                - 1.
+                - f32::from(runner_app::ui::work_card::island_hairline(window))
         } else {
             16. * zoom
         }

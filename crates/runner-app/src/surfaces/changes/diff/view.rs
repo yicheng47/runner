@@ -1058,7 +1058,7 @@ impl Render for UnifiedDiffView {
                                 .border_color(theme::border())
                                 .cursor_pointer()
                                 .hover(|row| {
-                                    row.bg(theme::with_alpha(theme::sidebar_selected(), 0.35))
+                                    row.bg(theme::with_alpha(theme::surface_selected(), 0.35))
                                 })
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(move |_, window, cx| {

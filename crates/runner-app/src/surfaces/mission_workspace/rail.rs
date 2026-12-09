@@ -714,6 +714,7 @@ impl MissionWorkspace {
         let make_collapse_button: Rc<dyn Fn(&mut gpui::App) -> AnyElement> = Rc::new(move |_| {
             let collapse_root = collapse_root.clone();
             IconButton::new("collapse-mission-rail", "panel-right-open.svg")
+                .size(IconButtonSize::Sm)
                 .tooltip(crate::i18n::text("ui.collapse_side_panel"))
                 .tooltip_shortcut(collapse_shortcut.clone())
                 .on_press(move |window, cx| {
@@ -759,6 +760,7 @@ impl MissionWorkspace {
             },
             cx,
         );
+        let hairline = runner_app::ui::work_card::island_hairline(window);
         let rail = div()
             .relative()
             .when(maximized, |r| r.w_full().flex_1().min_w(px(0.)))
@@ -766,7 +768,7 @@ impl MissionWorkspace {
                 if sheet || visibility >= 1. {
                     r.w_full()
                 } else {
-                    r.w(px(width * zoom - 2.)).flex_none()
+                    r.w(px(width * zoom - 2. * f32::from(hairline))).flex_none()
                 }
             })
             .h_full()
@@ -783,9 +785,9 @@ impl MissionWorkspace {
             .when(!maximized, |r| r.w(rems(visible_width / 16.)).flex_none())
             .h_full()
             .overflow_hidden()
-            .rounded(rems(12. / 16.))
-            .border_1()
-            .border_color(theme::border())
+            .rounded(rems(runner_app::ui::work_card::ISLAND_CORNER_RADIUS / 16.))
+            .border(hairline)
+            .border_color(runner_app::ui::work_card::island_border_color(false))
             .bg(theme::bg())
             .child(rail)
             .into_any_element()

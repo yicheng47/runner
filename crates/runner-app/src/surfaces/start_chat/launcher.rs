@@ -1591,11 +1591,11 @@ impl Render for ChatLauncher {
                 .items_center()
                 .gap(rems(8. / 16.))
                 .rounded(rems(6. / 16.))
-                .when(selected, |row| row.bg(theme::sidebar_selected()))
+                .when(selected, |row| row.bg(theme::surface_selected()))
                 .when(row.dimmed || !start_allowed, |row| row.opacity(0.45))
                 .when(start_allowed, |row| {
                     row.cursor_pointer()
-                        .hover(|row| row.bg(theme::sidebar_selected()))
+                        .hover(|row| row.bg(theme::surface_selected()))
                 })
                 .children(badge_slot)
                 .child(mark)

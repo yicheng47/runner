@@ -368,8 +368,8 @@ impl FilesView {
                     .gap(px(10.))
                     .rounded_md()
                     .cursor_pointer()
-                    .when(highlighted, |element| element.bg(theme::sidebar_selected()))
-                    .hover(|element| element.bg(theme::with_alpha(theme::sidebar_selected(), 0.6)))
+                    .when(highlighted, |element| element.bg(theme::surface_selected()))
+                    .hover(|element| element.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_finder_match(position, window, cx)
                     }))

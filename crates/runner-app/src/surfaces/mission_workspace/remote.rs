@@ -401,14 +401,19 @@ impl MissionWorkspace {
         }
     }
 
-    pub(super) fn remote_terminal_content(&self, id: &str, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn remote_terminal_content(
+        &self,
+        id: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         self.shell
             .upgrade()
             .map(|shell| {
                 shell.update(cx, |shell, cx| {
                     shell
                         .remote_client
-                        .render_remote_terminal_content(id, true, cx)
+                        .render_remote_terminal_content(id, true, window, cx)
                 })
             })
             .unwrap_or_else(|| div().into_any_element())

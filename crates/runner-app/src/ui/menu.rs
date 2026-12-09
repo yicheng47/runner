@@ -708,10 +708,10 @@ impl PopoverMenu {
                     .gap(rems(10. / 16.))
                     .rounded(rems(4. / 16.))
                     .opacity(if item.disabled { 0.5 } else { 1. })
-                    .when(active, |row| row.bg(theme::sidebar_selected()))
+                    .when(active, |row| row.bg(theme::surface_selected()))
                     .when(!item.disabled, |row| {
                         row.cursor_pointer()
-                            .hover(|row| row.bg(theme::sidebar_selected()))
+                            .hover(|row| row.bg(theme::surface_selected()))
                             .on_hover(move |hovered, _, cx| {
                                 if *hovered {
                                     let _ = hover_entity.update(cx, |menu, cx| {
@@ -1296,10 +1296,10 @@ impl ContextMenu {
                         .gap(rems(10. / 16.))
                         .rounded(rems(4. / 16.))
                         .opacity(if item.disabled { 0.5 } else { 1. })
-                        .when(active, |row| row.bg(theme::sidebar_selected()))
+                        .when(active, |row| row.bg(theme::surface_selected()))
                         .when(!item.disabled, |row| {
                             row.cursor_pointer()
-                                .hover(|row| row.bg(theme::sidebar_selected()))
+                                .hover(|row| row.bg(theme::surface_selected()))
                                 .on_hover(move |hovered, _, cx| {
                                     if *hovered {
                                         let _ = hover_entity.update(cx, |menu, cx| {

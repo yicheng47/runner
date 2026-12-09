@@ -37,11 +37,6 @@ impl NativeRoot {
             40. * zoom
         };
         let available_content_width = (available - 2. * horizontal_padding).max(0.);
-        let gallery_columns = if available_content_width >= 864. * zoom {
-            6
-        } else {
-            3
-        };
         let content_max_width = if active == SettingsPane::Appearance {
             APPEARANCE_CONTENT_MAX_WIDTH
         } else {
@@ -50,7 +45,7 @@ impl NativeRoot {
         let content = if active == SettingsPane::Sidebar {
             None
         } else {
-            self.render_settings_pane(gallery_columns, cx)
+            self.render_settings_pane(cx)
         };
         let sidebar_layout = (active == SettingsPane::Sidebar).then(|| {
             self.render_sidebar_settings_layout(
@@ -229,7 +224,7 @@ impl NativeRoot {
                     ),
             )
             .child(
-                runner_app::ui::work_card::work_card(false)
+                runner_app::ui::work_card::work_card(false, window)
                     .children(self.render_daemon_banner(cx).and_then(|banner| {
                         runner_app::ui::inset_banner_stack(vec![banner], SETTINGS_DRAG_INSET)
                     }))
@@ -450,16 +445,12 @@ impl NativeRoot {
             .into_any_element()
     }
 
-    pub(super) fn render_settings_pane(
-        &mut self,
-        gallery_columns: usize,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    pub(super) fn render_settings_pane(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         match self.settings_page.pane {
             SettingsPane::General => Some(self.render_general_settings(cx)),
             SettingsPane::Usage => Some(self.render_usage_settings(cx)),
             SettingsPane::Missions => Some(self.render_missions_settings(cx)),
-            SettingsPane::Appearance => Some(self.render_appearance_settings(gallery_columns, cx)),
+            SettingsPane::Appearance => Some(self.render_appearance_settings(cx)),
             SettingsPane::Sidebar => None,
             SettingsPane::Account => Some(self.render_account_settings(cx)),
             SettingsPane::Remote => Some(self.render_remote_settings(cx)),

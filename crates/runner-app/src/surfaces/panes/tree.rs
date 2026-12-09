@@ -32,6 +32,7 @@ impl NativeRoot {
         surface: SplitMenuSurface,
         tab_id: &str,
         pane_id: &str,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Entity<PopoverMenu> {
         let key = PaneKey::new(tab_id, pane_id);
@@ -77,7 +78,7 @@ impl NativeRoot {
         let zoom = settings.app_zoom;
         let overrides = settings.keymap_overrides.clone();
         let items = split_menu_items(
-            self.split_pane_bounds(tab_id, pane_id, cx),
+            self.split_pane_bounds(tab_id, pane_id, window, cx),
             zoom,
             &overrides,
         );
@@ -92,6 +93,7 @@ impl NativeRoot {
         &self,
         tab_id: &str,
         pane_id: &str,
+        window: &Window,
         cx: &App,
     ) -> Option<Size<Pixels>> {
         let measured = self
@@ -110,6 +112,7 @@ impl NativeRoot {
             layout,
             pane_id,
             self.settings(cx).app_zoom,
+            runner_app::ui::work_card::island_hairline(window),
         ))
     }
 
@@ -119,9 +122,10 @@ impl NativeRoot {
         layout: &PaneLayout,
         transition: Option<&ActivePaneTransition>,
         allow_resize: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.render_card_pane_node(node, layout, transition, allow_resize, cx)
+        self.render_card_pane_node(node, layout, transition, allow_resize, window, cx)
     }
 
     pub(super) fn render_card_pane_node(
@@ -130,6 +134,7 @@ impl NativeRoot {
         layout: &PaneLayout,
         transition: Option<&ActivePaneTransition>,
         allow_resize: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let inner = match node {
@@ -162,8 +167,22 @@ impl NativeRoot {
                 )
             }
             PaneNode::Split(split) => {
-                let a = self.render_card_pane_node(&split.a, layout, transition, allow_resize, cx);
-                let b = self.render_card_pane_node(&split.b, layout, transition, allow_resize, cx);
+                let a = self.render_card_pane_node(
+                    &split.a,
+                    layout,
+                    transition,
+                    allow_resize,
+                    window,
+                    cx,
+                );
+                let b = self.render_card_pane_node(
+                    &split.b,
+                    layout,
+                    transition,
+                    allow_resize,
+                    window,
+                    cx,
+                );
                 let split_bloom = transition.and_then(|active| match &active.kind {
                     PaneTransitionKind::Split {
                         split_id,
@@ -281,7 +300,9 @@ impl NativeRoot {
                                     .h(gpui::relative(scale))
                                     .min_w(px(0.))
                                     .min_h(px(0.))
-                                    .rounded(rems(12. / 16.))
+                                    .rounded(rems(
+                                        runner_app::ui::work_card::ISLAND_CORNER_RADIUS / 16.,
+                                    ))
                                     .opacity(opacity)
                                     .when(shadow_alpha > 0.01, |card| {
                                         card.shadow(vec![gpui::BoxShadow {
@@ -478,7 +499,7 @@ impl NativeRoot {
                     .h(gpui::relative(ghost_scale))
                     .min_w(px(0.))
                     .min_h(px(0.))
-                    .rounded(rems(12. / 16.))
+                    .rounded(rems(runner_app::ui::work_card::ISLAND_CORNER_RADIUS / 16.))
                     .opacity(ghost_opacity)
                     .when(shadow_alpha > 0.01, |card| {
                         card.shadow(vec![gpui::BoxShadow {
@@ -489,7 +510,7 @@ impl NativeRoot {
                             inset: false,
                         }])
                     })
-                    .child(self.render_closing_pane_ghost(ghost)),
+                    .child(self.render_closing_pane_ghost(ghost, window)),
             );
         let ghost_layer = div()
             .absolute()
@@ -518,8 +539,9 @@ impl NativeRoot {
             .into_any_element()
     }
 
-    fn render_closing_pane_ghost(&self, ghost: &ClosingPaneGhost) -> AnyElement {
+    fn render_closing_pane_ghost(&self, ghost: &ClosingPaneGhost, window: &Window) -> AnyElement {
         let icon_color = ghost.icon.color(theme::faint(), ghost.live);
+        let inner_radius = runner_app::ui::work_card::island_inner_corner_radius(window);
         let header = div()
             .flex_none()
             .h(rems(PANE_HEADER_HEIGHT / 16.))
@@ -539,7 +561,14 @@ impl NativeRoot {
                     .text_color(theme::muted())
                     .child(ghost.label.clone()),
             );
-        let body = div().flex_1().min_w(px(0.)).min_h(px(0.)).bg(ghost.body_bg);
+        let body = div()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .rounded_b(inner_radius)
+            .when(ghost.body_bg != ghost.shell_bg, |body| {
+                body.bg(ghost.body_bg)
+            });
         let interior = match ghost.target_size {
             Some(target_size) => div()
                 .flex_none()
@@ -547,7 +576,6 @@ impl NativeRoot {
                 .h(target_size.height)
                 .flex()
                 .flex_col()
-                .pb(rems(8. / 16.))
                 .child(header)
                 .child(body),
             None => div()
@@ -556,7 +584,6 @@ impl NativeRoot {
                 .min_h(px(0.))
                 .flex()
                 .flex_col()
-                .pb(rems(8. / 16.))
                 .child(header)
                 .child(body),
         };
@@ -571,10 +598,10 @@ impl NativeRoot {
             .items_center()
             .justify_center()
             .overflow_hidden()
-            .rounded(rems(12. / 16.))
-            .border_1()
-            .border_color(theme::border())
-            .bg(theme::bg())
+            .rounded(rems(runner_app::ui::work_card::ISLAND_CORNER_RADIUS / 16.))
+            .border(runner_app::ui::work_card::island_hairline(window))
+            .border_color(runner_app::ui::work_card::island_border_color(false))
+            .bg(ghost.shell_bg)
             .child(interior)
             .into_any_element()
     }
@@ -610,8 +637,11 @@ impl NativeRoot {
                 )
             })
             .unwrap_or_else(|| crate::i18n::text("launcher.new").into());
+        let palette = self.terminal_style(cx).palette;
+        let shell_bg =
+            pane_island_background(leaf.session_id.is_some(), &palette, theme::active_variant());
         let body_bg = if leaf.session_id.is_some() {
-            crate::terminal::element::to_hsla(self.terminal_style(cx).palette.background, 1.)
+            crate::terminal::element::to_hsla(palette.background, 1.)
         } else {
             theme::bg()
         };
@@ -623,6 +653,7 @@ impl NativeRoot {
             icon,
             live,
             label,
+            shell_bg,
             body_bg,
             target_size,
         })
@@ -709,6 +740,7 @@ impl NativeRoot {
                                         orientation,
                                     )
                                 {
+                                    let hairline = self.panes.island_hairline();
                                     project_split_pane_bounds(
                                         self.front_page_pane_bounds_mut(),
                                         &tab_id,
@@ -717,6 +749,7 @@ impl NativeRoot {
                                         orientation,
                                         target_sizes,
                                         zoom,
+                                        hairline,
                                     );
                                     let projected_incoming = self
                                         .front_page_pane_bounds()
@@ -799,11 +832,13 @@ impl NativeRoot {
                                                 close_initial_share(parent.sizes, parent.side);
                                         }
                                     }
+                                    let hairline = self.panes.island_hairline();
                                     project_close_pane_bounds(
                                         self.front_page_pane_bounds_mut(),
                                         prev,
                                         &closing_pane_id,
                                         zoom,
+                                        hairline,
                                     );
                                     if !suppressed_by_maximize && kind.is_valid_for(&current.root) {
                                         self.start_pane_transition(tab_id, kind, cx);

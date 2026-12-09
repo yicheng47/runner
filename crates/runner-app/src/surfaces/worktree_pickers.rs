@@ -193,8 +193,8 @@ pub(crate) fn base_picker_card(
                 .gap(px(8.))
                 .rounded(px(5.))
                 .cursor_pointer()
-                .when(highlighted, |el| el.bg(theme::sidebar_selected()))
-                .hover(|el| el.bg(theme::with_alpha(theme::sidebar_selected(), 0.6)))
+                .when(highlighted, |el| el.bg(theme::surface_selected()))
+                .hover(|el| el.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
                 .on_click(move |_, window, cx| on_pick(base_ref.clone(), window, cx))
                 .child(check_el)
                 .child(
@@ -337,8 +337,8 @@ pub(crate) fn checkout_picker_card(
                 .gap(px(8.))
                 .rounded(px(5.))
                 .cursor_pointer()
-                .when(highlighted, |el| el.bg(theme::sidebar_selected()))
-                .hover(|el| el.bg(theme::with_alpha(theme::sidebar_selected(), 0.6)))
+                .when(highlighted, |el| el.bg(theme::surface_selected()))
+                .hover(|el| el.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
                 .on_click(move |_, window, cx| on_pick(pick_path.clone(), window, cx))
                 .child(check_el)
                 .child(

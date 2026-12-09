@@ -12,7 +12,7 @@ pub(crate) const INITIAL_COLS: u16 = 100;
 
 pub(crate) const INITIAL_ROWS: u16 = 30;
 
-pub(crate) const PANE_HEADER_HEIGHT: f32 = 40.;
+pub(crate) const PANE_HEADER_HEIGHT: f32 = 34.;
 
 pub(crate) const WINDOW_STATE_SAVE_DELAY_MS: u64 = 300;
 

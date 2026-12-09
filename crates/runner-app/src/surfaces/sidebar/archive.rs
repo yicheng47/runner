@@ -803,11 +803,13 @@ impl NativeRoot {
             .and_then(|()| self.reload_tabs(cx));
         match result {
             Ok(()) => {
+                let hairline = self.panes.island_hairline();
                 crate::surfaces::panes::project_close_pane_bounds(
                     self.front_page_pane_bounds_mut(),
                     &before_close,
                     &pending.pane_id,
                     zoom,
+                    hairline,
                 );
                 if let Some(kind) = close_kind {
                     if self.tabs.active().is_some_and(|active| {

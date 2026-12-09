@@ -12,10 +12,10 @@ The setting covers Runner's interface and date displays. Agent output, user-auth
 
 ## Themes
 
-Open **Settings → Appearance**. **Mode** (**Auto**, **Light**, or **Dark**) follows the system or always uses light or dark mode. Below it, **Light mode theme** and **Dark mode theme** each show six theme cards — picking a card sets the sidebars, panels, controls and terminal grid together, and an **Active now** badge marks whichever mode is active:
+Open **Settings → Appearance**. **Mode** (**Auto**, **Light**, or **Dark**) follows the system or always uses light or dark mode. Below it, **Light mode theme** shows six theme cards and **Dark mode theme** shows seven — picking a card sets the sidebars, panels, controls and terminal grid together, and an **Active now** badge marks whichever mode is active:
 
-- **Light mode theme** ("Used while Runner is light"): Runner Light, Catppuccin Latte, Rosé Pine Dawn, Tokyo Night Day, Gruvbox Light and Solarized Light. Runner Light pairs cool gray surfaces with Rosé Pine Dawn’s cream terminal ground.
-- **Dark mode theme** ("Used while Runner is dark"): Runner, Catppuccin Mocha, Rosé Pine Moon, Tokyo Night, Gruvbox Dark and Solarized Dark.
+- **Light mode theme** ("Used while Runner is light"): Runner Light, Catppuccin Latte, Rosé Pine Dawn, Tokyo Night Day, Gruvbox Light and Solarized Light. Runner Light pairs cool gray non-terminal surfaces with Rosé Pine Dawn’s cream terminal ground, blending session pane headers seamlessly into the terminal.
+- **Dark mode theme** ("Used while Runner is dark"): Runner, Runner Midnight, Catppuccin Mocha, Rosé Pine Moon, Tokyo Night, Gruvbox Dark and Solarized Dark. Every dark theme elevates workspace islands over a darker sidebar shell.
 
 Choose a theme for each mode once, then switch between light and dark without rebuilding pairings. Open terminals update immediately, and Claude Code follows Runner’s light/dark switch live; other agents may use their own theme controls for colors they draw themselves.
 

@@ -2049,7 +2049,7 @@ impl ImageCanvas {
                     .when(at_min, |el| el.opacity(0.4).cursor_default())
                     .when(!at_min, |el| {
                         el.cursor_pointer()
-                            .hover(|h| h.bg(theme::with_alpha(theme::sidebar_selected(), 0.6)))
+                            .hover(|h| h.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
                             .tooltip(|_, cx| {
                                 runner_app::ui::tooltip::tooltip_view(
                                     crate::i18n::t("viewer.zoom_out"),
@@ -2085,7 +2085,7 @@ impl ImageCanvas {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::text())
                     .cursor_pointer()
-                    .hover(|h| h.bg(theme::with_alpha(theme::sidebar_selected(), 0.6)))
+                    .hover(|h| h.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
                     .tooltip(|_, cx| {
                         runner_app::ui::tooltip::tooltip_view(crate::i18n::t("viewer.zoom_fit"), cx)
                     })
@@ -2117,7 +2117,7 @@ impl ImageCanvas {
                     .when(at_max, |el| el.opacity(0.4).cursor_default())
                     .when(!at_max, |el| {
                         el.cursor_pointer()
-                            .hover(|h| h.bg(theme::with_alpha(theme::sidebar_selected(), 0.6)))
+                            .hover(|h| h.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
                             .tooltip(|_, cx| {
                                 runner_app::ui::tooltip::tooltip_view(
                                     crate::i18n::t("viewer.zoom_in"),

@@ -1,4 +1,4 @@
-//! Unified viewer rendering (#1421): aligned 40 px viewer header (unified tab
+//! Unified viewer rendering (#1421): aligned 34 px viewer header (unified tab
 //! strip + `Code | Diff` + `Pin` + rail toggle + `Maximize` + fallback
 //! `Collapse`), 36 px context subbar (Diff mode & Code/Markdown mode), and
 //! document body.
@@ -11,7 +11,7 @@ use crate::surfaces::changes::{
 };
 
 const LIST_WIDTH: f32 = 300.;
-const TAB_HEIGHT: f32 = 28.;
+const TAB_HEIGHT: f32 = 24.;
 
 fn strip_button(id: &'static str, active: bool) -> gpui::Stateful<gpui::Div> {
     div()
@@ -20,8 +20,8 @@ fn strip_button(id: &'static str, active: bool) -> gpui::Stateful<gpui::Div> {
             element.debug_selector(move || id.to_uppercase().replace('-', "_"))
         })
         .flex_none()
-        .h(px(26.))
-        .min_w(px(26.))
+        .h(px(24.))
+        .min_w(px(24.))
         .px(px(5.))
         .flex()
         .items_center()
@@ -42,7 +42,7 @@ fn strip_button(id: &'static str, active: bool) -> gpui::Stateful<gpui::Div> {
             theme::muted()
         })
         .when(active, |element| element.bg(theme::raised()))
-        .hover(|element| element.bg(theme::with_alpha(theme::sidebar_selected(), 0.6)))
+        .hover(|element| element.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
@@ -305,7 +305,7 @@ impl UnifiedViewer {
                             .invisible()
                             .group_hover(group, |element| element.visible())
                     })
-                    .hover(|element| element.bg(theme::sidebar_selected()))
+                    .hover(|element| element.bg(theme::surface_selected()))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
@@ -370,7 +370,7 @@ impl UnifiedViewer {
                     })
             })
             .when(!deleted && code_active, |el| {
-                el.bg(theme::sidebar_selected())
+                el.bg(theme::raised())
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::text())
                     .cursor_pointer()
@@ -405,7 +405,7 @@ impl UnifiedViewer {
             .text_size(theme::text_meta())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .when(diff_active, |el| {
-                el.bg(theme::sidebar_selected())
+                el.bg(theme::raised())
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::text())
             })
@@ -424,7 +424,7 @@ impl UnifiedViewer {
                     el.debug_selector(|| "VIEWER_MODE_SWITCH".into())
                 })
                 .flex_none()
-                .h(px(26.))
+                .h(px(24.))
                 .p(px(2.))
                 .rounded(px(6.))
                 .border_1()
@@ -510,7 +510,7 @@ impl UnifiedViewer {
                 element.debug_selector(|| "FILE_TAB_STRIP".into())
             })
             .flex_none()
-            .h(rems(40. / 16.))
+            .h(rems(34. / 16.))
             .pl(px(8.))
             .pr(px(8.))
             .flex()
@@ -863,7 +863,7 @@ impl UnifiedViewer {
                         .cursor_pointer()
                         .text_size(theme::text_caption())
                         .text_color(theme::muted())
-                        .hover(|h| h.bg(theme::with_alpha(theme::sidebar_selected(), 0.6)))
+                        .hover(|h| h.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
                         .tooltip(|_, cx| {
                             runner_app::ui::tooltip::tooltip_view(
                                 crate::i18n::t("viewer.find_in_file"),
@@ -1650,9 +1650,9 @@ impl UnifiedViewer {
                     .rounded_md()
                     .cursor_pointer()
                     .when(active == Some(index), |element| {
-                        element.bg(theme::sidebar_selected())
+                        element.bg(theme::surface_selected())
                     })
-                    .hover(|element| element.bg(theme::with_alpha(theme::sidebar_selected(), 0.6)))
+                    .hover(|element| element.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.list_open = false;
                         this.activate_tab(index, cx);
@@ -1695,7 +1695,7 @@ impl UnifiedViewer {
                             .rounded_sm()
                             .invisible()
                             .group_hover(group, |element| element.visible())
-                            .hover(|element| element.bg(theme::sidebar_selected()))
+                            .hover(|element| element.bg(theme::surface_selected()))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.close_tab(index, window, cx);

@@ -121,7 +121,7 @@ struct SavedSubjectState {
     changes: Option<SavedChangesState>,
 }
 
-/// Properties for composing the aligned `40 px` unified viewer + right rail
+/// Properties for composing the aligned `34 px` unified viewer + right rail
 /// inside chat/terminal and mission side panels (#1421).
 pub(crate) struct SidePanelRenderProps {
     pub(crate) surface: side_panel::PanelSurface,
@@ -561,8 +561,8 @@ impl FilesPanel {
                     .h_full()
                     .min_h(px(0.))
                     .bg(theme::panel())
-                    .rounded_tr(rems(11. / 16.))
-                    .rounded_br(rems(11. / 16.))
+                    .rounded_tr(rems(9. / 16.))
+                    .rounded_br(rems(9. / 16.))
                     .flex()
                     .flex_col()
                     .child(rail_column),
@@ -587,7 +587,7 @@ impl FilesPanel {
             .into_any_element()
     }
 
-    /// Renders the complete aligned `40 px` side panel (`[UnifiedViewer | Right Rail]`
+    /// Renders the complete aligned `34 px` side panel (`[UnifiedViewer | Right Rail]`
     /// when a document tab is open, or `[Right Rail]` when rail-only) (#1421).
     pub(crate) fn render_panel(&self, mut props: SidePanelRenderProps, cx: &mut App) -> AnyElement {
         let zoom = props.settings.app_zoom;
@@ -720,7 +720,7 @@ impl FilesPanel {
                 props.titlebar_id,
                 div()
                     .flex_none()
-                    .h(rems(40. / 16.))
+                    .h(rems(34. / 16.))
                     .pl_2()
                     .pr_2()
                     .flex()
@@ -729,9 +729,9 @@ impl FilesPanel {
                     .border_color(theme::border())
                     .when(
                         !has_viewer && (props.round_header_tl_when_compact || props.maximized),
-                        |h| h.rounded_tl(rems(11. / 16.)),
+                        |h| h.rounded_tl(rems(9. / 16.)),
                     )
-                    .rounded_tr(rems(11. / 16.))
+                    .rounded_tr(rems(9. / 16.))
                     .when_some(
                         props.macos_titlebar_inset.take(),
                         |header, (pad, spacer)| header.pl(px(pad)).children(spacer),

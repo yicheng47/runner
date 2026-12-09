@@ -15,7 +15,7 @@ fn opening_window_minimum(settings: &AppSettings) -> gpui::Size<gpui::Pixels> {
             * settings.app_zoom),
         px(MIN_WINDOW_HEIGHT.max(
             runner_app::ui::work_card::ISLAND_TOP_MARGIN
-                + 40.
+                + PANE_HEADER_HEIGHT
                 + MIN_SPLIT_PANE_HEIGHT
                 + runner_app::ui::work_card::ISLAND_MARGIN,
         ) * settings.app_zoom),
@@ -440,9 +440,9 @@ mod minimum_tests {
             app_zoom: 1.,
             ..Default::default()
         };
-        assert_eq!(opening_window_minimum(&settings), size(px(490.), px(400.)));
+        assert_eq!(opening_window_minimum(&settings), size(px(491.), px(400.)));
         settings.sidebar_width = 320.;
         settings.app_zoom = 1.5;
-        assert_eq!(opening_window_minimum(&settings), size(px(855.), px(600.)));
+        assert_eq!(opening_window_minimum(&settings), size(px(856.5), px(600.)));
     }
 }

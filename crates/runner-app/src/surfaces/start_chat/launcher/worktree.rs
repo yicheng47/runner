@@ -514,7 +514,7 @@ impl ChatLauncher {
             .when(base_dimmed, |el| el.opacity(0.45))
             .when(!base_dimmed, |el| {
                 el.cursor_pointer()
-                    .hover(|el| el.bg(theme::sidebar_selected()))
+                    .hover(|el| el.bg(theme::surface_selected()))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_base_picker(window, cx);
@@ -1301,8 +1301,8 @@ impl ChatLauncher {
                         .gap(px(8.))
                         .rounded(px(5.))
                         .cursor_pointer()
-                        .when(new_wt_highlighted, |el| el.bg(theme::sidebar_selected()))
-                        .hover(|el| el.bg(theme::with_alpha(theme::sidebar_selected(), 0.6)))
+                        .when(new_wt_highlighted, |el| el.bg(theme::surface_selected()))
+                        .hover(|el| el.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
                         .on_click(move |_, window, cx| {
                             new_wt_entity.update(cx, |this, cx| {
                                 this.enter_new_worktree(window, cx);

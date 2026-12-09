@@ -15,8 +15,9 @@ pub fn file_drop_target(
         .absolute()
         .inset_0()
         .debug_selector(move || selector)
-        .drag_over::<ExternalPaths>(|style, _, _, _| {
+        .drag_over::<ExternalPaths>(|style, _, window, _| {
             style
+                .rounded_b(crate::ui::work_card::island_inner_corner_radius(window))
                 .bg(theme::with_alpha(theme::accent(), 0.12))
                 .border_1()
                 .border_color(theme::accent())

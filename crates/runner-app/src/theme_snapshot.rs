@@ -3,10 +3,13 @@ use std::collections::HashMap;
 
 use gpui::{Fill, InteractiveElement, Styled, VisualTestContext};
 
+type BottomCorners = (Option<gpui::AbsoluteLength>, Option<gpui::AbsoluteLength>);
+
 thread_local! {
     static FILLS: RefCell<HashMap<&'static str, Option<Fill>>> = RefCell::default();
     static BORDERS: RefCell<HashMap<&'static str, Option<gpui::Hsla>>> = RefCell::default();
     static TEXTS: RefCell<HashMap<&'static str, Option<gpui::Hsla>>> = RefCell::default();
+    static BOTTOM_CORNERS: RefCell<HashMap<&'static str, BottomCorners>> = RefCell::default();
 }
 
 pub(crate) fn record_fill<T: Styled + InteractiveElement>(id: &'static str, mut element: T) -> T {
@@ -20,6 +23,10 @@ pub(crate) fn note_fill<T: Styled>(id: &'static str, mut element: T) -> T {
     let fill = element.style().background.clone();
     FILLS.with_borrow_mut(|fills| fills.insert(id, fill));
     element
+}
+
+pub(crate) fn recorded_fill(id: &'static str) -> Option<Fill> {
+    FILLS.with_borrow(|fills| fills.get(id).cloned().flatten())
 }
 
 pub(crate) fn assert_fill(
@@ -94,6 +101,18 @@ pub(crate) fn assert_border(window: &mut VisualTestContext, id: &'static str, co
     BORDERS.with_borrow(|borders| assert_eq!(borders.get(id), Some(&Some(color)), "{id}"));
 }
 
+pub(crate) fn note_bottom_corners<T: Styled>(id: &'static str, mut element: T) -> T {
+    let radii = &element.style().corner_radii;
+    BOTTOM_CORNERS.with_borrow_mut(|corners| {
+        corners.insert(id, (radii.bottom_left, radii.bottom_right));
+    });
+    element
+}
+
+pub(crate) fn recorded_bottom_corners(id: &'static str) -> Option<BottomCorners> {
+    BOTTOM_CORNERS.with_borrow(|corners| corners.get(id).copied())
+}
+
 pub(crate) struct ThemeGuard {
     _theme: crate::theme::testing::ThemeScope,
 }
@@ -103,6 +122,7 @@ impl ThemeGuard {
         FILLS.with_borrow_mut(HashMap::clear);
         BORDERS.with_borrow_mut(HashMap::clear);
         TEXTS.with_borrow_mut(HashMap::clear);
+        BOTTOM_CORNERS.with_borrow_mut(HashMap::clear);
         Self {
             _theme: crate::theme::testing::scope(),
         }
@@ -114,5 +134,6 @@ impl Drop for ThemeGuard {
         FILLS.with_borrow_mut(HashMap::clear);
         BORDERS.with_borrow_mut(HashMap::clear);
         TEXTS.with_borrow_mut(HashMap::clear);
+        BOTTOM_CORNERS.with_borrow_mut(HashMap::clear);
     }
 }

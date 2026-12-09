@@ -1140,7 +1140,7 @@ impl SetupState {
                         .items_center()
                         .gap(rems(6. / 16.))
                         .cursor_pointer()
-                        .hover(|row| row.bg(theme::sidebar_selected()))
+                        .hover(|row| row.bg(theme::surface_selected()))
                         .on_click(cx.listener(|root, _, _, cx| {
                             root.setup.collapse_more_agents();
                             cx.notify();
@@ -1206,7 +1206,7 @@ impl SetupState {
                         .gap_2()
                         .rounded(rems(6. / 16.))
                         .cursor_pointer()
-                        .hover(|row| row.bg(theme::sidebar_selected()))
+                        .hover(|row| row.bg(theme::surface_selected()))
                         .on_click(cx.listener(|root, _, _, cx| {
                             root.setup.expand_more_agents();
                             cx.notify();

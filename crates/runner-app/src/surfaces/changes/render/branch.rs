@@ -171,9 +171,9 @@ impl ChangesView {
                 gpui::transparent_black()
             })
             .when(picker_open, |el| {
-                el.bg(theme::with_alpha(theme::sidebar_selected(), 0.6))
+                el.bg(theme::with_alpha(theme::surface_selected(), 0.6))
             })
-            .hover(|el| el.bg(theme::with_alpha(theme::sidebar_selected(), 0.6)))
+            .hover(|el| el.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| this.toggle_checkout_picker(window, cx)))
@@ -265,7 +265,7 @@ impl ChangesView {
             .flex()
             .items_center()
             .gap(px(5.))
-            .when(viewing_other, |el| el.bg(theme::sidebar_selected()))
+            .when(viewing_other, |el| el.bg(theme::surface_selected()))
             .child(
                 div()
                     .when(cfg!(test), move |el| {
@@ -354,7 +354,7 @@ impl ChangesView {
                 theme::border()
             })
             .bg(theme::raised())
-            .hover(|el| el.bg(theme::with_alpha(theme::sidebar_selected(), 0.6)))
+            .hover(|el| el.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| this.toggle_base_picker(window, cx)))

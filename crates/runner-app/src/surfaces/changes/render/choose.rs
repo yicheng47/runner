@@ -33,7 +33,7 @@ impl ChangesView {
                 .gap(px(10.))
                 .rounded_md()
                 .cursor_pointer()
-                .hover(|el| el.bg(theme::with_alpha(theme::sidebar_selected(), 0.6)))
+                .hover(|el| el.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
                 .on_click(cx.listener(move |this, _, _, cx| this.set_root(Some(path.clone()), cx)))
                 .child(
                     svg()

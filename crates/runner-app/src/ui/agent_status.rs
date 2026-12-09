@@ -1205,31 +1205,15 @@ pub fn pane_lifecycle_control(
     .into_any_element()
 }
 
-/// The lifecycle button's place after the status, and the divider before the
-/// pane controls. The slot keeps the button's width while there is no
-/// action, as during Starting and Resuming, so the status does not move when
-/// the button appears.
+/// The lifecycle button's place after the status, before the pane controls.
+/// The slot keeps the button's width while there is no action, as during
+/// Starting and Resuming, so the status does not move when the button appears.
 pub fn pane_lifecycle_slot(control: Option<AnyElement>) -> AnyElement {
     div()
+        .debug_selector(|| "PANE_LIFECYCLE_SLOT".into())
         .flex_none()
-        .flex()
-        .items_center()
-        .gap_1()
-        .child(
-            div()
-                .debug_selector(|| "PANE_LIFECYCLE_SLOT".into())
-                .flex_none()
-                .size(rems(22. / 16.))
-                .children(control),
-        )
-        .child(
-            div()
-                .debug_selector(|| "PANE_LIFECYCLE_DIVIDER".into())
-                .flex_none()
-                .w(px(1.))
-                .h(rems(14. / 16.))
-                .bg(theme::border_strong()),
-        )
+        .size(rems(22. / 16.))
+        .children(control)
         .into_any_element()
 }
 
@@ -1363,13 +1347,10 @@ mod pane_control_tests {
                         })
                         .unwrap();
                     let icon = visual.debug_bounds("PANE_LIFECYCLE_ICON").unwrap();
-                    let divider = visual.debug_bounds("PANE_LIFECYCLE_DIVIDER").unwrap();
+                    assert!(visual.debug_bounds("PANE_LIFECYCLE_DIVIDER").is_none());
                     assert!((button.size.width - px(22. * zoom)).abs() < px(0.5));
                     assert!((button.size.height - px(22. * zoom)).abs() < px(0.5));
                     assert!((icon.size.width - px(13. * zoom)).abs() < px(0.5));
-                    assert_eq!(divider.size.width, px(1.));
-                    assert!((divider.size.height - px(14. * zoom)).abs() < px(0.5));
-                    assert!((divider.left() - button.right() - px(4. * zoom)).abs() < px(0.5));
                     assert_eq!(
                         visual.debug_bounds("ISLAND_STATUS_LABEL").is_some(),
                         width >= 300.

@@ -24,7 +24,7 @@ impl MissionWorkspace {
         if self.sidebar_collapsed && cfg!(target_os = "macos") {
             platform_ui::navigation_left(window, zoom)
                 - runner_app::ui::work_card::ISLAND_MARGIN * zoom
-                - 1.
+                - f32::from(runner_app::ui::work_card::island_hairline(window))
         } else {
             16. * zoom
         }
@@ -111,15 +111,8 @@ impl MissionWorkspace {
         );
         let drawer_visible = self.drawer_visible(group_control);
         let drawer_focused = drawer_visible && self.drawer_focused(window, cx);
-        let drawer = drawer_visible.then(|| self.render_mission_terminal_drawer(cx));
-        let focus_border = theme::with_alpha(
-            theme::text(),
-            if theme::active_variant().is_light() {
-                0.22
-            } else {
-                0.2
-            },
-        );
+        let drawer = drawer_visible.then(|| self.render_mission_terminal_drawer(window, cx));
+        let island_hairline = runner_app::ui::work_card::island_hairline(window);
         let mut banners = Vec::new();
         if let Some(daemon_banner) = self
             .shell
@@ -168,13 +161,11 @@ impl MissionWorkspace {
             .flex_1()
             .min_w(px(0.))
             .min_h(px(0.))
-            .rounded(rems(12. / 16.))
-            .border_1()
-            .border_color(if drawer_focused {
-                theme::border()
-            } else {
-                focus_border
-            })
+            .rounded(rems(runner_app::ui::work_card::ISLAND_CORNER_RADIUS / 16.))
+            .border(island_hairline)
+            .border_color(runner_app::ui::work_card::island_border_color(
+                !drawer_focused,
+            ))
             .bg(theme::bg())
             .map(|element| {
                 #[cfg(test)]
@@ -233,13 +224,11 @@ impl MissionWorkspace {
                             .flex_none()
                             .flex()
                             .flex_col()
-                            .rounded(rems(12. / 16.))
-                            .border_1()
-                            .border_color(if drawer_focused {
-                                focus_border
-                            } else {
-                                theme::border()
-                            })
+                            .rounded(rems(runner_app::ui::work_card::ISLAND_CORNER_RADIUS / 16.))
+                            .border(island_hairline)
+                            .border_color(runner_app::ui::work_card::island_border_color(
+                                drawer_focused,
+                            ))
                             .bg(theme::bg())
                             .map(|element| {
                                 #[cfg(test)]
@@ -249,7 +238,6 @@ impl MissionWorkspace {
                                 );
                                 element
                             })
-                            .pb(rems(8. / 16.))
                             .overflow_hidden()
                             .child(drawer);
                         if group_control {
@@ -750,8 +738,8 @@ impl MissionWorkspace {
         }
         let row = header_builder
             .into_div()
-            .rounded_tl(rems(11. / 16.))
-            .rounded_tr(rems(11. / 16.))
+            .rounded_tl(rems(9. / 16.))
+            .rounded_tr(rems(9. / 16.))
             .debug_selector(|| "MISSION_HEADER_ROW".into())
             .map(|element| {
                 #[cfg(test)]
@@ -919,7 +907,11 @@ impl MissionWorkspace {
             .into_any_element()
     }
 
-    fn render_mission_terminal_drawer(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_mission_terminal_drawer(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let active_id = self.layout.drawer.active_shell().map(str::to_owned);
         let strip = self.cached_region(
             "mission-drawer-strip",
@@ -932,7 +924,7 @@ impl MissionWorkspace {
         );
         let body = active_id
             .as_deref()
-            .and_then(|session_id| self.render_mission_drawer_terminal(session_id, cx))
+            .and_then(|session_id| self.render_mission_drawer_terminal(session_id, window, cx))
             .unwrap_or_else(|| {
                 div()
                     .relative()
@@ -1011,6 +1003,7 @@ impl MissionWorkspace {
     fn render_mission_drawer_terminal(
         &mut self,
         session_id: &str,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let entry = self.drawer_session_entry(session_id, cx)?.clone();
@@ -1032,8 +1025,9 @@ impl MissionWorkspace {
         let terminal_style = self.terminal_style(cx);
         let terminal_background =
             crate::terminal::element::to_hsla(terminal_style.palette.background, 1.);
+        let inner_radius = runner_app::ui::work_card::island_inner_corner_radius(window);
         let terminal_surface = if self.presentation.is_remote() {
-            self.remote_terminal_content(&session_id, cx)
+            self.remote_terminal_content(&session_id, window, cx)
         } else if let Some(chat) = self.attached.get(&session_id) {
             let terminal = Arc::clone(&chat.terminal);
             let terminal_interaction = chat.terminal_interaction.clone();
@@ -1056,10 +1050,20 @@ impl MissionWorkspace {
                 .key_context("Terminal")
                 .track_focus(&terminal_focus)
                 .flex()
-                .py_3()
+                .pt(rems(super::panes::TERMINAL_SURFACE_PADDING_TOP / 16.))
+                .pb(rems(super::panes::TERMINAL_SURFACE_PADDING_BOTTOM / 16.))
                 .pl_3()
                 .pr_1()
+                .rounded_b(inner_radius)
                 .bg(terminal_background)
+                .map(|surface| {
+                    #[cfg(test)]
+                    let surface = crate::theme_snapshot::note_bottom_corners(
+                        "MISSION_DRAWER_TERMINAL_SURFACE",
+                        surface,
+                    );
+                    surface
+                })
                 .opacity(match overlay {
                     chat_lifecycle::PaneOverlayState::Starting
                     | chat_lifecycle::PaneOverlayState::Resuming => 0.,
@@ -1131,9 +1135,10 @@ impl MissionWorkspace {
             }
             crate::terminal::find::with_find_bar(surface, &terminal_find)
         } else {
-            div()
+            let fallback = div()
                 .absolute()
                 .inset_0()
+                .rounded_b(inner_radius)
                 .bg(terminal_background)
                 .text_size(theme::text_ui())
                 .text_color(theme::faint())
@@ -1146,8 +1151,13 @@ impl MissionWorkspace {
                             .justify_center()
                             .child(crate::i18n::text("ui.attaching_terminal"))
                     },
-                )
-                .into_any_element()
+                );
+            #[cfg(test)]
+            let fallback = crate::theme_snapshot::note_bottom_corners(
+                "MISSION_DRAWER_TERMINAL_SURFACE",
+                fallback,
+            );
+            fallback.into_any_element()
         };
         let overlay_element = match overlay {
             chat_lifecycle::PaneOverlayState::Resuming => Some(
@@ -1175,7 +1185,7 @@ impl MissionWorkspace {
                 .get(id)
                 .is_some_and(|chat| !chat.terminal.control().desktop())
         }) {
-            crate::terminal::control::measure_panes(
+            crate::terminal::control::measure_panes_with_padding(
                 div().absolute().inset_0().child(terminal_surface),
                 &self
                     .layout
@@ -1185,6 +1195,8 @@ impl MissionWorkspace {
                     .filter_map(|id| self.attached.get(id))
                     .collect::<Vec<_>>(),
                 self.terminal_style(cx),
+                super::panes::TERMINAL_SURFACE_PADDING_TOP,
+                super::panes::TERMINAL_SURFACE_PADDING_BOTTOM,
             )
             .into_any_element()
         } else {
@@ -1211,24 +1223,26 @@ impl MissionWorkspace {
             })
             .flatten();
         let focus_id = session_id.clone();
-        Some(
-            div()
-                .relative()
-                .flex_1()
-                .min_h(px(0.))
-                .overflow_hidden()
-                .bg(terminal_background)
-                .child(terminal_surface)
-                .children(overlay_element)
-                .children(remote_overlay)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| {
-                        this.focus_mission_drawer_terminal(&focus_id, window, cx);
-                    }),
-                )
-                .into_any_element(),
-        )
+        let drawer_body = div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_hidden()
+            .rounded_b(inner_radius)
+            .bg(terminal_background)
+            .child(terminal_surface)
+            .children(overlay_element)
+            .children(remote_overlay)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.focus_mission_drawer_terminal(&focus_id, window, cx);
+                }),
+            );
+        #[cfg(test)]
+        let drawer_body =
+            crate::theme_snapshot::note_bottom_corners("MISSION_DRAWER_TERMINAL_BODY", drawer_body);
+        Some(drawer_body.into_any_element())
     }
 
     fn render_loaded_mission(
@@ -1392,6 +1406,9 @@ impl MissionWorkspace {
             .inset_0()
             .flex()
             .flex_col()
+            .rounded_b(runner_app::ui::work_card::island_inner_corner_radius(
+                window,
+            ))
             .bg(theme::bg())
             .child(self.render_mission_feed(cx))
             .children(can_compose.then(|| self.render_mission_composer(window, cx)))

@@ -193,7 +193,10 @@ impl NativeRoot {
                 (if self.front_page_has_islands() {
                     runner_app::ui::work_card::island_area(self.front_page_sidebar_collapsed())
                 } else {
-                    runner_app::ui::work_card::work_card(self.front_page_sidebar_collapsed())
+                    runner_app::ui::work_card::work_card(
+                        self.front_page_sidebar_collapsed(),
+                        window,
+                    )
                 })
                 .map(|column| {
                     #[cfg(test)]

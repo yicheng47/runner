@@ -96,13 +96,13 @@ impl TerminalPalette {
 }
 
 pub const RUNNER: TerminalPalette = TerminalPalette {
-    background: rgb(0x15, 0x16, 0x1b),
+    background: rgb(0x1c, 0x1d, 0x23),
     foreground: rgb(0xdc, 0xdc, 0xe0),
     cursor: rgb(0x00, 0xff, 0x9c),
-    cursor_accent: rgb(0x15, 0x16, 0x1b),
+    cursor_accent: rgb(0x1c, 0x1d, 0x23),
     selection: rgb(0x3b, 0x3e, 0x49),
     ansi: [
-        rgb(0x15, 0x16, 0x1b),
+        rgb(0x1c, 0x1d, 0x23),
         rgb(0xff, 0x4d, 0x6d),
         rgb(0x00, 0xff, 0x9c),
         rgb(0xff, 0xb0, 0x20),
@@ -111,6 +111,32 @@ pub const RUNNER: TerminalPalette = TerminalPalette {
         rgb(0x39, 0xe5, 0xff),
         rgb(0xdc, 0xdc, 0xe0),
         rgb(0x5a, 0x5c, 0x66),
+        rgb(0xff, 0x7b, 0x8e),
+        rgb(0x5f, 0xff, 0xb8),
+        rgb(0xff, 0xcb, 0x6b),
+        rgb(0x82, 0xaa, 0xff),
+        rgb(0xc7, 0x92, 0xea),
+        rgb(0x89, 0xdd, 0xff),
+        rgb(0xff, 0xff, 0xff),
+    ],
+};
+
+pub const RUNNER_MIDNIGHT: TerminalPalette = TerminalPalette {
+    background: rgb(0x18, 0x1a, 0x22),
+    foreground: rgb(0xe2, 0xe3, 0xe8),
+    cursor: rgb(0x00, 0xff, 0x9c),
+    cursor_accent: rgb(0x18, 0x1a, 0x22),
+    selection: rgb(0x3b, 0x3f, 0x4e),
+    ansi: [
+        rgb(0x18, 0x1a, 0x22),
+        rgb(0xff, 0x4d, 0x6d),
+        rgb(0x00, 0xff, 0x9c),
+        rgb(0xff, 0xb0, 0x20),
+        rgb(0x61, 0xaf, 0xef),
+        rgb(0xc7, 0x92, 0xea),
+        rgb(0x39, 0xe5, 0xff),
+        rgb(0xe2, 0xe3, 0xe8),
+        rgb(0x5d, 0x61, 0x70),
         rgb(0xff, 0x7b, 0x8e),
         rgb(0x5f, 0xff, 0xb8),
         rgb(0xff, 0xcb, 0x6b),
@@ -534,12 +560,21 @@ mod tests {
 
     #[test]
     fn shipped_palettes_have_expected_roles() {
-        assert_eq!(RUNNER.background, rgb(0x15, 0x16, 0x1b));
+        assert_eq!(RUNNER.background, rgb(0x1c, 0x1d, 0x23));
+        assert_eq!(RUNNER.cursor_accent, rgb(0x1c, 0x1d, 0x23));
+        assert_eq!(RUNNER.ansi[0], rgb(0x1c, 0x1d, 0x23));
         assert_eq!(RUNNER.selection, rgb(0x3b, 0x3e, 0x49));
         assert_eq!(RUNNER.cursor, rgb(0x00, 0xff, 0x9c));
         assert_eq!(RUNNER.ansi[4], rgb(0x61, 0xaf, 0xef));
         assert_eq!(RUNNER.ansi[6], rgb(0x39, 0xe5, 0xff));
         assert_eq!(RUNNER.ansi[12], rgb(0x82, 0xaa, 0xff));
+        assert_eq!(RUNNER_MIDNIGHT.background, rgb(0x18, 0x1a, 0x22));
+        assert_eq!(RUNNER_MIDNIGHT.foreground, rgb(0xe2, 0xe3, 0xe8));
+        assert_eq!(RUNNER_MIDNIGHT.cursor_accent, rgb(0x18, 0x1a, 0x22));
+        assert_eq!(RUNNER_MIDNIGHT.selection, rgb(0x3b, 0x3f, 0x4e));
+        assert_eq!(RUNNER_MIDNIGHT.ansi[0], rgb(0x18, 0x1a, 0x22));
+        assert_eq!(RUNNER_MIDNIGHT.ansi[7], rgb(0xe2, 0xe3, 0xe8));
+        assert_eq!(RUNNER_MIDNIGHT.ansi[8], rgb(0x5d, 0x61, 0x70));
         assert_eq!(CATPPUCCIN_MOCHA.ansi[4], rgb(0x89, 0xb4, 0xfa));
         assert_eq!(CATPPUCCIN_LATTE.background, rgb(0xef, 0xf1, 0xf5));
         assert_eq!(ROSE_PINE_MOON.background, rgb(0x23, 0x21, 0x36));
@@ -555,6 +590,7 @@ mod tests {
     fn lightness_follows_the_ground() {
         for dark in [
             RUNNER,
+            RUNNER_MIDNIGHT,
             CATPPUCCIN_MOCHA,
             ROSE_PINE_MOON,
             TOKYO_NIGHT,
@@ -621,7 +657,7 @@ mod tests {
         );
         assert_eq!(
             RUNNER.foreground.dim_toward(RUNNER.background),
-            rgb(0x88, 0x89, 0x8d)
+            rgb(0x8b, 0x8c, 0x91)
         );
 
         for light in [
@@ -642,6 +678,7 @@ mod tests {
 
         for dark in [
             RUNNER,
+            RUNNER_MIDNIGHT,
             CATPPUCCIN_MOCHA,
             ROSE_PINE_MOON,
             TOKYO_NIGHT,

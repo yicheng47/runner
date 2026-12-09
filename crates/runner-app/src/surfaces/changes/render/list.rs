@@ -208,10 +208,10 @@ impl ChangesView {
                     .border_1()
                     .border_color(gpui::transparent_black())
                     .cursor_pointer()
-                    .when(selected, |el| el.bg(theme::sidebar_selected()))
+                    .when(selected, |el| el.bg(theme::surface_selected()))
                     .when(selected && focused, |el| el.border_color(theme::faint()))
                     .when(!selected, |el| {
-                        el.hover(|h| h.bg(theme::with_alpha(theme::sidebar_selected(), 0.6)))
+                        el.hover(|h| h.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
                     })
                     .when_some(tooltip_text, |el, tip| {
                         el.tooltip(move |_, cx| tooltip_view(tip.clone(), cx))
@@ -333,7 +333,7 @@ impl ChangesView {
                 .justify_center()
                 .cursor_pointer()
                 .when(active, |el| el.bg(theme::raised()))
-                .hover(|el| el.bg(theme::with_alpha(theme::sidebar_selected(), 0.6)))
+                .hover(|el| el.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
                 .tooltip(move |_, cx| tooltip_view(crate::i18n::t(tip_key), cx))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| this.set_tree_view(target_tree, cx)))
@@ -462,7 +462,7 @@ impl ChangesView {
                     .when(highlighted && list_focused, |el| {
                         el.border_color(theme::faint())
                     })
-                    .hover(|el| el.bg(theme::with_alpha(theme::sidebar_selected(), 0.6)))
+                    .hover(|el| el.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.focus_place = FocusPlace::Files;
                         this.list_focus.focus(window, cx);
@@ -579,12 +579,12 @@ impl ChangesView {
                     .border_1()
                     .border_color(gpui::transparent_black())
                     .cursor_pointer()
-                    .when(selected, |el| el.bg(theme::sidebar_selected()))
+                    .when(selected, |el| el.bg(theme::surface_selected()))
                     .when(highlighted && list_focused, |el| {
                         el.border_color(theme::faint())
                     })
                     .when(!selected, |el| {
-                        el.hover(|h| h.bg(theme::with_alpha(theme::sidebar_selected(), 0.6)))
+                        el.hover(|h| h.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
                     })
                     .tooltip(move |_, cx| tooltip_view(tooltip_str.clone(), cx))
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {

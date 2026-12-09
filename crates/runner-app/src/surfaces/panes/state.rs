@@ -88,6 +88,7 @@ pub(crate) struct PaneState {
     pub(crate) action_menus: HashMap<String, Entity<PopoverMenu>>,
     pub(crate) split_menus: HashMap<SplitMenuKey, Entity<PopoverMenu>>,
     pub(crate) bounds: HashMap<PaneKey, Size<Pixels>>,
+    pub(crate) hairline: Option<Pixels>,
     /// Tab id → the pane maximized in it; view state only, never persisted.
     pub(crate) maximized: HashMap<String, String>,
     pub(crate) drop_target: Option<(PaneKey, DropSide)>,
@@ -109,6 +110,10 @@ pub(crate) struct PaneState {
 }
 
 impl PaneState {
+    pub(crate) fn island_hairline(&self) -> Pixels {
+        self.hairline.unwrap_or(px(1.))
+    }
+
     pub(crate) fn retain_split_menus_for_tab(&mut self, tab_id: &str, panes: &HashSet<&str>) {
         self.split_menus
             .retain(|key, _| key.tab_id == tab_id && panes.contains(key.pane_id.as_str()));
@@ -590,7 +595,8 @@ mod tests {
         let mut layout = PaneLayout::single(Some("chat-a"), &[]);
         layout.id = "tab-1".into();
         let incoming = layout.split("p1", SplitOrientation::Row).unwrap();
-        let kind = super::split_transition_from_layout(&layout, &incoming, None, 1.).unwrap();
+        let kind =
+            super::split_transition_from_layout(&layout, &incoming, None, 1., px(1.)).unwrap();
         let t0 = Instant::now();
 
         // reduce_motion skips starting a transition.
@@ -650,6 +656,7 @@ mod tests {
                 icon: ChatIcon::generic("terminal.svg"),
                 live: true,
                 label: "Chat".into(),
+                shell_bg: gpui::hsla(0., 0., 0., 1.),
                 body_bg: gpui::hsla(0., 0., 0., 1.),
                 target_size: None,
             },

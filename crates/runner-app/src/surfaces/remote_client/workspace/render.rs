@@ -97,6 +97,7 @@ impl RemoteClient {
         &self,
         id: &str,
         allow_resize: bool,
+        window: &Window,
         cx: &mut Context<NativeRoot>,
     ) -> AnyElement {
         let remote = self.workspace.as_ref().unwrap();
@@ -283,7 +284,7 @@ impl RemoteClient {
                         find: None,
                         file_links: Some(crate::file_links::FileLinkRoute::remote()),
                     }
-                    .render()
+                    .render(window)
                     .id(SharedString::from(format!("remote-terminal-{id}")))
                     .when(cfg!(test), |el| {
                         el.debug_selector(|| "REMOTE_TERMINAL_SURFACE".into())

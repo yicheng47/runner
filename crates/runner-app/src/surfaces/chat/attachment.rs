@@ -216,8 +216,11 @@ impl NativeRoot {
         let island_area_height = f32::from(bounds.height)
             - (platform_ui::ISLAND_AREA_TOP + runner_app::ui::work_card::ISLAND_MARGIN)
                 * settings.app_zoom;
+        let border = 2. * f32::from(runner_app::ui::work_card::island_hairline(window));
         let pane_height = island_area_height.max(160.) * height_fraction
-            - (PANE_HEADER_HEIGHT + 8.) * settings.app_zoom;
+            - (PANE_HEADER_HEIGHT + crate::surfaces::panes::TERMINAL_SURFACE_PADDING_Y)
+                * settings.app_zoom
+            - border;
         let font_size = self.settings(cx).terminal_font_size as f32 * self.settings(cx).app_zoom;
         let cell_width = font_size * 0.6;
         let line_height = font_size * self.settings(cx).terminal_line_height;
@@ -258,8 +261,13 @@ impl NativeRoot {
             0.
         };
         let width = (f32::from(bounds.width) - sidebar_width - chat_panel_width).max(200.);
-        let height =
-            (layout.drawer_height() - (32. + 5. + 24.)).max(80.) * self.settings(cx).app_zoom;
+        let border = 2. * f32::from(runner_app::ui::work_card::island_hairline(window));
+        let height = ((layout.drawer_height()
+            - (crate::surfaces::panes::TERMINAL_DRAWER_HEADER_HEIGHT
+                + crate::surfaces::panes::TERMINAL_SURFACE_PADDING_Y))
+            * self.settings(cx).app_zoom
+            - border)
+            .max(80. * self.settings(cx).app_zoom);
         let font_size = self.settings(cx).terminal_font_size as f32 * self.settings(cx).app_zoom;
         let cell_width = font_size * 0.6;
         let line_height = font_size * self.settings(cx).terminal_line_height;

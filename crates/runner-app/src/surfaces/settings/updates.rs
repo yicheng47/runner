@@ -344,7 +344,7 @@ impl UpdatesPane {
                         .h(rems(4. / 16.))
                         .rounded(rems(2. / 16.))
                         .overflow_hidden()
-                        .bg(theme::sidebar_selected())
+                        .bg(theme::surface_selected())
                         .child(
                             div()
                                 .debug_selector(|| "UPDATE_HERO_PROGRESS".into())

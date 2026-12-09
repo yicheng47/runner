@@ -240,8 +240,9 @@ pub(crate) fn split_settled_sizes(
     orientation: SplitOrientation,
     target_sizes: [f32; 2],
     zoom: f32,
+    hairline: Pixels,
 ) -> (Size<Pixels>, Size<Pixels>) {
-    let border = 2.;
+    let border = f32::from(hairline) * 2.;
     let gap = runner_app::ui::work_card::ISLAND_GAP * zoom;
     let total = target_sizes[0] + target_sizes[1];
     let share_a = normalized_share(target_sizes[0], total) / 100.;
@@ -262,6 +263,7 @@ pub(crate) fn split_settled_sizes(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn project_split_pane_bounds(
     bounds: &mut HashMap<PaneKey, Size<Pixels>>,
     tab_id: &str,
@@ -270,12 +272,13 @@ pub(crate) fn project_split_pane_bounds(
     orientation: SplitOrientation,
     target_sizes: [f32; 2],
     zoom: f32,
+    hairline: Pixels,
 ) {
     let source_key = PaneKey::new(tab_id, source_pane_id);
     let Some(&source) = bounds.get(&source_key) else {
         return;
     };
-    let (size_a, size_b) = split_settled_sizes(source, orientation, target_sizes, zoom);
+    let (size_a, size_b) = split_settled_sizes(source, orientation, target_sizes, zoom, hairline);
     bounds.insert(source_key, size_a);
     bounds.insert(PaneKey::new(tab_id, incoming_pane_id), size_b);
 }
@@ -285,12 +288,13 @@ pub(crate) fn restore_maximized_pane_bounds(
     layout: &PaneLayout,
     maximized_pane_id: &str,
     zoom: f32,
+    hairline: Pixels,
 ) {
     let Some(&filled) = bounds.get(&PaneKey::new(&layout.id, maximized_pane_id)) else {
         return;
     };
     for leaf in layout.root.leaves() {
-        let restored = restored_pane_size(filled, layout, &leaf.id, zoom);
+        let restored = restored_pane_size(filled, layout, &leaf.id, zoom, hairline);
         bounds.insert(PaneKey::new(&layout.id, &leaf.id), restored);
     }
 }
@@ -301,6 +305,7 @@ fn subtree_outer_extent(
     axis: SplitOrientation,
     bounds: &HashMap<PaneKey, Size<Pixels>>,
     gap: f32,
+    border: f32,
 ) -> Option<f32> {
     match node {
         PaneNode::Leaf(leaf) => {
@@ -309,12 +314,12 @@ fn subtree_outer_extent(
                 match axis {
                     SplitOrientation::Row => f32::from(inner.width),
                     SplitOrientation::Column => f32::from(inner.height),
-                } + 2.,
+                } + border,
             )
         }
         PaneNode::Split(split) => {
-            let a = subtree_outer_extent(&split.a, tab_id, axis, bounds, gap);
-            let b = subtree_outer_extent(&split.b, tab_id, axis, bounds, gap);
+            let a = subtree_outer_extent(&split.a, tab_id, axis, bounds, gap, border);
+            let b = subtree_outer_extent(&split.b, tab_id, axis, bounds, gap, border);
             if split.orientation == axis {
                 Some(a? + b? + gap)
             } else {
@@ -331,12 +336,13 @@ fn assign_subtree_axis_outer(
     outer_extent: f32,
     bounds: &mut HashMap<PaneKey, Size<Pixels>>,
     gap: f32,
+    border: f32,
 ) {
     match node {
         PaneNode::Leaf(leaf) => {
             let key = PaneKey::new(tab_id, &leaf.id);
             if let Some(existing) = bounds.get_mut(&key) {
-                let inner = px((outer_extent - 2.).max(0.));
+                let inner = px((outer_extent - border).max(0.));
                 match axis {
                     SplitOrientation::Row => existing.width = inner,
                     SplitOrientation::Column => existing.height = inner,
@@ -349,11 +355,43 @@ fn assign_subtree_axis_outer(
                 let share_a = normalized_share(split.sizes[0], total) / 100.;
                 let share_b = normalized_share(split.sizes[1], total) / 100.;
                 let available = (outer_extent - gap).max(0.);
-                assign_subtree_axis_outer(&split.a, tab_id, axis, available * share_a, bounds, gap);
-                assign_subtree_axis_outer(&split.b, tab_id, axis, available * share_b, bounds, gap);
+                assign_subtree_axis_outer(
+                    &split.a,
+                    tab_id,
+                    axis,
+                    available * share_a,
+                    bounds,
+                    gap,
+                    border,
+                );
+                assign_subtree_axis_outer(
+                    &split.b,
+                    tab_id,
+                    axis,
+                    available * share_b,
+                    bounds,
+                    gap,
+                    border,
+                );
             } else {
-                assign_subtree_axis_outer(&split.a, tab_id, axis, outer_extent, bounds, gap);
-                assign_subtree_axis_outer(&split.b, tab_id, axis, outer_extent, bounds, gap);
+                assign_subtree_axis_outer(
+                    &split.a,
+                    tab_id,
+                    axis,
+                    outer_extent,
+                    bounds,
+                    gap,
+                    border,
+                );
+                assign_subtree_axis_outer(
+                    &split.b,
+                    tab_id,
+                    axis,
+                    outer_extent,
+                    bounds,
+                    gap,
+                    border,
+                );
             }
         }
     }
@@ -385,12 +423,14 @@ pub(crate) fn project_close_pane_bounds(
     before_layout: &PaneLayout,
     closing_pane_id: &str,
     zoom: f32,
+    hairline: Pixels,
 ) {
     let Some((parent, surviving, side)) =
         find_parent_split_node(&before_layout.root, closing_pane_id)
     else {
         return;
     };
+    let border = f32::from(hairline) * 2.;
     let gap = runner_app::ui::work_card::ISLAND_GAP * zoom;
     let closing_outer = bounds
         .remove(&PaneKey::new(&before_layout.id, closing_pane_id))
@@ -399,7 +439,7 @@ pub(crate) fn project_close_pane_bounds(
                 SplitOrientation::Row => f32::from(inner.width),
                 SplitOrientation::Column => f32::from(inner.height),
             };
-            extent + 2.
+            extent + border
         });
     let surviving_outer = subtree_outer_extent(
         surviving,
@@ -407,6 +447,7 @@ pub(crate) fn project_close_pane_bounds(
         parent.orientation,
         bounds,
         gap,
+        border,
     );
     let surviving_share = (100. - close_initial_share(parent.sizes, side)) / 100.;
     let parent_outer = match (closing_outer, surviving_outer) {
@@ -422,6 +463,7 @@ pub(crate) fn project_close_pane_bounds(
             parent_outer,
             bounds,
             gap,
+            border,
         );
     }
 }
@@ -473,6 +515,7 @@ pub(crate) struct ClosingPaneGhost {
     pub(crate) icon: ChatIcon,
     pub(crate) live: bool,
     pub(crate) label: String,
+    pub(crate) shell_bg: Hsla,
     pub(crate) body_bg: Hsla,
     pub(crate) target_size: Option<Size<Pixels>>,
 }
@@ -579,10 +622,12 @@ pub(crate) fn split_transition_from_layout(
     incoming_pane_id: &str,
     source_bounds: Option<Size<Pixels>>,
     zoom: f32,
+    hairline: Pixels,
 ) -> Option<PaneTransitionKind> {
     let parent = find_leaf_parent(&layout.root, incoming_pane_id)?;
     let incoming_target_size = source_bounds.map(|bounds| {
-        let (size_a, size_b) = split_settled_sizes(bounds, parent.orientation, parent.sizes, zoom);
+        let (size_a, size_b) =
+            split_settled_sizes(bounds, parent.orientation, parent.sizes, zoom, hairline);
         match parent.side {
             SplitChildSide::First => size_a,
             SplitChildSide::Second => size_b,
@@ -626,6 +671,7 @@ mod tests {
             icon: ChatIcon::generic("terminal.svg"),
             live: true,
             label: "Shell".into(),
+            shell_bg: gpui::hsla(0., 0., 0.1, 1.),
             body_bg: gpui::hsla(0., 0., 0.1, 1.),
             target_size: Some(size(px(400.), px(600.))),
         }
@@ -683,43 +729,58 @@ mod tests {
 
     #[test]
     fn split_transition_computes_two_axis_settled_size_across_orientations_and_zoom() {
-        let bounds = size(px(958.), px(698.));
+        for (hairline, border) in [(px(1.), 2.), (px(0.5), 1.)] {
+            let bounds = size(px(960. - border), px(700. - border));
 
-        let mut row_layout = PaneLayout::single(Some("a"), &[]);
-        row_layout.id = "tab-1".into();
-        let row_incoming = row_layout.split("p1", SplitOrientation::Row).unwrap();
-        let row_kind =
-            split_transition_from_layout(&row_layout, &row_incoming, Some(bounds), 1.).unwrap();
-        assert!(matches!(
-            row_kind,
-            PaneTransitionKind::Split {
-                incoming_target_size: Some(target),
-                ..
-            } if target == size(px((960. - ISLAND_GAP) / 2. - 2.), px(698.))
-        ));
+            let mut row_layout = PaneLayout::single(Some("a"), &[]);
+            row_layout.id = "tab-1".into();
+            let row_incoming = row_layout.split("p1", SplitOrientation::Row).unwrap();
+            let row_kind = split_transition_from_layout(
+                &row_layout,
+                &row_incoming,
+                Some(bounds),
+                1.,
+                hairline,
+            )
+            .unwrap();
+            assert!(matches!(
+                row_kind,
+                PaneTransitionKind::Split {
+                    incoming_target_size: Some(target),
+                    ..
+                } if target == size(px((960. - ISLAND_GAP) / 2. - border), px(700. - border))
+            ));
 
-        let mut col_layout = PaneLayout::single(Some("a"), &[]);
-        col_layout.id = "tab-1".into();
-        let col_incoming = col_layout.split("p1", SplitOrientation::Column).unwrap();
-        let col_kind =
-            split_transition_from_layout(&col_layout, &col_incoming, Some(bounds), 1.5).unwrap();
-        assert!(matches!(
-            col_kind,
-            PaneTransitionKind::Split {
-                incoming_target_size: Some(target),
-                ..
-            } if target == size(px(958.), px((700. - ISLAND_GAP * 1.5) / 2. - 2.))
-        ));
+            let mut col_layout = PaneLayout::single(Some("a"), &[]);
+            col_layout.id = "tab-1".into();
+            let col_incoming = col_layout.split("p1", SplitOrientation::Column).unwrap();
+            let col_kind = split_transition_from_layout(
+                &col_layout,
+                &col_incoming,
+                Some(bounds),
+                1.5,
+                hairline,
+            )
+            .unwrap();
+            assert!(matches!(
+                col_kind,
+                PaneTransitionKind::Split {
+                    incoming_target_size: Some(target),
+                    ..
+                } if target == size(px(960. - border), px((700. - ISLAND_GAP * 1.5) / 2. - border))
+            ));
 
-        let unmeasured =
-            split_transition_from_layout(&row_layout, &row_incoming, None, 1.).unwrap();
-        assert!(matches!(
-            unmeasured,
-            PaneTransitionKind::Split {
-                incoming_target_size: None,
-                ..
-            }
-        ));
+            let unmeasured =
+                split_transition_from_layout(&row_layout, &row_incoming, None, 1., hairline)
+                    .unwrap();
+            assert!(matches!(
+                unmeasured,
+                PaneTransitionKind::Split {
+                    incoming_target_size: None,
+                    ..
+                }
+            ));
+        }
     }
 
     #[test]
@@ -772,7 +833,7 @@ mod tests {
         let mut layout = PaneLayout::single(Some("a"), &[]);
         layout.id = "tab-1".into();
         let incoming = layout.split("p1", SplitOrientation::Row).unwrap();
-        let kind = split_transition_from_layout(&layout, &incoming, None, 1.).unwrap();
+        let kind = split_transition_from_layout(&layout, &incoming, None, 1., px(1.)).unwrap();
         let t0 = Instant::now();
         let transition = PaneTransition {
             tab_id: "tab-1".into(),
@@ -871,49 +932,58 @@ mod tests {
 
     #[test]
     fn projected_split_and_close_bounds_stay_exact_across_nested_and_custom_ratios() {
-        let mut bounds = HashMap::new();
-        let mut layout = PaneLayout::single(Some("a"), &[]);
-        layout.id = "tab-1".into();
-        bounds.insert(PaneKey::new("tab-1", "p1"), size(px(800.), px(800.)));
+        for (hairline, border) in [(px(1.), 2.), (px(0.5), 1.)] {
+            let mut bounds = HashMap::new();
+            let mut layout = PaneLayout::single(Some("a"), &[]);
+            layout.id = "tab-1".into();
+            bounds.insert(PaneKey::new("tab-1", "p1"), size(px(800.), px(800.)));
 
-        let p2 = layout.split("p1", SplitOrientation::Row).unwrap();
-        project_split_pane_bounds(
-            &mut bounds,
-            "tab-1",
-            "p1",
-            &p2,
-            SplitOrientation::Row,
-            [50., 50.],
-            1.,
-        );
-        let expected_half = px((800. + 2. - ISLAND_GAP) * 0.5 - 2.);
-        assert_eq!(
-            bounds[&PaneKey::new("tab-1", "p1")],
-            size(expected_half, px(800.))
-        );
-        assert_eq!(
-            bounds[&PaneKey::new("tab-1", &p2)],
-            size(expected_half, px(800.))
-        );
+            let p2 = layout.split("p1", SplitOrientation::Row).unwrap();
+            project_split_pane_bounds(
+                &mut bounds,
+                "tab-1",
+                "p1",
+                &p2,
+                SplitOrientation::Row,
+                [50., 50.],
+                1.,
+                hairline,
+            );
+            let expected_half = px((800. + border - ISLAND_GAP) * 0.5 - border);
+            assert_eq!(
+                bounds[&PaneKey::new("tab-1", "p1")],
+                size(expected_half, px(800.))
+            );
+            assert_eq!(
+                bounds[&PaneKey::new("tab-1", &p2)],
+                size(expected_half, px(800.))
+            );
 
-        // Custom 30/70 nested split then close restores exact outer extent.
-        let split_id = find_leaf_parent(&layout.root, &p2).unwrap().split_id;
-        assert!(layout.set_split_sizes(&split_id, [30., 70.]));
-        let mut custom_bounds = HashMap::new();
-        custom_bounds.insert(PaneKey::new("tab-1", "p1"), size(px(298.), px(800.)));
-        let p3 = layout.split(&p2, SplitOrientation::Row).unwrap();
-        custom_bounds.insert(PaneKey::new("tab-1", &p2), size(px(346.), px(800.)));
-        custom_bounds.insert(PaneKey::new("tab-1", &p3), size(px(346.), px(800.)));
-        project_close_pane_bounds(&mut custom_bounds, &layout, "p1", 1.);
-        assert!(!custom_bounds.contains_key(&PaneKey::new("tab-1", "p1")));
-        let expected_expanded = px(
-            ((298. + 2. + 346. + 2. + 346. + 2. + ISLAND_GAP + ISLAND_GAP) - ISLAND_GAP) * 0.5 - 2.,
-        );
-        assert!(
-            (custom_bounds[&PaneKey::new("tab-1", &p2)].width - expected_expanded).abs() < px(0.01)
-        );
-        assert!(
-            (custom_bounds[&PaneKey::new("tab-1", &p3)].width - expected_expanded).abs() < px(0.01)
-        );
+            // Custom 30/70 nested split then close restores exact outer extent.
+            let split_id = find_leaf_parent(&layout.root, &p2).unwrap().split_id;
+            assert!(layout.set_split_sizes(&split_id, [30., 70.]));
+            let mut custom_bounds = HashMap::new();
+            custom_bounds.insert(PaneKey::new("tab-1", "p1"), size(px(298.), px(800.)));
+            let p3 = layout.split(&p2, SplitOrientation::Row).unwrap();
+            custom_bounds.insert(PaneKey::new("tab-1", &p2), size(px(346.), px(800.)));
+            custom_bounds.insert(PaneKey::new("tab-1", &p3), size(px(346.), px(800.)));
+            project_close_pane_bounds(&mut custom_bounds, &layout, "p1", 1., hairline);
+            assert!(!custom_bounds.contains_key(&PaneKey::new("tab-1", "p1")));
+            let expected_expanded =
+                px(
+                    ((298. + border + 346. + border + 346. + border + ISLAND_GAP + ISLAND_GAP)
+                        - ISLAND_GAP)
+                        * 0.5
+                        - border,
+                );
+            assert!(
+                (custom_bounds[&PaneKey::new("tab-1", &p2)].width - expected_expanded).abs()
+                    < px(0.01)
+            );
+            assert!(
+                (custom_bounds[&PaneKey::new("tab-1", &p3)].width - expected_expanded).abs()
+                    < px(0.01)
+            );
+        }
     }
 }

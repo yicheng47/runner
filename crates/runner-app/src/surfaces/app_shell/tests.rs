@@ -180,19 +180,17 @@ fn work_card_insets_every_route_and_contains_chat_and_mission_columns() {
                 child.left() >= card.left() && child.right() <= card.right(),
                 "{path}: {selector} {child:?} in {card:?}"
             );
+            let hairline =
+                visual.update(|window, _| runner_app::ui::work_card::island_hairline(window));
             let inset = if path.starts_with("/chats/") || *selector == "MISSION_RAIL" {
-                0.
+                px(0.)
             } else {
-                1.
+                hairline
             };
-            assert_eq!(child.top(), card.top() + px(inset), "{path}: {selector}");
+            assert_eq!(child.top(), card.top() + inset, "{path}: {selector}");
             assert!(child.bottom() <= card.bottom(), "{path}: {selector}");
             if matches!(*selector, "CHAT_SIDE_PANEL" | "MISSION_RAIL") {
-                assert_eq!(
-                    child.bottom(),
-                    card.bottom() - px(inset),
-                    "{path}: {selector}"
-                );
+                assert_eq!(child.bottom(), card.bottom() - inset, "{path}: {selector}");
             }
         }
         if path != "/settings" {
@@ -316,21 +314,19 @@ fn window_navigation_stays_fixed_when_sidebar_animates() {
             };
             if let Some(selector) = header_selector {
                 let header = visual.debug_bounds(selector).unwrap();
+                let header_height = if path.starts_with("/chats/") {
+                    crate::surfaces::root::PANE_HEADER_HEIGHT
+                } else {
+                    runner_app::ui::WORKSPACE_HEADER_HEIGHT
+                };
+                let hairline =
+                    visual.update(|window, _| runner_app::ui::work_card::island_hairline(window));
+                let expected_center =
+                    px((crate::platform_ui::ISLAND_AREA_TOP + header_height / 2.) * zoom)
+                        + hairline;
                 assert!(
-                    (header.center().y - original[0].center().y
-                        + px(if path.starts_with("/chats/") {
-                            2. * zoom
-                        } else {
-                            0.
-                        })
-                        - px(if cfg!(any(windows, target_os = "linux")) {
-                            38. * zoom
-                        } else {
-                            0.
-                        }))
-                    .abs()
-                        <= px(1.),
-                    "{path} at {zoom}: {header:?} vs {:?}",
+                    (header.center().y - expected_center).abs() <= px(0.5),
+                    "{path} at {zoom}: {header:?} vs expected center {expected_center:?} (nav {:?})",
                     original[0]
                 );
             }
@@ -865,8 +861,10 @@ fn capped_banner_stays_in_each_windows_main_content() {
     assert!(chat_visual.debug_bounds("GLOBAL_TOAST").is_none());
     let content = other_visual.debug_bounds("APP_CONTENT_COLUMN").unwrap();
     let other_banner = other_visual.debug_bounds("DAEMON_CRASH_BANNER").unwrap();
-    assert_eq!(other_banner.left(), content.left() + px(1.) + px(8.));
-    assert_eq!(other_banner.right(), content.right() - px(1.) - px(8.));
+    let hairline =
+        other_visual.update(|window, _| runner_app::ui::work_card::island_hairline(window));
+    assert_eq!(other_banner.left(), content.left() + hairline + px(8.));
+    assert_eq!(other_banner.right(), content.right() - hairline - px(8.));
     for route in [
         AppRoute::Mission("test-mission".into()),
         AppRoute::Settings,
@@ -887,8 +885,8 @@ fn capped_banner_stays_in_each_windows_main_content() {
             assert_eq!(banner.left(), center.left() + px(8.));
             assert_eq!(banner.right(), center.right() - px(8.));
         } else {
-            assert_eq!(banner.left(), content.left() + px(1.) + px(8.));
-            assert_eq!(banner.right(), content.right() - px(1.) - px(8.));
+            assert_eq!(banner.left(), content.left() + hairline + px(8.));
+            assert_eq!(banner.right(), content.right() - hairline - px(8.));
             if route == AppRoute::Settings {
                 let track = other_visual
                     .debug_bounds("SETTINGS_CONTENT_SCROLLBAR_TRACK")
@@ -2470,11 +2468,13 @@ fn estimated_terminal_rows_fill_the_island_area_to_its_margins() {
         scale_factor,
     );
     let line_height = f32::from(cell_h_dp) / scale_factor;
+    let hairline = visual.update(|window, _| runner_app::ui::work_card::island_hairline(window));
     let rows = 30.;
     let height = crate::platform_ui::ISLAND_AREA_TOP
         + runner_app::ui::work_card::ISLAND_MARGIN
         + crate::surfaces::root::PANE_HEADER_HEIGHT
-        + 8.
+        + crate::surfaces::panes::TERMINAL_SURFACE_PADDING_Y
+        + 2. * f32::from(hairline)
         + rows * line_height;
     for (window_height, expected) in [(height, 30), (height - 1., 29)] {
         visual.simulate_resize(size(px(1200.), px(window_height)));

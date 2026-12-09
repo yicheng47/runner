@@ -294,7 +294,7 @@ pub(crate) fn render_worktree_remove_options(
                         .border_color(theme::border())
                         .bg(theme::raised())
                         .cursor_pointer()
-                        .hover(|el| el.bg(theme::sidebar_selected()))
+                        .hover(|el| el.bg(theme::surface_selected()))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(move |_, _, cx| {
                             root.update(cx, |this, cx| {

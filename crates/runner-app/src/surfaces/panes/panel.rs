@@ -723,7 +723,7 @@ pub(super) fn render_s2_chat_info_card(
                     .justify_between()
                     .gap_2()
                     .cursor_pointer()
-                    .hover(|el| el.bg(theme::sidebar_selected()))
+                    .hover(|el| el.bg(theme::surface_selected()))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
@@ -824,17 +824,17 @@ pub(super) fn render_s2_chat_info_card(
 }
 
 pub(super) fn account_chip(name: String) -> Div {
-    div()
+    let chip = div()
         .debug_selector(|| "CHAT_ACCOUNT_CHIP".into())
         .flex_none()
         .max_w(rems(160. / 16.))
         .truncate()
-        .px_2()
-        .rounded_sm()
-        .bg(theme::raised())
         .text_size(theme::text_meta())
-        .text_color(theme::muted())
-        .child(name)
+        .text_color(theme::faint())
+        .child(format!("· {name}"));
+    #[cfg(test)]
+    let chip = crate::theme_snapshot::note_fill("CHAT_ACCOUNT_CHIP", chip);
+    chip
 }
 
 pub(super) fn side_panel_key(label: &'static str) -> AnyElement {

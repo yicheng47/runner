@@ -870,7 +870,7 @@ fn hidden_terminal_answers_each_query_once() {
     for (palette, background) in [
         (
             runner_terminal::palette::RUNNER,
-            b"\x1b]11;rgb:1515/1616/1b1b\x1b\\".as_slice(),
+            b"\x1b]11;rgb:1c1c/1d1d/2323\x1b\\".as_slice(),
         ),
         (
             runner_terminal::palette::ROSE_PINE_DAWN,

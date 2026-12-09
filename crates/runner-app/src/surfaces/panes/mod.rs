@@ -52,7 +52,9 @@ use crate::surfaces::side_panel::{self, PanelContext, PanelSubject, PanelSurface
 
 const CHAT_PANEL_TRANSITION_MS: u64 = 200;
 
-pub(crate) const UNFOCUSED_PANE_OPACITY: f32 = 0.7;
+pub(crate) const UNFOCUSED_PANE_OPACITY: f32 = 0.85;
+
+pub(crate) const UNFOCUSED_HEADER_ACTIONS_OPACITY: f32 = 0.42;
 
 /// The smallest pane a split may leave behind, at 1× zoom.
 pub(crate) const MIN_SPLIT_PANE_WIDTH: f32 = 240.;
@@ -263,6 +265,22 @@ fn pane_body_opacity(grouped: bool, focused: bool) -> f32 {
     }
 }
 
+/// Session panes paint their island ground with the terminal background when the
+/// terminal palette shares the app theme's light/dark polarity, eliminating the
+/// cool/warm header seam in Runner Light while falling back to `theme::bg()` on
+/// cross-polarity pairings so header controls stay legible.
+pub(crate) fn pane_island_background(
+    is_session_pane: bool,
+    palette: &runner_terminal::palette::TerminalPalette,
+    variant: theme::ThemeVariant,
+) -> gpui::Hsla {
+    if is_session_pane && palette.is_light() == variant.is_light() {
+        crate::terminal::element::to_hsla(palette.background, 1.)
+    } else {
+        gpui::rgb(theme::colors_for(variant).bg).into()
+    }
+}
+
 fn pane_identity_icon(identity: Option<&ChatIdentity>) -> ChatIcon {
     identity.map_or_else(|| ChatIcon::generic("plus.svg"), ChatIdentity::icon)
 }
@@ -451,12 +469,13 @@ fn pane_menu_items(
 /// A maximized pane's measured size once its split is restored, from the
 /// size measured while it fills the tab. Like the pane tree, each split first
 /// gives its resize strip a fixed width and shares the rest by its sizes. The
-/// measurement excludes the island's 1 px border, which every pane keeps.
+/// measurement excludes the island's hairline border, which every pane keeps.
 fn restored_pane_size(
     filled: Size<Pixels>,
     layout: &PaneLayout,
     pane_id: &str,
     zoom: f32,
+    hairline: Pixels,
 ) -> Size<Pixels> {
     fn descend(
         node: &PaneNode,
@@ -483,7 +502,7 @@ fn restored_pane_size(
             }
         }
     }
-    let border = px(2.);
+    let border = hairline * 2.;
     let outer = Size {
         width: filled.width + border,
         height: filled.height + border,

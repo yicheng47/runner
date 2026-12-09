@@ -384,32 +384,15 @@ impl NativeRoot {
                         this.open_new_tab_modal(&NewTab, window, cx);
                     }
                 }))
-                .child(
-                    div()
-                        .relative()
+                .child({
+                    let icon = svg()
+                        .path("square-plus.svg")
                         .size(px(14. * zoom))
-                        .child(
-                            svg()
-                                .path("new-tab-box.svg")
-                                .size(px(14. * zoom))
-                                .text_color(if selected {
-                                    theme::text()
-                                } else {
-                                    theme::muted()
-                                })
-                                .group_hover("sidebar-new-tab", |icon| {
-                                    icon.text_color(theme::text())
-                                }),
-                        )
-                        .child(
-                            svg()
-                                .path("new-tab-plus.svg")
-                                .absolute()
-                                .inset_0()
-                                .size(px(14. * zoom))
-                                .text_color(theme::accent()),
-                        ),
-                );
+                        .text_color(theme::accent());
+                    #[cfg(test)]
+                    let icon = crate::theme_snapshot::note_text("SIDEBAR_NEW_TAB_ICON", icon);
+                    icon
+                });
             Tooltip::new("sidebar-new-tab-tooltip", new_tab_tooltip, button)
         });
         div()
