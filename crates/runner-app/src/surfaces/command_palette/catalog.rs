@@ -490,7 +490,6 @@ pub(crate) fn build_visible_palette(
 pub(crate) fn theme_variant_label(variant: ThemeVariant) -> &'static str {
     match variant {
         ThemeVariant::Carbon => DarkTheme::Runner.label(),
-        ThemeVariant::RunnerMidnight => DarkTheme::RunnerMidnight.label(),
         ThemeVariant::CatppuccinMocha => DarkTheme::CatppuccinMocha.label(),
         ThemeVariant::RosePineMoon => DarkTheme::RosePineMoon.label(),
         ThemeVariant::TokyoNight => DarkTheme::TokyoNight.label(),
@@ -1091,12 +1090,15 @@ pub(crate) fn root_command_items(ctx: &RootCatalogContext<'_>) -> Vec<PaletteIte
         let current_theme = theme_variant_label(ctx.active_variant);
         let context = crate::i18n::tf(
             "palette.context.themes_count",
-            &[("theme", current_theme.to_owned())],
+            &[
+                ("theme", current_theme.to_owned()),
+                ("count", ThemeVariant::ALL.len().to_string()),
+            ],
         );
         let (label, search_text) = bilingual_search(
             "palette.command.switch_theme",
             Some(&context),
-            "color palette dark light appearance 13 themes",
+            "color palette dark light appearance themes",
         );
         items.push(PaletteItem {
             group: PaletteGroup::Commands,

@@ -654,11 +654,11 @@ fn runner_skill_row_only_reports_exception_states() {
 }
 
 #[test]
-fn theme_galleries_list_six_light_and_seven_dark_themes_with_unique_keys_and_matching_lightness() {
+fn theme_galleries_list_six_light_and_six_dark_themes_with_unique_keys_and_matching_lightness() {
     use crate::theme::{DarkTheme, LightTheme};
 
     assert_eq!(LightTheme::ALL.len(), 6);
-    assert_eq!(DarkTheme::ALL.len(), 7);
+    assert_eq!(DarkTheme::ALL.len(), 6);
 
     let light_keys: Vec<_> = LightTheme::ALL.into_iter().map(LightTheme::key).collect();
     assert_eq!(
@@ -677,7 +677,6 @@ fn theme_galleries_list_six_light_and_seven_dark_themes_with_unique_keys_and_mat
         dark_keys,
         [
             "carbon",
-            "runner-midnight",
             "catppuccin-mocha",
             "rose-pine-moon",
             "tokyo-night",
@@ -696,7 +695,6 @@ fn theme_galleries_list_six_light_and_seven_dark_themes_with_unique_keys_and_mat
         assert!(!dark.variant().terminal_palette().is_light());
     }
     assert_eq!(DarkTheme::Runner.label(), "Runner");
-    assert_eq!(DarkTheme::RunnerMidnight.label(), "Runner Midnight");
     assert_eq!(LightTheme::parse("codex"), None);
     assert_eq!(DarkTheme::parse("runner-dark"), None);
 }
@@ -1556,8 +1554,6 @@ fn appearance_theme_galleries_update_app_and_terminal_together_and_fit_six_cards
     }
 
     // Both galleries stay on a single horizontal row with equal 144 px cards.
-    // At 1440×900, the 6-card Light gallery fits with zero overflow (no fades or step buttons),
-    // while the 7-card Dark gallery overflows horizontally and reveals Solarized Dark via `>`.
     for (strip_sel, mode_tag, keys) in [
         (
             "SETTINGS_LIGHT_THEME_STRIP",
@@ -1619,33 +1615,38 @@ fn appearance_theme_galleries_update_app_and_terminal_together_and_fit_six_cards
         }
     }
 
-    // Light gallery fits all 6 cards cleanly with zero overflow.
-    let light_strip = window.debug_bounds("SETTINGS_LIGHT_THEME_STRIP").unwrap();
-    let solarized_light = window
-        .debug_bounds("APPEARANCE_LIGHT_THEME_solarized-light")
-        .unwrap();
-    assert!(
-        solarized_light.right() <= light_strip.right(),
-        "6th light card overflowed desktop strip: {solarized_light:?} vs {light_strip:?}"
-    );
-    assert!(window
-        .debug_bounds("SETTINGS_LIGHT_THEME_STEP_PREV")
-        .is_none());
-    assert!(window
-        .debug_bounds("SETTINGS_LIGHT_THEME_STEP_NEXT")
-        .is_none());
-    assert!(window
-        .debug_bounds("SETTINGS_LIGHT_THEME_FADE_LEFT")
-        .is_none());
-    assert!(window
-        .debug_bounds("SETTINGS_LIGHT_THEME_FADE_RIGHT")
-        .is_none());
+    // At desktop width both six-card galleries fit cleanly with zero overflow.
+    for (mode_tag, last) in [("LIGHT", "solarized-light"), ("DARK", "solarized-dark")] {
+        let strip = window
+            .debug_bounds(static_selector(format!("SETTINGS_{mode_tag}_THEME_STRIP")))
+            .unwrap();
+        let last_card = window
+            .debug_bounds(static_selector(format!(
+                "APPEARANCE_{mode_tag}_THEME_{last}"
+            )))
+            .unwrap();
+        assert!(
+            last_card.right() <= strip.right(),
+            "{mode_tag}: 6th card overflowed desktop strip: {last_card:?} vs {strip:?}"
+        );
+        for part in ["STEP_PREV", "STEP_NEXT", "FADE_LEFT", "FADE_RIGHT"] {
+            assert!(
+                window
+                    .debug_bounds(static_selector(format!("SETTINGS_{mode_tag}_THEME_{part}")))
+                    .is_none(),
+                "{mode_tag}: unexpected {part} without overflow"
+            );
+        }
+    }
 
-    // Dark gallery overflows on 1 row, shows right fade + step controls, and steps to Solarized Dark.
+    // Narrower, the Dark gallery overflows on one row, shows its right fade and step
+    // controls, and steps to Solarized Dark.
+    window.simulate_resize(size(px(960.), px(900.)));
+    window.run_until_parked();
     let dark_strip = window.debug_bounds("SETTINGS_DARK_THEME_STRIP").unwrap();
     let dark_next = window
         .debug_bounds("SETTINGS_DARK_THEME_STEP_NEXT")
-        .expect("7-card dark gallery should show next step button at 1440×900");
+        .expect("the dark gallery should show its next step button at 960 px");
     assert!(window
         .debug_bounds("SETTINGS_DARK_THEME_STEP_PREV")
         .is_some());
@@ -1660,18 +1661,26 @@ fn appearance_theme_galleries_update_app_and_terminal_together_and_fit_six_cards
         .unwrap();
     assert!(
         solarized_before.right() > dark_strip.right(),
-        "7th dark card should start past the right edge: {solarized_before:?} vs {dark_strip:?}"
+        "the last dark card should start past the right edge: {solarized_before:?} vs {dark_strip:?}"
     );
 
-    window.simulate_click(dark_next.center(), Modifiers::default());
-    window.run_until_parked();
-    let solarized_after = window
-        .debug_bounds("APPEARANCE_DARK_THEME_solarized-dark")
-        .unwrap();
-    assert!(
-        solarized_after.right() <= dark_strip.right() - px(10.),
-        "stepping right must bring Solarized Dark fully inside strip padding: {solarized_after:?} vs {dark_strip:?}"
-    );
+    let mut steps = 0;
+    let solarized_after = loop {
+        let solarized = window
+            .debug_bounds("APPEARANCE_DARK_THEME_solarized-dark")
+            .unwrap();
+        if solarized.right() <= dark_strip.right() - px(10.) {
+            break solarized;
+        }
+        assert!(
+            steps < DarkTheme::ALL.len(),
+            "stepping right must bring Solarized Dark fully inside strip padding: {solarized:?} vs {dark_strip:?}"
+        );
+        window.simulate_click(dark_next.center(), Modifiers::default());
+        window.run_until_parked();
+        steps += 1;
+    };
+    assert!(steps > 0);
     assert!(window
         .debug_bounds("SETTINGS_DARK_THEME_FADE_LEFT")
         .is_some());
@@ -1687,18 +1696,23 @@ fn appearance_theme_galleries_update_app_and_terminal_together_and_fit_six_cards
     );
     assert_eq!(theme::active_variant(), ThemeVariant::SolarizedDark);
 
-    // Step back left to the beginning and restore Catppuccin Mocha for the remaining assertions.
+    // Step back left to the beginning, then return to desktop width and restore
+    // Catppuccin Mocha for the remaining assertions.
     let dark_prev = window
         .debug_bounds("SETTINGS_DARK_THEME_STEP_PREV")
         .unwrap();
-    window.simulate_click(dark_prev.center(), Modifiers::default());
-    window.run_until_parked();
+    for _ in 0..steps {
+        window.simulate_click(dark_prev.center(), Modifiers::default());
+        window.run_until_parked();
+    }
     assert!(window
         .debug_bounds("SETTINGS_DARK_THEME_FADE_LEFT")
         .is_none());
     assert!(window
         .debug_bounds("SETTINGS_DARK_THEME_FADE_RIGHT")
         .is_some());
+    window.simulate_resize(size(px(1440.), px(900.)));
+    window.run_until_parked();
     let mocha_card = window
         .debug_bounds("APPEARANCE_DARK_THEME_catppuccin-mocha")
         .unwrap();

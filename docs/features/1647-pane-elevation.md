@@ -4,6 +4,8 @@ Tracking issue: [#1647](https://github.com/yicheng47/runner/issues/1647)
 
 Design source: `runner/desktop/specs/1647-pane-elevation.pen` in the private `YeelinksCo/yeelinks_design` repo (commit `29eded2`), with exported previews under `runner/desktop/specs/exports/1647-pane-elevation/` (`board1-pane-feel-options.png`, `board2-detail-sheet.png`, `board3-option-b-major-screens.png`, `board4-settings-pages.png`, `board5-dark-neutral-options.png`). Signed-off nodes: default **Runner** (True Carbon palette, `Z9PINt` on Board 5 `t6IlkP`, reflected across Board 4 `GsmAk`), new **Runner Midnight** built-in dark theme (Midnight Slate palette, `gZv75` on Board 5 `t6IlkP`, also illustrated across Boards 1–3 `v4zDE` / `ez6Zm` / `l6r5x`), elevated-sheet layout and chrome (`v4zDE` / `ez6Zm` / `l6r5x`), and the full-accent `square-plus` sidebar New Tab icon (`y2dW7F` / `P2MWzs`). Where any earlier board text differs from the token tables below, **this spec wins**.
 
+Runner Midnight was removed by [#1649](https://github.com/yicheng47/runner/issues/1649) before any release; its rows below are historical.
+
 ## Problem
 
 Runner's dark pane islands currently feel heavier and more recessed than native macOS terminal workspaces for five compounding reasons:

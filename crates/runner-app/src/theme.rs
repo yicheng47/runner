@@ -142,7 +142,6 @@ pub enum DarkTheme {
     #[default]
     #[serde(rename = "carbon")]
     Runner,
-    RunnerMidnight,
     CatppuccinMocha,
     RosePineMoon,
     TokyoNight,
@@ -151,9 +150,8 @@ pub enum DarkTheme {
 }
 
 impl DarkTheme {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 6] = [
         Self::Runner,
-        Self::RunnerMidnight,
         Self::CatppuccinMocha,
         Self::RosePineMoon,
         Self::TokyoNight,
@@ -164,7 +162,6 @@ impl DarkTheme {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Runner => "Runner",
-            Self::RunnerMidnight => "Runner Midnight",
             Self::CatppuccinMocha => "Catppuccin Mocha",
             Self::RosePineMoon => "Rosé Pine Moon",
             Self::TokyoNight => "Tokyo Night",
@@ -176,7 +173,6 @@ impl DarkTheme {
     pub const fn key(self) -> &'static str {
         match self {
             Self::Runner => "carbon",
-            Self::RunnerMidnight => "runner-midnight",
             Self::CatppuccinMocha => "catppuccin-mocha",
             Self::RosePineMoon => "rose-pine-moon",
             Self::TokyoNight => "tokyo-night",
@@ -188,7 +184,6 @@ impl DarkTheme {
     pub const fn variant(self) -> ThemeVariant {
         match self {
             Self::Runner => ThemeVariant::Carbon,
-            Self::RunnerMidnight => ThemeVariant::RunnerMidnight,
             Self::CatppuccinMocha => ThemeVariant::CatppuccinMocha,
             Self::RosePineMoon => ThemeVariant::RosePineMoon,
             Self::TokyoNight => ThemeVariant::TokyoNight,
@@ -220,7 +215,6 @@ fn deserialize_or_default<'de, D: Deserializer<'de>, T: Default>(
 pub enum ThemeVariant {
     #[default]
     Carbon,
-    RunnerMidnight,
     CatppuccinMocha,
     RosePineMoon,
     TokyoNight,
@@ -235,9 +229,8 @@ pub enum ThemeVariant {
 }
 
 impl ThemeVariant {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 12] = [
         Self::Carbon,
-        Self::RunnerMidnight,
         Self::CatppuccinMocha,
         Self::RosePineMoon,
         Self::TokyoNight,
@@ -266,7 +259,6 @@ impl ThemeVariant {
     pub const fn terminal_palette(self) -> TerminalPalette {
         match self {
             Self::Carbon => palette::RUNNER,
-            Self::RunnerMidnight => palette::RUNNER_MIDNIGHT,
             Self::CatppuccinMocha => palette::CATPPUCCIN_MOCHA,
             Self::RosePineMoon => palette::ROSE_PINE_MOON,
             Self::TokyoNight => palette::TOKYO_NIGHT,
@@ -337,28 +329,6 @@ pub const CARBON: ThemeColors = ThemeColors {
     fg: 0xdcdce0,
     fg_2: 0x9a9ba5,
     fg_3: 0x636570,
-    accent: 0x00ff9c,
-    accent_ink: 0x001f10,
-    warn: 0xffb020,
-    danger: 0xff4d6d,
-    info: 0x39e5ff,
-};
-
-pub const RUNNER_MIDNIGHT: ThemeColors = ThemeColors {
-    bg: 0x181a22,
-    panel: 0x20232d,
-    raised: 0x282c38,
-    seg_selected: 0x313644,
-    seg_selected_border: 0x424758,
-    line: 0x262934,
-    line_strong: 0x333846,
-    sidebar: 0x111318,
-    sidebar_selected: 0x20232d,
-    sidebar_selected_border: 0x2a2e39,
-    surface_selected: 0x313644,
-    fg: 0xe2e3e8,
-    fg_2: 0x9699a6,
-    fg_3: 0x5d6170,
     accent: 0x00ff9c,
     accent_ink: 0x001f10,
     warn: 0xffb020,
@@ -633,7 +603,6 @@ pub fn active_variant() -> ThemeVariant {
 pub const fn colors_for(variant: ThemeVariant) -> ThemeColors {
     match variant {
         ThemeVariant::Carbon => CARBON,
-        ThemeVariant::RunnerMidnight => RUNNER_MIDNIGHT,
         ThemeVariant::CatppuccinMocha => CATPPUCCIN_MOCHA,
         ThemeVariant::RosePineMoon => ROSE_PINE_MOON,
         ThemeVariant::TokyoNight => TOKYO_NIGHT,
@@ -713,11 +682,6 @@ pub const fn avatar_colors_for(variant: ThemeVariant) -> AvatarColors {
             fixed: DARK_AVATAR_FIXED,
             accent: CARBON.accent,
             warn: CARBON.warn,
-        },
-        ThemeVariant::RunnerMidnight => AvatarColors {
-            fixed: DARK_AVATAR_FIXED,
-            accent: RUNNER_MIDNIGHT.accent,
-            warn: RUNNER_MIDNIGHT.warn,
         },
         ThemeVariant::CatppuccinMocha => AvatarColors {
             fixed: DARK_AVATAR_FIXED,
@@ -1195,14 +1159,6 @@ mod tests {
             assert!(!dark.variant().is_light(), "{dark:?}");
             assert_eq!(DarkTheme::parse(dark.key()), Some(dark), "{dark:?}");
         }
-        assert_eq!(
-            serde_json::from_str::<DarkTheme>(r#""runner-midnight""#).unwrap(),
-            DarkTheme::RunnerMidnight
-        );
-        assert_eq!(
-            serde_json::to_string(&DarkTheme::RunnerMidnight).unwrap(),
-            r#""runner-midnight""#
-        );
     }
 
     #[test]
@@ -1264,11 +1220,6 @@ mod tests {
         assert_eq!(CARBON.seg_selected_border, 0x484b58);
         assert_eq!(CARBON.surface_selected, 0x363842);
         assert_eq!(CARBON.fg_3, 0x636570);
-        assert_eq!(RUNNER_MIDNIGHT.sidebar, 0x111318);
-        assert_eq!(RUNNER_MIDNIGHT.bg, 0x181a22);
-        assert_eq!(RUNNER_MIDNIGHT.panel, 0x20232d);
-        assert_eq!(RUNNER_MIDNIGHT.seg_selected, 0x313644);
-        assert_eq!(RUNNER_MIDNIGHT.seg_selected_border, 0x424758);
     }
 
     #[test]
@@ -1343,9 +1294,8 @@ mod tests {
             0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
         }
 
-        assert_eq!(DarkTheme::ALL.len(), 7);
+        assert_eq!(DarkTheme::ALL.len(), 6);
         assert_eq!(DarkTheme::ALL[0], DarkTheme::Runner);
-        assert_eq!(DarkTheme::ALL[1], DarkTheme::RunnerMidnight);
         for variant in ThemeVariant::ALL {
             let colors = colors_for(variant);
             assert!(
@@ -1490,13 +1440,6 @@ mod tests {
                 0x18191f,
             ),
             (
-                ThemeVariant::RunnerMidnight,
-                (0xffb020, 0.25),
-                0xffb020,
-                0xffd27a,
-                0x18191f,
-            ),
-            (
                 ThemeVariant::CatppuccinMocha,
                 (0xffb020, 0.25),
                 0xffb020,
@@ -1615,7 +1558,7 @@ mod tests {
                 let bg_contrast = contrast(palette.fg, bg_hex);
                 let min_contrast = match variant {
                     ThemeVariant::RunnerLight => 10.0,
-                    ThemeVariant::Carbon | ThemeVariant::RunnerMidnight => 9.0,
+                    ThemeVariant::Carbon => 9.0,
                     ThemeVariant::CatppuccinMocha | ThemeVariant::CatppuccinLatte => 4.5,
                     _ => (panel_contrast * 0.85).min(4.5),
                 };

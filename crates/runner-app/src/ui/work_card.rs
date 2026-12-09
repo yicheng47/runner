@@ -111,7 +111,6 @@ mod tests {
 
         for dark in [
             theme::ThemeVariant::Carbon,
-            theme::ThemeVariant::RunnerMidnight,
             theme::ThemeVariant::CatppuccinMocha,
         ] {
             theme::set_active_variant(dark);
