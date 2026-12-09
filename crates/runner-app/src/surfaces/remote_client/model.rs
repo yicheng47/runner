@@ -78,6 +78,29 @@ pub(crate) enum Connection {
     Forgotten,
 }
 
+/// How a connected link's round trip colours the host button and popup: amber from 200 ms, red
+/// from 500 ms. Each colour holds until the reading drops below a lower margin, 180 ms and
+/// 450 ms, so a link hovering at a boundary does not flicker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LinkQuality {
+    #[default]
+    Good,
+    Slow,
+    Poor,
+}
+
+impl LinkQuality {
+    pub(crate) fn after(self, ms: u64) -> Self {
+        match ms {
+            500.. => Self::Poor,
+            450..=499 if self == Self::Poor => Self::Poor,
+            200.. => Self::Slow,
+            180..=199 if self != Self::Good => Self::Slow,
+            _ => Self::Good,
+        }
+    }
+}
+
 impl Connection {
     pub(crate) fn failure(error: &str) -> Self {
         if [
@@ -123,7 +146,7 @@ pub(super) enum Update {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LatencyUpdate {
     pub(crate) computer: String,
-    pub(crate) slow_changed: bool,
+    pub(crate) quality_changed: bool,
 }
 
 impl gpui::EventEmitter<LatencyUpdate> for ClientState {}
@@ -262,7 +285,7 @@ pub(crate) struct ClientState {
     reconcile_generation: u64,
     pub(crate) connections: HashMap<String, Connection>,
     latencies: HashMap<String, u64>,
-    slow_links: HashSet<String>,
+    link_qualities: HashMap<String, LinkQuality>,
     pub(super) usage: HashMap<String, runner_core::companion::Usage>,
     pub(super) usage_polling: HashMap<String, super::usage::UsagePolling>,
     pub(crate) changed_identities: HashSet<String>,
@@ -368,7 +391,7 @@ impl ClientState {
             reconcile_generation: 0,
             connections: HashMap::new(),
             latencies: HashMap::new(),
-            slow_links: HashSet::new(),
+            link_qualities: HashMap::new(),
             usage: HashMap::new(),
             usage_polling: HashMap::new(),
             changed_identities: HashSet::new(),
@@ -457,8 +480,11 @@ impl ClientState {
     pub(crate) fn latency(&self, computer: &str) -> Option<u64> {
         self.latencies.get(computer).copied()
     }
-    pub(crate) fn slow(&self, computer: &str) -> bool {
-        self.slow_links.contains(computer)
+    pub(crate) fn link_quality(&self, computer: &str) -> LinkQuality {
+        self.link_qualities
+            .get(computer)
+            .copied()
+            .unwrap_or_default()
     }
     pub(crate) fn lacks_ping(&self, computer: &str) -> bool {
         self.capabilities
@@ -575,8 +601,8 @@ impl ClientState {
             }
         }
         let connections = &self.connections;
-        self.slow_links
-            .retain(|computer| connections.get(computer) == Some(&Connection::Connected));
+        self.link_qualities
+            .retain(|computer, _| connections.get(computer) == Some(&Connection::Connected));
         self.latencies
             .retain(|computer, _| connections.get(computer) == Some(&Connection::Connected));
         self.sync_remote_worktrees();
@@ -599,18 +625,15 @@ impl ClientState {
         let Some(ms) = event.payload["ms"].as_u64() else {
             return ApplyOutcome::Unchanged;
         };
-        let was_slow = self.slow_links.contains(&computer);
-        if ms >= 200 {
-            self.slow_links.insert(computer.clone());
-        } else if ms < 180 {
-            self.slow_links.remove(&computer);
-        }
-        let slow_changed = self.slow_links.contains(&computer) != was_slow;
+        let was = self.link_quality(&computer);
+        let quality = was.after(ms);
+        self.link_qualities.insert(computer.clone(), quality);
+        let quality_changed = quality != was;
         let latency_changed = self.latencies.insert(computer.clone(), ms) != Some(ms);
-        if slow_changed || latency_changed {
+        if quality_changed || latency_changed {
             ApplyOutcome::LatencyChanged(LatencyUpdate {
                 computer,
-                slow_changed,
+                quality_changed,
             })
         } else {
             ApplyOutcome::Unchanged
@@ -786,7 +809,7 @@ impl ClientState {
             "daemon/disconnected" | "daemon/reconnected"
         ) {
             self.latencies.clear();
-            self.slow_links.clear();
+            self.link_qualities.clear();
             self.loads.clear();
             for (_, access) in self.capabilities.drain() {
                 access.invalidate();
@@ -892,7 +915,7 @@ impl ClientState {
                 if state != Connection::Connected {
                     self.invalidate_capabilities(&computer);
                     self.latencies.remove(&computer);
-                    self.slow_links.remove(&computer);
+                    self.link_qualities.remove(&computer);
                 } else if self.connection(&computer) != Connection::Connected {
                     if let Some(polling) = self.usage_polling.get_mut(&computer) {
                         polling.reconnected();

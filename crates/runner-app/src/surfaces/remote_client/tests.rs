@@ -2789,7 +2789,7 @@ fn remote_window_and_picker_render_all_connection_states_and_preserve_local_tabs
                 crate::theme_snapshot::assert_border(
                     &mut visual,
                     "SIDEBAR_HOST_BUTTON",
-                    theme::with_alpha(picker::host_tone(expected, false), 0.4),
+                    theme::with_alpha(picker::host_tone(expected, LinkQuality::Good), 0.4),
                 );
                 assert!(visual.debug_bounds("REMOTE_CONNECTION_ROW").is_none());
                 assert!(visual.debug_bounds("COMPUTER_PICKER_CONNECTION").is_some());
@@ -3057,30 +3057,35 @@ fn switching_to_another_computer_closes_the_usage_popover_for_good() {
 #[test]
 fn popup_bars_and_colours_change_at_each_latency_boundary() {
     let _theme = crate::theme_snapshot::ThemeGuard::new();
-    for (ms, bars) in [(99, 4), (100, 3), (199, 3), (200, 2), (499, 2), (500, 1)] {
-        let slow = ms >= 200;
+    for (ms, bars, quality, tone, text_color) in [
+        (99, 4, LinkQuality::Good, theme::accent(), theme::faint()),
+        (100, 3, LinkQuality::Good, theme::accent(), theme::faint()),
+        (199, 3, LinkQuality::Good, theme::accent(), theme::faint()),
+        (
+            200,
+            2,
+            LinkQuality::Slow,
+            theme::warning(),
+            theme::warning(),
+        ),
+        (
+            499,
+            2,
+            LinkQuality::Slow,
+            theme::warning(),
+            theme::warning(),
+        ),
+        (500, 1, LinkQuality::Poor, theme::danger(), theme::danger()),
+    ] {
+        assert_eq!(LinkQuality::Good.after(ms), quality);
         let status =
-            picker::connection_status(Connection::Connected, Some(ms), false, slow, "Studio");
+            picker::connection_status(Connection::Connected, Some(ms), false, quality, "Studio");
         assert_eq!(status.mark, picker::LinkMark::Bars(bars));
-        assert_eq!(
-            status.mark_color,
-            if slow {
-                theme::warning()
-            } else {
-                theme::accent()
-            }
-        );
-        assert_eq!(
-            status.text_color,
-            if slow {
-                theme::warning()
-            } else {
-                theme::faint()
-            }
-        );
+        assert_eq!(status.mark_color, tone);
+        assert_eq!(status.text_color, text_color);
         assert_eq!(status.text, format!("{ms} ms · relay · encrypted"));
         assert_eq!(
-            picker::host_tone(Connection::Connected, slow),
+            picker::host_tone(Connection::Connected, quality),
             status.mark_color
         );
     }
@@ -3141,19 +3146,20 @@ fn popup_marks_cover_each_connection_state() {
             theme::muted(),
         ),
     ] {
-        let status = picker::connection_status(connection, None, lacks_ping, false, "Studio");
+        let status =
+            picker::connection_status(connection, None, lacks_ping, LinkQuality::Good, "Studio");
         assert_eq!(status.mark, mark);
         assert_eq!(status.mark_color, mark_color);
         assert_eq!(status.text_color, text_color);
         assert_eq!(
             status.text,
-            picker::connection_subtitle(connection, None, false, "Studio").0
+            picker::connection_subtitle(connection, None, LinkQuality::Good, "Studio").0
         );
     }
 }
 
 #[test]
-fn slow_margin_is_shared_by_the_host_button_and_popup_and_resets_on_disconnect() {
+fn latency_margins_are_shared_by_the_host_button_and_popup_and_reset_on_disconnect() {
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     let temp = tempfile::tempdir().unwrap();
     let mut cx = TestAppContext::single();
@@ -3163,44 +3169,67 @@ fn slow_margin_is_shared_by_the_host_button_and_popup_and_resets_on_disconnect()
         serde_json::json!({"computer":"host","state":"connected"}),
     );
     cx.run_until_parked();
-    for (ms, slow, bars) in [
-        (199, false, 3),
-        (200, true, 2),
-        (190, true, 3),
-        (180, true, 3),
-        (179, false, 3),
+    for (ms, quality, bars) in [
+        (199, LinkQuality::Good, 3),
+        (200, LinkQuality::Slow, 2),
+        (190, LinkQuality::Slow, 3),
+        (180, LinkQuality::Slow, 3),
+        (179, LinkQuality::Good, 3),
+        (499, LinkQuality::Slow, 2),
+        (500, LinkQuality::Poor, 1),
+        (470, LinkQuality::Poor, 2),
+        (450, LinkQuality::Poor, 2),
+        (449, LinkQuality::Slow, 2),
+        (600, LinkQuality::Poor, 1),
+        (190, LinkQuality::Slow, 3),
+        (120, LinkQuality::Good, 3),
     ] {
         fake.emit(
             "remote/latency",
             serde_json::json!({"computer":"host","ms":ms}),
         );
-        cx.run_until_parked();
+        wait_app(&mut cx, &format!("{ms} ms sample applied"), |cx| {
+            clients.read_with(cx, |clients, _| clients.latency("host") == Some(ms))
+        });
         clients.read_with(&cx, |clients, _| {
-            assert_eq!(clients.slow("host"), slow);
+            assert_eq!(clients.link_quality("host"), quality, "{ms} ms");
             let status = picker::connection_status(
                 Connection::Connected,
                 clients.latency("host"),
                 false,
-                clients.slow("host"),
+                clients.link_quality("host"),
                 "Studio",
             );
             assert_eq!(status.mark, picker::LinkMark::Bars(bars));
             assert_eq!(
                 status.mark_color,
-                picker::host_tone(Connection::Connected, clients.slow("host"))
+                picker::host_tone(Connection::Connected, quality)
             );
         });
     }
     fake.emit(
         "remote/latency",
-        serde_json::json!({"computer":"host","ms":200}),
+        serde_json::json!({"computer":"host","ms":500}),
     );
+    wait_app(&mut cx, "red before disconnect", |cx| {
+        clients.read_with(cx, |clients, _| {
+            clients.latency("host") == Some(500)
+                && clients.link_quality("host") == LinkQuality::Poor
+        })
+    });
     fake.emit(
         "remote/connection",
         serde_json::json!({"computer":"host","state":"reconnecting"}),
     );
-    cx.run_until_parked();
-    assert!(!clients.read_with(&cx, |clients, _| clients.slow("host")));
+    wait_app(&mut cx, "reconnecting applied", |cx| {
+        clients.read_with(cx, |clients, _| {
+            clients.connection("host") == Connection::Reconnecting
+        })
+    });
+    clients.read_with(&cx, |clients, _| {
+        assert_eq!(clients.latency("host"), None);
+        assert_eq!(clients.link_quality("host"), LinkQuality::Good);
+    });
 }
 
 #[test]
@@ -3220,7 +3249,12 @@ fn the_connected_row_shows_latency_once_a_sample_has_arrived() {
     ] {
         with_locale(locale, || {
             let row = |latency| {
-                picker::connection_subtitle(Connection::Connected, latency, false, "Studio")
+                picker::connection_subtitle(
+                    Connection::Connected,
+                    latency,
+                    LinkQuality::Good,
+                    "Studio",
+                )
             };
             assert_eq!(row(Some(42)), (measured.to_owned(), theme::faint()));
             assert_eq!(row(None), (unmeasured.to_owned(), theme::faint()));
@@ -3375,9 +3409,9 @@ fn every_connection_state_has_a_host_tone_and_a_row_label() {
         (Connection::Revoked, theme::danger(), theme::danger()),
         (Connection::Forgotten, theme::muted(), theme::muted()),
     ] {
-        assert_eq!(picker::host_tone(connection, false), tone);
+        assert_eq!(picker::host_tone(connection, LinkQuality::Good), tone);
         assert_eq!(
-            picker::connection_subtitle(connection, None, false, "Studio").1,
+            picker::connection_subtitle(connection, None, LinkQuality::Good, "Studio").1,
             color
         );
     }
@@ -3414,7 +3448,9 @@ fn every_connection_state_has_a_host_tone_and_a_row_label() {
                 Connection::Revoked,
                 Connection::Forgotten,
             ]
-            .map(|connection| picker::connection_subtitle(connection, None, false, "Studio").0);
+            .map(|connection| {
+                picker::connection_subtitle(connection, None, LinkQuality::Good, "Studio").0
+            });
             assert_eq!(labels, expected);
         });
     }
@@ -13827,7 +13863,7 @@ fn remote_terminal_wake_coalesces_bursts_and_only_notifies_root_on_label_or_cont
 }
 
 #[test]
-fn remote_latency_ticks_skip_sync_and_root_notify_unless_slow_flips_or_picker_is_open() {
+fn remote_latency_ticks_skip_sync_and_root_notify_unless_link_quality_changes_or_picker_is_open() {
     use crate::render_counts::RenderCounts;
 
     let _theme = crate::theme_snapshot::ThemeGuard::new();
@@ -13956,7 +13992,10 @@ fn remote_latency_ticks_skip_sync_and_root_notify_unless_slow_flips_or_picker_is
     wait_until(&mut visual, "steady same-host latency stored", |visual| {
         clients.read_with(visual, |clients, _| clients.latency("host") == Some(199))
     });
-    assert!(!clients.read_with(&visual, |clients, _| clients.slow("host")));
+    assert_eq!(
+        clients.read_with(&visual, |clients, _| clients.link_quality("host")),
+        LinkQuality::Good
+    );
     assert_eq!(client_state_notifies.load(Ordering::SeqCst), 0);
     assert_eq!(host_sidebar_notifies.load(Ordering::SeqCst), 0);
     assert_eq!(host_root_notifies.load(Ordering::SeqCst), 0);
@@ -13972,7 +14011,7 @@ fn remote_latency_ticks_skip_sync_and_root_notify_unless_slow_flips_or_picker_is
         0
     );
 
-    // 2. Other-host latency ticks (even flipping `slow_links`) leave `host` and local unaffected,
+    // 2. Other-host latency ticks (even changing link quality) leave `host` and local unaffected,
     // while notifying only the window viewing `host-b`.
     reset();
     fake.emit(
@@ -13983,7 +14022,8 @@ fn remote_latency_ticks_skip_sync_and_root_notify_unless_slow_flips_or_picker_is
         &mut visual,
         "other-host slow flip notifies other window",
         |visual| {
-            clients.read_with(visual, |clients, _| clients.slow("host-b"))
+            clients.read_with(visual, |clients, _| clients.link_quality("host-b"))
+                == LinkQuality::Slow
                 && other_root_notifies.load(Ordering::SeqCst) > 0
         },
     );
@@ -13992,8 +14032,8 @@ fn remote_latency_ticks_skip_sync_and_root_notify_unless_slow_flips_or_picker_is
     assert_eq!(host_root_notifies.load(Ordering::SeqCst), 0);
     assert_eq!(local_root_notifies.load(Ordering::SeqCst), 0);
 
-    // 3. Same-host `slow_links` transitions (>= 200 and < 180) notify the viewed window without
-    // running `sync_remote_state`, while hysteresis ticks (180..=199) stay silent.
+    // 3. Same-host link-quality transitions (amber >= 200 and < 180, red >= 500 and < 450) notify
+    // the viewed window without running `sync_remote_state`, while hysteresis ticks stay silent.
     reset();
     fake.emit(
         "remote/latency",
@@ -14003,7 +14043,8 @@ fn remote_latency_ticks_skip_sync_and_root_notify_unless_slow_flips_or_picker_is
         &mut visual,
         "same-host slow flip notifies host window",
         |visual| {
-            clients.read_with(visual, |clients, _| clients.slow("host"))
+            clients.read_with(visual, |clients, _| clients.link_quality("host"))
+                == LinkQuality::Slow
                 && host_root_notifies.load(Ordering::SeqCst) > 0
         },
     );
@@ -14011,6 +14052,33 @@ fn remote_latency_ticks_skip_sync_and_root_notify_unless_slow_flips_or_picker_is
     assert_eq!(host_sidebar_notifies.load(Ordering::SeqCst), 0);
     assert_eq!(other_root_notifies.load(Ordering::SeqCst), 0);
     assert_eq!(local_root_notifies.load(Ordering::SeqCst), 0);
+
+    for (ms, quality, step) in [
+        (
+            500,
+            LinkQuality::Poor,
+            "same-host red flip notifies host window",
+        ),
+        (
+            300,
+            LinkQuality::Slow,
+            "same-host red clear notifies host window",
+        ),
+    ] {
+        reset();
+        fake.emit(
+            "remote/latency",
+            serde_json::json!({"computer": "host", "ms": ms}),
+        );
+        wait_until(&mut visual, step, |visual| {
+            clients.read_with(visual, |clients, _| clients.link_quality("host")) == quality
+                && host_root_notifies.load(Ordering::SeqCst) > 0
+        });
+        assert_eq!(client_state_notifies.load(Ordering::SeqCst), 0);
+        assert_eq!(host_sidebar_notifies.load(Ordering::SeqCst), 0);
+        assert_eq!(other_root_notifies.load(Ordering::SeqCst), 0);
+        assert_eq!(local_root_notifies.load(Ordering::SeqCst), 0);
+    }
 
     reset();
     fake.emit(
@@ -14020,7 +14088,10 @@ fn remote_latency_ticks_skip_sync_and_root_notify_unless_slow_flips_or_picker_is
     wait_until(&mut visual, "hysteresis sample stored", |visual| {
         clients.read_with(visual, |clients, _| clients.latency("host") == Some(185))
     });
-    assert!(clients.read_with(&visual, |clients, _| clients.slow("host")));
+    assert_eq!(
+        clients.read_with(&visual, |clients, _| clients.link_quality("host")),
+        LinkQuality::Slow
+    );
     assert_eq!(host_root_notifies.load(Ordering::SeqCst), 0);
     assert_eq!(host_sidebar_notifies.load(Ordering::SeqCst), 0);
 
@@ -14030,7 +14101,7 @@ fn remote_latency_ticks_skip_sync_and_root_notify_unless_slow_flips_or_picker_is
         serde_json::json!({"computer": "host", "ms": 179}),
     );
     wait_until(&mut visual, "slow clear notifies host window", |visual| {
-        clients.read_with(visual, |clients, _| !clients.slow("host"))
+        clients.read_with(visual, |clients, _| clients.link_quality("host")) == LinkQuality::Good
             && host_root_notifies.load(Ordering::SeqCst) > 0
     });
     assert_eq!(client_state_notifies.load(Ordering::SeqCst), 0);

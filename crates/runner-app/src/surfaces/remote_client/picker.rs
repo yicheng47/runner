@@ -73,7 +73,7 @@ impl RemoteClient {
         let tone = current.map(|remote| {
             host_tone(
                 remote.connection,
-                clients.read(cx).slow(&remote.computer.id),
+                clients.read(cx).link_quality(&remote.computer.id),
             )
         });
         let open = self.ui.picker_open;
@@ -265,7 +265,7 @@ impl RemoteClient {
                         remote.connection,
                         clients.read(cx).latency(&computer.id),
                         clients.read(cx).lacks_ping(&computer.id),
-                        clients.read(cx).slow(&computer.id),
+                        clients.read(cx).link_quality(&computer.id),
                         &computer.name,
                     )
                 });
@@ -321,7 +321,7 @@ impl RemoteClient {
                     remote.connection,
                     clients.read(cx).latency(&computer.id),
                     clients.read(cx).lacks_ping(&computer.id),
-                    clients.read(cx).slow(&computer.id),
+                    clients.read(cx).link_quality(&computer.id),
                     &computer.name,
                 )
             });
@@ -625,10 +625,14 @@ impl RemoteClient {
     }
 }
 
-pub(super) fn host_tone(connection: Connection, slow: bool) -> Hsla {
+pub(super) fn host_tone(connection: Connection, quality: LinkQuality) -> Hsla {
     match connection {
-        Connection::Connected if slow => theme::warning(),
-        Connection::Connected | Connection::Opening => theme::accent(),
+        Connection::Connected => match quality {
+            LinkQuality::Good => theme::accent(),
+            LinkQuality::Slow => theme::warning(),
+            LinkQuality::Poor => theme::danger(),
+        },
+        Connection::Opening => theme::accent(),
         Connection::Reconnecting => theme::warning(),
         Connection::Unreachable | Connection::Revoked => theme::danger(),
         Connection::Forgotten => theme::muted(),
@@ -654,10 +658,10 @@ pub(super) fn connection_status(
     connection: Connection,
     latency: Option<u64>,
     lacks_ping: bool,
-    slow: bool,
+    quality: LinkQuality,
     computer: &str,
 ) -> LinkStatus {
-    let (text, text_color) = connection_subtitle(connection, latency, slow, computer);
+    let (text, text_color) = connection_subtitle(connection, latency, quality, computer);
     let mark = match (connection, latency) {
         (Connection::Connected, Some(ms)) => LinkMark::Bars(match ms {
             0..=99 => 4,
@@ -672,7 +676,7 @@ pub(super) fn connection_status(
         _ => LinkMark::None,
     };
     let mark_color = match connection {
-        Connection::Connected if latency.is_some() => host_tone(connection, slow),
+        Connection::Connected if latency.is_some() => host_tone(connection, quality),
         Connection::Connected | Connection::Opening => theme::muted(),
         _ => text_color,
     };
@@ -723,7 +727,7 @@ fn connection_mark(status: &LinkStatus) -> Option<AnyElement> {
 pub(super) fn connection_subtitle(
     connection: Connection,
     latency: Option<u64>,
-    slow: bool,
+    quality: LinkQuality,
     computer: &str,
 ) -> (String, Hsla) {
     let (key, color) = match connection {
@@ -733,10 +737,10 @@ pub(super) fn connection_subtitle(
                     || crate::i18n::text("client.connection_live").into(),
                     |ms| crate::i18n::tf("client.connection_latency", &[("ms", ms.to_string())]),
                 ),
-                if slow {
-                    theme::warning()
-                } else {
-                    theme::faint()
+                match quality {
+                    LinkQuality::Good => theme::faint(),
+                    LinkQuality::Slow => theme::warning(),
+                    LinkQuality::Poor => theme::danger(),
                 },
             )
         }
