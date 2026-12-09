@@ -181,8 +181,9 @@ macro_rules! daemon_api {
         claude_accounts() -> ClaudeAccounts [true] => |core: &crate::AppCore| { crate::runtimes::claude_code::accounts::snapshot(core) };
         claude_account_running_sessions(id: &str => String = { id.to_owned() }) -> usize [false] => |core: &crate::AppCore, id: String| { crate::runtimes::claude_code::accounts::running_sessions(core, &id) };
         claude_account_action(action: ClaudeAccountAction => ClaudeAccountAction = { action }) -> ClaudeAccounts [false] => |core: &crate::AppCore, action: ClaudeAccountAction| { crate::runtimes::claude_code::accounts::action(core, action) };
-        usage_set_enabled(runtimes: Vec<Runtime> => Vec<Runtime> = { runtimes }) -> bool [false] => |core: &crate::AppCore, runtimes: Vec<Runtime>| { let changed = core.usage.set_enabled(runtimes); if changed && !core.usage.enabled().is_empty() { core.usage.request_refresh(core.clone(), RefreshReason::Launch); } Ok(changed) };
+        usage_set_enabled(runtimes: Vec<Runtime> => Vec<Runtime> = { runtimes }) -> bool [false] => |core: &crate::AppCore, runtimes: Vec<Runtime>| { Ok(core.usage.sync_enabled(core.clone(), runtimes)) };
         usage_set_checked(runtimes: Vec<Runtime> => Vec<Runtime> = { runtimes }) -> () [false] => |core: &crate::AppCore, runtimes: Vec<Runtime>| { core.usage.set_checked(runtimes); Ok(()) };
+        usage_set_sidebar(runtimes: Vec<Runtime> => Vec<Runtime> = { runtimes }) -> () [false] => |core: &crate::AppCore, runtimes: Vec<Runtime>| { core.usage.set_sidebar(runtimes); Ok(()) };
         usage_interval() -> u64 [false] => |core: &crate::AppCore| { Ok(core.usage.interval()) };
         usage_set_interval(seconds: u64 => u64 = { seconds }) -> () [false] => |core: &crate::AppCore, seconds: u64| { core.usage.set_interval(&core.db, seconds) };
         usage_refresh(reason: RefreshReason => RefreshReason = { reason }) -> () [false] => |core: &crate::AppCore, reason: RefreshReason| { core.usage.request_refresh(core.clone(), reason); Ok(()) };

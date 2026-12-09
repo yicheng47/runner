@@ -1118,6 +1118,7 @@ fn usage(core: &AppCore) -> Result<runner_core::companion::Usage> {
             name: status.name.key().into(),
             value: snapshot.get(status.name).cloned().map(Into::into),
             error: snapshot.error(status.name).map(Into::into),
+            sidebar: core.usage.shows_in_sidebar(status.name),
         })
         .collect();
     let active_claude_account = agents
@@ -1278,6 +1279,9 @@ fn catalog(core: &AppCore) -> Result<Catalog> {
             name: runtime.name.key().into(),
             label: runtime.display_name,
             available: runtime.available,
+            enabled: core
+                .usage
+                .is_runtime_enabled(runtime.name, runtime.default_enabled),
             native_fork: runtime.native_fork,
             default_model: runtime.default_model,
             default_effort: runtime.default_effort,
@@ -2246,5 +2250,127 @@ mod tests {
         assert_eq!(session.project_id, None);
         assert_eq!(session.status, crate::model::SessionStatus::Running);
         assert!(session.archived_at.is_none());
+    }
+
+    #[test]
+    fn usage_projects_host_sidebar_toggles_without_hiding_popover_agents() {
+        use crate::model::Runtime;
+
+        let mut core = crate::test_support::test_core();
+        core.usage = std::sync::Arc::new(crate::usage::UsageService::without_fetch());
+        let core = std::sync::Arc::new(core);
+        let executable = std::env::current_exe().unwrap();
+        crate::db::set_runtime_override(&core.db, "codex", executable.to_str()).unwrap();
+        crate::db::set_runtime_override(&core.db, "claude-code", executable.to_str()).unwrap();
+        crate::test_support::isolate_runtime_path(&core, None);
+        core.usage
+            .set_enabled(vec![Runtime::Codex, Runtime::ClaudeCode]);
+        let daemon = DaemonCore(std::sync::Arc::downgrade(&core));
+        let request = || ActionRequest::Usage {
+            id: 1,
+            popover: false,
+        };
+
+        let wire = daemon.action(request()).unwrap();
+        assert!(wire["agents"][0].get("sidebar").is_none());
+        assert!(wire["agents"][1].get("sidebar").is_none());
+
+        core.usage.set_sidebar(vec![Runtime::Codex]);
+        let wire = daemon.action(request()).unwrap();
+        let parsed: runner_core::companion::Usage = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(parsed.agents.len(), 2);
+        let codex = parsed
+            .agents
+            .iter()
+            .find(|agent| agent.name == "codex")
+            .unwrap();
+        let claude = parsed
+            .agents
+            .iter()
+            .find(|agent| agent.name == "claude-code")
+            .unwrap();
+        assert!(codex.sidebar);
+        assert!(!claude.sidebar);
+        let claude_wire = wire["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|agent| agent["name"] == "claude-code")
+            .unwrap();
+        assert_eq!(claude_wire["sidebar"], json!(false));
+
+        core.usage.set_sidebar(Vec::new());
+        let parsed: runner_core::companion::Usage =
+            serde_json::from_value(daemon.action(request()).unwrap()).unwrap();
+        assert_eq!(parsed.agents.len(), 2);
+        assert!(parsed.agents.iter().all(|agent| !agent.sidebar));
+
+        core.usage.set_enabled(vec![Runtime::Codex]);
+        let parsed: runner_core::companion::Usage =
+            serde_json::from_value(daemon.action(request()).unwrap()).unwrap();
+        assert_eq!(parsed.agents.len(), 1);
+        assert_eq!(parsed.agents[0].name, "codex");
+        assert!(!parsed.agents[0].sidebar);
+    }
+
+    #[test]
+    fn catalog_propagates_host_enabled_state_for_all_runtimes_including_copilot_and_trae() {
+        use crate::model::Runtime;
+
+        let mut core = crate::test_support::test_core();
+        core.usage = std::sync::Arc::new(crate::usage::UsageService::without_fetch());
+        let core = std::sync::Arc::new(core);
+        let executable = std::env::current_exe().unwrap();
+        for key in ["codex", "claude-code", "copilot", "trae"] {
+            crate::db::set_runtime_override(&core.db, key, executable.to_str()).unwrap();
+        }
+        crate::test_support::isolate_runtime_path(&core, None);
+        let daemon = DaemonCore(std::sync::Arc::downgrade(&core));
+
+        let default_wire = daemon.action(ActionRequest::Catalog { id: 1 }).unwrap();
+        let find_wire = |wire: &Value, name: &str| {
+            wire["runtimes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|runtime| runtime["name"] == name)
+                .unwrap()
+                .clone()
+        };
+        assert!(find_wire(&default_wire, "codex").get("enabled").is_none());
+        assert!(find_wire(&default_wire, "copilot").get("enabled").is_none());
+        assert_eq!(find_wire(&default_wire, "trae")["enabled"], json!(false));
+
+        core.usage.set_enabled(vec![Runtime::Codex, Runtime::Trae]);
+        let wire = daemon.action(ActionRequest::Catalog { id: 2 }).unwrap();
+        assert!(find_wire(&wire, "codex").get("enabled").is_none());
+        assert!(find_wire(&wire, "trae").get("enabled").is_none());
+        assert_eq!(find_wire(&wire, "claude-code")["enabled"], json!(false));
+        assert_eq!(find_wire(&wire, "copilot")["enabled"], json!(false));
+
+        let parsed: Catalog = serde_json::from_value(wire).unwrap();
+        let claude = parsed
+            .runtimes
+            .iter()
+            .find(|runtime| runtime.name == "claude-code")
+            .unwrap();
+        assert!(!claude.enabled);
+        assert!(claude.available);
+        assert!(
+            claude.native_fork,
+            "disabled runtimes retain native_fork metadata for existing sessions"
+        );
+        let copilot = parsed
+            .runtimes
+            .iter()
+            .find(|runtime| runtime.name == "copilot")
+            .unwrap();
+        assert!(!copilot.enabled);
+        let trae = parsed
+            .runtimes
+            .iter()
+            .find(|runtime| runtime.name == "trae")
+            .unwrap();
+        assert!(trae.enabled);
     }
 }

@@ -392,6 +392,7 @@ pub(crate) struct RuntimeChoice {
     pub(crate) display_name: String,
     pub(crate) command: Option<String>,
     pub(crate) available: bool,
+    pub(crate) enabled: bool,
     pub(crate) default_model: Option<String>,
     pub(crate) default_effort: Option<String>,
     pub(crate) models: Vec<runner_core::protocol::runtime::RuntimeCatalogOption>,
@@ -410,6 +411,7 @@ impl From<runner_core::protocol::runtime::RuntimeCatalogEntry> for RuntimeChoice
             display_name: runtime.display_name,
             command: Some(runtime.command),
             available: runtime.available,
+            enabled: true,
             default_model: runtime.default_model,
             default_effort: runtime.default_effort,
             models: runtime.models,
@@ -439,6 +441,7 @@ impl RuntimeChoice {
             display_name: runtime.label.clone(),
             command: None,
             available: runtime.available,
+            enabled: runtime.enabled,
             default_model: runtime.default_model.clone(),
             default_effort: runtime.default_effort.clone(),
             models: runtime.models.iter().map(option).collect(),
@@ -446,6 +449,16 @@ impl RuntimeChoice {
             speed: runtime.speeds.iter().any(|s| s == "fast"),
             effort_needs_launch_model: runtime.name == "antigravity",
         })
+    }
+
+    pub(crate) fn remote_selectable(
+        runtimes: &[runner_core::companion::CatalogRuntime],
+    ) -> Vec<Self> {
+        runtimes
+            .iter()
+            .filter(|runtime| runtime.enabled && runtime.available)
+            .filter_map(Self::remote)
+            .collect()
     }
     pub(crate) fn efforts_for_model(
         &self,

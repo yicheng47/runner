@@ -105,8 +105,9 @@ pub struct UsageService {
     saved_seq: Mutex<u64>,
     interval: std::sync::atomic::AtomicU64,
     wake_scheduler: Condvar,
-    enabled: RwLock<Vec<Runtime>>,
+    enabled: RwLock<Option<Vec<Runtime>>>,
     checked: RwLock<Option<Vec<Runtime>>>,
+    sidebar: RwLock<Option<Vec<Runtime>>>,
     polling_enabled: std::sync::atomic::AtomicBool,
     clients: std::sync::atomic::AtomicUsize,
     transport_lifetime: std::sync::atomic::AtomicBool,
@@ -122,8 +123,9 @@ impl Default for UsageService {
             saved_seq: Mutex::new(0),
             interval: std::sync::atomic::AtomicU64::new(900),
             wake_scheduler: Condvar::new(),
-            enabled: RwLock::new(Vec::new()),
+            enabled: RwLock::new(None),
             checked: RwLock::new(None),
+            sidebar: RwLock::new(None),
             polling_enabled: std::sync::atomic::AtomicBool::new(true),
             clients: std::sync::atomic::AtomicUsize::new(0),
             transport_lifetime: std::sync::atomic::AtomicBool::new(false),
@@ -169,6 +171,7 @@ impl UsageService {
                 accounts.refresh_if_multiple(&core);
             }
         }
+        let model_runtimes = self.model_runtimes();
         if !self.discovery_started.swap(true, Ordering::AcqRel) {
             crate::runtime_status::start_background_discovery(
                 core.events.clone(),
@@ -176,7 +179,7 @@ impl UsageService {
                 core.runtime_shell_env.clone(),
                 core.runtime_discovery.clone(),
                 false,
-                self.enabled(),
+                model_runtimes,
             );
         } else {
             let _ = crate::runtime_status::refresh_background_discovery(
@@ -184,7 +187,7 @@ impl UsageService {
                 core.db.clone(),
                 core.runtime_shell_env.clone(),
                 core.runtime_discovery.clone(),
-                self.enabled(),
+                model_runtimes,
             );
         }
     }
@@ -312,11 +315,34 @@ impl UsageService {
 
     pub fn set_enabled(&self, runtimes: Vec<Runtime>) -> bool {
         let mut enabled = self.enabled.write().unwrap();
-        if *enabled == runtimes {
+        if enabled.as_ref() == Some(&runtimes) {
             return false;
         }
-        *enabled = runtimes;
+        *enabled = Some(runtimes);
         true
+    }
+
+    pub fn sync_enabled(self: &Arc<Self>, core: AppCore, runtimes: Vec<Runtime>) -> bool {
+        let (changed, refresh_usage) = {
+            let mut enabled = self.enabled.write().unwrap();
+            if enabled.as_ref() == Some(&runtimes) {
+                return false;
+            }
+            let usage_subset = |list: &[Runtime]| -> Vec<Runtime> {
+                list.iter()
+                    .copied()
+                    .filter(|runtime| crate::runtimes::adapter(*runtime).usage().is_some())
+                    .collect()
+            };
+            let prev_usage = usage_subset(enabled.as_deref().unwrap_or(&[]));
+            let next_usage = usage_subset(&runtimes);
+            *enabled = Some(runtimes);
+            (true, prev_usage != next_usage && !next_usage.is_empty())
+        };
+        if refresh_usage {
+            self.request_refresh(core, RefreshReason::Launch);
+        }
+        changed
     }
 
     pub fn set_checked(&self, runtimes: Vec<Runtime>) {
@@ -328,8 +354,40 @@ impl UsageService {
         self.wake_scheduler.notify_all();
     }
 
+    pub fn set_sidebar(&self, runtimes: Vec<Runtime>) {
+        let mut sidebar = self.sidebar.write().unwrap();
+        if sidebar.as_ref() == Some(&runtimes) {
+            return;
+        }
+        *sidebar = Some(runtimes);
+    }
+
+    pub fn shows_in_sidebar(&self, runtime: Runtime) -> bool {
+        self.sidebar
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|runtimes| runtimes.contains(&runtime))
+    }
+
+    pub fn is_runtime_enabled(&self, runtime: Runtime, default_enabled: bool) -> bool {
+        self.enabled
+            .read()
+            .unwrap()
+            .as_ref()
+            .map_or(default_enabled, |enabled| enabled.contains(&runtime))
+    }
+
     pub fn enabled(&self) -> Vec<Runtime> {
-        self.enabled.read().unwrap().clone()
+        self.enabled.read().unwrap().clone().unwrap_or_default()
+    }
+
+    pub fn model_runtimes(&self) -> Vec<Runtime> {
+        let supported = runner_core::protocol::runtime_metadata::model_discovery_runtimes();
+        self.enabled()
+            .into_iter()
+            .filter(|runtime| supported.contains(runtime))
+            .collect()
     }
 
     fn begin_refresh(&self, reason: RefreshReason, now: DateTime<Utc>) -> bool {

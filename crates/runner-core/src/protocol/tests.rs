@@ -1465,6 +1465,9 @@ fn optional_catalog_account_preserves_older_requests() {
         Request::skill_catalogs { account_id: None }
     ));
     round_trip(Request::usage_set_interval { seconds: 1800 });
+    round_trip(Request::usage_set_sidebar {
+        runtimes: vec![Runtime::Codex],
+    });
     let old_options: RuntimeLaunchOptions = serde_json::from_value(serde_json::json!({
         "bypass": true,
         "remote_plugin_catalog": false,

@@ -12,6 +12,7 @@ fn agent() -> RuntimeChoice {
         display_name: "Codex".into(),
         command: Some("codex".into()),
         available: true,
+        enabled: true,
         default_model: Some("illustrative-default".into()),
         default_effort: Some("high".into()),
         models: Vec::new(),

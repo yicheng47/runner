@@ -4264,3 +4264,95 @@ fn remote_mission_right_sidebar_shortcuts_return_focus_without_reborrowing_root(
         .update(&mut visual, |_, window, _| window.remove_window())
         .unwrap();
 }
+
+#[test]
+fn remote_add_role_hides_host_disabled_runtimes_but_preserves_roles_own_runtime() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = remote_test::fixture(&mut cx, temp.path());
+    remote_test::enable_missions(&fake);
+    fake.set_overview(overview());
+    let window = remote_test::add_window(&mut cx, &store, temp.path(), "remote-add-role-disabled");
+    window
+        .update(&mut cx, |root, window, cx| {
+            remote_test::choose_host(root, window, cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(&mut cx, |root, _, cx| {
+            root.select_remote_item(RemoteItem::Mission("remote-mission".into()), cx)
+        })
+        .unwrap();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.run_until_parked();
+    let ws = workspace(window, &visual);
+
+    let mut catalog = rich_host_catalog();
+    catalog["runtimes"][1]["enabled"] = serde_json::json!(false);
+    catalog["runtimes"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "name": "copilot",
+            "label": "GitHub Copilot CLI",
+            "available": true,
+            "enabled": false,
+            "nativeFork": false,
+            "defaultModel": null,
+            "defaultEffort": null,
+            "models": [],
+            "efforts": [],
+            "speeds": []
+        }));
+    fake.queue_result("catalog", Ok(catalog));
+
+    window
+        .update(&mut visual, |root, window, cx| {
+            let context = ws.read(cx).add_role_context(window, cx).unwrap();
+            root.open_add_role_modal(context, window, cx);
+        })
+        .unwrap();
+    wait_until(
+        &mut visual,
+        |visual| {
+            window
+                .read_with(visual, |root, _| !root.add_role_loading_catalog_for_test())
+                .unwrap()
+        },
+        "remote add-role catalog load",
+    );
+
+    // Role `role-coder` uses enabled `codex`: disabled `claude-code` and `copilot` are hidden.
+    window
+        .read_with(&visual, |root, cx| {
+            assert_eq!(
+                root.add_role_runtime_options_for_test(cx),
+                Some(vec!["codex".to_owned()])
+            );
+        })
+        .unwrap();
+
+    // Switching to `role-reviewer` (which uses host-disabled `claude-code`) keeps the role's
+    // own runtime as its default choice while still omitting unrelated disabled `copilot`.
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.select_add_role_for_test("role-reviewer", cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, cx| {
+            assert_eq!(
+                root.add_role_runtime_options_for_test(cx),
+                Some(vec!["codex".to_owned(), "claude-code".to_owned()])
+            );
+            assert!(root.add_role_can_submit_for_test(cx));
+        })
+        .unwrap();
+
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}

@@ -328,11 +328,7 @@ impl NativeRoot {
                         Ok(catalog) => {
                             let roles: Vec<RoleChoice> =
                                 catalog.roles.into_iter().map(RoleChoice::from).collect();
-                            let runtimes: Vec<RuntimeChoice> = catalog
-                                .runtimes
-                                .iter()
-                                .filter_map(RuntimeChoice::remote)
-                                .collect();
+                            let runtimes = RuntimeChoice::remote_selectable(&catalog.runtimes);
                             if let Some(modal) = this.start_chat_modal.as_mut() {
                                 modal.roles = roles;
                                 modal.runtimes = runtimes;
@@ -793,6 +789,23 @@ impl NativeRoot {
         self.start_chat_modal
             .as_ref()
             .is_some_and(|modal| can_add(modal, cx))
+    }
+
+    pub(crate) fn add_role_runtime_options_for_test(&self, cx: &App) -> Option<Vec<String>> {
+        let modal = self.start_chat_modal.as_ref()?;
+        Some(
+            modal
+                .role_runtime_select
+                .read(cx)
+                .options()
+                .iter()
+                .map(|option| option.value.clone())
+                .collect(),
+        )
+    }
+
+    pub(crate) fn select_add_role_for_test(&mut self, role_id: &str, cx: &mut Context<Self>) {
+        self.select_start_chat_choice(StartChatSelection::Role, role_id, cx);
     }
 
     pub(crate) fn submit_add_role_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {

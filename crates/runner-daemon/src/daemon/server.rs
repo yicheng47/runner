@@ -26,10 +26,44 @@ pub struct Config {
 }
 #[derive(serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
+struct UsageSettings {
+    sidebar: bool,
+    codex: bool,
+    claude_code: bool,
+    antigravity: bool,
+}
+impl Default for UsageSettings {
+    fn default() -> Self {
+        Self {
+            sidebar: true,
+            codex: true,
+            claude_code: true,
+            antigravity: true,
+        }
+    }
+}
+impl UsageSettings {
+    fn sidebar_runtimes(&self) -> Vec<crate::model::Runtime> {
+        if !self.sidebar {
+            return Vec::new();
+        }
+        [
+            (crate::model::Runtime::Codex, self.codex),
+            (crate::model::Runtime::ClaudeCode, self.claude_code),
+            (crate::model::Runtime::Antigravity, self.antigravity),
+        ]
+        .into_iter()
+        .filter_map(|(runtime, enabled)| enabled.then_some(runtime))
+        .collect()
+    }
+}
+#[derive(serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct Settings {
     resume_on_launch: bool,
     disabled_agents: Vec<String>,
     enabled_agents: Vec<String>,
+    usage: UsageSettings,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -37,18 +71,32 @@ impl Default for Settings {
             resume_on_launch: true,
             disabled_agents: Vec::new(),
             enabled_agents: Vec::new(),
+            usage: UsageSettings::default(),
         }
     }
 }
 impl Settings {
+    fn load(app_data_dir: &std::path::Path) -> Self {
+        std::fs::read(app_data_dir.join("ui-settings.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
     fn runtimes(&self) -> Vec<crate::model::Runtime> {
         crate::model::Runtime::ALL
             .into_iter()
             .filter(|runtime| {
                 !runtime.is_shell()
-                    && !self.disabled_agents.iter().any(|key| key == runtime.key())
+                    && !self
+                        .disabled_agents
+                        .iter()
+                        .any(|key| key.trim() == runtime.key())
                     && (runner_core::protocol::runtime_metadata::runtime_default_enabled(*runtime)
-                        || self.enabled_agents.iter().any(|key| key == runtime.key()))
+                        || self
+                            .enabled_agents
+                            .iter()
+                            .any(|key| key.trim() == runtime.key()))
             })
             .collect()
     }
@@ -84,11 +132,9 @@ pub unsafe fn run(config: Config) -> Result<()> {
         }
     }
     let hash = daemon_process::executable_hash(&std::env::current_exe()?)?;
-    let settings: Settings = std::fs::read(config.paths.app_data_dir.join("ui-settings.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
+    let settings = Settings::load(&config.paths.app_data_dir);
     let core = super::boot::boot(&config.paths, settings.runtimes(), false)?;
+    core.usage.set_sidebar(settings.usage.sidebar_runtimes());
     if config.isolated {
         core.runtime_discovery.write().unwrap().checking = false;
     }

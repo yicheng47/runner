@@ -4,10 +4,12 @@ impl NativeRoot {
     pub(crate) fn handle_app_store_update(&mut self, cx: &mut Context<Self>) {
         let _turn = crate::stall_watchdog::enter_turn("root.store_update");
         let core = self.core(cx).clone();
-        let enabled = self.settings(cx).model_runtimes();
-        let checked: Vec<_> = enabled
-            .iter()
-            .copied()
+        let enabled = self.settings(cx).enabled_runtimes();
+        let sidebar = self.settings(cx).usage.sidebar_runtimes();
+        let checked: Vec<_> = self
+            .settings(cx)
+            .model_runtimes()
+            .into_iter()
             .filter(|runtime| {
                 self.settings(cx)
                     .usage
@@ -23,6 +25,12 @@ impl NativeRoot {
             && core.usage_set_checked(checked.clone()).is_ok()
         {
             self.usage.checked = Some(checked);
+        }
+        if !store.daemon_disconnected
+            && self.usage.sidebar.as_ref() != Some(&sidebar)
+            && core.usage_set_sidebar(sidebar.clone()).is_ok()
+        {
+            self.usage.sidebar = Some(sidebar);
         }
         if !store.daemon_disconnected && self.usage.enabled.as_ref() != Some(&enabled) {
             if let Ok(changed) = core.usage_set_enabled(enabled.clone()) {
