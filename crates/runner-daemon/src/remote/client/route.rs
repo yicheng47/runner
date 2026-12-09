@@ -2020,6 +2020,10 @@ async fn run(
         }
         retry_after_until = None;
         let answers_ping = welcome.features.iter().any(|feature| feature == "ping");
+        let can_resume = welcome
+            .features
+            .iter()
+            .any(|feature| feature == c::TERMINAL_RESUME_FEATURE);
         *handle.features.lock().unwrap() = welcome.features;
         let _ = network.borrow_and_update();
         handle.generation.fetch_add(1, Ordering::AcqRel);
@@ -2043,7 +2047,7 @@ async fn run(
             echo: Echo::default(),
             ping_ms: None,
         };
-        if let Err(error) = terminals.reattach(&mut session, &handle) {
+        if let Err(error) = terminals.reattach(&mut session, &handle, can_resume) {
             log::warn!(
                 "{}",
                 format_drop_log(&computer.id, &RouteError::protocol(error))
@@ -2419,6 +2423,9 @@ async fn run(
                             match message {
                                 c::HostMessage::Result(result) => {
                                     if session.pending.contains_key(&result.id) { last_use = Instant::now(); }
+                                    if let Err(err) = terminals.attach_result(result.id, &result.result, &mut session, &handle) {
+                                        return SessionOutcome::Lost(err.into());
+                                    }
                                     if let Some(overview) = session.result(result, &mut feeds) {
                                         if !followers.is_empty() { client.0.events.emit("remote/overview", &serde_json::json!({"computer":computer.id,"overview":overview})); }
                                     }
@@ -2894,7 +2901,7 @@ mod tests {
         handle.remember_viewports(&mut terminals);
         drop(old);
         let (mut fresh, _) = session().await;
-        terminals.reattach(&mut fresh, &handle).unwrap();
+        terminals.reattach(&mut fresh, &handle, true).unwrap();
         let attach: c::ClientMessage = serde_json::from_slice(&fresh.outgoing[0].bytes).unwrap();
         assert!(matches!(
             attach,
@@ -2905,6 +2912,293 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn reattach_sends_resume_only_when_host_advertises_terminal_resume_and_snapshot_exists() {
+        let (mut old, handle) = session().await;
+        let mut terminals = terminal::Terminals::default();
+        let (reply, rx) = oneshot::channel();
+        terminals
+            .attach(
+                RemoteTerminal {
+                    computer: "2".into(),
+                    session: "s1".into(),
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 0,
+                    cell_height: 0,
+                    take_control: true,
+                },
+                reply,
+                &mut old,
+                &handle,
+            )
+            .unwrap();
+        terminals
+            .message(
+                c::HostMessage::Snapshot(c::Snapshot {
+                    session: "s1".into(),
+                    seq: 7,
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 0,
+                    cell_height: 0,
+                    data: c::TerminalBytes(b"hello".to_vec()),
+                    more: false,
+                    preceding_char: None,
+                    unfinished_len: 0,
+                }),
+                &handle,
+            )
+            .unwrap();
+        terminals
+            .message(
+                c::HostMessage::Resized(c::Resized {
+                    session: "s1".into(),
+                    seq: 7,
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 0,
+                    cell_height: 0,
+                    controller: c::Controller::You,
+                }),
+                &handle,
+            )
+            .unwrap();
+        let _attachment = rx.await.unwrap().unwrap();
+        terminals
+            .message(
+                c::HostMessage::Output(c::Output {
+                    session: "s1".into(),
+                    seq: 8,
+                    data: c::TerminalBytes(b" world".to_vec()),
+                }),
+                &handle,
+            )
+            .unwrap();
+
+        terminals.disconnected("route lost");
+        drop(old);
+
+        // Against a host advertising terminalResume: attach carries resume=8 and keeps snapshot/replay.
+        let (mut fresh_new, _) = session().await;
+        terminals.reattach(&mut fresh_new, &handle, true).unwrap();
+        let raw_new: serde_json::Value =
+            serde_json::from_slice(&fresh_new.outgoing[0].bytes).unwrap();
+        assert_eq!(raw_new["type"], "attach");
+        assert_eq!(raw_new["control"], "ifFree");
+        assert_eq!(raw_new["resume"], 8);
+        let req_id = raw_new["id"].as_u64().unwrap();
+        terminals
+            .attach_result(
+                req_id,
+                &serde_json::json!({"resumed": true}),
+                &mut fresh_new,
+                &handle,
+            )
+            .unwrap();
+
+        // Against an older host without terminalResume: attach omits resume even when eligible.
+        terminals.disconnected("route lost");
+        let (mut fresh_old, _) = session().await;
+        terminals.reattach(&mut fresh_old, &handle, false).unwrap();
+        let raw_old: serde_json::Value =
+            serde_json::from_slice(&fresh_old.outgoing[0].bytes).unwrap();
+        assert_eq!(raw_old["type"], "attach");
+        assert_eq!(raw_old["control"], "ifFree");
+        assert!(raw_old.get("resume").is_none());
+    }
+
+    #[tokio::test]
+    async fn second_disconnect_during_fallback_or_pending_attach_omits_resume_until_snapshot_completes(
+    ) {
+        let (mut old, handle) = session().await;
+        let mut terminals = terminal::Terminals::default();
+        let (reply, rx) = oneshot::channel();
+        terminals
+            .attach(
+                RemoteTerminal {
+                    computer: "2".into(),
+                    session: "s1".into(),
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 0,
+                    cell_height: 0,
+                    take_control: true,
+                },
+                reply,
+                &mut old,
+                &handle,
+            )
+            .unwrap();
+        terminals
+            .message(
+                c::HostMessage::Snapshot(c::Snapshot {
+                    session: "s1".into(),
+                    seq: 7,
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 0,
+                    cell_height: 0,
+                    data: c::TerminalBytes(b"screen-A".to_vec()),
+                    more: false,
+                    preceding_char: None,
+                    unfinished_len: 0,
+                }),
+                &handle,
+            )
+            .unwrap();
+        terminals
+            .message(
+                c::HostMessage::Resized(c::Resized {
+                    session: "s1".into(),
+                    seq: 7,
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 0,
+                    cell_height: 0,
+                    controller: c::Controller::You,
+                }),
+                &handle,
+            )
+            .unwrap();
+        let mut attachment = rx.await.unwrap().unwrap();
+        assert_eq!(attachment.snapshot.bytes, b"screen-A");
+        terminals
+            .message(
+                c::HostMessage::Output(c::Output {
+                    session: "s1".into(),
+                    seq: 8,
+                    data: c::TerminalBytes(b" tail-A".to_vec()),
+                }),
+                &handle,
+            )
+            .unwrap();
+        assert!(matches!(
+            attachment.frames.recv().unwrap(),
+            runner_core::protocol::terminal::TerminalFrame::Output { seq: 8, ref bytes }
+                if bytes == b" tail-A"
+        ));
+
+        // 1. Disconnect while reattach is still awaiting its reply: next reconnect must omit resume.
+        terminals.disconnected("drop-1");
+        let (mut s2, _) = session().await;
+        terminals.reattach(&mut s2, &handle, true).unwrap();
+        let first_reattach: serde_json::Value =
+            serde_json::from_slice(&s2.outgoing[0].bytes).unwrap();
+        assert_eq!(first_reattach["resume"], 8);
+
+        terminals.disconnected("drop-2-awaiting-reply");
+        let (mut s3, _) = session().await;
+        terminals.reattach(&mut s3, &handle, true).unwrap();
+        let after_pending_drop: serde_json::Value =
+            serde_json::from_slice(&s3.outgoing[0].bytes).unwrap();
+        assert!(
+            after_pending_drop.get("resume").is_none(),
+            "second drop while awaiting attach reply must force snapshot fallback"
+        );
+
+        // 2. Host replies null and sends a partial replacement snapshot with overlapping seq 7,
+        //    then drops before the final resized marker: next reconnect must STILL omit resume.
+        let req3 = after_pending_drop["id"].as_u64().unwrap();
+        terminals
+            .attach_result(req3, &serde_json::Value::Null, &mut s3, &handle)
+            .unwrap();
+        terminals
+            .message(
+                c::HostMessage::Snapshot(c::Snapshot {
+                    session: "s1".into(),
+                    seq: 7,
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 0,
+                    cell_height: 0,
+                    data: c::TerminalBytes(b"screen-B-part1".to_vec()),
+                    more: false,
+                    preceding_char: None,
+                    unfinished_len: 0,
+                }),
+                &handle,
+            )
+            .unwrap();
+        terminals.disconnected("drop-3-before-resized");
+        let (mut s4, _) = session().await;
+        terminals.reattach(&mut s4, &handle, true).unwrap();
+        let after_partial_drop: serde_json::Value =
+            serde_json::from_slice(&s4.outgoing[0].bytes).unwrap();
+        assert!(
+            after_partial_drop.get("resume").is_none(),
+            "disconnect before replacement snapshot's resized marker must force snapshot fallback"
+        );
+
+        // 3. Only after the replacement snapshot AND its final resized marker are applied does
+        //    resume eligibility return (with the replacement snapshot's seq).
+        let req4 = after_partial_drop["id"].as_u64().unwrap();
+        terminals
+            .attach_result(req4, &serde_json::Value::Null, &mut s4, &handle)
+            .unwrap();
+        terminals
+            .message(
+                c::HostMessage::Snapshot(c::Snapshot {
+                    session: "s1".into(),
+                    seq: 7,
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 0,
+                    cell_height: 0,
+                    data: c::TerminalBytes(b"screen-B".to_vec()),
+                    more: false,
+                    preceding_char: None,
+                    unfinished_len: 0,
+                }),
+                &handle,
+            )
+            .unwrap();
+        terminals
+            .message(
+                c::HostMessage::Resized(c::Resized {
+                    session: "s1".into(),
+                    seq: 7,
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 0,
+                    cell_height: 0,
+                    controller: c::Controller::You,
+                }),
+                &handle,
+            )
+            .unwrap();
+        assert!(matches!(
+            attachment.frames.recv().unwrap(),
+            runner_core::protocol::terminal::TerminalFrame::Resync
+        ));
+        let (reply_b, rx_b) = oneshot::channel();
+        terminals
+            .attach(
+                RemoteTerminal {
+                    computer: "2".into(),
+                    session: "s1".into(),
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 0,
+                    cell_height: 0,
+                    take_control: false,
+                },
+                reply_b,
+                &mut s4,
+                &handle,
+            )
+            .unwrap();
+        let attached_b = rx_b.await.unwrap().unwrap();
+        assert_eq!(attached_b.snapshot.seq, 7);
+        assert_eq!(attached_b.snapshot.bytes, b"screen-B");
+        terminals.disconnected("drop-4-after-complete-snapshot");
+        let (mut s5, _) = session().await;
+        terminals.reattach(&mut s5, &handle, true).unwrap();
+        let eligible_again: serde_json::Value =
+            serde_json::from_slice(&s5.outgoing[0].bytes).unwrap();
+        assert_eq!(eligible_again["resume"], 7);
     }
 
     #[tokio::test]

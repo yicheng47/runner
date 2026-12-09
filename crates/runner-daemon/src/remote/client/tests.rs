@@ -150,6 +150,7 @@ struct Fixture {
     wake_released: watch::Sender<u64>,
     wall: Arc<StdMutex<chrono::DateTime<chrono::Utc>>>,
     core: Arc<TestCore>,
+    linger: Arc<crate::companion::LingerStore>,
     root: tempfile::TempDir,
     cancel: CancellationToken,
     store: Arc<dyn SecretStore>,
@@ -171,6 +172,14 @@ impl Fixture {
             .iter()
             .copied()
             .filter(|feature| *feature != "ping")
+            .collect();
+        Self::with_host(Arc::new(MemoryStore::default()), &features).await
+    }
+    async fn without_terminal_resume() -> Self {
+        let features: Vec<_> = crate::companion::FEATURES
+            .iter()
+            .copied()
+            .filter(|feature| *feature != c::TERMINAL_RESUME_FEATURE)
             .collect();
         Self::with_host(Arc::new(MemoryStore::default()), &features).await
     }
@@ -270,7 +279,9 @@ impl Fixture {
             since: chrono::Utc::now(),
         };
         let writes = Arc::new(TrustWrites::default());
-        let mut channels = Channels::new(writes.clone(), companion);
+        let linger = crate::companion::LingerStore::new();
+        let fixture_linger = linger.clone();
+        let mut channels = Channels::new(writes.clone(), companion, linger.clone());
         channels.features = features.to_vec();
         let path = root.path().to_path_buf();
         let stop = cancel.clone();
@@ -311,6 +322,19 @@ impl Fixture {
                             RelayCommand::Host(command, reply) => {
                                 let revoke = if let HostCommand::RevokeDevice(f) = &command { Some(f.clone()) } else { None };
                                 let (effects, _) = machine.step(Input::Command(command), chrono::Utc::now(), &mut || 0).unwrap();
+                                if machine.shutting_down
+                                    || matches!(
+                                        machine.status.state,
+                                        RemoteState::Off
+                                            | RemoteState::Paused
+                                            | RemoteState::Stopped { .. }
+                                    )
+                                {
+                                    linger.drop_all();
+                                }
+                                if let Some(f) = &revoke {
+                                    linger.revoke_device(f);
+                                }
                                 let frames = if effects.iter().any(|e| matches!(e, super::super::machine::Effect::Close)) {
                                     for socket in sockets.values_mut() { let _ = socket.send(Message::Close(None)).await; }
                                     sockets.clear(); for id in 1..next { channels.closed(id); } Vec::new()
@@ -339,6 +363,7 @@ impl Fixture {
             wake_released,
             wall,
             core,
+            linger: fixture_linger,
             root,
             cancel,
             store,
@@ -389,6 +414,7 @@ struct TestCore {
     streams: StdMutex<Vec<std::sync::mpsc::Sender<TerminalFrame>>>,
     sizes: StdMutex<Vec<(u16, u16, &'static str)>>,
     attaches: AtomicU32,
+    resumes: AtomicU32,
     overviews: AtomicU32,
     stopped: AtomicBool,
     closed: tokio::sync::Notify,
@@ -556,8 +582,25 @@ impl crate::companion::core::Core for TestCore {
         let target = target.to_owned();
         Ok(crate::companion::core::Attachment {
             terminal,
-            resync: Arc::new(move || self.clone().terminal(&target, history)),
+            resync: Arc::new(move |_| self.clone().terminal(&target, history)),
         })
+    }
+    fn reattach_channel(
+        &self,
+        session: &str,
+        subscriber: u64,
+        channel: u64,
+    ) -> crate::companion::core::Result<bool> {
+        if let Some(core) = self.backend.get() {
+            return core.reattach_channel(session, subscriber, channel);
+        }
+        self.resumes.fetch_add(1, Ordering::Relaxed);
+        Ok(true)
+    }
+    fn controller_cutoff_seq(&self, session: &str) -> Option<u64> {
+        self.backend
+            .get()
+            .and_then(|core| core.controller_cutoff_seq(session))
     }
     fn resize(
         &self,
@@ -1328,6 +1371,7 @@ async fn a_client_without_credit_does_not_stall_a_second_client() {
                 cell_height: None,
                 control: c::ControlMode::IfFree,
                 history: None,
+                resume: None,
             }))
             .unwrap(),
         )
@@ -1352,7 +1396,7 @@ async fn unused_channel_closes_after_a_minute() {
 
 #[tokio::test(start_paused = true)]
 async fn dropped_terminal_reconnects_with_snapshot_and_does_not_replay_input() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::without_terminal_resume().await;
     fixture.pair().await;
     let config = RemoteTerminal {
         computer: "2".into(),
@@ -1757,7 +1801,7 @@ async fn a_joining_subscriber_replays_snapshot_output_and_resize_without_invalid
 }
 #[tokio::test(start_paused = true)]
 async fn two_subscribers_recover_repeatedly_and_settle_without_a_resync_loop() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::without_terminal_resume().await;
     fixture.pair().await;
     let mut first = fixture.client.attach(terminal_config()).await.unwrap();
     let mut second = fixture.client.attach(terminal_config()).await.unwrap();
@@ -3442,7 +3486,9 @@ async fn client_two_sleep_wake_cycles_preserve_terminal_io_and_open_one_writer_p
                     .unwrap()
                     .values()
                     .any(|r| r.ready.load(Ordering::Acquire))
-                    && fixture.core.attaches.load(Ordering::Relaxed) > cycle
+                    && (fixture.core.attaches.load(Ordering::Relaxed)
+                        + fixture.core.resumes.load(Ordering::Relaxed))
+                        > cycle
                 {
                     break;
                 }
@@ -3555,7 +3601,11 @@ async fn client_coordinator_writer_exit_before_power_rx_preserves_session_via_se
     })
     .await
     .expect("preserved route must reconnect and push overview on Wake");
-    assert!(fixture.core.attaches.load(Ordering::Relaxed) >= 2);
+    assert!(
+        fixture.core.attaches.load(Ordering::Relaxed)
+            + fixture.core.resumes.load(Ordering::Relaxed)
+            >= 2
+    );
 }
 
 #[tokio::test]

@@ -63,6 +63,7 @@ const CLIENT_FIXTURES: &[&str] = &[
     "post_everyone",
     "attach",
     "attach_if_free",
+    "attach_resume",
     "input",
     "take_control",
     "viewport",
@@ -87,6 +88,7 @@ const HOST_FIXTURES: &[&str] = &[
     "result_project",
     "result_delete_project",
     "result_empty",
+    "result_attach_resumed",
     "result_overview",
     "result_feed",
     "result_feed_start",
@@ -881,6 +883,7 @@ fn browser_sizes_clamp_both_axes_to_the_approved_bounds() {
             cell_height: None,
             control: ControlMode::Take,
             history: None,
+            resume: None,
         };
         let viewport = ViewportRequest {
             id: 2,
@@ -1858,4 +1861,49 @@ fn usage_agent_sidebar_and_catalog_runtime_enabled_default_to_true_and_round_tri
     let decoded: Catalog = serde_json::from_value(wire).unwrap();
     assert_eq!(decoded, catalog);
     assert!(!decoded.runtimes[0].enabled);
+}
+
+#[test]
+fn attach_resume_field_is_optional_validated_and_round_trips() {
+    let ClientMessage::Attach(without) = decode("attach_if_free") else {
+        panic!("attach expected")
+    };
+    assert_eq!(without.resume, None);
+    assert!(serde_json::to_value(ClientMessage::Attach(without))
+        .unwrap()
+        .get("resume")
+        .is_none());
+
+    let ClientMessage::Attach(with_resume) = decode("attach_resume") else {
+        panic!("attach expected")
+    };
+    assert_eq!(with_resume.resume, Some(42));
+    assert_eq!(
+        serde_json::to_value(ClientMessage::Attach(with_resume)).unwrap(),
+        fixture("attach_resume")
+    );
+
+    let mut null_resume = fixture("attach_resume");
+    null_resume["resume"] = json!(null);
+    let ClientMessage::Attach(decoded) =
+        ClientMessage::decode(&serde_json::to_vec(&null_resume).unwrap()).unwrap()
+    else {
+        panic!("attach expected")
+    };
+    assert_eq!(decoded.resume, None);
+
+    for bad in [json!(-1), json!("42"), json!(true)] {
+        let mut invalid = fixture("attach_resume");
+        invalid["resume"] = bad;
+        let error = ClientMessage::decode(&serde_json::to_vec(&invalid).unwrap()).unwrap_err();
+        assert_eq!(error.id, Some(19));
+        assert_eq!(error.code, ErrorCode::BadRequest);
+        assert!(error.message.contains("field resume must be"), "{error:?}");
+    }
+
+    let HostMessage::Result(resumed) = decode("result_attach_resumed") else {
+        panic!("result expected")
+    };
+    assert_eq!(resumed.id, 19);
+    assert_eq!(resumed.result, json!({"resumed": true}));
 }

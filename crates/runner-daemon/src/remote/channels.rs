@@ -64,6 +64,8 @@ pub(super) enum Decision {
         transport: Box<Transport>,
         reply: Option<Vec<u8>>,
         name: String,
+        fingerprint: String,
+        linger_token: crate::companion::LingerToken,
     },
     Reject(Reject),
 }
@@ -87,6 +89,7 @@ pub(super) struct Channels {
     rx: mpsc::Receiver<Event>,
     pub writes: Arc<TrustWrites>,
     companion: Arc<std::sync::OnceLock<Arc<dyn crate::companion::core::Core>>>,
+    linger: Arc<crate::companion::LingerStore>,
     initialize_slots: Arc<Semaphore>,
     initialize_timeout: Duration,
     pub(super) features: Vec<&'static str>,
@@ -237,24 +240,34 @@ impl TrustWrites {
                 &serde_json::json!({"name":device.name,"fingerprint":device.fingerprint}),
             );
         }
+        let Some(routes) = routes else {
+            return;
+        };
         let Some(_) = routes
-            .and_then(|routes| routes.entries.get_mut(&channel))
+            .entries
+            .get_mut(&channel)
             .filter(|entry| entry.instance == instance)
         else {
             return;
         };
+        let linger = routes.linger.clone();
         let decision = match completion.result {
-            Ok((Some(transport), response, fingerprint)) => Decision::Open {
-                transport: Box::new(transport),
-                reply: response,
-                name: machine
-                    .trust
-                    .devices
-                    .iter()
-                    .find(|device| device.fingerprint == fingerprint)
-                    .map(|device| device.name.clone())
-                    .unwrap_or_default(),
-            },
+            Ok((Some(transport), response, fingerprint)) => {
+                let linger_token = linger.token(&fingerprint);
+                Decision::Open {
+                    transport: Box::new(transport),
+                    reply: response,
+                    name: machine
+                        .trust
+                        .devices
+                        .iter()
+                        .find(|device| device.fingerprint == fingerprint)
+                        .map(|device| device.name.clone())
+                        .unwrap_or_default(),
+                    fingerprint,
+                    linger_token,
+                }
+            }
             Ok((None, Some(response), _)) => Decision::Reply(response),
             Ok(_) => Decision::Reject(Reject::BadHandshake),
             Err(reason) => {
@@ -283,6 +296,7 @@ impl Channels {
     pub fn new(
         writes: Arc<TrustWrites>,
         companion: Arc<std::sync::OnceLock<Arc<dyn crate::companion::core::Core>>>,
+        linger: Arc<crate::companion::LingerStore>,
     ) -> Self {
         let (tx, rx) = mpsc::channel(64);
         Self {
@@ -291,6 +305,7 @@ impl Channels {
             rx,
             writes,
             companion,
+            linger,
             initialize_slots: Arc::new(Semaphore::new(MAX_CHANNELS)),
             initialize_timeout: crate::companion::INITIALIZE_TIMEOUT,
             features: crate::companion::FEATURES.to_vec(),
@@ -324,6 +339,7 @@ impl Channels {
             features: self.features.iter().map(|name| (*name).into()).collect(),
         };
         let companion = self.companion.clone();
+        let linger = self.linger.clone();
         let initialize_slots = self.initialize_slots.clone();
         let initialize_timeout = self.initialize_timeout;
         let task = tokio::spawn(async move {
@@ -336,6 +352,7 @@ impl Channels {
                 initialize_timeout,
                 welcome,
                 companion,
+                linger,
                 initialize_slots,
             ))
             .catch_unwind()
@@ -669,10 +686,24 @@ pub(super) fn close_message(channel: u32) -> Message {
 
 pub(super) fn transition(
     channels: &mut Option<Channels>,
+    linger: &crate::companion::LingerStore,
     machine: &mut Machine,
     effects: &[super::machine::Effect],
     revoke: Option<&str>,
 ) -> Vec<Message> {
+    let remote_off = machine.shutting_down
+        || matches!(
+            machine.status.state,
+            remote::RemoteState::Off
+                | remote::RemoteState::Paused
+                | remote::RemoteState::Stopped { .. }
+        );
+    if remote_off {
+        linger.drop_all();
+    }
+    if let Some(fingerprint) = revoke {
+        linger.revoke_device(fingerprint);
+    }
     if effects.iter().any(|effect| {
         matches!(
             effect,
@@ -720,6 +751,7 @@ async fn serve(
     initialize_timeout: Duration,
     welcome: companion::Welcome,
     core: Arc<std::sync::OnceLock<Arc<dyn crate::companion::core::Core>>>,
+    linger: Arc<crate::companion::LingerStore>,
     initialize_slots: Arc<Semaphore>,
 ) -> Result<(), &'static str> {
     let handshake = async {
@@ -740,11 +772,18 @@ async fn serve(
                     transport,
                     reply,
                     name,
+                    fingerprint,
+                    linger_token,
                 } => {
                     if let Some(frame) = reply {
                         send(tx, id, instance, frame).await?;
                     }
-                    return Ok::<_, &'static str>(Some((*transport, name)));
+                    return Ok::<_, &'static str>(Some((
+                        *transport,
+                        name,
+                        fingerprint,
+                        linger_token,
+                    )));
                 }
                 Decision::Reject(reason) => {
                     send(tx, id, instance, reason.frame()).await?;
@@ -760,7 +799,7 @@ async fn serve(
             return Err("handshake deadline");
         }
     };
-    let Some((transport, name)) = transport else {
+    let Some((transport, name, fingerprint, linger_token)) = transport else {
         return Ok(());
     };
     let mut records = Records::new(transport);
@@ -837,9 +876,23 @@ async fn serve(
                             .clone()
                             .try_acquire_owned()
                             .map_err(|_| "core unavailable")?;
-                        let mut serving =
+                        let mut serving = if welcome
+                            .features
+                            .iter()
+                            .any(|feature| feature == companion::TERMINAL_RESUME_FEATURE)
+                        {
+                            crate::companion::Adapter::with_linger(
+                                core.clone(),
+                                instance,
+                                name.clone(),
+                                linger.clone(),
+                                fingerprint.clone(),
+                                linger_token,
+                            )
+                        } else {
                             crate::companion::Adapter::new(core.clone(), instance, name.clone())
-                                .map_err(|_| "core unavailable")?;
+                        }
+                        .map_err(|_| "core unavailable")?;
                         serving.set_initialize_timeout(initialize_timeout);
                         serving.initialize_with_permit(Some(permit)).await?;
                         adapter = Some(serving);

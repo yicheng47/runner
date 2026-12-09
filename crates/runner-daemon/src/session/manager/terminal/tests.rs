@@ -2654,6 +2654,7 @@ async fn companion_backlog_sends_final_snapshot_after_exit_for_both_queue_limits
                 cell_height: None,
                 control: ControlMode::Take,
                 history: Some(0),
+                resume: None,
             }))
             .await
             .unwrap();
@@ -3528,6 +3529,7 @@ async fn companion_strips_30mib_kitty_transmission_without_empty_frame_or_resync
             cell_height: Some(20),
             control: ControlMode::Take,
             history: Some(0),
+            resume: None,
         }))
         .await
         .unwrap();

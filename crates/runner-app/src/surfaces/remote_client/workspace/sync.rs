@@ -715,19 +715,29 @@ impl RemoteClient {
             .as_ref()
             .map(|overview| remote.open_sessions(overview))
             .unwrap_or_default();
-        let mut retained = if remote.connection == Connection::Connected {
+        let mut retained = if matches!(
+            remote.connection,
+            Connection::Connected | Connection::Reconnecting
+        ) {
             open.clone()
         } else {
             HashSet::new()
         };
         retained.retain(|id| !secondary_visible.contains(id));
+        let retained_pending = if remote.connection == Connection::Connected {
+            retained.clone()
+        } else {
+            HashSet::new()
+        };
         // A hidden chat dropped only because the route is down recovers
         // without taking control, as a visible one does.
         let dropped = remote
             .terminals
             .keys()
-            .chain(remote.pending.keys())
             .filter(|id| !ids.contains(id) && !retained.contains(*id) && open.contains(*id))
+            .chain(remote.pending.keys().filter(|id| {
+                !ids.contains(id) && !retained_pending.contains(*id) && open.contains(*id)
+            }))
             .cloned()
             .collect::<Vec<_>>();
         remote.recovery.extend(dropped);
@@ -750,9 +760,9 @@ impl RemoteClient {
         remote
             .terminals
             .retain(|id, _| ids.contains(id) || retained.contains(id));
-        remote
-            .pending
-            .retain(|id, _| (ids.contains(id) && running.contains(id)) || retained.contains(id));
+        remote.pending.retain(|id, _| {
+            (ids.contains(id) && running.contains(id)) || retained_pending.contains(id)
+        });
         remote.errors.retain(|id| running.contains(id));
         remote.prune_opened_tabs();
         if remote.connection != Connection::Connected {

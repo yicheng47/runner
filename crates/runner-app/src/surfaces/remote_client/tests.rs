@@ -5558,6 +5558,135 @@ fn hidden_remote_chats_recover_without_taking_control() {
 }
 
 #[test]
+fn hidden_remote_tabs_keep_mirrors_across_transient_reconnect_but_teardown_on_daemon_loss_and_closure(
+) {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    fake.set_overview(two_tab_overview());
+    cx.run_until_parked();
+    let window = add_window(&mut cx, &store, temp.path(), "remote-tab-reconnecting");
+    window
+        .update(&mut cx, |root, window, cx| {
+            root.choose_computer(computers()[1].clone(), false, window, cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let select = |cx: &mut TestAppContext, item: Item| {
+        window
+            .update(cx, |root, _, cx| root.select_remote_item(item, cx))
+            .unwrap();
+        cx.run_until_parked();
+    };
+    let mirror = |cx: &mut TestAppContext, id: &str| {
+        window
+            .read_with(cx, |root, _| {
+                root.remote_client
+                    .workspace()
+                    .unwrap()
+                    .terminals
+                    .get(id)
+                    .map(|pane| pane.attachment.terminal.clone())
+            })
+            .unwrap()
+    };
+    let attached = |fake: &Fake| {
+        fake.attaches
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|config| (config.session.clone(), config.take_control))
+            .collect::<Vec<_>>()
+    };
+
+    let mirror_s = mirror(&mut cx, "s").expect("first tab attached");
+    select(&mut cx, Item::Tab("tab-b".into()));
+    let mirror_b = mirror(&mut cx, "b").expect("second tab attached");
+    assert_eq!(
+        attached(&fake),
+        vec![("s".to_owned(), true), ("b".to_owned(), true)]
+    );
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), 0);
+
+    // Transient route reconnect keeps both visible and hidden attached mirrors intact.
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer":"host","state":"reconnecting","error":"route closed"}),
+    );
+    cx.run_until_parked();
+    assert!(Arc::ptr_eq(
+        &mirror_s,
+        &mirror(&mut cx, "s").expect("hidden mirror kept during reconnecting")
+    ));
+    assert!(Arc::ptr_eq(
+        &mirror_b,
+        &mirror(&mut cx, "b").expect("visible mirror kept during reconnecting")
+    ));
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), 0);
+
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer":"host","state":"connected","error":""}),
+    );
+    cx.run_until_parked();
+    assert!(Arc::ptr_eq(
+        &mirror_s,
+        &mirror(&mut cx, "s").expect("hidden mirror kept after reconnect")
+    ));
+    assert!(Arc::ptr_eq(
+        &mirror_b,
+        &mirror(&mut cx, "b").expect("visible mirror kept after reconnect")
+    ));
+    select(&mut cx, Item::Tab("remote-tab".into()));
+    assert!(Arc::ptr_eq(
+        &mirror_s,
+        &mirror(&mut cx, "s").expect("revisited hidden tab keeps same mirror")
+    ));
+    assert_eq!(attached(&fake).len(), 2);
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), 0);
+
+    // Terminal closure while reconnecting still tears down the stopped hidden tab.
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer":"host","state":"reconnecting","error":"route closed"}),
+    );
+    cx.run_until_parked();
+    let mut stopped_b = two_tab_overview();
+    stopped_b.sessions.get_mut("b").unwrap().status.status = Status::Stopped;
+    fake.set_overview(stopped_b);
+    cx.run_until_parked();
+    assert!(
+        mirror(&mut cx, "b").is_none(),
+        "stopped hidden terminal detaches during reconnecting"
+    );
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), 1);
+
+    // Restore both tabs, then verify daemon loss still tears down all mirrors.
+    fake.set_overview(two_tab_overview());
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer":"host","state":"connected","error":""}),
+    );
+    cx.run_until_parked();
+    select(&mut cx, Item::Tab("tab-b".into()));
+    assert!(mirror(&mut cx, "b").is_some());
+    select(&mut cx, Item::Tab("remote-tab".into()));
+    assert!(mirror(&mut cx, "b").is_some());
+
+    fake.emit("daemon/disconnected", serde_json::Value::Null);
+    fake.emit("daemon/reconnected", serde_json::Value::Null);
+    cx.run_until_parked();
+    assert!(
+        mirror(&mut cx, "b").is_none(),
+        "daemon loss tears down hidden terminal"
+    );
+    let fresh_s = mirror(&mut cx, "s").expect("visible terminal reattaches after daemon recovery");
+    assert!(!Arc::ptr_eq(&mirror_s, &fresh_s));
+    assert_eq!(attached(&fake).last(), Some(&("s".to_owned(), false)));
+}
+
+#[test]
 fn mission_members_use_the_shared_workspace_and_empty_shells_draw_no_drawer() {
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     let temp = tempfile::tempdir().unwrap();

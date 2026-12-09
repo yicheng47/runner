@@ -26,7 +26,7 @@ pub struct Failure(
 
 pub struct Attachment {
     pub terminal: TerminalAttachment,
-    pub resync: Arc<dyn Fn() -> Result<TerminalAttachment> + Send + Sync>,
+    pub resync: Arc<dyn Fn(u64) -> Result<TerminalAttachment> + Send + Sync>,
 }
 
 pub trait Core: Send + Sync {
@@ -87,6 +87,12 @@ pub trait Core: Send + Sync {
     ) -> Result<()>;
     fn input(&self, session: &str, channel: u64, bytes: &[u8]) -> Result<()>;
     fn detach(&self, session: &str, subscriber: u64, channel: u64, release: bool);
+    fn reattach_channel(&self, _session: &str, _subscriber: u64, _channel: u64) -> Result<bool> {
+        Ok(true)
+    }
+    fn controller_cutoff_seq(&self, _session: &str) -> Option<u64> {
+        None
+    }
     fn closed_reason(&self, session: &str) -> ClosedReason;
     fn release_channel(&self, channel: u64);
     fn sync_overview_watches(
@@ -206,7 +212,7 @@ impl Core for DaemonCore {
         let core = Arc::downgrade(&core);
         Ok(Attachment {
             terminal,
-            resync: Arc::new(move || {
+            resync: Arc::new(move |channel| {
                 let attachment = source.attach().map_err(failed)?;
                 let core = core.upgrade().ok_or(Failure(
                     ErrorCode::Failed,
@@ -282,6 +288,16 @@ impl Core for DaemonCore {
                 log::warn!("release terminal control: {error}");
             }
         }
+    }
+    fn reattach_channel(&self, session: &str, subscriber: u64, channel: u64) -> Result<bool> {
+        let core = self.terminal(session)?;
+        core.sessions
+            .browser_reattach_subscriber(session, subscriber, channel, &core.db)
+            .map_err(failed)
+    }
+    fn controller_cutoff_seq(&self, session: &str) -> Option<u64> {
+        let core = self.core().ok()?;
+        core.sessions.browser_controller_cutoff_seq(session)
     }
     fn release_channel(&self, channel: u64) {
         if let Ok(core) = self.core() {

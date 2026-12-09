@@ -421,3 +421,224 @@ async fn a_two_hundred_kib_ipc_paste_arrives_whole_and_in_order_on_a_healthy_rou
     assert_eq!(fixture.relay.opens.load(Ordering::Relaxed), 1);
     drop(attachment);
 }
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_within_resume_buffer_continues_without_resync_and_preserves_replay() {
+    let fixture = Fixture::new().await;
+    fixture.pair().await;
+    let first = fixture.client.attach(terminal_config()).await.unwrap();
+    assert_eq!(first.snapshot.seq, 10);
+    assert_eq!(fixture.core.attaches.load(Ordering::Relaxed), 1);
+
+    let tx = fixture.core.streams.lock().unwrap().last().unwrap().clone();
+    tx.send(TerminalFrame::Output {
+        seq: 1,
+        bytes: b"before-drop".to_vec().into(),
+    })
+    .unwrap();
+    let (first, frame) = receive_terminal(first).await;
+    assert!(
+        matches!(frame, TerminalFrame::Output { seq: 11, ref bytes } if bytes == b"before-drop")
+    );
+
+    let mut events = fixture.client.0.events.subscribe();
+    fixture.drop_route().await;
+    loop {
+        let event = events.recv().await.unwrap();
+        if event.name == "remote/connection" && event.payload["state"] == "reconnecting" {
+            break;
+        }
+    }
+    while fixture.linger.len() != 1 {
+        tokio::task::yield_now().await;
+    }
+
+    // Output produced while disconnected stays buffered on the lingering host stream.
+    tx.send(TerminalFrame::Output {
+        seq: 2,
+        bytes: b"during-drop".to_vec().into(),
+    })
+    .unwrap();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    loop {
+        let event = events.recv().await.unwrap();
+        if event.name == "remote/connection" && event.payload["state"] == "connected" {
+            break;
+        }
+    }
+
+    // Existing listener continues directly from seq 12 with no TerminalFrame::Resync.
+    let (first, frame) = receive_terminal(first).await;
+    assert!(
+        matches!(frame, TerminalFrame::Output { seq: 12, ref bytes } if bytes == b"during-drop"),
+        "expected resumed output without Resync, got {frame:?}"
+    );
+    assert_eq!(fixture.core.attaches.load(Ordering::Relaxed), 1);
+    assert_eq!(fixture.core.resumes.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        fixture.core.sizes.lock().unwrap().last().copied(),
+        Some((80, 24, "ifFree"))
+    );
+
+    // Subsequent live output keeps contiguous seq numbers.
+    tokio::time::advance(Duration::from_millis(10)).await;
+    tx.send(TerminalFrame::Output {
+        seq: 3,
+        bytes: b"after-reconnect".to_vec().into(),
+    })
+    .unwrap();
+    let (first, frame) = receive_terminal(first).await;
+    assert!(
+        matches!(frame, TerminalFrame::Output { seq: 13, ref bytes } if bytes == b"after-reconnect")
+    );
+
+    // Preserved snapshot + replay serves a second pane without asking the host for a snapshot.
+    let second = fixture.client.attach(terminal_config()).await.unwrap();
+    assert_eq!(second.snapshot.seq, 10);
+    let (second, f1) = receive_terminal(second).await;
+    assert!(matches!(f1, TerminalFrame::Output { seq: 11, ref bytes } if bytes == b"before-drop"));
+    let (second, f2) = receive_terminal(second).await;
+    assert!(matches!(f2, TerminalFrame::Output { seq: 12, ref bytes } if bytes == b"during-drop"));
+    let (second, f3) = receive_terminal(second).await;
+    assert!(
+        matches!(f3, TerminalFrame::Output { seq: 13, ref bytes } if bytes == b"after-reconnect")
+    );
+    assert_eq!(fixture.core.attaches.load(Ordering::Relaxed), 1);
+    drop((first, second));
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_past_buffer_and_after_sixty_seconds_fall_back_to_snapshot() {
+    // 1. Overflowing the 256 KiB buffer while disconnected falls back to a snapshot.
+    let fixture = Fixture::new().await;
+    fixture.pair().await;
+    let attachment = fixture.client.attach(terminal_config()).await.unwrap();
+    let tx = fixture.core.streams.lock().unwrap().last().unwrap().clone();
+    let mut events = fixture.client.0.events.subscribe();
+    fixture.drop_route().await;
+    loop {
+        let event = events.recv().await.unwrap();
+        if event.name == "remote/connection" && event.payload["state"] == "reconnecting" {
+            break;
+        }
+    }
+    while fixture.linger.len() != 1 {
+        tokio::task::yield_now().await;
+    }
+    for i in 0..9u64 {
+        if tx
+            .send(TerminalFrame::Output {
+                seq: i + 1,
+                bytes: vec![b'x'; c::TERMINAL_CHUNK_SIZE].into(),
+            })
+            .is_err()
+        {
+            break;
+        }
+    }
+    while fixture.linger.len() != 0 {
+        std::thread::yield_now();
+        tokio::task::yield_now().await;
+    }
+    *fixture.core.fake.bytes.lock().unwrap() = b"overflow-snapshot".to_vec();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    loop {
+        let event = events.recv().await.unwrap();
+        if event.name == "remote/connection" && event.payload["state"] == "connected" {
+            break;
+        }
+    }
+    let (attachment, frame) = receive_terminal(attachment).await;
+    assert!(matches!(frame, TerminalFrame::Resync));
+    assert_eq!(fixture.core.attaches.load(Ordering::Relaxed), 2);
+    assert_eq!(fixture.core.resumes.load(Ordering::Relaxed), 0);
+    let fresh = fixture.client.attach(terminal_config()).await.unwrap();
+    assert_eq!(fresh.snapshot.bytes, b"overflow-snapshot");
+    drop((attachment, fresh));
+
+    // 2. Staying disconnected past 60 seconds expires the lingering stream and falls back to snapshot.
+    let fixture = Fixture::new().await;
+    fixture.pair().await;
+    let attachment = fixture.client.attach(terminal_config()).await.unwrap();
+    let mut events = fixture.client.0.events.subscribe();
+    *fixture.relay.next_open_failure.lock().unwrap() = Some(transport::Failure {
+        retry: remote::Retry::After(61),
+        message: "service busy".into(),
+        code: "unavailable".into(),
+    });
+    fixture.drop_route().await;
+    loop {
+        let event = events.recv().await.unwrap();
+        if event.name == "remote/connection" && event.payload["state"] == "reconnecting" {
+            break;
+        }
+    }
+    while fixture.linger.len() != 1 {
+        tokio::task::yield_now().await;
+    }
+    *fixture.core.fake.bytes.lock().unwrap() = b"expired-snapshot".to_vec();
+    // Advance past initial backoff (<= 1s) until the observed Retry::After(61) failure event
+    // fires, then advance 62s wall + tokio time past the 60s linger window.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    loop {
+        let event = events.recv().await.unwrap();
+        if event.name == "remote/connection"
+            && event.payload["state"] == "reconnecting"
+            && event.payload["error"] == "service busy"
+        {
+            break;
+        }
+    }
+    *fixture.wall.lock().unwrap() += chrono::Duration::seconds(62);
+    tokio::time::advance(Duration::from_secs(62)).await;
+    loop {
+        let event = events.recv().await.unwrap();
+        if event.name == "remote/connection" && event.payload["state"] == "connected" {
+            break;
+        }
+    }
+    let (attachment, frame) = receive_terminal(attachment).await;
+    assert!(matches!(frame, TerminalFrame::Resync));
+    assert_eq!(fixture.core.attaches.load(Ordering::Relaxed), 2);
+    assert_eq!(fixture.core.resumes.load(Ordering::Relaxed), 0);
+    let fresh = fixture.client.attach(terminal_config()).await.unwrap();
+    assert_eq!(fresh.snapshot.bytes, b"expired-snapshot");
+    drop((attachment, fresh));
+}
+
+#[tokio::test(start_paused = true)]
+async fn new_client_against_older_host_without_terminal_resume_falls_back_to_snapshot() {
+    let fixture = Fixture::without_terminal_resume().await;
+    fixture.pair().await;
+    let route = fixture.client.route("2").await.unwrap();
+    let attachment = fixture.client.attach(terminal_config()).await.unwrap();
+    // Older host still advertises chat-session "resume", but not "terminalResume".
+    {
+        let features = route.features.lock().unwrap();
+        assert!(features.iter().any(|f| f == "resume"));
+        assert!(!features.iter().any(|f| f == c::TERMINAL_RESUME_FEATURE));
+    }
+    let mut events = fixture.client.0.events.subscribe();
+    fixture.drop_route().await;
+    loop {
+        let event = events.recv().await.unwrap();
+        if event.name == "remote/connection" && event.payload["state"] == "reconnecting" {
+            break;
+        }
+    }
+    *fixture.core.fake.bytes.lock().unwrap() = b"older-host-snapshot".to_vec();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    loop {
+        let event = events.recv().await.unwrap();
+        if event.name == "remote/connection" && event.payload["state"] == "connected" {
+            break;
+        }
+    }
+    let (attachment, frame) = receive_terminal(attachment).await;
+    assert!(matches!(frame, TerminalFrame::Resync));
+    assert_eq!(fixture.core.attaches.load(Ordering::Relaxed), 2);
+    assert_eq!(fixture.core.resumes.load(Ordering::Relaxed), 0);
+    let fresh = fixture.client.attach(terminal_config()).await.unwrap();
+    assert_eq!(fresh.snapshot.bytes, b"older-host-snapshot");
+    drop((attachment, fresh));
+}

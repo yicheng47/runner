@@ -1279,6 +1279,13 @@ async fn run(
             let _ = envelope.reply.send(Err(error.clone()));
         }
     }
+    struct LingerGuard(Arc<crate::companion::LingerStore>);
+    impl Drop for LingerGuard {
+        fn drop(&mut self) {
+            self.0.drop_all();
+        }
+    }
+    let linger = LingerGuard(crate::companion::LingerStore::new());
     let mut pending_start: Option<oneshot::Sender<Result<Reply, String>>> = None;
     let mut channels: Option<channels::Channels> = None;
     let mut last_clock: Option<(chrono::DateTime<Utc>, tokio::time::Instant)> = None;
@@ -1288,6 +1295,7 @@ async fn run(
             &mut machine,
             &mut socket,
             &mut channels,
+            &linger.0,
             &mut applied_gen,
             &mut applied_sleep_gen,
             &mut last_clock,
@@ -1418,7 +1426,13 @@ async fn run(
                             match serde_json::from_str::<remote::Control>(&text) {
                                 Ok(remote::Control::ChannelOpen { channel }) => {
                                     let writes=trust_writes.get_or_init(||Arc::new(channels::TrustWrites::default())).clone();
-                                    let routes = channels.get_or_insert_with(||channels::Channels::new(writes, inbox.companion.clone()));
+                                    let routes = channels.get_or_insert_with(|| {
+                                        channels::Channels::new(
+                                            writes,
+                                            inbox.companion.clone(),
+                                            linger.0.clone(),
+                                        )
+                                    });
                                     if let Err(reason) = routes.open(channel, &machine) {
                                         let frames = [Message::Binary(runner_core::companion::channel::wrap(channel, &reason.frame()).into()), channels::close_message(channel)];
                                         failure = send_frames(&socket, frames).err();
@@ -1656,6 +1670,7 @@ async fn run(
                             &mut machine,
                             &mut socket,
                             &mut channels,
+                            &linger.0,
                             &mut power_rx,
                             &wake_released_rx,
                             &host_gate,
@@ -1697,6 +1712,7 @@ async fn run(
                         &mut machine,
                         &mut socket,
                         &mut channels,
+                        &linger.0,
                         &mut applied_gen,
                         &mut applied_sleep_gen,
                         &mut last_clock,
@@ -1724,6 +1740,7 @@ async fn run(
                     &mut machine,
                     &mut socket,
                     &mut channels,
+                    &linger.0,
                     &mut applied_gen,
                     &mut applied_sleep_gen,
                     &mut last_clock,
@@ -1755,6 +1772,7 @@ async fn run(
                     &mut machine,
                     &mut socket,
                     &mut channels,
+                    &linger.0,
                     &mut applied_gen,
                     &mut applied_sleep_gen,
                     &mut last_clock,
@@ -1841,6 +1859,7 @@ async fn run(
                     &mut machine,
                     &mut socket,
                     &mut channels,
+                    &linger.0,
                     &mut applied_gen,
                     &mut applied_sleep_gen,
                     &mut last_clock,
@@ -1899,7 +1918,13 @@ async fn run(
         }
         let only_ping = matches!(effects.as_slice(), [Effect::Ping]);
         let changed = (!quiet_frame && !only_ping) || (!effects.is_empty() && !only_ping);
-        let frames = channels::transition(&mut channels, &mut machine, &effects, revoke.as_deref());
+        let frames = channels::transition(
+            &mut channels,
+            &linger.0,
+            &mut machine,
+            &effects,
+            revoke.as_deref(),
+        );
         if !frames.is_empty() {
             if let Err(failure) = send_frames(&socket, frames) {
                 let snap = *power_rx.borrow();
@@ -1921,7 +1946,7 @@ async fn run(
                         .await
                         .map_err(|_| "Invalid remote transition")?,
                     );
-                    channels::transition(&mut channels, &mut machine, &effects, None);
+                    channels::transition(&mut channels, &linger.0, &mut machine, &effects, None);
                 }
             }
         }
@@ -1966,6 +1991,7 @@ async fn run(
                     &mut machine,
                     &mut socket,
                     &mut channels,
+                    &linger.0,
                     &mut applied_gen,
                     &mut applied_sleep_gen,
                     &mut last_clock,
@@ -2034,6 +2060,7 @@ async fn run(
                 &mut machine,
                 &mut socket,
                 &mut channels,
+                &linger.0,
                 &mut applied_gen,
                 &mut applied_sleep_gen,
                 &mut last_clock,
@@ -2101,6 +2128,7 @@ async fn reconcile_power(
     machine: &mut Machine,
     socket: &mut Option<Relay>,
     channels: &mut Option<channels::Channels>,
+    linger: &crate::companion::LingerStore,
     applied_gen: &mut u64,
     applied_sleep_gen: &mut u64,
     last_clock: &mut Option<(chrono::DateTime<Utc>, tokio::time::Instant)>,
@@ -2132,6 +2160,7 @@ async fn reconcile_power(
                     machine,
                     socket,
                     channels,
+                    linger,
                     power_rx,
                     wake_released_rx,
                     host_gate,
@@ -2212,6 +2241,7 @@ async fn reconcile_power(
                     machine,
                     socket,
                     channels,
+                    linger,
                     power_rx,
                     wake_released_rx,
                     host_gate,
@@ -2250,6 +2280,7 @@ async fn reconcile_power(
                 machine,
                 socket,
                 channels,
+                linger,
                 power_rx,
                 wake_released_rx,
                 host_gate,
@@ -2286,6 +2317,7 @@ async fn step_power_input(
     machine: &mut Machine,
     socket: &mut Option<Relay>,
     channels: &mut Option<channels::Channels>,
+    linger: &crate::companion::LingerStore,
     power_rx: &mut watch::Receiver<liveness::PowerSnapshot>,
     wake_released_rx: &watch::Receiver<u64>,
     host_gate: &HostSleepGate,
@@ -2305,7 +2337,7 @@ async fn step_power_input(
             ApplyError::Command(error) => error,
             ApplyError::Persistence(error) => error.into(),
         })?;
-    let _ = channels::transition(channels, machine, &effects, None);
+    let _ = channels::transition(channels, linger, machine, &effects, None);
     let completed = tokio::select! {
         result = perform(
             machine,

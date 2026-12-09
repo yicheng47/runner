@@ -13,6 +13,7 @@ pub use overview::*;
 pub use status::*;
 
 pub const VERSION: u32 = 1;
+pub const TERMINAL_RESUME_FEATURE: &str = "terminalResume";
 pub const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
 pub const TERMINAL_CHUNK_SIZE: usize = 32 * 1024;
 pub const DEFAULT_HISTORY: u32 = 1_000;

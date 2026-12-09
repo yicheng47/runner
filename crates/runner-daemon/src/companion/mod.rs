@@ -1,6 +1,9 @@
 mod actions;
 pub mod core;
 pub(crate) mod feed;
+pub mod linger;
+
+pub use linger::{LingerStore, LingerToken, LINGER_TIMEOUT, RESUME_BUFFER_SIZE};
 
 use crate::events::AppEvent;
 use core::{Control, Core, Failure};
@@ -111,6 +114,7 @@ pub const FEATURES: &[&str] = &[
     "viewport",
     "detach",
     "ping",
+    TERMINAL_RESUME_FEATURE,
 ];
 
 pub fn classify_input(bytes: &[u8]) -> InputEvent {
@@ -159,12 +163,49 @@ async fn blocking<T: Send + 'static>(
 // the reads leave as one message.
 const OUTPUT_WINDOW: Duration = Duration::from_millis(5);
 
+#[derive(Clone)]
+enum BufferedMessage {
+    Output {
+        seq: u64,
+        data: runner_core::protocol::terminal::SharedBytes,
+    },
+    Resized {
+        seq: u64,
+        cols: u16,
+        rows: u16,
+        cell_width: u16,
+        cell_height: u16,
+        controller: Controller,
+    },
+}
+
+impl BufferedMessage {
+    fn seq(&self) -> u64 {
+        match self {
+            Self::Output { seq, .. } | Self::Resized { seq, .. } => *seq,
+        }
+    }
+    fn cost(&self) -> usize {
+        match self {
+            Self::Output { data, .. } => data.len() + 64,
+            Self::Resized { .. } => 64,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Queue {
     frames: VecDeque<TerminalFrame>,
     bytes: usize,
     resync: bool,
     ended: bool,
+    ready: Option<Arc<Notify>>,
+    lingering: bool,
+    linger_wake: Option<Arc<Notify>>,
+    resumable: bool,
+    history_base_seq: u64,
+    history: VecDeque<BufferedMessage>,
+    history_bytes: usize,
 }
 impl Queue {
     fn cost(frame: &TerminalFrame) -> usize {
@@ -173,16 +214,45 @@ impl Queue {
             _ => 64,
         }
     }
+    fn trim_history(&mut self, limit: usize) {
+        while self.history_bytes > limit {
+            let Some(oldest) = self.history.pop_front() else {
+                break;
+            };
+            self.history_bytes -= oldest.cost();
+            self.history_base_seq = oldest.seq();
+        }
+    }
+    fn record_sent(&mut self, message: BufferedMessage) {
+        if !self.resumable {
+            return;
+        }
+        self.history_bytes += message.cost();
+        self.history.push_back(message);
+        self.trim_history(RESUME_BUFFER_SIZE);
+    }
     fn push(&mut self, frame: TerminalFrame) -> bool {
         let bytes = Self::cost(&frame);
-        if matches!(frame, TerminalFrame::Resync) || self.bytes + bytes > MAX_MESSAGE_SIZE {
+        let limit = if self.lingering {
+            RESUME_BUFFER_SIZE
+        } else {
+            MAX_MESSAGE_SIZE
+        };
+        if matches!(frame, TerminalFrame::Resync) || self.bytes + bytes > limit {
             self.frames.clear();
             self.bytes = 0;
             self.resync = true;
+            if self.lingering {
+                self.history.clear();
+                self.history_bytes = 0;
+            }
             false
         } else {
             self.bytes += bytes;
             self.frames.push_back(frame);
+            if self.lingering {
+                self.trim_history(RESUME_BUFFER_SIZE.saturating_sub(self.bytes));
+            }
             true
         }
     }
@@ -240,7 +310,7 @@ impl Queue {
 }
 struct Stream {
     session: String,
-    resync: Arc<dyn Fn() -> core::Result<TerminalAttachment> + Send + Sync>,
+    resync: Arc<dyn Fn(u64) -> core::Result<TerminalAttachment> + Send + Sync>,
     subscriber: u64,
     cancel: Arc<dyn Fn() + Send + Sync>,
     queue: Arc<Mutex<Queue>>,
@@ -252,17 +322,24 @@ struct Stream {
     last_output: Option<Instant>,
     clipboard: VecDeque<(String, String, usize)>,
     seq: u64,
+    replay_next_seq: u64,
     initial_size: Option<(u16, u16, u16, u16, TerminalController)>,
+    last_geometry: Option<(u16, u16, u16, u16)>,
+    suppress_none_before_seq: Option<u64>,
     core: Arc<dyn Core>,
     lease: Option<Arc<Lease>>,
+    claim: Option<linger::ActiveClaim>,
     channel: u64,
     release: bool,
+    detached: bool,
 }
 impl Drop for Stream {
     fn drop(&mut self) {
-        let Some(lease) = self.lease.take() else {
+        if self.detached {
             return;
-        };
+        }
+        self.detached = true;
+        let lease = self.lease.take();
         (self.cancel)();
         let core = self.core.clone();
         let session = std::mem::take(&mut self.session);
@@ -277,9 +354,12 @@ impl Drop for Stream {
 }
 impl Stream {
     fn detach_sync(&mut self) {
-        let Some(lease) = self.lease.take() else {
+        if self.detached {
             return;
-        };
+        }
+        self.detached = true;
+        let _ = self.claim.take();
+        let lease = self.lease.take();
         (self.cancel)();
         self.core
             .detach(&self.session, self.subscriber, self.channel, self.release);
@@ -297,31 +377,49 @@ impl Stream {
             mut terminal,
             resync,
         } = attachment;
-        let queue = Arc::new(Mutex::new(Queue::default()));
+        let queue = Arc::new(Mutex::new(Queue {
+            ready: Some(ready),
+            ..Queue::default()
+        }));
         let producer = queue.clone();
         let cancel = terminal.frames.cancellation();
         std::thread::spawn(move || loop {
-            let keep = match terminal.frames.recv() {
-                Ok(frame) => producer.lock().unwrap().push(frame),
-                Err(_) => {
-                    producer.lock().unwrap().ended = true;
-                    false
-                }
+            let received = terminal.frames.recv();
+            let (keep, ready, linger_wake) = {
+                let mut q = producer.lock().unwrap();
+                let keep = match received {
+                    Ok(frame) => q.push(frame),
+                    Err(_) => {
+                        q.ended = true;
+                        false
+                    }
+                };
+                let linger_wake = (!keep && q.lingering)
+                    .then(|| q.linger_wake.clone())
+                    .flatten();
+                (keep, q.ready.clone(), linger_wake)
             };
-            ready.notify_one();
+            if let Some(ready) = ready {
+                ready.notify_one();
+            }
+            if let Some(wake) = linger_wake {
+                wake.notify_one();
+            }
             if !keep {
                 break;
             }
         });
         let snapshot = terminal.snapshot;
         let awaiting_snapshot = snapshot.unavailable;
+        let initial_seq = snapshot.seq;
         Self {
             session,
             resync,
             subscriber: terminal.subscriber_id,
             cancel,
             queue,
-            seq: snapshot.seq,
+            seq: initial_seq,
+            replay_next_seq: initial_seq.saturating_add(1),
             initial_size: (!awaiting_snapshot).then(|| {
                 (
                     snapshot.cols,
@@ -331,6 +429,8 @@ impl Stream {
                     snapshot.controller.clone(),
                 )
             }),
+            last_geometry: None,
+            suppress_none_before_seq: None,
             snapshot: (!awaiting_snapshot).then_some((snapshot, 0)),
             awaiting_snapshot,
             retry_at: awaiting_snapshot.then(|| Instant::now() + Duration::from_millis(50)),
@@ -340,9 +440,103 @@ impl Stream {
             clipboard: VecDeque::new(),
             core,
             lease: Some(lease),
+            claim: None,
             channel,
             release: true,
+            detached: false,
         }
+    }
+    fn enter_linger(&mut self, linger_wake: Arc<Notify>) -> Option<Arc<Lease>> {
+        if self.detached
+            || self.awaiting_snapshot
+            || self.snapshot.is_some()
+            || self.initial_size.is_some()
+        {
+            return None;
+        }
+        let remainder = self.output.take().and_then(|(bytes, offset)| {
+            (offset < bytes.len()).then(|| TerminalFrame::Output {
+                seq: 0,
+                bytes: bytes[offset..].to_vec().into(),
+            })
+        });
+        let mut q = self.queue.lock().unwrap();
+        if !q.resumable || q.resync || q.ended {
+            return None;
+        }
+        if let Some(frame) = remainder {
+            let cost = Queue::cost(&frame);
+            if q.bytes + cost > RESUME_BUFFER_SIZE {
+                q.frames.clear();
+                q.bytes = 0;
+                q.resync = true;
+                q.history.clear();
+                q.history_bytes = 0;
+                return None;
+            }
+            q.bytes += cost;
+            q.frames.push_front(frame);
+        } else if q.bytes > RESUME_BUFFER_SIZE {
+            q.frames.clear();
+            q.bytes = 0;
+            q.resync = true;
+            q.history.clear();
+            q.history_bytes = 0;
+            return None;
+        }
+        let budget = RESUME_BUFFER_SIZE.saturating_sub(q.bytes);
+        q.trim_history(budget);
+        q.ready = None;
+        q.lingering = true;
+        q.linger_wake = Some(linger_wake);
+        drop(q);
+        self.clipboard.clear();
+        self.channel = 0;
+        self.release = false;
+        self.suppress_none_before_seq = None;
+        self.lease.take()
+    }
+    fn is_linger_dead(&self) -> bool {
+        let q = self.queue.lock().unwrap();
+        q.resync || q.ended
+    }
+    fn can_resume(&self, resume_seq: u64) -> bool {
+        let q = self.queue.lock().unwrap();
+        q.resumable
+            && !q.resync
+            && !q.ended
+            && q.history_base_seq <= resume_seq
+            && resume_seq <= self.seq
+    }
+    fn activate_resume(
+        &mut self,
+        resume_seq: u64,
+        lease: Arc<Lease>,
+        channel: u64,
+        ready: Arc<Notify>,
+        cutoff_seq: Option<u64>,
+    ) -> bool {
+        let mut q = self.queue.lock().unwrap();
+        if !(q.resumable
+            && !q.resync
+            && !q.ended
+            && q.history_base_seq <= resume_seq
+            && resume_seq <= self.seq)
+        {
+            return false;
+        }
+        q.lingering = false;
+        q.linger_wake = None;
+        q.ready = Some(ready.clone());
+        drop(q);
+        self.lease = Some(lease);
+        self.channel = channel;
+        self.release = true;
+        self.replay_next_seq = resume_seq.saturating_add(1);
+        self.last_output = None;
+        self.suppress_none_before_seq = cutoff_seq;
+        ready.notify_one();
+        true
     }
     fn controller(&self, controller: TerminalController) -> Controller {
         match controller {
@@ -355,10 +549,13 @@ impl Stream {
         }
     }
     fn output_due(&self) -> Option<Instant> {
-        let output = self.last_output.and_then(|last| {
-            let hold = self.queue.lock().unwrap().can_hold_output();
-            hold.then_some(last + OUTPUT_WINDOW)
-        });
+        let output = (self.replay_next_seq > self.seq)
+            .then_some(self.last_output)
+            .flatten()
+            .and_then(|last| {
+                let hold = self.queue.lock().unwrap().can_hold_output();
+                hold.then_some(last + OUTPUT_WINDOW)
+            });
         match (output, self.retry_at) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) | (None, Some(a)) => Some(a),
@@ -393,6 +590,15 @@ impl Stream {
             return Some(message);
         }
         if let Some((cols, rows, cell_width, cell_height, controller)) = self.initial_size.take() {
+            self.last_geometry = Some((cols, rows, cell_width, cell_height));
+            self.replay_next_seq = self.seq.saturating_add(1);
+            {
+                let mut q = self.queue.lock().unwrap();
+                q.resumable = true;
+                q.history_base_seq = self.seq;
+                q.history.clear();
+                q.history_bytes = 0;
+            }
             return Some(HostMessage::Resized(Resized {
                 session: self.session.clone(),
                 seq: self.seq,
@@ -421,15 +627,63 @@ impl Stream {
             }
             return Some(message);
         }
+        if self.replay_next_seq <= self.seq {
+            let entry = {
+                let q = self.queue.lock().unwrap();
+                q.history
+                    .iter()
+                    .find(|msg| msg.seq() == self.replay_next_seq)
+                    .cloned()
+            };
+            if let Some(msg) = entry {
+                self.replay_next_seq = self.replay_next_seq.saturating_add(1);
+                return Some(match msg {
+                    BufferedMessage::Output { seq, data } => HostMessage::Output(Output {
+                        session: self.session.clone(),
+                        seq,
+                        data: TerminalBytes(data.to_vec()),
+                    }),
+                    BufferedMessage::Resized {
+                        seq,
+                        cols,
+                        rows,
+                        cell_width,
+                        cell_height,
+                        controller,
+                    } => {
+                        self.last_geometry = Some((cols, rows, cell_width, cell_height));
+                        HostMessage::Resized(Resized {
+                            session: self.session.clone(),
+                            seq,
+                            cols,
+                            rows,
+                            cell_width,
+                            cell_height,
+                            controller,
+                        })
+                    }
+                });
+            }
+            self.replay_next_seq = self.seq.saturating_add(1);
+        }
         loop {
             if let Some((bytes, offset)) = &mut self.output {
                 let end = (*offset + TERMINAL_CHUNK_SIZE).min(bytes.len());
                 self.seq += 1;
+                self.replay_next_seq = self.seq.saturating_add(1);
                 self.last_output = Some(Instant::now());
+                let slice = bytes[*offset..end].to_vec();
+                self.queue
+                    .lock()
+                    .unwrap()
+                    .record_sent(BufferedMessage::Output {
+                        seq: self.seq,
+                        data: slice.clone().into(),
+                    });
                 let message = HostMessage::Output(Output {
                     session: self.session.clone(),
                     seq: self.seq,
-                    data: TerminalBytes(bytes[*offset..end].to_vec()),
+                    data: TerminalBytes(slice),
                 });
                 *offset = end;
                 if end == bytes.len() {
@@ -448,14 +702,42 @@ impl Stream {
                     }
                 }
                 TerminalFrame::Resized {
+                    seq: frame_seq,
                     cols,
                     rows,
                     cell_width,
                     cell_height,
                     controller,
-                    ..
                 } => {
+                    if controller == TerminalController::None
+                        && self
+                            .suppress_none_before_seq
+                            .is_some_and(|cutoff| frame_seq < cutoff)
+                        && self.last_geometry == Some((cols, rows, cell_width, cell_height))
+                    {
+                        continue;
+                    }
+                    if self
+                        .suppress_none_before_seq
+                        .is_some_and(|cutoff| frame_seq >= cutoff)
+                    {
+                        self.suppress_none_before_seq = None;
+                    }
                     self.seq += 1;
+                    self.replay_next_seq = self.seq.saturating_add(1);
+                    self.last_geometry = Some((cols, rows, cell_width, cell_height));
+                    let controller = self.controller(controller);
+                    self.queue
+                        .lock()
+                        .unwrap()
+                        .record_sent(BufferedMessage::Resized {
+                            seq: self.seq,
+                            cols,
+                            rows,
+                            cell_width,
+                            cell_height,
+                            controller: controller.clone(),
+                        });
                     return Some(HostMessage::Resized(Resized {
                         session: self.session.clone(),
                         seq: self.seq,
@@ -463,7 +745,7 @@ impl Stream {
                         rows,
                         cell_width,
                         cell_height,
-                        controller: self.controller(controller),
+                        controller,
                     }));
                 }
                 TerminalFrame::Resync => unreachable!(),
@@ -586,7 +868,7 @@ enum ActiveTerminalOp {
 }
 
 enum TerminalOutcome {
-    Attach(core::Result<Box<Stream>>),
+    Attach(core::Result<(Box<Stream>, bool)>),
     Unit(core::Result<()>),
     Detach,
 }
@@ -601,6 +883,7 @@ pub struct Adapter {
     core: Arc<dyn Core>,
     channel: u64,
     name: String,
+    linger: Option<(Arc<LingerStore>, String, LingerToken)>,
     initialize_timeout: Duration,
     events: broadcast::Receiver<AppEvent>,
     ready: Arc<Notify>,
@@ -654,8 +937,37 @@ pub struct Adapter {
     terminal_pending: usize,
     terminal_queued_bytes: usize,
 }
+impl Drop for Adapter {
+    fn drop(&mut self) {
+        if self.streams.is_empty() {
+            return;
+        }
+        if let Some((store, fingerprint, token)) = &self.linger {
+            let streams = std::mem::take(&mut self.streams);
+            store.park(fingerprint, *token, streams);
+        }
+    }
+}
 impl Adapter {
     pub fn new(core: Arc<dyn Core>, channel: u64, name: String) -> core::Result<Self> {
+        Self::new_inner(core, channel, name, None)
+    }
+    pub fn with_linger(
+        core: Arc<dyn Core>,
+        channel: u64,
+        name: String,
+        linger: Arc<LingerStore>,
+        fingerprint: String,
+        token: LingerToken,
+    ) -> core::Result<Self> {
+        Self::new_inner(core, channel, name, Some((linger, fingerprint, token)))
+    }
+    fn new_inner(
+        core: Arc<dyn Core>,
+        channel: u64,
+        name: String,
+        linger: Option<(Arc<LingerStore>, String, LingerToken)>,
+    ) -> core::Result<Self> {
         let events = core.subscribe()?;
         Ok(Self {
             lease: Arc::new(Lease {
@@ -665,6 +977,7 @@ impl Adapter {
             core,
             channel,
             name,
+            linger,
             initialize_timeout: INITIALIZE_TIMEOUT,
             events,
             ready: Arc::new(Notify::new()),
@@ -1007,6 +1320,9 @@ impl Adapter {
                 TerminalJob::Detach(request)
                     if !self.streams.iter().any(|s| s.session == request.session) =>
                 {
+                    if let Some((store, fingerprint, _)) = &self.linger {
+                        store.drop_stream(fingerprint, &request.session);
+                    }
                     return self.reply(request.id, Ok(serde_json::Value::Null));
                 }
                 _ => {}
@@ -1064,6 +1380,9 @@ impl Adapter {
                         )),
                     )),
                     TerminalJob::Detach(request) if !attached => {
+                        if let Some((store, fingerprint, _)) = &self.linger {
+                            store.drop_stream(fingerprint, &request.session);
+                        }
                         Some((request.id, Ok(serde_json::Value::Null)))
                     }
                     _ => None,
@@ -1109,6 +1428,11 @@ impl Adapter {
                 let name = self.name.clone();
                 let lease = self.lease.clone();
                 let ready = self.ready.clone();
+                let linger = self
+                    .linger
+                    .as_ref()
+                    .map(|(store, fingerprint, _)| (store.clone(), fingerprint.clone()));
+                let already_attached = attached;
                 let detached_stream = if matches!(job, TerminalJob::Detach(_)) {
                     self.take_stream(&session)
                 } else {
@@ -1124,12 +1448,104 @@ impl Adapter {
                                 let history = request.history_lines() as usize;
                                 let size = request.clamped_size();
                                 let cell_size = request.clamped_cell_size();
-                                let control = if request.control.effective() == ControlMode::Take {
+                                let control = if request.resume.is_some() {
+                                    Control::IfFree
+                                } else if request.control.effective() == ControlMode::Take {
                                     Control::Take
                                 } else {
                                     Control::IfFree
                                 };
                                 let result = (|| {
+                                    let (mut claim, lingering) = match linger.as_ref() {
+                                        Some((store, fp)) => {
+                                            let (claim, lingering) = store.begin_attach(
+                                                fp,
+                                                &work_session,
+                                                already_attached,
+                                            );
+                                            (Some(claim), lingering)
+                                        }
+                                        None => (None, None),
+                                    };
+                                    if let Some(resume_seq) = request.resume {
+                                        if let Some(mut lingering) = lingering {
+                                            if lingering.can_resume(resume_seq) {
+                                                core.release_channel(lingering.old_channel);
+                                                core.resize(
+                                                    &work_session,
+                                                    channel,
+                                                    &name,
+                                                    size,
+                                                    cell_size,
+                                                    control,
+                                                )?;
+                                                let cutoff =
+                                                    core.controller_cutoff_seq(&work_session);
+                                                let reattached = match core.reattach_channel(
+                                                    &work_session,
+                                                    lingering.stream.subscriber,
+                                                    channel,
+                                                ) {
+                                                    Ok(reattached) => reattached,
+                                                    Err(error) => {
+                                                        drop(lingering);
+                                                        core.detach(&work_session, 0, channel, true);
+                                                        return Err(error);
+                                                    }
+                                                };
+                                                if reattached {
+                                                    if lingering.stream.activate_resume(
+                                                        resume_seq,
+                                                        lease.clone(),
+                                                        channel,
+                                                        ready.clone(),
+                                                        cutoff,
+                                                    ) {
+                                                        lingering.stream.claim = claim.take();
+                                                        log::info!(
+                                                            "remote terminal resumed: channel={channel} session={work_session} from_seq={resume_seq} head_seq={}",
+                                                            lingering.stream.seq
+                                                        );
+                                                        return Ok((
+                                                            Box::new(lingering.stream),
+                                                            true,
+                                                        ));
+                                                    }
+                                                    core.detach(
+                                                        &work_session,
+                                                        lingering.stream.subscriber,
+                                                        channel,
+                                                        false,
+                                                    );
+                                                }
+                                                drop(lingering);
+                                                let attachment = match core.clone().attach(
+                                                    &work_session,
+                                                    history,
+                                                    channel,
+                                                ) {
+                                                    Ok(attachment) => attachment,
+                                                    Err(error) => {
+                                                        core.detach(&work_session, 0, channel, true);
+                                                        return Err(error);
+                                                    }
+                                                };
+                                                let mut stream = Stream::new(
+                                                    lease.core.clone(),
+                                                    lease,
+                                                    channel,
+                                                    work_session,
+                                                    attachment,
+                                                    ready,
+                                                );
+                                                stream.claim = claim.take();
+                                                return Ok((Box::new(stream), false));
+                                            }
+                                            drop(lingering);
+                                        }
+                                    } else {
+                                        drop(lingering);
+                                    }
                                     core.resize(
                                         &work_session,
                                         channel,
@@ -1149,14 +1565,16 @@ impl Adapter {
                                             return Err(error);
                                         }
                                     };
-                                    Ok(Box::new(Stream::new(
+                                    let mut stream = Stream::new(
                                         lease.core.clone(),
                                         lease,
                                         channel,
                                         work_session,
                                         attachment,
                                         ready,
-                                    )))
+                                    );
+                                    stream.claim = claim.take();
+                                    Ok((Box::new(stream), false))
                                 })();
                                 TerminalOutcome::Attach(result)
                             }
@@ -1598,7 +2016,8 @@ impl Adapter {
                     continue;
                 }
                 let resync_fn = stream.resync.clone();
-                let attachment = blocking(self.core.clone(), move |_| resync_fn()).await;
+                let channel = self.channel;
+                let attachment = blocking(self.core.clone(), move |_| resync_fn(channel)).await;
                 match attachment {
                     Ok(attachment) => {
                         let unavailable = attachment.snapshot.unavailable;
@@ -1621,6 +2040,7 @@ impl Adapter {
                             self.ready.clone(),
                         );
                         fresh.seq = seq;
+                        fresh.claim = stream.claim.take();
                         fresh.clipboard = std::mem::take(&mut stream.clipboard);
                         if unavailable {
                             let next_attempts = prior_attempts.saturating_add(1);
@@ -1906,11 +2326,16 @@ impl Adapter {
                 self.terminal_pending -= 1;
                 match completion.outcome {
                     TerminalOutcome::Attach(result) => match result {
-                        Ok(stream) => {
+                        Ok((stream, resumed)) => {
                             self.remove(&completion.session, false);
                             self.streams.push_back(*stream);
                             self.drain_events()?;
-                            self.reply(completion.id, Ok(serde_json::Value::Null))?;
+                            let reply = if resumed {
+                                serde_json::json!({"resumed": true})
+                            } else {
+                                serde_json::Value::Null
+                            };
+                            self.reply(completion.id, Ok(reply))?;
                         }
                         Err(error) => {
                             self.reply(completion.id, Err(error))?;
