@@ -491,6 +491,7 @@ impl NativeRoot {
         };
         let pane_animating = active_transition.is_some();
         let allow_resize = !pane_animating;
+        self.panes.hairline = Some(runner_app::ui::work_card::island_hairline(window));
         let pane_tree = match maximized_leaf {
             Some(leaf) => {
                 self.render_pane_node(&PaneNode::Leaf(leaf), &layout, None, true, window, cx)

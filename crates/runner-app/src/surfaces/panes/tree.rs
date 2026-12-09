@@ -566,7 +566,9 @@ impl NativeRoot {
             .min_w(px(0.))
             .min_h(px(0.))
             .rounded_b(inner_radius)
-            .bg(ghost.body_bg);
+            .when(ghost.body_bg != ghost.shell_bg, |body| {
+                body.bg(ghost.body_bg)
+            });
         let interior = match ghost.target_size {
             Some(target_size) => div()
                 .flex_none()
@@ -599,7 +601,7 @@ impl NativeRoot {
             .rounded(rems(runner_app::ui::work_card::ISLAND_CORNER_RADIUS / 16.))
             .border(runner_app::ui::work_card::island_hairline(window))
             .border_color(runner_app::ui::work_card::island_border_color(false))
-            .bg(ghost.body_bg)
+            .bg(ghost.shell_bg)
             .child(interior)
             .into_any_element()
     }
@@ -635,8 +637,11 @@ impl NativeRoot {
                 )
             })
             .unwrap_or_else(|| crate::i18n::text("launcher.new").into());
+        let palette = self.terminal_style(cx).palette;
+        let shell_bg =
+            pane_island_background(leaf.session_id.is_some(), &palette, theme::active_variant());
         let body_bg = if leaf.session_id.is_some() {
-            crate::terminal::element::to_hsla(self.terminal_style(cx).palette.background, 1.)
+            crate::terminal::element::to_hsla(palette.background, 1.)
         } else {
             theme::bg()
         };
@@ -648,6 +653,7 @@ impl NativeRoot {
             icon,
             live,
             label,
+            shell_bg,
             body_bg,
             target_size,
         })
@@ -734,6 +740,7 @@ impl NativeRoot {
                                         orientation,
                                     )
                                 {
+                                    let hairline = self.panes.island_hairline();
                                     project_split_pane_bounds(
                                         self.front_page_pane_bounds_mut(),
                                         &tab_id,
@@ -742,6 +749,7 @@ impl NativeRoot {
                                         orientation,
                                         target_sizes,
                                         zoom,
+                                        hairline,
                                     );
                                     let projected_incoming = self
                                         .front_page_pane_bounds()
@@ -824,11 +832,13 @@ impl NativeRoot {
                                                 close_initial_share(parent.sizes, parent.side);
                                         }
                                     }
+                                    let hairline = self.panes.island_hairline();
                                     project_close_pane_bounds(
                                         self.front_page_pane_bounds_mut(),
                                         prev,
                                         &closing_pane_id,
                                         zoom,
+                                        hairline,
                                     );
                                     if !suppressed_by_maximize && kind.is_valid_for(&current.root) {
                                         self.start_pane_transition(tab_id, kind, cx);

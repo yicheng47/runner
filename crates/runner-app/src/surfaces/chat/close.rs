@@ -243,6 +243,7 @@ impl NativeRoot {
                     &before_close,
                     pane_id,
                     zoom,
+                    runner_app::ui::work_card::island_hairline(window),
                 );
                 if let Some(kind) = close_kind {
                     if self.tabs.active().is_some_and(|layout| {
