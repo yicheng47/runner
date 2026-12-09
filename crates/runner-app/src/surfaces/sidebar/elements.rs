@@ -85,6 +85,7 @@ pub(crate) fn sidebar_item_row_with(
     item: &SidebarItemView,
     subtitle: Option<AnyElement>,
     bordered: bool,
+    hairline: Pixels,
 ) -> gpui::Stateful<gpui::Div> {
     let pin_id = id.clone();
     let title = sidebar_row_label(item.title.clone(), item.selected, false).debug_selector({
@@ -92,7 +93,7 @@ pub(crate) fn sidebar_item_row_with(
         move || format!("SIDEBAR_ITEM_TITLE:{title}")
     });
     let has_subtitle = subtitle.is_some();
-    sidebar_row_shell(id.clone(), item.selected, false, bordered)
+    sidebar_row_shell(id.clone(), item.selected, false, bordered, hairline)
         .when(has_subtitle, |row| row.min_h(rems(44. / 16.)))
         .children(item.pinned.then(|| {
             div()
@@ -250,17 +251,24 @@ pub(crate) fn empty_sidebar_label(label: &'static str) -> AnyElement {
         .into_any_element()
 }
 
-/// `bordered: false` keeps the row's border hidden, selected or hovered: a group
-/// head's outline is its border.
+/// A sidebar row's corner radius, which its hairline rim follows.
+pub(crate) const SIDEBAR_ROW_RADIUS: f32 = 6.;
+
+/// `bordered: false` is a row inside a linked group, whose card is its selection
+/// and whose outline is its border, so the row paints neither (#1649).
 pub(crate) fn sidebar_row_shell(
     id: SharedString,
     selected: bool,
     accent_bar: bool,
     bordered: bool,
+    hairline: Pixels,
 ) -> gpui::Stateful<gpui::Div> {
     div()
-        .debug_selector(|| format!("SIDEBAR_ROW {id}"))
-        .id(id)
+        .debug_selector({
+            let id = id.clone();
+            move || format!("SIDEBAR_ROW {id}")
+        })
+        .id(id.clone())
         .relative()
         .group("sidebar-row-actions")
         .w_full()
@@ -269,14 +277,13 @@ pub(crate) fn sidebar_row_shell(
         .flex()
         .items_center()
         .gap(rems(6. / 16.))
-        .rounded_sm()
+        .rounded(rems(SIDEBAR_ROW_RADIUS / 16.))
         .border_1()
-        .border_color(if selected && bordered {
-            theme::chrome_selected_border()
-        } else {
-            gpui::transparent_black()
+        .border_color(gpui::transparent_black())
+        .when(selected && bordered, |row| row.bg(theme::chrome_selected()))
+        .when(bordered, |row| {
+            row.child(selection_rim(&id, selected, hairline))
         })
-        .when(selected, |row| row.bg(theme::chrome_selected()))
         .when(accent_bar, |row| {
             row.child(
                 div()
@@ -296,13 +303,31 @@ pub(crate) fn sidebar_row_shell(
         } else {
             theme::muted()
         })
-        .hover(move |row| {
-            let row = row.bg(theme::chrome_hover()).text_color(theme::text());
-            if bordered {
-                row.border_color(theme::chrome_selected_border())
-            } else {
-                row
-            }
+        .when(!(selected && bordered), |row| {
+            row.hover(|row| row.bg(theme::chrome_hover()).text_color(theme::text()))
+        })
+}
+
+/// A bordered row's rim: one device pixel over the row's own transparent 1 px
+/// border, which keeps every row's content where a grouped row has it.
+fn selection_rim(id: &SharedString, selected: bool, hairline: Pixels) -> gpui::Div {
+    let id = id.clone();
+    div()
+        .debug_selector(move || format!("SIDEBAR_ROW_RIM {id}"))
+        .absolute()
+        .top(px(-1.))
+        .bottom(px(-1.))
+        .left(px(-1.))
+        .right(px(-1.))
+        .rounded(rems(SIDEBAR_ROW_RADIUS / 16.))
+        .border(hairline)
+        .border_color(if selected {
+            theme::chrome_selected_border()
+        } else {
+            gpui::transparent_black()
+        })
+        .group_hover("sidebar-row-actions", |rim| {
+            rim.border_color(theme::chrome_selected_border())
         })
 }
 

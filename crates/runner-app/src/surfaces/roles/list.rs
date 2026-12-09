@@ -463,7 +463,12 @@ impl NativeRoot {
                                             row.border_t_1().border_color(theme::border())
                                         })
                                         .cursor_pointer()
-                                        .hover(|row| row.bg(theme::chrome_hover()))
+                                        .hover(|row| {
+                                            row.bg(theme::with_alpha(
+                                                theme::surface_selected(),
+                                                0.6,
+                                            ))
+                                        })
                                         .text_size(theme::text_ui())
                                         .text_color(theme::text())
                                         .on_click(move |_, window, cx| {

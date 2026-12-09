@@ -13,7 +13,7 @@ Two everyday UI rough edges make workspace chrome feel either twitchy or abrupt 
 
 ### Behavior
 
-1. **Increase `SHORTCUT_PILL_REVEAL_DELAY` from `150 ms` to `500 ms`** in `crates/runner-app/src/surfaces/sidebar/logic.rs`. Routine shortcuts and `⌘-click` interactions complete well below `500 ms`, while a deliberate bare hold of `⌘` (macOS) or `Ctrl` (Windows/Linux) reveals `⌘1`–`⌘9` / `Ctrl+1`–`Ctrl+9`.
+1. **Increase `SHORTCUT_PILL_REVEAL_DELAY` from `150 ms` to `500 ms`** in `crates/runner-app/src/surfaces/sidebar/logic.rs`. Routine shortcuts and `⌘-click` interactions complete well below `500 ms`, while a deliberate bare hold of `⌘` (macOS) or `Ctrl` (Windows/Linux) reveals `⌘1`–`⌘9` / `Ctrl+1`–`Ctrl+9`. **Superseded by #1649:** the delay is back to `150 ms` because `500 ms` felt too slow (Jason, 2026-12-09); the modifier latch below stays.
 2. **Replace `(cmd_held_since, shortcut_key_pressed, show_shortcut_pills)` with an explicit 4-state modifier latch (`ShortcutPillState`)**:
    - `Idle` — primary modifier is not held; pills hidden.
    - `Pending { started_at: Instant }` — primary modifier was pressed **alone** from `Idle` in an active window; timer armed for `SHORTCUT_PILL_REVEAL_DELAY`.

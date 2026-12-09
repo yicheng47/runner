@@ -2168,7 +2168,7 @@
 "palette.heading.light_themes" = "浅色主题"
 "palette.context.computer_unreachable" = "{computer} 无法连接"
 "palette.context.places_only" = "仅位置"
-"palette.context.themes_count" = "{theme} · 13 套主题"
+"palette.context.themes_count" = "{theme} · {count} 套主题"
 "palette.context.settings_pages" = "{count} 个页面"
 "palette.hint.new_window_mac" = "⇧↩ 新窗口"
 "palette.hint.new_window_win" = "Shift+Enter 新窗口"

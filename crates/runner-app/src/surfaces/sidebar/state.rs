@@ -56,6 +56,7 @@ impl Sidebar {
             shortcut_pill_timer: None,
             numbered_shortcut_rows: Vec::new(),
             tab_index_by_node: HashMap::new(),
+            hairline: px(1.),
             _rename_focus_subscription: None,
             _store_subscription: cx.observe(&app_store, |this, _, cx| {
                 this.handle_store_update(cx);

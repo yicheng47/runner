@@ -2745,7 +2745,22 @@ fn switcher_keyboard_selection_and_cycling_preserve_visible_focus() {
     visual.simulate_click(switcher.center(), Default::default());
     visual.run_until_parked();
     assert!(visual.debug_bounds("SIDEBAR_VIEW_SWITCHER_MENU").is_some());
-    visual.simulate_keystrokes("down enter");
+    visual.simulate_keystrokes("down");
+    visual.run_until_parked();
+    // On the panel-colored menu the current view and the keyboard highlight use the
+    // surface selection, which lifts off the panel (#1649).
+    assert_eq!(
+        crate::theme_snapshot::recorded_fill("SIDEBAR_SWITCHER_SELECTED_STYLE"),
+        Some(gpui::Fill::from(crate::theme::surface_selected()))
+    );
+    assert_eq!(
+        crate::theme_snapshot::recorded_fill("SIDEBAR_SWITCHER_HIGHLIGHT_STYLE"),
+        Some(gpui::Fill::from(crate::theme::with_alpha(
+            crate::theme::surface_selected(),
+            0.6
+        )))
+    );
+    visual.simulate_keystrokes("enter");
     visual.run_until_parked();
     assert!(visual.debug_bounds("SIDEBAR_VIEW_SWITCHER_MENU").is_none());
 

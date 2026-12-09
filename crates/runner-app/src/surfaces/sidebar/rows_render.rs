@@ -29,6 +29,8 @@ pub(super) struct GroupHead {
     pub(super) links: Option<usize>,
     pub(super) summary: Option<AnyElement>,
     pub(super) in_group: bool,
+    /// A pinned group lies flush with the pinned rows (#1649).
+    pub(super) flush: bool,
 }
 
 /// A group head's count of linked missions, shown while the group is expanded.
@@ -328,12 +330,13 @@ impl Sidebar {
                 },
                 subtitle,
                 !group.in_group,
+                self.hairline,
             )
             .when_some(tooltip, |row, tip| {
                 row.tooltip(move |_, cx| runner_app::ui::tooltip::tooltip_view(tip.clone(), cx))
             })
             .when(group.in_group, |row| {
-                super::link::head_shape(row, collapsed_head)
+                super::link::head_shape(row, collapsed_head, group.flush)
             })
             .when(self.front_page.is_remote(), |row| {
                 row.debug_selector(|| "REMOTE_SIDEBAR_ROW".into())
@@ -515,6 +518,7 @@ impl Sidebar {
                 },
                 subtitle,
                 shape.is_none(),
+                self.hairline,
             )
             .when_some(tooltip, |row, tip| {
                 row.tooltip(move |_, cx| runner_app::ui::tooltip::tooltip_view(tip.clone(), cx))
@@ -617,6 +621,7 @@ impl Sidebar {
                 selected,
                 false,
                 true,
+                self.hairline,
             )
             .child(
                 svg()
@@ -1185,9 +1190,9 @@ impl Sidebar {
         let collapsed_head = group.summary.is_some();
         let field = div().min_w(px(0.)).flex_1().child(input);
         let bordered = !group.in_group && shape.is_none();
-        sidebar_row_shell(row_id.clone(), true, false, bordered)
+        sidebar_row_shell(row_id.clone(), true, false, bordered, self.hairline)
             .when(group.in_group, |row| {
-                super::link::head_shape(row, collapsed_head)
+                super::link::head_shape(row, collapsed_head, group.flush)
             })
             .when_some(shape, |row, shape| shape.apply(row))
             .children(disclosure_icon.map(|icon| {

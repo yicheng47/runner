@@ -1147,6 +1147,7 @@ impl Sidebar {
                             selected,
                             head_pinned,
                             line_after,
+                            self.hairline,
                         );
                         if !in_pinned_section {
                             group_el
@@ -1320,12 +1321,12 @@ impl Sidebar {
             active || renaming,
             false,
             bordered,
+            self.hairline,
         )
         .when_some(tooltip, |row, tip| {
             row.tooltip(move |_, cx| runner_app::ui::tooltip::tooltip_view(tip.clone(), cx))
         })
         .gap_2()
-        .rounded(rems(6. / 16.))
         .when(group.in_group, |row| {
             super::link::active_head_shape(row, collapsed_head)
         })

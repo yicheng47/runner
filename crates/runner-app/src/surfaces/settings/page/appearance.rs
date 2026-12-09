@@ -1045,10 +1045,6 @@ const fn theme_card_selectors(variant: theme::ThemeVariant) -> (&'static str, &'
             "APPEARANCE_THEME_PREVIEW_carbon",
             "APPEARANCE_THEME_TERMINAL_carbon",
         ),
-        theme::ThemeVariant::RunnerMidnight => (
-            "APPEARANCE_THEME_PREVIEW_runner-midnight",
-            "APPEARANCE_THEME_TERMINAL_runner-midnight",
-        ),
         theme::ThemeVariant::CatppuccinMocha => (
             "APPEARANCE_THEME_PREVIEW_catppuccin-mocha",
             "APPEARANCE_THEME_TERMINAL_catppuccin-mocha",
