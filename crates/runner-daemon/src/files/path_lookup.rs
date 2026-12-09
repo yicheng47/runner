@@ -115,6 +115,37 @@ impl Drop for InFlightGuard {
     }
 }
 
+struct BatchSlotFinish<T> {
+    inner: Arc<GateInner>,
+    results: Arc<Mutex<Vec<Option<Result<T>>>>>,
+    index: usize,
+    path: PathBuf,
+    written: bool,
+}
+
+impl<T> BatchSlotFinish<T> {
+    fn complete(mut self, result: Result<T>) {
+        self.results.lock().unwrap_or_else(|p| p.into_inner())[self.index] = Some(result);
+        self.written = true;
+        // Acquire `state` briefly before notifying so a caller that checked
+        // `results` while holding `state` cannot miss the wakeup.
+        let _state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        self.inner.wake.notify_all();
+    }
+}
+
+impl<T> Drop for BatchSlotFinish<T> {
+    fn drop(&mut self) {
+        if !self.written {
+            self.results.lock().unwrap_or_else(|p| p.into_inner())[self.index] = Some(Err(
+                Error::msg(format!("path lookup failed for {}", self.path.display())),
+            ));
+            let _state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            self.inner.wake.notify_all();
+        }
+    }
+}
+
 fn unavailable(path: PathBuf, stuck: bool) -> Error {
     Error::PathUnavailable {
         path,
@@ -256,6 +287,235 @@ impl PathLookupGate {
                 path.display()
             ))),
         }
+    }
+
+    /// Runs bounded per-path lookups concurrently under one shared deadline,
+    /// keeping at most `max_concurrent` lookups started by this call in flight
+    /// at once. Up to `max_concurrent - 1` stalled paths cannot starve queued
+    /// healthy paths: completed healthy lookups free their slots and keep
+    /// their results even if waiting on stalled paths wakes past `deadline`.
+    /// If all `max_concurrent` slots stay occupied by stalled paths until
+    /// `deadline`, remaining queued paths expire without being probed on that
+    /// pass (the stalled entries are marked stuck so later calls fast-fail
+    /// them without taking slots).
+    pub(crate) fn run_many<T, F>(
+        &self,
+        paths: &[PathBuf],
+        limit: Option<Instant>,
+        max_concurrent: usize,
+        f: F,
+    ) -> Vec<Result<T>>
+    where
+        T: Send + 'static,
+        F: Fn(&Path, Duration) -> Result<T> + Send + Sync + 'static,
+    {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        let max_concurrent = max_concurrent.max(1);
+        let default = Instant::now() + self.timeout();
+        let deadline = limit.map_or(default, |d| d.min(default));
+        let keys: Vec<PathBuf> = paths
+            .iter()
+            .map(|path| runner_core::app_paths::checkout_alias_lookup_key(path))
+            .collect();
+        let f = Arc::new(f);
+
+        enum ItemState {
+            Pending,
+            InFlight { generation: u64 },
+            Done,
+        }
+
+        let mut item_states: Vec<ItemState> =
+            (0..paths.len()).map(|_| ItemState::Pending).collect();
+        let mut outcomes: Vec<Option<Result<T>>> = (0..paths.len()).map(|_| None).collect();
+        let worker_results: Arc<Mutex<Vec<Option<Result<T>>>>> =
+            Arc::new(Mutex::new((0..paths.len()).map(|_| None).collect()));
+        let mut in_flight_count = 0usize;
+        let mut remaining_count = paths.len();
+
+        while remaining_count > 0 {
+            let mut to_spawn: Vec<(usize, PathBuf, PathBuf, u64, Duration)> = Vec::new();
+            let mut should_wait = false;
+            let mut timed_out = false;
+
+            {
+                let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+
+                // Collect finished workers before checking `deadline` so already
+                // completed healthy probes are never discarded or marked stuck.
+                {
+                    let mut finished = worker_results.lock().unwrap_or_else(|p| p.into_inner());
+                    for idx in 0..paths.len() {
+                        if matches!(item_states[idx], ItemState::InFlight { .. }) {
+                            if let Some(res) = finished[idx].take() {
+                                outcomes[idx] = Some(res);
+                                item_states[idx] = ItemState::Done;
+                                in_flight_count -= 1;
+                                remaining_count -= 1;
+                            }
+                        }
+                    }
+                }
+                if remaining_count == 0 {
+                    break;
+                }
+
+                let now = Instant::now();
+                let expired = deadline <= now;
+                for idx in 0..paths.len() {
+                    if !matches!(item_states[idx], ItemState::Pending) {
+                        continue;
+                    }
+                    let key = &keys[idx];
+                    if let Some(entry) = state.entries.get(key) {
+                        if entry.stuck {
+                            outcomes[idx] = Some(Err(unavailable(paths[idx].clone(), true)));
+                            item_states[idx] = ItemState::Done;
+                            remaining_count -= 1;
+                        } else if expired {
+                            outcomes[idx] = Some(Err(unavailable(paths[idx].clone(), false)));
+                            item_states[idx] = ItemState::Done;
+                            remaining_count -= 1;
+                        }
+                        continue;
+                    }
+                    if expired {
+                        outcomes[idx] = Some(Err(unavailable(paths[idx].clone(), false)));
+                        item_states[idx] = ItemState::Done;
+                        remaining_count -= 1;
+                        continue;
+                    }
+                    if in_flight_count >= max_concurrent {
+                        continue;
+                    }
+                    state.next_generation = state.next_generation.wrapping_add(1);
+                    let generation = state.next_generation;
+                    state.entries.insert(
+                        key.clone(),
+                        LookupEntry {
+                            generation,
+                            stuck: false,
+                        },
+                    );
+                    item_states[idx] = ItemState::InFlight { generation };
+                    in_flight_count += 1;
+                    let budget = deadline.saturating_duration_since(now);
+                    to_spawn.push((idx, paths[idx].clone(), key.clone(), generation, budget));
+                }
+
+                if remaining_count == 0 {
+                    break;
+                }
+
+                if to_spawn.is_empty() {
+                    if expired {
+                        for idx in 0..paths.len() {
+                            if let ItemState::InFlight { generation } = item_states[idx] {
+                                if let Some(entry) = state.entries.get_mut(&keys[idx]) {
+                                    if entry.generation == generation {
+                                        entry.stuck = true;
+                                    }
+                                }
+                                outcomes[idx] = Some(Err(unavailable(paths[idx].clone(), false)));
+                                item_states[idx] = ItemState::Done;
+                                in_flight_count -= 1;
+                                remaining_count -= 1;
+                            }
+                        }
+                        self.inner.wake.notify_all();
+                        timed_out = true;
+                    } else {
+                        should_wait = true;
+                        let wait_for = deadline.saturating_duration_since(Instant::now());
+                        if !wait_for.is_zero() {
+                            let (_guard, _) = self
+                                .inner
+                                .wake
+                                .wait_timeout(state, wait_for)
+                                .unwrap_or_else(|p| p.into_inner());
+                        }
+                    }
+                }
+            }
+
+            if timed_out {
+                break;
+            }
+            if should_wait {
+                continue;
+            }
+
+            for (idx, path, key, generation, budget) in to_spawn {
+                let hold = PathHold(Arc::new(InFlightGuard {
+                    inner: Arc::clone(&self.inner),
+                    key: key.clone(),
+                    generation,
+                }));
+                let inner = Arc::clone(&self.inner);
+                let results = Arc::clone(&worker_results);
+                let f = Arc::clone(&f);
+                let path_for_thread = path.clone();
+                #[cfg(test)]
+                let hook = self.take_hook(&key);
+                #[cfg(test)]
+                let test_context = (
+                    crate::runtimes::test_home(),
+                    crate::golden::config_env_snapshot(),
+                    runner_core::app_paths::test_hooks::forbidden_prefixes_snapshot(),
+                );
+                #[cfg(test)]
+                self.inner.spawn_count.fetch_add(1, Ordering::AcqRel);
+                let spawn_res = thread::Builder::new()
+                    .name("runner-path-lookup".into())
+                    .spawn(move || {
+                        // Drop order (LIFO): `hold` drops before `finish`, so
+                        // `state.entries` clears before the caller observes the
+                        // result and wakes up — even on panic.
+                        let finish = BatchSlotFinish {
+                            inner,
+                            results,
+                            index: idx,
+                            path: path_for_thread.clone(),
+                            written: false,
+                        };
+                        let hold = hold;
+                        #[cfg(test)]
+                        if let Some(hook) = hook {
+                            hook();
+                        }
+                        let result = {
+                            let _scope = ActiveHoldScope(
+                                ACTIVE_HOLD.with(|s| s.replace(Some(hold.clone()))),
+                            );
+                            #[cfg(test)]
+                            let result =
+                                run_with_test_context(test_context, || f(&path_for_thread, budget));
+                            #[cfg(not(test))]
+                            let result = f(&path_for_thread, budget);
+                            result
+                        };
+                        drop(hold);
+                        finish.complete(result);
+                    });
+                if let Err(error) = spawn_res {
+                    outcomes[idx] = Some(Err(Error::msg(format!(
+                        "spawn path lookup for {}: {error}",
+                        path.display()
+                    ))));
+                    item_states[idx] = ItemState::Done;
+                    in_flight_count -= 1;
+                    remaining_count -= 1;
+                }
+            }
+        }
+
+        outcomes
+            .into_iter()
+            .zip(paths)
+            .map(|(outcome, path)| outcome.unwrap_or_else(|| Err(unavailable(path.clone(), false))))
+            .collect()
     }
 
     #[cfg(test)]
@@ -485,6 +745,269 @@ mod tests {
         assert!(!err.is_path_unavailable(), "{err}");
         assert_eq!(gate.active_entries(), 0);
         assert_eq!(gate.run(&path, |_| Ok("ok")).unwrap(), "ok");
+        assert_eq!(gate.active_entries(), 0);
+    }
+
+    #[test]
+    fn run_many_probes_concurrently_without_stalled_paths_starving_healthy_paths() {
+        let gate = PathLookupGate::new(Duration::from_millis(120));
+        let stalled_a = PathBuf::from("/tmp/runner-run-many-stalled-a");
+        let stalled_b = PathBuf::from("/tmp/runner-run-many-stalled-b");
+        let healthy = PathBuf::from("/tmp/runner-run-many-healthy");
+        let paths = vec![stalled_a.clone(), stalled_b.clone(), healthy.clone()];
+
+        let (entered_a, release_a) = gate.hold_path(&stalled_a);
+        let (entered_b, release_b) = gate.hold_path(&stalled_b);
+
+        let results = gate.run_many(&paths, None, 16, |p, _| Ok(p.to_path_buf()));
+        assert!(results[0].as_ref().unwrap_err().is_path_unavailable());
+        assert!(results[1].as_ref().unwrap_err().is_path_unavailable());
+        assert_eq!(results[2].as_ref().unwrap(), &healthy);
+
+        entered_a.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered_b.recv_timeout(Duration::from_secs(5)).unwrap();
+        let spawns_after_first = gate.spawn_count();
+        assert_eq!(spawns_after_first, 3);
+
+        // Second batch while both stalled paths remain stuck fast-fails them
+        // without spawning new threads while still resolving the healthy path.
+        let retry = gate.run_many(&paths, None, 16, |p, _| Ok(p.to_path_buf()));
+        for idx in [0, 1] {
+            let err = retry[idx].as_ref().unwrap_err();
+            assert!(err.is_path_unavailable(), "{err}");
+            assert!(err.to_string().contains("previous lookup stalled"), "{err}");
+        }
+        assert_eq!(retry[2].as_ref().unwrap(), &healthy);
+        assert_eq!(
+            gate.spawn_count(),
+            spawns_after_first + 1,
+            "stuck paths must not spawn new threads on retry"
+        );
+
+        release_a.send(()).unwrap();
+        release_b.send(()).unwrap();
+        assert!(gate.wait_until_clear(&stalled_a, Duration::from_secs(5)));
+        assert!(gate.wait_until_clear(&stalled_b, Duration::from_secs(5)));
+        assert_eq!(gate.active_entries(), 0);
+    }
+
+    #[test]
+    fn run_many_waits_for_contended_healthy_path_without_blocking_on_stalled_path() {
+        let gate = PathLookupGate::new(Duration::from_secs(5));
+        let stalled = PathBuf::from("/tmp/runner-run-many-contended-stalled");
+        let contended = PathBuf::from("/tmp/runner-run-many-contended-healthy");
+        let free = PathBuf::from("/tmp/runner-run-many-contended-free");
+
+        let (stalled_entered, stalled_release) = gate.hold_path(&stalled);
+        let (contended_entered, contended_release) = gate.hold_path(&contended);
+
+        let gate1 = gate.clone();
+        let stalled1 = stalled.clone();
+        let t1 = thread::spawn(move || {
+            gate1.run_with_deadline(
+                &stalled1,
+                Some(Instant::now() + Duration::from_millis(120)),
+                |_| Ok(()),
+            )
+        });
+        let gate2 = gate.clone();
+        let contended2 = contended.clone();
+        let t2 = thread::spawn(move || gate2.run(&contended2, |_| Ok("first")));
+
+        stalled_entered
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        contended_entered
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+
+        let (free_done_tx, free_done_rx) = mpsc::channel();
+        let free_marker = free.clone();
+        let gate3 = gate.clone();
+        let batch_paths = vec![stalled.clone(), contended.clone(), free.clone()];
+        let t3 = thread::spawn(move || {
+            gate3.run_many(&batch_paths, None, 16, move |p, _| {
+                if p == free_marker {
+                    let _ = free_done_tx.send(());
+                }
+                Ok(p.to_path_buf())
+            })
+        });
+
+        // Uncontended path runs immediately while both other paths are in flight.
+        free_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Releasing the contended healthy path lets the batch wake up and probe it.
+        contended_release.send(()).unwrap();
+        assert_eq!(t2.join().unwrap().unwrap(), "first");
+
+        let t1_err = t1
+            .join()
+            .unwrap()
+            .expect_err("stalled path must time out on its own short deadline");
+        assert!(t1_err.is_path_unavailable(), "{t1_err}");
+
+        let results = t3.join().unwrap();
+        let stalled_err = results[0]
+            .as_ref()
+            .expect_err("batch must fail stalled path once t1 marks it stuck");
+        assert!(stalled_err.is_path_unavailable(), "{stalled_err}");
+        assert!(
+            stalled_err.to_string().contains("previous lookup stalled"),
+            "{stalled_err}"
+        );
+        assert_eq!(results[1].as_ref().unwrap(), &contended);
+        assert_eq!(results[2].as_ref().unwrap(), &free);
+        assert_eq!(
+            gate.spawn_count(),
+            4,
+            "stalled path must not spawn a second thread"
+        );
+
+        stalled_release.send(()).unwrap();
+        assert!(gate.wait_until_clear(&stalled, Duration::from_secs(5)));
+        assert_eq!(gate.active_entries(), 0);
+    }
+
+    #[test]
+    fn run_many_recovers_from_panic_without_wedging_path_or_other_items() {
+        let gate = PathLookupGate::new(Duration::from_secs(5));
+        let held = PathBuf::from("/tmp/runner-run-many-panic-held");
+        let panic_path = PathBuf::from("/tmp/runner-run-many-panic-target");
+        let healthy_1 = PathBuf::from("/tmp/runner-run-many-panic-healthy-1");
+        let healthy_2 = PathBuf::from("/tmp/runner-run-many-panic-healthy-2");
+        let paths = vec![
+            held.clone(),
+            panic_path.clone(),
+            healthy_1.clone(),
+            healthy_2.clone(),
+        ];
+
+        let (held_entered, held_release) = gate.hold_path(&held);
+        let (done_tx, done_rx) = mpsc::channel();
+        let gate_batch = gate.clone();
+        let panic_target = panic_path.clone();
+        let last_healthy = healthy_2.clone();
+        let batch = thread::spawn(move || {
+            gate_batch.run_many(&paths, None, 2, move |p, _| {
+                if p == panic_target {
+                    panic!("simulated batch panic");
+                }
+                if p == last_healthy {
+                    let _ = done_tx.send(());
+                }
+                Ok(p.to_path_buf())
+            })
+        });
+
+        held_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        // The second concurrency slot must recover from the panic and pump both
+        // queued healthy paths while `held` stays occupied.
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        held_release.send(()).unwrap();
+
+        let results = batch.join().unwrap();
+        assert_eq!(results[0].as_ref().unwrap(), &held);
+        let panic_err = results[1]
+            .as_ref()
+            .expect_err("panicking item must return error");
+        assert!(!panic_err.is_path_unavailable(), "{panic_err}");
+        assert_eq!(results[2].as_ref().unwrap(), &healthy_1);
+        assert_eq!(results[3].as_ref().unwrap(), &healthy_2);
+
+        assert_eq!(gate.active_entries(), 0);
+        assert_eq!(gate.run(&panic_path, |_| Ok("ok")).unwrap(), "ok");
+        assert_eq!(gate.active_entries(), 0);
+    }
+
+    #[test]
+    fn run_many_bounds_concurrency_and_pumps_queued_paths_as_slots_free() {
+        let gate = PathLookupGate::new(Duration::from_secs(5));
+        let slot_a = PathBuf::from("/tmp/runner-run-many-cap-slot-a");
+        let slot_b = PathBuf::from("/tmp/runner-run-many-cap-slot-b");
+        let queued_c = PathBuf::from("/tmp/runner-run-many-cap-queued-c");
+        let queued_d = PathBuf::from("/tmp/runner-run-many-cap-queued-d");
+        let paths = vec![
+            slot_a.clone(),
+            slot_b.clone(),
+            queued_c.clone(),
+            queued_d.clone(),
+        ];
+
+        let (a_entered_tx, a_entered_rx) = mpsc::channel();
+        let (a_release_tx, a_release_rx) = mpsc::channel();
+        let (b_entered_tx, b_entered_rx) = mpsc::channel();
+        let (b_release_tx, b_release_rx) = mpsc::channel();
+        let (c_done_tx, c_done_rx) = mpsc::channel();
+        let (d_done_tx, d_done_rx) = mpsc::channel();
+
+        let a_release_rx = Arc::new(Mutex::new(a_release_rx));
+        let b_release_rx = Arc::new(Mutex::new(b_release_rx));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+
+        struct ActiveDrop(Arc<AtomicUsize>);
+        impl Drop for ActiveDrop {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        let gate_batch = gate.clone();
+        let active_f = Arc::clone(&active);
+        let peak_f = Arc::clone(&peak);
+        let slot_a_f = slot_a.clone();
+        let slot_b_f = slot_b.clone();
+        let queued_c_f = queued_c.clone();
+        let queued_d_f = queued_d.clone();
+        let batch = thread::spawn(move || {
+            gate_batch.run_many(&paths, None, 2, move |p, _| {
+                let current = active_f.fetch_add(1, Ordering::AcqRel) + 1;
+                peak_f.fetch_max(current, Ordering::AcqRel);
+                let _guard = ActiveDrop(Arc::clone(&active_f));
+                if p == slot_a_f {
+                    let _ = a_entered_tx.send(());
+                    let _ = a_release_rx.lock().unwrap().recv();
+                } else if p == slot_b_f {
+                    let _ = b_entered_tx.send(());
+                    let _ = b_release_rx.lock().unwrap().recv();
+                } else if p == queued_c_f {
+                    let _ = c_done_tx.send(());
+                } else if p == queued_d_f {
+                    let _ = d_done_tx.send(());
+                }
+                Ok(p.to_path_buf())
+            })
+        });
+
+        a_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        b_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(active.load(Ordering::Acquire), 2);
+        assert_eq!(peak.load(Ordering::Acquire), 2);
+        assert_eq!(
+            gate.spawn_count(),
+            2,
+            "queued items must wait while max_concurrent slots are occupied"
+        );
+        assert_eq!(gate.active_entries(), 2);
+        assert!(c_done_rx.try_recv().is_err());
+        assert!(d_done_rx.try_recv().is_err());
+
+        // Freeing one slot pumps both queued paths while `slot_a` remains held.
+        b_release_tx.send(()).unwrap();
+        c_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        d_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(peak.load(Ordering::Acquire), 2);
+
+        a_release_tx.send(()).unwrap();
+        let results = batch.join().unwrap();
+        assert_eq!(results[0].as_ref().unwrap(), &slot_a);
+        assert_eq!(results[1].as_ref().unwrap(), &slot_b);
+        assert_eq!(results[2].as_ref().unwrap(), &queued_c);
+        assert_eq!(results[3].as_ref().unwrap(), &queued_d);
+        assert_eq!(peak.load(Ordering::Acquire), 2);
+        assert_eq!(active.load(Ordering::Acquire), 0);
+        assert_eq!(gate.spawn_count(), 4);
         assert_eq!(gate.active_entries(), 0);
     }
 }
