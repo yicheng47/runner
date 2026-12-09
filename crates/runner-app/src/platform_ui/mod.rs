@@ -11,6 +11,8 @@ mod windows;
 pub(crate) use linux::round_window_corners;
 #[cfg(all(target_os = "macos", not(test)))]
 pub(crate) use macos::show_about_panel;
+#[cfg(all(windows, not(test)))]
+pub(crate) use windows::ensure_windows_toast_icon;
 
 pub(crate) fn window_scrim(scrim: gpui::Div) -> impl gpui::IntoElement {
     WindowScrim(scrim)

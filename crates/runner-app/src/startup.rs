@@ -275,6 +275,11 @@ pub(crate) fn run() -> Result<()> {
         install_app_icon();
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         refresh_cached_app_icon();
+        #[cfg(windows)]
+        platform_ui::ensure_windows_toast_icon(
+            &runner_core::app_paths::app_identifier(cfg!(debug_assertions)),
+            &paths.app_data_dir,
+        );
 
         // Installed here, rather than in `boot_core`, so AppKit
         // registration happens on GPUI's process main thread.
