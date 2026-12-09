@@ -225,7 +225,7 @@ fn pi_real_binary_direct_mission_and_relaunch_resume() {
         .unwrap();
     let key = direct_row.agent_session_key.unwrap();
     println!("Direct key persisted: {key}");
-    let terminal = bridge.session(&direct.id).unwrap();
+    let terminal = bridge.attach(&direct.id).unwrap();
     let view = terminal.view();
     wait_for_ready(&terminal);
     terminal
@@ -257,7 +257,7 @@ fn pi_real_binary_direct_mission_and_relaunch_resume() {
     cleanup
         .0
         .push((relaunched.sessions.clone(), direct.id.clone()));
-    let resumed = resumed_bridge.session(&direct.id).unwrap();
+    let resumed = resumed_bridge.attach(&direct.id).unwrap();
     let resumed_view = resumed.view();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -361,7 +361,7 @@ fn pi_real_binary_direct_mission_and_relaunch_resume() {
         .unwrap()
         .agent_session_key
         .unwrap();
-    let terminal = resumed_bridge.session(&spawned_id).unwrap();
+    let terminal = resumed_bridge.attach(&spawned_id).unwrap();
     let mission_view = terminal.view();
     wait_for_turn(&terminal, &agent_dir, &mission_key, "RUNNER_PI_MISSION_OK");
     println!(
@@ -386,7 +386,7 @@ fn pi_real_binary_direct_mission_and_relaunch_resume() {
     cleanup
         .0
         .push((relaunched.sessions.clone(), spawned_id.clone()));
-    let resumed_mission = resumed_bridge.session(&spawned_id).unwrap();
+    let resumed_mission = resumed_bridge.attach(&spawned_id).unwrap();
     let _resumed_mission_view = resumed_mission.view();
     wait_for_ready(&resumed_mission);
     let history_deadline = Instant::now() + Duration::from_secs(30);

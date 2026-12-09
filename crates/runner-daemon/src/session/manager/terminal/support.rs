@@ -88,6 +88,7 @@ impl TerminalBridge {
     }
     pub fn set_palette(&self, palette: runner_terminal::palette::TerminalPalette) {
         self.registry.set_palette(palette);
+        self.registry.flush_worker();
     }
     pub fn live_session_count(&self) -> usize {
         self.registry.live_session_count()

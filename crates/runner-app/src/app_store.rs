@@ -22,6 +22,7 @@ use crate::app_settings::{AppSettings, TerminalCursorStyle, TerminalFontFamily};
 use crate::theme::{DarkTheme, LightTheme};
 
 mod command_default;
+mod daemon_sync;
 mod mcp_removal;
 mod skill_defaults;
 mod window_sync;
@@ -323,6 +324,7 @@ pub(crate) struct AppStore {
     terminal_labels: BTreeMap<
         String,
         (
+            u64,
             String,
             Option<PathBuf>,
             runner_terminal::terminal::TerminalControl,
@@ -418,7 +420,9 @@ pub(crate) struct AppStore {
     applied_command_status_seq: u64,
     command_reconcile_lock: Arc<Mutex<()>>,
     startup_runtime_init_task: Option<Task<()>>,
-    window_coordinator: window_sync::WindowCoordinator,
+    pub(crate) window_coordinator: window_sync::WindowCoordinator,
+    pub(crate) usage_sync: daemon_sync::UsageSyncCoordinator,
+    pub(crate) grid_hint: daemon_sync::GridHintCoordinator,
     refresh_in_flight: bool,
     telemetry_refresh_pending: bool,
     pending_refresh: Option<(StoreRefreshKind, EntityRefreshKind)>,
@@ -620,8 +624,12 @@ impl AppStore {
                         for id in changed {
                             match this.bridge.session(&id) {
                                 Some(terminal) => {
-                                    let label =
-                                        (terminal.title(), terminal.live_cwd(), terminal.control());
+                                    let label = (
+                                        terminal.mirror_id(),
+                                        terminal.title(),
+                                        terminal.live_cwd(),
+                                        terminal.control(),
+                                    );
                                     if this.terminal_labels.get(&id) != Some(&label) {
                                         this.terminal_labels.insert(id.clone(), label);
                                         labels_changed = true;
@@ -661,6 +669,8 @@ impl AppStore {
                         Some(DaemonEvent::Disconnected(
                             if event.payload["in_use"].as_bool().unwrap_or(false) {
                                 runner_app::lifecycle::DaemonNotice::InUse
+                            } else if event.payload["transport_limit"].as_bool().unwrap_or(false) {
+                                runner_app::lifecycle::DaemonNotice::TransportLost
                             } else if event.payload["restart_limit"].as_bool().unwrap_or(false) {
                                 runner_app::lifecycle::DaemonNotice::Repeated
                             } else {
@@ -671,7 +681,9 @@ impl AppStore {
                     Ok(event) if event.name == "daemon/reconnected" => Some((
                         Some(StoreRefreshKind::All),
                         EntityRefreshKind::All,
-                        Some(DaemonEvent::Reconnected),
+                        Some(DaemonEvent::Reconnected {
+                            same_daemon: event.payload["same_daemon"].as_bool().unwrap_or(false),
+                        }),
                     )),
                     Ok(event) if event.name == "daemon/restarted" => Some((
                         Some(StoreRefreshKind::All),
@@ -756,18 +768,23 @@ impl AppStore {
                                     this.daemon_notice = Some(notice);
                                     this.error = None;
                                     this.revisions.error = this.revisions.error.wrapping_add(1);
+                                    this.mark_daemon_disconnected_sync();
                                 }
-                                DaemonEvent::Reconnected => {
+                                DaemonEvent::Reconnected { same_daemon } => {
                                     notify_for_daemon = true;
                                     reconnected = true;
                                     this.daemon_disconnected = false;
-                                    if matches!(
-                                        this.daemon_notice,
-                                        Some(
-                                            runner_app::lifecycle::DaemonNotice::Repeated
-                                                | runner_app::lifecycle::DaemonNotice::InUse
+                                    this.mark_daemon_reconnected_sync();
+                                    if same_daemon
+                                        || matches!(
+                                            this.daemon_notice,
+                                            Some(
+                                                runner_app::lifecycle::DaemonNotice::Repeated
+                                                    | runner_app::lifecycle::DaemonNotice::InUse
+                                                    | runner_app::lifecycle::DaemonNotice::TransportLost
+                                            )
                                         )
-                                    ) {
+                                    {
                                         this.daemon_notice = None;
                                         this.error = None;
                                     } else if this.daemon_notice
@@ -794,6 +811,7 @@ impl AppStore {
                                     reconnected = true;
                                     this.restarted_sessions = Some(count);
                                     this.revisions.restart = this.revisions.restart.wrapping_add(1);
+                                    this.invalidate_daemon_sync_coordinators();
                                     if this.telemetry.is_some() {
                                         this.telemetry_refresh_pending = true;
                                     }
@@ -810,6 +828,9 @@ impl AppStore {
                         }
                         if reconnected {
                             this.rewatch_worktrees_after_reconnect(cx);
+                            if !this.daemon_disconnected {
+                                this.sync_usage_to_daemon(cx);
+                            }
                         } else if lagged {
                             this.refresh_all_worktrees_after_lag(cx);
                         } else if !files_roots.is_empty() {
@@ -1009,6 +1030,8 @@ impl AppStore {
             command_reconcile_lock: Arc::new(Mutex::new(())),
             startup_runtime_init_task: None,
             window_coordinator: window_sync::WindowCoordinator::default(),
+            usage_sync: daemon_sync::UsageSyncCoordinator::default(),
+            grid_hint: daemon_sync::GridHintCoordinator::default(),
             refresh_in_flight: false,
             telemetry_refresh_pending: false,
             pending_refresh: None,
@@ -1654,6 +1677,7 @@ impl AppStore {
         if ShellSettingsSnapshot::from(&self.settings) != shell_settings {
             self.revisions.shell_settings = self.revisions.shell_settings.wrapping_add(1);
         }
+        self.sync_usage_to_daemon(cx);
         cx.notify();
         true
     }
@@ -1821,7 +1845,7 @@ impl AppStore {
     pub(crate) fn live_terminal_cwd(&self, session_id: &str) -> Option<&Path> {
         self.terminal_labels
             .get(session_id)
-            .and_then(|(_, cwd, _)| cwd.as_deref())
+            .and_then(|(_, _, cwd, _)| cwd.as_deref())
     }
 
     pub(crate) fn working_agent_count(&self) -> usize {
@@ -2123,7 +2147,7 @@ mod tests;
 #[derive(Clone)]
 enum DaemonEvent {
     Disconnected(runner_app::lifecycle::DaemonNotice),
-    Reconnected,
+    Reconnected { same_daemon: bool },
     Lagged,
     Restarted(usize),
     FilesRootChanged(PathBuf),

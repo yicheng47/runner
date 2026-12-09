@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -354,7 +354,7 @@ pub(crate) fn sanitize_title(raw: &str) -> String {
         .collect()
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PaletteState {
     pub(crate) theme: palette::TerminalPalette,
 }
@@ -556,10 +556,24 @@ impl PushMailbox {
     }
 }
 
+enum ResyncOutcome {
+    Ready {
+        attachment: Box<TerminalAttachment>,
+        attached_visible: bool,
+        metadata: Option<(u64, TerminalMetadata)>,
+    },
+    StageFailed(String),
+    AttachFailed,
+}
+
 enum MirrorCommand {
     Restore {
         snapshot: TerminalSnapshot,
         reply: Sender<Result<()>>,
+    },
+    CompleteResync {
+        generation: u64,
+        outcome: ResyncOutcome,
     },
     AttachSubscription {
         frames: Box<dyn TerminalSubscription>,
@@ -636,15 +650,19 @@ enum MirrorCommand {
     VtTitleAndStack {
         reply: Sender<(String, Vec<Option<String>>)>,
     },
+    #[cfg(test)]
+    ActorAppliedState {
+        reply: Sender<(palette::TerminalPalette, usize, CursorShape, bool)>,
+    },
     SetPalette {
         palette: palette::TerminalPalette,
-        reply: Sender<()>,
+        reply: Option<Sender<()>>,
     },
     Configure {
         scrollback: usize,
         cursor_shape: CursorShape,
         blinking: bool,
-        reply: Sender<()>,
+        reply: Option<Sender<()>>,
     },
     WithScreen {
         reply: Sender<ScreenData>,
@@ -730,7 +748,159 @@ enum MirrorCommand {
         text: String,
         reply: Sender<()>,
     },
+    #[cfg(any(test, feature = "test-support"))]
+    Flush {
+        reply: Sender<()>,
+    },
     Shutdown,
+}
+
+struct RpcPoolState {
+    queue: VecDeque<Box<dyn FnOnce() + Send>>,
+    workers: usize,
+    idle: usize,
+    closed: bool,
+}
+
+struct BoundedRpcPool {
+    name: &'static str,
+    max_workers: usize,
+    state: Arc<(Mutex<RpcPoolState>, Condvar)>,
+}
+
+impl BoundedRpcPool {
+    fn new(name: &'static str, max_workers: usize) -> Arc<Self> {
+        Arc::new(Self {
+            name,
+            max_workers: max_workers.max(1),
+            state: Arc::new((
+                Mutex::new(RpcPoolState {
+                    queue: VecDeque::new(),
+                    workers: 0,
+                    idle: 0,
+                    closed: false,
+                }),
+                Condvar::new(),
+            )),
+        })
+    }
+
+    fn spawn(&self, job: impl FnOnce() + Send + 'static) {
+        let spawn_worker = {
+            let mut state = self.state.0.lock().unwrap();
+            if state.closed {
+                return;
+            }
+            state.queue.push_back(Box::new(job));
+            if state.idle > 0 {
+                self.state.1.notify_one();
+                false
+            } else if state.workers < self.max_workers {
+                state.workers += 1;
+                true
+            } else {
+                self.state.1.notify_one();
+                false
+            }
+        };
+        if spawn_worker {
+            let shared = Arc::clone(&self.state);
+            let name = self.name;
+            let spawned = thread::Builder::new()
+                .name(name.into())
+                .spawn(move || loop {
+                    let job = {
+                        let mut state = shared.0.lock().unwrap();
+                        loop {
+                            if let Some(job) = state.queue.pop_front() {
+                                break Some(job);
+                            }
+                            if state.closed {
+                                state.workers -= 1;
+                                break None;
+                            }
+                            state.idle += 1;
+                            let (next, wait) = shared
+                                .1
+                                .wait_timeout(state, Duration::from_secs(5))
+                                .unwrap();
+                            state = next;
+                            state.idle -= 1;
+                            if let Some(job) = state.queue.pop_front() {
+                                break Some(job);
+                            }
+                            if state.closed || wait.timed_out() {
+                                state.workers -= 1;
+                                break None;
+                            }
+                        }
+                    };
+                    let Some(job) = job else { return };
+                    job();
+                });
+            if spawned.is_err() {
+                let mut state = self.state.0.lock().unwrap();
+                state.workers = state.workers.saturating_sub(1);
+            }
+        }
+    }
+}
+
+impl Drop for BoundedRpcPool {
+    fn drop(&mut self) {
+        let queued = {
+            let mut state = self.state.0.lock().unwrap();
+            state.closed = true;
+            let queued = std::mem::take(&mut state.queue);
+            self.state.1.notify_all();
+            queued
+        };
+        drop(queued);
+    }
+}
+
+#[derive(Default)]
+struct ConfigureState {
+    local: Option<(usize, CursorShape, bool)>,
+    daemon_applied: Option<(usize, &'static str)>,
+    desired_version: u64,
+    attempted_version: u64,
+    in_flight: bool,
+}
+
+#[derive(Default)]
+struct MetadataState {
+    current: TerminalMetadata,
+    next_seq: u64,
+    applied_seq: u64,
+    requested_seq: u64,
+    in_flight: bool,
+    wake_always_req_seq: u64,
+    woken_always_req_seq: u64,
+}
+
+#[derive(Default)]
+struct MirrorGraphicsObserverState {
+    observer: Option<Arc<dyn MirrorGraphicsObserver>>,
+    bridge_version: u64,
+}
+
+#[derive(Default)]
+struct CompositionClearState {
+    pending: bool,
+    generation: u64,
+    retry_running: bool,
+    retry_immediate: bool,
+}
+
+fn cursor_shape_wire(cursor_shape: CursorShape) -> &'static str {
+    match cursor_shape {
+        CursorShape::Block => "block",
+        CursorShape::Underline => "underline",
+        CursorShape::Beam => "beam",
+        CursorShape::HollowBlock => "hollow",
+        CursorShape::Hidden => "hidden",
+    }
 }
 
 struct MirrorShared {
@@ -748,6 +918,7 @@ struct MirrorShared {
     viewers: Arc<AtomicUsize>,
     waker: Arc<dyn Fn() + Send + Sync>,
     client: DaemonClient,
+    rpc_pool: Arc<BoundedRpcPool>,
     session_id: String,
     subscriber_id: AtomicU64,
     is_remote: bool,
@@ -755,11 +926,12 @@ struct MirrorShared {
     resize_epoch: AtomicU64,
     visibility_sync: Mutex<()>,
     reported_visible: AtomicBool,
-    graphics_observer: Mutex<Option<Arc<dyn MirrorGraphicsObserver>>>,
-    metadata: Mutex<TerminalMetadata>,
+    graphics_observer: Mutex<MirrorGraphicsObserverState>,
+    metadata_state: Mutex<MetadataState>,
+    configure: Mutex<ConfigureState>,
     control: Mutex<TerminalControl>,
-    composition_clear_pending: Mutex<bool>,
-    composition_clear_retry: AtomicBool,
+    composition_rpc: Mutex<()>,
+    composition_clear: Arc<(Mutex<CompositionClearState>, Condvar)>,
     shutting_down: AtomicBool,
     #[cfg(any(test, feature = "test-support"))]
     actor_thread: Mutex<Option<thread::ThreadId>>,
@@ -767,6 +939,10 @@ struct MirrorShared {
     render_state_updates: AtomicUsize,
     #[cfg(test)]
     selection_formats: AtomicUsize,
+    #[cfg(test)]
+    actor_commands_handled: AtomicUsize,
+    #[cfg(test)]
+    after_drain_slice: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl MirrorShared {
@@ -819,13 +995,207 @@ impl MirrorShared {
     }
 
     fn graphics_observer(&self) -> Option<Arc<dyn MirrorGraphicsObserver>> {
-        self.graphics_observer.lock().unwrap().clone()
+        self.graphics_observer.lock().unwrap().observer.clone()
     }
 
-    fn refresh_metadata(&self) {
-        if let Ok(metadata) = self.client.terminal_metadata(&self.session_id) {
-            *self.metadata.lock().unwrap() = metadata;
+    fn metadata_changed(current: &TerminalMetadata, metadata: &TerminalMetadata) -> bool {
+        current.title != metadata.title
+            || current.live_cwd != metadata.live_cwd
+            || current.link_cwd != metadata.link_cwd
+            || current.controller != metadata.controller
+    }
+
+    fn begin_metadata_fetch(&self) -> u64 {
+        let mut state = self.metadata_state.lock().unwrap();
+        state.next_seq = state.next_seq.wrapping_add(1);
+        state.next_seq
+    }
+
+    fn advance_metadata_barrier(&self) {
+        let mut state = self.metadata_state.lock().unwrap();
+        state.next_seq = state.next_seq.wrapping_add(1);
+        state.applied_seq = state.next_seq;
+    }
+
+    fn apply_metadata_if_current(&self, seq: u64, metadata: TerminalMetadata) -> bool {
+        let mut state = self.metadata_state.lock().unwrap();
+        if seq < state.applied_seq {
+            return false;
         }
+        let changed = Self::metadata_changed(&state.current, &metadata);
+        state.current = metadata;
+        state.applied_seq = seq;
+        changed
+    }
+
+    fn refresh_metadata(&self) -> bool {
+        let seq = self.begin_metadata_fetch();
+        match self.client.terminal_metadata(&self.session_id) {
+            Ok(metadata) => self.apply_metadata_if_current(seq, metadata),
+            Err(_) => false,
+        }
+    }
+
+    fn request_metadata_refresh(self: &Arc<Self>, wake_always_on_change: bool) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let spawn = {
+            let mut state = self.metadata_state.lock().unwrap();
+            state.requested_seq = state.requested_seq.wrapping_add(1);
+            if wake_always_on_change {
+                state.wake_always_req_seq = state.requested_seq;
+            }
+            if state.in_flight {
+                false
+            } else {
+                state.in_flight = true;
+                true
+            }
+        };
+        if spawn {
+            self.spawn_metadata_refresh_step();
+        }
+    }
+
+    fn spawn_metadata_refresh_step(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        self.rpc_pool.spawn(move || {
+            let Some(shared) = weak.upgrade() else {
+                return;
+            };
+            let (started_req_seq, rpc_seq) = {
+                let mut state = shared.metadata_state.lock().unwrap();
+                if shared.shutting_down.load(Ordering::Acquire) {
+                    state.in_flight = false;
+                    return;
+                }
+                state.next_seq = state.next_seq.wrapping_add(1);
+                (state.requested_seq, state.next_seq)
+            };
+
+            let fetched = shared.client.terminal_metadata(&shared.session_id).ok();
+
+            let (wake_always, wake_viewers, requeue) = {
+                let mut state = shared.metadata_state.lock().unwrap();
+                let mut changed = false;
+                let mut accepted = false;
+                if let Some(metadata) = fetched {
+                    if rpc_seq >= state.applied_seq {
+                        changed = Self::metadata_changed(&state.current, &metadata);
+                        state.current = metadata;
+                        state.applied_seq = rpc_seq;
+                        accepted = true;
+                    }
+                }
+                let pending_lifecycle_wake = state.wake_always_req_seq > state.woken_always_req_seq;
+                let wake_always = changed && pending_lifecycle_wake;
+                let wake_viewers = changed && !wake_always;
+                if accepted {
+                    let covered = started_req_seq.min(state.wake_always_req_seq);
+                    if covered > state.woken_always_req_seq {
+                        state.woken_always_req_seq = covered;
+                    }
+                }
+                let requeue = !shared.shutting_down.load(Ordering::Acquire)
+                    && state.requested_seq != started_req_seq;
+                if !requeue {
+                    state.in_flight = false;
+                }
+                (wake_always, wake_viewers, requeue)
+            };
+
+            if wake_always {
+                (shared.waker)();
+            } else if wake_viewers {
+                shared.wake_viewers();
+            }
+
+            // Yield back to the FIFO pool queue before running any follow-up refresh
+            // so busy mirrors cannot starve `session/spawned` or resync jobs.
+            if requeue {
+                shared.spawn_metadata_refresh_step();
+            }
+        });
+    }
+
+    fn replay_configure_rpc(self: &Arc<Self>) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let spawn = {
+            let mut state = self.configure.lock().unwrap();
+            if state.local.is_none() {
+                return;
+            }
+            state.daemon_applied = None;
+            state.desired_version = state.desired_version.wrapping_add(1);
+            if state.in_flight {
+                false
+            } else {
+                state.in_flight = true;
+                true
+            }
+        };
+        if spawn {
+            self.spawn_configure_worker();
+        }
+    }
+
+    fn spawn_configure_worker(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        self.rpc_pool.spawn(move || {
+            let Some(shared) = weak.upgrade() else {
+                return;
+            };
+            let next = {
+                let mut state = shared.configure.lock().unwrap();
+                if shared.shutting_down.load(Ordering::Acquire) {
+                    state.in_flight = false;
+                    return;
+                }
+                match state.local {
+                    Some((scrollback, cursor_shape, _))
+                        if state.desired_version != state.attempted_version =>
+                    {
+                        (
+                            state.desired_version,
+                            scrollback,
+                            cursor_shape_wire(cursor_shape),
+                        )
+                    }
+                    _ => {
+                        state.in_flight = false;
+                        return;
+                    }
+                }
+            };
+            let ok = shared
+                .client
+                .terminal_configure(&shared.session_id, next.1, next.2)
+                .is_ok();
+            let requeue = {
+                let mut state = shared.configure.lock().unwrap();
+                state.attempted_version = next.0;
+                if ok {
+                    state.daemon_applied = Some((next.1, next.2));
+                } else {
+                    // The daemon may still have applied the timed-out request, so its
+                    // current config is now unknown; reverting to the previous config
+                    // must still send an RPC.
+                    state.daemon_applied = None;
+                }
+                let requeue = !shared.shutting_down.load(Ordering::Acquire)
+                    && state.desired_version != state.attempted_version;
+                if !requeue {
+                    state.in_flight = false;
+                }
+                requeue
+            };
+            if requeue {
+                shared.spawn_configure_worker();
+            }
+        });
     }
 
     fn control(&self) -> TerminalControl {
@@ -842,53 +1212,102 @@ impl MirrorShared {
         if changed && self.control().desktop() {
             self.resize_epoch.fetch_add(1, Ordering::AcqRel);
         }
-        let mut pending = self.composition_clear_pending.lock().unwrap();
-        if *pending
-            && self.control().desktop()
-            && self
-                .client
-                .terminal_observe_input(
-                    &self.session_id,
-                    InputEvent::Composing { composing: false },
-                )
-                .is_ok()
-        {
-            *pending = false;
-        }
-        drop(pending);
-        self.retry_composition_clear();
+        self.retry_composition_clear_inner(true);
         changed
     }
 
     fn retry_composition_clear(self: &Arc<Self>) {
-        let pending = self.composition_clear_pending.lock().unwrap();
-        if !*pending
-            || !self.control().desktop()
-            || self.composition_clear_retry.swap(true, Ordering::AcqRel)
-        {
+        self.retry_composition_clear_inner(false);
+    }
+
+    fn retry_composition_clear_inner(self: &Arc<Self>, immediate: bool) {
+        if !self.control().desktop() || self.shutting_down.load(Ordering::Acquire) {
             return;
         }
-        drop(pending);
+        // Only touches the leaf `composition_clear` mutex (never `composition_rpc`),
+        // so `apply_controller` on `MirrorActor` never blocks behind a foreground RPC.
+        let spawn = {
+            let mut state = self.composition_clear.0.lock().unwrap();
+            if !state.pending {
+                return;
+            }
+            if immediate {
+                state.retry_immediate = true;
+            }
+            if state.retry_running {
+                if immediate {
+                    self.composition_clear.1.notify_one();
+                }
+                false
+            } else {
+                state.retry_running = true;
+                true
+            }
+        };
+        if !spawn {
+            return;
+        }
         let weak = Arc::downgrade(self);
         thread::spawn(move || loop {
-            thread::sleep(Duration::from_millis(100));
             let Some(shared) = weak.upgrade() else {
                 return;
             };
-            let mut pending = shared.composition_clear_pending.lock().unwrap();
-            if *pending && shared.control().desktop() {
-                *pending = shared
-                    .client
-                    .terminal_observe_input(
-                        &shared.session_id,
-                        InputEvent::Composing { composing: false },
-                    )
-                    .is_err();
+            {
+                let mut state = shared.composition_clear.0.lock().unwrap();
+                if !state.retry_immediate && !shared.shutting_down.load(Ordering::Acquire) {
+                    let (next, _) = shared
+                        .composition_clear
+                        .1
+                        .wait_timeout(state, Duration::from_millis(100))
+                        .unwrap();
+                    state = next;
+                }
+                state.retry_immediate = false;
+                if shared.shutting_down.load(Ordering::Acquire)
+                    || !state.pending
+                    || !shared.control().desktop()
+                {
+                    state.retry_running = false;
+                    return;
+                }
             }
-            if !*pending || !shared.control().desktop() {
-                shared
-                    .composition_clear_retry
-                    .store(false, Ordering::Release);
+            // Serialize with `set_composing` across the RPC so a retried clear can
+            // never overtake a newer `Composing { composing: true }` or erase a newer
+            // pending clear.
+            let _rpc_guard = shared.composition_rpc.lock().unwrap();
+            let clear_gen = {
+                let mut state = shared.composition_clear.0.lock().unwrap();
+                if shared.shutting_down.load(Ordering::Acquire)
+                    || !state.pending
+                    || !shared.control().desktop()
+                {
+                    state.retry_running = false;
+                    return;
+                }
+                state.generation
+            };
+            let ok = shared
+                .client
+                .terminal_observe_input(
+                    &shared.session_id,
+                    InputEvent::Composing { composing: false },
+                )
+                .is_ok();
+            let done = {
+                let mut state = shared.composition_clear.0.lock().unwrap();
+                if ok && state.generation == clear_gen {
+                    state.pending = false;
+                }
+                let done = shared.shutting_down.load(Ordering::Acquire)
+                    || !state.pending
+                    || !shared.control().desktop();
+                if done {
+                    state.retry_running = false;
+                }
+                done
+            };
+            drop(_rpc_guard);
+            if done {
                 return;
             }
         });
@@ -980,6 +1399,9 @@ struct MirrorActor {
     mailbox: Arc<PushMailbox>,
     active_subscription: Option<Box<dyn TerminalSubscription>>,
     stream_generation: u64,
+    resync_generation: u64,
+    resync_in_flight: Option<u64>,
+    resync_attempts: u8,
     has_synced_view: bool,
     awaiting_resync: bool,
     decode_retry: Option<DecodeRetry>,
@@ -1326,7 +1748,7 @@ impl MirrorActor {
             self.tick_animations(true);
         }
         if self.decode_retry.is_some_and(|retry| retry.deadline <= now) {
-            self.attempt_resync();
+            self.start_resync();
         }
     }
 
@@ -2478,14 +2900,79 @@ impl MirrorActor {
         }
     }
 
-    fn attempt_resync(&mut self) {
-        let prev_attempts = self.decode_retry.map_or(0, |retry| retry.attempts);
-        match self.shared.attach_for_sync() {
-            Ok((attachment, attached_visible)) => {
+    fn start_resync(&mut self) {
+        if self.shared.shutting_down.load(Ordering::Acquire) {
+            self.active_subscription = None;
+            return;
+        }
+        if self.resync_in_flight.is_some() {
+            self.active_subscription = None;
+            return;
+        }
+        self.resync_generation = self.resync_generation.wrapping_add(1);
+        let generation = self.resync_generation;
+        self.resync_in_flight = Some(generation);
+        self.decode_retry = None;
+        self.stream_generation = self.stream_generation.wrapping_add(1);
+        self.mailbox.reset(self.stream_generation);
+        self.active_subscription = None;
+        let shared = Arc::clone(&self.shared);
+        let cmd_tx = self.self_tx.clone();
+        self.shared.rpc_pool.spawn(move || {
+            if shared.shutting_down.load(Ordering::Acquire) {
+                return;
+            }
+            let outcome = match shared.attach_for_sync() {
+                Ok((attachment, attached_visible)) => match attachment.snapshot.finish_staging() {
+                    Ok(()) => {
+                        let metadata = if shared.shutting_down.load(Ordering::Acquire) {
+                            None
+                        } else {
+                            let meta_seq = shared.begin_metadata_fetch();
+                            shared
+                                .client
+                                .terminal_metadata(&shared.session_id)
+                                .ok()
+                                .map(|metadata| (meta_seq, metadata))
+                        };
+                        ResyncOutcome::Ready {
+                            attachment: Box::new(attachment),
+                            attached_visible,
+                            metadata,
+                        }
+                    }
+                    Err(err) => ResyncOutcome::StageFailed(err.to_string()),
+                },
+                Err(_) => ResyncOutcome::AttachFailed,
+            };
+            if shared.shutting_down.load(Ordering::Acquire) {
+                return;
+            }
+            let _ = cmd_tx.send(MirrorCommand::CompleteResync {
+                generation,
+                outcome,
+            });
+        });
+    }
+
+    fn complete_resync(&mut self, generation: u64, outcome: ResyncOutcome) {
+        if generation != self.resync_generation || self.resync_in_flight != Some(generation) {
+            return;
+        }
+        self.resync_in_flight = None;
+        match outcome {
+            ResyncOutcome::Ready {
+                attachment,
+                attached_visible,
+                metadata,
+            } => {
+                let attachment = *attachment;
                 let controller = attachment.snapshot.controller.clone();
                 let subscriber_id = attachment.subscriber_id;
+                let prev_attempts = self.resync_attempts;
                 match self.restore(attachment.snapshot) {
                     Ok(()) => {
+                        self.resync_attempts = 0;
                         self.decode_retry = None;
                     }
                     Err(err) => {
@@ -2494,16 +2981,32 @@ impl MirrorActor {
                             self.shared.session_id
                         );
                         self.decode_retry = DecodeRetry::next(prev_attempts);
+                        self.resync_attempts = self.decode_retry.map_or(0, |retry| retry.attempts);
                     }
                 }
                 self.shared.apply_controller(controller);
                 self.shared
                     .finish_attach_visibility(subscriber_id, attached_visible);
                 let _ = self.install_subscription(attachment.frames);
-                self.shared.refresh_metadata();
+                if let Some((meta_seq, metadata)) = metadata {
+                    self.shared.apply_metadata_if_current(meta_seq, metadata);
+                } else {
+                    self.shared.advance_metadata_barrier();
+                }
                 self.shared.wake_viewers();
             }
-            Err(_) => {
+            ResyncOutcome::StageFailed(err) => {
+                log::warn!(
+                    "terminal {}: resync snapshot staging failed, retaining prior view: {err}",
+                    self.shared.session_id
+                );
+                let prev_attempts = self.resync_attempts;
+                self.decode_retry = DecodeRetry::next(prev_attempts);
+                self.resync_attempts = self.decode_retry.map_or(0, |retry| retry.attempts);
+                self.active_subscription = None;
+            }
+            ResyncOutcome::AttachFailed => {
+                self.resync_attempts = 0;
                 self.decode_retry = None;
                 self.active_subscription = None;
             }
@@ -2529,7 +3032,7 @@ impl MirrorActor {
                     }
                     if self.handoff_resync_needed {
                         self.handoff_resync_needed = false;
-                        self.attempt_resync();
+                        self.start_resync();
                         changed = false;
                         break;
                     }
@@ -2554,7 +3057,7 @@ impl MirrorActor {
                     }
                 }
                 TerminalFrame::Resync => {
-                    self.attempt_resync();
+                    self.start_resync();
                     changed = false;
                     break;
                 }
@@ -2564,8 +3067,15 @@ impl MirrorActor {
             }
         }
         if changed {
-            self.shared.refresh_metadata();
+            self.shared.request_metadata_refresh(false);
             self.shared.wake_viewers();
+        }
+        #[cfg(test)]
+        if processed > 0 {
+            let hook = self.shared.after_drain_slice.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
         }
         processed > 0
     }
@@ -3181,11 +3691,29 @@ impl MirrorActor {
     }
 
     fn handle(&mut self, cmd: MirrorCommand) -> bool {
+        #[cfg(test)]
+        if !matches!(
+            cmd,
+            MirrorCommand::WakeStream | MirrorCommand::Flush { .. } | MirrorCommand::Shutdown
+        ) {
+            self.shared
+                .actor_commands_handled
+                .fetch_add(1, Ordering::Relaxed);
+        }
         match cmd {
             MirrorCommand::Shutdown => return false,
             MirrorCommand::Restore { snapshot, reply } => {
+                self.resync_generation = self.resync_generation.wrapping_add(1);
+                self.resync_in_flight = None;
+                self.resync_attempts = 0;
                 let res = self.restore(snapshot);
                 let _ = reply.send(res);
+            }
+            MirrorCommand::CompleteResync {
+                generation,
+                outcome,
+            } => {
+                self.complete_resync(generation, outcome);
             }
             MirrorCommand::AttachSubscription { frames, reply } => {
                 let fallback = self.install_subscription(frames);
@@ -3196,6 +3724,9 @@ impl MirrorActor {
             }
             MirrorCommand::StopFrames { reply } => {
                 self.stream_generation = self.stream_generation.wrapping_add(1);
+                self.resync_generation = self.resync_generation.wrapping_add(1);
+                self.resync_in_flight = None;
+                self.resync_attempts = 0;
                 self.mailbox.reset(self.stream_generation);
                 self.decode_retry = None;
                 self.active_subscription = None;
@@ -3301,11 +3832,24 @@ impl MirrorActor {
             MirrorCommand::VtTitleAndStack { reply } => {
                 let _ = reply.send((self.term.title(), self.term.title_stack()));
             }
+            #[cfg(test)]
+            MirrorCommand::ActorAppliedState { reply } => {
+                let _ = reply.send((
+                    self.palette.theme,
+                    self.scrollback,
+                    self.cursor_shape,
+                    self.cursor_blinking,
+                ));
+            }
             MirrorCommand::SetPalette { palette, reply } => {
                 self.palette = PaletteState::new(palette);
                 let _ = self.term.set_theme_defaults(palette);
                 self.publish_live_viewport(false);
-                let _ = reply.send(());
+                if let Some(reply) = reply {
+                    let _ = reply.send(());
+                } else {
+                    self.shared.wake_viewers();
+                }
             }
             MirrorCommand::Configure {
                 scrollback,
@@ -3320,7 +3864,11 @@ impl MirrorActor {
                 let _ = self.term.set_scrollback_lines(scrollback);
                 let _ = self.term.set_default_cursor_style(cursor_shape, blinking);
                 self.publish_live_viewport(false);
-                let _ = reply.send(());
+                if let Some(reply) = reply {
+                    let _ = reply.send(());
+                } else {
+                    self.shared.wake_viewers();
+                }
             }
             MirrorCommand::WithScreen { reply } => {
                 let data = self.full_screen_data();
@@ -3615,6 +4163,10 @@ impl MirrorActor {
                 self.publish_live_viewport(false);
                 let _ = reply.send(());
             }
+            #[cfg(any(test, feature = "test-support"))]
+            MirrorCommand::Flush { reply } => {
+                let _ = reply.send(());
+            }
         }
         true
     }
@@ -3701,10 +4253,15 @@ pub enum SelectionSeed {
     Held,
 }
 
+struct MirrorPaletteState {
+    state: PaletteState,
+    bridge_version: u64,
+}
+
 pub struct TerminalMirror {
     cmd_tx: Sender<MirrorCommand>,
     shared: Arc<MirrorShared>,
-    palette: Mutex<PaletteState>,
+    palette: Mutex<MirrorPaletteState>,
     actor_thread: Mutex<Option<thread::JoinHandle<()>>>,
     frame_worker: Mutex<Option<FrameWorker>>,
     link_cwd: std::sync::OnceLock<Option<PathBuf>>,
@@ -3716,6 +4273,7 @@ pub struct TerminalMirror {
 impl Drop for TerminalMirror {
     fn drop(&mut self) {
         self.shared.shutting_down.store(true, Ordering::Release);
+        self.shared.composition_clear.1.notify_all();
         let worker = self.frame_worker.lock().unwrap().take();
         if let Some(worker) = worker.as_ref() {
             let cancel = {
@@ -3905,18 +4463,26 @@ impl TerminalMirror {
                             loop {
                                 match mirror.shared.attach_for_sync() {
                                     Ok((attachment, attached_visible)) => {
+                                        let stage_err = attachment
+                                            .snapshot
+                                            .finish_staging()
+                                            .err()
+                                            .map(anyhow::Error::from);
                                         let restore_err = {
                                             let mut state = stopped.lock().unwrap();
                                             if state.stopped.load(Ordering::Acquire) {
                                                 return;
                                             }
-                                            let err = mirror
-                                                .restore_owned(
-                                                    attachment.snapshot,
-                                                    attachment.subscriber_id,
-                                                    attached_visible,
-                                                )
-                                                .err();
+                                            let err = match stage_err {
+                                                Some(err) => Some(err),
+                                                None => mirror
+                                                    .restore_owned(
+                                                        attachment.snapshot,
+                                                        attachment.subscriber_id,
+                                                        attached_visible,
+                                                    )
+                                                    .err(),
+                                            };
                                             state.cancel = attachment.frames.cancellation();
                                             frames = attachment.frames;
                                             err
@@ -3983,12 +4549,17 @@ impl TerminalMirror {
             let _ = worker.thread.join();
         }
         let (attachment, attached_visible) = self.shared.attach_for_sync()?;
+        attachment.snapshot.finish_staging()?;
+        if self.shared.shutting_down.load(Ordering::Acquire) {
+            anyhow::bail!("terminal mirror shutting down");
+        }
         self.restore_owned(
             attachment.snapshot,
             attachment.subscriber_id,
             attached_visible,
         )?;
         self.start_frames(attachment.frames)?;
+        self.shared.replay_configure_rpc();
         self.refresh_metadata();
         self.wake_viewers();
         Ok(())
@@ -4004,6 +4575,24 @@ impl TerminalMirror {
             session_id,
             waker,
             false,
+            BoundedRpcPool::new("terminal-mirror-rpc", 2),
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )
+    }
+
+    fn attach_with_pool(
+        client: DaemonClient,
+        session_id: String,
+        waker: Arc<dyn Fn() + Send + Sync>,
+        rpc_pool: Arc<BoundedRpcPool>,
+    ) -> Result<Arc<Self>> {
+        Self::connect(
+            client,
+            session_id,
+            waker,
+            false,
+            rpc_pool,
             #[cfg(any(test, feature = "test-support"))]
             false,
         )
@@ -4018,7 +4607,14 @@ impl TerminalMirror {
         session_id: String,
         waker: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Arc<Self>> {
-        Self::connect(client, session_id, waker, false, true)
+        Self::connect(
+            client,
+            session_id,
+            waker,
+            false,
+            BoundedRpcPool::new("terminal-mirror-rpc", 2),
+            true,
+        )
     }
 
     /// A mirror of another computer's terminal, which paints output bursts once.
@@ -4032,6 +4628,7 @@ impl TerminalMirror {
             session_id,
             waker,
             true,
+            BoundedRpcPool::new("terminal-mirror-rpc", 2),
             #[cfg(any(test, feature = "test-support"))]
             false,
         )
@@ -4042,6 +4639,7 @@ impl TerminalMirror {
         session_id: String,
         waker: Arc<dyn Fn() + Send + Sync>,
         coalesce_bursts: bool,
+        rpc_pool: Arc<BoundedRpcPool>,
         #[cfg(any(test, feature = "test-support"))] allow_shm_for_bench: bool,
     ) -> Result<Arc<Self>> {
         crate::vt::init_sys();
@@ -4050,6 +4648,7 @@ impl TerminalMirror {
         } else {
             client.attach_with_visibility(&session_id, false)?
         };
+        attachment.snapshot.finish_staging()?;
         let cols = attachment.snapshot.cols.max(1);
         let rows = attachment.snapshot.rows.max(1);
         let initial_cell_size = CellSize::normalized(
@@ -4077,6 +4676,7 @@ impl TerminalMirror {
             viewers,
             waker,
             client,
+            rpc_pool,
             session_id: session_id.clone(),
             subscriber_id: AtomicU64::new(attachment.subscriber_id),
             is_remote: coalesce_bursts,
@@ -4084,11 +4684,12 @@ impl TerminalMirror {
             resize_epoch: AtomicU64::new(1),
             visibility_sync: Mutex::new(()),
             reported_visible: AtomicBool::new(false),
-            graphics_observer: Mutex::new(None),
-            metadata: Mutex::default(),
+            graphics_observer: Mutex::default(),
+            metadata_state: Mutex::default(),
+            configure: Mutex::default(),
             control: Mutex::default(),
-            composition_clear_pending: Mutex::new(false),
-            composition_clear_retry: AtomicBool::new(false),
+            composition_rpc: Mutex::new(()),
+            composition_clear: Arc::new((Mutex::default(), Condvar::new())),
             shutting_down: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
             actor_thread: Mutex::new(None),
@@ -4096,6 +4697,10 @@ impl TerminalMirror {
             render_state_updates: AtomicUsize::new(0),
             #[cfg(test)]
             selection_formats: AtomicUsize::new(0),
+            #[cfg(test)]
+            actor_commands_handled: AtomicUsize::new(0),
+            #[cfg(test)]
+            after_drain_slice: Mutex::new(None),
         });
 
         let mailbox = Arc::new(PushMailbox::new(
@@ -4152,6 +4757,9 @@ impl TerminalMirror {
                         mailbox,
                         active_subscription: None,
                         stream_generation: 0,
+                        resync_generation: 0,
+                        resync_in_flight: None,
+                        resync_attempts: 0,
                         has_synced_view: false,
                         awaiting_resync: false,
                         decode_retry: None,
@@ -4204,7 +4812,10 @@ impl TerminalMirror {
         let mirror = Arc::new(Self {
             cmd_tx,
             shared,
-            palette: Mutex::new(PaletteState::new(palette::RUNNER)),
+            palette: Mutex::new(MirrorPaletteState {
+                state: PaletteState::new(palette::RUNNER),
+                bridge_version: 0,
+            }),
             actor_thread: Mutex::new(Some(actor_handle)),
             frame_worker: Mutex::default(),
             link_cwd: std::sync::OnceLock::new(),
@@ -4232,6 +4843,7 @@ impl TerminalMirror {
             .map_err(|_| anyhow::anyhow!("terminal mirror actor stopped"))?;
         rx.recv()
             .map_err(|_| anyhow::anyhow!("terminal mirror actor exited during restore"))??;
+        self.shared.advance_metadata_barrier();
         self.shared.apply_controller(controller);
         self.shared
             .finish_attach_visibility(subscriber_id, attached_visible);
@@ -4309,7 +4921,7 @@ impl TerminalMirror {
 
     pub fn set_graphics_observer(&self, observer: Option<Arc<dyn MirrorGraphicsObserver>>) {
         let mut slot = self.shared.graphics_observer.lock().unwrap();
-        let unchanged = match (slot.as_ref(), observer.as_ref()) {
+        let unchanged = match (slot.observer.as_ref(), observer.as_ref()) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (None, None) => true,
             _ => false,
@@ -4318,7 +4930,33 @@ impl TerminalMirror {
             return;
         }
         let should_sync = observer.is_some();
-        *slot = observer;
+        slot.observer = observer;
+        drop(slot);
+        if should_sync {
+            let _ = self.cmd_tx.send(MirrorCommand::SyncGraphicsObserver);
+        }
+    }
+
+    fn set_bridge_graphics_observer(
+        &self,
+        observer: Option<Arc<dyn MirrorGraphicsObserver>>,
+        version: u64,
+    ) {
+        let mut slot = self.shared.graphics_observer.lock().unwrap();
+        if version < slot.bridge_version {
+            return;
+        }
+        slot.bridge_version = version;
+        let unchanged = match (slot.observer.as_ref(), observer.as_ref()) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if unchanged {
+            return;
+        }
+        let should_sync = observer.is_some();
+        slot.observer = observer;
         drop(slot);
         if should_sync {
             let _ = self.cmd_tx.send(MirrorCommand::SyncGraphicsObserver);
@@ -4370,54 +5008,86 @@ impl TerminalMirror {
     }
 
     pub fn title(&self) -> String {
-        self.shared.metadata.lock().unwrap().title.clone()
+        self.shared
+            .metadata_state
+            .lock()
+            .unwrap()
+            .current
+            .title
+            .clone()
     }
 
     pub fn set_palette(&self, palette: palette::TerminalPalette) {
-        *self.palette.lock().unwrap() = PaletteState::new(palette);
-        let (tx, rx) = mpsc::channel();
-        if self
-            .cmd_tx
-            .send(MirrorCommand::SetPalette { palette, reply: tx })
-            .is_ok()
-        {
-            let _ = rx.recv();
+        let next = PaletteState::new(palette);
+        // Hold the leaf `palette` lock across the non-blocking unbounded enqueue so
+        // actor command order always matches the cached palette state.
+        let mut current = self.palette.lock().unwrap();
+        if current.state == next {
+            return;
         }
-        (self.shared.waker)();
+        current.state = next;
+        let _ = self.cmd_tx.send(MirrorCommand::SetPalette {
+            palette,
+            reply: None,
+        });
+    }
+
+    fn set_bridge_palette(&self, palette: palette::TerminalPalette, version: u64) {
+        let next = PaletteState::new(palette);
+        let mut current = self.palette.lock().unwrap();
+        if version < current.bridge_version {
+            return;
+        }
+        current.bridge_version = version;
+        if current.state == next {
+            return;
+        }
+        current.state = next;
+        let _ = self.cmd_tx.send(MirrorCommand::SetPalette {
+            palette,
+            reply: None,
+        });
     }
 
     pub fn palette(&self) -> palette::TerminalPalette {
-        self.palette.lock().unwrap().theme
+        self.palette.lock().unwrap().state.theme
     }
 
     /// `blinking` is the default cursor's; a program's DECSCUSR still sets
     /// its own. It stays app-side: runnerd's model never draws a cursor.
     pub fn configure(&self, scrollback: usize, cursor_shape: CursorShape, blinking: bool) {
-        let (tx, rx) = mpsc::channel();
-        if self
-            .cmd_tx
-            .send(MirrorCommand::Configure {
-                scrollback,
-                cursor_shape,
-                blinking,
-                reply: tx,
-            })
-            .is_ok()
-        {
-            let _ = rx.recv();
-        }
-        let shape = match cursor_shape {
-            CursorShape::Block => "block",
-            CursorShape::Underline => "underline",
-            CursorShape::Beam => "beam",
-            CursorShape::HollowBlock => "hollow",
-            CursorShape::Hidden => "hidden",
+        let config = (scrollback, cursor_shape, blinking);
+        let wire = (scrollback, cursor_shape_wire(cursor_shape));
+        let spawn = {
+            let mut state = self.shared.configure.lock().unwrap();
+            let local_changed = state.local != Some(config);
+            if local_changed {
+                state.local = Some(config);
+                // Serialize the unbounded actor enqueue with the leaf cache update so
+                // concurrent callers cannot invert the actor's applied settings.
+                let _ = self.cmd_tx.send(MirrorCommand::Configure {
+                    scrollback,
+                    cursor_shape,
+                    blinking,
+                    reply: None,
+                });
+            }
+            let needs_daemon_sync = state.in_flight || state.daemon_applied != Some(wire);
+            if needs_daemon_sync && (local_changed || !state.in_flight) {
+                state.desired_version = state.desired_version.wrapping_add(1);
+                if state.in_flight || self.shared.shutting_down.load(Ordering::Acquire) {
+                    false
+                } else {
+                    state.in_flight = true;
+                    true
+                }
+            } else {
+                false
+            }
         };
-        let _ = self
-            .shared
-            .client
-            .terminal_configure(&self.shared.session_id, scrollback, shape);
-        (self.shared.waker)();
+        if spawn {
+            self.shared.spawn_configure_worker();
+        }
     }
 
     /// Latest published immutable viewport snapshot for GPUI painting without
@@ -4574,7 +5244,15 @@ impl TerminalMirror {
     }
 
     pub fn set_composing(self: &Arc<Self>, composing: bool) {
-        let mut pending = self.shared.composition_clear_pending.lock().unwrap();
+        let _rpc_guard = self.shared.composition_rpc.lock().unwrap();
+        let clear_gen = {
+            let mut state = self.shared.composition_clear.0.lock().unwrap();
+            state.generation = state.generation.wrapping_add(1);
+            if composing {
+                state.pending = false;
+            }
+            state.generation
+        };
         if self.control().desktop() {
             let sent = self
                 .shared
@@ -4584,12 +5262,18 @@ impl TerminalMirror {
                     InputEvent::Composing { composing },
                 )
                 .is_ok();
-            *pending = !composing && !sent;
+            let mut state = self.shared.composition_clear.0.lock().unwrap();
+            if state.generation == clear_gen {
+                state.pending = !composing && !sent;
+            }
         } else if !composing {
             // Clear the daemon's preedit after handover without sending input while covered.
-            *pending = true;
+            let mut state = self.shared.composition_clear.0.lock().unwrap();
+            if state.generation == clear_gen {
+                state.pending = true;
+            }
         }
-        drop(pending);
+        drop(_rpc_guard);
         self.shared.retry_composition_clear();
     }
 
@@ -4884,9 +5568,10 @@ impl TerminalMirror {
     /// reported, and for a directory removed since its report.
     pub fn live_cwd(&self) -> Option<PathBuf> {
         self.shared
-            .metadata
+            .metadata_state
             .lock()
             .unwrap()
+            .current
             .live_cwd
             .clone()
             .filter(|cwd| cwd.is_dir())
@@ -4899,7 +5584,14 @@ impl TerminalMirror {
     }
 
     fn resolve_link_cwds(&self, context: &FileLinkContext) -> Vec<PathBuf> {
-        let live = self.shared.metadata.lock().unwrap().live_cwd.clone();
+        let live = self
+            .shared
+            .metadata_state
+            .lock()
+            .unwrap()
+            .current
+            .live_cwd
+            .clone();
         let spawn = self.link_cwd.get_or_init(|| {
             self.shared
                 .client
@@ -5318,12 +6010,121 @@ pub(crate) fn chunk_indicates_tui_ready(bytes: &[u8]) -> bool {
     .any(|signal| bytes.windows(signal.len()).any(|window| window == signal))
 }
 
+const BRIDGE_CONCURRENT_WORKERS: usize = 4;
+
+fn run_bounded_parallel<T: Sync>(items: &[T], work: impl Fn(&T) + Sync) {
+    if items.is_empty() {
+        return;
+    }
+    if items.len() == 1 {
+        work(&items[0]);
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    let worker_count = items.len().min(BRIDGE_CONCURRENT_WORKERS);
+    thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| loop {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(idx) else {
+                    break;
+                };
+                work(item);
+            });
+        }
+    });
+}
+
+#[derive(Default)]
+struct BridgeSessions {
+    mirrors: HashMap<String, Arc<TerminalMirror>>,
+    epochs: HashMap<String, u64>,
+    attaching: HashMap<String, Arc<InFlightAttach>>,
+    conn_generation: u64,
+}
+
+#[derive(Clone)]
+enum AttachOutcome {
+    Ready(Arc<TerminalMirror>),
+    Stale,
+    Err(String),
+}
+
+struct InFlightAttach {
+    epoch: u64,
+    conn_gen: u64,
+    done: Mutex<Option<AttachOutcome>>,
+    ready: Condvar,
+}
+
+struct AttachGuard<'a> {
+    bridge: &'a TerminalBridge,
+    session_id: &'a str,
+    entry: Arc<InFlightAttach>,
+    completed: bool,
+}
+
+impl<'a> AttachGuard<'a> {
+    fn finish(mut self, outcome: AttachOutcome) {
+        self.completed = true;
+        self.bridge
+            .finish_in_flight_attach(self.session_id, &self.entry, outcome);
+    }
+}
+
+impl Drop for AttachGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.bridge.finish_in_flight_attach(
+                self.session_id,
+                &self.entry,
+                AttachOutcome::Err(format!("attach aborted for {}", self.session_id)),
+            );
+        }
+    }
+}
+
+#[derive(Default)]
+struct BridgePalette {
+    palette: Option<palette::TerminalPalette>,
+    version: u64,
+}
+
+#[derive(Default)]
+struct BridgeGraphicsObserver {
+    observer: Option<Arc<dyn MirrorGraphicsObserver>>,
+    version: u64,
+}
+
+#[derive(Default)]
+struct BridgeWorkerState {
+    closed: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    busy: bool,
+    latest_palette_version: u64,
+    pending_palette: Option<palette::TerminalPalette>,
+    pending_reconnect: Option<u64>,
+}
+
 pub struct TerminalBridge {
     client: DaemonClient,
-    sessions: Mutex<HashMap<String, Arc<TerminalMirror>>>,
-    palette: Mutex<Option<palette::TerminalPalette>>,
-    graphics_observer: Mutex<Option<Arc<dyn MirrorGraphicsObserver>>>,
+    sessions: Mutex<BridgeSessions>,
+    palette: Mutex<BridgePalette>,
+    graphics_observer: Mutex<BridgeGraphicsObserver>,
     waker: Arc<dyn Fn(&str) + Send + Sync>,
+    reconnect_generation: AtomicU64,
+    rpc_pool: Arc<BoundedRpcPool>,
+    drop_pool: Arc<BoundedRpcPool>,
+    worker: Arc<(Mutex<BridgeWorkerState>, Condvar)>,
+    own: Weak<Self>,
+}
+
+impl Drop for TerminalBridge {
+    fn drop(&mut self) {
+        let mut state = self.worker.0.lock().unwrap();
+        state.closed = true;
+        self.worker.1.notify_all();
+    }
 }
 
 impl TerminalBridge {
@@ -5335,45 +6136,367 @@ impl TerminalBridge {
         client: DaemonClient,
         waker: Arc<dyn Fn(&str) + Send + Sync>,
     ) -> Result<Arc<Self>> {
-        let bridge = Arc::new(Self {
+        let worker = Arc::new((Mutex::new(BridgeWorkerState::default()), Condvar::new()));
+        let bridge = Arc::new_cyclic(|own| Self {
             client,
             sessions: Mutex::default(),
             palette: Mutex::default(),
             graphics_observer: Mutex::default(),
             waker,
+            reconnect_generation: AtomicU64::new(0),
+            rpc_pool: BoundedRpcPool::new("terminal-bridge-rpc", BRIDGE_CONCURRENT_WORKERS),
+            drop_pool: BoundedRpcPool::new("terminal-bridge-drop", 2),
+            worker: Arc::clone(&worker),
+            own: own.clone(),
         });
+        let weak = Arc::downgrade(&bridge);
+        thread::Builder::new()
+            .name("terminal-bridge-worker".into())
+            .spawn(move || loop {
+                let (palette_job, reconnect_job) = {
+                    let mut state = worker.0.lock().unwrap();
+                    loop {
+                        if state.closed {
+                            #[cfg(any(test, feature = "test-support"))]
+                            {
+                                state.busy = false;
+                                worker.1.notify_all();
+                            }
+                            return;
+                        }
+                        if state.pending_palette.is_some() || state.pending_reconnect.is_some() {
+                            #[cfg(any(test, feature = "test-support"))]
+                            {
+                                state.busy = true;
+                            }
+                            break (state.pending_palette.take(), state.pending_reconnect.take());
+                        }
+                        #[cfg(any(test, feature = "test-support"))]
+                        if state.busy {
+                            state.busy = false;
+                            worker.1.notify_all();
+                        }
+                        state = worker.1.wait(state).unwrap();
+                    }
+                };
+                let Some(bridge) = weak.upgrade() else {
+                    #[cfg(any(test, feature = "test-support"))]
+                    {
+                        let mut state = worker.0.lock().unwrap();
+                        state.busy = false;
+                        worker.1.notify_all();
+                    }
+                    return;
+                };
+                if let Some(palette) = palette_job {
+                    bridge.send_palette(palette);
+                }
+                if let Some(generation) = reconnect_job {
+                    bridge.run_reconnect_wave(generation);
+                }
+            })
+            .context("spawn terminal bridge worker")?;
         let observer: Arc<dyn runner_core::protocol::terminal::TerminalLifecycle> = bridge.clone();
         bridge.client.observe_terminals(Arc::downgrade(&observer));
         Ok(bridge)
     }
 
-    pub fn set_graphics_observer(&self, observer: Arc<dyn MirrorGraphicsObserver>) {
-        *self.graphics_observer.lock().unwrap() = Some(Arc::clone(&observer));
-        let mirrors: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
-        for mirror in mirrors {
-            mirror.set_graphics_observer(Some(Arc::clone(&observer)));
+    fn retire_mirror(&self, mirror: Arc<TerminalMirror>) {
+        // Drop removed mirrors off the `sessions` lock and off the event thread because
+        // `TerminalMirror::drop` joins actor/frame threads and notifies the graphics observer.
+        self.drop_pool.spawn(move || drop(mirror));
+    }
+
+    fn apply_current_observer_to(&self, mirror: &TerminalMirror) -> u64 {
+        let (observer, version) = {
+            let slot = self.graphics_observer.lock().unwrap();
+            (slot.observer.clone(), slot.version)
+        };
+        if let Some(observer) = observer {
+            mirror.set_bridge_graphics_observer(Some(observer), version);
+        }
+        version
+    }
+
+    fn reconcile_observer_if_newer(&self, mirror: &TerminalMirror, prev_version: u64) {
+        let (observer, version) = {
+            let slot = self.graphics_observer.lock().unwrap();
+            (slot.observer.clone(), slot.version)
+        };
+        if version > prev_version {
+            mirror.set_bridge_graphics_observer(observer, version);
         }
     }
 
+    fn apply_current_palette_to(&self, mirror: &TerminalMirror) -> u64 {
+        let (palette, version) = {
+            let slot = self.palette.lock().unwrap();
+            (slot.palette, slot.version)
+        };
+        mirror.set_bridge_palette(palette.unwrap_or(palette::RUNNER), version);
+        version
+    }
+
+    fn reconcile_palette_if_newer(&self, mirror: &TerminalMirror, prev_version: u64) {
+        let (palette, version) = {
+            let slot = self.palette.lock().unwrap();
+            (slot.palette, slot.version)
+        };
+        if version > prev_version {
+            mirror.set_bridge_palette(palette.unwrap_or(palette::RUNNER), version);
+        }
+    }
+
+    pub fn set_graphics_observer(&self, observer: Arc<dyn MirrorGraphicsObserver>) {
+        let version = {
+            let mut slot = self.graphics_observer.lock().unwrap();
+            slot.version = slot.version.wrapping_add(1);
+            slot.observer = Some(Arc::clone(&observer));
+            slot.version
+        };
+        let mirrors: Vec<_> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .mirrors
+            .values()
+            .cloned()
+            .collect();
+        for mirror in mirrors {
+            mirror.set_bridge_graphics_observer(Some(Arc::clone(&observer)), version);
+        }
+    }
+
+    fn finish_in_flight_attach(
+        &self,
+        session_id: &str,
+        entry: &Arc<InFlightAttach>,
+        outcome: AttachOutcome,
+    ) {
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            if sessions
+                .attaching
+                .get(session_id)
+                .is_some_and(|current| Arc::ptr_eq(current, entry))
+            {
+                sessions.attaching.remove(session_id);
+            }
+        }
+        {
+            let mut done = entry.done.lock().unwrap();
+            if done.is_none() {
+                *done = Some(outcome);
+            }
+        }
+        entry.ready.notify_all();
+    }
+
     pub fn attach(&self, session_id: &str) -> Result<Arc<TerminalMirror>> {
-        let mut sessions = self.sessions.lock().unwrap();
-        if let Some(mirror) = sessions.get(session_id) {
-            return Ok(Arc::clone(mirror));
+        self.attach_inner(session_id, None, None)
+    }
+
+    fn attach_inner(
+        &self,
+        session_id: &str,
+        expected_epoch: Option<u64>,
+        expected_conn_gen: Option<u64>,
+    ) -> Result<Arc<TerminalMirror>> {
+        enum Claim {
+            Ready(Arc<TerminalMirror>),
+            Leader {
+                entry: Arc<InFlightAttach>,
+                epoch: u64,
+                conn_gen: u64,
+            },
+            Waiter(Arc<InFlightAttach>),
         }
-        let wake = Arc::clone(&self.waker);
-        let id = session_id.to_owned();
-        let mirror = TerminalMirror::attach(
-            self.client.clone(),
-            session_id.to_owned(),
-            Arc::new(move || wake(&id)),
-        )?;
-        let observer = self.graphics_observer.lock().unwrap().clone();
-        if let Some(observer) = observer {
-            mirror.set_graphics_observer(Some(observer));
+
+        loop {
+            let claim = {
+                let mut sessions = self.sessions.lock().unwrap();
+                let current_epoch = sessions.epochs.get(session_id).copied().unwrap_or(0);
+                let current_conn_gen = sessions.conn_generation;
+                if expected_epoch.is_some_and(|exp| current_epoch != exp)
+                    || expected_conn_gen.is_some_and(|exp| current_conn_gen != exp)
+                {
+                    anyhow::bail!("terminal {session_id} changed during attach");
+                }
+                if let Some(mirror) = sessions.mirrors.get(session_id) {
+                    Claim::Ready(Arc::clone(mirror))
+                } else if let Some(existing) = sessions.attaching.get(session_id) {
+                    if existing.epoch == current_epoch && existing.conn_gen == current_conn_gen {
+                        Claim::Waiter(Arc::clone(existing))
+                    } else {
+                        let entry = Arc::new(InFlightAttach {
+                            epoch: current_epoch,
+                            conn_gen: current_conn_gen,
+                            done: Mutex::new(None),
+                            ready: Condvar::new(),
+                        });
+                        sessions
+                            .attaching
+                            .insert(session_id.to_owned(), Arc::clone(&entry));
+                        Claim::Leader {
+                            entry,
+                            epoch: current_epoch,
+                            conn_gen: current_conn_gen,
+                        }
+                    }
+                } else {
+                    let entry = Arc::new(InFlightAttach {
+                        epoch: current_epoch,
+                        conn_gen: current_conn_gen,
+                        done: Mutex::new(None),
+                        ready: Condvar::new(),
+                    });
+                    sessions
+                        .attaching
+                        .insert(session_id.to_owned(), Arc::clone(&entry));
+                    Claim::Leader {
+                        entry,
+                        epoch: current_epoch,
+                        conn_gen: current_conn_gen,
+                    }
+                }
+            };
+
+            match claim {
+                Claim::Ready(mirror) => return Ok(mirror),
+                Claim::Waiter(entry) => {
+                    let outcome = {
+                        let mut done = entry.done.lock().unwrap();
+                        while done.is_none() {
+                            done = entry.ready.wait(done).unwrap();
+                        }
+                        done.as_ref().unwrap().clone()
+                    };
+                    let (current_epoch, current_conn_gen) = {
+                        let sessions = self.sessions.lock().unwrap();
+                        (
+                            sessions.epochs.get(session_id).copied().unwrap_or(0),
+                            sessions.conn_generation,
+                        )
+                    };
+                    let retry_after_reconnect = expected_epoch.is_none()
+                        && expected_conn_gen.is_none()
+                        && current_epoch == entry.epoch
+                        && current_conn_gen != entry.conn_gen;
+                    match outcome {
+                        AttachOutcome::Ready(mirror) => {
+                            if current_epoch == entry.epoch && current_conn_gen == entry.conn_gen {
+                                return Ok(mirror);
+                            }
+                            if retry_after_reconnect {
+                                continue;
+                            }
+                            anyhow::bail!("terminal {session_id} changed during attach");
+                        }
+                        AttachOutcome::Stale => {
+                            if retry_after_reconnect {
+                                continue;
+                            }
+                            anyhow::bail!("terminal {session_id} changed during attach");
+                        }
+                        AttachOutcome::Err(message) => {
+                            if retry_after_reconnect {
+                                continue;
+                            }
+                            anyhow::bail!("{message}");
+                        }
+                    }
+                }
+                Claim::Leader {
+                    entry,
+                    epoch: start_epoch,
+                    conn_gen: start_conn_gen,
+                } => {
+                    let guard = AttachGuard {
+                        bridge: self,
+                        session_id,
+                        entry: Arc::clone(&entry),
+                        completed: false,
+                    };
+                    let wake = Arc::clone(&self.waker);
+                    let id = session_id.to_owned();
+                    let mirror = match TerminalMirror::attach_with_pool(
+                        self.client.clone(),
+                        session_id.to_owned(),
+                        Arc::new(move || wake(&id)),
+                        Arc::clone(&self.rpc_pool),
+                    ) {
+                        Ok(mirror) => mirror,
+                        Err(error) => {
+                            let message = error.to_string();
+                            guard.finish(AttachOutcome::Err(message));
+                            let (current_epoch, current_conn_gen) = {
+                                let sessions = self.sessions.lock().unwrap();
+                                (
+                                    sessions.epochs.get(session_id).copied().unwrap_or(0),
+                                    sessions.conn_generation,
+                                )
+                            };
+                            if expected_epoch.is_none()
+                                && expected_conn_gen.is_none()
+                                && current_epoch == start_epoch
+                                && current_conn_gen != start_conn_gen
+                            {
+                                continue;
+                            }
+                            return Err(error);
+                        }
+                    };
+
+                    // Pre-apply current observer and palette using disjoint leaf locks so
+                    // `mirror` already carries the latest settings when published.
+                    let pre_obs_version = self.apply_current_observer_to(&mirror);
+                    let pre_pal_version = self.apply_current_palette_to(&mirror);
+
+                    let inserted = {
+                        let mut sessions = self.sessions.lock().unwrap();
+                        let current_epoch = sessions.epochs.get(session_id).copied().unwrap_or(0);
+                        if current_epoch == start_epoch
+                            && sessions.conn_generation == start_conn_gen
+                            && !sessions.mirrors.contains_key(session_id)
+                        {
+                            sessions
+                                .mirrors
+                                .insert(session_id.to_owned(), Arc::clone(&mirror));
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if !inserted {
+                        guard.finish(AttachOutcome::Stale);
+                        drop(mirror);
+                        let (current_epoch, current_conn_gen) = {
+                            let sessions = self.sessions.lock().unwrap();
+                            (
+                                sessions.epochs.get(session_id).copied().unwrap_or(0),
+                                sessions.conn_generation,
+                            )
+                        };
+                        if expected_epoch.is_none()
+                            && expected_conn_gen.is_none()
+                            && current_epoch == start_epoch
+                            && current_conn_gen != start_conn_gen
+                        {
+                            continue;
+                        }
+                        anyhow::bail!("terminal {session_id} changed during attach");
+                    }
+
+                    // Reconcile any observer or palette update that raced with `sessions`
+                    // insertion (still using strictly disjoint leaf locks).
+                    self.reconcile_observer_if_newer(&mirror, pre_obs_version);
+                    self.reconcile_palette_if_newer(&mirror, pre_pal_version);
+
+                    guard.finish(AttachOutcome::Ready(Arc::clone(&mirror)));
+                    return Ok(mirror);
+                }
+            }
         }
-        mirror.set_palette(self.palette.lock().unwrap().unwrap_or(palette::RUNNER));
-        sessions.insert(session_id.to_owned(), Arc::clone(&mirror));
-        Ok(mirror)
     }
 
     pub fn attach_live_sessions(&self) -> Result<()> {
@@ -5383,20 +6506,82 @@ impl TerminalBridge {
         Ok(())
     }
 
+    fn run_reconnect_wave(&self, generation: u64) {
+        if self.reconnect_generation.load(Ordering::Acquire) != generation {
+            return;
+        }
+        let palette = self.palette.lock().unwrap().palette;
+        if let Some(palette) = palette {
+            self.send_palette(palette);
+        }
+        if self.reconnect_generation.load(Ordering::Acquire) != generation {
+            return;
+        }
+        let mirrors: Vec<_> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .mirrors
+            .values()
+            .cloned()
+            .collect();
+        run_bounded_parallel(&mirrors, |mirror| {
+            if self.reconnect_generation.load(Ordering::Acquire) != generation {
+                return;
+            }
+            match mirror.reattach() {
+                Ok(()) => (self.waker)(mirror.session_id()),
+                Err(error) => log::debug!("reattach {}: {error}", mirror.session_id()),
+            }
+        });
+        if self.reconnect_generation.load(Ordering::Acquire) != generation {
+            return;
+        }
+        let live_ids = match self.client.session_live_ids() {
+            Ok(ids) => ids,
+            Err(error) => {
+                log::error!("reattach live terminals: {error}");
+                return;
+            }
+        };
+        let missing: Vec<(String, u64)> = {
+            let sessions = self.sessions.lock().unwrap();
+            if sessions.conn_generation != generation {
+                return;
+            }
+            live_ids
+                .into_iter()
+                .filter(|id| !sessions.mirrors.contains_key(id))
+                .map(|id| {
+                    let epoch = sessions.epochs.get(&id).copied().unwrap_or(0);
+                    (id, epoch)
+                })
+                .collect()
+        };
+        run_bounded_parallel(&missing, |(id, epoch)| {
+            if self.reconnect_generation.load(Ordering::Acquire) != generation {
+                return;
+            }
+            match self.attach_inner(id, Some(*epoch), Some(generation)) {
+                Ok(_) => (self.waker)(id),
+                Err(error) => log::debug!("reattach live terminal {id}: {error}"),
+            }
+        });
+    }
+
     pub fn handle_event(&self, event: &ClientEvent) {
         if event.name == "daemon/reconnected" {
-            if let Some(palette) = *self.palette.lock().unwrap() {
-                self.send_palette(palette);
-            }
-            let mirrors: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
-            for mirror in mirrors {
-                if let Err(error) = mirror.reattach() {
-                    log::debug!("reattach {}: {error}", mirror.session_id());
-                }
-            }
-            if let Err(error) = self.attach_live_sessions() {
-                log::error!("reattach live terminals: {error}");
-            }
+            let generation = {
+                let mut sessions = self.sessions.lock().unwrap();
+                sessions.conn_generation = sessions.conn_generation.wrapping_add(1);
+                let generation = sessions.conn_generation;
+                self.reconnect_generation
+                    .store(generation, Ordering::Release);
+                generation
+            };
+            let mut state = self.worker.0.lock().unwrap();
+            state.pending_reconnect = Some(generation);
+            self.worker.1.notify_one();
             return;
         }
 
@@ -5405,47 +6590,124 @@ impl TerminalBridge {
         };
         match event.name.as_str() {
             "session/spawned" => {
-                self.sessions.lock().unwrap().remove(id);
-                if let Err(error) = self.attach(id) {
-                    log::error!("attach terminal {id}: {error}");
+                let (removed, epoch, conn_gen) = {
+                    let mut sessions = self.sessions.lock().unwrap();
+                    let removed = sessions.mirrors.remove(id);
+                    let epoch = sessions.epochs.entry(id.to_owned()).or_insert(0);
+                    *epoch = epoch.wrapping_add(1);
+                    (removed, *epoch, sessions.conn_generation)
+                };
+                let had_prior = removed.is_some();
+                if let Some(mirror) = removed {
+                    self.retire_mirror(mirror);
                 }
+                if had_prior {
+                    (self.waker)(id);
+                }
+                let weak = self.own.clone();
+                let session_id = id.to_owned();
+                self.rpc_pool.spawn(move || {
+                    let Some(bridge) = weak.upgrade() else {
+                        return;
+                    };
+                    match bridge.attach_inner(&session_id, Some(epoch), Some(conn_gen)) {
+                        Ok(_) => {
+                            let still_current = {
+                                let sessions = bridge.sessions.lock().unwrap();
+                                sessions.epochs.get(&session_id).copied().unwrap_or(0) == epoch
+                                    && sessions.conn_generation == conn_gen
+                            };
+                            if still_current {
+                                (bridge.waker)(&session_id);
+                            }
+                        }
+                        Err(error) => {
+                            let still_current = {
+                                let sessions = bridge.sessions.lock().unwrap();
+                                sessions.epochs.get(&session_id).copied().unwrap_or(0) == epoch
+                                    && sessions.conn_generation == conn_gen
+                            };
+                            if still_current {
+                                log::error!("attach terminal {session_id}: {error}");
+                            }
+                        }
+                    }
+                });
             }
             "session/exit" | "session/archived" => {
-                self.sessions.lock().unwrap().remove(id);
+                let removed = {
+                    let mut sessions = self.sessions.lock().unwrap();
+                    let removed = sessions.mirrors.remove(id);
+                    let epoch = sessions.epochs.entry(id.to_owned()).or_insert(0);
+                    *epoch = epoch.wrapping_add(1);
+                    removed
+                };
+                if let Some(mirror) = removed {
+                    self.retire_mirror(mirror);
+                }
+                (self.waker)(id);
             }
             "session/updated" => {
                 if let Some(mirror) = self.session(id) {
-                    mirror.refresh_metadata();
+                    mirror.shared.request_metadata_refresh(true);
                 }
             }
-            _ => return,
+            _ => {}
         }
-        (self.waker)(id);
     }
 
     pub fn session(&self, session_id: &str) -> Option<Arc<TerminalMirror>> {
-        self.sessions.lock().unwrap().get(session_id).cloned()
-    }
-
-    pub fn titles(&self) -> HashMap<String, String> {
         self.sessions
             .lock()
             .unwrap()
+            .mirrors
+            .get(session_id)
+            .cloned()
+    }
+
+    pub fn titles(&self) -> HashMap<String, String> {
+        let mirrors: Vec<(String, Arc<TerminalMirror>)> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .mirrors
             .iter()
-            .map(|(id, terminal)| (id.clone(), terminal.title()))
+            .map(|(id, terminal)| (id.clone(), Arc::clone(terminal)))
+            .collect();
+        mirrors
+            .into_iter()
+            .map(|(id, terminal)| (id, terminal.title()))
             .collect()
     }
 
     pub fn set_palette(&self, palette: palette::TerminalPalette) {
-        let sessions = self.sessions.lock().unwrap();
-        let mut current = self.palette.lock().unwrap();
-        if *current == Some(palette) {
-            return;
+        // Strictly disjoint leaf locks: check `palette` alone first, then fan out to
+        // mirrors and publish to the daemon ordered by monotonic `version`.
+        let version = {
+            let mut current = self.palette.lock().unwrap();
+            if current.palette == Some(palette) {
+                return;
+            }
+            current.version = current.version.wrapping_add(1);
+            current.palette = Some(palette);
+            current.version
+        };
+        let mirrors: Vec<_> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .mirrors
+            .values()
+            .cloned()
+            .collect();
+        for session in mirrors {
+            session.set_bridge_palette(palette, version);
         }
-        *current = Some(palette);
-        self.send_palette(palette);
-        for session in sessions.values() {
-            session.set_palette(palette);
+        let mut state = self.worker.0.lock().unwrap();
+        if version > state.latest_palette_version {
+            state.latest_palette_version = version;
+            state.pending_palette = Some(palette);
+            self.worker.1.notify_one();
         }
     }
 
@@ -5454,7 +6716,17 @@ impl TerminalBridge {
     }
 
     pub fn live_session_count(&self) -> usize {
-        self.sessions.lock().unwrap().len()
+        self.sessions.lock().unwrap().mirrors.len()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn flush_worker(&self) {
+        let mut state = self.worker.0.lock().unwrap();
+        while !state.closed
+            && (state.busy || state.pending_palette.is_some() || state.pending_reconnect.is_some())
+        {
+            state = self.worker.1.wait(state).unwrap();
+        }
     }
 }
 
@@ -5539,6 +6811,29 @@ impl TerminalMirror {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_actor_commands_handled(&self) -> usize {
+        self.shared.actor_commands_handled.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_actor_applied_state(
+        &self,
+    ) -> (palette::TerminalPalette, usize, CursorShape, bool) {
+        let (tx, rx) = mpsc::channel();
+        self.cmd_tx
+            .send(MirrorCommand::ActorAppliedState { reply: tx })
+            .expect("send ActorAppliedState");
+        rx.recv().expect("recv ActorAppliedState")
+    }
+
+    pub fn flush(&self) {
+        let (tx, rx) = mpsc::channel();
+        if self.cmd_tx.send(MirrorCommand::Flush { reply: tx }).is_ok() {
+            let _ = rx.recv();
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_kitty_image_count(&self) -> usize {
         let (tx, rx) = mpsc::channel();
         if self
@@ -5600,6 +6895,11 @@ impl TerminalMirror {
             return Default::default();
         }
         rx.recv().unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_after_drain_slice(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.shared.after_drain_slice.lock().unwrap() = hook;
     }
 
     #[cfg(test)]

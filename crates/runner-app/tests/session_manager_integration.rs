@@ -158,14 +158,36 @@ fn terminal_ime_commit_forwards_utf8_through_session_manager() {
     assert!(!visible.contains("pinyin"), "marked text reached the PTY");
 }
 
+fn wait_for_bridge_session(
+    bridge: &TerminalBridge,
+    wakes: &std::sync::mpsc::Receiver<String>,
+    session_id: &str,
+) -> Arc<TerminalMirror> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(terminal) = bridge.session(session_id) {
+            return terminal;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "bridge failed to attach spawned session {session_id}"
+        );
+        let _ = wakes.recv_timeout(remaining);
+    }
+}
+
 #[test]
 fn bridge_keeps_multiple_tab_sessions_attached_with_independent_geometry() {
     let temp = tempfile::tempdir().unwrap();
     let paths = NativePaths::new(temp.path().join("app-data"), temp.path().join("logs"));
     let core = boot_core(&paths, Vec::new()).unwrap();
-    let bridge = TerminalBridge::new(
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    let bridge = TerminalBridge::with_session_waker(
         runner_daemon::daemon::InProcessTransport::client(core.clone()),
-        Arc::new(|| {}),
+        Arc::new(move |id| {
+            let _ = wake_tx.send(id.to_owned());
+        }),
     )
     .unwrap();
     let role = runner_daemon::ops::role::role_create(
@@ -222,8 +244,8 @@ fn bridge_keeps_multiple_tab_sessions_attached_with_independent_geometry() {
     )
     .unwrap()
     .session;
-    let first_terminal = bridge.session(&first.id).unwrap();
-    let second_terminal = bridge.session(&second.id).unwrap();
+    let first_terminal = wait_for_bridge_session(&bridge, &wake_rx, &first.id);
+    let second_terminal = wait_for_bridge_session(&bridge, &wake_rx, &second.id);
 
     first_terminal.submit_text("first-tab-stays-live").unwrap();
     second_terminal
@@ -244,9 +266,12 @@ fn bridge_releases_every_terminal_across_twenty_start_kill_cycles() {
     let temp = tempfile::tempdir().unwrap();
     let paths = NativePaths::new(temp.path().join("app-data"), temp.path().join("logs"));
     let core = boot_core(&paths, Vec::new()).unwrap();
-    let bridge = TerminalBridge::new(
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    let bridge = TerminalBridge::with_session_waker(
         runner_daemon::daemon::InProcessTransport::client(core.clone()),
-        Arc::new(|| {}),
+        Arc::new(move |id| {
+            let _ = wake_tx.send(id.to_owned());
+        }),
     )
     .unwrap();
     let role = runner_daemon::ops::role::role_create(
@@ -293,7 +318,7 @@ fn bridge_releases_every_terminal_across_twenty_start_kill_cycles() {
         )
         .unwrap()
         .session;
-        assert!(bridge.session(&spawned.id).is_some());
+        let _ = wait_for_bridge_session(&bridge, &wake_rx, &spawned.id);
         assert_eq!(bridge.live_session_count(), 1);
         runner_daemon::ops::session::session_kill(&core, &spawned.id).unwrap();
         assert_eq!(bridge.live_session_count(), 0);

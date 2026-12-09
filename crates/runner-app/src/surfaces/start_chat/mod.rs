@@ -304,12 +304,12 @@ pub(crate) fn terminal_working_dir(
         .map(str::to_owned)
 }
 
-pub(crate) fn load_selectable_runtimes(
-    core: &DaemonClient,
+pub(crate) fn selectable_runtimes_from_catalog(
+    catalog: Result<Vec<RuntimeCatalogEntry>, String>,
+    checking: bool,
     settings: &AppSettings,
 ) -> (Vec<RuntimeCatalogEntry>, bool, Option<String>) {
-    let checking = core.discovery_snapshot().is_ok_and(|state| state.checking);
-    match core.runtime_catalog() {
+    match catalog {
         Ok(catalog) => {
             let enabled = catalog
                 .iter()
@@ -322,8 +322,17 @@ pub(crate) fn load_selectable_runtimes(
                 None,
             )
         }
-        Err(error) => (Vec::new(), checking, Some(error.to_string())),
+        Err(error) => (Vec::new(), checking, Some(error)),
     }
+}
+
+pub(crate) fn load_selectable_runtimes(
+    core: &DaemonClient,
+    settings: &AppSettings,
+) -> (Vec<RuntimeCatalogEntry>, bool, Option<String>) {
+    let checking = core.discovery_snapshot().is_ok_and(|state| state.checking);
+    let catalog = core.runtime_catalog().map_err(|error| error.to_string());
+    selectable_runtimes_from_catalog(catalog, checking, settings)
 }
 
 fn runtime_display_name(runtimes: &[RuntimeChoice], name: &str) -> String {

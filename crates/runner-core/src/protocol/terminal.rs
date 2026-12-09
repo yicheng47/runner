@@ -154,16 +154,26 @@ pub const SNAPSHOT_STREAM_RAM_LIMIT: usize = 4 * 1024 * 1024;
 /// Covers two full 320 MB screens plus scrollback while bounding a stalled decoder.
 pub const SNAPSHOT_STREAM_MAX_STAGED_BYTES: usize = 768 * 1024 * 1024;
 
+enum SnapshotStreamRepr {
+    Reader(Box<dyn Read + Send>),
+    Staged {
+        shared: Arc<(Mutex<StagingState>, Condvar)>,
+        reader: Option<StagedStreamReader>,
+    },
+}
+
 /// Streaming body for large binary terminal snapshots (> 64 MiB).
 ///
 /// Wraps a single-consumer `Read + Send` source (either a bounded client-side
 /// staging buffer or an off-lock daemon-side spill reader).
 #[derive(Clone)]
-pub struct SnapshotStream(Arc<Mutex<Option<Box<dyn Read + Send>>>>);
+pub struct SnapshotStream(Arc<Mutex<Option<SnapshotStreamRepr>>>);
 
 impl SnapshotStream {
     pub fn from_reader(reader: impl Read + Send + 'static) -> Self {
-        Self(Arc::new(Mutex::new(Some(Box::new(reader)))))
+        Self(Arc::new(Mutex::new(Some(SnapshotStreamRepr::Reader(
+            Box::new(reader),
+        )))))
     }
 
     pub fn new_staged() -> (SnapshotStreamSink, Self) {
@@ -190,12 +200,89 @@ impl SnapshotStream {
         let sink = SnapshotStreamSink {
             shared: Arc::clone(&shared),
         };
-        let reader = StagedStreamReader { shared, eof: false };
-        (sink, Self::from_reader(reader))
+        let reader = StagedStreamReader {
+            shared: Arc::clone(&shared),
+            eof: false,
+        };
+        (
+            sink,
+            Self(Arc::new(Mutex::new(Some(SnapshotStreamRepr::Staged {
+                shared,
+                reader: Some(reader),
+            })))),
+        )
+    }
+
+    /// Drains any live staged snapshot stream to EOF off-actor into a completed
+    /// local source (in-memory up to `ram_limit`, spilling to an unlinked
+    /// private tempfile beyond that).
+    ///
+    /// Draining incrementally as chunks arrive keeps `max_staged_bytes`
+    /// bounding unread socket backlog rather than capping total snapshot size,
+    /// while keeping RAM bounded to `ram_limit`.
+    pub fn finish_staging(&self) -> io::Result<()> {
+        let (mut reader, ram_limit) = {
+            let mut guard = self.0.lock().unwrap();
+            match guard.as_mut() {
+                Some(SnapshotStreamRepr::Staged { shared, reader }) => {
+                    let ram_limit = shared.0.lock().unwrap().ram_limit;
+                    let Some(reader) = reader.take() else {
+                        return Ok(());
+                    };
+                    *guard = None;
+                    (reader, ram_limit)
+                }
+                _ => return Ok(()),
+            }
+        };
+
+        let mut mem: Vec<u8> = Vec::new();
+        let mut spill: Option<std::fs::File> = None;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let chunk = &buf[..n];
+            if let Some(file) = spill.as_mut() {
+                file.write_all(chunk)?;
+            } else if mem.len().saturating_add(n) <= ram_limit {
+                mem.extend_from_slice(chunk);
+            } else {
+                // Anonymous OS-backed tempfile: unlinked (`0600`) on Unix and
+                // `FILE_FLAG_DELETE_ON_CLOSE` on Windows from creation.
+                let mut file = tempfile::tempfile()?;
+                if !mem.is_empty() {
+                    file.write_all(&mem)?;
+                    mem.clear();
+                    mem.shrink_to_fit();
+                }
+                file.write_all(chunk)?;
+                spill = Some(file);
+            }
+        }
+        drop(reader);
+
+        let completed: Box<dyn Read + Send> = match spill {
+            Some(mut file) => {
+                file.seek(SeekFrom::Start(0))?;
+                Box::new(io::BufReader::with_capacity(64 * 1024, file))
+            }
+            None => Box::new(Cursor::new(mem)),
+        };
+        *self.0.lock().unwrap() = Some(SnapshotStreamRepr::Reader(completed));
+        Ok(())
     }
 
     pub fn take(&self) -> Option<Box<dyn Read + Send>> {
-        self.0.lock().unwrap().take()
+        match self.0.lock().unwrap().take() {
+            Some(SnapshotStreamRepr::Reader(reader)) => Some(reader),
+            Some(SnapshotStreamRepr::Staged { mut reader, .. }) => {
+                reader.take().map(|r| Box::new(r) as Box<dyn Read + Send>)
+            }
+            None => None,
+        }
     }
 }
 
@@ -320,6 +407,34 @@ impl SnapshotStreamSink {
         self.shared.1.notify_all();
     }
 
+    pub fn staged_bytes(&self) -> usize {
+        let state = self.shared.0.lock().unwrap();
+        state.mem_bytes.saturating_add(state.unread_spill_bytes())
+    }
+
+    pub fn wait_until_staged_at_most(
+        &self,
+        max_bytes: usize,
+        timeout: std::time::Duration,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut state = self.shared.0.lock().unwrap();
+        loop {
+            let staged = state.mem_bytes.saturating_add(state.unread_spill_bytes());
+            if staged <= max_bytes {
+                return true;
+            }
+            if state.receiver_dropped || state.finished || state.error.is_some() {
+                return false;
+            }
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            let (next, _) = self.shared.1.wait_timeout(state, remaining).unwrap();
+            state = next;
+        }
+    }
+
     #[cfg(test)]
     pub fn mem_bytes(&self) -> usize {
         self.shared.0.lock().unwrap().mem_bytes
@@ -369,6 +484,7 @@ impl Read for StagedStreamReader {
                     state.mem.pop_front();
                     state.mem_pos = 0;
                 }
+                self.shared.1.notify_all();
                 return Ok(n);
             }
             if state.spill_read_offset < state.spill_write_offset {
@@ -389,6 +505,7 @@ impl Read for StagedStreamReader {
                     state.spill_write_offset = 0;
                 }
                 if n > 0 {
+                    self.shared.1.notify_all();
                     return Ok(n);
                 }
                 self.eof = true;
@@ -537,6 +654,15 @@ pub struct TerminalSnapshot {
 }
 
 impl TerminalSnapshot {
+    /// Finishes receiving any live staged snapshot stream off-actor so the
+    /// subsequent decode reads only already-staged RAM or spill-file bytes.
+    pub fn finish_staging(&self) -> io::Result<()> {
+        if let Some(stream) = self.stream.as_ref() {
+            stream.finish_staging()?;
+        }
+        Ok(())
+    }
+
     /// Takes the snapshot body as a `Read + Send` stream, consuming `stream`
     /// when present and otherwise reading from `bytes`.
     pub fn take_reader(&mut self) -> Box<dyn Read + Send> {

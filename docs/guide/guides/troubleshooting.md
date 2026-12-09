@@ -8,6 +8,8 @@ Runner starts its background service before showing a window. If that fails, Run
 
 If a copy of Runner from another version or build is open on the same data, a new copy does not take over the background service; it stops with a message that another Runner build is using this data. Quit the other copy, then open Runner again. If the background service changes hands while Runner is open, the same message appears in a banner: quit the other copy, then click **Try again**. Versions of Runner released before this check still take over the background service without asking.
 
+If Runner repeatedly drops its local socket to a still-running background service, it pauses automatic reconnection and shows a banner: **Runner lost its connection to the background service repeatedly. Running sessions were not stopped.** Your background service and running sessions keep running. Click **Open log** to inspect `runnerd.log` (and check `runner.log` in the same folder for client-side disconnect warnings), then click **Try again** to reconnect.
+
 ## Codex starts slowly or chat status is less detailed
 
 Codex can download its remote plugin catalog on every start. Turn **Settings → Agents → Codex → Launch → Remote plugin catalog** off to skip that download; catalog plugins will no longer load. Start a new session to apply the change.

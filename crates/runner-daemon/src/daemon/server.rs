@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -344,7 +345,19 @@ async fn serve_with_listener_and_resume(
                     let resume_report = resume_rx.clone();
                     next_connection += 1;
                     let windows = Arc::new(ConnectionWindows { core: core.clone(), owners: window_owners.clone(), id: next_connection, closed: CancellationToken::new() });
-                    connections.spawn(async move { if let Err(error) = connection(stream, core, welcome, apps, cancel, isolated, windows, resume_report).await { log::debug!("runnerd client: {error}"); } });
+                    connections.spawn(async move {
+                        let _ = connection(
+                            stream,
+                            core,
+                            welcome,
+                            apps,
+                            cancel,
+                            isolated,
+                            windows,
+                            resume_report,
+                        )
+                        .await;
+                    });
                 }
             }
         }
@@ -539,10 +552,105 @@ impl Drop for Connected {
 }
 const MAX_CONNECTION_IN_FLIGHT_REQUESTS: usize = 8;
 const MAX_CONNECTION_QUEUED_REQUESTS: usize = 64;
+const DEFAULT_CONTROL_CAPACITY: usize = 128;
+const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug)]
+struct CleanClientDisconnect(std::io::Error);
+
+impl std::fmt::Display for CleanClientDisconnect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "client disconnected: {}", self.0)
+    }
+}
+
+impl std::error::Error for CleanClientDisconnect {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+#[derive(Debug)]
+struct WriteFrameIoError(std::io::Error);
+
+impl std::fmt::Display for WriteFrameIoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "write_frame failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for WriteFrameIoError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+fn classify_write_outcome(result: Result<()>, is_app_client: bool, reader_eof: bool) -> Result<()> {
+    let Err(error) = result else {
+        return Ok(());
+    };
+    if !is_app_client || reader_eof {
+        let is_peer_close = error
+            .downcast_ref::<WriteFrameIoError>()
+            .is_some_and(|write_err| {
+                matches!(
+                    write_err.0.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::UnexpectedEof
+                )
+            });
+        if is_peer_close {
+            let write_err = error
+                .downcast::<WriteFrameIoError>()
+                .expect("checked WriteFrameIoError");
+            return Err(CleanClientDisconnect(write_err.0).into());
+        }
+    }
+    Err(error)
+}
+
+#[cfg(test)]
+type ConnectionLogObserver = Arc<dyn Fn(log::Level, String) + Send + Sync>;
+
+fn log_connection_outcome(
+    conn_id: u64,
+    result: &Result<()>,
+    #[cfg(test)] observer: Option<&ConnectionLogObserver>,
+) {
+    let Err(error) = result else {
+        return;
+    };
+    if error.is::<CleanClientDisconnect>() {
+        let message = format!("runnerd client connection={conn_id}: {error}");
+        log::debug!("{message}");
+        #[cfg(test)]
+        if let Some(observer) = observer {
+            observer(log::Level::Debug, message);
+        }
+    } else {
+        let message =
+            format!("runnerd client connection={conn_id} disconnected with error: {error}");
+        log::warn!("{message}");
+        #[cfg(test)]
+        if let Some(observer) = observer {
+            observer(log::Level::Warn, message);
+        }
+    }
+}
+
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DispatchStage {
+    Queued,
     Submitted,
     Entered,
     Finished,
@@ -551,15 +659,78 @@ enum DispatchStage {
 #[cfg(test)]
 type DispatchObserver = Arc<dyn Fn(u64, DispatchStage) + Send + Sync>;
 
+#[cfg(test)]
+struct WriteGate {
+    target_kind: u8,
+    entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release: tokio::sync::watch::Receiver<bool>,
+}
+
+#[cfg(test)]
+impl WriteGate {
+    async fn maybe_pause(
+        &self,
+        kind: u8,
+        cancel: &CancellationToken,
+        shutdown: &CancellationToken,
+    ) -> bool {
+        if kind != self.target_kind {
+            return true;
+        }
+        let tx = self.entered.lock().unwrap().take();
+        if let Some(tx) = tx {
+            let _ = tx.send(());
+            let mut release = self.release.clone();
+            tokio::select! {
+                _ = cancel.cancelled() => return false,
+                _ = shutdown.cancelled() => return false,
+                _ = release.wait_for(|released| *released) => {}
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+struct ReadGate {
+    entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release: tokio::sync::watch::Receiver<bool>,
+}
+
+#[cfg(test)]
+impl ReadGate {
+    async fn wait(&self, shutdown: &CancellationToken) -> bool {
+        if let Some(tx) = self.entered.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let mut release = self.release.clone();
+        tokio::select! {
+            _ = shutdown.cancelled() => false,
+            _ = release.wait_for(|released| *released) => true,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ConnectionRequestLimits {
     max_in_flight: usize,
     max_queued: usize,
     request_timeout: Duration,
+    write_timeout: Duration,
+    #[cfg(test)]
+    control_capacity: usize,
     #[cfg(test)]
     deadline_overrides: Option<Arc<Mutex<HashMap<u64, tokio::time::Instant>>>>,
     #[cfg(test)]
     dispatch_observer: Option<DispatchObserver>,
+    #[cfg(test)]
+    log_observer: Option<ConnectionLogObserver>,
+    #[cfg(test)]
+    read_gate: Option<Arc<ReadGate>>,
+    #[cfg(test)]
+    write_gate: Option<Arc<WriteGate>>,
+    #[cfg(test)]
+    forwarder_done: Option<mpsc::UnboundedSender<u64>>,
 }
 impl Default for ConnectionRequestLimits {
     fn default() -> Self {
@@ -567,10 +738,21 @@ impl Default for ConnectionRequestLimits {
             max_in_flight: MAX_CONNECTION_IN_FLIGHT_REQUESTS,
             max_queued: MAX_CONNECTION_QUEUED_REQUESTS,
             request_timeout: runner_core::protocol::socket::REQUEST_TIMEOUT,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
+            #[cfg(test)]
+            control_capacity: DEFAULT_CONTROL_CAPACITY,
             #[cfg(test)]
             deadline_overrides: None,
             #[cfg(test)]
             dispatch_observer: None,
+            #[cfg(test)]
+            log_observer: None,
+            #[cfg(test)]
+            read_gate: None,
+            #[cfg(test)]
+            write_gate: None,
+            #[cfg(test)]
+            forwarder_done: None,
         }
     }
 }
@@ -594,11 +776,24 @@ fn timeout_frame_and_log(
     Frame::json(wire::REQUEST_ERROR, &wire::RequestError { id, message })
 }
 
+async fn send_control(
+    control_tx: &mpsc::Sender<Frame>,
+    cancel: &CancellationToken,
+    frame: Frame,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => false,
+        sent = control_tx.send(frame) => sent.is_ok(),
+    }
+}
+
 async fn expire_queued_requests(
     request_queue: &mut VecDeque<QueuedCall>,
-    write: &mut (impl tokio::io::AsyncWrite + Unpin),
+    control_tx: &mpsc::Sender<Frame>,
+    cancel: &CancellationToken,
     connection_id: u64,
-) -> Result<()> {
+) -> Result<bool> {
     let now = tokio::time::Instant::now();
     let mut index = 0;
     while index < request_queue.len() {
@@ -613,12 +808,14 @@ async fn expire_queued_requests(
                 path.as_deref(),
                 expired.timeout.unwrap_or_default(),
             )?;
-            write_frame(write, frame).await?;
+            if !send_control(control_tx, cancel, frame).await {
+                return Ok(false);
+            }
         } else {
             index += 1;
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 struct DetachedAttachments {
@@ -776,12 +973,14 @@ struct ConnectionCleanup {
     cancel: CancellationToken,
     attachments: Arc<Attachments>,
     reader: tokio::task::AbortHandle,
+    writer: tokio::task::AbortHandle,
     windows: Arc<ConnectionWindows>,
 }
 impl Drop for ConnectionCleanup {
     fn drop(&mut self) {
         self.cancel.cancel();
         self.reader.abort();
+        self.writer.abort();
         self.windows.closed.cancel();
         let attachments = self.attachments.clone();
         let windows = self.windows.clone();
@@ -1043,25 +1242,76 @@ impl ConnectionWindows {
     }
 }
 
+#[cfg(test)]
 async fn read_frame(read: &mut (impl tokio::io::AsyncRead + Unpin)) -> std::io::Result<Frame> {
     read_frame_bounded(read, wire::MAX_FRAME).await
 }
-async fn read_frame_bounded(
+async fn read_frame_or_eof(
     read: &mut (impl tokio::io::AsyncRead + Unpin),
     maximum: usize,
-) -> std::io::Result<Frame> {
-    let len = read.read_u32_le().await? as usize;
+) -> std::io::Result<Option<Frame>> {
+    let mut header = [0u8; 4];
+    let mut got = 0usize;
+    while got < 4 {
+        match read.read(&mut header[got..]).await {
+            Ok(0) => {
+                if got == 0 {
+                    return Ok(None);
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated frame header",
+                ));
+            }
+            Ok(n) => got += n,
+            #[cfg(windows)]
+            Err(error) if got == 0 && error.kind() == std::io::ErrorKind::BrokenPipe => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let len = u32::from_le_bytes(header) as usize;
     if !(1..=maximum).contains(&len) {
         return Err(wire::invalid("invalid frame length"));
     }
     let kind = read.read_u8().await?;
     let mut payload = vec![0; len - 1];
     read.read_exact(&mut payload).await?;
-    Ok(Frame { kind, payload })
+    Ok(Some(Frame { kind, payload }))
 }
+#[cfg(test)]
+async fn read_frame_bounded(
+    read: &mut (impl tokio::io::AsyncRead + Unpin),
+    maximum: usize,
+) -> std::io::Result<Frame> {
+    read_frame_or_eof(read, maximum).await?.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "client closed connection",
+        )
+    })
+}
+#[cfg(test)]
 async fn write_frame(write: &mut (impl tokio::io::AsyncWrite + Unpin), frame: Frame) -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(10), write.write_all(&frame.encode()?)).await??;
-    Ok(())
+    write_frame_with_timeout(write, frame, DEFAULT_WRITE_TIMEOUT).await
+}
+async fn write_frame_with_timeout(
+    write: &mut (impl tokio::io::AsyncWrite + Unpin),
+    frame: Frame,
+    timeout: Duration,
+) -> Result<()> {
+    let encoded = frame
+        .encode()
+        .map_err(|err| anyhow::anyhow!("write_frame encode failed: {err}"))?;
+    match tokio::time::timeout(timeout, write.write_all(&encoded)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(WriteFrameIoError(err).into()),
+        Err(_) => Err(anyhow::anyhow!(
+            "write_frame timed out after {} ms",
+            timeout.as_millis()
+        )),
+    }
 }
 fn response_frame(id: u64, response: Response) -> std::io::Result<Frame> {
     let frame = Frame::json(wire::RESPONSE, &wire::Reply { id, response })?;
@@ -1101,11 +1351,20 @@ enum DispatchOutcome {
     Closed,
 }
 
+async fn acquire_dispatch_slot(
+    workers: &Arc<Semaphore>,
+    control_tx: &mpsc::Sender<Frame>,
+) -> Option<(OwnedSemaphorePermit, mpsc::OwnedPermit<Frame>)> {
+    let worker = workers.clone().acquire_owned().await.ok()?;
+    let reply = control_tx.clone().reserve_owned().await.ok()?;
+    Some((worker, reply))
+}
+
 fn spawn_connection_request(
     queued: QueuedCall,
     permit: OwnedSemaphorePermit,
+    reply_slot: mpsc::OwnedPermit<Frame>,
     windows: Arc<ConnectionWindows>,
-    tx: mpsc::Sender<Frame>,
     cancel: CancellationToken,
     #[cfg(test)] observer: Option<DispatchObserver>,
 ) {
@@ -1113,8 +1372,8 @@ fn spawn_connection_request(
     spawn_connection_request_with_timer(
         queued,
         permit,
+        reply_slot,
         windows,
-        tx,
         cancel,
         #[cfg(test)]
         observer,
@@ -1130,8 +1389,8 @@ fn spawn_connection_request(
 fn spawn_connection_request_with_timer<F>(
     queued: QueuedCall,
     permit: OwnedSemaphorePermit,
+    reply_slot: mpsc::OwnedPermit<Frame>,
     windows: Arc<ConnectionWindows>,
-    tx: mpsc::Sender<Frame>,
     cancel: CancellationToken,
     #[cfg(test)] observer: Option<DispatchObserver>,
     timer: F,
@@ -1226,14 +1485,12 @@ fn spawn_connection_request_with_timer<F>(
                 }
             }
         };
-        // Release the slot before sending so backpressure never holds a permit
-        // past the deadline and follow-up requests observe the freed slot.
+        // Release the worker permit before enqueueing the reply so follow-up
+        // requests observe the freed slot immediately, while the pre-reserved
+        // `reply_slot` keeps completed replies bounded to `control_tx` capacity.
         drop(permit.take());
         if let Some(frame) = frame {
-            tokio::select! {
-                _ = cancel.cancelled() => {}
-                _ = tx.send(frame) => {}
-            }
+            reply_slot.send(frame);
         }
     });
 }
@@ -1270,6 +1527,42 @@ async fn connection_with_limits(
     welcome: wire::Welcome,
     apps: Arc<AppGate>,
     shutdown: CancellationToken,
+    isolated: bool,
+    windows: Arc<ConnectionWindows>,
+    resume_report: tokio::sync::watch::Receiver<Option<runner_core::protocol::AutoResumeReport>>,
+    limits: ConnectionRequestLimits,
+) -> Result<()> {
+    let conn_id = windows.id;
+    #[cfg(test)]
+    let log_observer = limits.log_observer.clone();
+    let result = connection_with_limits_inner(
+        stream,
+        core,
+        welcome,
+        apps,
+        shutdown,
+        isolated,
+        windows,
+        resume_report,
+        limits,
+    )
+    .await;
+    log_connection_outcome(
+        conn_id,
+        &result,
+        #[cfg(test)]
+        log_observer.as_ref(),
+    );
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connection_with_limits_inner(
+    stream: IpcStream,
+    core: AppCore,
+    welcome: wire::Welcome,
+    apps: Arc<AppGate>,
+    shutdown: CancellationToken,
     _isolated: bool,
     windows: Arc<ConnectionWindows>,
     mut resume_report: tokio::sync::watch::Receiver<
@@ -1278,7 +1571,18 @@ async fn connection_with_limits(
     limits: ConnectionRequestLimits,
 ) -> Result<()> {
     let (mut read, mut write) = stream.into_split();
-    let hello = tokio::time::timeout(Duration::from_millis(500), read_frame(&mut read)).await??;
+    let Some(hello) = tokio::time::timeout(
+        Duration::from_millis(500),
+        read_frame_or_eof(&mut read, wire::MAX_FRAME),
+    )
+    .await??
+    else {
+        return Err(CleanClientDisconnect(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "client closed before Hello",
+        ))
+        .into());
+    };
     if hello.kind != wire::HELLO {
         anyhow::bail!("expected Hello");
     }
@@ -1288,9 +1592,10 @@ async fn connection_with_limits(
     if shutdown.is_cancelled() {
         return Ok(());
     }
+    let is_app_client = hello.client == "app";
     let matches = hello.exe_sha256.is_empty() || hello.exe_sha256 == welcome.exe_sha256;
     // An app is counted before its welcome, so a takeover cannot slip in between.
-    let _app = match (matches && hello.client == "app").then(|| apps.admit()) {
+    let _app = match (matches && is_app_client).then(|| apps.admit()) {
         Some(None) => return Ok(()),
         admitted => admitted.flatten(),
     };
@@ -1298,21 +1603,37 @@ async fn connection_with_limits(
         app_clients: apps.connected(),
         ..welcome
     };
-    write_frame(
-        &mut write,
-        Frame::json(
-            if matches {
-                wire::WELCOME
-            } else {
-                wire::MISMATCH
-            },
-            &welcome,
-        )?,
-    )
-    .await?;
+    classify_write_outcome(
+        write_frame_with_timeout(
+            &mut write,
+            Frame::json(
+                if matches {
+                    wire::WELCOME
+                } else {
+                    wire::MISMATCH
+                },
+                &welcome,
+            )?,
+            limits.write_timeout,
+        )
+        .await,
+        is_app_client,
+        false,
+    )?;
     // Mismatched clients must still be able to stop any daemon version.
     if !matches {
-        let frame = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut read)).await??;
+        let Some(frame) = tokio::time::timeout(
+            Duration::from_secs(10),
+            read_frame_or_eof(&mut read, wire::MAX_FRAME),
+        )
+        .await??
+        else {
+            return Err(CleanClientDisconnect(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "mismatched client closed connection",
+            ))
+            .into());
+        };
         if frame.kind == wire::SHUTDOWN && frame.decode::<wire::Shutdown>()?.stop_sessions {
             shutdown.cancel();
         }
@@ -1322,13 +1643,28 @@ async fn connection_with_limits(
         return tokio::select! {
             _ = shutdown.cancelled() => Ok(()),
             result = tokio::time::timeout(runner_core::protocol::hook::DEADLINE, async {
-                let frame = read_frame_bounded(&mut read, runner_core::protocol::hook::MAX_ENVELOPE_BYTES + 1024).await?;
+                let Some(frame) = read_frame_or_eof(
+                    &mut read,
+                    runner_core::protocol::hook::MAX_ENVELOPE_BYTES + 1024,
+                )
+                .await?
+                else {
+                    return Err(CleanClientDisconnect(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "hook client closed before request",
+                    ))
+                    .into());
+                };
                 if frame.kind != wire::REQUEST { anyhow::bail!("expected hook request"); }
                 let call: wire::Call = frame.decode()?;
                 let Request::hook_report { report } = call.request else { anyhow::bail!("expected hook admission"); };
                 let admission = core.sessions.admit_hook(report);
                 let response = Response::hook_report(admission.as_ref().map(|_| ()).map_err(|error| ClientError::msg(error.to_string())));
-                write_frame(&mut write, Frame::json(wire::RESPONSE, &wire::Reply { id: call.id, response })?).await?;
+                classify_write_outcome(
+                    write_frame_with_timeout(&mut write, Frame::json(wire::RESPONSE, &wire::Reply { id: call.id, response })?, limits.write_timeout).await,
+                    false,
+                    false,
+                )?;
                 drop(admission);
                 Ok(())
             }) => result?,
@@ -1350,8 +1686,12 @@ async fn connection_with_limits(
         remote: Mutex::default(),
         resyncing: Mutex::default(),
     });
-    let (control_tx, mut controls) = mpsc::channel::<Frame>(128);
-    let (terminal_tx, mut terminals) = mpsc::channel::<Frame>(64);
+    #[cfg(test)]
+    let control_capacity = limits.control_capacity.max(1);
+    #[cfg(not(test))]
+    let control_capacity = DEFAULT_CONTROL_CAPACITY;
+    let (control_tx, controls) = mpsc::channel::<Frame>(control_capacity);
+    let (terminal_tx, terminals) = mpsc::channel::<Frame>(64);
     let mut events = core.events.subscribe();
     let report_tx = control_tx.clone();
     let report_cancel = local.clone();
@@ -1369,7 +1709,7 @@ async fn connection_with_limits(
                 lagged: None,
             };
             if let Ok(frame) = Frame::json(wire::EVENT, &event) {
-                let _ = report_tx.send(frame).await;
+                let _ = send_control(&report_tx, &report_cancel, frame).await;
             }
         }
     });
@@ -1445,20 +1785,123 @@ async fn connection_with_limits(
         }
     });
     let (read_tx, mut incoming) = mpsc::channel(64);
+    let reader_eof = Arc::new(AtomicBool::new(false));
+    let reader_eof_flag = Arc::clone(&reader_eof);
+    #[cfg(test)]
+    let reader_gate = limits.read_gate.clone();
+    #[cfg(test)]
+    let reader_shutdown = shutdown.clone();
     let reader = tokio::spawn(async move {
         loop {
-            let frame = read_frame(&mut read).await;
+            #[cfg(test)]
+            if let Some(gate) = reader_gate.as_ref() {
+                if !gate.wait(&reader_shutdown).await {
+                    break;
+                }
+            }
+            let frame = read_frame_or_eof(&mut read, wire::MAX_FRAME).await;
             let arrived = tokio::time::Instant::now();
-            let end = frame.is_err();
+            let end = matches!(frame, Ok(None) | Err(_));
+            if matches!(frame, Ok(None)) {
+                reader_eof_flag.store(true, Ordering::Release);
+            }
             if read_tx.send((frame, arrived)).await.is_err() || end {
                 break;
             }
         }
     });
+    // Decouple outbound socket writes from inbound frame draining so slow client
+    // reads or bursts of events/controls never starve `incoming` and trigger a
+    // client-side write timeout.
+    let writer_cancel = local.clone();
+    let writer_shutdown = shutdown.clone();
+    let writer_windows = windows.clone();
+    let writer_timeout = limits.write_timeout;
+    #[cfg(test)]
+    let writer_core = core.clone();
+    #[cfg(test)]
+    let writer_gate = limits.write_gate.clone();
+    let mut writer = tokio::spawn(async move {
+        let mut controls = controls;
+        let mut terminals = terminals;
+        let mut write = write;
+        // Drops BEFORE `terminals`/`controls`/`write`, guaranteeing `forward_terminal`
+        // observes `cancel.is_cancelled()` before `terminals` closes.
+        let _cancel_first = CancelOnDrop(writer_cancel.clone());
+        let outcome: Result<()> = async {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = writer_shutdown.cancelled() => break,
+                    _ = writer_cancel.cancelled() => break,
+                    Some(frame) = controls.recv() => {
+                        #[cfg(test)]
+                        if let Some(gate) = writer_gate.as_ref() {
+                            if !gate.maybe_pause(frame.kind, &writer_cancel, &writer_shutdown).await {
+                                break;
+                            }
+                        }
+                        write_frame_with_timeout(&mut write, frame, writer_timeout).await?;
+                    }
+                    event = events.recv() => {
+                        let event = match event {
+                            Ok(event) => {
+                                if !writer_windows.delivers_event(&event) {
+                                    continue;
+                                }
+                                wire::Event {
+                                    event: Some(runner_core::protocol::ClientEvent {
+                                        name: event.name.into(),
+                                        payload: event.payload,
+                                    }),
+                                    lagged: None,
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
+                                wire::Event {
+                                    event: None,
+                                    lagged: Some(count),
+                                }
+                            }
+                            Err(_) => break,
+                        };
+                        let frame = event_frame(&event)?;
+                        #[cfg(test)]
+                        if let Some(gate) = writer_gate.as_ref() {
+                            if !gate.maybe_pause(frame.kind, &writer_cancel, &writer_shutdown).await {
+                                break;
+                            }
+                        }
+                        write_frame_with_timeout(&mut write, frame, writer_timeout).await?;
+                    }
+                    Some(frame) = terminals.recv() => {
+                        #[cfg(test)]
+                        let kind = frame.kind;
+                        #[cfg(test)]
+                        if let Some(gate) = writer_gate.as_ref() {
+                            if !gate.maybe_pause(frame.kind, &writer_cancel, &writer_shutdown).await {
+                                break;
+                            }
+                        }
+                        write_frame_with_timeout(&mut write, frame, writer_timeout).await?;
+                        #[cfg(test)]
+                        writer_core.events.emit(
+                            "test/terminal-written",
+                            &serde_json::json!({"kind": kind}),
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        .await;
+        outcome
+    });
     let _cleanup = ConnectionCleanup {
         cancel: local.clone(),
         attachments: attachments.clone(),
         reader: reader.abort_handle(),
+        writer: writer.abort_handle(),
         windows: windows.clone(),
     };
     let request_workers = Arc::new(Semaphore::new(limits.max_in_flight.max(1)));
@@ -1472,45 +1915,63 @@ async fn connection_with_limits(
             tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => break,
-                Some(frame) = controls.recv() => write_frame(&mut write, frame).await?,
+                writer_result = &mut writer => {
+                    match writer_result {
+                        Ok(Ok(())) => break,
+                        Ok(Err(err)) => {
+                            return classify_write_outcome(
+                                Err(err),
+                                is_app_client,
+                                reader_eof.load(Ordering::Acquire),
+                            );
+                        }
+                        Err(err) if err.is_cancelled() => break,
+                        Err(err) => return Err(anyhow::anyhow!("connection writer panicked: {err}")),
+                    }
+                }
                 _ = async {
                     match next_queue_deadline {
                         Some(deadline) => tokio::time::sleep_until(deadline).await,
                         None => std::future::pending::<()>().await,
                     }
                 }, if next_queue_deadline.is_some() => {
-                    expire_queued_requests(&mut request_queue, &mut write, windows.id).await?;
+                    if !expire_queued_requests(&mut request_queue, &control_tx, &local, windows.id).await? {
+                        continue;
+                    }
                 }
-                Ok(permit) = request_workers.clone().acquire_owned(), if !request_queue.is_empty() => {
-                    expire_queued_requests(&mut request_queue, &mut write, windows.id).await?;
+                Some((permit, reply_slot)) = acquire_dispatch_slot(&request_workers, &control_tx), if !request_queue.is_empty() => {
+                    let now = tokio::time::Instant::now();
+                    if request_queue
+                        .iter()
+                        .any(|queued| queued.deadline.is_some_and(|d| now >= d))
+                    {
+                        drop((permit, reply_slot));
+                        if !expire_queued_requests(&mut request_queue, &control_tx, &local, windows.id).await? {
+                            continue;
+                        }
+                        continue;
+                    }
                     if let Some(queued) = request_queue.pop_front() {
                         spawn_connection_request(
                             queued,
                             permit,
+                            reply_slot,
                             windows.clone(),
-                            control_tx.clone(),
                             local.clone(),
                             #[cfg(test)]
                             limits.dispatch_observer.clone(),
                         );
                     }
                 }
-                event = events.recv() => {
-                    let event = match event {
-                        Ok(event) => {
-                            if !windows.delivers_event(&event) {
-                                continue;
-                            }
-                            wire::Event { event: Some(runner_core::protocol::ClientEvent { name: event.name.into(), payload: event.payload }), lagged: None }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => wire::Event { event: None, lagged: Some(count) },
-                        Err(_) => break,
-                    };
-                    write_frame(&mut write, event_frame(&event)?).await?;
-                }
                 received = incoming.recv() => {
                     let (frame, arrived) = received.context("client reader closed")?;
-                    let frame = frame?;
+                    let Some(frame) = frame? else {
+                        return Err(CleanClientDisconnect(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "client closed connection",
+                        ))
+                        .into());
+                    };
                     match frame.kind {
                         wire::SHUTDOWN => {
                             let request: wire::Shutdown = frame.decode()?;
@@ -1518,7 +1979,9 @@ async fn connection_with_limits(
                             if request.takeover {
                                 if let Err(connected) = apps.take_over() {
                                     let refused = wire::Event { event: Some(runner_core::protocol::ClientEvent { name: wire::TAKEOVER_REFUSED.into(), payload: serde_json::json!({"app_clients":connected}) }), lagged: None };
-                                    write_frame(&mut write, Frame::json(wire::EVENT, &refused)?).await?;
+                                    if !send_control(&control_tx, &local, Frame::json(wire::EVENT, &refused)?).await {
+                                        continue;
+                                    }
                                     continue;
                                 }
                             }
@@ -1531,7 +1994,9 @@ async fn connection_with_limits(
                                 Err(_) => {
                                     let value: serde_json::Value = frame.decode()?;
                                     let id = value.get("id").and_then(serde_json::Value::as_u64).context("request has no id")?;
-                                    write_frame(&mut write, Frame::json(wire::REQUEST_ERROR, &wire::RequestError { id, message: wire::PROTOCOL_MISMATCH.into() })?).await?;
+                                    if !send_control(&control_tx, &local, Frame::json(wire::REQUEST_ERROR, &wire::RequestError { id, message: wire::PROTOCOL_MISMATCH.into() })?).await {
+                                        continue;
+                                    }
                                     continue;
                                 }
                             };
@@ -1559,7 +2024,9 @@ async fn connection_with_limits(
                                     path.as_deref(),
                                     timeout.unwrap_or_default(),
                                 )?;
-                                write_frame(&mut write, frame).await?;
+                                if !send_control(&control_tx, &local, frame).await {
+                                    continue;
+                                }
                                 continue;
                             }
                             let queued = QueuedCall {
@@ -1569,35 +2036,45 @@ async fn connection_with_limits(
                             };
                             if request_queue.is_empty() {
                                 if let Ok(permit) = request_workers.clone().try_acquire_owned() {
-                                    spawn_connection_request(
-                                        queued,
-                                        permit,
-                                        windows.clone(),
-                                        control_tx.clone(),
-                                        local.clone(),
-                                        #[cfg(test)]
-                                        limits.dispatch_observer.clone(),
-                                    );
-                                    continue;
+                                    if let Ok(reply_slot) = control_tx.clone().try_reserve_owned() {
+                                        spawn_connection_request(
+                                            queued,
+                                            permit,
+                                            reply_slot,
+                                            windows.clone(),
+                                            local.clone(),
+                                            #[cfg(test)]
+                                            limits.dispatch_observer.clone(),
+                                        );
+                                        continue;
+                                    }
+                                    drop(permit);
                                 }
                             }
-                            if request_queue.len() >= limits.max_queued {
-                                expire_queued_requests(&mut request_queue, &mut write, windows.id).await?;
+                            if request_queue.len() >= limits.max_queued
+                                && !expire_queued_requests(&mut request_queue, &control_tx, &local, windows.id).await?
+                            {
+                                continue;
                             }
                             if request_queue.len() < limits.max_queued {
+                                #[cfg(test)]
+                                let queued_id = queued.call.id;
                                 request_queue.push_back(queued);
+                                #[cfg(test)]
+                                if let Some(observer) = limits.dispatch_observer.as_ref() {
+                                    observer(queued_id, DispatchStage::Queued);
+                                }
                             } else {
-                                write_frame(
-                                    &mut write,
-                                    Frame::json(
-                                        wire::REQUEST_ERROR,
-                                        &wire::RequestError {
-                                            id: queued.call.id,
-                                            message: "too many pending requests on connection".into(),
-                                        },
-                                    )?,
-                                )
-                                .await?;
+                                let overflow = Frame::json(
+                                    wire::REQUEST_ERROR,
+                                    &wire::RequestError {
+                                        id: queued.call.id,
+                                        message: "too many pending requests on connection".into(),
+                                    },
+                                )?;
+                                if !send_control(&control_tx, &local, overflow).await {
+                                    continue;
+                                }
                             }
                         }
                         wire::ATTACH => {
@@ -1618,7 +2095,23 @@ async fn connection_with_limits(
                                 offload_cleanup(move || displaced.run());
                             }
                             let core = core.clone(); let tx = terminal_tx.clone(); let controls = control_tx.clone(); let attachments = attachments.clone(); let cancel = local.clone();
+                            #[cfg(test)]
+                            let forward_log_observer = limits.log_observer.clone();
+                            #[cfg(test)]
+                            let forwarder_done = limits.forwarder_done.clone();
                             tokio::task::spawn_blocking(move || {
+                                #[cfg(test)]
+                                struct ForwarderDoneGuard(u64, Option<mpsc::UnboundedSender<u64>>);
+                                #[cfg(test)]
+                                impl Drop for ForwarderDoneGuard {
+                                    fn drop(&mut self) {
+                                        if let Some(tx) = self.1.take() {
+                                            let _ = tx.send(self.0);
+                                        }
+                                    }
+                                }
+                                #[cfg(test)]
+                                let _forwarder_done = ForwarderDoneGuard(id, forwarder_done);
                                 if cancel.is_cancelled() { return; }
                                 let remote = config.is_some();
                                 let attached = match config {
@@ -1654,7 +2147,25 @@ async fn connection_with_limits(
                                             }
                                             Ok(_) => {}
                                             Err(err) => {
-                                                log::warn!("terminal {session} attach {id} forwarding failed: {err}");
+                                                if cancel.is_cancelled() {
+                                                    let msg = format!(
+                                                        "terminal {session} stream_id={id} forwarding stopped: {err}"
+                                                    );
+                                                    log::debug!("{msg}");
+                                                    #[cfg(test)]
+                                                    if let Some(observer) = forward_log_observer.as_ref() {
+                                                        observer(log::Level::Debug, msg);
+                                                    }
+                                                } else {
+                                                    let msg = format!(
+                                                        "terminal {session} stream_id={id} forwarding failed: {err}"
+                                                    );
+                                                    log::warn!("{msg}");
+                                                    #[cfg(test)]
+                                                    if let Some(observer) = forward_log_observer.as_ref() {
+                                                        observer(log::Level::Warn, msg);
+                                                    }
+                                                }
                                             }
                                         }
                                         attachments.remove(id);
@@ -1668,19 +2179,13 @@ async fn connection_with_limits(
                         _ => anyhow::bail!("unexpected client frame"),
                     }
                 }
-                Some(frame) = terminals.recv() => {
-                    #[cfg(test)]
-                    let kind = frame.kind;
-                    write_frame(&mut write, frame).await?;
-                    #[cfg(test)]
-                    core.events.emit("test/terminal-written", &serde_json::json!({"kind":kind}));
-                },
             }
         }
         Ok(())
     }.await;
-    reader.abort();
     local.cancel();
+    reader.abort();
+    writer.abort();
     drop(input_tx);
     result
 }

@@ -64,6 +64,24 @@ pub(super) fn speed_options() -> Vec<SelectOption> {
         .collect()
 }
 
+pub(crate) fn ensure_runtime_present_from_catalog(
+    catalog: &[RuntimeCatalogEntry],
+    runtimes: &mut Vec<RuntimeCatalogEntry>,
+    name: &str,
+) {
+    if runtimes.iter().any(|runtime| runtime.name.key() == name) {
+        return;
+    }
+    if let Some(runtime) = catalog
+        .iter()
+        .find(|runtime| runtime.name.key() == name)
+        .cloned()
+    {
+        runtimes.push(runtime);
+        runtimes.sort_by_key(|entry| Runtime::ALL.iter().position(|name| *name == entry.name));
+    }
+}
+
 pub(crate) fn ensure_runtime_present(
     core: &DaemonClient,
     runtimes: &mut Vec<RuntimeCatalogEntry>,
@@ -73,13 +91,7 @@ pub(crate) fn ensure_runtime_present(
         return;
     }
     if let Ok(catalog) = core.runtime_catalog() {
-        if let Some(runtime) = catalog
-            .into_iter()
-            .find(|runtime| runtime.name.key() == name)
-        {
-            runtimes.push(runtime);
-            runtimes.sort_by_key(|entry| Runtime::ALL.iter().position(|name| *name == entry.name));
-        }
+        ensure_runtime_present_from_catalog(&catalog, runtimes, name);
     }
 }
 

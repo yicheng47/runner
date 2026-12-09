@@ -194,8 +194,21 @@ impl NativeRoot {
         if self.remote_client.is_active() {
             return;
         }
-        self.launchers.refresh_local(&self.app_store, cx);
-        let (runtimes, _, _) = load_selectable_runtimes(self.core(cx), self.settings(cx));
+        let (runtimes, _, error) = load_selectable_runtimes(self.core(cx), self.settings(cx));
+        self.refresh_start_chat_runtimes_with(runtimes, error, cx);
+    }
+
+    pub(crate) fn refresh_start_chat_runtimes_with(
+        &mut self,
+        runtimes: Vec<runner_core::protocol::RuntimeCatalogEntry>,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remote_client.is_active() {
+            return;
+        }
+        self.launchers
+            .refresh_local_with(&self.app_store, runtimes.clone(), error, cx);
         if let Some(modal) = self.start_chat_modal.as_mut() {
             modal.runtimes = runtimes.into_iter().map(Into::into).collect();
             sync_role_runtime_select(modal, cx);

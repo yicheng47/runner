@@ -954,6 +954,7 @@
 "ui.runner_checks_for_new_windows_builds_at_startup_and_every_six_hours_downloads_them_in_the" = "Runner checks for new Windows builds at startup and every six hours, downloads them in the background, and installs when you choose."
 "ui.runner_couldn_t_attach_this_mission" = "Runner couldn't attach this mission."
 "ui.runner_follows_macos_reduce_transparency_when_enabled_glass_uses_the_solid_appearance" = "Runner follows macOS Reduce Transparency. When enabled, Glass uses the solid appearance."
+"ui.runner_lost_connection_to_background_service_repeatedly" = "Runner lost its connection to the background service repeatedly. Running sessions were not stopped."
 "ui.runner_recorded_an_update_during_a_background_check" = "Runner recorded an update during a background check."
 "ui.runner_skill_for_agents" = "Runner skill for agents"
 "ui.runner_was_not_allowed_to_read_claude_code_s_sign_in_from_the_keychain" = "Runner was not allowed to read Claude Code's sign-in from the Keychain."

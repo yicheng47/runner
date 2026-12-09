@@ -411,7 +411,7 @@ pub(crate) struct MissionWorkspace {
     active_tab: MissionTab,
     open_tabs: Vec<String>,
     last_measured_terminal_size: Option<CachedTerminalSize>,
-    last_grid_hint: Option<(u16, u16)>,
+    last_grid_hint: Option<((u16, u16), u64)>,
     grid_hint_pending: bool,
     delivery_blocked: HashMap<String, DeliveryBlocked>,
     transitions: HashMap<String, MissionTransition>,

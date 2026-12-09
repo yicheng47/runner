@@ -107,6 +107,7 @@ pub(crate) struct AgentsPane {
     catalog: Vec<RuntimeCatalogEntry>,
     error: Option<String>,
     loading: bool,
+    refresh_generation: u64,
     refreshing: bool,
     overrides: HashMap<Runtime, Entity<TextField>>,
     validation: HashMap<Runtime, String>,
@@ -272,6 +273,7 @@ impl AgentsPane {
             catalog: Vec::new(),
             error: None,
             loading: false,
+            refresh_generation: 0,
             refreshing: false,
             overrides,
             validation: HashMap::new(),
@@ -299,6 +301,8 @@ impl AgentsPane {
             return;
         }
         self.loading = true;
+        self.refresh_generation = self.refresh_generation.wrapping_add(1);
+        let generation = self.refresh_generation;
         let core = self.app_store.read(cx).client.clone();
         let task = cx.background_spawn(async move {
             let status = core
@@ -311,6 +315,9 @@ impl AgentsPane {
         cx.spawn(async move |weak, cx| {
             let result = task.await;
             let _ = weak.update(cx, |this, cx| {
+                if this.refresh_generation != generation {
+                    return;
+                }
                 this.loading = false;
                 match result {
                     Ok((status, catalog, live)) => {
@@ -331,6 +338,31 @@ impl AgentsPane {
         cx.notify();
     }
 
+    pub(crate) fn refresh_with(
+        &mut self,
+        status: Result<RuntimeStatusResponse, String>,
+        catalog: Result<Vec<RuntimeCatalogEntry>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_generation = self.refresh_generation.wrapping_add(1);
+        self.loading = false;
+        match (status, catalog) {
+            (Ok(status), Ok(catalog)) => {
+                self.catalog = catalog;
+                self.apply_status(status, cx);
+                if let Some(runtime) = self.selected_runtime {
+                    self.refresh_launch_previews(runtime, cx);
+                }
+                self.error = None;
+                self.refresh_live_sessions(cx);
+            }
+            (Err(error), _) | (_, Err(error)) => {
+                self.error = Some(error);
+            }
+        }
+        cx.notify();
+    }
+
     /// Recounts live sessions per agent, which the Update caption reads, as
     /// sessions start and stop while Settings is open.
     pub(crate) fn refresh_live_sessions(&mut self, cx: &mut Context<Self>) {
@@ -347,6 +379,11 @@ impl AgentsPane {
             }
         })
         .detach();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn status(&self) -> Option<&RuntimeStatusResponse> {
+        self.status.as_ref()
     }
 
     fn open_update(

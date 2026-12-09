@@ -259,6 +259,11 @@ pub(crate) struct NativeRoot {
     #[cfg(test)]
     pub(crate) archive_check_gates:
         std::collections::VecDeque<crate::test_support::StagedReplyGate>,
+    pub(crate) runtime_changed_generation: u64,
+    pub(crate) runtime_changed_task: Option<gpui::Task<()>>,
+    #[cfg(test)]
+    pub(crate) runtime_changed_gates:
+        Arc<std::sync::Mutex<std::collections::VecDeque<crate::test_support::StagedReplyGate>>>,
     pub(crate) tab_landed_at: Option<Instant>,
     pub(crate) update_popover: surfaces::update_ui::UpdatePopoverState,
     pub(crate) quit_dialog: Option<Entity<surfaces::quit_dialog::QuitDialog>>,
@@ -337,7 +342,11 @@ impl NativeRoot {
         if let Some(runtime) = runner_core::protocol::model::Runtime::parse(runtime)
             .filter(|runtime| self.settings(cx).model_runtimes().contains(runtime))
         {
-            let _ = self.core(cx).runtime_request_models(&[runtime]);
+            let core = self.core(cx).clone();
+            cx.background_spawn(async move {
+                let _ = core.runtime_request_models(&[runtime]);
+            })
+            .detach();
         }
     }
 

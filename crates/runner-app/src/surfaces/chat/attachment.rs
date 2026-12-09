@@ -75,6 +75,32 @@ impl NativeRoot {
         }
     }
 
+    pub(crate) fn attach_ready_active_tab_sessions(
+        &mut self,
+        ready_ids: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if self.remote_client.is_active() || self.closing {
+            return Ok(());
+        }
+        self.refresh_chat_secondaries(cx);
+        let Some(layout) = self.tabs.active().cloned() else {
+            return Ok(());
+        };
+        let mut errors = Vec::new();
+        for session_id in ready_ids {
+            if let Err(error) = self.ensure_attached(&layout, session_id, window, cx) {
+                errors.push(error.to_string());
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            anyhow::bail!(errors.join("\n"))
+        }
+    }
+
     pub(crate) fn resume_visible_drawer_shell_on_launch(
         &mut self,
         layout: &PaneLayout,
@@ -127,8 +153,18 @@ impl NativeRoot {
             }
             anyhow::bail!("direct chat not found: {session_id}");
         };
-        if self.attached.contains_key(session_id) {
-            return Ok(());
+        if let Some(existing) = self.attached.get(session_id) {
+            let stale = status == SessionStatus::Running
+                && self
+                    .app_store
+                    .read(cx)
+                    .bridge
+                    .session(session_id)
+                    .is_some_and(|mirror| mirror.mirror_id() != existing.terminal.mirror_id());
+            if !stale {
+                return Ok(());
+            }
+            self.attached.remove(session_id);
         }
         if let Some(attached) = AttachedChat::for_session(
             session_id,

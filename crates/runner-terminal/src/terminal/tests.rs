@@ -943,6 +943,7 @@ fn output_advances_the_scroll_mark_and_a_hold_keeps_the_viewport_still() {
 
     // Scrollback 0 retains zero rows and keeps a held viewport at offset 0.
     mirror.configure(0, CursorShape::Block, false);
+    mirror.flush();
     assert_eq!(mirror.scroll_state().history_lines, 0);
     let hold = mirror.hold_viewport();
     mirror.test_feed(seq, &lines(10));
@@ -5315,18 +5316,12 @@ fn push_mailbox_bounds_backlog_to_single_resync_and_services_deadlines_under_tra
             true
         }
     }
-    struct SlowMetadataTransport {
-        gate: Mutex<Option<(Sender<()>, mpsc::Receiver<()>)>>,
+    struct ResyncTransport {
         attaches: AtomicUsize,
         queues: Mutex<Vec<Arc<PushQueue>>>,
     }
-    impl Transport for SlowMetadataTransport {
+    impl Transport for ResyncTransport {
         fn call(&self, _: Request) -> std::result::Result<Response, ClientError> {
-            let gate = self.gate.lock().unwrap().take();
-            if let Some((entered, release)) = gate {
-                let _ = entered.send(());
-                let _ = release.recv_timeout(Duration::from_secs(5));
-            }
             Ok(Response::terminal_metadata(Ok(TerminalMetadata::default())))
         }
         fn subscribe(&self) -> Box<dyn EventSubscription> {
@@ -5364,10 +5359,20 @@ fn push_mailbox_bounds_backlog_to_single_resync_and_services_deadlines_under_tra
         }
     }
 
-    let (entered_tx, entered_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let transport = Arc::new(SlowMetadataTransport {
-        gate: Mutex::new(None),
+    let arm_slice_gate = |mirror: &TerminalMirror| -> (mpsc::Receiver<()>, Sender<()>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let gate = Arc::new(Mutex::new(Some((entered_tx, release_rx))));
+        mirror.test_set_after_drain_slice(Some(Arc::new(move || {
+            if let Some((entered, release)) = gate.lock().unwrap().take() {
+                let _ = entered.send(());
+                let _ = release.recv_timeout(Duration::from_secs(5));
+            }
+        })));
+        (entered_rx, release_tx)
+    };
+
+    let transport = Arc::new(ResyncTransport {
         attaches: AtomicUsize::new(0),
         queues: Mutex::new(Vec::new()),
     });
@@ -5379,9 +5384,9 @@ fn push_mailbox_bounds_backlog_to_single_resync_and_services_deadlines_under_tra
     .unwrap();
     let _view = mirror.view();
 
-    // Arm the slow metadata gate so the consumer blocks on the first frame,
-    // then flood > TERMINAL_QUEUE_CAPACITY frames non-blockingly into the sink.
-    *transport.gate.lock().unwrap() = Some((entered_tx, release_rx));
+    // Freeze `MirrorActor` right after the first slice so > TERMINAL_QUEUE_CAPACITY
+    // frames deterministically overflow the bounded push mailbox into a single resync.
+    let (entered_rx, release_tx) = arm_slice_gate(&mirror);
     let sink = transport.queues.lock().unwrap()[0]
         .sink
         .lock()
@@ -5408,6 +5413,7 @@ fn push_mailbox_bounds_backlog_to_single_resync_and_services_deadlines_under_tra
         overflowed_at.is_some(),
         "bounded push mailbox must refuse frames past TERMINAL_QUEUE_CAPACITY"
     );
+    mirror.test_set_after_drain_slice(None);
     release_tx.send(()).unwrap();
     assert!(wait_until(Duration::from_secs(2), || {
         mirror.output_activity().last_seq == 200
@@ -5417,9 +5423,9 @@ fn push_mailbox_bounds_backlog_to_single_resync_and_services_deadlines_under_tra
 
     // Under sustained output traffic on a held DEC 2026 frame, the hold deadline
     // must flush before draining the remaining queued backlog. Arm Gate 1 BEFORE
-    // sending the frame that starts the hold so the actor freezes inside
-    // `refresh_metadata()` on seq 201 and the hold cannot expire before we read
-    // its deadline or enqueue the backlog.
+    // sending the frame that starts the hold so the actor freezes right after the
+    // seq 201 slice and the hold cannot expire before we read its deadline or
+    // enqueue the backlog.
     assert!(wait_until(Duration::from_secs(2), || {
         transport
             .queues
@@ -5434,9 +5440,7 @@ fn push_mailbox_bounds_backlog_to_single_resync_and_services_deadlines_under_tra
         .unwrap()
         .clone()
         .unwrap();
-    let (gate1_entered_tx, gate1_entered_rx) = mpsc::channel();
-    let (gate1_release_tx, gate1_release_rx) = mpsc::channel();
-    *transport.gate.lock().unwrap() = Some((gate1_entered_tx, gate1_release_rx));
+    let (gate1_entered_rx, gate1_release_tx) = arm_slice_gate(&mirror);
     assert!(sink2(Some(TerminalFrame::Output {
         seq: 201,
         bytes: b"\r\n\x1b[?2026hHELD".to_vec().into(),
@@ -5466,13 +5470,11 @@ fn push_mailbox_bounds_backlog_to_single_resync_and_services_deadlines_under_tra
         let _ = wait_rx.recv_timeout(remaining + Duration::from_millis(5));
     }
 
-    // Arm Gate 2 on the next `refresh_metadata()` call (after at most one
+    // Arm Gate 2 on the next `drain_mailbox_slice` (after at most one
     // PUSH_DRAIN_SLICE of backlog) and release Gate 1. The actor must flush the
     // expired hold BEFORE draining the backlog, so when Gate 2 catches it
     // mid-backlog, `HELD` is already published and `last_seq < BACKLOG_END`.
-    let (gate2_entered_tx, gate2_entered_rx) = mpsc::channel();
-    let (gate2_release_tx, gate2_release_rx) = mpsc::channel();
-    *transport.gate.lock().unwrap() = Some((gate2_entered_tx, gate2_release_rx));
+    let (gate2_entered_rx, gate2_release_tx) = arm_slice_gate(&mirror);
     gate1_release_tx.send(()).unwrap();
     gate2_entered_rx
         .recv_timeout(Duration::from_secs(5))
@@ -5489,6 +5491,7 @@ fn push_mailbox_bounds_backlog_to_single_resync_and_services_deadlines_under_tra
         "expected hold release before backlog drained (last_seq={mid_seq}, end={BACKLOG_END})"
     );
 
+    mirror.test_set_after_drain_slice(None);
     gate2_release_tx.send(()).unwrap();
     assert!(wait_until(Duration::from_secs(2), || {
         mirror.output_activity().last_seq == BACKLOG_END
@@ -9164,5 +9167,2255 @@ fn alt_screen_clear_and_exit_retires_handoffs_and_isolates_successor_models() {
     assert!(
         !m2_file.exists(),
         "successor model shutdown must clean up its own handoff file"
+    );
+}
+
+#[test]
+fn bridge_attach_does_not_block_palette_session_or_titles_1626() {
+    use runner_core::protocol::terminal::{
+        FrameSink, TerminalAttachment, TerminalSnapshot, TerminalSubscription,
+    };
+    use runner_core::protocol::{ClientError, EventSubscription, Request, Response, Transport};
+
+    struct NoopPushFrames;
+    impl TerminalSubscription for NoopPushFrames {
+        fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
+            Err(ClientError::msg("closed"))
+        }
+        fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+        fn install_sink(&mut self, _sink: FrameSink) -> bool {
+            true
+        }
+    }
+
+    struct GatedAttachTransport {
+        slow_gate: Mutex<Option<(Sender<()>, mpsc::Receiver<()>)>>,
+        palette_calls: AtomicUsize,
+        next_sub: AtomicU64,
+    }
+    impl Transport for GatedAttachTransport {
+        fn call(&self, request: Request) -> std::result::Result<Response, ClientError> {
+            match request {
+                Request::terminal_metadata { session_id } => {
+                    Ok(Response::terminal_metadata(Ok(TerminalMetadata {
+                        title: format!("title-{session_id}"),
+                        ..Default::default()
+                    })))
+                }
+                Request::terminal_palette { .. } => {
+                    self.palette_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(Response::terminal_palette(Ok(())))
+                }
+                _ => Err(ClientError::msg("unexpected request")),
+            }
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            unreachable!()
+        }
+        fn attach(&self, id: &str) -> std::result::Result<TerminalAttachment, ClientError> {
+            if id == "slow" {
+                let gate = self.slow_gate.lock().unwrap().take();
+                if let Some((entered, release)) = gate {
+                    let _ = entered.send(());
+                    let _ = release.recv_timeout(Duration::from_secs(10));
+                }
+            }
+            Ok(TerminalAttachment {
+                subscriber_id: self.next_sub.fetch_add(1, Ordering::SeqCst),
+                snapshot: TerminalSnapshot {
+                    seq: 1,
+                    format: SnapshotFormat::Vt,
+                    unavailable: false,
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 0,
+                    cell_height: 0,
+                    bytes: Vec::new(),
+                    title_stack: Vec::new(),
+                    stream: None,
+                    unfinished_len: 0,
+                    preceding_char: None,
+                    activity: None,
+                    controller: Default::default(),
+                },
+                frames: Box::new(NoopPushFrames),
+            })
+        }
+    }
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let transport = Arc::new(GatedAttachTransport {
+        slow_gate: Mutex::new(Some((entered_tx, release_rx))),
+        palette_calls: AtomicUsize::new(0),
+        next_sub: AtomicU64::new(1),
+    });
+    let bridge =
+        TerminalBridge::new(DaemonClient::new(transport.clone()), Arc::new(|| {})).unwrap();
+    let other = bridge.attach("other").unwrap();
+    bridge.set_palette(palette::RUNNER);
+
+    let slow_bridge = Arc::clone(&bridge);
+    let slow_thread = thread::spawn(move || slow_bridge.attach("slow"));
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("slow attach must enter gated transport");
+
+    // While `attach("slow")` is blocked on the transport, `set_palette` (both
+    // unchanged and changed), `session("other")`, and `titles()` must return
+    // immediately without waiting on `"slow"`.
+    let started = Instant::now();
+    bridge.set_palette(palette::RUNNER);
+    let found = bridge
+        .session("other")
+        .expect("other mirror must be readable");
+    assert_eq!(found.mirror_id(), other.mirror_id());
+    let titles = bridge.titles();
+    assert_eq!(titles.get("other").map(String::as_str), Some("title-other"));
+
+    let mut updated_palette = palette::RUNNER;
+    updated_palette.background = palette::Rgb {
+        r: 12,
+        g: 34,
+        b: 56,
+    };
+    bridge.set_palette(updated_palette);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "bridge calls blocked while slow attach was in flight: {:?}",
+        started.elapsed()
+    );
+
+    release_tx.send(()).unwrap();
+    let slow = slow_thread
+        .join()
+        .unwrap()
+        .expect("slow attach must succeed after gate opens");
+    assert_eq!(
+        slow.palette(),
+        updated_palette,
+        "in-flight attach must reconcile concurrent palette update"
+    );
+    assert_eq!(other.palette(), updated_palette);
+}
+
+#[test]
+fn bridge_attach_single_flight_and_epoch_races_1626() {
+    use runner_core::protocol::terminal::{
+        FrameSink, TerminalAttachment, TerminalSnapshot, TerminalSubscription,
+    };
+    use runner_core::protocol::{
+        ClientError, ClientEvent, EventSubscription, Request, Response, Transport,
+    };
+
+    struct NoopPushFrames;
+    impl TerminalSubscription for NoopPushFrames {
+        fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
+            Err(ClientError::msg("closed"))
+        }
+        fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+        fn install_sink(&mut self, _sink: FrameSink) -> bool {
+            true
+        }
+    }
+
+    type AttachGate = (Sender<()>, mpsc::Receiver<()>);
+    struct SingleFlightTransport {
+        gates: Mutex<HashMap<String, VecDeque<AttachGate>>>,
+        attaches: Mutex<HashMap<String, usize>>,
+        live_ids: Mutex<Vec<String>>,
+        next_sub: AtomicU64,
+    }
+    impl SingleFlightTransport {
+        fn push_gate(&self, id: &str) -> (mpsc::Receiver<()>, Sender<()>) {
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            self.gates
+                .lock()
+                .unwrap()
+                .entry(id.to_owned())
+                .or_default()
+                .push_back((entered_tx, release_rx));
+            (entered_rx, release_tx)
+        }
+        fn attach_count(&self, id: &str) -> usize {
+            self.attaches.lock().unwrap().get(id).copied().unwrap_or(0)
+        }
+    }
+    impl Transport for SingleFlightTransport {
+        fn call(&self, request: Request) -> std::result::Result<Response, ClientError> {
+            match request {
+                Request::terminal_metadata { .. } => {
+                    Ok(Response::terminal_metadata(Ok(TerminalMetadata::default())))
+                }
+                Request::session_live_ids {} => Ok(Response::session_live_ids(Ok(self
+                    .live_ids
+                    .lock()
+                    .unwrap()
+                    .clone()))),
+                Request::terminal_palette { .. } => Ok(Response::terminal_palette(Ok(()))),
+                _ => Err(ClientError::msg("unexpected request")),
+            }
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            unreachable!()
+        }
+        fn attach(&self, id: &str) -> std::result::Result<TerminalAttachment, ClientError> {
+            let attempt = {
+                let mut counts = self.attaches.lock().unwrap();
+                let count = counts.entry(id.to_owned()).or_insert(0);
+                *count += 1;
+                *count
+            };
+            let gate = self
+                .gates
+                .lock()
+                .unwrap()
+                .get_mut(id)
+                .and_then(VecDeque::pop_front);
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.recv_timeout(Duration::from_secs(10));
+            }
+            Ok(TerminalAttachment {
+                subscriber_id: self.next_sub.fetch_add(1, Ordering::SeqCst),
+                snapshot: TerminalSnapshot {
+                    seq: attempt as u64,
+                    format: SnapshotFormat::Vt,
+                    unavailable: false,
+                    cols: 40,
+                    rows: 4,
+                    cell_width: 0,
+                    cell_height: 0,
+                    bytes: format!("ATTEMPT_{attempt}").into_bytes(),
+                    title_stack: Vec::new(),
+                    stream: None,
+                    unfinished_len: 0,
+                    preceding_char: None,
+                    activity: None,
+                    controller: Default::default(),
+                },
+                frames: Box::new(NoopPushFrames),
+            })
+        }
+    }
+
+    let transport = Arc::new(SingleFlightTransport {
+        gates: Mutex::default(),
+        attaches: Mutex::default(),
+        live_ids: Mutex::default(),
+        next_sub: AtomicU64::new(1),
+    });
+    let (wake_tx, wake_rx) = mpsc::channel::<String>();
+    let bridge = TerminalBridge::with_session_waker(
+        DaemonClient::new(transport.clone()),
+        Arc::new(move |id| {
+            let _ = wake_tx.send(id.to_owned());
+        }),
+    )
+    .unwrap();
+
+    // Case 1: two concurrent `attach("same")` calls coalesce into one RPC and share the mirror.
+    let (same_entered, same_release) = transport.push_gate("same");
+    let b1 = Arc::clone(&bridge);
+    let t1 = thread::spawn(move || b1.attach("same"));
+    same_entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first caller must enter attach");
+    let b2 = Arc::clone(&bridge);
+    let t2 = thread::spawn(move || b2.attach("same"));
+    // Wait until the second caller is queued as waiter (4 strong refs:
+    // `sessions.attaching` map + leader `entry` + `AttachGuard` + waiter `entry`).
+    let started = Instant::now();
+    while Arc::strong_count(
+        bridge
+            .sessions
+            .lock()
+            .unwrap()
+            .attaching
+            .get("same")
+            .unwrap(),
+    ) < 4
+    {
+        assert!(started.elapsed() < Duration::from_secs(5));
+        thread::yield_now();
+    }
+    assert_eq!(transport.attach_count("same"), 1);
+    same_release.send(()).unwrap();
+    let m1 = t1.join().unwrap().unwrap();
+    let m2 = t2.join().unwrap().unwrap();
+    assert_eq!(m1.mirror_id(), m2.mirror_id());
+    assert_eq!(transport.attach_count("same"), 1);
+
+    // Case 2: `session/exit` arriving while `attach("exiting")` is in flight rejects the
+    // stale attach and leaves `bridge.session("exiting") == None`.
+    let (exit_entered, exit_release) = transport.push_gate("exiting");
+    let b_exit = Arc::clone(&bridge);
+    let t_exit = thread::spawn(move || b_exit.attach("exiting"));
+    exit_entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("exiting attach must enter transport");
+    bridge.handle_event(&ClientEvent {
+        name: "session/exit".into(),
+        payload: serde_json::json!({"session_id": "exiting"}),
+    });
+    exit_release.send(()).unwrap();
+    assert!(
+        t_exit.join().unwrap().is_err(),
+        "stale attach across session/exit must return Err"
+    );
+    assert!(
+        bridge.session("exiting").is_none(),
+        "stale mirror must never leak into bridge.sessions after session/exit"
+    );
+
+    // Case 3: `session/spawned` (respawn) arriving while epoch-0 attach is blocked must
+    // attach epoch-1 immediately without waiting on the stale RPC, and the later epoch-0
+    // completion must not clobber the epoch-1 mirror.
+    let (respawn0_entered, respawn0_release) = transport.push_gate("respawn");
+    let b_respawn = Arc::clone(&bridge);
+    let t_respawn0 = thread::spawn(move || b_respawn.attach("respawn"));
+    respawn0_entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("epoch-0 attach must enter transport");
+    bridge.handle_event(&ClientEvent {
+        name: "session/spawned".into(),
+        payload: serde_json::json!({"session_id": "respawn"}),
+    });
+    // Wait for epoch-1 background attach to wake and publish while epoch-0 is STILL blocked.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "epoch-1 respawn attach timed out");
+        if wake_rx.recv_timeout(remaining).ok().as_deref() == Some("respawn")
+            && bridge.session("respawn").is_some()
+        {
+            break;
+        }
+    }
+    let epoch1 = bridge
+        .session("respawn")
+        .expect("epoch-1 mirror must be installed before epoch-0 finishes");
+    assert_eq!(epoch1.visible_lines()[0], "ATTEMPT_2");
+
+    respawn0_release.send(()).unwrap();
+    assert!(
+        t_respawn0.join().unwrap().is_err(),
+        "superseded epoch-0 attach must return Err"
+    );
+    let after = bridge
+        .session("respawn")
+        .expect("epoch-1 mirror must remain installed");
+    assert_eq!(after.mirror_id(), epoch1.mirror_id());
+    assert_eq!(after.visible_lines()[0], "ATTEMPT_2");
+
+    // Case 4: an old-socket attach completing after `daemon/reconnected` must NOT be
+    // joined by the reconnect wave and must NOT overwrite or publish its stale mirror.
+    let (old_sock_entered, old_sock_release) = transport.push_gate("reconn-race");
+    let b_old = Arc::clone(&bridge);
+    let t_old = thread::spawn(move || b_old.attach("reconn-race"));
+    old_sock_entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("old-socket attach must enter transport");
+    *transport.live_ids.lock().unwrap() = vec!["reconn-race".into()];
+    bridge.handle_event(&ClientEvent {
+        name: "daemon/reconnected".into(),
+        payload: serde_json::json!({"same_daemon": true}),
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(m) = bridge.session("reconn-race") {
+            assert_eq!(m.visible_lines()[0], "ATTEMPT_2");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "reconnect wave must attach reconn-race on the new socket without joining old attach"
+        );
+        thread::yield_now();
+    }
+    let fresh_after_reconnect = bridge.session("reconn-race").unwrap();
+    old_sock_release.send(()).unwrap();
+    let old_caller_result = t_old.join().unwrap().unwrap();
+    assert_eq!(
+        old_caller_result.mirror_id(),
+        fresh_after_reconnect.mirror_id(),
+        "old-socket attach must observe the fresh post-reconnect mirror, never its stale one"
+    );
+    assert_eq!(
+        bridge.session("reconn-race").unwrap().mirror_id(),
+        fresh_after_reconnect.mirror_id()
+    );
+    assert_eq!(
+        bridge.session("reconn-race").unwrap().visible_lines()[0],
+        "ATTEMPT_2"
+    );
+
+    // Case 5: a late stale claim (`expected_epoch = Some(0)`) racing a fresh epoch-1 claim
+    // must fail atomically without displacing the epoch-1 in-flight entry, so a second
+    // epoch-1 caller still joins the single epoch-1 attach.
+    let (fresh_entered, fresh_release) = transport.push_gate("late-claim");
+    bridge.handle_event(&ClientEvent {
+        name: "session/spawned".into(),
+        payload: serde_json::json!({"session_id": "late-claim"}),
+    });
+    fresh_entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("epoch-1 spawned attach must enter transport");
+    let current_conn_gen = bridge.sessions.lock().unwrap().conn_generation;
+    assert!(
+        bridge
+            .attach_inner("late-claim", Some(0), Some(current_conn_gen))
+            .is_err(),
+        "stale epoch-0 claim must be rejected atomically"
+    );
+    let b_join = Arc::clone(&bridge);
+    let t_join = thread::spawn(move || b_join.attach("late-claim"));
+    let started = Instant::now();
+    while Arc::strong_count(
+        bridge
+            .sessions
+            .lock()
+            .unwrap()
+            .attaching
+            .get("late-claim")
+            .unwrap(),
+    ) < 4
+    {
+        assert!(started.elapsed() < Duration::from_secs(5));
+        thread::yield_now();
+    }
+    assert_eq!(
+        transport.attach_count("late-claim"),
+        1,
+        "stale claim must not have evicted the epoch-1 in-flight entry"
+    );
+    fresh_release.send(()).unwrap();
+    let joined = t_join.join().unwrap().unwrap();
+    assert_eq!(joined.visible_lines()[0], "ATTEMPT_1");
+    assert_eq!(transport.attach_count("late-claim"), 1);
+
+    // Also verify a pinned `session/spawned` claim whose session already exited never attaches.
+    bridge.handle_event(&ClientEvent {
+        name: "session/exit".into(),
+        payload: serde_json::json!({"session_id": "exited-before-claim"}),
+    });
+    let exited_epoch = bridge
+        .sessions
+        .lock()
+        .unwrap()
+        .epochs
+        .get("exited-before-claim")
+        .copied()
+        .unwrap();
+    assert!(bridge
+        .attach_inner(
+            "exited-before-claim",
+            Some(exited_epoch - 1),
+            Some(current_conn_gen)
+        )
+        .is_err());
+    assert_eq!(transport.attach_count("exited-before-claim"), 0);
+}
+
+#[test]
+fn mirror_async_resync_and_metadata_do_not_block_ui_or_shutdown_1626() {
+    use runner_core::protocol::terminal::{
+        FrameSink, TerminalAttachment, TerminalSnapshot, TerminalSubscription,
+    };
+    use runner_core::protocol::{ClientError, EventSubscription, Request, Response, Transport};
+
+    type SharedFrameSink = Arc<dyn Fn(Option<TerminalFrame>) -> bool + Send + Sync>;
+    struct PushQueue {
+        sink: Mutex<Option<SharedFrameSink>>,
+    }
+    struct PushFrames {
+        queue: Arc<PushQueue>,
+        on_drop: Option<Sender<()>>,
+    }
+    impl Drop for PushFrames {
+        fn drop(&mut self) {
+            if let Some(tx) = self.on_drop.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+    impl TerminalSubscription for PushFrames {
+        fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
+            Err(ClientError::msg("push-only"))
+        }
+        fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+        fn install_sink(&mut self, sink: FrameSink) -> bool {
+            *self.queue.sink.lock().unwrap() = Some(Arc::from(sink));
+            true
+        }
+    }
+
+    type RpcGate = (Sender<()>, mpsc::Receiver<()>);
+    type AttachSpec = (Option<RpcGate>, String, Option<Sender<()>>);
+    struct GatedMirrorTransport {
+        attach_gates: Mutex<VecDeque<AttachSpec>>,
+        metadata_gate: Mutex<Option<RpcGate>>,
+        queues: Mutex<Vec<Arc<PushQueue>>>,
+        next_sub: AtomicU64,
+    }
+    impl Transport for GatedMirrorTransport {
+        fn call(&self, request: Request) -> std::result::Result<Response, ClientError> {
+            match request {
+                Request::terminal_metadata { .. } => {
+                    let gate = self.metadata_gate.lock().unwrap().take();
+                    if let Some((entered, release)) = gate {
+                        let _ = entered.send(());
+                        let _ = release.recv_timeout(Duration::from_secs(10));
+                    }
+                    Ok(Response::terminal_metadata(Ok(TerminalMetadata::default())))
+                }
+                Request::terminal_configure { .. } => Ok(Response::terminal_configure(Ok(()))),
+                _ => Err(ClientError::msg("unexpected request")),
+            }
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            unreachable!()
+        }
+        fn attach(&self, _: &str) -> std::result::Result<TerminalAttachment, ClientError> {
+            let (gate, text, on_drop) = self.attach_gates.lock().unwrap().pop_front().unwrap_or((
+                None,
+                "DEFAULT".into(),
+                None,
+            ));
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.recv_timeout(Duration::from_secs(10));
+            }
+            let q = Arc::new(PushQueue {
+                sink: Mutex::new(None),
+            });
+            self.queues.lock().unwrap().push(Arc::clone(&q));
+            let sub = self.next_sub.fetch_add(1, Ordering::SeqCst);
+            Ok(TerminalAttachment {
+                subscriber_id: sub,
+                snapshot: TerminalSnapshot {
+                    seq: sub * 10,
+                    format: SnapshotFormat::Vt,
+                    unavailable: false,
+                    cols: 40,
+                    rows: 4,
+                    cell_width: 0,
+                    cell_height: 0,
+                    bytes: text.into_bytes(),
+                    title_stack: Vec::new(),
+                    stream: None,
+                    unfinished_len: 0,
+                    preceding_char: None,
+                    activity: None,
+                    controller: Default::default(),
+                },
+                frames: Box::new(PushFrames { queue: q, on_drop }),
+            })
+        }
+    }
+
+    // Subcase A + C: blocked resync RPC does not block UI operations, stale generation is
+    // discarded after `reattach()`, and `drop(mirror)` returns immediately even while a
+    // second resync RPC is still blocked.
+    {
+        let (resync1_entered_tx, resync1_entered_rx) = mpsc::channel();
+        let (resync1_release_tx, resync1_release_rx) = mpsc::channel();
+        let (stale_dropped_tx, stale_dropped_rx) = mpsc::channel();
+        let (resync2_entered_tx, resync2_entered_rx) = mpsc::channel();
+        let (resync2_release_tx, resync2_release_rx) = mpsc::channel();
+        let mut attach_gates = VecDeque::new();
+        attach_gates.push_back((None, "INITIAL".into(), None));
+        attach_gates.push_back((
+            Some((resync1_entered_tx, resync1_release_rx)),
+            "STALE_RESYNC".into(),
+            Some(stale_dropped_tx),
+        ));
+        attach_gates.push_back((None, "FRESH_REATTACH".into(), None));
+        attach_gates.push_back((
+            Some((resync2_entered_tx, resync2_release_rx)),
+            "RESYNC_DURING_DROP".into(),
+            None,
+        ));
+        let transport = Arc::new(GatedMirrorTransport {
+            attach_gates: Mutex::new(attach_gates),
+            metadata_gate: Mutex::new(None),
+            queues: Mutex::new(Vec::new()),
+            next_sub: AtomicU64::new(1),
+        });
+        let mirror = TerminalMirror::attach(
+            DaemonClient::new(transport.clone()),
+            "resync-nonblocking".into(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let _view = mirror.view();
+
+        let sink1 = transport.queues.lock().unwrap()[0]
+            .sink
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        assert!(!sink1(Some(TerminalFrame::Resync)));
+        resync1_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("async resync #1 must enter attach_for_sync off-actor");
+
+        // All UI reads/config writes must complete immediately while resync #1 is blocked.
+        let started = Instant::now();
+        let snap = mirror.viewport_snapshot();
+        assert_eq!(snap.view().visible_lines()[0], "INITIAL");
+        let _ = mirror.mode();
+        let mut alt_palette = palette::RUNNER;
+        alt_palette.foreground = palette::Rgb { r: 1, g: 2, b: 3 };
+        mirror.set_palette(alt_palette);
+        mirror.configure(500, CursorShape::Beam, false);
+        mirror.flush();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "mirror UI operations blocked during in-flight resync: {:?}",
+            started.elapsed()
+        );
+
+        // `reattach()` advances `resync_generation`; releasing stale resync #1 afterwards
+        // must NOT overwrite `"FRESH_REATTACH"` or install its subscription.
+        mirror.reattach().unwrap();
+        assert_eq!(mirror.visible_lines()[0], "FRESH_REATTACH");
+        let sink_reattach = transport.queues.lock().unwrap()[1]
+            .sink
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+
+        resync1_release_tx.send(()).unwrap();
+        // Wait for the stale attachment's frames handle to be dropped by `complete_resync`
+        // (proving `CompleteResync` was actually delivered and discarded by the actor).
+        stale_dropped_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stale CompleteResync attachment must be delivered and discarded");
+        mirror.flush();
+        assert_eq!(
+            mirror.visible_lines()[0],
+            "FRESH_REATTACH",
+            "stale CompleteResync must be ignored after reattach"
+        );
+        assert!(
+            transport.queues.lock().unwrap()[2]
+                .sink
+                .lock()
+                .unwrap()
+                .is_none(),
+            "stale CompleteResync must not install its subscription"
+        );
+
+        // Trigger resync #2 on the active `reattach` subscription, then drop `mirror` while
+        // resync #2 is still blocked on the transport: `drop(mirror)` must return immediately.
+        assert!(!sink_reattach(Some(TerminalFrame::Resync)));
+        resync2_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("async resync #2 must enter attach_for_sync off-actor");
+        drop(_view);
+        let drop_started = Instant::now();
+        drop(mirror);
+        assert!(
+            drop_started.elapsed() < Duration::from_secs(2),
+            "mirror Drop blocked on in-flight resync RPC: {:?}",
+            drop_started.elapsed()
+        );
+        resync2_release_tx.send(()).unwrap();
+    }
+
+    // Subcase B: blocked `terminal_metadata` RPC does not block UI operations, output,
+    // or `drop(mirror)` shutdown.
+    {
+        let transport = Arc::new(GatedMirrorTransport {
+            attach_gates: Mutex::new(VecDeque::from([(None, "META_INIT".into(), None)])),
+            metadata_gate: Mutex::new(None),
+            queues: Mutex::new(Vec::new()),
+            next_sub: AtomicU64::new(1),
+        });
+        let mirror = TerminalMirror::attach(
+            DaemonClient::new(transport.clone()),
+            "metadata-nonblocking".into(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let _view = mirror.view();
+
+        let (meta_entered_tx, meta_entered_rx) = mpsc::channel();
+        let (meta_release_tx, meta_release_rx) = mpsc::channel();
+        *transport.metadata_gate.lock().unwrap() = Some((meta_entered_tx, meta_release_rx));
+
+        let sink = transport.queues.lock().unwrap()[0]
+            .sink
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        assert!(sink(Some(TerminalFrame::Output {
+            seq: 11,
+            bytes: b"\r\nLIVE_OUTPUT".to_vec().into(),
+        })));
+        meta_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("off-actor metadata refresh must enter transport");
+
+        let started = Instant::now();
+        let snap = mirror.viewport_snapshot();
+        assert!(snap
+            .view()
+            .visible_lines()
+            .iter()
+            .any(|l| l.contains("LIVE_OUTPUT")));
+        let _ = mirror.mode();
+        mirror.set_palette(palette::RUNNER);
+        mirror.configure(1000, CursorShape::Underline, true);
+        mirror.flush();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "mirror UI operations blocked during in-flight metadata RPC: {:?}",
+            started.elapsed()
+        );
+
+        drop(_view);
+        let drop_started = Instant::now();
+        drop(mirror);
+        assert!(
+            drop_started.elapsed() < Duration::from_secs(2),
+            "mirror Drop blocked on in-flight metadata RPC: {:?}",
+            drop_started.elapsed()
+        );
+        meta_release_tx.send(()).unwrap();
+    }
+}
+
+#[test]
+fn mirror_configure_and_palette_dedup_issue_zero_commands_and_rpcs_1626() {
+    use runner_core::protocol::terminal::{
+        FrameSink, TerminalAttachment, TerminalSnapshot, TerminalSubscription,
+    };
+    use runner_core::protocol::{ClientError, EventSubscription, Request, Response, Transport};
+
+    struct NoopPushFrames;
+    impl TerminalSubscription for NoopPushFrames {
+        fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
+            Err(ClientError::msg("closed"))
+        }
+        fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+        fn install_sink(&mut self, _sink: FrameSink) -> bool {
+            true
+        }
+    }
+
+    struct CountingTransport {
+        configure_calls: AtomicUsize,
+        configure_tx: Mutex<Option<Sender<()>>>,
+    }
+    impl Transport for CountingTransport {
+        fn call(&self, request: Request) -> std::result::Result<Response, ClientError> {
+            match request {
+                Request::terminal_metadata { .. } => {
+                    Ok(Response::terminal_metadata(Ok(TerminalMetadata::default())))
+                }
+                Request::terminal_configure { .. } => {
+                    self.configure_calls.fetch_add(1, Ordering::SeqCst);
+                    if let Some(tx) = self.configure_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    Ok(Response::terminal_configure(Ok(())))
+                }
+                _ => Err(ClientError::msg("unexpected request")),
+            }
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            unreachable!()
+        }
+        fn attach(&self, _: &str) -> std::result::Result<TerminalAttachment, ClientError> {
+            Ok(TerminalAttachment {
+                subscriber_id: 1,
+                snapshot: TerminalSnapshot {
+                    seq: 1,
+                    format: SnapshotFormat::Vt,
+                    unavailable: false,
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 0,
+                    cell_height: 0,
+                    bytes: Vec::new(),
+                    title_stack: Vec::new(),
+                    stream: None,
+                    unfinished_len: 0,
+                    preceding_char: None,
+                    activity: None,
+                    controller: Default::default(),
+                },
+                frames: Box::new(NoopPushFrames),
+            })
+        }
+    }
+
+    let (cfg_tx, cfg_rx) = mpsc::channel();
+    let transport = Arc::new(CountingTransport {
+        configure_calls: AtomicUsize::new(0),
+        configure_tx: Mutex::new(Some(cfg_tx)),
+    });
+    let mirror = TerminalMirror::attach(
+        DaemonClient::new(transport.clone()),
+        "dedup".into(),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+
+    let mut custom_palette = palette::RUNNER;
+    custom_palette.cursor = palette::Rgb {
+        r: 200,
+        g: 100,
+        b: 50,
+    };
+    mirror.configure(5000, CursorShape::Beam, true);
+    mirror.set_palette(custom_palette);
+    cfg_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("initial configure must issue one daemon RPC");
+    mirror.flush();
+
+    let cmds_before = mirror.test_actor_commands_handled();
+    let rpcs_before = transport.configure_calls.load(Ordering::SeqCst);
+    assert_eq!(rpcs_before, 1);
+
+    for _ in 0..10 {
+        mirror.configure(5000, CursorShape::Beam, true);
+        mirror.set_palette(custom_palette);
+    }
+    mirror.flush();
+
+    assert_eq!(
+        mirror.test_actor_commands_handled(),
+        cmds_before,
+        "unchanged configure/set_palette must issue 0 actor commands"
+    );
+    assert_eq!(
+        transport.configure_calls.load(Ordering::SeqCst),
+        rpcs_before,
+        "unchanged configure must issue 0 daemon RPCs"
+    );
+}
+
+#[test]
+fn reconnect_palette_and_configure_rpcs_do_not_block_ui_and_preserve_order_1626() {
+    use runner_core::protocol::terminal::{
+        FrameSink, TerminalAttachment, TerminalPalette, TerminalSnapshot, TerminalSubscription,
+    };
+    use runner_core::protocol::{ClientError, EventSubscription, Request, Response, Transport};
+
+    struct NoopPushFrames;
+    impl TerminalSubscription for NoopPushFrames {
+        fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
+            Err(ClientError::msg("closed"))
+        }
+        fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+        fn install_sink(&mut self, _sink: FrameSink) -> bool {
+            true
+        }
+    }
+
+    type RpcGate = (Sender<()>, mpsc::Receiver<()>);
+    struct GatedConfigTransport {
+        palette_gate: Mutex<Option<RpcGate>>,
+        configure_gate: Mutex<Option<RpcGate>>,
+        fail_next_configure: AtomicBool,
+        palettes_sent: Mutex<Vec<TerminalPalette>>,
+        configures_sent: Mutex<Vec<(usize, String)>>,
+        configure_done: Mutex<VecDeque<Sender<()>>>,
+        next_sub: AtomicU64,
+    }
+    impl Transport for GatedConfigTransport {
+        fn call(&self, request: Request) -> std::result::Result<Response, ClientError> {
+            match request {
+                Request::terminal_metadata { .. } => {
+                    Ok(Response::terminal_metadata(Ok(TerminalMetadata::default())))
+                }
+                Request::session_live_ids {} => {
+                    Ok(Response::session_live_ids(Ok(vec!["p1".into()])))
+                }
+                Request::terminal_palette { palette } => {
+                    if let Some((entered, release)) = self.palette_gate.lock().unwrap().take() {
+                        let _ = entered.send(());
+                        let _ = release.recv_timeout(Duration::from_secs(10));
+                    }
+                    self.palettes_sent.lock().unwrap().push(palette);
+                    Ok(Response::terminal_palette(Ok(())))
+                }
+                Request::terminal_configure {
+                    scrollback, shape, ..
+                } => {
+                    if let Some((entered, release)) = self.configure_gate.lock().unwrap().take() {
+                        let _ = entered.send(());
+                        let _ = release.recv_timeout(Duration::from_secs(10));
+                    }
+                    self.configures_sent
+                        .lock()
+                        .unwrap()
+                        .push((scrollback, shape));
+                    let failed = self.fail_next_configure.swap(false, Ordering::SeqCst);
+                    if let Some(done) = self.configure_done.lock().unwrap().pop_front() {
+                        let _ = done.send(());
+                    }
+                    if failed {
+                        Err(ClientError::msg("transient configure failure"))
+                    } else {
+                        Ok(Response::terminal_configure(Ok(())))
+                    }
+                }
+                _ => Err(ClientError::msg("unexpected request")),
+            }
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            unreachable!()
+        }
+        fn attach(&self, _: &str) -> std::result::Result<TerminalAttachment, ClientError> {
+            let sub = self.next_sub.fetch_add(1, Ordering::SeqCst);
+            Ok(TerminalAttachment {
+                subscriber_id: sub,
+                snapshot: TerminalSnapshot {
+                    seq: sub,
+                    format: SnapshotFormat::Vt,
+                    unavailable: false,
+                    cols: 40,
+                    rows: 4,
+                    cell_width: 0,
+                    cell_height: 0,
+                    bytes: b"OK".to_vec(),
+                    title_stack: Vec::new(),
+                    stream: None,
+                    unfinished_len: 0,
+                    preceding_char: None,
+                    activity: None,
+                    controller: Default::default(),
+                },
+                frames: Box::new(NoopPushFrames),
+            })
+        }
+    }
+
+    let transport = Arc::new(GatedConfigTransport {
+        palette_gate: Mutex::new(None),
+        configure_gate: Mutex::new(None),
+        fail_next_configure: AtomicBool::new(false),
+        palettes_sent: Mutex::default(),
+        configures_sent: Mutex::default(),
+        configure_done: Mutex::default(),
+        next_sub: AtomicU64::new(1),
+    });
+    let bridge =
+        TerminalBridge::with_session_waker(DaemonClient::new(transport.clone()), Arc::new(|_| {}))
+            .unwrap();
+    let mirror = bridge.attach("p1").unwrap();
+
+    let mut pal_a = palette::RUNNER;
+    pal_a.foreground = palette::Rgb {
+        r: 10,
+        g: 20,
+        b: 30,
+    };
+    let mut pal_b = palette::RUNNER;
+    pal_b.foreground = palette::Rgb {
+        r: 40,
+        g: 50,
+        b: 60,
+    };
+    let mut pal_c = palette::RUNNER;
+    pal_c.foreground = palette::Rgb {
+        r: 70,
+        g: 80,
+        b: 90,
+    };
+
+    // Subcase A: reconnect `terminal_palette` gated must not block UI unchanged OR changed
+    // `set_palette` fast paths, and daemon + mirror must converge to the newest palette.
+    bridge.set_palette(pal_a);
+    bridge.flush_worker();
+
+    let (pal_entered_tx, pal_entered_rx) = mpsc::channel();
+    let (pal_release_tx, pal_release_rx) = mpsc::channel();
+    *transport.palette_gate.lock().unwrap() = Some((pal_entered_tx, pal_release_rx));
+    bridge.handle_event(&ClientEvent {
+        name: "daemon/reconnected".into(),
+        payload: serde_json::json!({"same_daemon": true}),
+    });
+    pal_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reconnect wave must enter terminal_palette");
+
+    let started = Instant::now();
+    bridge.set_palette(pal_a); // unchanged fast path
+    bridge.set_palette(pal_b); // changed path
+    bridge.set_palette(pal_c); // newer changed path
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "bridge.set_palette blocked while reconnect terminal_palette RPC was outstanding: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(mirror.palette().foreground, pal_c.foreground);
+
+    // Out-of-order versioned mirror fanout must never overwrite a newer version with an older one,
+    // and the actor's applied palette must match the mirror cache after a barrier.
+    let current_ver = bridge.palette.lock().unwrap().version;
+    mirror.set_bridge_palette(pal_a, current_ver.saturating_sub(1));
+    assert_eq!(mirror.palette().foreground, pal_c.foreground);
+    let (actor_pal, _, _, _) = mirror.test_actor_applied_state();
+    assert_eq!(
+        actor_pal.foreground, pal_c.foreground,
+        "MirrorActor must have applied pal_c, not older pal_a"
+    );
+
+    // Concurrent palette & configure updates across threads must never leave the actor
+    // diverged from the mirror cache.
+    {
+        let m1 = Arc::clone(&mirror);
+        let m2 = Arc::clone(&mirror);
+        let t1 = thread::spawn(move || {
+            for i in 0..32u8 {
+                let mut p = palette::RUNNER;
+                p.foreground = palette::Rgb { r: i, g: 1, b: 2 };
+                m1.set_palette(p);
+                m1.configure(600 + usize::from(i), CursorShape::Block, i % 2 == 0);
+            }
+        });
+        let t2 = thread::spawn(move || {
+            for i in 0..32u8 {
+                let mut p = palette::RUNNER;
+                p.foreground = palette::Rgb { r: 200, g: i, b: 3 };
+                m2.set_palette(p);
+                m2.configure(800 + usize::from(i), CursorShape::Beam, i % 2 == 1);
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        let (actor_pal, actor_scrollback, actor_shape, actor_blinking) =
+            mirror.test_actor_applied_state();
+        assert_eq!(
+            actor_pal,
+            mirror.palette(),
+            "actor applied palette must match cache after concurrent set_palette"
+        );
+        assert_eq!(
+            Some((actor_scrollback, actor_shape, actor_blinking)),
+            mirror.shared.configure.lock().unwrap().local,
+            "actor applied configure must match cache after concurrent configure"
+        );
+        let cursor = mirror.cursor_style();
+        assert_eq!(cursor.shape, actor_shape);
+        assert_eq!(cursor.blinking, actor_blinking);
+        // Restore pal_c for the reconnect daemon assertion below.
+        bridge.set_palette(pal_c);
+    }
+
+    pal_release_tx.send(()).unwrap();
+    bridge.flush_worker();
+    // Wait until any configure worker spawned by the concurrency sweep goes idle.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while mirror.shared.configure.lock().unwrap().in_flight {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    let last_sent = transport
+        .palettes_sent
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        last_sent.foreground,
+        [pal_c.foreground.r, pal_c.foreground.g, pal_c.foreground.b],
+        "daemon must receive the newest palette last"
+    );
+
+    // Subcase B: reattach `terminal_configure` gated must not block foreground `configure`
+    // (unchanged or changed), and daemon + actor must converge to the newer foreground config.
+    let (cfg1_tx, cfg1_rx) = mpsc::channel();
+    transport.configure_done.lock().unwrap().push_back(cfg1_tx);
+    mirror.configure(500, CursorShape::Block, true);
+    cfg1_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("initial configure RPC must complete");
+
+    let (cfg_entered_tx, cfg_entered_rx) = mpsc::channel();
+    let (cfg_release_tx, cfg_release_rx) = mpsc::channel();
+    let (cfg_reattach_done_tx, cfg_reattach_done_rx) = mpsc::channel();
+    let (cfg_new_done_tx, cfg_new_done_rx) = mpsc::channel();
+    *transport.configure_gate.lock().unwrap() = Some((cfg_entered_tx, cfg_release_rx));
+    {
+        let mut done = transport.configure_done.lock().unwrap();
+        done.push_back(cfg_reattach_done_tx);
+        done.push_back(cfg_new_done_tx);
+    }
+
+    mirror.reattach().unwrap();
+    cfg_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reattach must replay terminal_configure via async publisher");
+
+    let started = Instant::now();
+    mirror.configure(500, CursorShape::Block, true); // unchanged fast path
+    mirror.configure(900, CursorShape::Beam, false); // newer foreground change
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "mirror.configure blocked while reattach terminal_configure was outstanding: {:?}",
+        started.elapsed()
+    );
+
+    cfg_release_tx.send(()).unwrap();
+    cfg_reattach_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reattach configure RPC must finish");
+    cfg_new_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("newer foreground configure RPC must follow reattach replay");
+    assert_eq!(
+        transport.configures_sent.lock().unwrap().last().cloned(),
+        Some((900, "beam".into()))
+    );
+    let (_, actor_scrollback, actor_shape, actor_blinking) = mirror.test_actor_applied_state();
+    assert_eq!(
+        (actor_scrollback, actor_shape, actor_blinking),
+        (900, CursorShape::Beam, false)
+    );
+    assert_eq!(mirror.cursor_style().shape, CursorShape::Beam);
+    assert!(!mirror.cursor_style().blinking);
+
+    // Subcase C: a failed `terminal_configure` RPC must NOT mark settings applied (so a later
+    // identical `configure` retries the daemon RPC with 0 extra actor commands), and must NOT
+    // tight-loop on failure.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while mirror.shared.configure.lock().unwrap().in_flight {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    let (fail_done_tx, fail_done_rx) = mpsc::channel();
+    transport.fail_next_configure.store(true, Ordering::SeqCst);
+    transport
+        .configure_done
+        .lock()
+        .unwrap()
+        .push_back(fail_done_tx);
+    mirror.configure(777, CursorShape::Underline, false);
+    fail_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("failing configure RPC must run once");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while mirror.shared.configure.lock().unwrap().in_flight {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    assert_eq!(
+        mirror.shared.configure.lock().unwrap().daemon_applied,
+        None,
+        "failed RPC must mark daemon_applied unknown"
+    );
+    // Flush the actor before sampling the baseline so the first Configure command
+    // has already been counted on the actor thread.
+    mirror.flush();
+    let cmds_after_fail = mirror.test_actor_commands_handled();
+    let sends_after_fail = transport.configures_sent.lock().unwrap().len();
+
+    // Same-value configure retries the daemon RPC without resending actor work.
+    let (retry_done_tx, retry_done_rx) = mpsc::channel();
+    transport
+        .configure_done
+        .lock()
+        .unwrap()
+        .push_back(retry_done_tx);
+    mirror.configure(777, CursorShape::Underline, false);
+    retry_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("same-value configure must retry after prior RPC failure");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while mirror.shared.configure.lock().unwrap().in_flight {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    mirror.flush();
+    assert_eq!(
+        mirror.test_actor_commands_handled(),
+        cmds_after_fail,
+        "retrying failed daemon configure with identical values must issue 0 actor commands"
+    );
+    assert_eq!(
+        transport.configures_sent.lock().unwrap().len(),
+        sends_after_fail + 1
+    );
+    assert_eq!(
+        mirror.shared.configure.lock().unwrap().daemon_applied,
+        Some((777, "underline"))
+    );
+
+    // Once applied, a further identical configure issues 0 actor commands and 0 RPCs.
+    mirror.configure(777, CursorShape::Underline, false);
+    mirror.flush();
+    assert_eq!(mirror.test_actor_commands_handled(), cmds_after_fail);
+    assert_eq!(
+        transport.configures_sent.lock().unwrap().len(),
+        sends_after_fail + 1
+    );
+
+    // Subcase D: A (777/underline) acknowledged, B (888/beam) recorded by mock daemon but
+    // reply fails (simulating reply timeout after server applied B), then A requested again
+    // must send A to the daemon because B's error cleared `daemon_applied` to unknown.
+    let (b_done_tx, b_done_rx) = mpsc::channel();
+    transport.fail_next_configure.store(true, Ordering::SeqCst);
+    transport
+        .configure_done
+        .lock()
+        .unwrap()
+        .push_back(b_done_tx);
+    mirror.configure(888, CursorShape::Beam, true);
+    b_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("B configure RPC must be sent to mock daemon");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while mirror.shared.configure.lock().unwrap().in_flight {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    assert_eq!(
+        transport.configures_sent.lock().unwrap().last().cloned(),
+        Some((888, "beam".into()))
+    );
+    assert_eq!(
+        mirror.shared.configure.lock().unwrap().daemon_applied,
+        None,
+        "failed B reply must clear prior A daemon_applied"
+    );
+
+    let (restore_a_tx, restore_a_rx) = mpsc::channel();
+    transport
+        .configure_done
+        .lock()
+        .unwrap()
+        .push_back(restore_a_tx);
+    mirror.configure(777, CursorShape::Underline, false);
+    restore_a_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("restoring A after failed B must still send A to daemon");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while mirror.shared.configure.lock().unwrap().in_flight {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    assert_eq!(
+        transport.configures_sent.lock().unwrap().last().cloned(),
+        Some((777, "underline".into())),
+        "final daemon configure call must be A"
+    );
+    assert_eq!(
+        mirror.shared.configure.lock().unwrap().daemon_applied,
+        Some((777, "underline"))
+    );
+    let (_, actor_scrollback, actor_shape, actor_blinking) = mirror.test_actor_applied_state();
+    assert_eq!(
+        (actor_scrollback, actor_shape, actor_blinking),
+        (777, CursorShape::Underline, false)
+    );
+}
+
+#[test]
+fn streamed_snapshot_stages_off_actor_including_stale_and_reattach_1626() {
+    use runner_core::protocol::terminal::{
+        FrameSink, SnapshotStream, SnapshotStreamSink, TerminalAttachment, TerminalSnapshot,
+        TerminalSubscription,
+    };
+    use runner_core::protocol::{ClientError, EventSubscription, Request, Response, Transport};
+
+    fn encode_binary_text(text: &str) -> Vec<u8> {
+        let mut term = new_mirror_terminal(
+            40,
+            4,
+            CellSize::default(),
+            100,
+            false,
+            false,
+            palette::RUNNER,
+            CursorShape::Block,
+            true,
+        )
+        .unwrap();
+        term.vt_write(text.as_bytes());
+        let _ = term.take_effects();
+        term.encode_snapshot().unwrap()
+    }
+
+    type SharedFrameSink = Arc<dyn Fn(Option<TerminalFrame>) -> bool + Send + Sync>;
+    struct PushQueue {
+        sink: Mutex<Option<SharedFrameSink>>,
+    }
+    struct PushFrames {
+        queue: Arc<PushQueue>,
+        on_drop: Option<Sender<()>>,
+    }
+    impl Drop for PushFrames {
+        fn drop(&mut self) {
+            if let Some(tx) = self.on_drop.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+    impl TerminalSubscription for PushFrames {
+        fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
+            Err(ClientError::msg("push-only"))
+        }
+        fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+        fn install_sink(&mut self, sink: FrameSink) -> bool {
+            *self.queue.sink.lock().unwrap() = Some(Arc::from(sink));
+            true
+        }
+    }
+
+    enum AttachPayload {
+        Vt(String),
+        StagedStream {
+            stream: SnapshotStream,
+            header_sent: Sender<()>,
+            on_drop: Option<Sender<()>>,
+        },
+    }
+
+    struct StreamSnapshotTransport {
+        attaches: Mutex<VecDeque<AttachPayload>>,
+        queues: Mutex<Vec<Arc<PushQueue>>>,
+        next_sub: AtomicU64,
+    }
+    impl Transport for StreamSnapshotTransport {
+        fn call(&self, request: Request) -> std::result::Result<Response, ClientError> {
+            match request {
+                Request::terminal_metadata { .. } => {
+                    Ok(Response::terminal_metadata(Ok(TerminalMetadata::default())))
+                }
+                Request::terminal_configure { .. } => Ok(Response::terminal_configure(Ok(()))),
+                _ => Err(ClientError::msg("unexpected request")),
+            }
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            unreachable!()
+        }
+        fn attach(&self, _: &str) -> std::result::Result<TerminalAttachment, ClientError> {
+            let payload = self
+                .attaches
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("test attach payload");
+            let q = Arc::new(PushQueue {
+                sink: Mutex::new(None),
+            });
+            self.queues.lock().unwrap().push(Arc::clone(&q));
+            let sub = self.next_sub.fetch_add(1, Ordering::SeqCst);
+            match payload {
+                AttachPayload::Vt(text) => Ok(TerminalAttachment {
+                    subscriber_id: sub,
+                    snapshot: TerminalSnapshot {
+                        seq: sub * 10,
+                        format: SnapshotFormat::Vt,
+                        unavailable: false,
+                        cols: 40,
+                        rows: 4,
+                        cell_width: 0,
+                        cell_height: 0,
+                        bytes: text.into_bytes(),
+                        title_stack: Vec::new(),
+                        stream: None,
+                        unfinished_len: 0,
+                        preceding_char: None,
+                        activity: None,
+                        controller: Default::default(),
+                    },
+                    frames: Box::new(PushFrames {
+                        queue: q,
+                        on_drop: None,
+                    }),
+                }),
+                AttachPayload::StagedStream {
+                    stream,
+                    header_sent,
+                    on_drop,
+                } => {
+                    let _ = header_sent.send(());
+                    Ok(TerminalAttachment {
+                        subscriber_id: sub,
+                        snapshot: TerminalSnapshot {
+                            seq: sub * 10,
+                            format: SnapshotFormat::GhosttyBinary,
+                            unavailable: false,
+                            cols: 40,
+                            rows: 4,
+                            cell_width: 0,
+                            cell_height: 0,
+                            bytes: Vec::new(),
+                            title_stack: Vec::new(),
+                            stream: Some(stream),
+                            unfinished_len: 0,
+                            preceding_char: None,
+                            activity: None,
+                            controller: Default::default(),
+                        },
+                        frames: Box::new(PushFrames { queue: q, on_drop }),
+                    })
+                }
+            }
+        }
+    }
+
+    fn feed_chunked(sink: &SnapshotStreamSink, blob: &[u8]) {
+        for chunk in blob.chunks(32) {
+            assert!(sink.push(chunk.to_vec()));
+        }
+        sink.finish();
+    }
+
+    fn feed_paced(sink: &SnapshotStreamSink, blob: &[u8], window: usize) {
+        for chunk in blob.chunks(32) {
+            let max_before = window.saturating_sub(chunk.len());
+            assert!(
+                sink.wait_until_staged_at_most(max_before, Duration::from_secs(5)),
+                "background drain must consume staged bytes so delivery stays under window ({} staged)",
+                sink.staged_bytes()
+            );
+            assert!(sink.push(chunk.to_vec()));
+        }
+        sink.finish();
+    }
+
+    // Small `ram_limit = 64` forces spill-file staging even on a small binary snapshot.
+    let stale_blob = encode_binary_text("STALE_STREAM");
+    let reattach_blob = encode_binary_text("REATTACH_STREAM");
+    // Larger valid binary snapshot exceeding a tiny 128 B unread-backlog window.
+    let large_text: String = (0..30)
+        .map(|i| format!("LINE_{i:02}_PACED_STREAM_1626\r\n"))
+        .collect::<String>()
+        + "LARGE_STREAM_TAIL";
+    let large_blob = encode_binary_text(&large_text);
+    assert!(stale_blob.len() > 64);
+    assert!(reattach_blob.len() > 64);
+    assert!(
+        large_blob.len() > 256,
+        "large snapshot ({} B) must exceed 2x the 128 B staging window",
+        large_blob.len()
+    );
+
+    let (stale_sink, stale_stream) = SnapshotStream::staged(64, 1024 * 1024);
+    let (stale_hdr_tx, stale_hdr_rx) = mpsc::channel();
+    let (stale_drop_tx, stale_drop_rx) = mpsc::channel();
+
+    let (reattach_sink, reattach_stream) = SnapshotStream::staged(64, 1024 * 1024);
+    let (reattach_hdr_tx, reattach_hdr_rx) = mpsc::channel();
+
+    // Window = 128 B (`ram_limit = 64`, `max_staged_bytes = 128`), strictly smaller than `large_blob`.
+    let (paced_sink, paced_stream) = SnapshotStream::staged(64, 128);
+    let (paced_hdr_tx, paced_hdr_rx) = mpsc::channel();
+
+    let transport = Arc::new(StreamSnapshotTransport {
+        attaches: Mutex::new(VecDeque::from([
+            AttachPayload::Vt("INITIAL".into()),
+            AttachPayload::StagedStream {
+                stream: stale_stream,
+                header_sent: stale_hdr_tx,
+                on_drop: Some(stale_drop_tx),
+            },
+            AttachPayload::Vt("FRESH_REATTACH".into()),
+            AttachPayload::StagedStream {
+                stream: reattach_stream,
+                header_sent: reattach_hdr_tx,
+                on_drop: None,
+            },
+            AttachPayload::StagedStream {
+                stream: paced_stream,
+                header_sent: paced_hdr_tx,
+                on_drop: None,
+            },
+        ])),
+        queues: Mutex::default(),
+        next_sub: AtomicU64::new(1),
+    });
+
+    let mirror = TerminalMirror::attach(
+        DaemonClient::new(transport.clone()),
+        "streamed-1626".into(),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let _view = mirror.view();
+
+    // Subcase A: async resync returns header with body withheld; MirrorActor must stay
+    // responsive, allow `reattach()` to install FRESH_REATTACH, and discard stale completion.
+    let sink0 = transport.queues.lock().unwrap()[0]
+        .sink
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap();
+    assert!(!sink0(Some(TerminalFrame::Resync)));
+    stale_hdr_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("resync must receive streamed header");
+
+    let started = Instant::now();
+    assert_eq!(
+        mirror.viewport_snapshot().view().visible_lines()[0],
+        "INITIAL"
+    );
+    let _ = mirror.mode();
+    mirror.flush();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "MirrorActor parked while streamed resync body was withheld: {:?}",
+        started.elapsed()
+    );
+
+    mirror.reattach().unwrap();
+    assert_eq!(mirror.visible_lines()[0], "FRESH_REATTACH");
+
+    // Now finish delivering the withheld stale body (spilling past 64 B RAM limit).
+    feed_chunked(&stale_sink, &stale_blob);
+    stale_drop_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("stale streamed resync attachment must be discarded and dropped");
+    mirror.flush();
+    assert_eq!(mirror.visible_lines()[0], "FRESH_REATTACH");
+    assert!(
+        transport.queues.lock().unwrap()[1]
+            .sink
+            .lock()
+            .unwrap()
+            .is_none(),
+        "stale streamed resync must not install its subscription"
+    );
+
+    // Subcase B: explicit `reattach()` with header and withheld body stages off-actor,
+    // keeps MirrorActor responsive while body is withheld, spills > 64 B, and installs cleanly.
+    let mirror_reattach = Arc::clone(&mirror);
+    let t_reattach = thread::spawn(move || mirror_reattach.reattach());
+    reattach_hdr_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reattach must receive streamed header");
+
+    let started = Instant::now();
+    assert_eq!(
+        mirror.viewport_snapshot().view().visible_lines()[0],
+        "FRESH_REATTACH"
+    );
+    let _ = mirror.mode();
+    mirror.flush();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "MirrorActor parked while reattach streamed body was withheld: {:?}",
+        started.elapsed()
+    );
+
+    feed_chunked(&reattach_sink, &reattach_blob);
+    t_reattach.join().unwrap().unwrap();
+    assert_eq!(mirror.visible_lines()[0], "REATTACH_STREAM");
+
+    // Subcase C: a valid streamed snapshot LARGER than `max_staged_bytes` (128 B window)
+    // must succeed when delivery is paced on background consumer progress, while keeping
+    // MirrorActor unblocked until EOF.
+    let mirror_paced = Arc::clone(&mirror);
+    let t_paced = thread::spawn(move || mirror_paced.reattach());
+    paced_hdr_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("paced reattach must receive streamed header");
+
+    let split = large_blob.len() / 2;
+    for chunk in large_blob[..split].chunks(32) {
+        let max_before = 128usize.saturating_sub(chunk.len());
+        assert!(
+            paced_sink.wait_until_staged_at_most(max_before, Duration::from_secs(5)),
+            "background drain must free unread window mid-stream"
+        );
+        assert!(paced_sink.push(chunk.to_vec()));
+    }
+    // Wait until the background drain has consumed the first half while EOF is still withheld;
+    // MirrorActor must remain responsive.
+    assert!(paced_sink.wait_until_staged_at_most(0, Duration::from_secs(5)));
+    let started = Instant::now();
+    assert_eq!(
+        mirror.viewport_snapshot().view().visible_lines()[0],
+        "REATTACH_STREAM"
+    );
+    let _ = mirror.mode();
+    mirror.flush();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "MirrorActor parked mid-way through paced stream: {:?}",
+        started.elapsed()
+    );
+
+    feed_paced(&paced_sink, &large_blob[split..], 128);
+    t_paced.join().unwrap().unwrap();
+    assert!(
+        mirror
+            .visible_lines()
+            .iter()
+            .any(|line| line.contains("LARGE_STREAM_TAIL")),
+        "stream larger than staging window must restore completely: {:?}",
+        mirror.visible_lines()
+    );
+}
+
+#[test]
+fn bridge_lifecycle_drop_runs_off_sessions_lock_and_event_thread_1626() {
+    use runner_core::protocol::terminal::{
+        FrameSink, TerminalAttachment, TerminalSnapshot, TerminalSubscription,
+    };
+    use runner_core::protocol::{ClientError, EventSubscription, Request, Response, Transport};
+
+    struct NoopPushFrames;
+    impl TerminalSubscription for NoopPushFrames {
+        fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
+            Err(ClientError::msg("closed"))
+        }
+        fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+        fn install_sink(&mut self, _sink: FrameSink) -> bool {
+            true
+        }
+    }
+
+    struct SimpleTransport {
+        next_sub: AtomicU64,
+    }
+    impl Transport for SimpleTransport {
+        fn call(&self, request: Request) -> std::result::Result<Response, ClientError> {
+            match request {
+                Request::terminal_metadata { .. } => {
+                    Ok(Response::terminal_metadata(Ok(TerminalMetadata {
+                        title: "alive".into(),
+                        ..Default::default()
+                    })))
+                }
+                _ => Err(ClientError::msg("unexpected request")),
+            }
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            unreachable!()
+        }
+        fn attach(&self, _: &str) -> std::result::Result<TerminalAttachment, ClientError> {
+            let sub = self.next_sub.fetch_add(1, Ordering::SeqCst);
+            Ok(TerminalAttachment {
+                subscriber_id: sub,
+                snapshot: TerminalSnapshot {
+                    seq: sub,
+                    format: SnapshotFormat::Vt,
+                    unavailable: false,
+                    cols: 40,
+                    rows: 4,
+                    cell_width: 0,
+                    cell_height: 0,
+                    bytes: b"OK".to_vec(),
+                    title_stack: Vec::new(),
+                    stream: None,
+                    unfinished_len: 0,
+                    preceding_char: None,
+                    activity: None,
+                    controller: Default::default(),
+                },
+                frames: Box::new(NoopPushFrames),
+            })
+        }
+    }
+
+    struct GatedDropObserver {
+        target_mirror_id: Mutex<Option<u64>>,
+        gate: Mutex<Option<(Sender<()>, mpsc::Receiver<()>)>>,
+        completed: Mutex<Option<Sender<u64>>>,
+    }
+    impl MirrorGraphicsObserver for GatedDropObserver {
+        fn on_graphics_prepare(
+            &self,
+            _: u64,
+            _: &[LiveImageKey],
+            _: &Arc<AtomicUsize>,
+            _: &Arc<AtomicBool>,
+            _: &mut dyn FnMut(u32) -> Option<KittyImagePixels>,
+        ) {
+        }
+        fn on_graphics_commit(
+            &self,
+            _: u64,
+            _: u64,
+            _: Vec<LiveImageKey>,
+            _: Vec<LiveImageKey>,
+            _: bool,
+            _: &Arc<AtomicUsize>,
+            _: &Arc<AtomicBool>,
+        ) {
+        }
+        fn on_sync_ended(&self, _: u64) {}
+        fn on_last_viewer_dropped(&self, _: u64, _: &Arc<AtomicUsize>) {}
+        fn on_mirror_dropped(&self, mirror_id: u64) {
+            let is_target = *self.target_mirror_id.lock().unwrap() == Some(mirror_id);
+            if is_target {
+                let gate = self.gate.lock().unwrap().take();
+                if let Some((entered, release)) = gate {
+                    let _ = entered.send(());
+                    let _ = release.recv_timeout(Duration::from_secs(10));
+                }
+                if let Some(done) = self.completed.lock().unwrap().take() {
+                    let _ = done.send(mirror_id);
+                }
+            }
+        }
+    }
+
+    let transport = Arc::new(SimpleTransport {
+        next_sub: AtomicU64::new(1),
+    });
+    let bridge =
+        TerminalBridge::with_session_waker(DaemonClient::new(transport), Arc::new(|_| {})).unwrap();
+    let observer = Arc::new(GatedDropObserver {
+        target_mirror_id: Mutex::new(None),
+        gate: Mutex::new(None),
+        completed: Mutex::new(None),
+    });
+    bridge.set_graphics_observer(observer.clone());
+
+    let _other = bridge.attach("other").unwrap();
+    let hidden_id = {
+        let hidden = bridge.attach("hidden").unwrap();
+        hidden.mirror_id()
+    }; // Drop caller Arc so `bridge.sessions` owns the LAST Arc<TerminalMirror>.
+
+    // Case 1: `session/exit` removes and retires the last Arc off-lock and off-event-thread.
+    let (drop_entered_tx, drop_entered_rx) = mpsc::channel();
+    let (drop_release_tx, drop_release_rx) = mpsc::channel();
+    let (drop_done_tx, drop_done_rx) = mpsc::channel();
+    *observer.target_mirror_id.lock().unwrap() = Some(hidden_id);
+    *observer.gate.lock().unwrap() = Some((drop_entered_tx, drop_release_rx));
+    *observer.completed.lock().unwrap() = Some(drop_done_tx);
+
+    let started = Instant::now();
+    bridge.handle_event(&ClientEvent {
+        name: "session/exit".into(),
+        payload: serde_json::json!({"session_id": "hidden"}),
+    });
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "handle_event(session/exit) blocked on TerminalMirror::drop: {:?}",
+        started.elapsed()
+    );
+
+    drop_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("last mirror drop must run on background drop pool");
+
+    let lookup_started = Instant::now();
+    assert!(bridge.session("hidden").is_none());
+    assert!(bridge.session("other").is_some());
+    assert_eq!(
+        bridge.titles().get("other").map(String::as_str),
+        Some("alive")
+    );
+    assert!(
+        lookup_started.elapsed() < Duration::from_secs(2),
+        "bridge lookups blocked while retired mirror drop was gated: {:?}",
+        lookup_started.elapsed()
+    );
+
+    drop_release_tx.send(()).unwrap();
+    assert_eq!(
+        drop_done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        hidden_id
+    );
+
+    // Case 2: `session/spawned` replacing a hidden mirror's last Arc also drops off-event-thread.
+    let respawn_old_id = {
+        let m = bridge.attach("respawn-drop").unwrap();
+        m.mirror_id()
+    };
+    let (drop2_entered_tx, drop2_entered_rx) = mpsc::channel();
+    let (drop2_release_tx, drop2_release_rx) = mpsc::channel();
+    let (drop2_done_tx, drop2_done_rx) = mpsc::channel();
+    *observer.target_mirror_id.lock().unwrap() = Some(respawn_old_id);
+    *observer.gate.lock().unwrap() = Some((drop2_entered_tx, drop2_release_rx));
+    *observer.completed.lock().unwrap() = Some(drop2_done_tx);
+
+    let started = Instant::now();
+    bridge.handle_event(&ClientEvent {
+        name: "session/spawned".into(),
+        payload: serde_json::json!({"session_id": "respawn-drop"}),
+    });
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "handle_event(session/spawned) blocked on prior mirror drop: {:?}",
+        started.elapsed()
+    );
+    drop2_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("replaced mirror drop must run on background drop pool");
+    assert!(bridge.session("other").is_some());
+    drop2_release_tx.send(()).unwrap();
+    assert_eq!(
+        drop2_done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        respawn_old_id
+    );
+}
+
+#[test]
+fn metadata_refresh_rejects_stale_yields_pool_and_preserves_hidden_wake_1626() {
+    use runner_core::protocol::terminal::{
+        FrameSink, TerminalAttachment, TerminalSnapshot, TerminalSubscription,
+    };
+    use runner_core::protocol::{ClientError, EventSubscription, Request, Response, Transport};
+
+    struct NoopPushFrames;
+    impl TerminalSubscription for NoopPushFrames {
+        fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
+            Err(ClientError::msg("closed"))
+        }
+        fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+        fn install_sink(&mut self, _sink: FrameSink) -> bool {
+            true
+        }
+    }
+
+    type MetaReply = (
+        Option<(Sender<()>, mpsc::Receiver<()>)>,
+        String,
+        Option<Sender<()>>,
+    );
+    struct MetaTransport {
+        replies: Mutex<HashMap<String, VecDeque<MetaReply>>>,
+        next_sub: AtomicU64,
+    }
+    impl MetaTransport {
+        fn push_reply(
+            &self,
+            id: &str,
+            gate: Option<(Sender<()>, mpsc::Receiver<()>)>,
+            title: &str,
+            done: Option<Sender<()>>,
+        ) {
+            self.replies
+                .lock()
+                .unwrap()
+                .entry(id.to_owned())
+                .or_default()
+                .push_back((gate, title.to_owned(), done));
+        }
+    }
+    impl Transport for MetaTransport {
+        fn call(&self, request: Request) -> std::result::Result<Response, ClientError> {
+            match request {
+                Request::terminal_metadata { session_id } => {
+                    let reply = self
+                        .replies
+                        .lock()
+                        .unwrap()
+                        .get_mut(&session_id)
+                        .and_then(VecDeque::pop_front);
+                    if let Some((gate, title, done)) = reply {
+                        if let Some((entered, release)) = gate {
+                            let _ = entered.send(());
+                            let _ = release.recv_timeout(Duration::from_secs(10));
+                        }
+                        if let Some(done) = done {
+                            let _ = done.send(());
+                        }
+                        Ok(Response::terminal_metadata(Ok(TerminalMetadata {
+                            title,
+                            ..Default::default()
+                        })))
+                    } else {
+                        Ok(Response::terminal_metadata(Ok(TerminalMetadata::default())))
+                    }
+                }
+                _ => Err(ClientError::msg("unexpected request")),
+            }
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            unreachable!()
+        }
+        fn attach(&self, _: &str) -> std::result::Result<TerminalAttachment, ClientError> {
+            let sub = self.next_sub.fetch_add(1, Ordering::SeqCst);
+            Ok(TerminalAttachment {
+                subscriber_id: sub,
+                snapshot: TerminalSnapshot {
+                    seq: sub,
+                    format: SnapshotFormat::Vt,
+                    unavailable: false,
+                    cols: 40,
+                    rows: 4,
+                    cell_width: 0,
+                    cell_height: 0,
+                    bytes: b"OK".to_vec(),
+                    title_stack: Vec::new(),
+                    stream: None,
+                    unfinished_len: 0,
+                    preceding_char: None,
+                    activity: None,
+                    controller: Default::default(),
+                },
+                frames: Box::new(NoopPushFrames),
+            })
+        }
+    }
+
+    // Subcase A: an older in-flight async metadata refresh cannot regress title installed by
+    // `reattach()`.
+    {
+        let transport = Arc::new(MetaTransport {
+            replies: Mutex::default(),
+            next_sub: AtomicU64::new(1),
+        });
+        transport.push_reply("meta-stale", None, "INIT", None);
+        let (stale_entered_tx, stale_entered_rx) = mpsc::channel();
+        let (stale_release_tx, stale_release_rx) = mpsc::channel();
+        let (stale_done_tx, stale_done_rx) = mpsc::channel();
+        transport.push_reply(
+            "meta-stale",
+            Some((stale_entered_tx, stale_release_rx)),
+            "STALE_OLD",
+            Some(stale_done_tx),
+        );
+        transport.push_reply("meta-stale", None, "FRESH_REATTACH", None);
+
+        let mirror = TerminalMirror::attach(
+            DaemonClient::new(transport.clone()),
+            "meta-stale".into(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        assert_eq!(mirror.title(), "INIT");
+
+        mirror.shared.request_metadata_refresh(false);
+        stale_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stale async metadata refresh must enter transport");
+
+        mirror.reattach().unwrap();
+        assert_eq!(mirror.title(), "FRESH_REATTACH");
+
+        stale_release_tx.send(()).unwrap();
+        stale_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stale metadata RPC must finish");
+        // Wait until the worker clears `in_flight` (so apply check has run).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while mirror.shared.metadata_state.lock().unwrap().in_flight {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert_eq!(
+            mirror.title(),
+            "FRESH_REATTACH",
+            "older metadata reply must never regress fresher title installed by reattach"
+        );
+    }
+
+    // Subcase B: a lifecycle wake (`session/updated`, `wake_always = true`) requested during
+    // an in-flight viewer-only refresh for a hidden session (`viewers == 0`) must NOT be lost
+    // even when the first RPC applies the new title and the second RPC sees no change.
+    {
+        let transport = Arc::new(MetaTransport {
+            replies: Mutex::default(),
+            next_sub: AtomicU64::new(1),
+        });
+        transport.push_reply("hidden-wake", None, "OLD", None);
+        let (first_entered_tx, first_entered_rx) = mpsc::channel();
+        let (first_release_tx, first_release_rx) = mpsc::channel();
+        let (second_done_tx, second_done_rx) = mpsc::channel();
+        transport.push_reply(
+            "hidden-wake",
+            Some((first_entered_tx, first_release_rx)),
+            "NEW_TITLE",
+            None,
+        );
+        transport.push_reply("hidden-wake", None, "NEW_TITLE", Some(second_done_tx));
+
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let mirror = TerminalMirror::attach(
+            DaemonClient::new(transport.clone()),
+            "hidden-wake".into(),
+            Arc::new(move || {
+                let _ = wake_tx.send(());
+            }),
+        )
+        .unwrap();
+        assert_eq!(mirror.viewer_count(), 0);
+        assert_eq!(mirror.title(), "OLD");
+
+        mirror.shared.request_metadata_refresh(false);
+        first_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("viewer-only refresh must enter transport");
+
+        // While viewer-only refresh is in flight, `session/updated` requests unconditional wake.
+        mirror.shared.request_metadata_refresh(true);
+        first_release_tx.send(()).unwrap();
+        second_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("coalesced follow-up refresh must run");
+
+        wake_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("hidden-session lifecycle wake must not be lost");
+        assert_eq!(mirror.title(), "NEW_TITLE");
+    }
+
+    // Subcase C: 4 busy mirrors with pending metadata refreshes must yield back to the pool
+    // queue after one RPC so a queued `session/spawned` attach is never starved.
+    {
+        let transport = Arc::new(MetaTransport {
+            replies: Mutex::default(),
+            next_sub: AtomicU64::new(1),
+        });
+        let (wake_tx, wake_rx) = mpsc::channel::<String>();
+        let bridge = TerminalBridge::with_session_waker(
+            DaemonClient::new(transport.clone()),
+            Arc::new(move |id| {
+                let _ = wake_tx.send(id.to_owned());
+            }),
+        )
+        .unwrap();
+
+        let busy_ids = ["busy-1", "busy-2", "busy-3", "busy-4"];
+        let mut wave1_entered = Vec::new();
+        let mut wave1_releases = Vec::new();
+        let mut wave2_releases = Vec::new();
+        for id in busy_ids {
+            bridge.attach(id).unwrap();
+            let (e1_tx, e1_rx) = mpsc::channel();
+            let (r1_tx, r1_rx) = mpsc::channel();
+            let (e2_tx, _e2_rx) = mpsc::channel();
+            let (r2_tx, r2_rx) = mpsc::channel();
+            transport.push_reply(id, Some((e1_tx, r1_rx)), "W1", None);
+            transport.push_reply(id, Some((e2_tx, r2_rx)), "W2", None);
+            wave1_entered.push(e1_rx);
+            wave1_releases.push(r1_tx);
+            wave2_releases.push(r2_tx);
+        }
+
+        // Saturate all 4 `rpc_pool` workers with wave-1 metadata refreshes.
+        for id in busy_ids {
+            bridge.handle_event(&ClientEvent {
+                name: "session/updated".into(),
+                payload: serde_json::json!({"session_id": id}),
+            });
+        }
+        for rx in wave1_entered {
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("all 4 workers must enter wave-1 metadata RPCs");
+        }
+
+        // Queue a second metadata refresh on every busy mirror, then queue `session/spawned`
+        // for a 5th session.
+        for id in busy_ids {
+            bridge.handle_event(&ClientEvent {
+                name: "session/updated".into(),
+                payload: serde_json::json!({"session_id": id}),
+            });
+        }
+        bridge.handle_event(&ClientEvent {
+            name: "session/spawned".into(),
+            payload: serde_json::json!({"session_id": "new-5"}),
+        });
+
+        // Release ONLY wave 1 (wave 2 stays gated!). Workers must yield back to the FIFO queue
+        // so `new-5` attaches before wave 2 completes.
+        for tx in wave1_releases {
+            tx.send(()).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if bridge.session("new-5").is_some() {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "session/spawned for new-5 was starved by busy mirrors' metadata refreshes"
+            );
+            let _ = wake_rx.recv_timeout(remaining.min(Duration::from_millis(50)));
+        }
+
+        for tx in wave2_releases {
+            tx.send(()).unwrap();
+        }
+    }
+}
+
+#[test]
+fn composition_clear_retry_serializes_with_set_composing_without_blocking_actor_1626() {
+    use runner_core::protocol::terminal::{
+        FrameSink, InputEvent, TerminalAttachment, TerminalSnapshot, TerminalSubscription,
+    };
+    use runner_core::protocol::{ClientError, EventSubscription, Request, Response, Transport};
+
+    struct NoopPushFrames;
+    impl TerminalSubscription for NoopPushFrames {
+        fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
+            Err(ClientError::msg("closed"))
+        }
+        fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+        fn install_sink(&mut self, _sink: FrameSink) -> bool {
+            true
+        }
+    }
+
+    struct ComposingTransport {
+        fail_first_clear: AtomicBool,
+        retry_gate: Mutex<Option<(Sender<()>, mpsc::Receiver<()>)>>,
+        observed: Mutex<Vec<bool>>,
+    }
+    impl Transport for ComposingTransport {
+        fn call(&self, request: Request) -> std::result::Result<Response, ClientError> {
+            match request {
+                Request::terminal_metadata { .. } => {
+                    Ok(Response::terminal_metadata(Ok(TerminalMetadata::default())))
+                }
+                Request::terminal_observe_input { input, .. } => {
+                    if let InputEvent::Composing { composing } = input {
+                        if !composing && self.fail_first_clear.swap(false, Ordering::SeqCst) {
+                            return Err(ClientError::msg("transient clear failure"));
+                        }
+                        if !composing {
+                            if let Some((entered, release)) = self.retry_gate.lock().unwrap().take()
+                            {
+                                let _ = entered.send(());
+                                let _ = release.recv_timeout(Duration::from_secs(10));
+                            }
+                        }
+                        self.observed.lock().unwrap().push(composing);
+                    }
+                    Ok(Response::terminal_observe_input(Ok(())))
+                }
+                _ => Err(ClientError::msg("unexpected request")),
+            }
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            unreachable!()
+        }
+        fn attach(&self, _: &str) -> std::result::Result<TerminalAttachment, ClientError> {
+            Ok(TerminalAttachment {
+                subscriber_id: 1,
+                snapshot: TerminalSnapshot {
+                    seq: 1,
+                    format: SnapshotFormat::Vt,
+                    unavailable: false,
+                    cols: 40,
+                    rows: 4,
+                    cell_width: 0,
+                    cell_height: 0,
+                    bytes: b"IME".to_vec(),
+                    title_stack: Vec::new(),
+                    stream: None,
+                    unfinished_len: 0,
+                    preceding_char: None,
+                    activity: None,
+                    controller: TerminalController::Desktop,
+                },
+                frames: Box::new(NoopPushFrames),
+            })
+        }
+    }
+
+    let (retry_entered_tx, retry_entered_rx) = mpsc::channel();
+    let (retry_release_tx, retry_release_rx) = mpsc::channel();
+    let transport = Arc::new(ComposingTransport {
+        fail_first_clear: AtomicBool::new(true),
+        retry_gate: Mutex::new(Some((retry_entered_tx, retry_release_rx))),
+        observed: Mutex::default(),
+    });
+    let mirror = TerminalMirror::attach(
+        DaemonClient::new(transport.clone()),
+        "ime-serialize-1626".into(),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+
+    // First clear fails -> arms background retry.
+    mirror.set_composing(false);
+    // Wake retry immediately via `apply_controller(Desktop)` (no 100 ms sleep needed).
+    mirror.shared.apply_controller(TerminalController::Desktop);
+    retry_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("composition clear retry must enter transport");
+
+    // Start a concurrent `set_composing(true)` while the retry clear RPC is in flight.
+    let (comp_started_tx, comp_started_rx) = mpsc::channel();
+    let (comp_done_tx, comp_done_rx) = mpsc::channel();
+    let mirror_comp = Arc::clone(&mirror);
+    let t_comp = thread::spawn(move || {
+        let _ = comp_started_tx.send(());
+        mirror_comp.set_composing(true);
+        let _ = comp_done_tx.send(());
+    });
+    comp_started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("set_composing(true) thread must start");
+
+    // Actor-side `apply_controller` and UI mirror queries must NOT block behind `composition_rpc`.
+    let started = Instant::now();
+    mirror.shared.apply_controller(TerminalController::Desktop);
+    let _ = mirror.mode();
+    mirror.flush();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "apply_controller / MirrorActor blocked behind composition_rpc: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        comp_done_rx.try_recv().is_err(),
+        "set_composing(true) must stay serialized behind the in-flight retry clear"
+    );
+
+    retry_release_tx.send(()).unwrap();
+    t_comp.join().unwrap();
+    comp_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("set_composing(true) must complete once retry finishes");
+
+    // Wait for retry worker to exit cleanly.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while mirror
+        .shared
+        .composition_clear
+        .0
+        .lock()
+        .unwrap()
+        .retry_running
+    {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+
+    let observed = transport.observed.lock().unwrap().clone();
+    assert_eq!(
+        observed,
+        vec![false, true],
+        "retried clear must complete before set_composing(true) so Composing(true) arrives last"
+    );
+    assert!(
+        !mirror.shared.composition_clear.0.lock().unwrap().pending,
+        "set_composing(true) must leave composition clear non-pending"
     );
 }

@@ -908,7 +908,10 @@ impl MissionWorkspace {
                             .size(ButtonSize::Sm)
                             .on_press(move |window, cx| {
                                 root.update(cx, |this, cx| {
-                                    this.open_mission(mission_id.clone(), window, cx)
+                                    if !this.presentation.is_remote() {
+                                        this.enqueue_mission_window_state(&mission_id, window, cx);
+                                        this.open_mission(mission_id.clone(), window, cx);
+                                    }
                                 });
                             }),
                     ),
