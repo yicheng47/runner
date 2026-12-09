@@ -1,6 +1,6 @@
 # 1437 — Pane split/close animation and tab shortcut reveal timing
 
-Tracking issue: [#1437](https://github.com/yicheng47/runner/issues/1437). Status: design signed off 2026-12-08 (Jason). Design source: `runner/desktop/specs/1437-split-animation.pen` in `yeelinks_design` (`4c60f71`, board `Nky6P`, Option A for split-in and collapsing ghost for close), with PNG export at `runner/desktop/specs/exports/1437-split-animation/Nky6P.png`. The canvas wins on visual detail; this spec wins on behavior.
+Tracking issue: [#1437](https://github.com/yicheng47/runner/issues/1437). Status: design signed off 2026-12-09 (Jason). Design source: `runner/desktop/specs/1437-split-animation.pen` in `yeelinks_design` (`67b462a`, board `wiuJf`, **Option 1 · Center Bloom** `muQNe` for split-in and reverse Center Bloom close), with PNG export at `runner/desktop/specs/exports/1437-split-animation/wiuJf.png`. The canvas wins on visual detail; this spec wins on behavior.
 
 ## Motivation
 
@@ -48,31 +48,29 @@ Two everyday UI rough edges make workspace chrome feel either twitchy or abrupt 
 
 ### Motion and timing
 
-- **Duration and easing:** `PANE_SPLIT_TRANSITION_MS = 200` with `gpui::ease_in_out`, matching `SIDEBAR_TRANSITION_MS` (`200 ms`) and `CHAT_PANEL_TRANSITION_MS` (`200 ms`).
-- **Gutter interpolation:** The gap between the splitting or collapsing panes eases between `0` and `ISLAND_GAP` (`6 px * zoom`) in lockstep with eased progress `p`, avoiding a 6 px jump on frame 1 or the settle frame.
-- **Split-in (Option A — grow card frame in place + fade):**
-  - The newly created `PaneSplit` node renders with animated flex shares `[100. - target_b * p, target_b * p]` (for a standard 50/50 split: `[100%, 0%] → [50%, 50%]`) and gutter `ISLAND_GAP * p`.
-  - The existing source pane shrinks smoothly alongside it.
-  - The incoming pane card's rounded frame (`12 px` radius, border, background) grows smoothly in place from the split edge with all four rounded corners visible and opacity easing `0 → 1`. Its interior content (header + launcher/body) lays out at the incoming pane's final target width (`Row` split) or height (`Column` split), computed from the source pane's pre-split `front_page_pane_bounds` (`(source_extent - ISLAND_GAP * zoom) * (target_b / 100.)`), clipped inside `.overflow_hidden()` so header controls and launcher text never wrap or squish while narrow.
-- **Close (immediate model commit + render-only collapsing ghost):**
-  - The authoritative `PaneLayout` collapses immediately (preserving existing persistence, daemon close/archive flow, `prune_pane_state`, and `#1283` focus transfer).
-  - Immediately before `close_pane` / `reload_tabs` / optimistic remote layout removes leaf `P`, a pure helper inspects the pre-close `PaneNode` tree to locate `P`'s parent `PaneSplit` (`orientation`, `sizes`, whether `P` was `First` or `Second`, and the surviving sibling node's ID `anchor_node_id`, whether leaf ID or nested split ID) and captures `ClosingPaneGhost { icon: ChatIcon, label: String, body_bg: Hsla, target_size: Option<Size<Pixels>> }`.
-  - While `PaneTransition::Close` is active on that `tab_id`, `render_card_pane_node` recognizes `anchor_node_id` and wraps the surviving subtree + a non-interactive ghost card in a temporary synthetic split container of `orientation`:
-    - `closing_share = initial_closing_size * (1. - p)`
-    - `surviving_share = 100. - closing_share`
-    - Gutter eases `ISLAND_GAP * (1. - p)`
-    - Ghost card renders the matching `12 px` rounded border, static `40 px` header bar (icon + truncated title, no interactive controls), and `body_bg`, clipped inside `.overflow_hidden()`, fading opacity `1. - p → 0`.
-  - The ghost has no `TerminalElement`, no `FocusHandle`, no `CachedRegion`, and no mouse/key listeners: it works identically across empty, shell, archived-chat, and remote panes, never flashes `"Loading…"` or `"Attaching terminal…"`, and never steals focus or input.
+- **Duration and easing:** `PANE_SPLIT_TRANSITION_MS = 200` with cubic ease-out (`1.0 - (1.0 - t).powi(3)`).
+- **Split-in (Option 1 · Center Bloom):**
+  - The newly created `PaneSplit` node allocates its final `split.sizes` (e.g. `50/50`) and full `ISLAND_GAP` immediately at `t = 0` so the incoming pane's midpoint never slides.
+  - The existing source pane stays stationary at its final share (still with `allow_resize = false` during the `200 ms` transition so `0` intermediate PTY resizes occur and `1` clean resize fires on settle).
+  - The incoming pane card is centered inside its slot (`flex items_center justify_center`) and blooms symmetrically on both axes from `84% → 100%` (`scale = 0.84 + 0.16 * p`, `w(relative(scale)).h(relative(scale))`, `opacity(p)`).
+  - The incoming pane's interior (header + launcher/body) lays out centered inside `.overflow_hidden()` at the pre-split estimated settled 2-axis `Size<Pixels>` (via `split_settled_sizes`) so header and launcher controls never wrap or squish while blooming. Standard `.rounded(rems(12. / 16.)).overflow_hidden()` axis-aligned clipping in GPUI `0.3.14` is accepted during the `200 ms` fade.
+- **Close (Reverse Center Bloom mirror):**
+  - The authoritative `PaneLayout`, teardown, and `#1283` survivor focus transfer commit immediately at `t = 0` (preserving existing persistence, daemon close/archive flow, and `prune_pane_state`).
+  - Immediately before `close_pane` / `reload_tabs` / optimistic remote layout removes leaf `P`, a pure helper inspects the pre-close `PaneNode` tree to locate `P`'s parent `PaneSplit` (`orientation`, `sizes`, whether `P` was `First` or `Second`, and the surviving sibling node's ID `anchor_node_id`, whether leaf ID or nested split ID) and captures `ClosingPaneGhost { icon: ChatIcon, live: bool, label: String, body_bg: Hsla, target_size: Option<Size<Pixels>> }`.
+  - While `PaneTransition::Close` is active on that `tab_id`, `render_card_pane_node` recognizes `anchor_node_id` and wraps it in a two-layer container:
+    - **Layer 0 (base):** Surviving subtree `S` eases smoothly from its pre-close share (`100 - initial_closing_size`) to `100%` (`closing_share = initial_closing_size * (1. - p)`, `surviving_share = 100. - closing_share`), with gutter `ISLAND_GAP * (1. - p) → 0`, preserving custom split ratios (`30/70`) and nested branch isolation.
+    - **Layer 1 (`.absolute().inset_0()`, strictly non-interactive):** No `.id()`, no `.occlude()`, and no mouse/key listeners so clicks and focus pass straight through to `S`. Mirrors the pre-close split orientation with fixed `initial_closing_size` + `ISLAND_GAP` so the closing pane's slot stays at its fixed midpoint while `ClosingPaneGhost` shrinks symmetrically `100% → 86%` (`scale = 1.0 - 0.14 * p`) centered in its slot (with its 2-axis `target_size` interior centered inside `.overflow_hidden()`) and fades `1. - p → 0`.
+  - The ghost has no `TerminalElement`, no `FocusHandle`, no `CachedRegion`, and no mouse/key listeners: it works identically across empty, shell, archived-chat, and remote panes, never flashes `"Loading…"` or `"Attaching terminal…"`, and never steals focus or pointer events.
 
 ### Terminal grid and PTY resize strategy
 
 - While a `PaneTransition` is active on the active tab, pass `allow_resize = false` into `render_pane` (`crates/runner-app/src/surfaces/panes/pane.rs`) and `render_remote_terminal_content` (`crates/runner-app/src/surfaces/remote_client/workspace/render.rs`), forcing `TerminalSurface.resize_owner = false`.
 - With `resize_owner == false`, `TerminalElement::prepaint` returns `SizePushVerdict::SuppressedNonOwner` (`crates/runner-app/src/terminal/resize.rs`) and paints the existing immutable `ViewportSnapshot` with **zero** `SIGWINCH` resizes sent during the animation:
-  - On **split**, the shrinking pane's existing grid clips cleanly at its right/bottom `.overflow_hidden()` edge.
-  - On **terminal-tab split**, `spawn_terminal_in_pane` already spawns at the estimated final half-pane grid size with its `Starting` overlay; suppressing `resize_owner` also prevents narrow intermediate frames from pushing tiny bogus resizes.
-  - On **close**, the expanding surviving pane fills its newly revealed area with `terminal_background`.
+  - On **split**, the existing pane sits stationary at its final share with `resize_owner == false`; its existing grid clips cleanly at its right/bottom `.overflow_hidden()` edge until settle.
+  - On **terminal-tab split**, `spawn_terminal_in_pane` already spawns at the estimated final half-pane grid size with its `Starting` overlay; suppressing `resize_owner` prevents intermediate frames from pushing premature resizes.
+  - On **close**, the expanding surviving pane in Layer 0 fills its newly revealed area with `terminal_background`.
 - On the **settle frame** (`p == 1.0`, transition cleared), `allow_resize` returns to `true`. `TerminalViewport` (`crates/runner-app/src/terminal/viewport.rs:126`) sees `old.resize_owner != new.resize_owner`, invalidates its cached view, and pushes **exactly one** clean `resize` at the settled bounds.
-- Pause updating `front_page_pane_bounds` while `allow_resize == false` so the Split menu's minimum-size gate does not churn on transient frames, then measure final bounds on settle.
+- Pause updating `front_page_pane_bounds` while `allow_resize == false` so the Split menu's minimum-size gate does not churn on transient frames (using projected settled bounds for rapid back-to-back splits/closes), then measure final bounds on settle.
 
 ### Focus and input contract (#1283)
 
@@ -96,19 +94,19 @@ Any active `PaneTransition` snaps/clears immediately when:
 
 Special cases:
 
-- **Splitting a maximized pane:** `split_pane` clears maximize first; the newly created split node animates `[100%, 0%] → [50%, 50%]` inside its restored subtree.
+- **Splitting a maximized pane:** `split_pane` clears maximize first; the newly created split allocates its restored shares immediately and blooms the incoming pane `84% → 100%` inside its restored subtree.
 - **Closing a maximized pane:** Because the split was hidden behind maximize, closing the maximized pane snaps directly to the un-maximized surviving layout with no phantom collapse.
-- **Right sidebar auto-sheet:** If splitting right crosses `SPLIT_COL_MIN_WIDTH` (`340 px`) while the right sidebar is open and docked, `layout` already updates `split_columns` immediately so `SidePanelState::step_animation` eases the right sidebar to its overlay sheet over the same `200 ms` `ease_in_out` in sync.
+- **Right sidebar auto-sheet and unmeasured panes:** If splitting right crosses `SPLIT_COL_MIN_WIDTH` (`340 px`) while the right sidebar is open and docked, `SidePanelState::step_animation` handles the `docked ↔ sheet` transition independently without secondary geometry tracking; unmeasured panes fall back cleanly to fluid interior sizing.
 - **Frame stepping and deterministic testing:** Step the transition clock via `cx.background_executor().now()` (consistent with `TerminalInteraction` cursor blink) and schedule next frames via `window.on_next_frame` + `window.request_animation_frame()` (matching `render_active_tab`'s `side_panel.step_animation`). Expose a `#[cfg(test)]` `finish_pane_transition()` helper and test with virtual clock / `cx.set_reduce_motion(true)` so existing instant-layout tests remain deterministic and new animation tests inspect `t = 0`, mid-animation, and settled frames without sleeps.
 
 ### Affected files (Part 2)
 
-- `crates/runner-app/src/surfaces/panes/state.rs` (plus an adjacent `transition.rs` helper module if clean) — `PaneTransition`, `ClosingPaneGhost`, pure tree parent-lookup/progress/share/gutter math, reduced-motion gate.
-- `crates/runner-app/src/surfaces/panes/mod.rs` — `PANE_SPLIT_TRANSITION_MS = 200`.
+- `crates/runner-app/src/surfaces/panes/transition.rs` & `state.rs` — `PANE_SPLIT_TRANSITION_MS = 200`, cubic ease-out (`ease_out_cubic`), `split_bloom_scale` (`0.84 → 1.00`), `close_ghost_scale` (`1.00 → 0.86`), `PaneTransition`, `ClosingPaneGhost`, pure tree parent-lookup/bounds-projection/share/gutter math, reduced-motion gate.
 - `crates/runner-app/src/surfaces/panes/tab.rs` — step `PaneTransition`, schedule animation frames, pass transition + `allow_resize` into `render_pane_node`.
-- `crates/runner-app/src/surfaces/panes/tree.rs` — animate matching `split.id` shares/gutter/opacity with fixed-target interior clipping on incoming pane, and wrap matching `anchor_node_id` with `ClosingPaneGhost` on close.
-- `crates/runner-app/src/surfaces/panes/pane.rs` & `crates/runner-app/src/surfaces/remote_client/workspace/render.rs` — gate `resize_owner` and `front_page_pane_bounds` updates on `allow_resize`.
-- `crates/runner-app/src/surfaces/chat/layout.rs`, `close.rs`, `crates/runner-app/src/surfaces/sidebar/archive.rs`, `crates/runner-app/src/surfaces/remote_client/actions.rs` — trigger split/close transitions and snap on `move_pane`, `resize_split`, `toggle_maximize_pane`, and tab/remote switches.
+- `crates/runner-app/src/surfaces/panes/tree.rs` — Center Bloom split wrapper (`flex items_center justify_center`, `w(relative(scale)).h(relative(scale))`, `opacity(p)`) at immediate final `split.sizes` + `ISLAND_GAP`, and two-layer Reverse Center Bloom close container (Layer 0 expanding survivor + Layer 1 non-interactive fixed-slot shrinking `ClosingPaneGhost`).
+- `crates/runner-app/src/surfaces/panes/pane.rs` & `crates/runner-app/src/surfaces/remote_client/workspace/render.rs` — center the incoming pane's settled 2-axis interior inside `.overflow_hidden()`, and gate `resize_owner` and `front_page_pane_bounds` updates on `allow_resize`.
+- `crates/runner-app/src/platform_ui/{mod,macos,windows,linux}.rs` — OS Reduce Motion integration alongside `App::reduce_motion()`.
+- `crates/runner-app/src/surfaces/chat/layout.rs`, `close.rs`, `crates/runner-app/src/surfaces/sidebar/archive.rs`, `crates/runner-app/src/surfaces/remote_client/bridge.rs` — trigger split/close transitions and snap on `move_pane`, `resize_split`, `toggle_maximize_pane`, and tab/remote switches.
 
 ## Non-goals
 
@@ -123,18 +121,19 @@ No user-guide text changes are required: `docs/guide/reference/keyboard-shortcut
 ### Automated (`cargo test -p runner-app`)
 
 1. **Shortcut reveal timing and modifier latch:** unit tests covering `SHORTCUT_PILL_REVEAL_DELAY` (`499 ms` hidden, `500 ms` shown), `Idle → Pending → Shown`, `Idle → Suppressed` (`⇧` then `⌘`), `Pending/Shown → Suppressed` on second modifier / key down / mouse down, latch persistence when releasing `⇧` before `⌘` or receiving repeated `ModifiersChanged`, and reset to `Idle` on primary modifier release and window blur.
-2. **Pane transition math and tree anchoring:** unit tests covering split `[100, 0] → [50, 50]`, close from custom ratios (`[30, 70] → [0, 100]` and `[70, 30] → [100, 0]`) for `Row` and `Column`, gutter `0 ↔ ISLAND_GAP`, nested split isolation (`Split(A, Split(B, C))` closing `C` or `A`), `reduce_motion` skip, and cancellation on drag/move/maximize/tab-switch.
+2. **Pane transition math and tree anchoring:** unit tests covering cubic ease-out (`0 → 0.875 → 1`), Center Bloom scale (`0.84 → 1.00`), Reverse Center Bloom ghost scale (`1.00 → 0.86`), 2-axis `split_settled_sizes` target sizing across `Row`/`Column`/zoom, close Layer 0 expansion from custom ratios (`[30, 70] → [0, 100]` and `[70, 30] → [100, 0]`) + gutter `ISLAND_GAP → 0`, nested split isolation (`Split(A, Split(B, C))` closing `C` or `A`), `reduce_motion` skip, and cancellation on drag/move/maximize/tab-switch.
 3. **Visual / integration tests:**
-   - Splitting and closing a terminal pane sends **0** resize pushes while the transition is active and **1** clean resize push at final settled bounds once the transition completes.
-   - Immediate typing after split lands in the incoming pane's launcher search; immediate typing after close lands in the surviving pane (`#1283` invariant) while the ghost collapses.
-   - Rapid back-to-back splits and closes snap the prior transition and settle at the authoritative `PaneLayout` with no leaked ghosts or corrupted split ratios.
-   - `cx.set_reduce_motion(true)` settles on frame 1 with zero animation frames requested.
+   - Center Bloom split allocates final split shares + full `ISLAND_GAP` immediately at `t = 0` (existing pane stationary), blooms the incoming card symmetrically `84% → 100%` around a fixed midpoint with centered settled-size interior, and sends **0** PTY resize pushes while active and **1** clean resize push at settled bounds on settle.
+   - Reverse Center Bloom close eases Layer 0 survivor from custom pre-close share to `100%` while Layer 1 `ClosingPaneGhost` shrinks symmetrically `100% → 86%` around its fixed pre-close midpoint, passes pointer clicks straight through Layer 1 to the expanding Layer 0 survivor, and sends **0** intermediate + **1** settle PTY resize push.
+   - Immediate typing after split lands in the incoming pane's launcher search; immediate typing after close lands in the surviving pane (`#1283` invariant) while the ghost shrinks.
+   - Rapid back-to-back splits and closes snap the prior transition and settle at the authoritative `PaneLayout` with projected 2-axis bounds and no leaked ghosts or corrupted split ratios.
+   - `cx.set_reduce_motion(true)` and native OS Reduce Motion settle on frame 1 with zero animation frames requested.
 
 ### Visual check (owner before merge)
 
-No automated QA agent slot runs for this PR (per Jason, 2026-12-08); the PR keeps `needs-live-test` for Jason's visual check before merge:
+No automated QA agent slot runs for this PR (per Jason, 2026-12-09); the PR keeps `needs-live-test` for Jason's visual check before merge:
 
 1. **Tab shortcut pills (`WS-SIDEBAR-06`):** Routine shortcuts (`⌘C`, `⌘V`, `⌘K`, `⇧⌘P` releasing `⇧` before `⌘`, `⌘-click` on a file link) do not flash sidebar pills; holding bare `⌘` for `~500 ms` reveals `⌘1`–`⌘9` cleanly and hides on keypress or release.
-2. **Split right (`⌘D`) and split down (`⇧⌘D`):** Smooth `200 ms` Option A growth on both an active chat pane and a terminal tab, with no mid-animation terminal reflow storm and one clean reflow on settle.
-3. **Close pane (`×` and `⌘W`):** Empty pane, live shell pane, and archived chat pane (including custom dragged ratio and 3-pane nested split): only the affected branch animates, untouched sibling stays stationary, and immediate typing lands in the surviving pane (`WS-PANE-08`).
+2. **Split right (`⌘D`) and split down (`⇧⌘D`):** Smooth `200 ms` cubic ease-out Center Bloom (`84% → 100%` centered bloom at immediate final split shares, no sliding midpoint) on both an active chat pane and a terminal tab, with no mid-animation terminal reflow storm and one clean reflow on settle.
+3. **Close pane (`×` and `⌘W`):** Reverse Center Bloom close on an empty pane, live shell pane, and archived chat pane (including custom dragged ratio and 3-pane nested split): Layer 0 survivor expands smoothly, Layer 1 ghost shrinks `100% → 86%` centered in its fixed slot while passing clicks through, untouched sibling stays stationary, and immediate typing lands in the surviving pane (`WS-PANE-08`).
 4. **Reduced motion & edge interactions:** macOS Reduce Motion snaps instantaneously; divider drag and tab switch mid-animation cancel cleanly.

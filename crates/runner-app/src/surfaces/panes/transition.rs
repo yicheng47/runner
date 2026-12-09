@@ -8,6 +8,36 @@ use super::{restored_pane_size, PaneKey};
 use crate::chat_icon::ChatIcon;
 
 pub(crate) const PANE_SPLIT_TRANSITION_MS: u64 = 200;
+pub(crate) const SPLIT_BLOOM_START_SCALE: f32 = 0.84;
+pub(crate) const CLOSE_BLOOM_END_SCALE: f32 = 0.86;
+
+/// Cubic ease-out (`1 - (1 - t)^3`) for pane split/close bloom transitions.
+pub(crate) fn ease_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    1. - (1. - t).powi(3)
+}
+
+/// Symmetrical 2-axis scale (`0.84 → 1.00`) for an incoming split pane card.
+pub(crate) fn split_bloom_scale(progress: f32) -> f32 {
+    let p = progress.clamp(0., 1.);
+    SPLIT_BLOOM_START_SCALE + (1. - SPLIT_BLOOM_START_SCALE) * p
+}
+
+/// Opacity (`0.00 → 1.00`) for an incoming split pane card.
+pub(crate) fn split_bloom_opacity(progress: f32) -> f32 {
+    progress.clamp(0., 1.)
+}
+
+/// Symmetrical 2-axis scale (`1.00 → 0.86`) for a closing pane ghost card.
+pub(crate) fn close_ghost_scale(progress: f32) -> f32 {
+    let p = progress.clamp(0., 1.);
+    1. - (1. - CLOSE_BLOOM_END_SCALE) * p
+}
+
+/// Opacity (`1.00 → 0.00`) for a closing pane ghost card.
+pub(crate) fn close_ghost_opacity(progress: f32) -> f32 {
+    (1. - progress).clamp(0., 1.)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SplitChildSide {
@@ -403,28 +433,12 @@ fn normalized_share(raw: f32, total: f32) -> f32 {
     }
 }
 
-fn normalized_second_share(sizes: [f32; 2]) -> f32 {
-    normalized_share(sizes[1], sizes[0] + sizes[1])
-}
-
 pub(crate) fn close_initial_share(sizes: [f32; 2], side: SplitChildSide) -> f32 {
     let raw = match side {
         SplitChildSide::First => sizes[0],
         SplitChildSide::Second => sizes[1],
     };
     normalized_share(raw, sizes[0] + sizes[1])
-}
-
-pub(crate) fn split_animated_shares(target_sizes: [f32; 2], progress: f32) -> [f32; 2] {
-    let p = progress.clamp(0., 1.);
-    let target_b = normalized_second_share(target_sizes);
-    let b = target_b * p;
-    [100. - b, b]
-}
-
-/// Unzoomed gutter width/height for `resize_strip` (which applies `zoom`).
-pub(crate) fn split_animated_gutter(progress: f32) -> f32 {
-    runner_app::ui::work_card::ISLAND_GAP * progress.clamp(0., 1.)
 }
 
 /// Returns `(surviving_share, closing_share)` summing to `100.`.
@@ -434,30 +448,9 @@ pub(crate) fn close_animated_shares(initial_closing_size: f32, progress: f32) ->
     (100. - closing, closing)
 }
 
-/// Zoomed gutter width/height in logical pixels for the synthetic close container.
+/// Zoomed gutter width/height in logical pixels for the Layer 0 close container.
 pub(crate) fn close_animated_gutter(progress: f32, zoom: f32) -> f32 {
     runner_app::ui::work_card::ISLAND_GAP * (1. - progress.clamp(0., 1.)) * zoom
-}
-
-/// Computes the settled inner content extent of the incoming pane along the
-/// split axis from the pre-split source pane's measured inner bounds (excluding
-/// the island's 1 px border on each edge, matching `restored_pane_size`).
-pub(crate) fn incoming_target_extent(
-    source_bounds: Option<Size<Pixels>>,
-    orientation: SplitOrientation,
-    target_sizes: [f32; 2],
-    zoom: f32,
-) -> Option<Pixels> {
-    let bounds = source_bounds?;
-    let source_extent = match orientation {
-        SplitOrientation::Row => f32::from(bounds.width),
-        SplitOrientation::Column => f32::from(bounds.height),
-    };
-    let border = 2.;
-    let gap = runner_app::ui::work_card::ISLAND_GAP * zoom;
-    let share = normalized_second_share(target_sizes) / 100.;
-    let outer = (source_extent + border - gap).max(0.) * share;
-    Some(px((outer - border).max(0.)))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -476,7 +469,7 @@ pub(crate) enum PaneTransitionKind {
         incoming_pane_id: String,
         orientation: SplitOrientation,
         target_sizes: [f32; 2],
-        incoming_target_extent: Option<Pixels>,
+        incoming_target_size: Option<Size<Pixels>>,
     },
     Close {
         anchor_node_id: AnchorNodeId,
@@ -558,7 +551,7 @@ impl PaneTransition {
         }
         let delta = (elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0., 1.);
         Some(ActivePaneTransition {
-            progress: gpui::ease_in_out(delta),
+            progress: ease_out_cubic(delta),
             kind: self.kind.clone(),
         })
     }
@@ -571,14 +564,19 @@ pub(crate) fn split_transition_from_layout(
     zoom: f32,
 ) -> Option<PaneTransitionKind> {
     let parent = find_leaf_parent(&layout.root, incoming_pane_id)?;
-    let incoming_target_extent =
-        incoming_target_extent(source_bounds, parent.orientation, parent.sizes, zoom);
+    let incoming_target_size = source_bounds.map(|bounds| {
+        let (size_a, size_b) = split_settled_sizes(bounds, parent.orientation, parent.sizes, zoom);
+        match parent.side {
+            SplitChildSide::First => size_a,
+            SplitChildSide::Second => size_b,
+        }
+    });
     Some(PaneTransitionKind::Split {
         split_id: parent.split_id,
         incoming_pane_id: incoming_pane_id.to_owned(),
         orientation: parent.orientation,
         target_sizes: parent.sizes,
-        incoming_target_extent,
+        incoming_target_size,
     })
 }
 
@@ -617,13 +615,26 @@ mod tests {
     }
 
     #[test]
-    fn split_shares_and_gutter_ease_from_zero_to_target() {
-        assert_eq!(split_animated_shares([50., 50.], 0.), [100., 0.]);
-        assert_eq!(split_animated_shares([50., 50.], 0.5), [75., 25.]);
-        assert_eq!(split_animated_shares([50., 50.], 1.), [50., 50.]);
-        assert_eq!(split_animated_gutter(0.), 0.);
-        assert_eq!(split_animated_gutter(0.5), ISLAND_GAP * 0.5);
-        assert_eq!(split_animated_gutter(1.), ISLAND_GAP);
+    fn ease_out_cubic_and_bloom_scales_cover_endpoints_and_midpoint() {
+        assert_eq!(ease_out_cubic(-0.5), 0.);
+        assert_eq!(ease_out_cubic(0.), 0.);
+        assert!((ease_out_cubic(0.5) - 0.875).abs() < 1e-6);
+        assert_eq!(ease_out_cubic(1.), 1.);
+        assert_eq!(ease_out_cubic(1.5), 1.);
+
+        assert!((split_bloom_scale(0.) - 0.84).abs() < 1e-6);
+        assert!((split_bloom_scale(0.5) - 0.92).abs() < 1e-6);
+        assert!((split_bloom_scale(1.) - 1.0).abs() < 1e-6);
+        assert_eq!(split_bloom_opacity(0.), 0.);
+        assert_eq!(split_bloom_opacity(0.5), 0.5);
+        assert_eq!(split_bloom_opacity(1.), 1.);
+
+        assert!((close_ghost_scale(0.) - 1.0).abs() < 1e-6);
+        assert!((close_ghost_scale(0.5) - 0.93).abs() < 1e-6);
+        assert!((close_ghost_scale(1.) - 0.86).abs() < 1e-6);
+        assert_eq!(close_ghost_opacity(0.), 1.);
+        assert_eq!(close_ghost_opacity(0.5), 0.5);
+        assert_eq!(close_ghost_opacity(1.), 0.);
     }
 
     #[test]
@@ -645,20 +656,44 @@ mod tests {
     }
 
     #[test]
-    fn incoming_target_extent_matches_settled_inner_extent_across_orientations_and_zoom() {
+    fn split_transition_computes_two_axis_settled_size_across_orientations_and_zoom() {
         let bounds = size(px(958.), px(698.));
-        assert_eq!(
-            incoming_target_extent(Some(bounds), SplitOrientation::Row, [50., 50.], 1.),
-            Some(px((960. - ISLAND_GAP) / 2. - 2.))
-        );
-        assert_eq!(
-            incoming_target_extent(Some(bounds), SplitOrientation::Column, [50., 50.], 1.5),
-            Some(px((700. - ISLAND_GAP * 1.5) / 2. - 2.))
-        );
-        assert_eq!(
-            incoming_target_extent(None, SplitOrientation::Row, [50., 50.], 1.),
-            None
-        );
+
+        let mut row_layout = PaneLayout::single(Some("a"), &[]);
+        row_layout.id = "tab-1".into();
+        let row_incoming = row_layout.split("p1", SplitOrientation::Row).unwrap();
+        let row_kind =
+            split_transition_from_layout(&row_layout, &row_incoming, Some(bounds), 1.).unwrap();
+        assert!(matches!(
+            row_kind,
+            PaneTransitionKind::Split {
+                incoming_target_size: Some(target),
+                ..
+            } if target == size(px((960. - ISLAND_GAP) / 2. - 2.), px(698.))
+        ));
+
+        let mut col_layout = PaneLayout::single(Some("a"), &[]);
+        col_layout.id = "tab-1".into();
+        let col_incoming = col_layout.split("p1", SplitOrientation::Column).unwrap();
+        let col_kind =
+            split_transition_from_layout(&col_layout, &col_incoming, Some(bounds), 1.5).unwrap();
+        assert!(matches!(
+            col_kind,
+            PaneTransitionKind::Split {
+                incoming_target_size: Some(target),
+                ..
+            } if target == size(px(958.), px((700. - ISLAND_GAP * 1.5) / 2. - 2.))
+        ));
+
+        let unmeasured =
+            split_transition_from_layout(&row_layout, &row_incoming, None, 1.).unwrap();
+        assert!(matches!(
+            unmeasured,
+            PaneTransitionKind::Split {
+                incoming_target_size: None,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -725,7 +760,7 @@ mod tests {
         let at_mid = transition
             .evaluate(&layout, t0 + Duration::from_millis(100), false)
             .unwrap();
-        assert!((at_mid.progress - 0.5).abs() < 1e-4);
+        assert!((at_mid.progress - 0.875).abs() < 1e-4);
 
         // Settles at PANE_SPLIT_TRANSITION_MS.
         assert!(transition

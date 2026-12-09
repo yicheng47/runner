@@ -7833,16 +7833,36 @@ fn split_and_close_animation_suppress_terminal_resizes_until_settle_and_preserve
     visual.run_until_parked();
     let incoming_selector: &'static str =
         Box::leak(format!("PANE_ISLAND:{incoming_id}").into_boxed_str());
+    let incoming_header_selector: &'static str =
+        Box::leak(format!("PANE_HEADER:{incoming_id}").into_boxed_str());
 
-    // Frame 0 (t = 0): zero resize pushes; source is still full width; incoming is ~0 px;
-    // immediate typing lands in the incoming launcher while animating.
+    // Frame 0 (t = 0): zero resize pushes; final 50/50 split shares are allocated immediately
+    // so p1 is already stationary at its settled share while p2 blooms symmetrically from 84%
+    // with its interior laid out at settled size; immediate typing lands in the incoming launcher.
     assert!(
         host_mirror.sizes.lock().unwrap().is_empty(),
         "split t=0 must send 0 PTY resizes: {:?}",
         host_mirror.sizes.lock().unwrap()
     );
     let p1_t0 = visual.debug_bounds("PANE_ISLAND:p1").unwrap();
-    assert!((p1_t0.size.width - full_bounds.size.width).abs() < px(1.5));
+    let p2_t0 = visual.debug_bounds(incoming_selector).unwrap();
+    let p2_header_t0 = visual.debug_bounds(incoming_header_selector).unwrap();
+    assert!(
+        p1_t0.size.width < full_bounds.size.width * 0.6,
+        "Center Bloom allocates final split shares immediately at t=0"
+    );
+    assert!(
+        p2_header_t0.size.width > p2_t0.size.width + px(40.),
+        "incoming pane interior must stay at settled width instead of squishing to 84%"
+    );
+    assert!(
+        (p2_header_t0.center().x - p2_t0.center().x).abs() < px(1.5),
+        "incoming pane interior must stay horizontally centered while blooming"
+    );
+    assert!(
+        p2_header_t0.top() < p2_t0.top() - px(20.),
+        "incoming pane interior must stay vertically centered at settled height while blooming"
+    );
     visual.simulate_keystrokes("abc");
     visual.run_until_parked();
     let launcher_query = window
@@ -7858,8 +7878,9 @@ fn split_and_close_animation_suppress_terminal_resizes_until_settle_and_preserve
         "typing immediately after split must land in the incoming launcher"
     );
 
-    // Mid-animation (t = 100 ms): shares easing (~75/25), still 0 PTY resizes.
-    visual.executor().advance_clock(Duration::from_millis(100));
+    // Mid-animation (t = 50 ms): cubic ease-out p = 1 - 0.75^3 ≈ 0.578, scale ≈ 0.9325;
+    // p1 stays stationary, p2 blooms on both axes around a fixed midpoint, still 0 PTY resizes.
+    visual.executor().advance_clock(Duration::from_millis(50));
     let callbacks = visual.update(|window, cx| window.simulate_next_frame(cx));
     assert!(callbacks >= 1);
     visual.run_until_parked();
@@ -7870,11 +7891,15 @@ fn split_and_close_animation_suppress_terminal_resizes_until_settle_and_preserve
     );
     let p1_mid = visual.debug_bounds("PANE_ISLAND:p1").unwrap();
     let p2_mid = visual.debug_bounds(incoming_selector).unwrap();
-    assert!(p1_mid.size.width < p1_t0.size.width - px(40.));
-    assert!(p2_mid.size.width > px(40.) && p2_mid.size.width < p1_mid.size.width);
+    assert!((p1_mid.size.width - p1_t0.size.width).abs() < px(1.5));
+    assert!(p2_mid.size.width > p2_t0.size.width + px(20.));
+    assert!(p2_mid.size.height > p2_t0.size.height + px(20.));
+    assert!((p2_mid.center().x - p2_t0.center().x).abs() < px(1.5));
+    assert!((p2_mid.center().y - p2_t0.center().y).abs() < px(1.5));
 
-    // Settle (t = 200 ms): transition clears, 50/50 settled, exactly 1 PTY resize push.
-    visual.executor().advance_clock(Duration::from_millis(100));
+    // Settle (t = 200 ms): transition clears, 50/50 settled, p1 stayed stationary, p2 bloomed
+    // symmetrically from 84% -> 100% around its fixed midpoint, and exactly 1 PTY resize pushed.
+    visual.executor().advance_clock(Duration::from_millis(150));
     visual.update(|window, cx| window.simulate_next_frame(cx));
     visual.run_until_parked();
     window
@@ -7884,7 +7909,19 @@ fn split_and_close_animation_suppress_terminal_resizes_until_settle_and_preserve
         .unwrap();
     let p1_settled = visual.debug_bounds("PANE_ISLAND:p1").unwrap();
     let p2_settled = visual.debug_bounds(incoming_selector).unwrap();
+    assert!((p1_settled.size.width - p1_t0.size.width).abs() < px(1.5));
     assert!((p1_settled.size.width - p2_settled.size.width).abs() < px(2.));
+    assert!(
+        (p2_t0.size.width - p2_settled.size.width * super::SPLIT_BLOOM_START_SCALE).abs() < px(2.5)
+    );
+    assert!(
+        (p2_t0.size.height - p2_settled.size.height * super::SPLIT_BLOOM_START_SCALE).abs()
+            < px(2.5)
+    );
+    assert!(p2_mid.size.width < p2_settled.size.width - px(10.));
+    assert!(p2_mid.size.height < p2_settled.size.height - px(10.));
+    assert!((p2_settled.center().x - p2_t0.center().x).abs() < px(1.5));
+    assert!((p2_settled.center().y - p2_t0.center().y).abs() < px(1.5));
     let split_pushes = host_mirror.sizes.lock().unwrap().clone();
     assert_eq!(
         split_pushes.len(),
@@ -7918,6 +7955,7 @@ fn split_and_close_animation_suppress_terminal_resizes_until_settle_and_preserve
     visual.run_until_parked();
     let _custom_grid = ack_settled_size(&mut visual, 3);
     let p1_custom = visual.debug_bounds("PANE_ISLAND:p1").unwrap();
+    let incoming_custom = visual.debug_bounds(incoming_selector).unwrap();
     host_mirror.sizes.lock().unwrap().clear();
     host_mirror.inputs.lock().unwrap().clear();
 
@@ -7936,14 +7974,18 @@ fn split_and_close_animation_suppress_terminal_resizes_until_settle_and_preserve
         .unwrap();
     visual.run_until_parked();
 
-    // Frame 0 (t = 0): ghost renders at ~30%, 0 PTY resizes, typing goes to surviving pane!
+    // Frame 0 (t = 0): Layer 0 survivor starts at 70%, Layer 1 ghost starts at 100% of its fixed
+    // 30% slot, 0 PTY resizes, typing goes to surviving pane!
     assert!(host_mirror.sizes.lock().unwrap().is_empty());
     let ghost_t0 = visual
         .debug_bounds("CLOSING_PANE_GHOST")
         .expect("closing ghost must render at t=0");
     let p1_close_t0 = visual.debug_bounds("PANE_ISLAND:p1").unwrap();
     assert!((p1_close_t0.size.width - p1_custom.size.width).abs() < px(2.));
-    assert!(ghost_t0.size.width > px(100.));
+    assert!((ghost_t0.size.width - incoming_custom.size.width).abs() < px(2.));
+    assert!((ghost_t0.size.height - incoming_custom.size.height).abs() < px(2.));
+    assert!((ghost_t0.center().x - incoming_custom.center().x).abs() < px(1.5));
+    assert!((ghost_t0.center().y - incoming_custom.center().y).abs() < px(1.5));
 
     visual.simulate_keystrokes("x");
     visual.run_until_parked();
@@ -7953,15 +7995,61 @@ fn split_and_close_animation_suppress_terminal_resizes_until_settle_and_preserve
         "keystrokes at t=0 during close ghost must reach surviving terminal"
     );
 
-    // Mid-animation (t = 100 ms): ghost shrinks (~15%), 0 PTY resizes, typing still lands in p1.
+    // Mid-animation (t = 100 ms): cubic ease-out p = 0.875; Layer 0 survivor expands underneath
+    // the fixed ghost slot while Layer 1 ghost shrinks symmetrically (~87.75%) around its fixed
+    // midpoint, 0 PTY resizes, pointer clicks pass straight through Layer 1 to p1, and typing
+    // still lands in p1.
     visual.executor().advance_clock(Duration::from_millis(100));
     visual.update(|window, cx| window.simulate_next_frame(cx));
     visual.run_until_parked();
     assert!(host_mirror.sizes.lock().unwrap().is_empty());
+    let p1_close_mid = visual.debug_bounds("PANE_ISLAND:p1").unwrap();
     let ghost_mid = visual
         .debug_bounds("CLOSING_PANE_GHOST")
         .expect("closing ghost must remain visible mid-animation");
-    assert!(ghost_mid.size.width < ghost_t0.size.width - px(20.));
+    let expected_mid_scale = super::close_ghost_scale(super::ease_out_cubic(0.5));
+    assert!(p1_close_mid.size.width > p1_close_t0.size.width + px(40.));
+    assert!(p1_close_mid.size.width < full_bounds.size.width - px(5.));
+    assert!((ghost_mid.size.width - ghost_t0.size.width * expected_mid_scale).abs() < px(2.5));
+    assert!((ghost_mid.size.height - ghost_t0.size.height * expected_mid_scale).abs() < px(2.5));
+    assert!((ghost_mid.center().x - ghost_t0.center().x).abs() < px(1.5));
+    assert!((ghost_mid.center().y - ghost_t0.center().y).abs() < px(1.5));
+    assert!(
+        p1_close_mid.contains(&ghost_mid.center()),
+        "expanded Layer 0 survivor must extend underneath Layer 1 ghost center for pass-through check"
+    );
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.chat_focus.focus(window, cx);
+            assert!(
+                !root.attached["direct-agent"]
+                    .terminal_focus
+                    .is_focused(window),
+                "precondition: focus temporarily moved off surviving terminal"
+            );
+        })
+        .unwrap();
+    visual.simulate_mouse_down(
+        ghost_mid.center(),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    visual.simulate_mouse_up(
+        ghost_mid.center(),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |root, window, _| {
+            assert!(
+                root.attached["direct-agent"]
+                    .terminal_focus
+                    .is_focused(window),
+                "clicking over Layer 1 CLOSING_PANE_GHOST must pass straight through to Layer 0 survivor"
+            );
+        })
+        .unwrap();
     visual.simulate_keystrokes("y");
     visual.run_until_parked();
     assert_eq!(host_mirror.inputs.lock().unwrap().concat(), b"xy");
@@ -8847,7 +8935,7 @@ fn rapid_split_uses_projected_settled_bounds_for_min_width_and_interior_clip() {
     assert!(wide_width >= px(1100.));
 
     // 2. Permitted rapid right -> right on the newly created incoming pane before 200 ms:
-    // incoming_target_extent must be Some(settled quarter width), matching post-settle layout.
+    // incoming_target_size must be Some(settled quarter size), matching post-settle layout.
     let second_wide = window
         .update(&mut visual, |root, window, cx| {
             root.split_pane("p1", SplitOrientation::Row, window, cx);
@@ -8859,22 +8947,25 @@ fn rapid_split_uses_projected_settled_bounds_for_min_width_and_interior_clip() {
     visual.update(|window, cx| window.simulate_next_frame(cx));
     visual.run_until_parked();
 
-    let (third_wide, planned_extent) = window
+    let (third_wide, planned_size) = window
         .update(&mut visual, |root, window, cx| {
             root.split_pane(&second_wide, SplitOrientation::Row, window, cx);
             assert_eq!(root.tabs.active().unwrap().root.leaves().len(), 3);
-            let extent = match root.panes.transition.as_ref().map(|t| &t.kind) {
+            let target_size = match root.panes.transition.as_ref().map(|t| &t.kind) {
                 Some(super::PaneTransitionKind::Split {
-                    incoming_target_extent,
+                    incoming_target_size,
                     ..
-                }) => *incoming_target_extent,
+                }) => *incoming_target_size,
                 other => panic!("expected Split transition on rapid split, got {other:?}"),
             };
-            (root.tabs.active().unwrap().focused_pane_id.clone(), extent)
+            (
+                root.tabs.active().unwrap().focused_pane_id.clone(),
+                target_size,
+            )
         })
         .unwrap();
-    let planned_extent = planned_extent
-        .expect("permitted rapid split on incoming pane must compute Some(incoming_target_extent)");
+    let planned_size = planned_size
+        .expect("permitted rapid split on incoming pane must compute Some(incoming_target_size)");
 
     visual
         .executor()
@@ -8884,12 +8975,13 @@ fn rapid_split_uses_projected_settled_bounds_for_min_width_and_interior_clip() {
 
     let settled_third_inner = window
         .read_with(&visual, |root, _| {
-            root.front_page_pane_bounds()[&super::PaneKey::new(&tab_id, &third_wide)].width
+            root.front_page_pane_bounds()[&super::PaneKey::new(&tab_id, &third_wide)]
         })
         .unwrap();
     assert!(
-        (planned_extent - settled_third_inner).abs() < px(1.5),
-        "rapid split interior extent {planned_extent:?} must match settled inner width {settled_third_inner:?}"
+        (planned_size.width - settled_third_inner.width).abs() < px(1.5)
+            && (planned_size.height - settled_third_inner.height).abs() < px(1.5),
+        "rapid split interior size {planned_size:?} must match settled inner size {settled_third_inner:?}"
     );
 
     window

@@ -9,7 +9,7 @@ impl NativeRoot {
         leaf: &PaneLeaf,
         layout: &PaneLayout,
         allow_resize: bool,
-        incoming_clip: Option<(SplitOrientation, Pixels)>,
+        incoming_target_size: Option<Size<Pixels>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -968,16 +968,12 @@ impl NativeRoot {
             })
             .bg(theme::bg())
             .children(measure_canvas);
-        let card = match incoming_clip {
-            Some((orientation, target_extent)) => card.items_start().child(
+        let card = match incoming_target_size {
+            Some(target_size) => card.items_center().justify_center().child(
                 div()
                     .flex_none()
-                    .when(orientation == SplitOrientation::Row, |inner| {
-                        inner.w(target_extent).h_full()
-                    })
-                    .when(orientation == SplitOrientation::Column, |inner| {
-                        inner.w_full().h(target_extent)
-                    })
+                    .w(target_size.width)
+                    .h(target_size.height)
                     .flex()
                     .flex_col()
                     .pb(rems(8. / 16.))

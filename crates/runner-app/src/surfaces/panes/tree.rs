@@ -134,15 +134,12 @@ impl NativeRoot {
     ) -> AnyElement {
         let inner = match node {
             PaneNode::Leaf(leaf) => {
-                let incoming_clip = transition.and_then(|active| match &active.kind {
+                let incoming_target_size = transition.and_then(|active| match &active.kind {
                     PaneTransitionKind::Split {
                         incoming_pane_id,
-                        orientation,
-                        incoming_target_extent,
+                        incoming_target_size,
                         ..
-                    } if incoming_pane_id == &leaf.id => {
-                        incoming_target_extent.map(|extent| (*orientation, extent))
-                    }
+                    } if incoming_pane_id == &leaf.id => *incoming_target_size,
                     _ => None,
                 });
                 let key = format!("pane:{}:{}", layout.id, leaf.id);
@@ -152,7 +149,14 @@ impl NativeRoot {
                     key,
                     gpui::StyleRefinement::default().size_full(),
                     move |root, window, cx| {
-                        root.render_pane(&leaf, &layout, allow_resize, incoming_clip, window, cx)
+                        root.render_pane(
+                            &leaf,
+                            &layout,
+                            allow_resize,
+                            incoming_target_size,
+                            window,
+                            cx,
+                        )
                     },
                     cx,
                 )
@@ -160,24 +164,15 @@ impl NativeRoot {
             PaneNode::Split(split) => {
                 let a = self.render_card_pane_node(&split.a, layout, transition, allow_resize, cx);
                 let b = self.render_card_pane_node(&split.b, layout, transition, allow_resize, cx);
-                let split_anim = transition.and_then(|active| match &active.kind {
-                    PaneTransitionKind::Split {
-                        split_id,
-                        target_sizes,
-                        ..
-                    } if split_id == &split.id => Some((active.progress, *target_sizes)),
+                let split_bloom = transition.and_then(|active| match &active.kind {
+                    PaneTransitionKind::Split { split_id, .. } if split_id == &split.id => Some((
+                        split_bloom_scale(active.progress),
+                        split_bloom_opacity(active.progress),
+                    )),
                     _ => None,
                 });
-                let (sizes, gutter_gap, incoming_opacity) = match split_anim {
-                    Some((progress, target_sizes)) => (
-                        split_animated_shares(target_sizes, progress),
-                        split_animated_gutter(progress),
-                        Some(progress),
-                    ),
-                    None => (split.sizes, runner_app::ui::work_card::ISLAND_GAP, None),
-                };
-                let first = sizes[0] / 100.;
-                let second = sizes[1] / 100.;
+                let first = split.sizes[0] / 100.;
+                let second = split.sizes[1] / 100.;
                 let split_id = split.id.clone();
                 let orientation = split.orientation;
                 let drag = SplitResizeDrag {
@@ -202,11 +197,20 @@ impl NativeRoot {
                     })
                     .when(orientation == SplitOrientation::Column, |pane| {
                         pane.flex_basis(px(0.)).flex_grow(second).w_full()
-                    })
-                    .when_some(incoming_opacity, |pane, opacity| {
-                        pane.overflow_hidden().opacity(opacity)
-                    })
-                    .child(b);
+                    });
+                let b_wrap = match split_bloom {
+                    Some((scale, opacity)) => b_wrap.flex().items_center().justify_center().child(
+                        div()
+                            .flex_none()
+                            .w(gpui::relative(scale))
+                            .h(gpui::relative(scale))
+                            .min_w(px(0.))
+                            .min_h(px(0.))
+                            .opacity(opacity)
+                            .child(b),
+                    ),
+                    None => b_wrap.child(b),
+                };
                 let gutter = resize_strip(
                     "pane-gutter",
                     match orientation {
@@ -214,7 +218,7 @@ impl NativeRoot {
                         SplitOrientation::Column => ResizeAxis::Rows,
                     },
                     self.front_page_resizing_split() == Some(split.id.as_str()),
-                    gutter_gap,
+                    runner_app::ui::work_card::ISLAND_GAP,
                     self.settings(cx).app_zoom,
                     None,
                     false,
@@ -272,11 +276,11 @@ impl NativeRoot {
             return inner;
         }
         let orientation = *orientation;
+        let zoom = self.settings(cx).app_zoom;
         let (surviving_pct, closing_pct) = close_animated_shares(*initial_closing_size, *progress);
         let surviving_grow = surviving_pct / 100.;
         let closing_grow = closing_pct / 100.;
-        let gutter_px = close_animated_gutter(*progress, self.settings(cx).app_zoom);
-        let ghost_opacity = (1. - *progress).clamp(0., 1.);
+        let gutter_px = close_animated_gutter(*progress, zoom);
         let surviving_wrap = div()
             .min_w(px(0.))
             .min_h(px(0.))
@@ -287,7 +291,7 @@ impl NativeRoot {
                 pane.flex_basis(px(0.)).flex_grow(surviving_grow).w_full()
             })
             .child(inner);
-        let ghost_wrap = div()
+        let closing_spacer = div()
             .min_w(px(0.))
             .min_h(px(0.))
             .when(orientation == SplitOrientation::Row, |pane| {
@@ -295,39 +299,109 @@ impl NativeRoot {
             })
             .when(orientation == SplitOrientation::Column, |pane| {
                 pane.flex_basis(px(0.)).flex_grow(closing_grow).w_full()
-            })
-            .overflow_hidden()
-            .opacity(ghost_opacity)
-            .child(self.render_closing_pane_ghost(ghost, orientation));
+            });
         let gutter = match orientation {
             SplitOrientation::Row => div().w(px(gutter_px)).h_full().flex_none(),
             SplitOrientation::Column => div().h(px(gutter_px)).w_full().flex_none(),
         };
-        let container = div()
+        let base_layer = div()
             .size_full()
             .flex()
             .when(orientation == SplitOrientation::Column, |container| {
                 container.flex_col()
             });
-        match closing_side {
-            SplitChildSide::First => container
-                .child(ghost_wrap)
+        let base_layer = match closing_side {
+            SplitChildSide::First => base_layer
+                .child(closing_spacer)
                 .child(gutter)
-                .child(surviving_wrap)
-                .into_any_element(),
-            SplitChildSide::Second => container
+                .child(surviving_wrap),
+            SplitChildSide::Second => base_layer
                 .child(surviving_wrap)
                 .child(gutter)
-                .child(ghost_wrap)
-                .into_any_element(),
-        }
+                .child(closing_spacer),
+        };
+
+        // Layer 1 overlay: strictly non-interactive (no `.id()`, no `.occlude()`,
+        // no mouse/key listeners) so clicks and focus pass straight through to
+        // the expanding surviving subtree in Layer 0 while the ghost shrinks
+        // symmetrically around its fixed pre-close midpoint.
+        let fixed_closing_pct = initial_closing_size.clamp(0., 100.);
+        let fixed_surviving_grow = (100. - fixed_closing_pct) / 100.;
+        let fixed_closing_grow = fixed_closing_pct / 100.;
+        let fixed_gutter_px = runner_app::ui::work_card::ISLAND_GAP * zoom;
+        let ghost_scale = close_ghost_scale(*progress);
+        let ghost_opacity = close_ghost_opacity(*progress);
+        let fixed_surviving_spacer = div()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .when(orientation == SplitOrientation::Row, |pane| {
+                pane.flex_basis(px(0.))
+                    .flex_grow(fixed_surviving_grow)
+                    .h_full()
+            })
+            .when(orientation == SplitOrientation::Column, |pane| {
+                pane.flex_basis(px(0.))
+                    .flex_grow(fixed_surviving_grow)
+                    .w_full()
+            });
+        let fixed_gutter = match orientation {
+            SplitOrientation::Row => div().w(px(fixed_gutter_px)).h_full().flex_none(),
+            SplitOrientation::Column => div().h(px(fixed_gutter_px)).w_full().flex_none(),
+        };
+        let ghost_slot = div()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .when(orientation == SplitOrientation::Row, |pane| {
+                pane.flex_basis(px(0.))
+                    .flex_grow(fixed_closing_grow)
+                    .h_full()
+            })
+            .when(orientation == SplitOrientation::Column, |pane| {
+                pane.flex_basis(px(0.))
+                    .flex_grow(fixed_closing_grow)
+                    .w_full()
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .flex_none()
+                    .w(gpui::relative(ghost_scale))
+                    .h(gpui::relative(ghost_scale))
+                    .min_w(px(0.))
+                    .min_h(px(0.))
+                    .opacity(ghost_opacity)
+                    .child(self.render_closing_pane_ghost(ghost)),
+            );
+        let ghost_layer = div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .when(orientation == SplitOrientation::Column, |container| {
+                container.flex_col()
+            });
+        let ghost_layer = match closing_side {
+            SplitChildSide::First => ghost_layer
+                .child(ghost_slot)
+                .child(fixed_gutter)
+                .child(fixed_surviving_spacer),
+            SplitChildSide::Second => ghost_layer
+                .child(fixed_surviving_spacer)
+                .child(fixed_gutter)
+                .child(ghost_slot),
+        };
+        div()
+            .relative()
+            .size_full()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .child(base_layer)
+            .child(ghost_layer)
+            .into_any_element()
     }
 
-    fn render_closing_pane_ghost(
-        &self,
-        ghost: &ClosingPaneGhost,
-        orientation: SplitOrientation,
-    ) -> AnyElement {
+    fn render_closing_pane_ghost(&self, ghost: &ClosingPaneGhost) -> AnyElement {
         let icon_color = ghost.icon.color(theme::faint(), ghost.live);
         let header = div()
             .flex_none()
@@ -352,12 +426,8 @@ impl NativeRoot {
         let interior = match ghost.target_size {
             Some(target_size) => div()
                 .flex_none()
-                .when(orientation == SplitOrientation::Row, |inner| {
-                    inner.w(target_size.width).h_full()
-                })
-                .when(orientation == SplitOrientation::Column, |inner| {
-                    inner.w_full().h(target_size.height)
-                })
+                .w(target_size.width)
+                .h(target_size.height)
                 .flex()
                 .flex_col()
                 .pb(rems(8. / 16.))
@@ -381,7 +451,8 @@ impl NativeRoot {
             .min_h(px(0.))
             .flex()
             .flex_col()
-            .items_start()
+            .items_center()
+            .justify_center()
             .overflow_hidden()
             .rounded(rems(12. / 16.))
             .border_1()
@@ -521,19 +592,6 @@ impl NativeRoot {
                                         orientation,
                                     )
                                 {
-                                    if let PaneTransitionKind::Split {
-                                        split_id: ref mut planned_split,
-                                        incoming_pane_id: ref mut planned_incoming,
-                                        orientation: ref mut planned_orientation,
-                                        target_sizes: ref mut planned_sizes,
-                                        ..
-                                    } = kind
-                                    {
-                                        *planned_split = split_id;
-                                        *planned_incoming = incoming_pane_id.clone();
-                                        *planned_orientation = orientation;
-                                        *planned_sizes = target_sizes;
-                                    }
                                     project_split_pane_bounds(
                                         self.front_page_pane_bounds_mut(),
                                         &tab_id,
@@ -543,6 +601,25 @@ impl NativeRoot {
                                         target_sizes,
                                         zoom,
                                     );
+                                    let projected_incoming = self
+                                        .front_page_pane_bounds()
+                                        .get(&PaneKey::new(&tab_id, &incoming_pane_id))
+                                        .copied();
+                                    if let PaneTransitionKind::Split {
+                                        split_id: ref mut planned_split,
+                                        incoming_pane_id: ref mut planned_incoming,
+                                        orientation: ref mut planned_orientation,
+                                        target_sizes: ref mut planned_sizes,
+                                        incoming_target_size: ref mut planned_target_size,
+                                    } = kind
+                                    {
+                                        *planned_split = split_id;
+                                        *planned_incoming = incoming_pane_id.clone();
+                                        *planned_orientation = orientation;
+                                        *planned_sizes = target_sizes;
+                                        *planned_target_size =
+                                            projected_incoming.or(*planned_target_size);
+                                    }
                                     if !self.panes.is_maximized(&current)
                                         && kind.is_valid_for(&current.root)
                                     {
