@@ -7099,15 +7099,15 @@ fn shortcut_pill_reveal_delay_and_modifier_latch_suppress_chords_and_clicks() {
     let state =
         |visual: &VisualTestContext| sidebar.read_with(visual, |sidebar, _| sidebar.shortcut_pills);
 
-    // 1. Bare primary hold: hidden at 499 ms, shown at 500 ms.
+    // 1. Bare primary hold: hidden at 149 ms, shown at 150 ms.
     visual.simulate_modifiers_change(primary_only);
     visual.run_until_parked();
-    visual.executor().advance_clock(Duration::from_millis(499));
+    visual.executor().advance_clock(Duration::from_millis(149));
     visual.run_until_parked();
-    assert!(!shown(&visual), "pills must stay hidden at 499 ms");
+    assert!(!shown(&visual), "pills must stay hidden at 149 ms");
     visual.executor().advance_clock(Duration::from_millis(1));
     visual.run_until_parked();
-    assert!(shown(&visual), "pills must reveal at 500 ms");
+    assert!(shown(&visual), "pills must reveal at 150 ms");
 
     // 2. Key down while Shown hides pills and latches Suppressed across spurious ModifiersChanged.
     visual.simulate_keystrokes(if cfg!(target_os = "macos") {

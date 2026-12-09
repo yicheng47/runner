@@ -136,7 +136,7 @@ pub(crate) fn row_matches_status(
         || (statuses.stopped && !running)
 }
 
-pub(crate) const SHORTCUT_PILL_REVEAL_DELAY: Duration = Duration::from_millis(500);
+pub(crate) const SHORTCUT_PILL_REVEAL_DELAY: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum ShortcutPillState {
@@ -980,10 +980,10 @@ mod tests {
         );
         assert_eq!(state, ShortcutPillState::Pending { started_at: t0 });
 
-        // 499 ms stays hidden; 500 ms transitions Pending -> Shown.
-        assert!(!state.on_timer_expired(t0, t0 + Duration::from_millis(499), true, false, true,));
+        // 149 ms stays hidden; 150 ms transitions Pending -> Shown.
+        assert!(!state.on_timer_expired(t0, t0 + Duration::from_millis(149), true, false, true,));
         assert_eq!(state, ShortcutPillState::Pending { started_at: t0 });
-        assert!(state.on_timer_expired(t0, t0 + Duration::from_millis(500), true, false, true,));
+        assert!(state.on_timer_expired(t0, t0 + Duration::from_millis(150), true, false, true,));
         assert_eq!(state, ShortcutPillState::Shown);
         assert!(state.is_shown());
 

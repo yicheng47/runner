@@ -21,9 +21,11 @@ Design source: `runner/desktop/specs/1649-sidebar-selection.pen` in the private 
 
 Other sidebar chrome that shares these tokens (the view switcher button, the Crews and Roles rows and the Settings navigation) takes the same opaque selection and rim. Menus drawn on `panel` cannot use the chip, which equals `panel` in dark themes, so they select with `surface_selected` and hover or highlight with it at 60%, as `ui/select.rs` does: the view switcher menu, the computer picker, the team Add menu, the Settings → Sidebar views card and Status menu, and the roles list menu.
 
+**Tab shortcut pills reveal after 150 ms again:** #1437 raised the hold-`⌘` / `Ctrl` delay before the sidebar's `⌘1`–`⌘9` pills appear from `150 ms` to `500 ms`; it felt too slow, so `SHORTCUT_PILL_REVEAL_DELAY` is back to `150 ms` (Jason, 2026-12-09). #1437's modifier latch is kept, so a key press, a click or a second modifier still hides the pills until `⌘` is released, and `WS-SIDEBAR-06` holds for ~150 ms.
+
 ## Affected documentation
 
-`docs/guide/guides/chats-and-windows.md` and `docs/guide/zh-CN/guides/chats-and-windows.md` note that a linked group is a card, highlighted whole when the chat or any of its missions is selected. `docs/guide/guides/appearance.md` and its zh-CN page list six dark themes without Runner Midnight, and `SET-THEME-01` in `docs/tests/regression/settings.md` expects six dark cards.
+`docs/guide/guides/chats-and-windows.md` and `docs/guide/zh-CN/guides/chats-and-windows.md` note that a linked group is a card, highlighted whole when the chat or any of its missions is selected. `docs/guide/guides/appearance.md` and its zh-CN page list six dark themes without Runner Midnight, and `SET-THEME-01` in `docs/tests/regression/settings.md` expects six dark cards. `WS-SIDEBAR-06` in `docs/tests/regression/workspace.md` holds `⌘` for ~150 ms.
 
 ## Validation
 
@@ -42,3 +44,4 @@ Other sidebar chrome that shares these tokens (the view switcher button, the Cre
 4. **Solid and Runner Light:** the same selection, card and rim read clearly in Solid and in Runner Light.
 5. **Dark themes:** Settings → Appearance and the Command Palette list six dark themes, Runner first and no Runner Midnight; both galleries fit at desktop width and the Dark gallery still steps with `<` / `>` in a narrow window.
 6. **Shared chrome:** the view switcher's open state, a Crews or Roles selection, the Settings navigation and a sidebar drag ghost under Glass look consistent with the sidebar rows; in the view switcher menu and the computer picker, the current item and the hover and arrow-key highlight stand out from the menu's background.
+7. **Tab shortcut pills:** holding bare `⌘` reveals `⌘1`–`⌘9` after about 150 ms; `⌘C`, `⇧⌘P` and `⌘`-click do not leave the pills showing.
