@@ -2168,7 +2168,7 @@
 "palette.heading.light_themes" = "LIGHT THEMES"
 "palette.context.computer_unreachable" = "{computer} is unreachable"
 "palette.context.places_only" = "Places only"
-"palette.context.themes_count" = "{theme} · 12 themes"
+"palette.context.themes_count" = "{theme} · 13 themes"
 "palette.context.settings_pages" = "{count} pages"
 "palette.hint.new_window_mac" = "⇧↩ New window"
 "palette.hint.new_window_win" = "Shift+Enter New window"

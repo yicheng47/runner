@@ -828,3 +828,176 @@ fn failed_composition_clear_retries_without_output_and_cannot_clear_a_new_preedi
         assert!(host.inputs.lock().unwrap().is_empty());
     }
 }
+
+#[test]
+fn mission_drawer_take_back_measures_trimmed_padding_while_member_slots_keep_py_3() {
+    use crate::surfaces::panes::{
+        TerminalSurface, TERMINAL_SURFACE_PADDING_BOTTOM, TERMINAL_SURFACE_PADDING_TOP,
+        TERMINAL_SURFACE_PADDING_Y,
+    };
+
+    struct BoundaryHarness {
+        drawer_surface_chat: AttachedChat,
+        drawer_measure_chat: AttachedChat,
+        slot_measure_chat: AttachedChat,
+        style: super::super::element::TerminalStyle,
+    }
+    impl Render for BoundaryHarness {
+        fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let drawer_surface = TerminalSurface {
+                terminal: Arc::clone(&self.drawer_surface_chat.terminal),
+                interaction: self.drawer_surface_chat.terminal_interaction.clone(),
+                input: self.drawer_surface_chat.terminal_input.clone(),
+                focus: self.drawer_surface_chat.terminal_focus.clone(),
+                scrollbar: self.drawer_surface_chat.terminal_scrollbar.clone(),
+                style: self.style.clone(),
+                interactive: true,
+                resize_owner: true,
+                scrollable: true,
+                find: None,
+                file_links: None,
+            }
+            .render(window);
+            let drawer_chats = [&self.drawer_measure_chat];
+            let slot_chats = [&self.slot_measure_chat];
+            let drawer_measured = measure_panes_with_padding(
+                div().absolute().inset_0().child(drawer_surface),
+                &drawer_chats,
+                self.style.clone(),
+                TERMINAL_SURFACE_PADDING_TOP,
+                TERMINAL_SURFACE_PADDING_BOTTOM,
+            );
+            let slot_measured =
+                measure_panes(div().absolute().inset_0(), &slot_chats, self.style.clone());
+            div()
+                .relative()
+                .size_full()
+                .child(drawer_measured)
+                .child(slot_measured)
+        }
+    }
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let (_surface_host, surface_terminal, _tx0, _) = mirror(TerminalController::Desktop);
+    let (drawer_host, drawer_terminal, _tx1, _) = mirror(remote());
+    let (_slot_host, slot_terminal, _tx2, _) = mirror(remote());
+
+    let make_attached = |terminal: Arc<TerminalMirror>, cx: &mut App| {
+        let interaction = cx.new(|_| super::super::TerminalInteraction::new(terminal.clone()));
+        let input = cx.new(|_| TerminalInput::new(terminal.clone()));
+        let focus = cx.focus_handle();
+        let find =
+            cx.new(|cx| super::super::TerminalFind::new(terminal.clone(), focus.clone(), cx));
+        AttachedChat {
+            _terminal_view: terminal.view(),
+            terminal_scrollbar: cx.new(|_| Scrollbar::terminal(terminal.clone())),
+            terminal,
+            terminal_interaction: interaction,
+            _terminal_input_subscription: cx.observe(&input, |_, _| {}),
+            _terminal_focus_subscription: Some(cx.observe(&input, |_, _| {})),
+            terminal_input: input,
+            terminal_focus: focus,
+            terminal_find: find,
+        }
+    };
+
+    let mut cx = TestAppContext::single();
+    let window = cx.add_window(|_, cx| {
+        let style = super::super::element::TerminalStyle {
+            palette: runner_terminal::palette::RUNNER,
+            font: crate::app_settings::AppSettings::default()
+                .terminal_font_family
+                .font(cx),
+            font_size: 13.,
+            app_zoom: 1.,
+            line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
+            copy_on_select: false,
+        };
+        BoundaryHarness {
+            drawer_surface_chat: make_attached(surface_terminal.clone(), cx),
+            drawer_measure_chat: make_attached(drawer_terminal.clone(), cx),
+            slot_measure_chat: make_attached(slot_terminal.clone(), cx),
+            style,
+        }
+    });
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    let scale = visual.update(|window, _| window.scale_factor());
+    let (_, cell_h_dp) = super::super::grid::device_cell_size_dp(
+        13. * 0.6,
+        13. * crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
+        scale,
+    );
+    let cell_h = f32::from(cell_h_dp) / scale;
+    let boundary_height = TERMINAL_SURFACE_PADDING_Y + 6. * cell_h + 1.;
+    visual.simulate_resize(gpui::size(gpui::px(600.), gpui::px(boundary_height)));
+    visual.run_until_parked();
+
+    let inner_radius =
+        visual.update(|window, _| runner_app::ui::work_card::island_inner_corner_radius(window));
+    assert_eq!(
+        crate::theme_snapshot::recorded_bottom_corners("TERMINAL_SURFACE"),
+        Some((Some(inner_radius.into()), Some(inner_radius.into())))
+    );
+
+    let (painted_rows, drawer_measured, slot_measured) = window
+        .read_with(&visual, |view, cx| {
+            (
+                view.drawer_surface_chat
+                    .terminal_interaction
+                    .read(cx)
+                    .pane_size
+                    .unwrap()
+                    .rows,
+                view.drawer_measure_chat
+                    .terminal_interaction
+                    .read(cx)
+                    .pane_size
+                    .unwrap(),
+                view.slot_measure_chat
+                    .terminal_interaction
+                    .read(cx)
+                    .pane_size
+                    .unwrap(),
+            )
+        })
+        .unwrap();
+    assert_eq!(painted_rows, 6);
+    assert_eq!(
+        drawer_measured.rows, painted_rows,
+        "drawer take-back measurement must match painted drawer grid at boundary height {boundary_height}"
+    );
+    assert_eq!(
+        slot_measured.rows, 5,
+        "member-slot measurement keeps py_3() (24 px) vertical padding"
+    );
+
+    window
+        .update(&mut visual, |view, _, cx| {
+            take_back(&[&view.drawer_measure_chat], cx);
+        })
+        .unwrap();
+    assert!(
+        matches!(
+            drawer_host.calls.lock().unwrap().as_slice(),
+            [Request::terminal_take_back { cols, rows, .. }]
+                if (*cols, *rows) == (drawer_measured.cols, 6)
+        ),
+        "drawer take-back request must carry the 6-row measurement"
+    );
+
+    // Giving member slots their 24 px vertical padding restores 6 rows.
+    let slot_six_row_height = 24. + 6. * cell_h + 1.;
+    visual.simulate_resize(gpui::size(gpui::px(600.), gpui::px(slot_six_row_height)));
+    visual.run_until_parked();
+    let slot_grown = window
+        .read_with(&visual, |view, cx| {
+            view.slot_measure_chat
+                .terminal_interaction
+                .read(cx)
+                .pane_size
+                .unwrap()
+                .rows
+        })
+        .unwrap();
+    assert_eq!(slot_grown, 6);
+}

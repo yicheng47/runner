@@ -1341,7 +1341,7 @@ pub(crate) fn option_menu(
                     row.bg(if option.danger {
                         theme::with_alpha(theme::danger(), 0.1)
                     } else if style.picker_style {
-                        theme::sidebar_selected()
+                        theme::surface_selected()
                     } else {
                         theme::raised()
                     })
@@ -1355,7 +1355,7 @@ pub(crate) fn option_menu(
                     if option.danger {
                         row.bg(theme::with_alpha(theme::danger(), 0.1))
                     } else if style.picker_style {
-                        row.bg(theme::with_alpha(theme::sidebar_selected(), 0.6))
+                        row.bg(theme::with_alpha(theme::surface_selected(), 0.6))
                     } else {
                         row.bg(theme::raised())
                     }

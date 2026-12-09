@@ -41,7 +41,7 @@ impl DuplicateSubjectOverlay {
 }
 
 impl RenderOnce for DuplicateSubjectOverlay {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let noun = match self.kind {
             DuplicateSubjectKind::Mission => crate::i18n::text("noun.mission"),
             DuplicateSubjectKind::Chat => crate::i18n::text("noun.chat"),
@@ -52,13 +52,14 @@ impl RenderOnce for DuplicateSubjectOverlay {
         let stay_key = Rc::clone(&self.on_stay);
         let focus_id = SharedString::from(format!("focus-{}", self.id));
         let stay_id = SharedString::from(format!("stay-{}", self.id));
-        div()
+        let scrim = div()
             .absolute()
             .inset_0()
             .flex()
             .items_center()
             .justify_center()
             .p_6()
+            .rounded_b(crate::ui::work_card::island_inner_corner_radius(window))
             .bg(theme::with_alpha(theme::bg(), 0.85))
             .child(
                 div()
@@ -202,7 +203,10 @@ impl RenderOnce for DuplicateSubjectOverlay {
                                     .child(crate::i18n::text("ui.stay_here")),
                             ),
                     ),
-            )
+            );
+        #[cfg(test)]
+        let scrim = crate::theme_snapshot::note_bottom_corners("DUPLICATE_SUBJECT_SCRIM", scrim);
+        scrim
     }
 }
 
@@ -227,6 +231,7 @@ mod tests {
 
     #[test]
     fn wrapped_duplicate_overlay_preserves_bottom_padding_at_zoom() {
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
         let mut cx = TestAppContext::single();
         let window = cx.add_window(|window, _| {
             window.set_rem_size(px(20.8));
@@ -234,6 +239,12 @@ mod tests {
         });
         cx.run_until_parked();
         let mut window = VisualTestContext::from_window(window.into(), &cx);
+        let inner_radius =
+            window.update(|window, _| crate::ui::work_card::island_inner_corner_radius(window));
+        assert_eq!(
+            crate::theme_snapshot::recorded_bottom_corners("DUPLICATE_SUBJECT_SCRIM"),
+            Some((Some(inner_radius.into()), Some(inner_radius.into())))
+        );
         let card = window
             .debug_bounds("DUPLICATE_SUBJECT_CARD")
             .expect("card bounds");

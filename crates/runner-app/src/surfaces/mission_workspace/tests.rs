@@ -1586,7 +1586,8 @@ fn mission_rail_scrolls_long_roster_and_goal_above_corner_padding() {
     visual.run_until_parked();
     let rail = visual.debug_bounds("MISSION_RAIL").unwrap();
     let viewport = visual.debug_bounds(viewport_selector).unwrap();
-    assert_eq!(viewport.bottom(), rail.bottom() - px(9.));
+    let hairline = visual.update(|window, _| runner_app::ui::work_card::island_hairline(window));
+    assert_eq!(viewport.bottom(), rail.bottom() - px(8.) - hairline);
     let last = visual.debug_bounds(final_selector).unwrap();
     assert!(
         last.bottom() > viewport.bottom(),
@@ -1948,7 +1949,7 @@ fn mission_panel_activity_bar_keeps_sessions_first_and_switches_files_and_change
         sessions.left() - rail.left() <= px(16.),
         "{sessions:?} {rail:?}"
     );
-    assert_eq!(sessions.size, gpui::size(px(28.), px(28.)));
+    assert_eq!(sessions.size, gpui::size(px(24.), px(24.)));
     assert!(sessions.right() < files.left());
     assert!(files.right() < changes.left());
     assert!(visual.debug_bounds("PANEL_ACTIVITY_BAR Sessions").is_some());
@@ -4546,6 +4547,16 @@ fn remote_control_covers_the_mission_below_tabs_then_returns_to_pane_cards() {
     assert!(right_host.sizes.lock().unwrap().is_empty());
     assert!(drawer_host.sizes.lock().unwrap().is_empty());
     let drawer = visual.debug_bounds("MISSION_DRAWER_ISLAND").unwrap();
+    let inner_radius =
+        visual.update(|window, _| runner_app::ui::work_card::island_inner_corner_radius(window));
+    assert_eq!(
+        crate::theme_snapshot::recorded_bottom_corners("MISSION_DRAWER_TERMINAL_BODY"),
+        Some((Some(inner_radius.into()), Some(inner_radius.into())))
+    );
+    assert_eq!(
+        crate::theme_snapshot::recorded_bottom_corners("MISSION_DRAWER_TERMINAL_SURFACE"),
+        Some((Some(inner_radius.into()), Some(inner_radius.into())))
+    );
     let drawer_cover = visual
         .debug_bounds("REMOTE_CONTROL_OVERLAY_take-back-mission-drawer")
         .unwrap();
@@ -5740,12 +5751,12 @@ fn mission_rail_progressively_widens_on_file_or_diff_and_shrinks_back_to_300px()
 
     // Fresh mission rail starts compact at 300 px on Sessions (single-column session cards).
     assert!((rail_width(&mut visual) - 300.).abs() <= 1.);
-    // Mission activity bar is 40 px tall, and a fresh mission opened on Sessions probes the git
+    // Mission activity bar is 34 px tall, and a fresh mission opened on Sessions probes the git
     // checkout directly so PANEL_CHANGES_DIRTY_DOT appears without ever opening Files/Changes.
     let rail_header = visual.debug_bounds("MISSION_RAIL_HEADER").unwrap();
     assert!(
-        (f32::from(rail_header.size.height) - 40.).abs() <= 1.,
-        "mission activity bar height must be 40 px: {rail_header:?}"
+        (f32::from(rail_header.size.height) - 34.).abs() <= 1.,
+        "mission activity bar height must be 34 px: {rail_header:?}"
     );
     wait(&mut visual, "fresh mission dirty dot on Sessions", &|v| {
         v.debug_bounds("PANEL_CHANGES_DIRTY_DOT").is_some()
@@ -6073,10 +6084,10 @@ fn mission_unified_viewer_keeps_aligned_header_promotes_preview_from_files_and_m
     let viewer_hdr = visual.debug_bounds("FILE_TAB_STRIP").unwrap();
     let rail_hdr = visual.debug_bounds("MISSION_RAIL_HEADER").unwrap();
     assert!(
-        (f32::from(viewer_hdr.size.height) - 40.).abs() <= 1.
-            && (f32::from(rail_hdr.size.height) - 40.).abs() <= 1.
+        (f32::from(viewer_hdr.size.height) - 34.).abs() <= 1.
+            && (f32::from(rail_hdr.size.height) - 34.).abs() <= 1.
             && (f32::from(viewer_hdr.origin.y) - f32::from(rail_hdr.origin.y)).abs() <= 0.5,
-        "viewer header and rail activity bar must form one aligned 40 px row: {viewer_hdr:?} vs {rail_hdr:?}"
+        "viewer header and rail activity bar must form one aligned 34 px row: {viewer_hdr:?} vs {rail_hdr:?}"
     );
 
     // 3. Switching to Sessions keeps 700 px (0 px jump), hands the single watch exclusively to

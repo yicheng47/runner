@@ -611,7 +611,13 @@ impl NativeRoot {
             } else {
                 theme::border_strong()
             })
-            .bg(theme::chrome())
+            .bg(theme::bg())
+            .map(|trigger| {
+                #[cfg(test)]
+                let trigger =
+                    crate::theme_snapshot::note_fill("SETTINGS_SIDEBAR_STATUS_TRIGGER", trigger);
+                trigger
+            })
             .cursor_pointer()
             .hover(|b| b.bg(theme::chrome_hover()))
             .text_size(theme::text_ui())
@@ -876,7 +882,19 @@ impl NativeRoot {
                             .bg(if checked {
                                 theme::accent()
                             } else {
-                                theme::chrome()
+                                theme::bg()
+                            })
+                            .map(|checkbox| {
+                                #[cfg(test)]
+                                let checkbox = if !checked {
+                                    crate::theme_snapshot::note_fill(
+                                        "SETTINGS_SIDEBAR_STATUS_CHECKBOX_UNCHECKED",
+                                        checkbox,
+                                    )
+                                } else {
+                                    checkbox
+                                };
+                                checkbox
                             })
                             .children(checked.then(|| {
                                 svg()
@@ -1002,23 +1020,10 @@ impl NativeRoot {
                                             .text_color(theme::faint()),
                                     )
                                     .child(
-                                        div()
-                                            .relative()
+                                        svg()
+                                            .path("square-plus.svg")
                                             .size(rems(12. / 16.))
-                                            .child(
-                                                svg()
-                                                    .path("new-tab-box.svg")
-                                                    .size(rems(12. / 16.))
-                                                    .text_color(theme::faint()),
-                                            )
-                                            .child(
-                                                svg()
-                                                    .path("new-tab-plus.svg")
-                                                    .absolute()
-                                                    .inset_0()
-                                                    .size(rems(12. / 16.))
-                                                    .text_color(theme::accent()),
-                                            ),
+                                            .text_color(theme::accent()),
                                     ),
                             ),
                     )

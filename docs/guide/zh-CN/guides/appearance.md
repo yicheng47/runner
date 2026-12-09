@@ -12,10 +12,10 @@
 
 ## 主题
 
-打开 **设置 → 外观（Settings → Appearance）** 。 **模式（Mode）** （ **自动（Auto）** 、 **浅色（Light）** 或 **深色（Dark）** ）可跟随系统，或始终使用浅色或深色。下方的 **浅色模式主题（Light mode theme）** 和 **深色模式主题（Dark mode theme）** 各展示六张主题卡片，点选卡片即可同时设置左右侧边栏、面板、控件与终端网格；当前生效的模式标题旁会显示 **当前生效（Active now）** 标记：
+打开 **设置 → 外观（Settings → Appearance）** 。 **模式（Mode）** （ **自动（Auto）** 、 **浅色（Light）** 或 **深色（Dark）** ）可跟随系统，或始终使用浅色或深色。下方的 **浅色模式主题（Light mode theme）** 展示六张主题卡片， **深色模式主题（Dark mode theme）** 展示七张主题卡片，点选卡片即可同时设置左右侧边栏、面板、控件与终端网格；当前生效的模式标题旁会显示 **当前生效（Active now）** 标记：
 
-- **浅色模式主题**（“Runner 为浅色时使用”）：Runner Light、Catppuccin Latte、Rosé Pine Dawn、Tokyo Night Day、Gruvbox Light 与 Solarized Light。Runner Light 将偏冷的灰色界面与 Rosé Pine Dawn 的奶油色终端背景搭配使用。
-- **深色模式主题**（“Runner 为深色时使用”）：Runner、Catppuccin Mocha、Rosé Pine Moon、Tokyo Night、Gruvbox Dark 与 Solarized Dark。
+- **浅色模式主题**（“Runner 为浅色时使用”）：Runner Light、Catppuccin Latte、Rosé Pine Dawn、Tokyo Night Day、Gruvbox Light 与 Solarized Light。Runner Light 将非终端界面保留为偏冷的灰色，并让会话窗格标题栏与 Rosé Pine Dawn 的奶油色终端背景无缝衔接。
+- **深色模式主题**（“Runner 为深色时使用”）：Runner、Runner Midnight、Catppuccin Mocha、Rosé Pine Moon、Tokyo Night、Gruvbox Dark 与 Solarized Dark。所有深色主题都将工作区卡片抬升在更深的侧边栏底壳之上。
 
 为两种模式各选好一次主题后，浅色和深色之间即可直接切换，无需重新组合搭配。已打开的终端会立即更新，Claude Code 也会实时跟随 Runner 的浅色/深色切换；其他智能体自行绘制的颜色可能需使用其自己的主题控制。
 

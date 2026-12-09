@@ -285,12 +285,13 @@ pub(crate) fn restore_maximized_pane_bounds(
     layout: &PaneLayout,
     maximized_pane_id: &str,
     zoom: f32,
+    hairline: Pixels,
 ) {
     let Some(&filled) = bounds.get(&PaneKey::new(&layout.id, maximized_pane_id)) else {
         return;
     };
     for leaf in layout.root.leaves() {
-        let restored = restored_pane_size(filled, layout, &leaf.id, zoom);
+        let restored = restored_pane_size(filled, layout, &leaf.id, zoom, hairline);
         bounds.insert(PaneKey::new(&layout.id, &leaf.id), restored);
     }
 }

@@ -1,20 +1,54 @@
 use gpui::prelude::*;
-use gpui::{div, px, rems, Div};
+use gpui::{div, px, rems, Div, Hsla, Pixels, Window};
 
 use crate::theme;
 
+/// The corner radius of outer workspace islands, before zoom.
+pub const ISLAND_CORNER_RADIUS: f32 = 10.;
+
 /// The gap between islands, before zoom: an expanded sidebar and the island area, split
 /// panes, and a chat or mission and its docked side panel.
-pub const ISLAND_GAP: f32 = 4.;
+pub const ISLAND_GAP: f32 = 5.;
 
 /// The margin between the islands and the window's left, right and bottom edges, before zoom.
 pub const ISLAND_MARGIN: f32 = 6.;
 
-/// The margin above the islands on macOS, before zoom, which centres their headers on the
-/// traffic lights. Windows and Linux have none: the caption bar sits above the islands.
-pub const ISLAND_TOP_MARGIN: f32 = 8.;
+/// The margin above the islands on macOS, before zoom, which keeps slim pane headers aligned
+/// with the traffic lights. Windows and Linux have none: the caption bar sits above the islands.
+pub const ISLAND_TOP_MARGIN: f32 = 7.;
 
-pub fn work_card(collapsed_sidebar: bool) -> Div {
+/// One physical device pixel (`0.5 pt` on 2× Retina, `1 px` on 1× displays).
+pub fn island_hairline_for_scale(scale_factor: f32) -> Pixels {
+    px(1. / scale_factor.max(1.))
+}
+
+/// One physical device pixel on `window`.
+pub fn island_hairline(window: &Window) -> Pixels {
+    island_hairline_for_scale(window.scale_factor())
+}
+
+/// Concentric inner radius for opaque child surfaces that touch an island's
+/// bottom or top rim, since GPUI's `overflow_hidden` clips to a rectangle.
+pub fn island_inner_corner_radius_for(rem_size: Pixels, scale_factor: f32) -> Pixels {
+    (rems(ISLAND_CORNER_RADIUS / 16.).to_pixels(rem_size) - island_hairline_for_scale(scale_factor))
+        .max(px(0.))
+}
+
+/// Concentric inner corner radius on `window`.
+pub fn island_inner_corner_radius(window: &Window) -> Pixels {
+    island_inner_corner_radius_for(window.rem_size(), window.scale_factor())
+}
+
+/// Subtle translucent outer rim for workspace islands, brighter on the focused pane.
+pub fn island_border_color(focused: bool) -> Hsla {
+    if theme::active_variant().is_light() {
+        theme::with_alpha(theme::text(), if focused { 0.22 } else { 0.10 })
+    } else {
+        theme::with_alpha(gpui::white(), if focused { 0.25 } else { 0.10 })
+    }
+}
+
+pub fn work_card(collapsed_sidebar: bool, window: &Window) -> Div {
     div()
         .debug_selector(|| "WORK_CARD".into())
         .relative()
@@ -28,9 +62,9 @@ pub fn work_card(collapsed_sidebar: bool) -> Div {
         .when(collapsed_sidebar, |card| card.ml(rems(ISLAND_MARGIN / 16.)))
         .flex()
         .flex_col()
-        .rounded(rems(12. / 16.))
-        .border_1()
-        .border_color(theme::border())
+        .rounded(rems(ISLAND_CORNER_RADIUS / 16.))
+        .border(island_hairline(window))
+        .border_color(island_border_color(false))
         .bg(theme::bg())
         .overflow_hidden()
 }
@@ -51,4 +85,63 @@ pub fn island_area(collapsed_sidebar: bool) -> Div {
         } else {
             ISLAND_GAP / 16.
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn island_hairline_scales_inversely_with_device_scale_factor() {
+        assert_eq!(island_hairline_for_scale(1.0), px(1.0));
+        assert_eq!(island_hairline_for_scale(2.0), px(0.5));
+        assert_eq!(island_hairline_for_scale(0.5), px(1.0));
+    }
+
+    #[test]
+    fn island_inner_corner_radius_stays_concentric_across_scales_and_zooms() {
+        assert_eq!(island_inner_corner_radius_for(px(16.), 2.0), px(9.5));
+        assert_eq!(island_inner_corner_radius_for(px(16.), 1.0), px(9.0));
+        assert_eq!(island_inner_corner_radius_for(px(24.), 2.0), px(14.5));
+    }
+
+    #[test]
+    fn island_border_color_uses_distinct_focused_and_rest_alpha_rims() {
+        let _guard = crate::theme_snapshot::ThemeGuard::new();
+
+        for dark in [
+            theme::ThemeVariant::Carbon,
+            theme::ThemeVariant::RunnerMidnight,
+            theme::ThemeVariant::CatppuccinMocha,
+        ] {
+            theme::set_active_variant(dark);
+            assert_eq!(
+                island_border_color(true),
+                theme::with_alpha(gpui::white(), 0.25),
+                "{dark:?}"
+            );
+            assert_eq!(
+                island_border_color(false),
+                theme::with_alpha(gpui::white(), 0.10),
+                "{dark:?}"
+            );
+        }
+
+        for light in [
+            theme::ThemeVariant::RunnerLight,
+            theme::ThemeVariant::CatppuccinLatte,
+        ] {
+            theme::set_active_variant(light);
+            assert_eq!(
+                island_border_color(true),
+                theme::with_alpha(theme::text(), 0.22),
+                "{light:?}"
+            );
+            assert_eq!(
+                island_border_color(false),
+                theme::with_alpha(theme::text(), 0.10),
+                "{light:?}"
+            );
+        }
+    }
 }

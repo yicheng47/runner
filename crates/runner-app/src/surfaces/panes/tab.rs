@@ -97,11 +97,11 @@ impl NativeRoot {
             .gap_2()
             .border_b_1()
             .border_color(theme::border())
-            .rounded_tl(rems(11. / 16.))
+            .rounded_tl(rems(9. / 16.))
             .when(
                 !(self.chat_panel_is_open(cx)
                     && side_panel_available(self.settings(cx), PanelSurface::Chat)),
-                |header| header.rounded_tr(rems(11. / 16.)),
+                |header| header.rounded_tr(rems(9. / 16.)),
             )
             .children(sidebar_toggle)
             .children(sidebar_divider)
@@ -425,10 +425,15 @@ impl NativeRoot {
                 .min_h(px(0.))
                 .flex()
                 .flex_col()
-                .rounded(rems(12. / 16.))
-                .border_1()
-                .border_color(theme::border())
+                .rounded(rems(runner_app::ui::work_card::ISLAND_CORNER_RADIUS / 16.))
+                .border(runner_app::ui::work_card::island_hairline(window))
+                .border_color(runner_app::ui::work_card::island_border_color(false))
                 .bg(theme::bg())
+                .map(|page| {
+                    #[cfg(test)]
+                    let page = crate::theme_snapshot::note_fill("LAUNCHER_PAGE", page);
+                    page
+                })
                 .overflow_hidden()
                 .children(runner_app::ui::inset_banner_stack(launcher_banners, 8.))
                 .child(
@@ -487,12 +492,15 @@ impl NativeRoot {
         let pane_animating = active_transition.is_some();
         let allow_resize = !pane_animating;
         let pane_tree = match maximized_leaf {
-            Some(leaf) => self.render_pane_node(&PaneNode::Leaf(leaf), &layout, None, true, cx),
+            Some(leaf) => {
+                self.render_pane_node(&PaneNode::Leaf(leaf), &layout, None, true, window, cx)
+            }
             None => self.render_pane_node(
                 &layout.root,
                 &layout,
                 active_transition.as_ref(),
                 allow_resize,
+                window,
                 cx,
             ),
         };

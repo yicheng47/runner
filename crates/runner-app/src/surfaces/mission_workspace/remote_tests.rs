@@ -115,7 +115,12 @@ fn mission_drawer_island_stacks_below_mission_with_full_height_rail() {
                 assert_eq!(row_gutter.top(), mission.bottom());
                 assert_eq!(row_gutter.bottom(), drawer_island.top());
                 assert!((drawer_island.size.height - px(280. * zoom)).abs() < px(0.5));
-                assert!((drawer_header.size.height - px(40. * zoom)).abs() < px(0.5));
+                assert!(
+                    (drawer_header.size.height
+                        - px(crate::surfaces::panes::TERMINAL_DRAWER_HEADER_HEIGHT * zoom))
+                    .abs()
+                        < px(0.5)
+                );
                 assert!(
                     drawer.left() > drawer_island.left() && drawer.right() < drawer_island.right()
                 );
@@ -130,24 +135,21 @@ fn mission_drawer_island_stacks_below_mission_with_full_height_rail() {
                     workspace.update(cx, |workspace, cx| workspace.drawer_focus.focus(window, cx))
                 });
                 visual.run_until_parked();
-                let focus_border = theme::with_alpha(
-                    theme::text(),
-                    if theme::active_variant().is_light() {
-                        0.22
-                    } else {
-                        0.2
-                    },
+                let inner_radius = visual.update(|window, _| {
+                    runner_app::ui::work_card::island_inner_corner_radius(window)
+                });
+                assert_eq!(
+                    crate::theme_snapshot::recorded_bottom_corners("MISSION_DRAWER_TERMINAL_BODY"),
+                    Some((Some(inner_radius.into()), Some(inner_radius.into())))
                 );
+                let focus_border = runner_app::ui::work_card::island_border_color(true);
+                let rest_border = runner_app::ui::work_card::island_border_color(false);
                 crate::theme_snapshot::assert_border(
                     &mut visual,
                     "MISSION_DRAWER_ISLAND",
                     focus_border,
                 );
-                crate::theme_snapshot::assert_border(
-                    &mut visual,
-                    "MISSION_ISLAND",
-                    theme::border(),
-                );
+                crate::theme_snapshot::assert_border(&mut visual, "MISSION_ISLAND", rest_border);
                 visual.update(|window, cx| {
                     workspace.update(cx, |workspace, cx| workspace.root_focus.focus(window, cx))
                 });
@@ -156,7 +158,7 @@ fn mission_drawer_island_stacks_below_mission_with_full_height_rail() {
                 crate::theme_snapshot::assert_border(
                     &mut visual,
                     "MISSION_DRAWER_ISLAND",
-                    theme::border(),
+                    rest_border,
                 );
                 if collapsed {
                     assert!(
@@ -196,7 +198,7 @@ fn mission_drawer_island_stacks_below_mission_with_full_height_rail() {
                 }
             }
         }
-        for (height, expected_rows) in [(120., 4), (280., 11), (600., 29)] {
+        for (height, expected_rows) in [(120., 4), (280., 12), (600., 30)] {
             workspace.update(&mut visual, |workspace, cx| {
                 workspace.layout.drawer.set_height(height);
                 cx.notify();

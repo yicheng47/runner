@@ -387,6 +387,12 @@ pub(crate) struct SettingsState {
     nav_scrollbar: Entity<Scrollbar>,
     content_scroll: ScrollHandle,
     content_scrollbar: Entity<Scrollbar>,
+    light_theme_scroll: ScrollHandle,
+    dark_theme_scroll: ScrollHandle,
+    light_theme_focus: Vec<FocusHandle>,
+    dark_theme_focus: Vec<FocusHandle>,
+    light_theme_pending_scroll: Rc<std::cell::Cell<Option<usize>>>,
+    dark_theme_pending_scroll: Rc<std::cell::Cell<Option<usize>>>,
     command_install_activity: Option<CommandInstallActivity>,
     command_install_error: Option<(CommandInstallActivity, PathBuf, String)>,
     command_install_task: Option<gpui::Task<()>>,
@@ -398,7 +404,7 @@ impl SettingsState {
     pub(crate) fn new(
         root: Entity<NativeRoot>,
         settings: &AppSettings,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<NativeRoot>,
     ) -> Self {
         let search = cx.new(|input_cx| {
@@ -612,6 +618,16 @@ impl SettingsState {
         let nav_scrollbar = cx.new(|_| Scrollbar::app(nav_scroll.clone(), owner));
         let content_scroll = ScrollHandle::new();
         let content_scrollbar = cx.new(|_| Scrollbar::app(content_scroll.clone(), owner));
+        let light_theme_scroll = ScrollHandle::new();
+        let dark_theme_scroll = ScrollHandle::new();
+        let light_theme_focus: Vec<_> = (0..theme::LightTheme::ALL.len())
+            .map(|_| cx.focus_handle().tab_stop(true).tab_index(0))
+            .collect();
+        let dark_theme_focus: Vec<_> = (0..theme::DarkTheme::ALL.len())
+            .map(|_| cx.focus_handle().tab_stop(true).tab_index(0))
+            .collect();
+        let light_theme_pending_scroll = Rc::new(std::cell::Cell::new(None));
+        let dark_theme_pending_scroll = Rc::new(std::cell::Cell::new(None));
 
         let search_subscription = cx.observe(&search, |this, input, cx| {
             let query = input.read(cx).text().to_owned();
@@ -657,6 +673,27 @@ impl SettingsState {
                 }
             });
         });
+        let mut subscriptions = vec![
+            font_subscription,
+            search_subscription,
+            shortcut_search_subscription,
+            working_dir_subscription,
+            find_interceptor,
+        ];
+        for (index, handle) in light_theme_focus.iter().enumerate() {
+            subscriptions.push(cx.on_focus(handle, window, move |this, window, cx| {
+                if window.last_input_was_keyboard() {
+                    this.scroll_theme_gallery_card_into_view(false, index, cx);
+                }
+            }));
+        }
+        for (index, handle) in dark_theme_focus.iter().enumerate() {
+            subscriptions.push(cx.on_focus(handle, window, move |this, window, cx| {
+                if window.last_input_was_keyboard() {
+                    this.scroll_theme_gallery_card_into_view(true, index, cx);
+                }
+            }));
+        }
         Self {
             remote: settings::remote::RemotePaneState::new(cx),
             sidebar: SidebarSettingsState::new(settings.sidebar.active_session_preset(), cx),
@@ -694,17 +731,17 @@ impl SettingsState {
             nav_scrollbar,
             content_scroll,
             content_scrollbar,
+            light_theme_scroll,
+            dark_theme_scroll,
+            light_theme_focus,
+            dark_theme_focus,
+            light_theme_pending_scroll,
+            dark_theme_pending_scroll,
             command_install_activity: None,
             command_install_error: None,
             command_install_task: None,
             save_generation: 0,
-            _subscriptions: vec![
-                font_subscription,
-                search_subscription,
-                shortcut_search_subscription,
-                working_dir_subscription,
-                find_interceptor,
-            ],
+            _subscriptions: subscriptions,
         }
     }
 
@@ -762,7 +799,10 @@ struct ShortcutConflict {
 /// overlay has no id or handlers, so wheel and click pass through it to the
 /// scroll container.
 const SETTINGS_CONTENT_MAX_WIDTH: f32 = 760.;
-const APPEARANCE_CONTENT_MAX_WIDTH: f32 = 908.;
+// Fits 6 × 144 px theme cards + 5 × 8 px gaps + 24 px horizontal padding + 2 px outer border
+// with a 2 px subpixel cushion across zoom steps so the 6-card Light gallery has zero overflow
+// at desktop widths while the 7-card Dark gallery scrolls cleanly on a single row.
+const APPEARANCE_CONTENT_MAX_WIDTH: f32 = 932.;
 
 fn settings_content_column(
     titlebar_drag_area: Option<impl IntoElement>,
@@ -785,6 +825,7 @@ fn settings_content_column(
                 .id("settings-content-scroll")
                 .size_full()
                 .overflow_y_scroll()
+                .restrict_scroll_to_axis()
                 .scrollbar_width(px(0.))
                 .track_scroll(scroll)
                 .px(horizontal_padding)
@@ -1148,8 +1189,20 @@ impl NativeRoot {
                     self.settings_page.sidebar.editing = current;
                 }
             }
-            SettingsPane::Appearance
-            | SettingsPane::Terminal
+            SettingsPane::Appearance => {
+                let settings = self.settings(cx);
+                let light_index = theme::LightTheme::ALL
+                    .iter()
+                    .position(|choice| *choice == settings.light_app_theme);
+                let dark_index = theme::DarkTheme::ALL
+                    .iter()
+                    .position(|choice| *choice == settings.dark_app_theme);
+                self.settings_page
+                    .light_theme_pending_scroll
+                    .set(light_index);
+                self.settings_page.dark_theme_pending_scroll.set(dark_index);
+            }
+            SettingsPane::Terminal
             | SettingsPane::Shortcuts
             | SettingsPane::SidePanel
             | SettingsPane::Files
@@ -1312,17 +1365,64 @@ impl NativeRoot {
     }
 
     pub(crate) fn set_light_theme(&mut self, theme: LightTheme, cx: &mut Context<Self>) {
-        if self.update_app_settings(cx, true, |settings| {
+        let changed = self.update_app_settings(cx, true, |settings| {
             update_if_changed(&mut settings.light_app_theme, theme)
-        }) {
+        });
+        if self.route == AppRoute::Settings && self.settings_page.pane == SettingsPane::Appearance {
+            if let Some(index) = theme::LightTheme::ALL
+                .iter()
+                .position(|choice| *choice == theme)
+            {
+                self.scroll_theme_gallery_card_into_view(false, index, cx);
+            }
+        }
+        if changed {
             cx.notify();
         }
     }
 
     pub(crate) fn set_dark_theme(&mut self, theme: DarkTheme, cx: &mut Context<Self>) {
-        if self.update_app_settings(cx, true, |settings| {
+        let changed = self.update_app_settings(cx, true, |settings| {
             update_if_changed(&mut settings.dark_app_theme, theme)
-        }) {
+        });
+        if self.route == AppRoute::Settings && self.settings_page.pane == SettingsPane::Appearance {
+            if let Some(index) = theme::DarkTheme::ALL
+                .iter()
+                .position(|choice| *choice == theme)
+            {
+                self.scroll_theme_gallery_card_into_view(true, index, cx);
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn scroll_theme_gallery_card_into_view(
+        &self,
+        dark: bool,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let (scroll, pending, count) = if dark {
+            (
+                &self.settings_page.dark_theme_scroll,
+                &self.settings_page.dark_theme_pending_scroll,
+                theme::DarkTheme::ALL.len(),
+            )
+        } else {
+            (
+                &self.settings_page.light_theme_scroll,
+                &self.settings_page.light_theme_pending_scroll,
+                theme::LightTheme::ALL.len(),
+            )
+        };
+        if scroll.bounds().size.width <= px(0.) {
+            pending.set(Some(index));
+            return;
+        }
+        let zoom = self.settings(cx).app_zoom;
+        if appearance::scroll_theme_card_into_view(scroll, index, count, zoom) {
             cx.notify();
         }
     }

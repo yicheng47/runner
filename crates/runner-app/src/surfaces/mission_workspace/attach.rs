@@ -285,9 +285,12 @@ impl MissionWorkspace {
         };
         let width = (f32::from(bounds.width) - sidebar_width - rail_width - 16.).max(200.);
         let zoom = self.settings(cx).app_zoom;
-        let height = ((drawer_height - (super::panes::TERMINAL_DRAWER_HEADER_HEIGHT + 8. + 24.))
+        let border = 2. * f32::from(runner_app::ui::work_card::island_hairline(window));
+        let height = ((drawer_height
+            - (super::panes::TERMINAL_DRAWER_HEADER_HEIGHT
+                + super::panes::TERMINAL_SURFACE_PADDING_Y))
             * zoom
-            - 2.)
+            - border)
             .max(80. * zoom);
         let font_size = self.settings(cx).terminal_font_size as f32 * self.settings(cx).app_zoom;
         let cell_width = font_size * 0.6;

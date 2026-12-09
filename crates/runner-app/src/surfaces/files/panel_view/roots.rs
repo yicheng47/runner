@@ -647,9 +647,9 @@ impl FilesView {
             .cursor_pointer()
             .text_color(ink)
             .when(open, |element| {
-                element.bg(theme::with_alpha(theme::sidebar_selected(), 0.6))
+                element.bg(theme::with_alpha(theme::surface_selected(), 0.6))
             })
-            .hover(|element| element.bg(theme::with_alpha(theme::sidebar_selected(), 0.6)))
+            .hover(|element| element.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
             .on_click(cx.listener(|this, _, window, cx| this.toggle_picker(window, cx)))
             .child(
                 canvas(move |bounds, _, _| anchor.set(bounds), |_, _, _, _| {})
@@ -689,7 +689,7 @@ impl FilesView {
                 .justify_center()
                 .rounded_md()
                 .cursor_pointer()
-                .hover(|element| element.bg(theme::with_alpha(theme::sidebar_selected(), 0.6)))
+                .hover(|element| element.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
                 .tooltip(move |_, cx| {
                     runner_app::ui::tooltip::tooltip_view(crate::i18n::t(tip_key), cx)
                 })
@@ -749,7 +749,7 @@ impl FilesView {
                             .justify_center()
                             .rounded_md()
                             .cursor_pointer()
-                            .hover(|el| el.bg(theme::with_alpha(theme::sidebar_selected(), 0.6)))
+                            .hover(|el| el.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
                             .tooltip(|_, cx| {
                                 runner_app::ui::tooltip::tooltip_view(
                                     crate::i18n::t("ui.more_actions"),
@@ -932,7 +932,7 @@ impl FilesView {
                 .bg(theme::panel())
                 .cursor_pointer()
                 .when(self.finder.is_some(), |element| {
-                    element.bg(theme::sidebar_selected())
+                    element.bg(theme::surface_selected())
                 })
                 .hover(|element| element.bg(theme::with_alpha(theme::raised(), 0.7)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1063,8 +1063,8 @@ impl FilesView {
                     .gap(px(10.))
                     .rounded_md()
                     .cursor_pointer()
-                    .when(highlighted, |element| element.bg(theme::sidebar_selected()))
-                    .hover(|element| element.bg(theme::with_alpha(theme::sidebar_selected(), 0.6)))
+                    .when(highlighted, |element| element.bg(theme::surface_selected()))
+                    .hover(|element| element.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.activate_picker_item(index, window, cx)
                     }))
@@ -1294,7 +1294,7 @@ impl FilesView {
                 .gap(px(10.))
                 .rounded_md()
                 .cursor_pointer()
-                .hover(|element| element.bg(theme::with_alpha(theme::sidebar_selected(), 0.6)))
+                .hover(|element| element.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
                 .on_click(cx.listener(move |this, _, _, cx| this.set_root(Some(path.clone()), cx)))
                 .child(
                     svg()

@@ -43,20 +43,21 @@ impl NativeRoot {
         missions_settings_pane(self.settings_page.default_crew.clone())
     }
 
-    pub(super) fn render_appearance_settings(
-        &self,
-        gallery_columns: usize,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (light_app_theme, dark_app_theme) = {
+    pub(super) fn render_appearance_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (light_app_theme, dark_app_theme, zoom) = {
             let settings = self.settings(cx);
-            (settings.light_app_theme, settings.dark_app_theme)
+            (
+                settings.light_app_theme,
+                settings.dark_app_theme,
+                settings.app_zoom,
+            )
         };
         let active_is_light = theme::active_variant().is_light();
         let root = cx.entity();
         let light_cards: Vec<_> = theme::LightTheme::ALL
             .into_iter()
-            .map(|choice| {
+            .zip(self.settings_page.light_theme_focus.iter().cloned())
+            .map(|(choice, focus)| {
                 let root = root.clone();
                 ThemeGalleryCard {
                     variant: choice.variant(),
@@ -64,6 +65,7 @@ impl NativeRoot {
                     label: choice.label(),
                     selected: choice == light_app_theme,
                     mode_tag: "LIGHT",
+                    focus,
                     on_select: Rc::new(move |cx| {
                         root.update(cx, |this, cx| this.set_light_theme(choice, cx));
                     }),
@@ -72,7 +74,8 @@ impl NativeRoot {
             .collect();
         let dark_cards: Vec<_> = theme::DarkTheme::ALL
             .into_iter()
-            .map(|choice| {
+            .zip(self.settings_page.dark_theme_focus.iter().cloned())
+            .map(|(choice, focus)| {
                 let root = root.clone();
                 ThemeGalleryCard {
                     variant: choice.variant(),
@@ -80,6 +83,7 @@ impl NativeRoot {
                     label: choice.label(),
                     selected: choice == dark_app_theme,
                     mode_tag: "DARK",
+                    focus,
                     on_select: Rc::new(move |cx| {
                         root.update(cx, |this, cx| this.set_dark_theme(choice, cx));
                     }),
@@ -118,12 +122,23 @@ impl NativeRoot {
                 "appearance.used_while_light",
                 ThemeGallerySelectors {
                     section: "SETTINGS_LIGHT_THEME_GALLERY",
+                    strip_id: "settings-light-theme-strip",
+                    strip: "SETTINGS_LIGHT_THEME_STRIP",
                     title: "SETTINGS_LIGHT_THEME_TITLE",
                     active_pill: "SETTINGS_LIGHT_THEME_ACTIVE_PILL",
                     meta: "SETTINGS_LIGHT_THEME_META",
+                    step_prev_id: "settings-light-theme-step-prev",
+                    step_prev: "SETTINGS_LIGHT_THEME_STEP_PREV",
+                    step_next_id: "settings-light-theme-step-next",
+                    step_next: "SETTINGS_LIGHT_THEME_STEP_NEXT",
+                    fade_left: "SETTINGS_LIGHT_THEME_FADE_LEFT",
+                    fade_right: "SETTINGS_LIGHT_THEME_FADE_RIGHT",
                 },
                 active_is_light,
-                gallery_columns,
+                &self.settings_page.light_theme_scroll,
+                &self.settings_page.light_theme_pending_scroll,
+                root.clone(),
+                zoom,
                 light_cards,
             ))
             .child(theme_gallery_section(
@@ -131,12 +146,23 @@ impl NativeRoot {
                 "appearance.used_while_dark",
                 ThemeGallerySelectors {
                     section: "SETTINGS_DARK_THEME_GALLERY",
+                    strip_id: "settings-dark-theme-strip",
+                    strip: "SETTINGS_DARK_THEME_STRIP",
                     title: "SETTINGS_DARK_THEME_TITLE",
                     active_pill: "SETTINGS_DARK_THEME_ACTIVE_PILL",
                     meta: "SETTINGS_DARK_THEME_META",
+                    step_prev_id: "settings-dark-theme-step-prev",
+                    step_prev: "SETTINGS_DARK_THEME_STEP_PREV",
+                    step_next_id: "settings-dark-theme-step-next",
+                    step_next: "SETTINGS_DARK_THEME_STEP_NEXT",
+                    fade_left: "SETTINGS_DARK_THEME_FADE_LEFT",
+                    fade_right: "SETTINGS_DARK_THEME_FADE_RIGHT",
                 },
                 !active_is_light,
-                gallery_columns,
+                &self.settings_page.dark_theme_scroll,
+                &self.settings_page.dark_theme_pending_scroll,
+                root,
+                zoom,
                 dark_cards,
             ))
             .when(cfg!(target_os = "macos"), |page| page.child(
@@ -422,46 +448,179 @@ impl NativeRoot {
     }
 }
 
+pub(super) const THEME_CARD_WIDTH: f32 = 144.;
+pub(super) const THEME_CARD_GAP: f32 = 8.;
+const THEME_GALLERY_PAD_X: f32 = 12.;
+const THEME_GALLERY_FADE_WIDTH: f32 = 28.;
+
 struct ThemeGalleryCard {
     variant: theme::ThemeVariant,
     key: &'static str,
     label: &'static str,
     selected: bool,
     mode_tag: &'static str,
+    focus: FocusHandle,
     on_select: Rc<dyn Fn(&mut gpui::App)>,
 }
 
 struct ThemeGallerySelectors {
     section: &'static str,
+    strip_id: &'static str,
+    strip: &'static str,
     title: &'static str,
     active_pill: &'static str,
     meta: &'static str,
+    step_prev_id: &'static str,
+    step_prev: &'static str,
+    step_next_id: &'static str,
+    step_next: &'static str,
+    fade_left: &'static str,
+    fade_right: &'static str,
 }
 
+pub(super) fn scroll_theme_card_into_view(
+    scroll: &ScrollHandle,
+    index: usize,
+    count: usize,
+    zoom: f32,
+) -> bool {
+    let viewport = scroll.bounds();
+    if viewport.size.width <= px(0.) {
+        return false;
+    }
+    let max_x = scroll.max_offset().x;
+    let current_x = scroll.offset().x;
+    if max_x <= px(0.5) {
+        if current_x != px(0.) {
+            scroll.set_offset(gpui::point(px(0.), px(0.)));
+            return true;
+        }
+        return false;
+    }
+    let Some(card) = scroll.bounds_for_item(index) else {
+        return false;
+    };
+    let pad_x = px(THEME_GALLERY_PAD_X * zoom);
+    let half_spare = ((viewport.size.width - card.size.width) / 2.).max(px(0.));
+    let fade_clearance = px(THEME_GALLERY_FADE_WIDTH * zoom)
+        .min(half_spare)
+        .max(pad_x.min(half_spare));
+    let visible_left = card.left() + current_x;
+    let visible_right = card.right() + current_x;
+    let next_x = if index == 0 && visible_left < viewport.left() + pad_x {
+        px(0.)
+    } else if index + 1 == count && visible_right > viewport.right() - pad_x {
+        -max_x
+    } else if visible_left < viewport.left() + fade_clearance {
+        (viewport.left() + fade_clearance - card.left()).clamp(-max_x, px(0.))
+    } else if visible_right > viewport.right() - fade_clearance {
+        (viewport.right() - fade_clearance - card.right()).clamp(-max_x, px(0.))
+    } else {
+        return false;
+    };
+    if (next_x - current_x).abs() <= px(0.5) {
+        return false;
+    }
+    scroll.set_offset(gpui::point(next_x, px(0.)));
+    true
+}
+
+fn step_theme_gallery(scroll: &ScrollHandle, forward: bool, zoom: f32) -> bool {
+    let max_x = scroll.max_offset().x;
+    if max_x <= px(0.5) {
+        return false;
+    }
+    let current_x = scroll.offset().x.clamp(-max_x, px(0.));
+    let stride = px((THEME_CARD_WIDTH + THEME_CARD_GAP) * zoom);
+    let snap = stride * 0.35;
+    let next_x = if forward {
+        let candidate = (current_x - stride).max(-max_x);
+        if (candidate - -max_x).abs() <= snap {
+            -max_x
+        } else {
+            candidate
+        }
+    } else {
+        let candidate = (current_x + stride).min(px(0.));
+        if candidate.abs() <= snap {
+            px(0.)
+        } else {
+            candidate
+        }
+    };
+    if (next_x - current_x).abs() <= px(0.5) {
+        return false;
+    }
+    scroll.set_offset(gpui::point(next_x, px(0.)));
+    true
+}
+
+fn theme_gallery_step_button(
+    id: &'static str,
+    selector: &'static str,
+    icon: &'static str,
+    enabled: bool,
+    on_step: impl Fn(&mut gpui::App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .group(id)
+        .debug_selector(move || selector.into())
+        .size(rems(22. / 16.))
+        .flex_none()
+        .rounded(rems(6. / 16.))
+        .border_1()
+        .border_color(theme::border())
+        .bg(theme::panel())
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(!enabled, |button| button.opacity(0.4))
+        .when(enabled, |button| {
+            button
+                .cursor_pointer()
+                .hover(|button| {
+                    button
+                        .border_color(theme::border_strong())
+                        .bg(theme::surface_selected())
+                })
+                .on_click(move |_, _, cx| on_step(cx))
+        })
+        .child(
+            svg()
+                .path(icon)
+                .size(rems(12. / 16.))
+                .text_color(if enabled {
+                    theme::muted()
+                } else {
+                    theme::faint()
+                })
+                .when(enabled, |icon| {
+                    icon.group_hover(id, |icon| icon.text_color(theme::text()))
+                }),
+        )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn theme_gallery_section(
     heading: &'static str,
     meta_key: &'static str,
     selectors: ThemeGallerySelectors,
     in_use: bool,
-    columns: usize,
-    cards: impl IntoIterator<Item = ThemeGalleryCard>,
+    scroll: &ScrollHandle,
+    pending_scroll: &Rc<std::cell::Cell<Option<usize>>>,
+    root: Entity<NativeRoot>,
+    zoom: f32,
+    cards: Vec<ThemeGalleryCard>,
 ) -> AnyElement {
-    let mut rows = Vec::new();
-    let mut iter = cards.into_iter().map(theme_gallery_card);
-    loop {
-        let row: Vec<_> = iter.by_ref().take(columns.max(1)).collect();
-        if row.is_empty() {
-            break;
-        }
-        rows.push(
-            div()
-                .w_full()
-                .flex()
-                .items_start()
-                .gap(rems(8. / 16.))
-                .children(row),
-        );
-    }
+    let card_count = cards.len();
+    let card_elements: Vec<_> = cards.into_iter().map(theme_gallery_card).collect();
+    let rendered_max = scroll.max_offset().x;
+    let overflowing = rendered_max > px(0.5);
+    let rendered_offset = scroll.offset().x.clamp(-rendered_max, px(0.));
+    let can_prev = overflowing && rendered_offset < px(-0.5);
+    let can_next = overflowing && -rendered_offset < rendered_max - px(0.5);
 
     let title = div()
         .text_size(theme::text_body())
@@ -508,6 +667,89 @@ fn theme_gallery_section(
         super::side_panel::snapshot(selectors.active_pill, pill)
     });
 
+    let step_controls = overflowing.then(|| {
+        let prev_scroll = scroll.clone();
+        let prev_root = root.clone();
+        let next_scroll = scroll.clone();
+        let next_root = root.clone();
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(rems(4. / 16.))
+            .child(theme_gallery_step_button(
+                selectors.step_prev_id,
+                selectors.step_prev,
+                "chevron-left.svg",
+                can_prev,
+                move |cx| {
+                    if step_theme_gallery(&prev_scroll, false, zoom) {
+                        prev_root.update(cx, |_, cx| cx.notify());
+                    }
+                },
+            ))
+            .child(theme_gallery_step_button(
+                selectors.step_next_id,
+                selectors.step_next,
+                "chevron-right.svg",
+                can_next,
+                move |cx| {
+                    if step_theme_gallery(&next_scroll, true, zoom) {
+                        next_root.update(cx, |_, cx| cx.notify());
+                    }
+                },
+            ))
+    });
+
+    let fade = |left: bool, selector: &'static str| {
+        let bg = theme::panel();
+        div()
+            .debug_selector(move || selector.into())
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .w(rems(THEME_GALLERY_FADE_WIDTH / 16.))
+            .when(left, |el| el.left_0())
+            .when(!left, |el| el.right_0())
+            .bg(gpui::linear_gradient(
+                if left { 90. } else { 270. },
+                gpui::linear_color_stop(bg, 0.),
+                gpui::linear_color_stop(theme::with_alpha(bg, 0.), 1.),
+            ))
+    };
+
+    // Re-sync overflow fades, step buttons, and any deferred initial scroll once the strip's
+    // prepaint updates `max_offset` and `child_bounds` (e.g. on mount or resize).
+    let sync_scroll = scroll.clone();
+    let sync_pending = pending_scroll.clone();
+    let sync_root = root.downgrade();
+    let sync_canvas = gpui::canvas(
+        move |_bounds, window, cx| {
+            let mut needs_notify = false;
+            if let Some(target_index) = sync_pending.take()
+                && scroll_theme_card_into_view(&sync_scroll, target_index, card_count, zoom)
+            {
+                needs_notify = true;
+            }
+            let actual_max = sync_scroll.max_offset().x;
+            let actual_offset = sync_scroll.offset().x.clamp(-actual_max, px(0.));
+            if (actual_max - rendered_max).abs() > px(0.5)
+                || (actual_offset - rendered_offset).abs() > px(0.5)
+            {
+                needs_notify = true;
+            }
+            if needs_notify {
+                let weak = sync_root.clone();
+                window.defer(cx, move |_, cx| {
+                    let _ = weak.update(cx, |_, cx| cx.notify());
+                });
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_0();
+
     div()
         .debug_selector(move || selectors.section.into())
         .flex()
@@ -529,26 +771,49 @@ fn theme_gallery_section(
                 )
                 .child(
                     div()
-                        .debug_selector(move || selectors.meta.into())
-                        .text_size(theme::text_ui())
-                        .text_color(theme::faint())
-                        .child(crate::i18n::text(meta_key)),
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(rems(8. / 16.))
+                        .child(
+                            div()
+                                .debug_selector(move || selectors.meta.into())
+                                .text_size(theme::text_ui())
+                                .text_color(theme::faint())
+                                .child(crate::i18n::text(meta_key)),
+                        )
+                        .children(step_controls),
                 ),
         )
         .child(
             div()
+                .relative()
                 .w_full()
+                .overflow_hidden()
                 .rounded(rems(12. / 16.))
                 .border_1()
                 .border_color(theme::border())
                 .bg(theme::panel())
-                .pt(rems(1.))
-                .px(rems(12. / 16.))
-                .pb(rems(14. / 16.))
-                .flex()
-                .flex_col()
-                .gap(rems(12. / 16.))
-                .children(rows),
+                .child(
+                    div()
+                        .id(selectors.strip_id)
+                        .debug_selector(move || selectors.strip.into())
+                        .w_full()
+                        .overflow_x_scroll()
+                        .restrict_scroll_to_axis()
+                        .scrollbar_width(px(0.))
+                        .track_scroll(scroll)
+                        .pt(rems(1.))
+                        .px(rems(THEME_GALLERY_PAD_X / 16.))
+                        .pb(rems(14. / 16.))
+                        .flex()
+                        .items_start()
+                        .gap(rems(THEME_CARD_GAP / 16.))
+                        .children(card_elements),
+                )
+                .child(sync_canvas)
+                .when(can_prev, |el| el.child(fade(true, selectors.fade_left)))
+                .when(can_next, |el| el.child(fade(false, selectors.fade_right))),
         )
         .into_any_element()
 }
@@ -591,9 +856,9 @@ fn theme_gallery_card(card: ThemeGalleryCard) -> AnyElement {
             mode_tag.to_ascii_lowercase()
         )))
         .debug_selector(move || format!("APPEARANCE_{mode_tag}_THEME_{key}"))
-        .tab_index(0)
-        .flex_1()
-        .min_w(px(0.))
+        .track_focus(&card.focus)
+        .w(rems(THEME_CARD_WIDTH / 16.))
+        .flex_none()
         .flex()
         .flex_col()
         .gap(rems(7. / 16.))
@@ -779,6 +1044,10 @@ const fn theme_card_selectors(variant: theme::ThemeVariant) -> (&'static str, &'
         theme::ThemeVariant::Carbon => (
             "APPEARANCE_THEME_PREVIEW_carbon",
             "APPEARANCE_THEME_TERMINAL_carbon",
+        ),
+        theme::ThemeVariant::RunnerMidnight => (
+            "APPEARANCE_THEME_PREVIEW_runner-midnight",
+            "APPEARANCE_THEME_TERMINAL_runner-midnight",
         ),
         theme::ThemeVariant::CatppuccinMocha => (
             "APPEARANCE_THEME_PREVIEW_catppuccin-mocha",

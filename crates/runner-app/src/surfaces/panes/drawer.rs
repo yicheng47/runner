@@ -1,6 +1,10 @@
 use super::*;
 
-pub(crate) const TERMINAL_DRAWER_HEADER_HEIGHT: f32 = 40.;
+pub(crate) const TERMINAL_DRAWER_HEADER_HEIGHT: f32 = 34.;
+pub(crate) const TERMINAL_SURFACE_PADDING_TOP: f32 = 4.;
+pub(crate) const TERMINAL_SURFACE_PADDING_BOTTOM: f32 = 10.;
+pub(crate) const TERMINAL_SURFACE_PADDING_Y: f32 =
+    TERMINAL_SURFACE_PADDING_TOP + TERMINAL_SURFACE_PADDING_BOTTOM;
 
 pub(crate) type TerminalDrawerSessionCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
@@ -139,18 +143,24 @@ pub(crate) struct TerminalSurface {
 }
 
 impl TerminalSurface {
-    pub(crate) fn render(self) -> Div {
+    pub(crate) fn render(self, window: &Window) -> Div {
         let background = crate::terminal::element::to_hsla(self.style.palette.background, 1.);
-        div()
+        let inner_radius = runner_app::ui::work_card::island_inner_corner_radius(window);
+        let surface = div()
             .absolute()
             .inset_0()
             .key_context("Terminal")
             .track_focus(&self.focus)
             .flex()
-            .py_3()
+            .pt(rems(TERMINAL_SURFACE_PADDING_TOP / 16.))
+            .pb(rems(TERMINAL_SURFACE_PADDING_BOTTOM / 16.))
             .pl_3()
             .pr_1()
-            .bg(background)
+            .rounded_b(inner_radius)
+            .bg(background);
+        #[cfg(test)]
+        let surface = crate::theme_snapshot::note_bottom_corners("TERMINAL_SURFACE", surface);
+        surface
             .when_some(self.find.clone(), |surface, find| {
                 surface.on_action(move |_: &crate::FindInTerminal, window, cx| {
                     find.update(cx, |find, cx| find.open(window, cx));

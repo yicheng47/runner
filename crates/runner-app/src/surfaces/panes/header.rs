@@ -536,9 +536,7 @@ impl NativeRoot {
                 .flex_none()
                 .flex()
                 .items_center()
-                .ml_1()
-                .gap_1()
-                .child(div().w(rems(1. / 16.)).h(rems(1.)).bg(theme::border()))
+                .ml_2()
                 .child(
                     IconButton::new("open-chat-panel", "panel-right-hidden.svg")
                         .size(IconButtonSize::Sm)
@@ -1246,6 +1244,7 @@ impl NativeRoot {
         let make_collapse_button: Rc<dyn Fn(&mut App) -> AnyElement> = Rc::new(move |_| {
             let collapse_root = collapse_root.clone();
             IconButton::new("collapse-chat-panel", "panel-right-open.svg")
+                .size(IconButtonSize::Sm)
                 .tooltip(crate::i18n::text("ui.collapse_side_panel"))
                 .tooltip_shortcut(collapse_shortcut.clone())
                 .on_press(move |window, cx| {
@@ -1297,8 +1296,9 @@ impl NativeRoot {
             },
             cx,
         );
+        let hairline = runner_app::ui::work_card::island_hairline(window);
         let border = if chat_card || sheet {
-            2.
+            2. * f32::from(hairline)
         } else if border_on {
             1.
         } else {
@@ -1330,9 +1330,9 @@ impl NativeRoot {
             .overflow_hidden()
             .when(chat_card || sheet, |panel| {
                 panel
-                    .rounded(rems(12. / 16.))
-                    .border_1()
-                    .border_color(theme::border())
+                    .rounded(rems(runner_app::ui::work_card::ISLAND_CORNER_RADIUS / 16.))
+                    .border(hairline)
+                    .border_color(runner_app::ui::work_card::island_border_color(false))
                     .bg(theme::bg())
             })
             .when(!chat_card && !sheet && border_on && !maximized, |panel| {

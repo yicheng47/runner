@@ -13623,13 +13623,21 @@ fn remote_terminal_file_uris_preserve_chosen_editor_for_html_and_pdf() {
         crate::platform_ui::PRIMARY_MODIFIER
     );
 
-    // TerminalSurface uses py_3() (12 px top) and pl_3() (12 px left); line
-    // height is ~20 px at 14 px font size.
+    // TerminalSurface uses 4 px top padding and 12 px left padding; compute row
+    // centers from the active font size and line height.
+    let line_height = store.read_with(&visual, |store, _| {
+        store.settings.terminal_font_size as f32 * store.settings.terminal_line_height
+    });
     for (row, expected_path) in [
         (0, PathBuf::from("/tmp/report.html")),
         (1, PathBuf::from("/tmp/spec.pdf")),
     ] {
-        let on_uri = bounds.origin + gpui::point(px(60.), px(20. + row as f32 * 20.));
+        let on_uri = bounds.origin
+            + gpui::point(
+                px(60.),
+                px(crate::surfaces::panes::TERMINAL_SURFACE_PADDING_TOP
+                    + (row as f32 + 0.5) * line_height),
+            );
         // Hover over the remote file URI past the tooltip delay and verify the
         // tooltip stays on Editor (Zed), never local browser or default app.
         visual.simulate_mouse_move(on_uri, None, Modifiers::default());

@@ -1102,7 +1102,7 @@ impl NativeRoot {
             .when(!snapshot.refreshing, |button| {
                 button
                     .cursor_pointer()
-                    .hover(|button| button.bg(theme::sidebar_selected()))
+                    .hover(|button| button.bg(theme::surface_selected()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let core = this.core(cx).clone();
                         let _ = core.usage_refresh(RefreshReason::Button);
@@ -1132,7 +1132,7 @@ impl NativeRoot {
                 .justify_center()
                 .rounded_sm()
                 .cursor_pointer()
-                .hover(|button| button.bg(theme::sidebar_selected()))
+                .hover(|button| button.bg(theme::surface_selected()))
                 .on_click(move |_, window, cx| {
                     let _ = owner.update(cx, |this, cx| {
                         this.usage.close();

@@ -654,11 +654,11 @@ fn runner_skill_row_only_reports_exception_states() {
 }
 
 #[test]
-fn theme_galleries_list_six_themes_per_mode_with_unique_keys_and_matching_lightness() {
+fn theme_galleries_list_six_light_and_seven_dark_themes_with_unique_keys_and_matching_lightness() {
     use crate::theme::{DarkTheme, LightTheme};
 
     assert_eq!(LightTheme::ALL.len(), 6);
-    assert_eq!(DarkTheme::ALL.len(), 6);
+    assert_eq!(DarkTheme::ALL.len(), 7);
 
     let light_keys: Vec<_> = LightTheme::ALL.into_iter().map(LightTheme::key).collect();
     assert_eq!(
@@ -677,6 +677,7 @@ fn theme_galleries_list_six_themes_per_mode_with_unique_keys_and_matching_lightn
         dark_keys,
         [
             "carbon",
+            "runner-midnight",
             "catppuccin-mocha",
             "rose-pine-moon",
             "tokyo-night",
@@ -695,6 +696,7 @@ fn theme_galleries_list_six_themes_per_mode_with_unique_keys_and_matching_lightn
         assert!(!dark.variant().terminal_palette().is_light());
     }
     assert_eq!(DarkTheme::Runner.label(), "Runner");
+    assert_eq!(DarkTheme::RunnerMidnight.label(), "Runner Midnight");
     assert_eq!(LightTheme::parse("codex"), None);
     assert_eq!(DarkTheme::parse("runner-dark"), None);
 }
@@ -1401,7 +1403,7 @@ fn appearance_theme_galleries_update_app_and_terminal_together_and_fit_six_cards
     terminal.test_feed(1, b"ready");
 
     let host = cx.add_window(|window, cx| {
-        window.resize(size(px(1200.), px(900.)));
+        window.resize(size(px(1440.), px(900.)));
         let mut root = NativeRoot::new(
             "theme-galleries".into(),
             temp.path().join("logs"),
@@ -1416,7 +1418,7 @@ fn appearance_theme_galleries_update_app_and_terminal_together_and_fit_six_cards
     });
     cx.run_until_parked();
     let mut window = VisualTestContext::from_window(host.into(), &cx);
-    window.simulate_resize(size(px(1200.), px(900.)));
+    window.simulate_resize(size(px(1440.), px(900.)));
     window.run_until_parked();
 
     assert_eq!(theme::active_variant(), ThemeVariant::CatppuccinMocha);
@@ -1553,30 +1555,41 @@ fn appearance_theme_galleries_update_app_and_terminal_together_and_fit_six_cards
         );
     }
 
-    // All six cards in each gallery stay in one non-overlapping horizontal row.
-    for (gallery_sel, keys) in [
+    // Both galleries stay on a single horizontal row with equal 144 px cards.
+    // At 1440×900, the 6-card Light gallery fits with zero overflow (no fades or step buttons),
+    // while the 7-card Dark gallery overflows horizontally and reveals Solarized Dark via `>`.
+    for (strip_sel, mode_tag, keys) in [
         (
-            "SETTINGS_LIGHT_THEME_GALLERY",
+            "SETTINGS_LIGHT_THEME_STRIP",
+            "LIGHT",
             LightTheme::ALL
                 .into_iter()
                 .map(LightTheme::key)
                 .collect::<Vec<_>>(),
         ),
         (
-            "SETTINGS_DARK_THEME_GALLERY",
+            "SETTINGS_DARK_THEME_STRIP",
+            "DARK",
             DarkTheme::ALL
                 .into_iter()
                 .map(DarkTheme::key)
                 .collect::<Vec<_>>(),
         ),
     ] {
-        let gallery = window.debug_bounds(gallery_sel).unwrap();
-        let mode_tag = if gallery_sel.contains("LIGHT") {
-            "LIGHT"
-        } else {
-            "DARK"
-        };
-        let mut prev_right = gallery.left();
+        let strip = window.debug_bounds(strip_sel).unwrap();
+        let first_card = window
+            .debug_bounds(static_selector(format!(
+                "APPEARANCE_{mode_tag}_THEME_{}",
+                keys[0]
+            )))
+            .unwrap();
+        assert!(
+            (f32::from(first_card.size.width) - 144.).abs() < 1.5,
+            "{mode_tag}: expected 144 px card width, got {:?}",
+            first_card.size.width
+        );
+        let row_top = first_card.top();
+        let mut prev_right = strip.left();
         for key in &keys {
             let card = window
                 .debug_bounds(static_selector(format!(
@@ -1585,8 +1598,15 @@ fn appearance_theme_galleries_update_app_and_terminal_together_and_fit_six_cards
                 .unwrap();
             assert!(card.left() >= prev_right, "{key}: {card:?} {prev_right:?}");
             assert!(
-                card.right() <= gallery.right(),
-                "{key}: {card:?} {gallery:?}"
+                (f32::from(card.top()) - f32::from(row_top)).abs() < 1.5,
+                "{key}: wrapped onto another row: top {:?} vs {row_top:?}",
+                card.top()
+            );
+            assert!(
+                (f32::from(card.size.width) - f32::from(first_card.size.width)).abs() < 1.5,
+                "{key}: card width {:?} stretched vs {:?}",
+                card.size.width,
+                first_card.size.width
             );
             let label = window
                 .debug_bounds(static_selector(format!("APPEARANCE_THEME_LABEL_{key}")))
@@ -1598,6 +1618,93 @@ fn appearance_theme_galleries_update_app_and_terminal_together_and_fit_six_cards
             prev_right = card.right();
         }
     }
+
+    // Light gallery fits all 6 cards cleanly with zero overflow.
+    let light_strip = window.debug_bounds("SETTINGS_LIGHT_THEME_STRIP").unwrap();
+    let solarized_light = window
+        .debug_bounds("APPEARANCE_LIGHT_THEME_solarized-light")
+        .unwrap();
+    assert!(
+        solarized_light.right() <= light_strip.right(),
+        "6th light card overflowed desktop strip: {solarized_light:?} vs {light_strip:?}"
+    );
+    assert!(window
+        .debug_bounds("SETTINGS_LIGHT_THEME_STEP_PREV")
+        .is_none());
+    assert!(window
+        .debug_bounds("SETTINGS_LIGHT_THEME_STEP_NEXT")
+        .is_none());
+    assert!(window
+        .debug_bounds("SETTINGS_LIGHT_THEME_FADE_LEFT")
+        .is_none());
+    assert!(window
+        .debug_bounds("SETTINGS_LIGHT_THEME_FADE_RIGHT")
+        .is_none());
+
+    // Dark gallery overflows on 1 row, shows right fade + step controls, and steps to Solarized Dark.
+    let dark_strip = window.debug_bounds("SETTINGS_DARK_THEME_STRIP").unwrap();
+    let dark_next = window
+        .debug_bounds("SETTINGS_DARK_THEME_STEP_NEXT")
+        .expect("7-card dark gallery should show next step button at 1440×900");
+    assert!(window
+        .debug_bounds("SETTINGS_DARK_THEME_STEP_PREV")
+        .is_some());
+    assert!(window
+        .debug_bounds("SETTINGS_DARK_THEME_FADE_LEFT")
+        .is_none());
+    assert!(window
+        .debug_bounds("SETTINGS_DARK_THEME_FADE_RIGHT")
+        .is_some());
+    let solarized_before = window
+        .debug_bounds("APPEARANCE_DARK_THEME_solarized-dark")
+        .unwrap();
+    assert!(
+        solarized_before.right() > dark_strip.right(),
+        "7th dark card should start past the right edge: {solarized_before:?} vs {dark_strip:?}"
+    );
+
+    window.simulate_click(dark_next.center(), Modifiers::default());
+    window.run_until_parked();
+    let solarized_after = window
+        .debug_bounds("APPEARANCE_DARK_THEME_solarized-dark")
+        .unwrap();
+    assert!(
+        solarized_after.right() <= dark_strip.right() - px(10.),
+        "stepping right must bring Solarized Dark fully inside strip padding: {solarized_after:?} vs {dark_strip:?}"
+    );
+    assert!(window
+        .debug_bounds("SETTINGS_DARK_THEME_FADE_LEFT")
+        .is_some());
+    assert!(window
+        .debug_bounds("SETTINGS_DARK_THEME_FADE_RIGHT")
+        .is_none());
+
+    window.simulate_click(solarized_after.center(), Modifiers::default());
+    window.run_until_parked();
+    assert_eq!(
+        store.read_with(&window, |store, _| store.settings.dark_app_theme),
+        DarkTheme::SolarizedDark
+    );
+    assert_eq!(theme::active_variant(), ThemeVariant::SolarizedDark);
+
+    // Step back left to the beginning and restore Catppuccin Mocha for the remaining assertions.
+    let dark_prev = window
+        .debug_bounds("SETTINGS_DARK_THEME_STEP_PREV")
+        .unwrap();
+    window.simulate_click(dark_prev.center(), Modifiers::default());
+    window.run_until_parked();
+    assert!(window
+        .debug_bounds("SETTINGS_DARK_THEME_FADE_LEFT")
+        .is_none());
+    assert!(window
+        .debug_bounds("SETTINGS_DARK_THEME_FADE_RIGHT")
+        .is_some());
+    let mocha_card = window
+        .debug_bounds("APPEARANCE_DARK_THEME_catppuccin-mocha")
+        .unwrap();
+    window.simulate_click(mocha_card.center(), Modifiers::default());
+    window.run_until_parked();
+    assert_eq!(theme::active_variant(), ThemeVariant::CatppuccinMocha);
 
     // Only the selected light and dark themes show checks; dark gallery meta says "in use now".
     assert!(window
@@ -1765,8 +1872,9 @@ fn appearance_theme_galleries_update_app_and_terminal_together_and_fit_six_cards
         assert_eq!(crate::i18n::text("appearance.active_now"), "当前生效");
     });
 
-    // Narrow windows and zoomed viewports fold into 3×2 rows without wrapping or truncating labels,
-    // and keep Mode controls plus gallery title/Active-now pill/meta non-overlapping in EN and zh-CN.
+    // Narrow windows and zoomed viewports keep both galleries as single-row horizontal sliders
+    // without wrapping or truncating labels, and keep Mode controls plus gallery
+    // title/Active-now pill/meta/step controls non-overlapping in EN and zh-CN.
     for locale in [
         crate::i18n::Locale::English,
         crate::i18n::Locale::SimplifiedChinese,
@@ -1787,11 +1895,19 @@ fn appearance_theme_galleries_update_app_and_terminal_together_and_fit_six_cards
                     .debug_bounds("SETTINGS_LIGHT_THEME_ACTIVE_PILL")
                     .unwrap();
                 let light_meta = window.debug_bounds("SETTINGS_LIGHT_THEME_META").unwrap();
+                let light_prev = window
+                    .debug_bounds("SETTINGS_LIGHT_THEME_STEP_PREV")
+                    .expect("narrow/zoomed light gallery should show step controls");
+                let light_next = window
+                    .debug_bounds("SETTINGS_LIGHT_THEME_STEP_NEXT")
+                    .expect("narrow/zoomed light gallery should show step controls");
                 assert!(
                     light_title.right() < light_pill.left()
                         && light_pill.right() < light_meta.left()
-                        && light_meta.right() <= light_gallery.right(),
-                    "{locale:?} {win_w}x{win_h}@{zoom}: {light_title:?} {light_pill:?} {light_meta:?} in {light_gallery:?}"
+                        && light_meta.right() < light_prev.left()
+                        && light_prev.right() < light_next.left()
+                        && light_next.right() <= light_gallery.right(),
+                    "{locale:?} {win_w}x{win_h}@{zoom}: {light_title:?} {light_pill:?} {light_meta:?} {light_prev:?} {light_next:?} in {light_gallery:?}"
                 );
                 let mode_track = window.debug_bounds("SETTINGS_THEME_MODE").unwrap();
                 assert!(
@@ -1799,93 +1915,85 @@ fn appearance_theme_galleries_update_app_and_terminal_together_and_fit_six_cards
                     "{locale:?} {win_w}x{win_h}@{zoom}: mode track {mode_track:?} overflowed {light_gallery:?}"
                 );
 
-                for (gallery_sel, mode_tag, keys) in [
+                for (mode_tag, prev_sel, next_sel, keys) in [
                     (
-                        "SETTINGS_LIGHT_THEME_GALLERY",
                         "LIGHT",
+                        "SETTINGS_LIGHT_THEME_STEP_PREV",
+                        "SETTINGS_LIGHT_THEME_STEP_NEXT",
                         LightTheme::ALL
                             .into_iter()
                             .map(|choice| (choice.key(), choice.label()))
                             .collect::<Vec<_>>(),
                     ),
                     (
-                        "SETTINGS_DARK_THEME_GALLERY",
                         "DARK",
+                        "SETTINGS_DARK_THEME_STEP_PREV",
+                        "SETTINGS_DARK_THEME_STEP_NEXT",
                         DarkTheme::ALL
                             .into_iter()
                             .map(|choice| (choice.key(), choice.label()))
                             .collect::<Vec<_>>(),
                     ),
                 ] {
-                    let gallery = window.debug_bounds(gallery_sel).unwrap();
-                    let row0_top = window
-                        .debug_bounds(static_selector(format!(
-                            "APPEARANCE_{mode_tag}_THEME_{}",
-                            keys[0].0
-                        )))
-                        .unwrap()
-                        .top();
-                    let row0_bottom = window
-                        .debug_bounds(static_selector(format!(
-                            "APPEARANCE_{mode_tag}_THEME_{}",
-                            keys[0].0
-                        )))
-                        .unwrap()
-                        .bottom();
-                    let row1_top = window
-                        .debug_bounds(static_selector(format!(
-                            "APPEARANCE_{mode_tag}_THEME_{}",
-                            keys[3].0
-                        )))
-                        .unwrap()
-                        .top();
                     assert!(
-                        row1_top >= row0_bottom,
-                        "{win_w}x{win_h}@{zoom} {mode_tag}: {row1_top:?} < {row0_bottom:?}"
+                        window.debug_bounds(prev_sel).is_some()
+                            && window.debug_bounds(next_sel).is_some(),
+                        "{win_w}x{win_h}@{zoom} {mode_tag}: expected overflow step buttons"
                     );
-                    for (row_offset, chunk) in keys.chunks(3).enumerate() {
-                        let mut prev_right = gallery.left();
-                        let expected_top = if row_offset == 0 { row0_top } else { row1_top };
-                        for (key, label_text) in chunk {
-                            let card = window
-                                .debug_bounds(static_selector(format!(
-                                    "APPEARANCE_{mode_tag}_THEME_{key}"
-                                )))
-                                .unwrap();
-                            assert!(card.left() >= prev_right, "{key}: {card:?} {prev_right:?}");
-                            assert!(
-                                card.right() <= gallery.right(),
-                                "{key}: {card:?} {gallery:?}"
-                            );
-                            assert!(
-                                (f32::from(card.top()) - f32::from(expected_top)).abs() < 1.5,
-                                "{key}: top {:?} vs {expected_top:?}",
-                                card.top()
-                            );
-                            prev_right = card.right();
+                    let first_card = window
+                        .debug_bounds(static_selector(format!(
+                            "APPEARANCE_{mode_tag}_THEME_{}",
+                            keys[0].0
+                        )))
+                        .unwrap();
+                    assert!(
+                        (f32::from(first_card.size.width) - 144. * zoom).abs() < 2.0,
+                        "{win_w}x{win_h}@{zoom} {mode_tag}: expected {:?} card width, got {:?}",
+                        144. * zoom,
+                        first_card.size.width
+                    );
+                    let expected_top = first_card.top();
+                    let mut prev_right = first_card.left();
+                    for (key, label_text) in &keys {
+                        let card = window
+                            .debug_bounds(static_selector(format!(
+                                "APPEARANCE_{mode_tag}_THEME_{key}"
+                            )))
+                            .unwrap();
+                        assert!(card.left() >= prev_right, "{key}: {card:?} {prev_right:?}");
+                        assert!(
+                            (f32::from(card.top()) - f32::from(expected_top)).abs() < 1.5,
+                            "{win_w}x{win_h}@{zoom} {key}: wrapped onto another row: top {:?} vs {expected_top:?}",
+                            card.top()
+                        );
+                        assert!(
+                            (f32::from(card.size.width) - f32::from(first_card.size.width)).abs()
+                                < 1.5,
+                            "{key}: card width {:?} stretched vs {:?}",
+                            card.size.width,
+                            first_card.size.width
+                        );
+                        prev_right = card.right();
 
-                            let label_bounds = window
-                                .debug_bounds(static_selector(format!(
-                                    "APPEARANCE_THEME_LABEL_{key}"
-                                )))
-                                .unwrap();
-                            assert!(
-                                label_bounds.size.height <= px(22. * zoom),
-                                "label wrapped at {win_w}x{win_h}@{zoom}: {key} {label_bounds:?}"
-                            );
-                            let shaped_width = shaped_ui_text_width(&mut window, label_text);
-                            assert!(
-                                shaped_width <= label_bounds.size.width,
-                                "{label_text} truncated at {win_w}x{win_h}@{zoom}: needed {shaped_width:?}, got {:?}",
-                                label_bounds.size.width
-                            );
-                        }
+                        let label_bounds = window
+                            .debug_bounds(static_selector(format!("APPEARANCE_THEME_LABEL_{key}")))
+                            .unwrap();
+                        assert!(
+                            label_bounds.size.height <= px(22. * zoom),
+                            "label wrapped at {win_w}x{win_h}@{zoom}: {key} {label_bounds:?}"
+                        );
+                        let shaped_width = shaped_ui_text_width(&mut window, label_text);
+                        assert!(
+                            shaped_width <= label_bounds.size.width,
+                            "{label_text} truncated at {win_w}x{win_h}@{zoom}: needed {shaped_width:?}, got {:?}",
+                            label_bounds.size.width
+                        );
                     }
                 }
             }
         });
     }
-    window.simulate_resize(size(px(1200.), px(900.)));
+    window.simulate_resize(size(px(1440.), px(900.)));
     host.update(&mut window, |root, window, cx| {
         root.set_zoom(1.0, window, cx);
     })
@@ -2526,6 +2634,111 @@ fn appearance_keyboard_tabs_between_theme_cards_and_applies_selection() {
         DarkTheme::RosePineMoon
     );
     assert_eq!(theme::active_variant(), ThemeVariant::RosePineMoon);
+
+    // Tabbing further to the last card (Solarized Dark) scrolls it cleanly inside the strip.
+    let dark_strip = visual.debug_bounds("SETTINGS_DARK_THEME_STRIP").unwrap();
+    for _ in 0..3 {
+        visual.simulate_keystrokes("tab");
+        visual.run_until_parked();
+    }
+    visual.simulate_keystrokes("enter");
+    visual.run_until_parked();
+    assert_eq!(
+        visual.read(|cx| store.read(cx).settings.dark_app_theme),
+        DarkTheme::SolarizedDark
+    );
+    let solarized = visual
+        .debug_bounds("APPEARANCE_DARK_THEME_solarized-dark")
+        .unwrap();
+    assert!(
+        solarized.left() >= dark_strip.left() && solarized.right() <= dark_strip.right(),
+        "keyboard focus must scroll Solarized Dark into strip view: {solarized:?} vs {dark_strip:?}"
+    );
+
+    // Leaving and re-entering Appearance with an off-screen theme selected scrolls it into view.
+    host.update(&mut visual, |root, window, cx| {
+        root.enter_settings_pane(SettingsPane::General, window, cx);
+        root.settings_page
+            .dark_theme_scroll
+            .set_offset(gpui::point(px(0.), px(0.)));
+    })
+    .unwrap();
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        root.enter_settings_pane(SettingsPane::Appearance, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let dark_strip = visual.debug_bounds("SETTINGS_DARK_THEME_STRIP").unwrap();
+    let solarized_reentered = visual
+        .debug_bounds("APPEARANCE_DARK_THEME_solarized-dark")
+        .unwrap();
+    assert!(
+        solarized_reentered.left() >= dark_strip.left()
+            && solarized_reentered.right() <= dark_strip.right(),
+        "re-entering Appearance must scroll selected Solarized Dark into view: {solarized_reentered:?} vs {dark_strip:?}"
+    );
+
+    // Pressing and releasing on the visible edge of a partially clipped card must not
+    // shift the card out from under the cursor on mouse-down before mouse-up delivers the click.
+    host.update(&mut visual, |root, window, cx| {
+        root.set_dark_theme(DarkTheme::Runner, cx);
+        root.settings_page
+            .dark_theme_scroll
+            .set_offset(gpui::point(px(0.), px(0.)));
+        window.refresh();
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let dark_strip = visual.debug_bounds("SETTINGS_DARK_THEME_STRIP").unwrap();
+    let (clipped_choice, clipped_before) = DarkTheme::ALL
+        .into_iter()
+        .find_map(|choice| {
+            let bounds = visual
+                .debug_bounds(static_selector(format!(
+                    "APPEARANCE_DARK_THEME_{}",
+                    choice.key()
+                )))
+                .unwrap();
+            (bounds.left() < dark_strip.right() - px(4.) && bounds.right() > dark_strip.right())
+                .then_some((choice, bounds))
+        })
+        .expect("960×700 dark strip must have a partially clipped card at its right edge");
+    let visible_right = clipped_before.right().min(dark_strip.right());
+    let edge_point = gpui::point(visible_right - px(3.), clipped_before.center().y);
+    visual.simulate_mouse_down(edge_point, gpui::MouseButton::Left, Modifiers::default());
+    visual.run_until_parked();
+    let clipped_mid = visual
+        .debug_bounds(static_selector(format!(
+            "APPEARANCE_DARK_THEME_{}",
+            clipped_choice.key()
+        )))
+        .unwrap();
+    assert!(
+        (f32::from(clipped_mid.left()) - f32::from(clipped_before.left())).abs() < 0.5,
+        "mouse-down on partially clipped card must not scroll it away before mouse-up: before={clipped_before:?} mid={clipped_mid:?}"
+    );
+    assert_eq!(
+        visual.read(|cx| store.read(cx).settings.dark_app_theme),
+        DarkTheme::Runner
+    );
+    visual.simulate_mouse_up(edge_point, gpui::MouseButton::Left, Modifiers::default());
+    visual.run_until_parked();
+    assert_eq!(
+        visual.read(|cx| store.read(cx).settings.dark_app_theme),
+        clipped_choice,
+        "releasing on the visible edge must still activate the partially clipped card"
+    );
+    let clipped_after = visual
+        .debug_bounds(static_selector(format!(
+            "APPEARANCE_DARK_THEME_{}",
+            clipped_choice.key()
+        )))
+        .unwrap();
+    assert!(
+        clipped_after.left() >= dark_strip.left() && clipped_after.right() <= dark_strip.right(),
+        "activating the partially clipped card must reveal it cleanly after click: {clipped_after:?} vs {dark_strip:?}"
+    );
 }
 
 #[test]
@@ -2910,14 +3123,45 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
     });
 
     // Opening Status menu allows toggling Stopped without closing the menu.
+    // Status trigger and unchecked checkbox use solid theme::bg() (matching StyledSelect),
+    // even under Glass window material.
     let status_trigger = visual
         .debug_bounds("SETTINGS_SIDEBAR_STATUS_TRIGGER")
         .unwrap();
+    crate::theme_snapshot::assert_fill_color(
+        &mut visual,
+        "SETTINGS_SIDEBAR_STATUS_TRIGGER",
+        Some(crate::theme::bg()),
+    );
     visual.simulate_click(status_trigger.center(), Default::default());
     visual.run_until_parked();
     assert!(visual
         .debug_bounds("SETTINGS_SIDEBAR_STATUS_MENU")
         .is_some());
+    assert_eq!(
+        crate::theme_snapshot::recorded_fill("SETTINGS_SIDEBAR_STATUS_CHECKBOX_UNCHECKED"),
+        Some(gpui::Fill::from(crate::theme::bg()))
+    );
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings.window_material = runner_app::appearance::WindowMaterial::Glass;
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    visual.run_until_parked();
+    crate::theme_snapshot::assert_fill_color(
+        &mut visual,
+        "SETTINGS_SIDEBAR_STATUS_TRIGGER",
+        Some(crate::theme::bg()),
+    );
+    assert_eq!(
+        crate::theme_snapshot::recorded_fill("SETTINGS_SIDEBAR_STATUS_CHECKBOX_UNCHECKED"),
+        Some(gpui::Fill::from(crate::theme::bg()))
+    );
     let stopped_opt = visual
         .debug_bounds("SETTINGS_SIDEBAR_STATUS_OPT:stopped")
         .unwrap();

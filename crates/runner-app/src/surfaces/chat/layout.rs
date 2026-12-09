@@ -102,7 +102,7 @@ impl NativeRoot {
         }
         let was_maximized = self.panes.is_pane_maximized(&original, pane_id);
         let zoom = self.settings(cx).app_zoom;
-        let bounds = self.split_pane_bounds(&original.id, pane_id, cx);
+        let bounds = self.split_pane_bounds(&original.id, pane_id, window, cx);
         if !matches!(
             split_decision(bounds, orientation, zoom),
             SplitDecision::Allowed
@@ -120,6 +120,7 @@ impl NativeRoot {
                     &original,
                     pane_id,
                     zoom,
+                    runner_app::ui::work_card::island_hairline(window),
                 );
             }
             cx.notify();

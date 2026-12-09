@@ -157,6 +157,10 @@ fn card(
         .justify_center()
         .p_6()
         .occlude()
+        .rounded_b(rems(9. / 16.))
+        .when(matches!(group_kind, GroupKind::MissionDrawer), |scrim| {
+            scrim.rounded_t(rems(9. / 16.))
+        })
         .bg(theme::with_alpha(theme::bg(), 0.85));
     if matches!(
         group_kind,
@@ -319,6 +323,16 @@ pub(crate) fn measure_panes<E: ParentElement>(
     chats: &[&AttachedChat],
     style: super::element::TerminalStyle,
 ) -> E {
+    measure_panes_with_padding(surface, chats, style, 12., 12.)
+}
+
+pub(crate) fn measure_panes_with_padding<E: ParentElement>(
+    surface: E,
+    chats: &[&AttachedChat],
+    style: super::element::TerminalStyle,
+    top_px: f32,
+    bottom_px: f32,
+) -> E {
     let interactions = chats
         .iter()
         .map(|chat| chat.terminal_interaction.clone())
@@ -328,7 +342,8 @@ pub(crate) fn measure_panes<E: ParentElement>(
             .absolute()
             .inset_0()
             .flex()
-            .py_3()
+            .pt(rems(top_px / 16.))
+            .pb(rems(bottom_px / 16.))
             .pl_3()
             .pr_1()
             .child(

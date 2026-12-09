@@ -1009,14 +1009,14 @@ fn search_pill_is_strictly_places_only_and_preserves_runtime_icons_and_context()
 }
 
 #[test]
-fn switch_theme_catalog_lists_all_twelve_themes_grouped_dark_then_light() {
+fn switch_theme_catalog_lists_all_thirteen_themes_grouped_dark_then_light() {
     let settings = AppSettings::default();
     let items = switch_theme_items(
         &settings,
         ThemeVariant::Carbon,
-        Some(ThemeVariant::CatppuccinMocha),
+        Some(ThemeVariant::RunnerMidnight),
     );
-    assert_eq!(items.len(), 12);
+    assert_eq!(items.len(), 13);
     let visible = build_visible_palette(&items, "", &[]);
     assert_eq!(
         visible
@@ -1025,7 +1025,7 @@ fn switch_theme_catalog_lists_all_twelve_themes_grouped_dark_then_light() {
             .map(|group| (group.group, group.items.len()))
             .collect::<Vec<_>>(),
         [
-            (PaletteGroup::DarkThemes, 6),
+            (PaletteGroup::DarkThemes, 7),
             (PaletteGroup::LightThemes, 6)
         ]
     );
@@ -1034,6 +1034,7 @@ fn switch_theme_catalog_lists_all_twelve_themes_grouped_dark_then_light() {
         visible.groups[0].items[0].context.as_deref(),
         Some("Active")
     );
+    assert_eq!(visible.groups[0].items[1].label, "Runner Midnight");
     assert_eq!(
         visible.groups[0].items[1].context.as_deref(),
         Some("Previewing · Enter to apply, Esc to revert")
@@ -1482,15 +1483,15 @@ fn switch_theme_pill_previews_live_reverts_on_esc_and_backspace_and_persists_on_
     });
     assert_eq!(theme::active_variant(), ThemeVariant::Carbon);
 
-    // Arrow down -> live preview Catppuccin Mocha without mutating saved AppSettings.
+    // Arrow down -> live preview Runner Midnight without mutating saved AppSettings.
     harness.visual.simulate_keystrokes("down");
     harness.visual.run_until_parked();
-    assert_eq!(theme::active_variant(), ThemeVariant::CatppuccinMocha);
+    assert_eq!(theme::active_variant(), ThemeVariant::RunnerMidnight);
     harness.read_root(|root, cx| {
         assert_eq!(root.settings(cx).dark_app_theme, DarkTheme::Runner);
         assert_eq!(
             root.app_store.read(cx).theme_preview(),
-            Some(ThemeVariant::CatppuccinMocha)
+            Some(ThemeVariant::RunnerMidnight)
         );
     });
 
@@ -1510,7 +1511,7 @@ fn switch_theme_pill_previews_live_reverts_on_esc_and_backspace_and_persists_on_
     harness.visual.run_until_parked();
     harness.visual.simulate_keystrokes("down down");
     harness.visual.run_until_parked();
-    assert_eq!(theme::active_variant(), ThemeVariant::RosePineMoon);
+    assert_eq!(theme::active_variant(), ThemeVariant::CatppuccinMocha);
     harness.visual.simulate_keystrokes("backspace");
     harness.visual.run_until_parked();
     assert_eq!(theme::active_variant(), ThemeVariant::Carbon);
@@ -1526,7 +1527,7 @@ fn switch_theme_pill_previews_live_reverts_on_esc_and_backspace_and_persists_on_
     harness.visual.run_until_parked();
     harness.visual.simulate_keystrokes("down");
     harness.visual.run_until_parked();
-    assert_eq!(theme::active_variant(), ThemeVariant::CatppuccinMocha);
+    assert_eq!(theme::active_variant(), ThemeVariant::RunnerMidnight);
     let pill_dismiss = harness
         .visual
         .debug_bounds("COMMAND_PALETTE_PILL_DISMISS")
@@ -1846,7 +1847,7 @@ fn theme_preview_is_owned_per_palette_and_clears_when_previewing_window_closes()
     visual_b.run_until_parked();
     assert_eq!(theme::active_variant(), ThemeVariant::Carbon);
 
-    // Window A previews Catppuccin Mocha inside [Switch theme].
+    // Window A previews Runner Midnight inside [Switch theme].
     visual_a.update(|window, cx| {
         palette_a.update(cx, |palette, cx| {
             palette.open(window, cx);
@@ -1856,10 +1857,10 @@ fn theme_preview_is_owned_per_palette_and_clears_when_previewing_window_closes()
     visual_a.run_until_parked();
     visual_a.simulate_keystrokes("down");
     visual_a.run_until_parked();
-    assert_eq!(theme::active_variant(), ThemeVariant::CatppuccinMocha);
+    assert_eq!(theme::active_variant(), ThemeVariant::RunnerMidnight);
     assert_eq!(
         store.read_with(&cx, |store, _| store.theme_preview()),
-        Some(ThemeVariant::CatppuccinMocha)
+        Some(ThemeVariant::RunnerMidnight)
     );
 
     // Window B opens an ordinary [Search] palette and dismisses with Esc; Window A's preview stays.
@@ -1872,9 +1873,9 @@ fn theme_preview_is_owned_per_palette_and_clears_when_previewing_window_closes()
     assert!(!palette_b.read_with(&visual_b, |palette, _| palette.is_open()));
     assert_eq!(
         store.read_with(&cx, |store, _| store.theme_preview()),
-        Some(ThemeVariant::CatppuccinMocha)
+        Some(ThemeVariant::RunnerMidnight)
     );
-    assert_eq!(theme::active_variant(), ThemeVariant::CatppuccinMocha);
+    assert_eq!(theme::active_variant(), ThemeVariant::RunnerMidnight);
 
     // Closing Window A via native close teardown clears its preview and restores persisted theme.
     window_a
@@ -1971,19 +1972,19 @@ fn switch_theme_apply_resolves_live_persisted_mode_after_interleaved_window_edit
         ThemeIntent::Light
     );
 
-    // 3. Return to Window A, highlight Catppuccin Mocha (a dark theme), and press Enter.
+    // 3. Return to Window A, highlight Runner Midnight (a dark theme), and press Enter.
     // Apply time must inspect the live persisted mode (Light) and flip ThemeIntent to Dark.
     visual_a.simulate_keystrokes("down");
     visual_a.run_until_parked();
-    assert_eq!(theme::active_variant(), ThemeVariant::CatppuccinMocha);
+    assert_eq!(theme::active_variant(), ThemeVariant::RunnerMidnight);
     visual_a.simulate_keystrokes("enter");
     visual_a.run_until_parked();
 
     assert!(!palette_a.read_with(&visual_a, |palette, _| palette.is_open()));
-    assert_eq!(theme::active_variant(), ThemeVariant::CatppuccinMocha);
+    assert_eq!(theme::active_variant(), ThemeVariant::RunnerMidnight);
     store.read_with(&cx, |store, _| {
         assert_eq!(store.settings.app_theme, ThemeIntent::Dark);
-        assert_eq!(store.settings.dark_app_theme, DarkTheme::CatppuccinMocha);
+        assert_eq!(store.settings.dark_app_theme, DarkTheme::RunnerMidnight);
         assert_eq!(store.theme_preview(), None);
     });
 

@@ -419,7 +419,7 @@ impl UnifiedViewer {
                         element
                             .cursor_pointer()
                             .hover(|element| {
-                                element.bg(theme::with_alpha(theme::sidebar_selected(), 0.6))
+                                element.bg(theme::with_alpha(theme::surface_selected(), 0.6))
                             })
                             .tooltip(move |_, cx| {
                                 runner_app::ui::tooltip::tooltip_view(open_in_label.clone(), cx)
@@ -442,14 +442,14 @@ impl UnifiedViewer {
                     .justify_center()
                     .rounded_r_md()
                     .when(self.open_in_open, |element| {
-                        element.bg(theme::sidebar_selected())
+                        element.bg(theme::surface_selected())
                     })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .when(!deleted, |element| {
                         element
                             .cursor_pointer()
                             .hover(|element| {
-                                element.bg(theme::with_alpha(theme::sidebar_selected(), 0.6))
+                                element.bg(theme::with_alpha(theme::surface_selected(), 0.6))
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_in_open = !this.open_in_open;
@@ -500,7 +500,7 @@ impl UnifiedViewer {
                 .when(!disabled, |element| {
                     element
                         .cursor_pointer()
-                        .hover(|element| element.bg(theme::sidebar_selected()))
+                        .hover(|element| element.bg(theme::surface_selected()))
                         .when_some(on_click, |element, on_click| {
                             element.on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
                         })

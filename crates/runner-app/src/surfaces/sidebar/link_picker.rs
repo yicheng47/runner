@@ -220,8 +220,8 @@ impl Render for LinkPicker {
                         .gap(rems(8. / 16.))
                         .rounded(rems(4. / 16.))
                         .cursor_pointer()
-                        .when(active, |row| row.bg(theme::sidebar_selected()))
-                        .hover(|row| row.bg(theme::sidebar_selected()))
+                        .when(active, |row| row.bg(theme::surface_selected()))
+                        .hover(|row| row.bg(theme::surface_selected()))
                         .child(super::elements::sidebar_icon(&chat.icon(), true))
                         .child(
                             div()

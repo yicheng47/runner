@@ -253,12 +253,14 @@ fn stopped_chat_card(
         } else {
             1.
         };
-        div()
+        let inner_radius = crate::ui::work_card::island_inner_corner_radius(window);
+        let scrim = div()
             .size_full()
             .flex()
             .justify_center()
             .items_center()
             .p_4()
+            .rounded_b(inner_radius)
             .bg(theme::with_alpha(theme::bg(), 0.7))
             .child(
                 div()
@@ -354,7 +356,10 @@ fn stopped_chat_card(
                                 .on_press(move |window, cx| primary(window, cx)),
                             )
                     })),
-            )
+            );
+        #[cfg(test)]
+        let scrim = crate::theme_snapshot::note_bottom_corners("SESSION_ENDED_SCRIM", scrim);
+        scrim
     })
     .absolute()
     .inset_0()
@@ -362,7 +367,7 @@ fn stopped_chat_card(
 }
 
 impl RenderOnce for SessionOverlay {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let id = self.id.clone();
         match self.kind {
             SessionOverlayKind::Starting | SessionOverlayKind::Resuming => {
@@ -410,6 +415,7 @@ impl RenderOnce for SessionOverlay {
                 .flex()
                 .items_center()
                 .justify_center()
+                .rounded_b(crate::ui::work_card::island_inner_corner_radius(window))
                 .bg(theme::with_alpha(theme::bg(), 0.95))
                 .child(
                     div()
@@ -534,12 +540,13 @@ impl RenderOnce for SessionOverlay {
                         }))
                         .into_any_element()
                 };
-                div()
+                let scrim = div()
                     .absolute()
                     .inset_0()
                     .flex()
                     .justify_center()
                     .px_4()
+                    .rounded_b(crate::ui::work_card::island_inner_corner_radius(window))
                     .bg(theme::with_alpha(theme::bg(), 0.7))
                     .items_end()
                     .pb(rems(56. / 16.))
@@ -570,8 +577,11 @@ impl RenderOnce for SessionOverlay {
                                     .child(subtitle),
                             )
                             .child(actions),
-                    )
-                    .into_any_element()
+                    );
+                #[cfg(test)]
+                let scrim =
+                    crate::theme_snapshot::note_bottom_corners("SESSION_ENDED_SCRIM", scrim);
+                scrim.into_any_element()
             }
         }
     }
@@ -602,6 +612,7 @@ mod tests {
 
     #[test]
     fn centered_chat_card_preserves_bottom_padding() {
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
         let mut cx = TestAppContext::single();
         let window = cx.add_window(|window, _| {
             window.set_rem_size(px(20.8));
@@ -613,6 +624,12 @@ mod tests {
         });
         cx.run_until_parked();
         let mut window = VisualTestContext::from_window(window.into(), &cx);
+        let inner_radius =
+            window.update(|window, _| crate::ui::work_card::island_inner_corner_radius(window));
+        assert_eq!(
+            crate::theme_snapshot::recorded_bottom_corners("SESSION_ENDED_SCRIM"),
+            Some((Some(inner_radius.into()), Some(inner_radius.into())))
+        );
         let card = window
             .debug_bounds("SESSION_ENDED_CARD")
             .expect("card bounds");
@@ -841,11 +858,18 @@ mod tests {
 
     #[test]
     fn mission_wide_card_keeps_its_bottom_placement_and_two_actions() {
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
         let mut cx = TestAppContext::single();
         let host = cx.add_window(|_, _| MissionPausedOverlayTest);
         let mut visual = VisualTestContext::from_window(host.into(), &cx);
         visual.simulate_resize(gpui::size(px(1000.), px(800.)));
         visual.run_until_parked();
+        let inner_radius =
+            visual.update(|window, _| crate::ui::work_card::island_inner_corner_radius(window));
+        assert_eq!(
+            crate::theme_snapshot::recorded_bottom_corners("SESSION_ENDED_SCRIM"),
+            Some((Some(inner_radius.into()), Some(inner_radius.into())))
+        );
         let card = visual.debug_bounds("SESSION_ENDED_CARD").unwrap();
         let actions = visual.debug_bounds("SESSION_ENDED_ACTIONS").unwrap();
         assert_eq!(card.size.width, px(672.));

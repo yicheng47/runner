@@ -42,7 +42,7 @@ fn osc11_reports_runner_background() {
     let term = feed(b"\x1b]11;?\x07");
     let reply = color_reply(&term, 257);
     assert!(
-        reply.contains("1515/1616/1b1b"),
+        reply.contains("1c1c/1d1d/2323"),
         "OSC 11 should report the Runner background, got {reply:?}"
     );
 }

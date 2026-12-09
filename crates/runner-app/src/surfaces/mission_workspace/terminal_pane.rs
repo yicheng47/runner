@@ -28,13 +28,15 @@ impl MissionWorkspace {
         );
         let terminal_background =
             crate::terminal::element::to_hsla(self.terminal_style(cx).palette.background, 1.);
+        let inner_radius = runner_app::ui::work_card::island_inner_corner_radius(window);
         if self.presentation.is_remote() {
             let mut pane = div()
                 .absolute()
                 .inset_0()
                 .overflow_hidden()
+                .rounded_b(inner_radius)
                 .bg(terminal_background)
-                .child(self.remote_terminal_content(&session_id, cx));
+                .child(self.remote_terminal_content(&session_id, window, cx));
             pane = match overlay {
                 SlotOverlayState::Stopped => {
                     pane.child(self.render_stopped_slot_overlay(&session, cx))
@@ -105,6 +107,7 @@ impl MissionWorkspace {
             .py_3()
             .pl_3()
             .pr_1()
+            .rounded_b(inner_radius)
             .bg(terminal_background)
             .opacity(match overlay {
                 SlotOverlayState::Starting | SlotOverlayState::Resuming => 0.,
@@ -172,6 +175,7 @@ impl MissionWorkspace {
             .absolute()
             .inset_0()
             .overflow_hidden()
+            .rounded_b(inner_radius)
             .bg(terminal_background)
             .child(terminal_surface);
         if let Some(blocked) = (session.session.status == SessionStatus::Running)
