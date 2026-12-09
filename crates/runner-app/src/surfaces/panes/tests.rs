@@ -7894,6 +7894,101 @@ fn split_and_close_animation_suppress_terminal_resizes_until_settle_and_preserve
     assert!((p2_mid.center().x - p2_t0.center().x).abs() < px(1.5));
     assert!((p2_mid.center().y - p2_t0.center().y).abs() < px(1.5));
 
+    // Click inside the overlapping incoming card and on the settled divider while p1 is still
+    // receding underneath: neither click may leak to p1 behind Layer 1, while clicking through
+    // the unobstructed source spacer on p1's left half still reaches p1.
+    host_mirror.inputs.lock().unwrap().clear();
+    let overlap_pt = point(
+        (p2_mid.left() + p1_mid.right()) / 2.,
+        p2_mid.bottom() - px(40.),
+    );
+    assert!(
+        p1_mid.contains(&overlap_pt) && p2_mid.contains(&overlap_pt),
+        "precondition: overlap point {overlap_pt:?} must lie inside both p1_mid {p1_mid:?} and p2_mid {p2_mid:?}"
+    );
+    visual.simulate_mouse_down(
+        overlap_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    visual.simulate_mouse_up(
+        overlap_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    visual.run_until_parked();
+    visual.simulate_keystrokes("j");
+    visual.run_until_parked();
+    let launcher_after_overlap_click = window
+        .read_with(&visual, |root, cx| {
+            let key = super::PaneKey::new(&tab_id, &incoming_id);
+            let target = root.front_page_client(cx).target;
+            root.launchers.pane_query_text(&target, &key, cx)
+        })
+        .unwrap();
+    assert_eq!(
+        launcher_after_overlap_click.as_deref(),
+        Some("abcj"),
+        "clicking overlapping incoming launcher must keep typing inside launcher"
+    );
+    assert!(
+        host_mirror.inputs.lock().unwrap().is_empty(),
+        "clicking overlapping incoming card must not leak focus or keystrokes to receding source"
+    );
+
+    let settled_divider_pt = point(
+        p1_t0.left() + (p2_mid.center().x - p1_t0.left()) * (2. / 3.),
+        p1_mid.center().y,
+    );
+    assert!(
+        p1_mid.contains(&settled_divider_pt),
+        "precondition: settled divider {settled_divider_pt:?} must overlap receding p1_mid {p1_mid:?}"
+    );
+    visual.simulate_mouse_down(
+        settled_divider_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    visual.simulate_mouse_up(
+        settled_divider_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |root, window, _| {
+            assert!(
+                !root.attached["direct-agent"]
+                    .terminal_focus
+                    .is_focused(window),
+                "clicking settled divider during split must not focus receding source underneath"
+            );
+        })
+        .unwrap();
+
+    let unobstructed_source_pt = point(p1_mid.left() + px(40.), p1_mid.center().y);
+    visual.simulate_mouse_down(
+        unobstructed_source_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    visual.simulate_mouse_up(
+        unobstructed_source_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |root, window, _| {
+            assert!(
+                root.attached["direct-agent"]
+                    .terminal_focus
+                    .is_focused(window),
+                "clicking unobstructed source through Layer 1 spacer must still focus source pane"
+            );
+        })
+        .unwrap();
+
     // Settle (t = 250 ms): transition clears, 50/50 settled, p2 bloomed symmetrically from
     // 62% -> 100% around its fixed midpoint, and exactly 1 PTY resize pushed.
     visual.executor().advance_clock(Duration::from_millis(200));

@@ -276,6 +276,7 @@ impl NativeRoot {
                             .child(
                                 div()
                                     .flex_none()
+                                    .occlude()
                                     .w(gpui::relative(scale))
                                     .h(gpui::relative(scale))
                                     .min_w(px(0.))
@@ -301,7 +302,7 @@ impl NativeRoot {
                                 container.flex_col()
                             })
                             .child(a_spacer)
-                            .child(gutter)
+                            .child(gutter.occlude())
                             .child(b_slot);
                         div()
                             .relative()
