@@ -273,7 +273,7 @@ fn router_holds_startup_deliveries_until_hook_turn_completion_and_resets_on_resu
         fixture.manager.release_settled_startup(
             "session",
             &output.stop_flag(),
-            now + Duration::from_secs(60),
+            now + Duration::from_secs(59),
         );
         fixture.held();
         if let Some(app) = app {
@@ -2232,7 +2232,7 @@ fn a_codex_chat_takes_reports_once_its_startup_output_settles_only_where_no_trus
             crate::router::DeliveryReadiness::Starting,
             "inside the startup grace"
         );
-        manager.release_settled_startup(id, &stop, now + Duration::from_secs(60));
+        manager.release_settled_startup(id, &stop, now + Duration::from_secs(59));
         manager.report_readiness(id)
     };
     let settle = |screen: &[u8]| settle_session(&id, screen);
@@ -2393,7 +2393,7 @@ fn a_chat_started_with_a_first_turn_takes_no_report_until_that_turn_completes() 
     starting("ready, but the first turn has not run");
     let now = Instant::now();
     manager.startup_output(&id, &stop, b"> first turn", now);
-    manager.release_settled_startup(&id, &stop, now + Duration::from_secs(60));
+    manager.release_settled_startup(&id, &stop, now + Duration::from_secs(59));
     starting("settled output does not open a fresh chat's gate");
     status(runner_terminal::program_status::State::Working);
     starting("the first turn is running");
@@ -2516,16 +2516,16 @@ fn antigravity_startup_holds_for_program_status_and_falls_back_to_output_grace()
             fixture.manager.release_settled_startup(
                 "session",
                 &launch,
-                now + Duration::from_secs(60),
+                now + Duration::from_secs(59),
             );
             fixture.held();
 
-            // Startup auth/trust Blocked must also hold past output grace.
+            // Startup auth/trust Blocked holds inside the 60s first-turn deadline.
             emit(b"\x1b]7501;state=blocked:kind=auth:msg=U2lnbiBpbg\x07");
             fixture.manager.release_settled_startup(
                 "session",
                 &launch,
-                now + Duration::from_secs(120),
+                now + Duration::from_secs(59),
             );
             fixture.held();
 
@@ -2558,6 +2558,77 @@ fn antigravity_startup_holds_for_program_status_and_falls_back_to_output_grace()
             );
             fixture.submitted();
         }
+    }
+
+    // Startup auth/trust Blocked that never starts a turn within 60s releases the startup
+    // gate with one warning, surfaces NeedsYou (HumanInteraction) without typing into the
+    // prompt, and delivers once the prompt clears.
+    {
+        let fixture = StartupFixture::new();
+        fixture.queue("queued behind stalled auth");
+        let now = Instant::now();
+        let output = fixture.launch(Runtime::Antigravity.key(), true, now);
+        let launch = output.stop_flag();
+        let pool = db::open_pool(&fixture._dir.path().join("terminal.db")).unwrap();
+        let events: Arc<dyn SessionEvents> = Arc::new(Capture::default());
+        let terminal = fixture
+            .manager
+            .create_terminal("session", 80, 24, &pool, &events)
+            .unwrap();
+        fixture
+            .manager
+            .session_state("session")
+            .unwrap()
+            .lock()
+            .unwrap()
+            .terminal = Some(terminal);
+        fixture
+            .manager
+            .session_state("session")
+            .unwrap()
+            .lock()
+            .unwrap()
+            .model
+            .set_program_status_authority(true);
+
+        let emit = |bytes: &[u8]| {
+            fixture
+                .manager
+                .startup_output("session", &launch, bytes, now);
+            fixture
+                .manager
+                .ingest_output_chunk("session", Some("mission"), bytes, events.as_ref());
+        };
+
+        emit(b"\x1b]7501;state=idle:app=agy\x07");
+        emit(b"\x1b]7501;state=blocked:kind=auth:msg=U2lnbiBpbg\x07");
+        fixture
+            .manager
+            .release_settled_startup("session", &launch, now + Duration::from_secs(59));
+        fixture.held();
+        assert!(mission_warnings(&fixture.log).is_empty());
+
+        fixture
+            .manager
+            .release_settled_startup("session", &launch, now + Duration::from_secs(120));
+        fixture.drive();
+        assert_eq!(
+            fixture.manager.delivery_readiness("session"),
+            crate::router::DeliveryReadiness::NeedsYou
+        );
+        assert_eq!(
+            fixture.manager.reserve_delivery("session").unwrap(),
+            DeliveryReservation::HumanInteraction
+        );
+        assert!(
+            fixture.fake.inputs.lock().unwrap().is_empty(),
+            "notice must not be typed while auth prompt is still active"
+        );
+        assert_eq!(mission_warnings(&fixture.log).len(), 1);
+
+        emit(b"\x1b]7501;state=idle:app=agy\x07");
+        fixture.submitted();
+        assert_eq!(mission_warnings(&fixture.log).len(), 1);
     }
 
     // Resume / blank chat (pending_turn = false): holds on Blocked, releases immediately on Idle.
@@ -2770,7 +2841,7 @@ fn codex_no_osc_startup_releases_queued_delivery_after_trust_and_first_turn_whil
         .startup_output("session", &launch, b"Do you trust this folder?", now);
     fixture
         .manager
-        .release_settled_startup("session", &launch, now + Duration::from_secs(60));
+        .release_settled_startup("session", &launch, now + Duration::from_secs(59));
     fixture.held();
 
     fixture.manager.publish_agent_event(
@@ -3167,4 +3238,855 @@ fn codex_trusted_direct_first_turn_with_disabled_hooks_emits_unavailable_and_set
         "real PtyRuntime must emit ProgramIdentityUnavailable for direct --disable hooks so trusted first-turn settles"
     );
     manager.kill(id).unwrap();
+}
+
+fn mission_warnings(log: &EventLog) -> Vec<String> {
+    log.read_from(0)
+        .unwrap()
+        .into_iter()
+        .filter(|entry| {
+            entry.event.kind == runner_core::model::EventKind::Signal
+                && entry.event.from == "router"
+                && entry.event.signal_type.as_ref().map(SignalType::as_str)
+                    == Some("mission_warning")
+        })
+        .filter_map(|entry| {
+            entry.event.payload["message"]
+                .as_str()
+                .map(ToOwned::to_owned)
+        })
+        .collect()
+}
+
+#[test]
+fn opencode_first_turn_failure_before_working_releases_startup_gate_without_warning() {
+    use crate::session::state::agent::ProgramOutcomePolicy;
+    use runner_terminal::program_status::State as P;
+
+    for expected in [TurnOutcome::Failed, TurnOutcome::Interrupted] {
+        let fixture = StartupFixture::new();
+        fixture.queue("task waiting on first turn");
+        let now = Instant::now();
+        let output = fixture.launch(Runtime::OpenCode.key(), true, now);
+        let launch = output.stop_flag();
+        fixture.program_status("opencode", P::Idle, None);
+        fixture
+            .manager
+            .startup_output("session", &launch, b"OpenCode banner", now);
+        fixture
+            .manager
+            .release_settled_startup("session", &launch, now + Duration::from_secs(59));
+        fixture.held();
+
+        fixture.manager.publish_agent_event(
+            "session",
+            AgentEvent::ProgramSessionOutcome {
+                outcome: expected,
+                policy: ProgramOutcomePolicy::DeferWhileNativeActive,
+                session_id: "ses_root".into(),
+                ended_at_ms: crate::session::clock::state_now().wall_millis + 10,
+                superseded: false,
+            },
+            &Capture::default(),
+        );
+        assert_eq!(
+            fixture.manager.agent_status("session").observation.outcome,
+            Some(expected)
+        );
+        fixture.submitted();
+        assert!(
+            mission_warnings(&fixture.log).is_empty(),
+            "settled {expected:?} outcome must not emit a startup timeout warning"
+        );
+    }
+}
+
+#[test]
+fn pending_first_turn_deadline_releases_at_60s_after_first_output_with_one_warning() {
+    use runner_terminal::program_status::State as P;
+
+    // 1. Both with OSC 7501 Idle and with zero OSC/hooks: waits for first output, holds at 59s,
+    // releases at 60s with exactly one mission warning, delivers queued messages, and stays silent
+    // on later ticks.
+    for with_osc_idle in [true, false] {
+        let fixture = StartupFixture::new();
+        fixture.queue("queued while stuck in Starting");
+        let spawn_at = Instant::now();
+        let output = fixture.launch(Runtime::OpenCode.key(), true, spawn_at);
+        let launch = output.stop_flag();
+
+        if with_osc_idle {
+            fixture.program_status("opencode", P::Idle, None);
+        } else {
+            fixture.manager.note_forwarder_transition(
+                "session",
+                SessionActivityState::Idle,
+                StatusSource::Forwarder,
+            );
+        }
+
+        // Slow TUI boot before any output must not start the 60s countdown.
+        let after_slow_boot = spawn_at + Duration::from_secs(90);
+        fixture
+            .manager
+            .release_settled_startup("session", &launch, after_slow_boot);
+        fixture.held();
+        assert!(mission_warnings(&fixture.log).is_empty());
+
+        // First output starts the 60s countdown; 59s later is still held.
+        fixture
+            .manager
+            .startup_output("session", &launch, b"OpenCode TUI", after_slow_boot);
+        fixture.manager.release_settled_startup(
+            "session",
+            &launch,
+            after_slow_boot + Duration::from_secs(59),
+        );
+        fixture.held();
+        assert!(mission_warnings(&fixture.log).is_empty());
+
+        // At exactly 60s after first output, gate releases once with one mission warning.
+        fixture.manager.release_settled_startup(
+            "session",
+            &launch,
+            after_slow_boot + Duration::from_secs(60),
+        );
+        fixture.submitted();
+        let warnings = mission_warnings(&fixture.log);
+        assert_eq!(
+            warnings.len(),
+            1,
+            "with_osc_idle={with_osc_idle}: {warnings:?}"
+        );
+        assert_eq!(
+            warnings[0],
+            "@tester's first turn was not confirmed within 60s; Runner is delivering its messages anyway. Check its terminal.",
+        );
+
+        // Further ticks and a late Windows paste timeout never emit a second warning.
+        fixture.manager.release_settled_startup(
+            "session",
+            &launch,
+            after_slow_boot + Duration::from_secs(120),
+        );
+        fixture.manager.release_stalled_first_turn(
+            "session",
+            &launch,
+            super::super::startup::StartupTimeoutReason::WindowsPaste(Duration::from_secs(30)),
+        );
+        assert_eq!(mission_warnings(&fixture.log).len(), 1);
+    }
+
+    // 2. First turn that starts inside the 60s window (either OSC Working or hook
+    // ProgramTurnConfirmed) keeps today's behavior with no timeout release and no warning.
+    for by_hook_turn in [false, true] {
+        let fixture = StartupFixture::new();
+        fixture.queue("queued behind active first turn");
+        let now = Instant::now();
+        let output = fixture.launch(Runtime::OpenCode.key(), true, now);
+        let launch = output.stop_flag();
+        fixture.program_status("opencode", P::Idle, None);
+        fixture
+            .manager
+            .startup_output("session", &launch, b"OpenCode TUI", now);
+        if by_hook_turn {
+            fixture.manager.publish_agent_event(
+                "session",
+                AgentEvent::ProgramTurnConfirmed {
+                    conversation_changed: false,
+                    prompt: None,
+                },
+                &Capture::default(),
+            );
+        } else {
+            fixture.program_status("opencode", P::Working, None);
+        }
+        fixture.manager.release_settled_startup(
+            "session",
+            &launch,
+            now + Duration::from_secs(3600),
+        );
+        fixture.manager.release_stalled_first_turn(
+            "session",
+            &launch,
+            super::super::startup::StartupTimeoutReason::WindowsPaste(Duration::from_secs(30)),
+        );
+        fixture.held();
+        assert!(mission_warnings(&fixture.log).is_empty());
+        if by_hook_turn {
+            fixture.program_status("opencode", P::Working, None);
+        }
+        fixture.program_status("opencode", P::Idle, None);
+        fixture.submitted();
+        assert!(mission_warnings(&fixture.log).is_empty());
+    }
+
+    // 3. Resumed session (pending_turn = false) is unaffected by the first-turn deadline.
+    {
+        let fixture = StartupFixture::new();
+        fixture.queue("queued on resumed slot");
+        let now = Instant::now();
+        let output = fixture.launch(Runtime::OpenCode.key(), false, now);
+        let launch = output.stop_flag();
+        fixture
+            .manager
+            .startup_output("session", &launch, b"resuming", now);
+        fixture.manager.release_settled_startup(
+            "session",
+            &launch,
+            now + Duration::from_secs(3600),
+        );
+        fixture.manager.release_stalled_first_turn(
+            "session",
+            &launch,
+            super::super::startup::StartupTimeoutReason::WindowsPaste(Duration::from_secs(30)),
+        );
+        fixture.held();
+        assert!(mission_warnings(&fixture.log).is_empty());
+        fixture.program_status("opencode", P::Idle, None);
+        fixture.submitted();
+        assert!(mission_warnings(&fixture.log).is_empty());
+    }
+
+    // 4. Windows paste timeout firing first releases immediately with one warning, and the
+    // later 60s gate tick does not post a second warning.
+    {
+        let fixture = StartupFixture::new();
+        fixture.queue("queued on Windows batch shim");
+        let now = Instant::now();
+        let output = fixture.launch(Runtime::OpenCode.key(), true, now);
+        let launch = output.stop_flag();
+        fixture.manager.note_forwarder_transition(
+            "session",
+            SessionActivityState::Idle,
+            StatusSource::Forwarder,
+        );
+        fixture
+            .manager
+            .startup_output("session", &launch, b"OpenCode TUI", now);
+        fixture.manager.release_stalled_first_turn(
+            "session",
+            &launch,
+            super::super::startup::StartupTimeoutReason::WindowsPaste(Duration::from_secs(30)),
+        );
+        fixture.submitted();
+        let warnings = mission_warnings(&fixture.log);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(
+            warnings[0],
+            "@tester's first turn was not confirmed within 30s; Runner is delivering its messages anyway. Check its terminal.",
+        );
+
+        fixture
+            .manager
+            .release_settled_startup("session", &launch, now + Duration::from_secs(60));
+        assert_eq!(mission_warnings(&fixture.log).len(), 1);
+    }
+
+    // 5. Direct chat report gates (both for_trusted_reports and untrusted for_reports) with
+    // pending_turn = true release silently at 60s after first output (not at 59s), while
+    // pending_turn = false keeps holding an untrusted startup prompt indefinitely.
+    {
+        let app_data = tempfile::tempdir().unwrap();
+        let pool = pool_with_schema();
+        let mut oc_role = role("opencode", &[]);
+        oc_role.runtime = Runtime::OpenCode.key().into();
+        insert_role_row(&pool.get().unwrap(), &oc_role);
+        let mut codex_role = role("codex", &[]);
+        codex_role.id = ulid::Ulid::new().to_string();
+        codex_role.handle = "codex-tester".into();
+        codex_role.runtime = Runtime::Codex.key().into();
+        let codex_home = tempfile::tempdir().unwrap();
+        codex_role.env.insert(
+            "CODEX_HOME".into(),
+            codex_home.path().to_str().unwrap().into(),
+        );
+        insert_role_row(&pool.get().unwrap(), &codex_role);
+        let fake = fake_runtime();
+        let manager = mgr_with_fake(None, fake.clone());
+
+        for (agent_role, first_turn, expect_release_at_60s) in [
+            (&oc_role, Some("Wait for @codex."), true),
+            (&codex_role, Some("Wait for @codex."), true),
+            (&codex_role, None, false),
+        ] {
+            let direct = manager
+                .spawn_direct(
+                    agent_role,
+                    DirectLaunch {
+                        cwd: Some(app_data.path().to_str().unwrap().into()),
+                        initial_prompt: first_turn.map(str::to_owned),
+                        ..Default::default()
+                    },
+                    app_data.path(),
+                    pool.clone(),
+                    capture(),
+                )
+                .unwrap()
+                .id;
+            manager.note_forwarder_transition(
+                &direct,
+                SessionActivityState::Idle,
+                StatusSource::Forwarder,
+            );
+            let stop = manager
+                .session_state(&direct)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .handle
+                .as_ref()
+                .unwrap()
+                .stop
+                .clone();
+            let now = Instant::now();
+            manager.startup_output(&direct, &stop, b"TUI prompt", now);
+            manager.release_settled_startup(&direct, &stop, now + Duration::from_secs(59));
+            assert_eq!(
+                manager.report_readiness(&direct),
+                crate::router::DeliveryReadiness::Starting,
+                "runtime={} first_turn={first_turn:?} at 59s",
+                agent_role.runtime
+            );
+            manager.release_settled_startup(&direct, &stop, now + Duration::from_secs(60));
+            let expected = if expect_release_at_60s {
+                crate::router::DeliveryReadiness::Ready { idle: true }
+            } else {
+                crate::router::DeliveryReadiness::Starting
+            };
+            assert_eq!(
+                manager.report_readiness(&direct),
+                expected,
+                "runtime={} first_turn={first_turn:?} at 60s",
+                agent_role.runtime
+            );
+            manager.kill(&direct).unwrap();
+        }
+    }
+}
+
+#[test]
+fn pending_first_turn_deadline_releases_after_identity_loss_and_continual_output() {
+    for (runtime, emit_identity_unavailable) in [(Runtime::OpenCode.key(), true), ("custom", false)]
+    {
+        let fixture = StartupFixture::new();
+        fixture.queue("queued behind continual repaints");
+        let spawn_at = Instant::now();
+        let output = fixture.launch(runtime, true, spawn_at);
+        let launch = output.stop_flag();
+        fixture.manager.note_forwarder_transition(
+            "session",
+            SessionActivityState::Idle,
+            StatusSource::Forwarder,
+        );
+        if emit_identity_unavailable {
+            fixture.manager.publish_agent_event(
+                "session",
+                AgentEvent::ProgramIdentityUnavailable,
+                &Capture::default(),
+            );
+        }
+
+        // Cursor repaints every second prevent output_settled's quiet window from ever firing,
+        // so the 60s first-turn deadline must still release the pending first turn.
+        for sec in 0..60 {
+            let tick = spawn_at + Duration::from_secs(sec);
+            fixture
+                .manager
+                .startup_output("session", &launch, b"\x1b[1;1H", tick);
+            fixture
+                .manager
+                .release_settled_startup("session", &launch, tick);
+            fixture.held();
+            assert!(
+                mission_warnings(&fixture.log).is_empty(),
+                "runtime={runtime} sec={sec}"
+            );
+        }
+
+        let deadline = spawn_at + Duration::from_secs(60);
+        fixture
+            .manager
+            .startup_output("session", &launch, b"\x1b[1;1H", deadline);
+        fixture
+            .manager
+            .release_settled_startup("session", &launch, deadline);
+        fixture.submitted();
+        let warnings = mission_warnings(&fixture.log);
+        assert_eq!(warnings.len(), 1, "runtime={runtime}: {warnings:?}");
+        assert_eq!(
+            warnings[0],
+            "@tester's first turn was not confirmed within 60s; Runner is delivering its messages anyway. Check its terminal.",
+            "runtime={runtime}"
+        );
+    }
+}
+
+#[test]
+fn pending_first_turn_deadline_releases_pre_turn_blocked_to_needs_you() {
+    use runner_terminal::program_status::State as P;
+
+    for use_windows_paste_timeout in [false, true] {
+        let fixture = StartupFixture::new();
+        fixture.queue("queued behind pre-turn blocked");
+        let now = Instant::now();
+        let output = fixture.launch(Runtime::OpenCode.key(), true, now);
+        let launch = output.stop_flag();
+        fixture.program_status("opencode", P::Idle, None);
+        fixture.program_status("opencode", P::Blocked, Some("auth"));
+        fixture
+            .manager
+            .startup_output("session", &launch, b"Sign in to continue", now);
+
+        fixture
+            .manager
+            .release_settled_startup("session", &launch, now + Duration::from_secs(59));
+        fixture.held();
+        assert!(mission_warnings(&fixture.log).is_empty());
+
+        if use_windows_paste_timeout {
+            assert!(
+                fixture.manager.release_stalled_first_turn(
+                    "session",
+                    &launch,
+                    super::super::startup::StartupTimeoutReason::WindowsPaste(Duration::from_secs(
+                        30
+                    )),
+                ),
+                "Windows paste timeout must release a pre-turn Blocked startup gate"
+            );
+            assert!(
+                !fixture.manager.release_stalled_first_turn(
+                    "session",
+                    &launch,
+                    super::super::startup::StartupTimeoutReason::WindowsPaste(Duration::from_secs(
+                        30
+                    )),
+                ),
+                "second release_stalled_first_turn must return false once gate is cleared"
+            );
+        } else {
+            fixture.manager.release_settled_startup(
+                "session",
+                &launch,
+                now + Duration::from_secs(60),
+            );
+        }
+
+        fixture.drive();
+        assert_eq!(
+            fixture.manager.delivery_readiness("session"),
+            crate::router::DeliveryReadiness::NeedsYou,
+            "use_windows_paste_timeout={use_windows_paste_timeout}"
+        );
+        assert_eq!(
+            fixture.manager.reserve_delivery("session").unwrap(),
+            DeliveryReservation::HumanInteraction,
+            "use_windows_paste_timeout={use_windows_paste_timeout}"
+        );
+        assert!(
+            fixture.fake.inputs.lock().unwrap().is_empty(),
+            "notice must stay queued until pre-turn Blocked clears"
+        );
+        let warnings = mission_warnings(&fixture.log);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let expected_secs = if use_windows_paste_timeout { 30 } else { 60 };
+        assert_eq!(
+            warnings[0],
+            format!(
+                "@tester's first turn was not confirmed within {expected_secs}s; Runner is delivering its messages anyway. Check its terminal."
+            ),
+        );
+
+        fixture.program_status("opencode", P::Idle, None);
+        fixture.submitted();
+        assert_eq!(mission_warnings(&fixture.log).len(), 1);
+    }
+}
+
+#[test]
+fn pending_first_turn_warning_survives_event_log_lock_contention() {
+    use fs2::FileExt;
+    use runner_terminal::program_status::State as P;
+    use std::fs::OpenOptions;
+
+    let fixture = StartupFixture::new();
+    fixture.queue("queued during log contention");
+    let now = Instant::now();
+    let output = fixture.launch(Runtime::OpenCode.key(), true, now);
+    let launch = output.stop_flag();
+    fixture.program_status("opencode", P::Idle, None);
+    fixture
+        .manager
+        .startup_output("session", &launch, b"OpenCode TUI", now);
+
+    // Hold the exclusive flock on this same thread: if release_settled_startup blocked on
+    // EventLog::append it would deadlock here.
+    let blocker = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(cfg!(windows))
+        .append(!cfg!(windows))
+        .open(fixture.log.path())
+        .unwrap();
+    blocker.lock_exclusive().unwrap();
+
+    let started = Instant::now();
+    fixture
+        .manager
+        .release_settled_startup("session", &launch, now + Duration::from_secs(60));
+    assert!(
+        started.elapsed() < ci_scaled_budget(Duration::from_secs(2)),
+        "release_settled_startup must stay non-blocking under event-log contention"
+    );
+    // Gate release and queued delivery proceed even while the event log lock is held.
+    fixture.submitted();
+
+    blocker.unlock().unwrap();
+    drop(blocker);
+
+    let deadline = Instant::now() + ci_scaled_budget(Duration::from_secs(5));
+    let warnings = loop {
+        let warnings = mission_warnings(&fixture.log);
+        if !warnings.is_empty() {
+            break warnings;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "startup mission_warning was dropped after event-log lock release"
+        );
+        std::thread::yield_now();
+    };
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(
+        warnings[0],
+        "@tester's first turn was not confirmed within 60s; Runner is delivering its messages anyway. Check its terminal.",
+    );
+
+    // Later ticks must not emit a duplicate warning.
+    fixture
+        .manager
+        .release_settled_startup("session", &launch, now + Duration::from_secs(120));
+    assert_eq!(mission_warnings(&fixture.log).len(), 1);
+}
+
+#[test]
+fn opencode_first_turn_root_session_finished_releases_idle_gate_without_warning() {
+    use runner_terminal::program_status::State as P;
+
+    let persist_root_key = |fixture: &StartupFixture, key: Option<&str>| {
+        fixture.manager.publish_model_event(
+            "session",
+            SessionEvent::KeyPersisted(crate::session::state::PersistKey {
+                key: key.map(str::to_owned),
+                generation: "g1".into(),
+                origin: crate::session::state::KeyOrigin::Rekeyed,
+            }),
+            &Capture::default(),
+        );
+    };
+
+    // 1. Pending OpenCode first turn: first output + root OSC Idle with no observed OSC Working.
+    // Cleared root key + offscreen finish, foreign finish, and superseded finish all keep the
+    // gate held; verified non-superseded root completion releases immediately with zero warnings.
+    {
+        let fixture = StartupFixture::new();
+        fixture.queue("queued behind fast first turn");
+        let now = Instant::now();
+        let output = fixture.launch(Runtime::OpenCode.key(), true, now);
+        let launch = output.stop_flag();
+        persist_root_key(&fixture, Some("ses_offscreen"));
+        persist_root_key(&fixture, None);
+        fixture
+            .manager
+            .startup_output("session", &launch, b"OpenCode TUI", now);
+        fixture.program_status("opencode", P::Idle, None);
+        fixture
+            .manager
+            .release_settled_startup("session", &launch, now + Duration::from_secs(59));
+        fixture.held();
+
+        let ended_at_ms = crate::session::clock::state_now().wall_millis + 10;
+        fixture.manager.publish_agent_event(
+            "session",
+            AgentEvent::ProgramSessionFinished {
+                session_id: "ses_offscreen".into(),
+                ended_at_ms,
+                superseded: false,
+            },
+            &Capture::default(),
+        );
+        fixture.held();
+
+        persist_root_key(&fixture, Some("ses_root"));
+        fixture.manager.publish_agent_event(
+            "session",
+            AgentEvent::ProgramSessionFinished {
+                session_id: "ses_foreign".into(),
+                ended_at_ms: ended_at_ms + 5,
+                superseded: false,
+            },
+            &Capture::default(),
+        );
+        fixture.held();
+
+        fixture.manager.publish_agent_event(
+            "session",
+            AgentEvent::ProgramSessionFinished {
+                session_id: "ses_root".into(),
+                ended_at_ms: ended_at_ms + 10,
+                superseded: true,
+            },
+            &Capture::default(),
+        );
+        fixture.held();
+
+        fixture.manager.publish_agent_event(
+            "session",
+            AgentEvent::ProgramSessionFinished {
+                session_id: "ses_root".into(),
+                ended_at_ms: ended_at_ms + 20,
+                superseded: false,
+            },
+            &Capture::default(),
+        );
+        fixture.submitted();
+
+        fixture
+            .manager
+            .release_settled_startup("session", &launch, now + Duration::from_secs(60));
+        assert!(
+            mission_warnings(&fixture.log).is_empty(),
+            "verified root completion must not emit a startup timeout warning"
+        );
+    }
+
+    // 2. Preserve the startup hold while native OSC Working is active even if a root
+    // ProgramSessionFinished arrives ahead of the trailing OSC Idle.
+    {
+        let fixture = StartupFixture::new();
+        fixture.queue("queued behind native working turn");
+        let now = Instant::now();
+        let output = fixture.launch(Runtime::OpenCode.key(), true, now);
+        let launch = output.stop_flag();
+        persist_root_key(&fixture, Some("ses_root"));
+        fixture
+            .manager
+            .startup_output("session", &launch, b"OpenCode TUI", now);
+        fixture.program_status("opencode", P::Idle, None);
+        fixture.program_status("opencode", P::Working, None);
+
+        fixture.manager.publish_agent_event(
+            "session",
+            AgentEvent::ProgramSessionFinished {
+                session_id: "ses_root".into(),
+                ended_at_ms: crate::session::clock::state_now().wall_millis + 10,
+                superseded: false,
+            },
+            &Capture::default(),
+        );
+        fixture.held();
+        assert!(mission_warnings(&fixture.log).is_empty());
+
+        fixture.program_status("opencode", P::Idle, None);
+        fixture.submitted();
+        assert!(mission_warnings(&fixture.log).is_empty());
+    }
+
+    // 3. Verified root ProgramSessionFinished arriving during pre-turn Blocked(auth) clears the
+    // startup gate so NeedsYou protects the prompt without a false 60s warning, and trailing Idle
+    // delivers the queued notice.
+    {
+        let fixture = StartupFixture::new();
+        fixture.queue("queued behind blocked then finished");
+        let now = Instant::now();
+        let output = fixture.launch(Runtime::OpenCode.key(), true, now);
+        let launch = output.stop_flag();
+        persist_root_key(&fixture, Some("ses_root"));
+        fixture
+            .manager
+            .startup_output("session", &launch, b"Sign in to continue", now);
+        fixture.program_status("opencode", P::Blocked, Some("auth"));
+        fixture.held();
+
+        fixture.manager.publish_agent_event(
+            "session",
+            AgentEvent::ProgramSessionFinished {
+                session_id: "ses_root".into(),
+                ended_at_ms: crate::session::clock::state_now().wall_millis + 10,
+                superseded: false,
+            },
+            &Capture::default(),
+        );
+        fixture.drive();
+        assert_eq!(
+            fixture.manager.delivery_readiness("session"),
+            crate::router::DeliveryReadiness::NeedsYou
+        );
+        assert_eq!(
+            fixture.manager.reserve_delivery("session").unwrap(),
+            DeliveryReservation::HumanInteraction
+        );
+        assert!(
+            fixture.fake.inputs.lock().unwrap().is_empty(),
+            "notice must stay held behind NeedsYou while auth prompt is open"
+        );
+        fixture
+            .manager
+            .release_settled_startup("session", &launch, now + Duration::from_secs(60));
+        assert!(
+            mission_warnings(&fixture.log).is_empty(),
+            "verified root completion during Blocked must not emit a 60s warning"
+        );
+
+        fixture.program_status("opencode", P::Idle, None);
+        fixture.submitted();
+        assert!(mission_warnings(&fixture.log).is_empty());
+    }
+}
+
+#[test]
+fn pending_first_turn_timeout_records_child_only_osc_receipt_and_ignores_reset() {
+    use runner_terminal::program_status::{Report, State as P, Update};
+
+    // 1. OpenCode child-only OSC 7501 report reaches the daemon and is intentionally discarded
+    // from the root observation, yet the 60s timeout diagnostic still records program_status=true.
+    {
+        let fixture = StartupFixture::new();
+        fixture.queue("queued behind child-only osc");
+        let now = Instant::now();
+        let output = fixture.launch(Runtime::OpenCode.key(), true, now);
+        let launch = output.stop_flag();
+        let pool = db::open_pool(&fixture._dir.path().join("terminal.db")).unwrap();
+        let events: Arc<dyn SessionEvents> = Arc::new(Capture::default());
+        let terminal = fixture
+            .manager
+            .create_terminal("session", 80, 24, &pool, &events)
+            .unwrap();
+        fixture
+            .manager
+            .session_state("session")
+            .unwrap()
+            .lock()
+            .unwrap()
+            .terminal = Some(terminal);
+        fixture.manager.note_forwarder_transition(
+            "session",
+            SessionActivityState::Idle,
+            StatusSource::Forwarder,
+        );
+
+        let child_osc = b"\x1b]7501;id=child-1:state=working:app=opencode\x07";
+        fixture
+            .manager
+            .startup_output("session", &launch, child_osc, now);
+        fixture
+            .manager
+            .ingest_output_chunk("session", Some("mission"), child_osc, events.as_ref());
+        assert!(
+            fixture
+                .manager
+                .agent_status("session")
+                .observation
+                .program_status
+                .is_none(),
+            "child-only OSC must stay out of root observation"
+        );
+
+        fixture
+            .manager
+            .release_settled_startup("session", &launch, now + Duration::from_secs(59));
+        fixture.held();
+        assert!(mission_warnings(&fixture.log).is_empty());
+
+        fixture
+            .manager
+            .release_settled_startup("session", &launch, now + Duration::from_secs(60));
+        fixture.submitted();
+        assert_eq!(mission_warnings(&fixture.log).len(), 1);
+        let diag = fixture
+            .manager
+            .last_startup_timeout("session")
+            .expect("timeout diagnostic must be recorded");
+        assert!(
+            diag.seen_program_status,
+            "child-only validated OSC report must set program_status=true in diagnostic: {diag:?}"
+        );
+        assert!(diag.seen_first_output);
+        assert!(!diag.seen_hook);
+    }
+
+    // 2. A terminal reset with no OSC trigger (and a rejected seq=0 report) must NOT count as
+    // OSC receipt in the timeout diagnostic.
+    {
+        let fixture = StartupFixture::new();
+        fixture.queue("queued behind terminal reset");
+        let now = Instant::now();
+        let output = fixture.launch(Runtime::OpenCode.key(), true, now);
+        let launch = output.stop_flag();
+        fixture.manager.note_forwarder_transition(
+            "session",
+            SessionActivityState::Idle,
+            StatusSource::Forwarder,
+        );
+        fixture
+            .manager
+            .startup_output("session", &launch, b"OpenCode TUI", now);
+
+        let rejected_report = Report {
+            id: "child-1".into(),
+            state: P::Working,
+            app: Some("opencode".into()),
+            kind: None,
+            message: None,
+            progress: None,
+            title: None,
+        };
+        fixture.manager.publish_model_event(
+            "session",
+            SessionEvent::ProgramStatus {
+                seq: 0,
+                subseq: 0,
+                update: Box::new(Update {
+                    current: Some(rejected_report.clone()),
+                    root: None,
+                    active_children: Vec::new(),
+                    trigger: Some(rejected_report),
+                }),
+                live: true,
+            },
+            &Capture::default(),
+        );
+        fixture.manager.publish_model_event(
+            "session",
+            SessionEvent::ProgramStatus {
+                seq: 1,
+                subseq: 0,
+                update: Box::new(Update {
+                    current: None,
+                    root: None,
+                    active_children: Vec::new(),
+                    trigger: None,
+                }),
+                live: true,
+            },
+            &Capture::default(),
+        );
+
+        fixture
+            .manager
+            .release_settled_startup("session", &launch, now + Duration::from_secs(60));
+        fixture.submitted();
+        assert_eq!(mission_warnings(&fixture.log).len(), 1);
+        let diag = fixture
+            .manager
+            .last_startup_timeout("session")
+            .expect("timeout diagnostic must be recorded");
+        assert!(
+            !diag.seen_program_status,
+            "terminal reset without OSC trigger and seq=0 report must leave program_status=false: {diag:?}"
+        );
+        assert!(diag.seen_first_output);
+        assert!(!diag.seen_hook);
+    }
 }

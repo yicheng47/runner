@@ -3153,7 +3153,7 @@
         "--auto",
         "--standalone",
         "--prompt",
-        "== Mission goal ==\nGolden goal"
+        "== Mission goal ==\nGolden goal "
       ],
       "env_keys": [
         "CODEX_HOME",
@@ -3189,7 +3189,7 @@
         "--auto",
         "--standalone",
         "--prompt",
-        "== Mission goal ==\nGolden goal"
+        "== Mission goal ==\nGolden goal "
       ],
       "env_keys": [
         "CODEX_HOME",

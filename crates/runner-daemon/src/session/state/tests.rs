@@ -5420,3 +5420,296 @@ fn opencode_osc7501_idle_completion_late_outcome_reversal_multi_session_and_supp
         "failed Turn 2 must not arm a second completion"
     );
 }
+
+#[test]
+fn opencode_first_turn_failure_before_working_settles_while_post_working_keeps_buffering() {
+    use agent::{AgentEvent as A, ProgramOutcomePolicy};
+    use runner_terminal::program_status::{Report, State as P, Update};
+
+    let start = now();
+    let sem = crate::runtimes::adapter(crate::model::Runtime::OpenCode).status_semantics();
+    let make_model = |pending_first_turn: bool, key: Option<&str>| {
+        let mut model = SessionModel::default();
+        model.set_program_status_authority(sem.program_status_authority);
+        model.set_program_status_root_app(sem.program_status_root_app);
+        model.set_program_status_transcript_outcomes(sem.program_status_transcript_outcomes);
+        model.set_program_status_cancel_interrupt(sem.program_status_cancel_interrupt);
+        model.set_program_status_idle_completes(sem.program_status_idle_completes);
+        model.set_program_status_suppress_child_tasks(sem.program_status_suppress_child_tasks);
+        model.set_program_pending_first_turn(pending_first_turn);
+        model.apply(SessionEvent::Attached, start);
+        if let Some(key) = key {
+            model.apply(
+                SessionEvent::KeyPersisted(PersistKey {
+                    key: Some(key.into()),
+                    generation: "g1".into(),
+                    origin: KeyOrigin::Rekeyed,
+                }),
+                start,
+            );
+        }
+        model
+    };
+    let emit_root = |model: &mut SessionModel, seq: &mut u64, state: P, at: Now| {
+        *seq += 1;
+        let report = Report {
+            id: String::new(),
+            state,
+            app: Some("opencode".into()),
+            kind: None,
+            progress: None,
+            title: None,
+            message: None,
+        };
+        model.apply(
+            SessionEvent::ProgramStatus {
+                seq: *seq,
+                subseq: 0,
+                update: Box::new(Update {
+                    current: Some(report.clone()),
+                    root: Some(report.clone()),
+                    active_children: Vec::new(),
+                    trigger: Some(report),
+                }),
+                live: true,
+            },
+            at,
+        )
+    };
+
+    // 1. Pending first turn, OSC idle with no prior working: root Failed and Interrupted settle
+    // immediately instead of buffering, while a foreign session id stays buffered.
+    for expected in [TurnOutcome::Failed, TurnOutcome::Interrupted] {
+        let mut model = make_model(true, Some("ses_root"));
+        let mut seq = 0u64;
+        emit_root(&mut model, &mut seq, P::Idle, start);
+
+        let foreign = model.apply(
+            SessionEvent::Agent {
+                event: A::ProgramSessionOutcome {
+                    outcome: expected,
+                    policy: ProgramOutcomePolicy::DeferWhileNativeActive,
+                    session_id: "ses_foreign".into(),
+                    ended_at_ms: start.wall_millis + 10,
+                    superseded: false,
+                },
+                live: true,
+            },
+            start,
+        );
+        assert!(
+            foreign.publication.is_none(),
+            "foreign session must stay buffered"
+        );
+        assert_eq!(model.status().observation.outcome, None);
+
+        let settled = model.apply(
+            SessionEvent::Agent {
+                event: A::ProgramSessionOutcome {
+                    outcome: expected,
+                    policy: ProgramOutcomePolicy::DeferWhileNativeActive,
+                    session_id: "ses_root".into(),
+                    ended_at_ms: start.wall_millis + 20,
+                    superseded: false,
+                },
+                live: true,
+            },
+            start,
+        );
+        assert_eq!(
+            settled.publication,
+            Some((SessionActivityState::Idle, StatusSource::ProgramStatus)),
+            "pre-working first-turn {expected:?} must publish immediately"
+        );
+        assert_eq!(model.status().observation.outcome, Some(expected));
+        assert_eq!(
+            model.status().failed_since.is_some(),
+            expected == TurnOutcome::Failed
+        );
+        assert!(!model.completion_armed());
+    }
+
+    // 2. Once native `working` has been observed, DeferWhileNativeActive buffering is unchanged.
+    let mut after_working = make_model(true, Some("ses_root"));
+    let mut seq = 0u64;
+    emit_root(&mut after_working, &mut seq, P::Idle, start);
+    emit_root(&mut after_working, &mut seq, P::Working, start);
+    let done = emit_root(&mut after_working, &mut seq, P::Idle, start);
+    assert!(done.program_done);
+    after_working.apply(
+        SessionEvent::Agent {
+            event: A::ProgramSessionFinished {
+                session_id: "ses_root".into(),
+                ended_at_ms: start.wall_millis + 10,
+                superseded: false,
+            },
+            live: true,
+        },
+        start,
+    );
+    let buffered = after_working.apply(
+        SessionEvent::Agent {
+            event: A::ProgramSessionOutcome {
+                outcome: TurnOutcome::Failed,
+                policy: ProgramOutcomePolicy::DeferWhileNativeActive,
+                session_id: "ses_root".into(),
+                ended_at_ms: start.wall_millis + 20,
+                superseded: false,
+            },
+            live: true,
+        },
+        start,
+    );
+    assert!(
+        buffered.publication.is_none(),
+        "post-working DeferWhileNativeActive outcome must still buffer"
+    );
+    assert_eq!(
+        after_working.status().observation.outcome,
+        Some(TurnOutcome::Completed)
+    );
+
+    // 3. Resumed / blank sessions (pending_first_turn = false) keep buffering while idle.
+    let mut resumed = make_model(false, Some("ses_root"));
+    let mut rseq = 0u64;
+    emit_root(&mut resumed, &mut rseq, P::Idle, start);
+    let resumed_eff = resumed.apply(
+        SessionEvent::Agent {
+            event: A::ProgramSessionOutcome {
+                outcome: TurnOutcome::Failed,
+                policy: ProgramOutcomePolicy::DeferWhileNativeActive,
+                session_id: "ses_root".into(),
+                ended_at_ms: start.wall_millis + 20,
+                superseded: false,
+            },
+            live: true,
+        },
+        start,
+    );
+    assert!(resumed_eff.publication.is_none());
+    assert_eq!(resumed.status().observation.outcome, None);
+
+    // 4. OSC Clear / terminal reset retains first-turn eligibility before Working and retains
+    // post-working deferral after Working; conversation_changed clears first-turn eligibility.
+    let emit_clear = |model: &mut SessionModel, seq: &mut u64, at: Now| {
+        *seq += 1;
+        let report = Report {
+            id: String::new(),
+            state: P::Clear,
+            app: Some("opencode".into()),
+            kind: None,
+            progress: None,
+            title: None,
+            message: None,
+        };
+        model.apply(
+            SessionEvent::ProgramStatus {
+                seq: *seq,
+                subseq: 0,
+                update: Box::new(Update {
+                    current: None,
+                    root: None,
+                    active_children: Vec::new(),
+                    trigger: Some(report),
+                }),
+                live: true,
+            },
+            at,
+        )
+    };
+
+    for expected in [TurnOutcome::Failed, TurnOutcome::Interrupted] {
+        let mut cleared = make_model(true, Some("ses_root"));
+        let mut cseq = 0u64;
+        emit_root(&mut cleared, &mut cseq, P::Idle, start);
+        emit_clear(&mut cleared, &mut cseq, start);
+        emit_root(&mut cleared, &mut cseq, P::Idle, start);
+        let settled = cleared.apply(
+            SessionEvent::Agent {
+                event: A::ProgramSessionOutcome {
+                    outcome: expected,
+                    policy: ProgramOutcomePolicy::DeferWhileNativeActive,
+                    session_id: "ses_root".into(),
+                    ended_at_ms: start.wall_millis + 20,
+                    superseded: false,
+                },
+                live: true,
+            },
+            start,
+        );
+        assert_eq!(
+            settled.publication,
+            Some((SessionActivityState::Idle, StatusSource::ProgramStatus)),
+            "Idle -> Clear -> Idle -> DB {expected:?} must still settle immediately"
+        );
+        assert_eq!(cleared.status().observation.outcome, Some(expected));
+    }
+
+    let mut post_working_cleared = make_model(true, Some("ses_root"));
+    let mut pwseq = 0u64;
+    emit_root(&mut post_working_cleared, &mut pwseq, P::Idle, start);
+    emit_root(&mut post_working_cleared, &mut pwseq, P::Working, start);
+    emit_root(&mut post_working_cleared, &mut pwseq, P::Idle, start);
+    post_working_cleared.apply(
+        SessionEvent::Agent {
+            event: A::ProgramSessionFinished {
+                session_id: "ses_root".into(),
+                ended_at_ms: start.wall_millis + 10,
+                superseded: false,
+            },
+            live: true,
+        },
+        start,
+    );
+    emit_clear(&mut post_working_cleared, &mut pwseq, start);
+    emit_root(&mut post_working_cleared, &mut pwseq, P::Idle, start);
+    let post_clear_buffered = post_working_cleared.apply(
+        SessionEvent::Agent {
+            event: A::ProgramSessionOutcome {
+                outcome: TurnOutcome::Failed,
+                policy: ProgramOutcomePolicy::DeferWhileNativeActive,
+                session_id: "ses_root".into(),
+                ended_at_ms: start.wall_millis + 20,
+                superseded: false,
+            },
+            live: true,
+        },
+        start,
+    );
+    assert!(
+        post_clear_buffered.publication.is_none(),
+        "Working -> Idle -> Clear -> Idle -> DB Failed must keep buffering"
+    );
+
+    let mut changed_conv = make_model(true, Some("ses_root"));
+    let mut cvseq = 0u64;
+    emit_root(&mut changed_conv, &mut cvseq, P::Idle, start);
+    changed_conv.apply(
+        SessionEvent::Agent {
+            event: A::ProgramSessionStarted {
+                conversation_changed: true,
+                compacted: false,
+            },
+            live: true,
+        },
+        start,
+    );
+    emit_root(&mut changed_conv, &mut cvseq, P::Idle, start);
+    let after_switch = changed_conv.apply(
+        SessionEvent::Agent {
+            event: A::ProgramSessionOutcome {
+                outcome: TurnOutcome::Failed,
+                policy: ProgramOutcomePolicy::DeferWhileNativeActive,
+                session_id: "ses_root".into(),
+                ended_at_ms: start.wall_millis + 20,
+                superseded: false,
+            },
+            live: true,
+        },
+        start,
+    );
+    assert!(
+        after_switch.publication.is_none(),
+        "conversation_changed must clear first-turn eligibility"
+    );
+}

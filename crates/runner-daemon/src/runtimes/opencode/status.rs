@@ -23,6 +23,12 @@ pub(super) fn install(app_data: &Path) -> crate::error::Result<()> {
     write_config_atomically(&directory.join("index.mjs"), include_bytes!("model.mjs"))?;
     write_config_atomically(&directory.join("tui.mjs"), SOURCE.as_bytes())
 }
+fn canonical_plugin_dir(app_data: &Path) -> crate::error::Result<PathBuf> {
+    let directory = plugin_dir(app_data).canonicalize()?;
+    #[cfg(windows)]
+    let directory = ordinary_windows_path(&directory);
+    Ok(directory)
+}
 pub(super) fn model_config(
     object: &mut serde_json::Map<String, Value>,
     app_data: &Path,
@@ -33,7 +39,7 @@ pub(super) fn model_config(
         .split_once('/')
         .ok_or_else(|| crate::error::Error::msg("OpenCode model must use provider/model format"))?;
     install(app_data)?;
-    let directory = plugin_dir(app_data).canonicalize()?;
+    let directory = canonical_plugin_dir(app_data)?;
     let plugins = object
         .entry("plugins")
         .or_insert_with(|| json!([]))
@@ -78,7 +84,7 @@ pub(super) fn launch_config(
         .or_insert_with(|| json!([]))
         .as_array_mut()
         .ok_or_else(|| crate::error::Error::msg("OpenCode CLI plugins must be an array"))?;
-    let directory = plugin_dir(app_data).canonicalize()?;
+    let directory = canonical_plugin_dir(app_data)?;
     let entry = json!({"package":directory.to_string_lossy()});
     if !plugins.contains(&entry) {
         plugins.push(entry);

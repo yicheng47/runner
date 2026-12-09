@@ -172,6 +172,7 @@ impl SessionManager {
                     break;
                 }
                 manager_t.expire_submit_busy(&session_id, &stop, events.as_ref());
+                manager_t.release_settled_startup(&session_id, &stop, super::super::clock::now());
                 #[cfg(windows)]
                 // recv_timeout also drives the first-turn deadline when output is silent.
                 if first_turn_pending {
@@ -374,14 +375,7 @@ impl SessionManager {
                             }
                         }
                     }
-                    Err(RecvTimeoutError::Timeout) => {
-                        manager_t.release_settled_startup(
-                            &session_id,
-                            &stop,
-                            super::super::clock::now(),
-                        );
-                        continue;
-                    }
+                    Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
@@ -688,15 +682,21 @@ impl SessionManager {
                 }
                 if Instant::now() >= deadline {
                     drop((s, d));
-                    log::warn!(
-                        "first-turn submission for {session_id} not confirmed within {}s",
-                        timeout.as_secs()
-                    );
                     #[cfg(test)]
                     self.windows_first_turn_timeout_warnings
                         .lock()
                         .unwrap()
                         .push(session_id.to_owned());
+                    if !self.release_stalled_first_turn(
+                        session_id,
+                        stop,
+                        startup::StartupTimeoutReason::WindowsPaste(timeout),
+                    ) {
+                        log::warn!(
+                            "first-turn submission for {session_id} not confirmed within {}s",
+                            timeout.as_secs()
+                        );
+                    }
                     return Ok(());
                 }
                 let write = (!s.model.status().observation.needs_you())

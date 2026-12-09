@@ -901,3 +901,141 @@ fn windows_batch_fallback_queues_paste_atomically_with_start_ticket() {
     assert!(mgr.windows_first_turn_timeout_warnings().is_empty());
     mgr.kill(&id).unwrap();
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_batch_opencode_paste_appends_one_trailing_space_while_others_stay_exact() {
+    for (runtime, expect_space) in [(Runtime::OpenCode, true), (Runtime::ClaudeCode, false)] {
+        for body in ["Wait for @codex.", "等待 @codex。", "plain text"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut agent_role = role("custom-wrapper.cmd", &[]);
+            agent_role.runtime = runtime.key().into();
+            let pool = pool_with_schema();
+            insert_crew_role(&pool, "paste-space", &agent_role.id);
+            let fake = fake_runtime();
+            let mgr = mgr_with_fake(None, fake.clone());
+            let spawned = mgr
+                .spawn_direct(
+                    &agent_role,
+                    DirectLaunch {
+                        cwd: Some(dir.path().to_str().unwrap().into()),
+                        initial_prompt: Some(body.into()),
+                        ..Default::default()
+                    },
+                    dir.path(),
+                    Arc::clone(&pool),
+                    capture(),
+                )
+                .unwrap();
+            let queued = mgr
+                .session_state(&spawned.id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .handle
+                .as_ref()
+                .unwrap()
+                .pending_first_turn
+                .as_ref()
+                .expect("batch wrapper queues pending_first_turn")
+                .body
+                .clone();
+            let expected = if expect_space {
+                format!("{body} ")
+            } else {
+                body.to_owned()
+            };
+            assert_eq!(queued, expected, "{runtime} body={body:?}");
+            mgr.kill(&spawned.id).unwrap();
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_batch_mission_paste_timeout_releases_startup_gate_with_one_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent_role = role("custom-wrapper.cmd", &[]);
+    agent_role.runtime = Runtime::OpenCode.key().into();
+    let pool = pool_with_schema();
+    let mut m = mission();
+    m.crew_id = Some("c".into());
+    let slot_id = insert_crew_role(&pool, &m.id, &agent_role.id);
+    let mut slot = slot_for(&agent_role);
+    slot.id = slot_id;
+    slot.slot_handle = "worker".into();
+
+    let mission_dir =
+        runner_core::event_log::path::mission_dir(dir.path(), m.crew_id.as_deref(), &m.id);
+    std::fs::create_dir_all(&mission_dir).unwrap();
+    let events_log_path = mission_dir.join("events.ndjson");
+    let log = EventLog::open(&mission_dir).unwrap();
+
+    let fake = fake_runtime();
+    let mgr = mgr_with_fake(None, fake.clone());
+    mgr.set_windows_first_turn_timing(
+        Duration::from_millis(15),
+        Duration::from_millis(25),
+        Duration::from_millis(120),
+    );
+    let events = capture_for(&mgr);
+    let spawned = mgr
+        .spawn(
+            &m,
+            &agent_role,
+            &slot,
+            dir.path(),
+            events_log_path,
+            Arc::clone(&pool),
+            events.clone(),
+            Some("Wait for @codex.".into()),
+        )
+        .unwrap();
+    mgr.note_forwarder_transition(
+        &spawned.id,
+        SessionActivityState::Idle,
+        StatusSource::Forwarder,
+    );
+    let stop = mgr
+        .session_state(&spawned.id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .handle
+        .as_ref()
+        .unwrap()
+        .stop
+        .clone();
+    let warnings = || -> Vec<String> {
+        log.read_from(0)
+            .unwrap()
+            .into_iter()
+            .filter(|e| {
+                e.event.kind == runner_core::model::EventKind::Signal
+                    && e.event.signal_type.as_ref().map(SignalType::as_str)
+                        == Some("mission_warning")
+            })
+            .filter_map(|e| e.event.payload["message"].as_str().map(ToOwned::to_owned))
+            .collect()
+    };
+    fake.push_output(0, b"\x1b[?2004h");
+    wait_until(Duration::from_secs(5), || {
+        mgr.delivery_readiness(&spawned.id) != router::DeliveryReadiness::Starting
+            && mgr.windows_first_turn_worker_count() == 0
+            && warnings().len() == 1
+    });
+    assert_eq!(
+        mgr.delivery_readiness(&spawned.id),
+        router::DeliveryReadiness::Ready { idle: true }
+    );
+    let initial = warnings();
+    assert_eq!(initial.len(), 1, "{initial:?}");
+    assert_eq!(
+        initial[0],
+        "@worker's first turn was not confirmed within 1s; Runner is delivering its messages anyway. Check its terminal."
+    );
+    // A subsequent 60s gate tick must not emit a duplicate warning.
+    mgr.release_settled_startup(&spawned.id, &stop, Instant::now() + Duration::from_secs(60));
+    assert_eq!(warnings().len(), 1);
+    mgr.kill(&spawned.id).unwrap();
+}

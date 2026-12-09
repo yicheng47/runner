@@ -3,6 +3,44 @@ use super::*;
 // A startup paint can go quiet before the first answer. Give output-only runtimes
 // a separate startup grace, then require the normal idle window after their last byte.
 const STARTUP_OUTPUT_GRACE: Duration = Duration::from_secs(10);
+// Release a pending first turn that never shows any start signal so a member
+// cannot stay silently held in Starting forever.
+pub(super) const FIRST_TURN_START_DEADLINE: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StartupTimeoutReason {
+    FirstTurnDeadline,
+    #[cfg(any(windows, test))]
+    WindowsPaste(Duration),
+}
+
+impl StartupTimeoutReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::FirstTurnDeadline => "first_turn_deadline",
+            #[cfg(any(windows, test))]
+            Self::WindowsPaste(_) => "windows_paste_timeout",
+        }
+    }
+
+    fn warning_secs(self) -> u64 {
+        match self {
+            Self::FirstTurnDeadline => FIRST_TURN_START_DEADLINE.as_secs(),
+            #[cfg(any(windows, test))]
+            Self::WindowsPaste(timeout) => timeout.as_secs().max(1),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TimedOutStartup {
+    pub(super) runtime: String,
+    pub(super) reports_only: bool,
+    pub(super) seen_program_status: bool,
+    pub(super) seen_hook: bool,
+    pub(super) seen_first_output: bool,
+    pub(super) reason: StartupTimeoutReason,
+}
 
 pub(super) struct StartupDelivery {
     pub(super) runtime: String,
@@ -13,12 +51,17 @@ pub(super) struct StartupDelivery {
     waits_for_program_status: bool,
     status_hooks_enabled: bool,
     program_status: bool,
+    seen_program_status: bool,
+    seen_hook: bool,
+    seen_hook_turn: bool,
     seen_working: bool,
+    seen_outcome: bool,
     pending_turn: bool,
     started: Instant,
     first_output: Option<Instant>,
     last_output: Option<Instant>,
     working: bool,
+    active_working: bool,
 }
 
 impl StartupDelivery {
@@ -35,12 +78,17 @@ impl StartupDelivery {
             waits_for_program_status,
             status_hooks_enabled: true,
             program_status: false,
+            seen_program_status: false,
+            seen_hook: false,
+            seen_hook_turn: false,
             seen_working: false,
+            seen_outcome: false,
             pending_turn,
             started: now,
             first_output: None,
             last_output: None,
             working: false,
+            active_working: false,
         }
     }
 
@@ -83,22 +131,48 @@ impl StartupDelivery {
         self.status_hooks_enabled
     }
 
+    pub(super) fn pending_turn(&self) -> bool {
+        self.pending_turn
+    }
+
     pub(super) fn bridge_failed(&mut self) {
         self.hooks = false;
         self.waits_for_program_status = false;
         self.program_status = false;
         self.working = false;
+        self.active_working = false;
     }
 
     pub(super) fn program_session_started(&mut self) {
+        self.seen_hook = true;
         self.trust_cleared = true;
         if !self.pending_turn {
             self.waits_for_program_status = false;
         }
     }
 
+    pub(super) fn program_turn_confirmed(&mut self) {
+        self.seen_hook = true;
+        self.seen_hook_turn = true;
+    }
+
+    pub(super) fn record_program_status_received(&mut self) {
+        self.seen_program_status = true;
+    }
+
     pub(super) fn program_turn_finished(&mut self) -> bool {
+        self.seen_hook = true;
         if !self.hooks && !self.program_status && !self.working {
+            self.trust_cleared = true;
+            self.waits_for_program_status = false;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn program_root_session_finished(&mut self) -> bool {
+        self.seen_hook = true;
+        if !self.hooks && !self.active_working {
             self.trust_cleared = true;
             self.waits_for_program_status = false;
             return true;
@@ -122,11 +196,19 @@ impl StartupDelivery {
         &mut self,
         observation: &super::super::status::AgentObservation,
     ) -> bool {
+        if observation.outcome.is_some() {
+            self.seen_outcome = true;
+        }
         if observation.source == ObservationSource::Hook {
+            self.seen_hook = true;
             if self.reports_only {
                 self.hooks = true;
             }
-            self.working = observation.activity == Activity::Working || observation.needs_you();
+            if observation.activity == Activity::Working {
+                self.seen_working = true;
+            }
+            self.active_working = observation.activity == Activity::Working;
+            self.working = self.active_working || observation.needs_you();
             return self.hooks
                 && !self.working
                 && matches!(observation.activity, Activity::Idle | Activity::Ready)
@@ -144,11 +226,13 @@ impl StartupDelivery {
         {
             if observation.program_status.is_some() {
                 self.program_status = true;
+                self.seen_program_status = true;
             }
             if observation.activity == Activity::Working {
                 self.seen_working = true;
             }
-            self.working = observation.activity == Activity::Working || observation.needs_you();
+            self.active_working = observation.activity == Activity::Working;
+            self.working = self.active_working || observation.needs_you();
             return !self.working
                 && observation.activity == Activity::Idle
                 && (!self.pending_turn || observation.outcome.is_some() || self.seen_working);
@@ -156,6 +240,7 @@ impl StartupDelivery {
         if self.program_status {
             self.program_status = false;
             self.working = false;
+            self.active_working = false;
         }
         false
     }
@@ -178,6 +263,29 @@ impl StartupDelivery {
             && self.last_output.is_some_and(|last| {
                 now.duration_since(last) >= super::super::pty_runtime::DEFAULT_IDLE_THRESHOLD
             })
+    }
+
+    fn first_turn_started(&self) -> bool {
+        self.seen_working || self.seen_hook_turn || self.seen_outcome
+    }
+
+    pub(super) fn first_turn_timed_out(&self, now: Instant) -> bool {
+        self.pending_turn
+            && !self.first_turn_started()
+            && self.first_output.is_some_and(|first| {
+                now.saturating_duration_since(first) >= FIRST_TURN_START_DEADLINE
+            })
+    }
+
+    fn timed_out_info(&self, reason: StartupTimeoutReason) -> TimedOutStartup {
+        TimedOutStartup {
+            runtime: self.runtime.clone(),
+            reports_only: self.reports_only,
+            seen_program_status: self.seen_program_status,
+            seen_hook: self.seen_hook,
+            seen_first_output: self.first_output.is_some(),
+            reason,
+        }
     }
 }
 
@@ -213,7 +321,7 @@ impl SessionManager {
         let Some(session) = self.session_state(session_id) else {
             return;
         };
-        let ready = {
+        let (ready, timed_out, sink) = {
             let mut session = session.lock().unwrap();
             if session.killed || launch.load(Ordering::Acquire) {
                 return;
@@ -225,19 +333,110 @@ impl SessionManager {
             else {
                 return;
             };
-            if handle
-                .startup
-                .as_ref()
-                .is_some_and(|startup| startup.output_settled(now))
-            {
-                handle.startup = None;
-                true
-            } else {
-                false
+            let outcome = match handle.startup.as_ref() {
+                Some(startup) if startup.output_settled(now) => Some(None),
+                Some(startup) if startup.first_turn_timed_out(now) => Some(Some(
+                    startup.timed_out_info(StartupTimeoutReason::FirstTurnDeadline),
+                )),
+                _ => None,
+            };
+            match outcome {
+                Some(timed_out) => {
+                    handle.startup = None;
+                    #[cfg(test)]
+                    if let Some(info) = timed_out.as_ref() {
+                        session.last_startup_timeout = Some(info.clone());
+                    }
+                    let sink = timed_out
+                        .as_ref()
+                        .filter(|info| !info.reports_only)
+                        .and_then(|_| session.mission_status_sink.clone());
+                    (true, timed_out, sink)
+                }
+                None => (false, None, None),
             }
         };
+        if let Some(info) = timed_out {
+            Self::report_stalled_first_turn(session_id, &info, sink.as_ref());
+        }
         if ready {
             self.notify_delivery_event(session_id, router::SessionDeliveryEvent::StartupReady);
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    pub(super) fn release_stalled_first_turn(
+        &self,
+        session_id: &str,
+        launch: &Arc<AtomicBool>,
+        reason: StartupTimeoutReason,
+    ) -> bool {
+        let Some(session) = self.session_state(session_id) else {
+            return false;
+        };
+        let (timed_out, sink) = {
+            let mut session = session.lock().unwrap();
+            if session.killed || launch.load(Ordering::Acquire) {
+                return false;
+            }
+            let Some(handle) = session
+                .handle
+                .as_mut()
+                .filter(|handle| Arc::ptr_eq(launch, &handle.stop))
+            else {
+                return false;
+            };
+            let Some(startup) = handle
+                .startup
+                .as_ref()
+                .filter(|startup| startup.pending_turn && !startup.first_turn_started())
+            else {
+                return false;
+            };
+            let info = startup.timed_out_info(reason);
+            handle.startup = None;
+            #[cfg(test)]
+            {
+                session.last_startup_timeout = Some(info.clone());
+            }
+            let sink = (!info.reports_only)
+                .then(|| session.mission_status_sink.clone())
+                .flatten();
+            (Some(info), sink)
+        };
+        if let Some(info) = timed_out {
+            Self::report_stalled_first_turn(session_id, &info, sink.as_ref());
+            self.notify_delivery_event(session_id, router::SessionDeliveryEvent::StartupReady);
+            return true;
+        }
+        false
+    }
+
+    #[cfg(test)]
+    pub(super) fn last_startup_timeout(&self, session_id: &str) -> Option<TimedOutStartup> {
+        self.session_state(session_id)
+            .and_then(|session| session.lock().unwrap().last_startup_timeout.clone())
+    }
+
+    fn report_stalled_first_turn(
+        session_id: &str,
+        info: &TimedOutStartup,
+        sink: Option<&ForwarderEmitCtx>,
+    ) {
+        log::warn!(
+            "startup first-turn gate timed out: session={session_id} runtime={} reason={} program_status={} hook={} first_output={}",
+            info.runtime,
+            info.reason.as_str(),
+            info.seen_program_status,
+            info.seen_hook,
+            info.seen_first_output,
+        );
+        if let Some(sink) = sink {
+            sink.append_mission_warning(format!(
+                "@{}'s first turn was not confirmed within {}s; Runner is delivering its messages anyway. Check its terminal.",
+                sink.handle,
+                info.reason.warning_secs(),
+            ));
         }
     }
 }

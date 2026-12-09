@@ -228,7 +228,7 @@ fn opencode_mission_exact_resume_keeps_bus_permissions_and_omits_first_turn() {
     assert!(has_arg_pair(
         &spec.args,
         "--prompt",
-        "中文 goal\ncoordination"
+        "中文 goal\ncoordination "
     ));
     let path = data.path().join("native-data/opencode/opencode.db");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();

@@ -132,11 +132,12 @@ impl SessionManager {
             && crate::session::launch::is_windows_batch(&role.command)
         {
             if let Some(body) = first_turn.filter(|body| !body.trim().is_empty()) {
+                let body = crate::runtimes::for_key(&role.runtime).first_turn_text(body);
                 let state = self.session_state_or_insert(session_id);
                 let mut state = state.lock().unwrap();
                 if let Some(handle) = state.handle.as_mut() {
                     handle.pending_first_turn = Some(PendingFirstTurn {
-                        body: body.to_owned(),
+                        body,
                         deadline,
                         readiness: Default::default(),
                     });
