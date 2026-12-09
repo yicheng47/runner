@@ -20,6 +20,26 @@ static WINDOWS_10: LazyLock<bool> = LazyLock::new(|| {
         .is_some_and(|build| build < 22000)
 });
 
+pub(crate) fn system_reduce_motion() -> bool {
+    use std::ffi::c_void;
+    use windows::core::BOOL;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+
+    let mut animations_enabled = BOOL(1);
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut animations_enabled as *mut BOOL).cast::<c_void>()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS::default(),
+        )
+        .is_ok()
+    };
+    ok && !animations_enabled.as_bool()
+}
+
 // The native side borders blend with the desktop behind the window, not with the caption bar,
 // so the line is an opaque gray sampled from them rather than a tint of the theme.
 pub(super) fn top_frame_border(titlebar: Div, window: &Window) -> Div {

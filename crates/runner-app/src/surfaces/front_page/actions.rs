@@ -127,6 +127,11 @@ impl WorkspaceAction {
             root.remote_client
                 .complete_action(action, result, remote_completion, cx)
         {
+            if !succeeded {
+                if let Some(tab_id) = action_key.strip_prefix("layout:") {
+                    root.panes.clear_transition_for_tab(tab_id);
+                }
+            }
             if let Some(computer_id) = computer_id {
                 if let Some(error) = remote_error {
                     if !suppress_non_retry || error.retry.is_some() {

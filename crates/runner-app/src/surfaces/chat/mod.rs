@@ -646,6 +646,28 @@ impl NativeRoot {
                     let focus_on_completion = was_stopping
                         || self.panes.has_pending_close(&session_id)
                         || self.sidebar.read(cx).session_archiving(&session_id);
+                    if is_pane_shell
+                        && !focus_on_completion
+                        && self.remote_client.is_local()
+                        && self.route == AppRoute::Chat
+                    {
+                        if let Some(pending) = self.tabs.active().and_then(|layout| {
+                            let leaf = layout.root.leaves().into_iter().find(|leaf| {
+                                leaf.session_id.as_deref() == Some(session_id.as_str())
+                            })?;
+                            let kind = self.prepare_close_transition(layout, &leaf.id, None, cx)?;
+                            Some(PendingPaneTransition::Close {
+                                tab_id: layout.id.clone(),
+                                closing_pane_id: leaf.id.clone(),
+                                kind,
+                            })
+                        }) {
+                            self.panes.arm_pending_transition(
+                                pending,
+                                crate::platform_ui::reduce_motion(cx),
+                            );
+                        }
+                    }
                     self.refresh_store(StoreRefreshKind::All, cx);
                     self.sync_cached_active_chat_detail(cx);
                     // A pending stop, close or archive settles focus at completion.

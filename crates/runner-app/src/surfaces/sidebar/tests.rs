@@ -881,7 +881,11 @@ impl Render for SidebarContentsRenderTest {
             .flex_col()
             .child(self.sidebar.update(cx, |sidebar, cx| {
                 let tabs = TabSet::from_rows(&sidebar.app_store.read(cx).nodes);
-                sidebar.show_shortcut_pills = show_pills;
+                sidebar.shortcut_pills = if show_pills {
+                    logic::ShortcutPillState::Shown
+                } else {
+                    logic::ShortcutPillState::Idle
+                };
                 sidebar.refresh_shortcut_rows(&tabs, cx);
                 let view = sidebar.active_session_view(cx);
                 if view.preset == crate::app_settings::PresetKind::Active {
@@ -2827,7 +2831,7 @@ impl Render for ActiveListRenderTest {
             .flex_col()
             .child(self.sidebar.update(cx, |sidebar, cx| {
                 let tabs = TabSet::from_rows(&sidebar.app_store.read(cx).nodes);
-                sidebar.show_shortcut_pills = true;
+                sidebar.shortcut_pills = logic::ShortcutPillState::Shown;
                 sidebar.refresh_shortcut_rows(&tabs, cx);
                 let view = sidebar
                     .settings(cx)
@@ -5670,7 +5674,7 @@ fn projects_shortcuts_and_pills_follow_pinned_first_order_with_pinned_section_of
     visual.simulate_resize(size(px(1200.), px(900.)));
     visual.update(|window, cx| {
         sidebar.update(cx, |sidebar, cx| {
-            sidebar.show_shortcut_pills = true;
+            sidebar.shortcut_pills = logic::ShortcutPillState::Shown;
             cx.notify();
         });
         window.activate_window();
@@ -7038,4 +7042,282 @@ fn bound_project_editor_clear_button_paints_close_svg_in_dark_and_light() {
             loaded.lock().unwrap()
         );
     }
+}
+
+#[test]
+fn shortcut_pill_reveal_delay_and_modifier_latch_suppress_chords_and_clicks() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+    let conn = core.db.get().unwrap();
+    conn.execute_batch(
+        "INSERT INTO sessions(id, title, cwd, status, agent_runtime, agent_command)
+         VALUES ('chat-1', 'Alpha', '/tmp/s1', 'stopped', 'codex', 'codex');",
+    )
+    .unwrap();
+    let layout = PaneLayout::single(Some("chat-1"), &["chat-1".into()]);
+    runner_daemon::repo::node::create_tab(&conn, None, "", 0, &layout.serialize().unwrap())
+        .unwrap();
+    drop(conn);
+    store.update(&mut cx, |store, cx| {
+        store.refresh(StoreRefreshKind::All, cx);
+    });
+    cx.run_until_parked();
+
+    let host = crate::surfaces::remote_client::tests::add_window(
+        &mut cx,
+        &store,
+        temp.path(),
+        "shortcut-pill-latch",
+    );
+    let sidebar = host.read_with(&cx, |root, _| root.sidebar.clone()).unwrap();
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1200.), px(800.)));
+    visual.update(|window, _| window.activate_window());
+    visual.run_until_parked();
+
+    let primary_only = gpui::Modifiers {
+        platform: cfg!(target_os = "macos"),
+        control: cfg!(not(target_os = "macos")),
+        ..Default::default()
+    };
+    let primary_and_shift = gpui::Modifiers {
+        shift: true,
+        ..primary_only
+    };
+    let shift_only = gpui::Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    let empty = gpui::Modifiers::default();
+
+    let shown = |visual: &VisualTestContext| {
+        sidebar.read_with(visual, |sidebar, _| sidebar.shortcut_pills.is_shown())
+    };
+    let state =
+        |visual: &VisualTestContext| sidebar.read_with(visual, |sidebar, _| sidebar.shortcut_pills);
+
+    // 1. Bare primary hold: hidden at 499 ms, shown at 500 ms.
+    visual.simulate_modifiers_change(primary_only);
+    visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_millis(499));
+    visual.run_until_parked();
+    assert!(!shown(&visual), "pills must stay hidden at 499 ms");
+    visual.executor().advance_clock(Duration::from_millis(1));
+    visual.run_until_parked();
+    assert!(shown(&visual), "pills must reveal at 500 ms");
+
+    // 2. Key down while Shown hides pills and latches Suppressed across spurious ModifiersChanged.
+    visual.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    });
+    visual.run_until_parked();
+    assert_eq!(state(&visual), logic::ShortcutPillState::Suppressed);
+    assert!(!shown(&visual));
+    visual.simulate_modifiers_change(primary_only);
+    visual.executor().advance_clock(Duration::from_millis(600));
+    visual.run_until_parked();
+    assert_eq!(state(&visual), logic::ShortcutPillState::Suppressed);
+    assert!(!shown(&visual));
+
+    // Releasing primary returns to Idle.
+    visual.simulate_modifiers_change(empty);
+    visual.run_until_parked();
+    assert_eq!(state(&visual), logic::ShortcutPillState::Idle);
+
+    // 3. Pointer click while Pending (Cmd/Ctrl-click) suppresses pills until release.
+    visual.simulate_modifiers_change(primary_only);
+    visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_millis(100));
+    visual.simulate_mouse_down(point(px(600.), px(400.)), MouseButton::Left, primary_only);
+    visual.run_until_parked();
+    assert_eq!(state(&visual), logic::ShortcutPillState::Suppressed);
+    visual.executor().advance_clock(Duration::from_millis(500));
+    visual.run_until_parked();
+    assert!(!shown(&visual), "Cmd/Ctrl-click must not reveal pills");
+    visual.simulate_modifiers_change(empty);
+    visual.run_until_parked();
+    assert_eq!(state(&visual), logic::ShortcutPillState::Idle);
+
+    // 4. Pressing Shift then Cmd and releasing Shift before Cmd never flashes pills.
+    visual.simulate_modifiers_change(shift_only);
+    visual.run_until_parked();
+    visual.simulate_modifiers_change(primary_and_shift);
+    visual.run_until_parked();
+    assert_eq!(state(&visual), logic::ShortcutPillState::Suppressed);
+    visual.simulate_modifiers_change(primary_only);
+    visual.executor().advance_clock(Duration::from_millis(600));
+    visual.run_until_parked();
+    assert_eq!(state(&visual), logic::ShortcutPillState::Suppressed);
+    assert!(!shown(&visual));
+    visual.simulate_modifiers_change(empty);
+    visual.run_until_parked();
+
+    // 5. Window deactivation resets Shown -> Idle.
+    visual.simulate_modifiers_change(primary_only);
+    visual.executor().advance_clock(Duration::from_millis(500));
+    visual.run_until_parked();
+    assert!(shown(&visual));
+    visual.deactivate_window();
+    visual.run_until_parked();
+    assert_eq!(state(&visual), logic::ShortcutPillState::Idle);
+    assert!(!shown(&visual));
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn bound_primary_shortcuts_suppress_pills_from_pending_and_shown_without_blocking_actions() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    cx.update(|cx| {
+        crate::keymap::install_bindings(
+            cx,
+            &crate::keymap::KeymapOverrides::default(),
+            crate::keymap::TerminalCtrlKeys::default(),
+            false,
+        );
+    });
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+    let conn = core.db.get().unwrap();
+    conn.execute_batch(
+        "INSERT INTO sessions(id, title, cwd, status, agent_runtime, agent_command)
+         VALUES ('chat-1', 'Alpha', '/tmp/s1', 'stopped', 'codex', 'codex');",
+    )
+    .unwrap();
+    let layout = PaneLayout::single(Some("chat-1"), &["chat-1".into()]);
+    runner_daemon::repo::node::create_tab(&conn, None, "", 0, &layout.serialize().unwrap())
+        .unwrap();
+    drop(conn);
+    store.update(&mut cx, |store, cx| {
+        store.refresh(StoreRefreshKind::All, cx);
+    });
+    cx.run_until_parked();
+
+    let host1 = crate::surfaces::remote_client::tests::add_window(
+        &mut cx,
+        &store,
+        temp.path(),
+        "bound-shortcut-1",
+    );
+    let host2 = crate::surfaces::remote_client::tests::add_window(
+        &mut cx,
+        &store,
+        temp.path(),
+        "bound-shortcut-2",
+    );
+    let sidebar1 = host1
+        .read_with(&cx, |root, _| root.sidebar.clone())
+        .unwrap();
+    let mut visual1 = VisualTestContext::from_window(host1.into(), &cx);
+    visual1.simulate_resize(size(px(1200.), px(800.)));
+    visual1.update(|window, _| window.activate_window());
+    host1
+        .update(&mut visual1, |root, window, cx| {
+            root.set_sidebar_collapsed(false, false, cx);
+            window.focus(&root.root_focus, cx);
+        })
+        .unwrap();
+    visual1.run_until_parked();
+
+    let primary_only = gpui::Modifiers {
+        platform: cfg!(target_os = "macos"),
+        control: cfg!(not(target_os = "macos")),
+        ..Default::default()
+    };
+    let empty = gpui::Modifiers::default();
+    let toggle_sidebar_key = crate::keymap::effective_binding(
+        "toggle-sidebar",
+        &crate::keymap::KeymapOverrides::default(),
+    )
+    .and_then(|combo| crate::keymap::binding_strings(&combo).into_iter().next())
+    .expect("toggle-sidebar has a default primary-only binding");
+
+    // 1. Installed primary-only binding from Pending: action fires and latch moves to Suppressed.
+    visual1.simulate_modifiers_change(primary_only);
+    visual1.run_until_parked();
+    visual1.executor().advance_clock(Duration::from_millis(100));
+    visual1.run_until_parked();
+    assert!(matches!(
+        sidebar1.read_with(&visual1, |s, _| s.shortcut_pills),
+        logic::ShortcutPillState::Pending { .. }
+    ));
+
+    visual1.simulate_keystrokes(&toggle_sidebar_key);
+    visual1.run_until_parked();
+    assert!(
+        host1
+            .read_with(&visual1, |root, _| root.sidebar_collapsed)
+            .unwrap(),
+        "bound primary-only shortcut must still dispatch its action"
+    );
+    assert_eq!(
+        sidebar1.read_with(&visual1, |s, _| s.shortcut_pills),
+        logic::ShortcutPillState::Suppressed
+    );
+    visual1.executor().advance_clock(Duration::from_millis(600));
+    visual1.run_until_parked();
+    assert!(
+        !sidebar1.read_with(&visual1, |s, _| s.shortcut_pills.is_shown()),
+        "holding primary after bound shortcut from Pending must never reveal pills"
+    );
+    visual1.simulate_modifiers_change(empty);
+    visual1.run_until_parked();
+    assert_eq!(
+        sidebar1.read_with(&visual1, |s, _| s.shortcut_pills),
+        logic::ShortcutPillState::Idle
+    );
+
+    // 2. Installed primary-only binding from Shown: hides pills, latches Suppressed, action fires.
+    visual1.simulate_modifiers_change(primary_only);
+    visual1.executor().advance_clock(Duration::from_millis(500));
+    visual1.run_until_parked();
+    assert!(sidebar1.read_with(&visual1, |s, _| s.shortcut_pills.is_shown()));
+
+    visual1.simulate_keystrokes(&toggle_sidebar_key);
+    visual1.run_until_parked();
+    assert!(
+        !host1
+            .read_with(&visual1, |root, _| root.sidebar_collapsed)
+            .unwrap(),
+        "bound primary-only shortcut from Shown must still dispatch its action"
+    );
+    assert_eq!(
+        sidebar1.read_with(&visual1, |s, _| s.shortcut_pills),
+        logic::ShortcutPillState::Suppressed
+    );
+    assert!(!sidebar1.read_with(&visual1, |s, _| s.shortcut_pills.is_shown()));
+    visual1.executor().advance_clock(Duration::from_millis(600));
+    visual1.run_until_parked();
+    assert!(!sidebar1.read_with(&visual1, |s, _| s.shortcut_pills.is_shown()));
+
+    // 3. Keystroke in another window does not disturb window 1's pill latch.
+    visual1.simulate_modifiers_change(empty);
+    visual1.run_until_parked();
+    visual1.simulate_modifiers_change(primary_only);
+    visual1.executor().advance_clock(Duration::from_millis(500));
+    visual1.run_until_parked();
+    assert!(sidebar1.read_with(&visual1, |s, _| s.shortcut_pills.is_shown()));
+
+    let mut visual2 = VisualTestContext::from_window(host2.into(), &cx);
+    visual2.simulate_keystrokes("x");
+    visual2.run_until_parked();
+    assert!(
+        sidebar1.read_with(&visual1, |s, _| s.shortcut_pills.is_shown()),
+        "keystrokes in a different window must not suppress window 1's shortcut pills"
+    );
+
+    host2
+        .update(&mut visual2, |_, window, _| window.remove_window())
+        .unwrap();
+    host1
+        .update(&mut visual1, |_, window, _| window.remove_window())
+        .unwrap();
 }

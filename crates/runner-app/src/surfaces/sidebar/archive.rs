@@ -299,29 +299,79 @@ impl NativeRoot {
         linked_missions_for_local_chats(session_ids, &store.sessions, &store.missions, &store.nodes)
     }
 
-    pub(crate) fn archive_chat_sessions(
+    pub(crate) fn archive_ended_chat_pane(
         &mut self,
-        session_ids: Vec<String>,
+        tab_id: &str,
+        pane_id: &str,
+        session_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.launcher_session_pending(session_id, cx)
+            || self.sidebar_archiving_session(session_id, cx)
+        {
+            return;
+        }
+        let pane_close = PendingPaneClose {
+            tab_id: tab_id.to_owned(),
+            pane_id: pane_id.to_owned(),
+        };
         if self.remote_client.is_active() {
-            let session_ids = self.remote_client.archive_targets(session_ids);
-            self.request_archive_all(None, session_ids, ArchiveAllSource::Chat, window, cx);
+            let session_ids = self
+                .remote_client
+                .archive_targets(vec![session_id.to_owned()]);
+            if session_ids.len() > 1 {
+                self.request_archive_all(None, session_ids, ArchiveAllSource::Chat, window, cx);
+                return;
+            }
+            if !self.linked_missions_for_chats(&session_ids, cx).is_empty() {
+                TerminalCloseConfirm::open(
+                    &mut self.panes.close_confirm,
+                    TerminalCloseTarget::ArchiveChatPane {
+                        session_id: session_id.to_owned(),
+                        close: pane_close,
+                    },
+                    window,
+                    cx,
+                );
+                cx.notify();
+            } else {
+                self.archive_workspace_sessions(
+                    session_ids,
+                    ArchiveAllSource::Chat,
+                    Some(pane_close),
+                    window,
+                    cx,
+                );
+            }
             return;
         }
 
-        let chat_count = session_ids.len();
-        let session_ids = archive_targets_for_chats(session_ids, self.tabs.tabs());
-        if session_ids.len() > chat_count
-            || !self.linked_missions_for_chats(&session_ids, cx).is_empty()
-            || !self
-                .emptied_managed_worktrees(&session_ids, &[], cx)
-                .is_empty()
-        {
+        let session_ids = archive_targets_for_chats(vec![session_id.to_owned()], self.tabs.tabs());
+        if session_ids.len() > 1 {
             self.request_archive_all(None, session_ids, ArchiveAllSource::Chat, window, cx);
+            return;
+        }
+        let has_linked_missions = !self.linked_missions_for_chats(&session_ids, cx).is_empty();
+        let worktree_options = self.emptied_managed_worktrees(&session_ids, &[], cx);
+        if has_linked_missions || !worktree_options.is_empty() {
+            self.open_archive_confirm(
+                TerminalCloseTarget::ArchiveChatPane {
+                    session_id: session_id.to_owned(),
+                    close: pane_close,
+                },
+                worktree_options,
+                window,
+                cx,
+            );
         } else {
-            self.archive_all_sessions(session_ids, ArchiveAllSource::Chat, window, cx);
+            self.archive_workspace_sessions(
+                session_ids,
+                ArchiveAllSource::Chat,
+                Some(pane_close),
+                window,
+                cx,
+            );
         }
     }
 
@@ -377,8 +427,29 @@ impl NativeRoot {
             ArchiveAllSource::Chat => ArchiveErrorTarget::Chat,
             ArchiveAllSource::Sidebar => ArchiveErrorTarget::App,
         };
+        let remote_pending_close = pane_close.as_ref().filter(|_| remote).and_then(|close| {
+            let layout = self.remote_client.tab_layout(&close.tab_id)?;
+            let kind = self.prepare_close_transition(layout, &close.pane_id, None, cx)?;
+            Some(PendingPaneTransition::Close {
+                tab_id: close.tab_id.clone(),
+                closing_pane_id: close.pane_id.clone(),
+                kind,
+            })
+        });
         let local_plan = if !remote {
             if let (Some(id), Some(close)) = (session_ids.first(), pane_close.clone()) {
+                if let Some(ghost) = self
+                    .tabs
+                    .tabs()
+                    .iter()
+                    .find(|layout| layout.id == close.tab_id)
+                    .and_then(|layout| self.capture_closing_pane_ghost(layout, &close.pane_id, cx))
+                {
+                    self.panes.record_pending_close_ghost(
+                        PaneKey::new(&close.tab_id, &close.pane_id),
+                        ghost,
+                    );
+                }
                 self.panes.track_pending_close(id.clone(), close);
             }
             let active = self.active_focused_session_id();
@@ -405,14 +476,29 @@ impl NativeRoot {
             })
             .unwrap_or_default();
         let Some((action, operation)) =
-            WorkspaceAction::archive(self, session_ids, local_plan, pane_close, cx)
+            WorkspaceAction::archive(self, session_ids, local_plan, pane_close.clone(), cx)
         else {
+            if let Some(close) = pane_close {
+                self.panes
+                    .take_pending_close_ghost(&PaneKey::new(&close.tab_id, &close.pane_id));
+            }
             if !pending_ids.is_empty() || !pending_missions.is_empty() {
                 self.sidebar.update(cx, |sidebar, cx| {
                     sidebar.end_archiving(&pending_ids, &pending_missions, cx);
                 });
             }
             return;
+        };
+        if let Some(pending) = remote_pending_close {
+            self.panes
+                .arm_pending_transition(pending, crate::platform_ui::reduce_motion(cx));
+        }
+        let focus_token = if remote {
+            focus
+                .clone()
+                .and_then(|focus| self.arm_remote_close_focus(focus, window, cx))
+        } else {
+            None
         };
         let task = cx.background_spawn(async move { operation() });
         cx.spawn_in(window, async move |weak, cx| {
@@ -423,10 +509,14 @@ impl NativeRoot {
                     action,
                     result,
                     |done| done.completion,
-                    |_, client, succeeded, cx| {
-                        if client.is_remote() && succeeded {
-                            if let Some(focus) = focus.clone() {
-                                focus.defer_restore(window, cx);
+                    |root, client, succeeded, cx| {
+                        if client.is_remote() {
+                            if let Some(token) = focus_token {
+                                if succeeded {
+                                    root.defer_pending_remote_close_focus(token, window, cx);
+                                } else {
+                                    root.panes.clear_pending_close_focus_if(token);
+                                }
                             }
                         }
                     },
@@ -685,19 +775,49 @@ impl NativeRoot {
     // The archived chat's tab may no longer be the active one, so the
     // collapse targets the layout by id and persists it directly.
     fn close_archived_pane(&mut self, pending: &PendingPaneClose, cx: &mut Context<Self>) {
+        let saved_ghost = self
+            .panes
+            .take_pending_close_ghost(&PaneKey::new(&pending.tab_id, &pending.pane_id));
         let Some(mut layout) = pane_close_after_archive(self.tabs.tabs(), pending).cloned() else {
             return;
         };
+        let animate = self.remote_client.is_local()
+            && self.route == AppRoute::Chat
+            && self.tabs.active_tab_id() == Some(layout.id.as_str());
+        let before_close = layout.clone();
+        let zoom = self.settings(cx).app_zoom;
+        let close_kind = animate
+            .then(|| self.prepare_close_transition(&layout, &pending.pane_id, saved_ghost, cx))
+            .flatten();
         if !layout.close_pane(&pending.pane_id) {
             return;
         }
+        if animate {
+            self.panes.clear_transition();
+        }
+        let tab_id = layout.id.clone();
         let result = self
             .front_page_client(cx)
             .layout(&layout, None)
             .map_err(anyhow::Error::from)
             .and_then(|()| self.reload_tabs(cx));
-        if let Err(error) = result {
-            self.show_chat_error(error.to_string(), cx);
+        match result {
+            Ok(()) => {
+                crate::surfaces::panes::project_close_pane_bounds(
+                    self.front_page_pane_bounds_mut(),
+                    &before_close,
+                    &pending.pane_id,
+                    zoom,
+                );
+                if let Some(kind) = close_kind {
+                    if self.tabs.active().is_some_and(|active| {
+                        active.id == tab_id && kind.is_valid_for(&active.root)
+                    }) {
+                        self.start_pane_transition(tab_id, kind, cx);
+                    }
+                }
+            }
+            Err(error) => self.show_chat_error(error.to_string(), cx),
         }
         cx.notify();
     }

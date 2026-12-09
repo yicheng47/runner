@@ -96,6 +96,7 @@ impl RemoteClient {
     pub(crate) fn render_remote_terminal_content(
         &self,
         id: &str,
+        allow_resize: bool,
         cx: &mut Context<NativeRoot>,
     ) -> AnyElement {
         let remote = self.workspace.as_ref().unwrap();
@@ -124,42 +125,46 @@ impl RemoteClient {
             let session = id.to_owned();
             let epoch = remote.epoch;
             let style = self.terminal_style(cx);
-            let measure = gpui::canvas(
-                move |bounds, window, cx| {
-                    if let Some(size) =
-                        crate::terminal::grid::measure_pane_grid(bounds.size, &style, window)
-                    {
-                        let owner = owner.clone();
-                        let session = session.clone();
-                        cx.defer(move |cx| {
-                            let _ = owner.update(cx, |root, cx| {
-                                if let Some(remote) = root
-                                    .remote_client
-                                    .workspace
-                                    .as_mut()
-                                    .filter(|remote| remote.epoch == epoch)
-                                {
-                                    let measured = runner_app::terminal_resize::TerminalGridSize {
-                                        cols: size.cols.max(20),
-                                        rows: size.rows.max(8),
-                                        cell_width: size.cell_width,
-                                        cell_height: size.cell_height,
-                                    };
-                                    if remote.sizes.insert(session, measured) != Some(measured) {
-                                        root.remote_client.attach_remote_panes(cx);
-                                        cx.notify();
+            let measure = allow_resize.then(|| {
+                gpui::canvas(
+                    move |bounds, window, cx| {
+                        if let Some(size) =
+                            crate::terminal::grid::measure_pane_grid(bounds.size, &style, window)
+                        {
+                            let owner = owner.clone();
+                            let session = session.clone();
+                            cx.defer(move |cx| {
+                                let _ = owner.update(cx, |root, cx| {
+                                    if let Some(remote) = root
+                                        .remote_client
+                                        .workspace
+                                        .as_mut()
+                                        .filter(|remote| remote.epoch == epoch)
+                                    {
+                                        let measured =
+                                            runner_app::terminal_resize::TerminalGridSize {
+                                                cols: size.cols.max(20),
+                                                rows: size.rows.max(8),
+                                                cell_width: size.cell_width,
+                                                cell_height: size.cell_height,
+                                            };
+                                        if remote.sizes.insert(session, measured) != Some(measured)
+                                        {
+                                            root.remote_client.attach_remote_panes(cx);
+                                            cx.notify();
+                                        }
                                     }
-                                }
+                                });
                             });
-                        });
-                    }
-                },
-                |_, _, _, _| {},
-            )
-            .absolute()
-            .inset_0();
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0()
+            });
             if !running {
-                return surface.child(measure).into_any_element();
+                return surface.children(measure).into_any_element();
             }
             return surface
                 .child(
@@ -179,7 +184,7 @@ impl RemoteClient {
                                 spinner("remote-terminal-connecting", 24., theme::muted())
                             }),
                         )
-                        .child(measure)
+                        .children(measure)
                         .child(label(
                             if failed {
                                 "client.terminal_failed"
@@ -273,7 +278,7 @@ impl RemoteClient {
                         scrollbar: pane.attachment.terminal_scrollbar.clone(),
                         style,
                         interactive,
-                        resize_owner: interactive,
+                        resize_owner: interactive && allow_resize,
                         scrollable: true,
                         find: None,
                         file_links: Some(crate::file_links::FileLinkRoute::remote()),

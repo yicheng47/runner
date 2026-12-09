@@ -15,7 +15,7 @@ use std::time::Duration;
 #[derive(Default)]
 pub(crate) struct RecordingHost {
     pub(crate) calls: Mutex<Vec<Request>>,
-    inputs: Mutex<Vec<Vec<u8>>>,
+    pub(crate) inputs: Mutex<Vec<Vec<u8>>>,
     pub(crate) sizes: Mutex<Vec<(u16, u16)>>,
     controller: Mutex<TerminalController>,
     stream: Mutex<Option<(mpsc::Sender<TerminalFrame>, mpsc::Receiver<TerminalFrame>)>>,

@@ -305,6 +305,7 @@ pub(crate) struct NativeRoot {
     pub(crate) _activation_subscription: Option<Subscription>,
     pub(crate) _visibility_subscription: Option<Subscription>,
     pub(crate) _bounds_subscription: Option<Subscription>,
+    pub(crate) _shortcut_keystroke_interceptor: Option<Subscription>,
     pub(crate) _updater_subscription: Subscription,
     pub(crate) _store_subscription: Subscription,
     pub(crate) _focus_map_tasks: Option<[gpui::Task<()>; 2]>,
@@ -380,7 +381,8 @@ impl NativeRoot {
         rows: &[runner_core::protocol::node::NodeRow],
         cx: &App,
     ) {
-        let had_active = self.tabs.active().is_some();
+        let previous_active = self.tabs.active().cloned();
+        let had_active = previous_active.is_some();
         let closed = self
             .panes
             .take_pending_tab_close_if(|close| !rows.iter().any(|row| row.id == close.tab_id));
@@ -391,6 +393,13 @@ impl NativeRoot {
             .retain_tabs(|id| rows.iter().any(|row| row.id == id));
         if landing {
             self.land_on_recent_tab(cx);
+        }
+        if self.remote_client.is_local() {
+            if self.route == AppRoute::Chat {
+                self.reconcile_pane_transition_after_layout_change(previous_active.as_ref(), cx);
+            } else {
+                self.panes.clear_transition();
+            }
         }
         if had_active
             && self.tabs.active().is_none()

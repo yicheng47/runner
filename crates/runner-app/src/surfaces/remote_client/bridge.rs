@@ -10,6 +10,8 @@ impl NativeRoot {
         self.clear_template_import_modal();
         self.panes.rename = None;
         self.panes.clear_maximized();
+        self.panes.clear_transition();
+        self.panes.clear_pending_close_focus();
         self.chat_lifecycle.clear_fork_confirm();
         self.panes.clear_close_confirm();
     }
@@ -110,6 +112,7 @@ impl NativeRoot {
 
     pub(crate) fn sync_remote_state(&mut self, cx: &mut Context<Self>) {
         let connection = self.remote_client.connection_marker();
+        let previous_remote_active = self.remote_client.layout().cloned();
         let was_empty = self.launcher_is_empty_state();
         if self.remote_client.sync_remote_state(cx) {
             self.clear_remote_transients();
@@ -121,8 +124,19 @@ impl NativeRoot {
         }
         if self.remote_client.connection_marker() != connection {
             self.panes.clear_maximized();
+            self.panes.clear_transition();
+            self.panes.clear_pending_close_focus();
         }
         if self.remote_client.is_active() {
+            if self.route != AppRoute::Settings {
+                self.reconcile_pane_transition_after_layout_change(
+                    previous_remote_active.as_ref(),
+                    cx,
+                );
+            } else {
+                self.panes.clear_transition();
+                self.panes.clear_pending_close_focus();
+            }
             let subjects = self.current_subjects();
             if self.remote_client.update_reported_subjects(&subjects) {
                 self.report_current_subjects(cx);
@@ -154,6 +168,8 @@ impl NativeRoot {
 
     pub(crate) fn select_remote_item(&mut self, item: RemoteItem, cx: &mut Context<Self>) {
         if self.remote_client.select_remote_item(item) {
+            self.panes.clear_transition();
+            self.panes.clear_pending_close_focus();
             self.start_chat_modal = None;
             self.clear_template_import_modal();
             self.dismiss_stale_remote_shell_toast(cx);

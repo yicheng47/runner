@@ -3280,7 +3280,7 @@ fn archiving_a_linked_chat_prompts_cancels_and_archives_missions_while_unlinked_
     );
     assert_eq!(f.groups().missions(&tab).len(), 2);
 
-    // Stopped chat card path (`archive_chat_sessions`) also gates behind Option A.
+    // Stopped chat card path (`archive_ended_chat_pane`) also gates behind Option A.
     unlinked_core
         .db
         .get()
@@ -3297,12 +3297,26 @@ fn archiving_a_linked_chat_prompts_cancels_and_archives_missions_while_unlinked_
 
     f.window
         .update(&mut f.visual, |root, window, cx| {
+            let chat_pane = root
+                .tabs
+                .tabs()
+                .iter()
+                .find(|layout| layout.id == tab)
+                .and_then(|layout| {
+                    layout
+                        .root
+                        .leaves()
+                        .into_iter()
+                        .find(|leaf| leaf.session_id.as_deref() == Some("chat"))
+                        .map(|leaf| leaf.id.clone())
+                })
+                .expect("chat pane exists in tab");
             root.open_mission("m1".into(), window, cx);
             assert_eq!(root.route, crate::AppRoute::Mission("m1".into()));
-            root.archive_chat_sessions(vec!["chat".into()], window, cx);
+            root.archive_ended_chat_pane(&tab, &chat_pane, "chat", window, cx);
             assert!(
                 root.panes.close_confirm.is_some(),
-                "StoppedChatCard archive_chat_sessions prompts when linked missions exist"
+                "StoppedChatCard archive_ended_chat_pane prompts when linked missions exist"
             );
             root.confirm_terminal_close(window, cx);
         })

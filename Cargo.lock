@@ -5478,6 +5478,7 @@ name = "runner-app"
 version = "0.21.2"
 dependencies = [
  "anyhow",
+ "ashpd",
  "base64",
  "block2 0.6.2",
  "chrono",

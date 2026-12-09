@@ -378,6 +378,7 @@ impl NativeRoot {
             });
 
         let Some(layout) = layout_opt else {
+            self.panes.clear_transition();
             let setup_visible = self.setup_visible(cx);
             let content = if setup_visible {
                 let task_pill_visible =
@@ -472,9 +473,28 @@ impl NativeRoot {
             self.prune_pane_state(&layout);
         }
         self.panes.prune_maximized(&layout);
-        let pane_tree = match self.panes.maximized_leaf(&layout).cloned() {
-            Some(leaf) => self.render_pane_node(&PaneNode::Leaf(leaf), &layout, cx),
-            None => self.render_pane_node(&layout.root, &layout, cx),
+        let maximized_leaf = self.panes.maximized_leaf(&layout).cloned();
+        let active_transition = if maximized_leaf.is_some() {
+            self.panes.clear_transition();
+            None
+        } else {
+            self.panes.step_transition(
+                &layout,
+                cx.background_executor().now(),
+                crate::platform_ui::reduce_motion(cx),
+            )
+        };
+        let pane_animating = active_transition.is_some();
+        let allow_resize = !pane_animating;
+        let pane_tree = match maximized_leaf {
+            Some(leaf) => self.render_pane_node(&PaneNode::Leaf(leaf), &layout, None, true, cx),
+            None => self.render_pane_node(
+                &layout.root,
+                &layout,
+                active_transition.as_ref(),
+                allow_resize,
+                cx,
+            ),
         };
         let tab_archiving =
             split_tab_archiving(&layout, |id| self.sidebar_archiving_session(id, cx));
@@ -566,7 +586,7 @@ impl NativeRoot {
             Instant::now(),
             Duration::from_millis(CHAT_PANEL_TRANSITION_MS),
         );
-        if animating {
+        if animating || pane_animating {
             let weak = cx.weak_entity();
             window.on_next_frame(move |_, cx| {
                 let _ = weak.update(cx, |_, cx| cx.notify());

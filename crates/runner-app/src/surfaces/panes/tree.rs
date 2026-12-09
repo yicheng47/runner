@@ -117,60 +117,74 @@ impl NativeRoot {
         &mut self,
         node: &PaneNode,
         layout: &PaneLayout,
+        transition: Option<&ActivePaneTransition>,
+        allow_resize: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.render_card_pane_node(node, layout, cx)
+        self.render_card_pane_node(node, layout, transition, allow_resize, cx)
     }
 
     pub(super) fn render_card_pane_node(
         &mut self,
         node: &PaneNode,
         layout: &PaneLayout,
+        transition: Option<&ActivePaneTransition>,
+        allow_resize: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        match node {
+        let inner = match node {
             PaneNode::Leaf(leaf) => {
+                let incoming_target_size = transition.and_then(|active| match &active.kind {
+                    PaneTransitionKind::Split {
+                        incoming_pane_id,
+                        incoming_target_size,
+                        ..
+                    } if incoming_pane_id == &leaf.id => *incoming_target_size,
+                    _ => None,
+                });
                 let key = format!("pane:{}:{}", layout.id, leaf.id);
                 let leaf = leaf.clone();
                 let layout = layout.clone();
                 self.cached_region(
                     key,
                     gpui::StyleRefinement::default().size_full(),
-                    move |root, window, cx| root.render_pane(&leaf, &layout, window, cx),
+                    move |root, window, cx| {
+                        root.render_pane(
+                            &leaf,
+                            &layout,
+                            allow_resize,
+                            incoming_target_size,
+                            window,
+                            cx,
+                        )
+                    },
                     cx,
                 )
             }
             PaneNode::Split(split) => {
-                let a = self.render_card_pane_node(&split.a, layout, cx);
-                let b = self.render_card_pane_node(&split.b, layout, cx);
-                let first = split.sizes[0] / 100.;
-                let second = split.sizes[1] / 100.;
+                let a = self.render_card_pane_node(&split.a, layout, transition, allow_resize, cx);
+                let b = self.render_card_pane_node(&split.b, layout, transition, allow_resize, cx);
+                let split_bloom = transition.and_then(|active| match &active.kind {
+                    PaneTransitionKind::Split {
+                        split_id,
+                        target_sizes,
+                        ..
+                    } if split_id == &split.id => Some((
+                        split_animated_shares(*target_sizes, active.progress),
+                        split_animated_gutter(active.progress),
+                        split_bloom_scale(active.progress),
+                        split_bloom_opacity(active.raw_progress),
+                        active.progress,
+                    )),
+                    _ => None,
+                });
                 let split_id = split.id.clone();
                 let orientation = split.orientation;
+                let zoom = self.settings(cx).app_zoom;
                 let drag = SplitResizeDrag {
                     split_id: split.id.clone(),
                     orientation,
                 };
-                let a_wrap = div()
-                    .min_w(px(0.))
-                    .min_h(px(0.))
-                    .when(orientation == SplitOrientation::Row, |pane| {
-                        pane.flex_basis(px(0.)).flex_grow(first).h_full()
-                    })
-                    .when(orientation == SplitOrientation::Column, |pane| {
-                        pane.flex_basis(px(0.)).flex_grow(first).w_full()
-                    })
-                    .child(a);
-                let b_wrap = div()
-                    .min_w(px(0.))
-                    .min_h(px(0.))
-                    .when(orientation == SplitOrientation::Row, |pane| {
-                        pane.flex_basis(px(0.)).flex_grow(second).h_full()
-                    })
-                    .when(orientation == SplitOrientation::Column, |pane| {
-                        pane.flex_basis(px(0.)).flex_grow(second).w_full()
-                    })
-                    .child(b);
                 let gutter = resize_strip(
                     "pane-gutter",
                     match orientation {
@@ -179,7 +193,7 @@ impl NativeRoot {
                     },
                     self.front_page_resizing_split() == Some(split.id.as_str()),
                     runner_app::ui::work_card::ISLAND_GAP,
-                    self.settings(cx).app_zoom,
+                    zoom,
                     None,
                     false,
                 )
@@ -193,16 +207,147 @@ impl NativeRoot {
                     !self.front_page_client(cx).supports(&["layout"]),
                     |gutter| gutter.cursor(CursorStyle::Arrow),
                 );
-                div()
+                let content = match split_bloom {
+                    Some((anim_sizes, anim_gutter, scale, opacity, progress)) => {
+                        let anim_first = anim_sizes[0] / 100.;
+                        let anim_second = anim_sizes[1] / 100.;
+                        let anim_gutter_px = anim_gutter * zoom;
+                        let a_wrap = div()
+                            .min_w(px(0.))
+                            .min_h(px(0.))
+                            .when(orientation == SplitOrientation::Row, |pane| {
+                                pane.flex_basis(px(0.)).flex_grow(anim_first).h_full()
+                            })
+                            .when(orientation == SplitOrientation::Column, |pane| {
+                                pane.flex_basis(px(0.)).flex_grow(anim_first).w_full()
+                            })
+                            .child(a);
+                        let b_spacer = div()
+                            .min_w(px(0.))
+                            .min_h(px(0.))
+                            .when(orientation == SplitOrientation::Row, |pane| {
+                                pane.flex_basis(px(0.)).flex_grow(anim_second).h_full()
+                            })
+                            .when(orientation == SplitOrientation::Column, |pane| {
+                                pane.flex_basis(px(0.)).flex_grow(anim_second).w_full()
+                            });
+                        let base_gutter = match orientation {
+                            SplitOrientation::Row => {
+                                div().w(px(anim_gutter_px)).h_full().flex_none()
+                            }
+                            SplitOrientation::Column => {
+                                div().h(px(anim_gutter_px)).w_full().flex_none()
+                            }
+                        };
+                        let base_layer = div()
+                            .size_full()
+                            .flex()
+                            .when(orientation == SplitOrientation::Column, |container| {
+                                container.flex_col()
+                            })
+                            .child(a_wrap)
+                            .child(base_gutter)
+                            .child(b_spacer);
+
+                        let first = split.sizes[0] / 100.;
+                        let second = split.sizes[1] / 100.;
+                        let a_spacer = div()
+                            .min_w(px(0.))
+                            .min_h(px(0.))
+                            .when(orientation == SplitOrientation::Row, |pane| {
+                                pane.flex_basis(px(0.)).flex_grow(first).h_full()
+                            })
+                            .when(orientation == SplitOrientation::Column, |pane| {
+                                pane.flex_basis(px(0.)).flex_grow(first).w_full()
+                            });
+                        let shadow_alpha = ((1. - progress) * 0.55).clamp(0., 0.55);
+                        let b_slot = div()
+                            .min_w(px(0.))
+                            .min_h(px(0.))
+                            .when(orientation == SplitOrientation::Row, |pane| {
+                                pane.flex_basis(px(0.)).flex_grow(second).h_full()
+                            })
+                            .when(orientation == SplitOrientation::Column, |pane| {
+                                pane.flex_basis(px(0.)).flex_grow(second).w_full()
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .occlude()
+                                    .w(gpui::relative(scale))
+                                    .h(gpui::relative(scale))
+                                    .min_w(px(0.))
+                                    .min_h(px(0.))
+                                    .rounded(rems(12. / 16.))
+                                    .opacity(opacity)
+                                    .when(shadow_alpha > 0.01, |card| {
+                                        card.shadow(vec![gpui::BoxShadow {
+                                            color: gpui::hsla(0., 0., 0., shadow_alpha),
+                                            offset: gpui::point(px(0.), px(8. * zoom)),
+                                            blur_radius: px(24. * zoom),
+                                            spread_radius: px(0.),
+                                            inset: false,
+                                        }])
+                                    })
+                                    .child(b),
+                            );
+                        let bloom_layer = div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .when(orientation == SplitOrientation::Column, |container| {
+                                container.flex_col()
+                            })
+                            .child(a_spacer)
+                            .child(gutter.occlude())
+                            .child(b_slot);
+                        div()
+                            .relative()
+                            .size_full()
+                            .min_w(px(0.))
+                            .min_h(px(0.))
+                            .child(base_layer)
+                            .child(bloom_layer)
+                    }
+                    None => {
+                        let first = split.sizes[0] / 100.;
+                        let second = split.sizes[1] / 100.;
+                        let a_wrap = div()
+                            .min_w(px(0.))
+                            .min_h(px(0.))
+                            .when(orientation == SplitOrientation::Row, |pane| {
+                                pane.flex_basis(px(0.)).flex_grow(first).h_full()
+                            })
+                            .when(orientation == SplitOrientation::Column, |pane| {
+                                pane.flex_basis(px(0.)).flex_grow(first).w_full()
+                            })
+                            .child(a);
+                        let b_wrap = div()
+                            .min_w(px(0.))
+                            .min_h(px(0.))
+                            .when(orientation == SplitOrientation::Row, |pane| {
+                                pane.flex_basis(px(0.)).flex_grow(second).h_full()
+                            })
+                            .when(orientation == SplitOrientation::Column, |pane| {
+                                pane.flex_basis(px(0.)).flex_grow(second).w_full()
+                            })
+                            .child(b);
+                        div()
+                            .size_full()
+                            .flex()
+                            .when(orientation == SplitOrientation::Column, |container| {
+                                container.flex_col()
+                            })
+                            .child(a_wrap)
+                            .child(gutter)
+                            .child(b_wrap)
+                    }
+                };
+                content
                     .id(SharedString::from(format!("split-{}", split.id)))
-                    .size_full()
-                    .flex()
-                    .when(orientation == SplitOrientation::Column, |container| {
-                        container.flex_col()
-                    })
-                    .child(a_wrap)
-                    .child(gutter)
-                    .child(b_wrap)
                     .on_drag_move::<SplitResizeDrag>(cx.listener(
                         move |this, event: &DragMoveEvent<SplitResizeDrag>, _, cx| {
                             let drag = event.drag(cx);
@@ -216,6 +361,512 @@ impl NativeRoot {
                     }))
                     .into_any_element()
             }
+        };
+
+        let Some(ActivePaneTransition {
+            progress,
+            kind:
+                PaneTransitionKind::Close {
+                    anchor_node_id,
+                    orientation,
+                    closing_side,
+                    initial_closing_size,
+                    ghost,
+                },
+            ..
+        }) = transition
+        else {
+            return inner;
+        };
+        if !anchor_node_id.matches(node) {
+            return inner;
+        }
+        let orientation = *orientation;
+        let zoom = self.settings(cx).app_zoom;
+        let (surviving_pct, closing_pct) = close_animated_shares(*initial_closing_size, *progress);
+        let surviving_grow = surviving_pct / 100.;
+        let closing_grow = closing_pct / 100.;
+        let gutter_px = close_animated_gutter(*progress, zoom);
+        let surviving_wrap = div()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .when(orientation == SplitOrientation::Row, |pane| {
+                pane.flex_basis(px(0.)).flex_grow(surviving_grow).h_full()
+            })
+            .when(orientation == SplitOrientation::Column, |pane| {
+                pane.flex_basis(px(0.)).flex_grow(surviving_grow).w_full()
+            })
+            .child(inner);
+        let closing_spacer = div()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .when(orientation == SplitOrientation::Row, |pane| {
+                pane.flex_basis(px(0.)).flex_grow(closing_grow).h_full()
+            })
+            .when(orientation == SplitOrientation::Column, |pane| {
+                pane.flex_basis(px(0.)).flex_grow(closing_grow).w_full()
+            });
+        let gutter = match orientation {
+            SplitOrientation::Row => div().w(px(gutter_px)).h_full().flex_none(),
+            SplitOrientation::Column => div().h(px(gutter_px)).w_full().flex_none(),
+        };
+        let base_layer = div()
+            .size_full()
+            .flex()
+            .when(orientation == SplitOrientation::Column, |container| {
+                container.flex_col()
+            });
+        let base_layer = match closing_side {
+            SplitChildSide::First => base_layer
+                .child(closing_spacer)
+                .child(gutter)
+                .child(surviving_wrap),
+            SplitChildSide::Second => base_layer
+                .child(surviving_wrap)
+                .child(gutter)
+                .child(closing_spacer),
+        };
+
+        // Layer 1 overlay: strictly non-interactive (no `.id()`, no `.occlude()`,
+        // no mouse/key listeners) so clicks and focus pass straight through to
+        // the expanding surviving subtree in Layer 0 while the ghost shrinks
+        // symmetrically around its fixed pre-close midpoint.
+        let fixed_closing_pct = initial_closing_size.clamp(0., 100.);
+        let fixed_surviving_grow = (100. - fixed_closing_pct) / 100.;
+        let fixed_closing_grow = fixed_closing_pct / 100.;
+        let fixed_gutter_px = runner_app::ui::work_card::ISLAND_GAP * zoom;
+        let ghost_scale = close_ghost_scale(*progress);
+        let ghost_opacity = close_ghost_opacity(*progress);
+        let shadow_alpha = ((1. - *progress) * 0.40).clamp(0., 0.40);
+        let fixed_surviving_spacer = div()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .when(orientation == SplitOrientation::Row, |pane| {
+                pane.flex_basis(px(0.))
+                    .flex_grow(fixed_surviving_grow)
+                    .h_full()
+            })
+            .when(orientation == SplitOrientation::Column, |pane| {
+                pane.flex_basis(px(0.))
+                    .flex_grow(fixed_surviving_grow)
+                    .w_full()
+            });
+        let fixed_gutter = match orientation {
+            SplitOrientation::Row => div().w(px(fixed_gutter_px)).h_full().flex_none(),
+            SplitOrientation::Column => div().h(px(fixed_gutter_px)).w_full().flex_none(),
+        };
+        let ghost_slot = div()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .when(orientation == SplitOrientation::Row, |pane| {
+                pane.flex_basis(px(0.))
+                    .flex_grow(fixed_closing_grow)
+                    .h_full()
+            })
+            .when(orientation == SplitOrientation::Column, |pane| {
+                pane.flex_basis(px(0.))
+                    .flex_grow(fixed_closing_grow)
+                    .w_full()
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .flex_none()
+                    .w(gpui::relative(ghost_scale))
+                    .h(gpui::relative(ghost_scale))
+                    .min_w(px(0.))
+                    .min_h(px(0.))
+                    .rounded(rems(12. / 16.))
+                    .opacity(ghost_opacity)
+                    .when(shadow_alpha > 0.01, |card| {
+                        card.shadow(vec![gpui::BoxShadow {
+                            color: gpui::hsla(0., 0., 0., shadow_alpha),
+                            offset: gpui::point(px(0.), px(8. * zoom)),
+                            blur_radius: px(24. * zoom),
+                            spread_radius: px(0.),
+                            inset: false,
+                        }])
+                    })
+                    .child(self.render_closing_pane_ghost(ghost)),
+            );
+        let ghost_layer = div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .when(orientation == SplitOrientation::Column, |container| {
+                container.flex_col()
+            });
+        let ghost_layer = match closing_side {
+            SplitChildSide::First => ghost_layer
+                .child(ghost_slot)
+                .child(fixed_gutter)
+                .child(fixed_surviving_spacer),
+            SplitChildSide::Second => ghost_layer
+                .child(fixed_surviving_spacer)
+                .child(fixed_gutter)
+                .child(ghost_slot),
+        };
+        div()
+            .relative()
+            .size_full()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .child(base_layer)
+            .child(ghost_layer)
+            .into_any_element()
+    }
+
+    fn render_closing_pane_ghost(&self, ghost: &ClosingPaneGhost) -> AnyElement {
+        let icon_color = ghost.icon.color(theme::faint(), ghost.live);
+        let header = div()
+            .flex_none()
+            .h(rems(PANE_HEADER_HEIGHT / 16.))
+            .pl(rems(12. / 16.))
+            .pr(rems(8. / 16.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(ghost.icon.render(rems(15. / 16.), icon_color, ghost.live))
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .flex_1()
+                    .truncate()
+                    .text_size(theme::text_ui())
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::muted())
+                    .child(ghost.label.clone()),
+            );
+        let body = div().flex_1().min_w(px(0.)).min_h(px(0.)).bg(ghost.body_bg);
+        let interior = match ghost.target_size {
+            Some(target_size) => div()
+                .flex_none()
+                .w(target_size.width)
+                .h(target_size.height)
+                .flex()
+                .flex_col()
+                .pb(rems(8. / 16.))
+                .child(header)
+                .child(body),
+            None => div()
+                .size_full()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .pb(rems(8. / 16.))
+                .child(header)
+                .child(body),
+        };
+        div()
+            .debug_selector(|| "CLOSING_PANE_GHOST".into())
+            .relative()
+            .size_full()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .rounded(rems(12. / 16.))
+            .border_1()
+            .border_color(theme::border())
+            .bg(theme::bg())
+            .child(interior)
+            .into_any_element()
+    }
+
+    pub(crate) fn capture_closing_pane_ghost(
+        &self,
+        layout: &PaneLayout,
+        pane_id: &str,
+        cx: &App,
+    ) -> Option<ClosingPaneGhost> {
+        let leaf = layout
+            .root
+            .leaves()
+            .into_iter()
+            .find(|leaf| leaf.id == pane_id)?;
+        let entry = leaf
+            .session_id
+            .as_deref()
+            .and_then(|session_id| self.front_page_session(session_id, cx));
+        let icon = pane_identity_icon(entry.as_ref().map(|entry| &entry.identity));
+        let live = entry
+            .as_ref()
+            .is_some_and(|entry| entry.status == SessionStatus::Running);
+        let label = entry
+            .as_ref()
+            .map(|entry| {
+                entry.label(
+                    self.remote_client
+                        .is_local()
+                        .then(|| self.attached_title(&entry.session_id, cx))
+                        .flatten()
+                        .as_deref(),
+                )
+            })
+            .unwrap_or_else(|| crate::i18n::text("launcher.new").into());
+        let body_bg = if leaf.session_id.is_some() {
+            crate::terminal::element::to_hsla(self.terminal_style(cx).palette.background, 1.)
+        } else {
+            theme::bg()
+        };
+        let target_size = self
+            .front_page_pane_bounds()
+            .get(&PaneKey::new(&layout.id, pane_id))
+            .copied();
+        Some(ClosingPaneGhost {
+            icon,
+            live,
+            label,
+            body_bg,
+            target_size,
+        })
+    }
+
+    pub(crate) fn prepare_close_transition(
+        &self,
+        layout: &PaneLayout,
+        pane_id: &str,
+        saved_ghost: Option<ClosingPaneGhost>,
+        cx: &App,
+    ) -> Option<PaneTransitionKind> {
+        if layout.root.leaves().len() <= 1 || self.panes.is_pane_maximized(layout, pane_id) {
+            return None;
+        }
+        let ghost = saved_ghost.or_else(|| self.capture_closing_pane_ghost(layout, pane_id, cx))?;
+        close_transition_from_layout(layout, pane_id, ghost)
+    }
+
+    pub(crate) fn start_pane_transition(
+        &mut self,
+        tab_id: String,
+        kind: PaneTransitionKind,
+        cx: &App,
+    ) {
+        self.panes.start_transition(
+            tab_id,
+            kind,
+            cx.background_executor().now(),
+            crate::platform_ui::reduce_motion(cx),
+        );
+    }
+
+    pub(crate) fn reconcile_pane_transition_after_layout_change(
+        &mut self,
+        previous_active: Option<&PaneLayout>,
+        cx: &App,
+    ) {
+        let Some(current) = self.front_page_layout().cloned() else {
+            self.panes.clear_transition();
+            return;
+        };
+        if previous_active.is_some_and(|prev| prev.id != current.id) {
+            if self
+                .panes
+                .transition
+                .as_ref()
+                .is_some_and(|transition| transition.tab_id != current.id)
+            {
+                self.panes.transition = None;
+            }
+            if self
+                .panes
+                .pending_transition
+                .as_ref()
+                .is_some_and(|pending| pending.tab_id() != current.id)
+            {
+                self.panes.pending_transition_token = None;
+                self.panes.pending_transition = None;
+            }
+        }
+        let pending_token = self.panes.pending_transition_token.take();
+        if let Some(pending) = self.panes.pending_transition.take() {
+            let zoom = self.settings(cx).app_zoom;
+            let remote_active = self.remote_client.is_active();
+            let mut keep_pending = None;
+            match pending {
+                PendingPaneTransition::Split {
+                    tab_id,
+                    source_pane_id,
+                    source_session_id,
+                    orientation,
+                    mut kind,
+                } => {
+                    if tab_id == current.id {
+                        if let Some(prev) = previous_active.filter(|prev| prev.id == current.id) {
+                            if !same_node_topology(&prev.root, &current.root) {
+                                if let Some((split_id, incoming_pane_id, target_sizes)) =
+                                    find_matching_split(
+                                        &prev.root,
+                                        &current.root,
+                                        &source_pane_id,
+                                        source_session_id.as_deref(),
+                                        orientation,
+                                    )
+                                {
+                                    project_split_pane_bounds(
+                                        self.front_page_pane_bounds_mut(),
+                                        &tab_id,
+                                        &source_pane_id,
+                                        &incoming_pane_id,
+                                        orientation,
+                                        target_sizes,
+                                        zoom,
+                                    );
+                                    let projected_incoming = self
+                                        .front_page_pane_bounds()
+                                        .get(&PaneKey::new(&tab_id, &incoming_pane_id))
+                                        .copied();
+                                    if let PaneTransitionKind::Split {
+                                        split_id: ref mut planned_split,
+                                        incoming_pane_id: ref mut planned_incoming,
+                                        orientation: ref mut planned_orientation,
+                                        target_sizes: ref mut planned_sizes,
+                                        incoming_target_size: ref mut planned_target_size,
+                                    } = kind
+                                    {
+                                        *planned_split = split_id;
+                                        *planned_incoming = incoming_pane_id.clone();
+                                        *planned_orientation = orientation;
+                                        *planned_sizes = target_sizes;
+                                        *planned_target_size =
+                                            projected_incoming.or(*planned_target_size);
+                                    }
+                                    if !self.panes.is_maximized(&current)
+                                        && kind.is_valid_for(&current.root)
+                                    {
+                                        self.start_pane_transition(tab_id, kind, cx);
+                                    }
+                                }
+                                // Otherwise a superseding topology edit changed a different branch
+                                // or axis; discard this pending split rather than animating or
+                                // reinserting it.
+                            } else if !remote_active || self.remote_client.layout_pending(&tab_id) {
+                                keep_pending = Some(PendingPaneTransition::Split {
+                                    tab_id,
+                                    source_pane_id,
+                                    source_session_id,
+                                    orientation,
+                                    kind,
+                                });
+                            }
+                        }
+                    } else if !remote_active || self.remote_client.layout_pending(&tab_id) {
+                        keep_pending = Some(PendingPaneTransition::Split {
+                            tab_id,
+                            source_pane_id,
+                            source_session_id,
+                            orientation,
+                            kind,
+                        });
+                    }
+                }
+                PendingPaneTransition::Close {
+                    tab_id,
+                    closing_pane_id,
+                    mut kind,
+                } => {
+                    if tab_id == current.id {
+                        if let Some(prev) = previous_active.filter(|prev| prev.id == current.id) {
+                            if !same_node_topology(&prev.root, &current.root) {
+                                if let Some(anchor_node_id) = find_matching_close_anchor(
+                                    &prev.root,
+                                    &current.root,
+                                    &closing_pane_id,
+                                ) {
+                                    let suppressed_by_maximize = self.panes.is_maximized(&current)
+                                        || self.panes.is_pane_maximized(prev, &closing_pane_id);
+                                    if let Some(parent) =
+                                        find_leaf_parent(&prev.root, &closing_pane_id)
+                                    {
+                                        if let PaneTransitionKind::Close {
+                                            anchor_node_id: planned_anchor,
+                                            orientation,
+                                            closing_side,
+                                            initial_closing_size,
+                                            ..
+                                        } = &mut kind
+                                        {
+                                            *planned_anchor = anchor_node_id;
+                                            *orientation = parent.orientation;
+                                            *closing_side = parent.side;
+                                            *initial_closing_size =
+                                                close_initial_share(parent.sizes, parent.side);
+                                        }
+                                    }
+                                    project_close_pane_bounds(
+                                        self.front_page_pane_bounds_mut(),
+                                        prev,
+                                        &closing_pane_id,
+                                        zoom,
+                                    );
+                                    if !suppressed_by_maximize && kind.is_valid_for(&current.root) {
+                                        self.start_pane_transition(tab_id, kind, cx);
+                                    }
+                                }
+                                // Otherwise a superseding topology edit changed another branch;
+                                // discard the stale pending close.
+                            } else if !remote_active
+                                || self.remote_client.pane_close_pending(&tab_id)
+                                || self.remote_client.layout_pending(&tab_id)
+                            {
+                                keep_pending = Some(PendingPaneTransition::Close {
+                                    tab_id,
+                                    closing_pane_id,
+                                    kind,
+                                });
+                            }
+                        } else if !tree_contains_leaf(&current.root, &closing_pane_id) {
+                            if !self.panes.is_maximized(&current)
+                                && kind.is_valid_for(&current.root)
+                            {
+                                self.start_pane_transition(tab_id, kind, cx);
+                            }
+                        } else if !remote_active
+                            || self.remote_client.pane_close_pending(&tab_id)
+                            || self.remote_client.layout_pending(&tab_id)
+                        {
+                            keep_pending = Some(PendingPaneTransition::Close {
+                                tab_id,
+                                closing_pane_id,
+                                kind,
+                            });
+                        }
+                    } else if !remote_active
+                        || self.remote_client.pane_close_pending(&tab_id)
+                        || self.remote_client.layout_pending(&tab_id)
+                    {
+                        keep_pending = Some(PendingPaneTransition::Close {
+                            tab_id,
+                            closing_pane_id,
+                            kind,
+                        });
+                    }
+                }
+            }
+            if let Some(pending) = keep_pending {
+                self.panes.pending_transition_token = pending_token;
+                self.panes.pending_transition = Some(pending);
+            }
+        }
+        if self.panes.transition.as_ref().is_some_and(|transition| {
+            transition.tab_id != current.id
+                || !transition.kind.is_valid_for(&current.root)
+                || self.panes.is_maximized(&current)
+        }) {
+            self.panes.transition = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_pane_transition(&mut self, cx: &mut Context<Self>) {
+        if self.panes.clear_transition() {
+            cx.notify();
         }
     }
 

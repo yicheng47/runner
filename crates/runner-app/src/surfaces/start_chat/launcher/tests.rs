@@ -2716,6 +2716,7 @@ fn a_short_split_measures_its_launcher_and_scrolls_ranked_rows_to_fit() {
         root.test_open_empty_tab(window, cx);
         let first = root.front_page_layout().unwrap().focused_pane_id.clone();
         root.split_pane(&first, SplitOrientation::Column, window, cx);
+        root.finish_pane_transition(cx);
         let layout = root.front_page_layout().unwrap().clone();
         let pane = PaneKey::new(&layout.id, &layout.focused_pane_id);
         let view = root.render_launcher(Some(pane), false, window, cx);

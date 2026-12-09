@@ -1,13 +1,11 @@
-use super::elements::command_held_alone;
 use super::elements::other_modifiers_held;
 use super::elements::tab_shortcut_hint;
 use super::elements::TabShortcutHint;
 
 use super::*;
 use crate::surfaces::sidebar::logic::{
-    activation_target_for_index, numbered_sidebar_rows, should_show_shortcut_pills,
-    visible_sidebar_walk, SidebarActivationTarget, SidebarShortcutProject,
-    SHORTCUT_PILL_REVEAL_DELAY,
+    activation_target_for_index, numbered_sidebar_rows, visible_sidebar_walk, ShortcutPillState,
+    SidebarActivationTarget, SidebarShortcutProject, SHORTCUT_PILL_REVEAL_DELAY,
 };
 use crate::*;
 
@@ -193,58 +191,50 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !window.is_window_active() || !command_held_alone(modifiers) {
-            self.clear_shortcut_pills(cx);
-            return;
-        }
-        if self.cmd_held_since.is_some() {
-            return;
-        }
-        let started_at = Instant::now();
-        self.cmd_held_since = Some(started_at);
-        self.shortcut_key_pressed = false;
-        if std::mem::take(&mut self.show_shortcut_pills) {
+        let now = cx.background_executor().now();
+        let update = self.shortcut_pills.on_modifiers_changed(
+            crate::platform_ui::primary_modifier_held(modifiers),
+            other_modifiers_held(modifiers),
+            window.is_window_active(),
+            now,
+        );
+        if update.visibility_changed {
             cx.notify();
         }
-        cx.spawn_in(window, async move |weak, cx| {
-            cx.background_executor()
-                .timer(SHORTCUT_PILL_REVEAL_DELAY)
-                .await;
-            let _ = weak.update_in(cx, |this, window, cx| {
-                let modifiers = window.modifiers();
-                let held_since = (crate::platform_ui::primary_modifier_held(modifiers)
-                    && this.cmd_held_since == Some(started_at))
-                .then_some(started_at);
-                if should_show_shortcut_pills(
-                    held_since,
-                    Instant::now(),
-                    other_modifiers_held(modifiers),
-                    this.shortcut_key_pressed,
-                    window.is_window_active(),
-                ) && !this.show_shortcut_pills
-                {
-                    this.show_shortcut_pills = true;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        if let Some(started_at) = update.arm_timer {
+            self.shortcut_pill_timer = Some(cx.spawn_in(window, async move |weak, cx| {
+                cx.background_executor()
+                    .timer(SHORTCUT_PILL_REVEAL_DELAY)
+                    .await;
+                let _ = weak.update_in(cx, |this, window, cx| {
+                    let modifiers = window.modifiers();
+                    let now = cx.background_executor().now();
+                    if this.shortcut_pills.on_timer_expired(
+                        started_at,
+                        now,
+                        crate::platform_ui::primary_modifier_held(modifiers),
+                        other_modifiers_held(modifiers),
+                        window.is_window_active(),
+                    ) {
+                        cx.notify();
+                    }
+                });
+            }));
+        } else if !matches!(self.shortcut_pills, ShortcutPillState::Pending { .. }) {
+            self.shortcut_pill_timer = None;
+        }
     }
 
-    pub(crate) fn handle_shortcut_key_pressed(&mut self, cx: &mut Context<Self>) {
-        self.cmd_held_since = None;
-        self.shortcut_key_pressed = true;
-        self.hide_shortcut_pills(cx);
+    pub(crate) fn handle_shortcut_interaction(&mut self, cx: &mut Context<Self>) {
+        self.shortcut_pill_timer = None;
+        if self.shortcut_pills.on_interaction() {
+            cx.notify();
+        }
     }
 
     pub(crate) fn clear_shortcut_pills(&mut self, cx: &mut Context<Self>) {
-        self.cmd_held_since = None;
-        self.shortcut_key_pressed = false;
-        self.hide_shortcut_pills(cx);
-    }
-
-    fn hide_shortcut_pills(&mut self, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.show_shortcut_pills) {
+        self.shortcut_pill_timer = None;
+        if self.shortcut_pills.clear() {
             cx.notify();
         }
     }
@@ -254,7 +244,7 @@ impl Sidebar {
         index: Option<u8>,
         cx: &App,
     ) -> Option<(u8, TabShortcutHint)> {
-        if !self.show_shortcut_pills || self.sidebar_selection(cx).is_team() {
+        if !self.shortcut_pills.is_shown() || self.sidebar_selection(cx).is_team() {
             return None;
         }
         let index = index?;

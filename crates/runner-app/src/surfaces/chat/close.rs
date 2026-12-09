@@ -46,21 +46,10 @@ impl PaneCloseFocus {
                 }))
     }
 
+    #[cfg(test)]
     pub(crate) fn defer_restore(self, window: &mut Window, cx: &mut Context<NativeRoot>) {
         cx.defer_in(window, move |root, window, cx| {
-            root.panes._close_focus_subscription = None;
-            if self.restore_remote_if_closed(root, window, cx) {
-                return;
-            }
-            // A remote acknowledgement can precede the overview's new topology.
-            let clients = root.app_store.read(cx).remote_clients.clone();
-            root.panes._close_focus_subscription =
-                Some(cx.observe_in(&clients, window, move |root, _, window, cx| {
-                    root.sync_remote_state(cx);
-                    if self.restore_remote_if_closed(root, window, cx) {
-                        root.panes._close_focus_subscription = None;
-                    }
-                }));
+            root.arm_remote_close_focus(self, window, cx);
         });
     }
 
@@ -95,6 +84,68 @@ impl PaneCloseFocus {
 }
 
 impl NativeRoot {
+    pub(crate) fn arm_remote_close_focus(
+        &mut self,
+        focus: PaneCloseFocus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        let token = self.panes.set_pending_close_focus(focus);
+        if self.try_restore_remote_close_focus(window, cx) {
+            return None;
+        }
+        // A remote acknowledgement can precede the overview's new topology,
+        // or the overview can arrive while the RPC reply is still in flight.
+        let clients = self.app_store.read(cx).remote_clients.clone();
+        self.panes._close_focus_subscription =
+            Some(cx.observe_in(&clients, window, move |root, _, window, cx| {
+                root.sync_remote_state(cx);
+                root.try_restore_remote_close_focus(window, cx);
+            }));
+        Some(token)
+    }
+
+    pub(crate) fn try_restore_remote_close_focus(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((_, focus)) = self.panes.pending_close_focus.as_ref() else {
+            return true;
+        };
+        if focus.restore_remote_if_closed(self, window, cx) {
+            self.panes.clear_pending_close_focus();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn defer_pending_remote_close_focus(
+        &mut self,
+        token: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .panes
+            .pending_close_focus
+            .as_ref()
+            .is_some_and(|(id, _)| *id == token)
+        {
+            return;
+        }
+        cx.defer_in(window, move |root, window, cx| {
+            if root
+                .panes
+                .pending_close_focus
+                .as_ref()
+                .is_some_and(|(id, _)| *id == token)
+            {
+                root.try_restore_remote_close_focus(window, cx);
+            }
+        });
+    }
+
     pub(crate) fn close_pane(
         &mut self,
         pane_id: &str,
@@ -118,15 +169,32 @@ impl NativeRoot {
         let focus = focused
             .then(|| PaneCloseFocus::capture(self, window, cx))
             .flatten();
+        let tab_id = draft.id.clone();
+        let before_close = draft.clone();
+        let zoom = self.settings(cx).app_zoom;
+        let close_kind = self.prepare_close_transition(&draft, pane_id, None, cx);
         if !draft.close_pane(pane_id) {
             cx.notify();
             return;
         }
+        self.panes.clear_transition();
         if remote {
             let Some(action) = self.remote_client.prepare_layout(&draft, cx) else {
                 return;
             };
+            if let Some(kind) = close_kind {
+                self.panes.arm_pending_transition(
+                    PendingPaneTransition::Close {
+                        tab_id: tab_id.clone(),
+                        closing_pane_id: pane_id.to_owned(),
+                        kind,
+                    },
+                    crate::platform_ui::reduce_motion(cx),
+                );
+            }
             self.remote_client.track_pane_close(&draft);
+            let focus_token =
+                focus.and_then(|focus| self.arm_remote_close_focus(focus, window, cx));
             let client = action.client.clone();
             let task = cx.background_spawn(async move {
                 client
@@ -145,10 +213,12 @@ impl NativeRoot {
                         action,
                         result,
                         |done| done,
-                        |_, _, succeeded, cx| {
-                            if succeeded {
-                                if let Some(focus) = focus {
-                                    focus.defer_restore(window, cx);
+                        |root, _, succeeded, cx| {
+                            if let Some(token) = focus_token {
+                                if succeeded {
+                                    root.defer_pending_remote_close_focus(token, window, cx);
+                                } else {
+                                    root.panes.clear_pending_close_focus_if(token);
                                 }
                             }
                         },
@@ -168,6 +238,19 @@ impl NativeRoot {
             .map(|()| true);
         match result {
             Ok(true) => {
+                crate::surfaces::panes::project_close_pane_bounds(
+                    self.front_page_pane_bounds_mut(),
+                    &before_close,
+                    pane_id,
+                    zoom,
+                );
+                if let Some(kind) = close_kind {
+                    if self.tabs.active().is_some_and(|layout| {
+                        layout.id == tab_id && kind.is_valid_for(&layout.root)
+                    }) {
+                        self.start_pane_transition(tab_id, kind, cx);
+                    }
+                }
                 if let Some(session_id) = closing_session_id.as_deref() {
                     self.panes.clear_rename_for_session(session_id);
                 }
@@ -210,16 +293,35 @@ impl NativeRoot {
                 return;
             }
         }
+        let pending_close = self.front_page_layout().and_then(|layout| {
+            let kind = self.prepare_close_transition(layout, pane_id, None, cx)?;
+            Some(PendingPaneTransition::Close {
+                tab_id: layout.id.clone(),
+                closing_pane_id: pane_id.to_owned(),
+                kind,
+            })
+        });
         let Some((operation, close_operation)) =
             WorkspaceAction::close(self, session_id, Some(pane_id), false, cx)
         else {
             return;
         };
+        let pending_token = pending_close.and_then(|pending| {
+            self.panes
+                .arm_pending_transition(pending, crate::platform_ui::reduce_motion(cx))
+        });
         let target = session_id.to_owned();
         let focus = self
             .front_page_layout()
             .filter(|layout| layout.focused_pane_id == pane_id)
             .and_then(|_| PaneCloseFocus::capture(self, window, cx));
+        let focus_token = if remote {
+            focus
+                .clone()
+                .and_then(|focus| self.arm_remote_close_focus(focus, window, cx))
+        } else {
+            None
+        };
         let close = cx.background_spawn(async move { close_operation() });
         let origin_epoch = self.remote_client.ui.epoch;
         cx.spawn_in(window, async move |weak, cx| {
@@ -230,10 +332,14 @@ impl NativeRoot {
                     operation,
                     result,
                     |done| done,
-                    |_, client, succeeded, cx| {
-                        if client.is_remote() && succeeded {
-                            if let Some(focus) = focus.clone() {
-                                focus.defer_restore(window, cx);
+                    |root, client, succeeded, cx| {
+                        if client.is_remote() {
+                            if let Some(token) = focus_token {
+                                if succeeded {
+                                    root.defer_pending_remote_close_focus(token, window, cx);
+                                } else {
+                                    root.panes.clear_pending_close_focus_if(token);
+                                }
                             }
                         }
                     },
@@ -272,7 +378,12 @@ impl NativeRoot {
                             this.show_chat_error(error.to_string(), cx);
                         }
                     }
-                    Err(error) => this.show_chat_error(error, cx),
+                    Err(error) => {
+                        if let Some(token) = pending_token {
+                            this.panes.clear_pending_transition_if(token);
+                        }
+                        this.show_chat_error(error, cx);
+                    }
                 }
                 cx.notify();
             });

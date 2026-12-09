@@ -17,6 +17,175 @@ thread_local! {
     static TEST_FRAME_STATE: std::cell::Cell<Option<(Decorations, bool, bool)>> = const { std::cell::Cell::new(None) };
 }
 
+pub(super) fn gtk_settings_disables_animations(contents: &str) -> bool {
+    let mut in_settings_section = true;
+    for raw in contents.lines() {
+        let line = raw.split(['#', ';']).next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            in_settings_section = section.trim().eq_ignore_ascii_case("Settings");
+            continue;
+        }
+        if !in_settings_section {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("gtk-enable-animations") {
+            let value = value.trim();
+            return value == "0" || value.eq_ignore_ascii_case("false");
+        }
+    }
+    false
+}
+
+pub(super) fn gtk_ini_reduce_motion_in(config_dir: Option<&std::path::Path>) -> bool {
+    let Some(config_dir) = config_dir else {
+        return false;
+    };
+    for relative in ["gtk-4.0/settings.ini", "gtk-3.0/settings.ini"] {
+        if let Ok(contents) = std::fs::read_to_string(config_dir.join(relative)) {
+            if gtk_settings_disables_animations(&contents) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn gtk_ini_reduce_motion() -> bool {
+    let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config"))
+        });
+    gtk_ini_reduce_motion_in(config_dir.as_deref())
+}
+
+pub(super) fn resolve_linux_reduce_motion(
+    portal: Option<bool>,
+    gtk_ini_fallback: impl FnOnce() -> bool,
+) -> bool {
+    match portal {
+        Some(value) => value,
+        None => gtk_ini_fallback(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PortalReduceMotionEvent {
+    Unavailable,
+    Snapshot(Option<bool>),
+    Changed(bool),
+}
+
+struct LinuxReduceMotionState {
+    _watcher: gpui::Task<()>,
+    _portal: gpui::Task<()>,
+    running: bool,
+}
+
+impl gpui::Global for LinuxReduceMotionState {}
+
+pub(super) fn start_reduce_motion_watcher<F>(
+    cx: &mut gpui::App,
+    fallback: impl Fn() -> bool + 'static,
+    spawn_portal: F,
+) where
+    F: FnOnce(
+        &mut gpui::App,
+        futures::channel::mpsc::UnboundedSender<PortalReduceMotionEvent>,
+    ) -> gpui::Task<()>,
+{
+    use futures::StreamExt as _;
+
+    let first_start = match cx.try_global::<LinuxReduceMotionState>() {
+        Some(state) if state.running => return,
+        Some(_) => false,
+        None => true,
+    };
+
+    if first_start {
+        cx.set_reduce_motion(fallback());
+    }
+    let (tx, mut rx) = futures::channel::mpsc::unbounded();
+    let portal = spawn_portal(cx, tx);
+    let watcher = cx.spawn(async move |cx| {
+        while let Some(event) = rx.next().await {
+            match event {
+                PortalReduceMotionEvent::Unavailable => {
+                    cx.update(|cx| cx.set_reduce_motion(fallback()));
+                }
+                PortalReduceMotionEvent::Snapshot(value) => {
+                    cx.update(|cx| {
+                        cx.set_reduce_motion(resolve_linux_reduce_motion(value, &fallback));
+                    });
+                }
+                PortalReduceMotionEvent::Changed(reduced) => {
+                    cx.update(|cx| cx.set_reduce_motion(reduced));
+                }
+            }
+        }
+        cx.update(|cx| {
+            if cx.has_global::<LinuxReduceMotionState>() {
+                cx.global_mut::<LinuxReduceMotionState>().running = false;
+            }
+        });
+    });
+    cx.set_global(LinuxReduceMotionState {
+        _watcher: watcher,
+        _portal: portal,
+        running: true,
+    });
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn sync_reduce_motion(cx: &mut gpui::App) {
+    use ashpd::desktop::settings::{ReducedMotion, Settings};
+    use futures::StreamExt as _;
+
+    start_reduce_motion_watcher(cx, gtk_ini_reduce_motion, |cx, tx| {
+        cx.background_spawn(async move {
+            let Ok(settings) = Settings::new().await else {
+                let _ = tx.unbounded_send(PortalReduceMotionEvent::Unavailable);
+                return;
+            };
+            // Subscribe before reading the snapshot so changes between read and
+            // stream setup are not missed.
+            let stream = settings.receive_reduced_motion_changed().await.ok();
+            let initial = settings
+                .reduced_motion()
+                .await
+                .ok()
+                .map(|value| value == ReducedMotion::ReducedMotion);
+            if tx
+                .unbounded_send(PortalReduceMotionEvent::Snapshot(initial))
+                .is_err()
+            {
+                return;
+            }
+            if let Some(stream) = stream {
+                let mut stream = std::pin::pin!(stream);
+                while let Some(value) = stream.next().await {
+                    if tx
+                        .unbounded_send(PortalReduceMotionEvent::Changed(
+                            value == ReducedMotion::ReducedMotion,
+                        ))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+    });
+}
+
 pub(crate) fn window_background(decorations: Decorations) -> WindowBackgroundAppearance {
     match decorations {
         Decorations::Client { .. } => WindowBackgroundAppearance::Transparent,
