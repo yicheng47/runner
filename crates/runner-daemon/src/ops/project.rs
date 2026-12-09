@@ -134,6 +134,8 @@ pub(crate) fn resolve_scope_from_projects(
     }
 }
 
+const MAX_CONCURRENT_PROJECT_PROBES: usize = 16;
+
 fn find_project_in_snapshot(
     projects: &[ProjectRow],
     files: Option<&crate::files::FilesService>,
@@ -156,27 +158,47 @@ fn find_project_in_snapshot(
     let resolved_target = files
         .path_lookup
         .run(target, move |_| Ok(owned.canonicalize().ok()))?;
-    let deadline = std::time::Instant::now()
-        + files
-            .path_lookup
-            .timeout()
-            .saturating_mul(2)
-            .min(std::time::Duration::from_secs(6));
+
+    // Deduplicate only exact stored path strings so case-sensitive directories
+    // on Windows (where the gate's admission key ASCII-folds) never share a
+    // canonicalized result across distinct spellings.
+    let mut unique_paths: Vec<std::path::PathBuf> = Vec::new();
+    let mut path_to_probe: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
+    let project_probe_idx: Vec<Option<usize>> = projects
+        .iter()
+        .map(|project| {
+            let project_cwd = project.cwd.as_deref()?;
+            let probe_idx = *path_to_probe.entry(project_cwd).or_insert_with(|| {
+                let idx = unique_paths.len();
+                unique_paths.push(std::path::PathBuf::from(project_cwd));
+                idx
+            });
+            Some(probe_idx)
+        })
+        .collect();
+
+    let resolved_folders: Vec<Option<std::path::PathBuf>> = files
+        .path_lookup
+        .run_many(
+            &unique_paths,
+            None,
+            MAX_CONCURRENT_PROJECT_PROBES,
+            |folder, _| Ok(folder.canonicalize().ok()),
+        )
+        .into_iter()
+        .map(|res| res.ok().flatten())
+        .collect();
+
     Ok(projects
         .iter()
         .enumerate()
         .filter_map(|(idx, project)| {
             let project_cwd = project.cwd.as_deref()?;
             let folder = std::path::Path::new(project_cwd);
-            let probe = folder.to_path_buf();
-            let resolved_folder = files
-                .path_lookup
-                .run_with_deadline(folder, Some(deadline), move |_| {
-                    Ok(probe.canonicalize().ok())
-                })
-                .ok()
-                .flatten();
-            let depth = match (resolved_target.as_deref(), resolved_folder.as_deref()) {
+            let resolved_folder =
+                project_probe_idx[idx].and_then(|probe_idx| resolved_folders[probe_idx].as_deref());
+            let depth = match (resolved_target.as_deref(), resolved_folder) {
                 (Some(t), Some(f)) => t.starts_with(f).then(|| f.components().count()),
                 _ => target
                     .starts_with(folder)
@@ -684,6 +706,139 @@ mod tests {
         let error = resolve_cwd(&conn, Some("missing"), None).unwrap_err();
 
         assert_eq!(error.to_string(), "project not found: missing");
+    }
+
+    #[test]
+    fn resolve_scope_matches_symlinked_project_behind_multiple_stalled_roots_1637() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let stalled_a = temp.path().join("stalled-a");
+        let stalled_b = temp.path().join("stalled-b");
+        let healthy_real = temp.path().join("healthy-real");
+        let healthy_sub = healthy_real.join("nested");
+        std::fs::create_dir_all(&stalled_a).unwrap();
+        std::fs::create_dir_all(&stalled_b).unwrap();
+        std::fs::create_dir_all(&healthy_sub).unwrap();
+
+        #[cfg(unix)]
+        let healthy_project_path = {
+            let link = temp.path().join("healthy-link");
+            std::os::unix::fs::symlink(&healthy_real, &link).unwrap();
+            link
+        };
+        #[cfg(not(unix))]
+        let healthy_project_path = healthy_real.clone();
+
+        let pool = db::open_in_memory().unwrap();
+        let healthy_id = {
+            let conn = pool.get().unwrap();
+            repo::project::create(&conn, "Stalled A", Some(stalled_a.to_str().unwrap())).unwrap();
+            repo::project::create(&conn, "Stalled B", Some(stalled_b.to_str().unwrap())).unwrap();
+            repo::project::create(
+                &conn,
+                "Healthy",
+                Some(healthy_project_path.to_str().unwrap()),
+            )
+            .unwrap()
+            .id
+        };
+
+        let files = crate::files::FilesService::default();
+        files.path_lookup.set_timeout(Duration::from_millis(120));
+
+        let (entered_a, release_a) = files.path_lookup.hold_path(&stalled_a);
+        let (entered_b, release_b) = files.path_lookup.hold_path(&stalled_b);
+        let (healthy_tx, healthy_rx) = mpsc::channel();
+        files.path_lookup.add_hook(&healthy_project_path, move || {
+            let _ = healthy_tx.send(());
+        });
+
+        let cwd = healthy_sub.to_string_lossy().into_owned();
+        let (resolved_id, resolved_cwd) =
+            super::resolve_scope(&pool, &files, &ProjectScope::Infer, Some(cwd.clone())).unwrap();
+        assert_eq!(resolved_id.as_deref(), Some(healthy_id.as_str()));
+        assert_eq!(resolved_cwd.as_deref(), Some(cwd.as_str()));
+
+        entered_a.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered_b.recv_timeout(Duration::from_secs(5)).unwrap();
+        healthy_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("healthy project root probe must run alongside stalled roots");
+
+        // While both stalled roots remain stuck, a follow-up inference fast-fails
+        // both without spawning threads for them and still matches the healthy root.
+        let spawns_before_retry = files.path_lookup.spawn_count();
+        let (retry_id, _) =
+            super::resolve_scope(&pool, &files, &ProjectScope::Infer, Some(cwd)).unwrap();
+        assert_eq!(retry_id.as_deref(), Some(healthy_id.as_str()));
+        assert_eq!(
+            files.path_lookup.spawn_count(),
+            spawns_before_retry + 2,
+            "retry must only spawn target + healthy project lookups"
+        );
+
+        release_a.send(()).unwrap();
+        release_b.send(()).unwrap();
+        assert!(files
+            .path_lookup
+            .wait_until_clear(&stalled_a, Duration::from_secs(5)));
+        assert!(files
+            .path_lookup
+            .wait_until_clear(&stalled_b, Duration::from_secs(5)));
+        assert_eq!(files.path_lookup.active_entries(), 0);
+    }
+
+    #[test]
+    fn resolve_scope_deduplicates_exact_paths_and_probes_distinct_spellings_1637() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("repo");
+        let nested = dir.join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        let dir_str = dir.to_string_lossy().into_owned();
+        let alias_str = dir.join(".").to_string_lossy().into_owned();
+
+        let pool = db::open_in_memory().unwrap();
+        let exact_dup_id = {
+            let conn = pool.get().unwrap();
+            repo::project::create(&conn, "First", Some(&dir_str)).unwrap();
+            repo::project::create(&conn, "ExactDup", Some(&dir_str))
+                .unwrap()
+                .id
+        };
+
+        let files = crate::files::FilesService::default();
+        let cwd = nested.to_string_lossy().into_owned();
+        let (resolved_id, _) =
+            super::resolve_scope(&pool, &files, &ProjectScope::Infer, Some(cwd.clone())).unwrap();
+        assert_eq!(resolved_id.as_deref(), Some(exact_dup_id.as_str()));
+        assert_eq!(
+            files.path_lookup.spawn_count(),
+            2,
+            "identical stored paths must spawn only target + one shared folder probe"
+        );
+        assert_eq!(files.path_lookup.active_entries(), 0);
+
+        // A distinct spelling that maps to the same gate admission key still gets
+        // its own canonical probe (serialized through the gate) rather than
+        // reusing another spelling's result.
+        let alias_id = {
+            let conn = pool.get().unwrap();
+            repo::project::create(&conn, "Alias", Some(&alias_str))
+                .unwrap()
+                .id
+        };
+        let spawns_before = files.path_lookup.spawn_count();
+        let (resolved_alias_id, _) =
+            super::resolve_scope(&pool, &files, &ProjectScope::Infer, Some(cwd)).unwrap();
+        assert_eq!(resolved_alias_id.as_deref(), Some(alias_id.as_str()));
+        assert_eq!(
+            files.path_lookup.spawn_count(),
+            spawns_before + 3,
+            "distinct spellings must each get their own probe alongside target"
+        );
+        assert_eq!(files.path_lookup.active_entries(), 0);
     }
 }
 
