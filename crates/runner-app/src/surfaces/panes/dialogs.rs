@@ -278,7 +278,7 @@ impl NativeRoot {
                 for id in session_ids {
                     let entry = self.front_page_session(id, cx);
                     let is_shell = entry.as_ref().is_some_and(|session| {
-                        Runtime::parse(&session.agent_runtime).is_some_and(Runtime::is_shell)
+                        Runtime::parse(&session.identity.runtime).is_some_and(Runtime::is_shell)
                     });
                     if is_shell {
                         terminals += 1;

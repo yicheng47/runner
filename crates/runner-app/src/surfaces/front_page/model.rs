@@ -1,3 +1,4 @@
+use crate::chat_icon::ChatIdentity;
 use runner_app::pane_layout::{PaneLayout, PaneLeaf, PaneNode, PaneSplit, SplitOrientation};
 use runner_core::companion::{ActionPane, Pane, SplitDirection, Tab};
 use runner_core::companion::{CatalogRole, Session};
@@ -7,8 +8,7 @@ use std::collections::HashSet;
 #[derive(Clone)]
 pub(crate) struct SessionDisplay {
     pub(crate) session_id: String,
-    pub(crate) agent_runtime: String,
-    pub(crate) role_handle: Option<String>,
+    pub(crate) identity: ChatIdentity,
     pub(crate) status: runner_core::protocol::model::SessionStatus,
     pub(crate) title: Option<String>,
     pub(crate) cwd: Option<String>,
@@ -24,12 +24,7 @@ impl SessionDisplay {
     pub(crate) fn local(entry: &DirectSessionEntry) -> Self {
         Self {
             session_id: entry.session_id.clone(),
-            agent_runtime: entry.agent_runtime.clone(),
-            role_handle: crate::chat_icon::role_avatar_seed_for_session(
-                entry.role_id.as_deref(),
-                entry.handle.as_deref(),
-            )
-            .map(str::to_owned),
+            identity: ChatIdentity::direct(entry),
             status: entry.status,
             title: entry.title.clone(),
             cwd: entry.cwd.clone(),
@@ -49,20 +44,10 @@ impl SessionDisplay {
         native_fork: bool,
         resumable: bool,
     ) -> Self {
-        use runner_core::companion::{SessionKind, Status};
+        use runner_core::companion::Status;
         Self {
             session_id: id.into(),
-            agent_runtime: if session.kind == SessionKind::Shell {
-                "shell".into()
-            } else {
-                session.runtime.clone().unwrap_or_default()
-            },
-            role_handle: (session.kind != SessionKind::Agent)
-                .then_some(session.role_handle.as_deref())
-                .flatten()
-                .map(str::trim)
-                .filter(|handle| !handle.is_empty())
-                .map(str::to_owned),
+            identity: ChatIdentity::remote(session),
             status: match session.status.status.effective() {
                 Status::Stopped => runner_core::protocol::model::SessionStatus::Stopped,
                 Status::Error => runner_core::protocol::model::SessionStatus::Crashed,
@@ -90,15 +75,11 @@ impl SessionDisplay {
         if let Some(local) = &self.local {
             return crate::surfaces::sidebar::default_session_label(local);
         }
-        if self.agent_runtime == "shell" {
+        if self.identity.runtime == "shell" {
             crate::i18n::text("noun.terminal").into()
         } else {
-            crate::surfaces::roles::logic::runtime_display_name(&self.agent_runtime)
+            crate::surfaces::roles::logic::runtime_display_name(&self.identity.runtime)
         }
-    }
-
-    pub(crate) fn role_avatar_seed(&self) -> Option<&str> {
-        self.role_handle.as_deref()
     }
 }
 

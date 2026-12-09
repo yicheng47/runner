@@ -219,7 +219,7 @@ impl NativeRoot {
                 .filter(|id| {
                     !self
                         .front_page_session(id, cx)
-                        .is_some_and(|session| session.agent_runtime == "shell")
+                        .is_some_and(|session| session.identity.runtime == "shell")
                 })
                 .map(String::as_str)
                 .collect::<HashSet<_>>();

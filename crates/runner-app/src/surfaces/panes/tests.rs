@@ -2969,42 +2969,49 @@ fn starting_overlay_names_fork_materialization_before_normal_startup() {
 
 #[test]
 fn pane_identity_branches_for_chat_terminal_and_empty_panes() {
+    let plain = |runtime: &str| crate::ChatIdentity {
+        runtime: runtime.into(),
+        role_handle: None,
+    };
+    let role = |runtime: &str, handle: &str| crate::ChatIdentity {
+        runtime: runtime.into(),
+        role_handle: Some(handle.into()),
+    };
     assert_eq!(
-        pane_identity_icon(Some("codex"), None).asset_path(),
+        pane_identity_icon(Some(&plain("codex"))).asset_path(),
         "openai.svg"
     );
     assert_eq!(
-        pane_identity_icon(Some("codex"), Some("architect")).role_avatar_seed(),
+        pane_identity_icon(Some(&role("codex", "architect"))).role_avatar_seed(),
         Some("architect")
     );
     assert_eq!(
-        pane_identity_icon(Some("codex"), Some("  ")).asset_path(),
-        "openai.svg"
-    );
-    assert_eq!(
-        pane_identity_icon(Some("claude-code"), None).asset_path(),
+        pane_identity_icon(Some(&plain("claude-code"))).asset_path(),
         "claude.svg"
     );
     assert_eq!(
-        pane_identity_icon(Some("trae"), None).asset_path(),
+        pane_identity_icon(Some(&plain("trae"))).asset_path(),
         "trae.svg"
     );
     assert_eq!(
-        pane_identity_icon(Some("copilot"), None).asset_path(),
+        pane_identity_icon(Some(&plain("copilot"))).asset_path(),
         "copilot.svg"
     );
-    assert_eq!(pane_identity_icon(Some("pi"), None).asset_path(), "pi.svg");
     assert_eq!(
-        pane_identity_icon(Some("antigravity"), None).asset_path(),
+        pane_identity_icon(Some(&plain("pi"))).asset_path(),
+        "pi.svg"
+    );
+    assert_eq!(
+        pane_identity_icon(Some(&plain("antigravity"))).asset_path(),
         "antigravity-icon.png"
     );
     assert_eq!(
-        pane_identity_icon(Some("unknown"), None).asset_path(),
+        pane_identity_icon(Some(&plain("unknown"))).asset_path(),
         "message-square.svg"
     );
 
     assert_eq!(
-        pane_identity_icon(Some("shell"), None).asset_path(),
+        pane_identity_icon(Some(&plain("shell"))).asset_path(),
         "square-terminal.svg"
     );
     assert_eq!(side_panel_surface(true), PanelSurface::Terminal);
@@ -3044,11 +3051,7 @@ fn pane_identity_branches_for_chat_terminal_and_empty_panes() {
     assert!(!side_panel_available(&both_off, PanelSurface::Chat));
     assert!(side_panel_available(&both_off, PanelSurface::Mission));
 
-    assert_eq!(pane_identity_icon(None, None).asset_path(), "plus.svg");
-    assert_eq!(
-        pane_identity_icon(None, Some("architect")).asset_path(),
-        "plus.svg"
-    );
+    assert_eq!(pane_identity_icon(None).asset_path(), "plus.svg");
     assert_eq!(pane_close_behavior(None), PaneCloseBehavior::LayoutOnly);
 }
 

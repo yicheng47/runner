@@ -610,7 +610,8 @@ pub(crate) fn local_search_items(
     }));
 
     items.extend(chats.iter().enumerate().map(|(order, chat)| {
-        let group = session_palette_group(&chat.agent_runtime);
+        let identity = ChatIdentity::direct(chat);
+        let group = session_palette_group(&identity.runtime);
         let project = chat
             .project_id
             .as_deref()
@@ -634,7 +635,7 @@ pub(crate) fn local_search_items(
         let destination = PaletteDestination::Chat(chat.session_id.clone());
         PaletteItem {
             group,
-            leading: PaletteLeading::Icon(ChatIcon::for_direct_session(chat)),
+            leading: PaletteLeading::Icon(identity.icon()),
             live: chat.status == SessionStatus::Running,
             id: chat.session_id.clone(),
             recent_key: place_recent_key(&destination).unwrap_or_default(),
@@ -765,13 +766,9 @@ pub(crate) fn remote_search_items(overview: &runner_core::companion::Overview) -
             .filter(|(id, _)| !members.contains(id.as_str()))
             .enumerate()
             .map(|(order, (id, session))| {
-                let runtime = if session.kind == runner_core::companion::SessionKind::Shell {
-                    "shell"
-                } else {
-                    session.runtime.as_deref().unwrap_or_default()
-                };
+                let identity = ChatIdentity::remote(session);
                 let label = if session.title.is_empty() {
-                    crate::surfaces::roles::logic::runtime_display_name(runtime)
+                    crate::surfaces::roles::logic::runtime_display_name(&identity.runtime)
                 } else {
                     session.title.clone()
                 };
@@ -787,15 +784,9 @@ pub(crate) fn remote_search_items(overview: &runner_core::companion::Overview) -
                 )
                 .to_lowercase();
                 let destination = PaletteDestination::Chat(id.clone());
-                let role_handle = (session.kind != runner_core::companion::SessionKind::Agent)
-                    .then_some(session.role_handle.as_deref())
-                    .flatten();
                 PaletteItem {
-                    group: session_palette_group(runtime),
-                    leading: PaletteLeading::Icon(ChatIcon::for_remote_session(
-                        runtime,
-                        role_handle,
-                    )),
+                    group: session_palette_group(&identity.runtime),
+                    leading: PaletteLeading::Icon(identity.icon()),
                     live: !matches!(
                         session.status.status.effective(),
                         runner_core::companion::Status::Stopped

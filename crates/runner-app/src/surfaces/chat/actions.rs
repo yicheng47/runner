@@ -10,7 +10,7 @@ impl NativeRoot {
         if self
             .front_page_session(session_id, cx)
             .is_some_and(|entry| {
-                Runtime::parse(&entry.agent_runtime).is_some_and(Runtime::is_shell)
+                Runtime::parse(&entry.identity.runtime).is_some_and(Runtime::is_shell)
             })
         {
             return;
@@ -140,7 +140,7 @@ impl NativeRoot {
                 .front_page_session(&session_id, cx)
                 .is_some_and(|entry| {
                     entry.status != SessionStatus::Running
-                        && !Runtime::parse(&entry.agent_runtime).is_some_and(Runtime::is_shell)
+                        && !Runtime::parse(&entry.identity.runtime).is_some_and(Runtime::is_shell)
                 })
                 && !self.session_lifecycle_disabled(&session_id, cx)
                 && (self.remote_client.is_active()

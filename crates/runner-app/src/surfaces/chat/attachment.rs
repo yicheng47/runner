@@ -242,7 +242,7 @@ impl NativeRoot {
         self.front_page_layout().is_some_and(|layout| {
             tab_is_terminal(layout, |session_id| {
                 self.front_page_session(session_id, cx)
-                    .and_then(|entry| Runtime::parse(&entry.agent_runtime))
+                    .and_then(|entry| Runtime::parse(&entry.identity.runtime))
             })
         })
     }

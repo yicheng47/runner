@@ -104,7 +104,7 @@ use app_store::CommandInstallSupport;
 use app_store::{global_app_store, AppStore, GlobalAppStore, StoreRefreshKind, StoreRevisions};
 #[cfg(not(test))]
 use assets::{Assets, INTER_FONTS, JETBRAINS_MONO_FONTS};
-use chat_icon::ChatIcon;
+use chat_icon::{ChatIcon, ChatIdentity};
 use runner_app::updater::{global_updater, GlobalUpdater, Updater};
 use terminal::{TerminalElement, TerminalInteraction};
 use toast::ToastHost;

@@ -85,7 +85,7 @@ impl LinkGroups {
 }
 
 pub(super) fn is_agent_chat(member: &SessionDisplay) -> bool {
-    !Runtime::parse(&member.agent_runtime).is_some_and(Runtime::is_shell)
+    !Runtime::parse(&member.identity.runtime).is_some_and(Runtime::is_shell)
         && member.archived_at.is_none()
 }
 
@@ -197,8 +197,7 @@ pub(super) fn chat_row_zone(y: f32, top: f32, height: f32) -> ChatRowZone {
 pub(crate) struct ChatChoice {
     pub(crate) session_id: String,
     pub(crate) title: String,
-    pub(crate) runtime: String,
-    pub(crate) role_handle: Option<String>,
+    pub(crate) identity: crate::chat_icon::ChatIdentity,
     /// When the chat last did anything, for the recency hint and order.
     pub(crate) active_at: Option<i64>,
     pub(crate) missions: usize,
@@ -206,10 +205,7 @@ pub(crate) struct ChatChoice {
 
 impl ChatChoice {
     pub(crate) fn icon(&self) -> crate::chat_icon::ChatIcon {
-        match self.role_handle.as_deref() {
-            Some(handle) => crate::chat_icon::ChatIcon::for_role_avatar(handle.to_owned()),
-            None => crate::chat_icon::ChatIcon::for_runtime(&self.runtime),
-        }
+        self.identity.icon()
     }
 }
 
@@ -445,8 +441,7 @@ impl super::Sidebar {
                     let display = SessionDisplay::remote(&session_id, session, false, false, false);
                     Some(ChatChoice {
                         title: display.label(self.live_title(&session_id, cx).as_deref()),
-                        runtime: session.runtime.clone().unwrap_or_default(),
-                        role_handle: display.role_handle,
+                        identity: display.identity,
                         active_at: None,
                         missions: missions
                             .get(session_id.as_str())
@@ -484,12 +479,7 @@ impl super::Sidebar {
                     entry,
                     self.live_title(&entry.session_id, cx).as_deref(),
                 ),
-                runtime: entry.agent_runtime.clone(),
-                role_handle: crate::chat_icon::role_avatar_seed_for_session(
-                    entry.role_id.as_deref(),
-                    entry.handle.as_deref(),
-                )
-                .map(str::to_owned),
+                identity: crate::chat_icon::ChatIdentity::direct(entry),
                 active_at: chat_active_at(entry, &store.nodes),
                 missions: missions
                     .get(entry.session_id.as_str())

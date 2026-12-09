@@ -604,6 +604,110 @@ pub const fn colors_for(variant: ThemeVariant) -> ThemeColors {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AvatarColors {
+    pub fixed: [u32; 8],
+    pub accent: u32,
+    pub warn: u32,
+}
+
+pub const DARK_AVATAR_FIXED: [u32; 8] = [
+    0xff8a4c, 0xc792ea, 0xf07178, 0x62d9f5, 0xa3e635, 0x7aa2f7, 0xff6b9d, 0xc3e88d,
+];
+
+const RUNNER_LIGHT_AVATAR: AvatarColors = AvatarColors {
+    fixed: [
+        0xb84e12, 0x7c3aed, 0xd02b49, 0x087896, 0x457c0d, 0x2f64e0, 0xc92a6a, 0x2c7d41,
+    ],
+    accent: 0x007e51,
+    warn: 0x9a620b,
+};
+
+const CATPPUCCIN_LATTE_AVATAR: AvatarColors = AvatarColors {
+    fixed: [
+        0xc45313, 0x7c3aed, 0xd63a56, 0x0980a0, 0x4a840e, 0x2f64e0, 0xc92a6a, 0x2f8545,
+    ],
+    accent: 0x8839ef,
+    warn: 0xa46815,
+};
+
+const ROSE_PINE_DAWN_AVATAR: AvatarColors = AvatarColors {
+    fixed: [
+        0xbf5113, 0x7c3aed, 0xd43350, 0x097d9c, 0x48810e, 0x2f64e0, 0xc92a6a, 0x2e8244,
+    ],
+    accent: 0x286983,
+    warn: 0xa16614,
+};
+
+const TOKYO_NIGHT_DAY_AVATAR: AvatarColors = AvatarColors {
+    fixed: [
+        0xad4911, 0x7c3aed, 0xc32945, 0x08708d, 0x41740d, 0x265ddf, 0xc02865, 0x29753d,
+    ],
+    accent: 0x1664ce,
+    warn: 0x7f6238,
+};
+
+const GRUVBOX_LIGHT_AVATAR: AvatarColors = AvatarColors {
+    fixed: [
+        0xa64610, 0x7834ec, 0xbc2742, 0x086c87, 0x3e6f0c, 0x2159db, 0xb82761, 0x28713a,
+    ],
+    accent: 0xaf3a03,
+    warn: 0x89590f,
+};
+
+const SOLARIZED_LIGHT_AVATAR: AvatarColors = AvatarColors {
+    fixed: [
+        0xc25213, 0x7c3aed, 0xd53854, 0x097f9e, 0x49830e, 0x2f64e0, 0xc92a6a, 0x2f8445,
+    ],
+    accent: 0x217ab8,
+    warn: 0x936f00,
+};
+
+pub const fn avatar_colors_for(variant: ThemeVariant) -> AvatarColors {
+    match variant {
+        ThemeVariant::Carbon => AvatarColors {
+            fixed: DARK_AVATAR_FIXED,
+            accent: CARBON.accent,
+            warn: CARBON.warn,
+        },
+        ThemeVariant::CatppuccinMocha => AvatarColors {
+            fixed: DARK_AVATAR_FIXED,
+            accent: CATPPUCCIN_MOCHA.accent,
+            warn: CATPPUCCIN_MOCHA.warn,
+        },
+        ThemeVariant::RosePineMoon => AvatarColors {
+            fixed: DARK_AVATAR_FIXED,
+            accent: ROSE_PINE_MOON.accent,
+            warn: ROSE_PINE_MOON.warn,
+        },
+        ThemeVariant::TokyoNight => AvatarColors {
+            fixed: DARK_AVATAR_FIXED,
+            accent: TOKYO_NIGHT.accent,
+            warn: TOKYO_NIGHT.warn,
+        },
+        ThemeVariant::GruvboxDark => AvatarColors {
+            fixed: DARK_AVATAR_FIXED,
+            accent: GRUVBOX_DARK.accent,
+            warn: GRUVBOX_DARK.warn,
+        },
+        ThemeVariant::SolarizedDark => AvatarColors {
+            fixed: DARK_AVATAR_FIXED,
+            accent: SOLARIZED_DARK.accent,
+            warn: SOLARIZED_DARK.warn,
+        },
+        ThemeVariant::RunnerLight => RUNNER_LIGHT_AVATAR,
+        ThemeVariant::CatppuccinLatte => CATPPUCCIN_LATTE_AVATAR,
+        ThemeVariant::RosePineDawn => ROSE_PINE_DAWN_AVATAR,
+        ThemeVariant::TokyoNightDay => TOKYO_NIGHT_DAY_AVATAR,
+        ThemeVariant::GruvboxLight => GRUVBOX_LIGHT_AVATAR,
+        ThemeVariant::SolarizedLight => SOLARIZED_LIGHT_AVATAR,
+    }
+}
+
+pub fn avatar_colors() -> AvatarColors {
+    avatar_colors_for(active_variant())
+}
+
 pub fn colors() -> ThemeColors {
     colors_for(active_variant())
 }

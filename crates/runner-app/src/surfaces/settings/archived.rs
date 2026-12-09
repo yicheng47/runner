@@ -16,7 +16,7 @@ use runner_core::protocol::model::Mission;
 use runner_core::protocol::session::DirectSessionEntry;
 
 use crate::app_store::{AppStore, StoreRefreshKind};
-use crate::chat_icon::ChatIcon;
+use crate::chat_icon::{ChatIcon, ChatIdentity};
 use crate::surfaces::worktree_restore::{
     classify_restore_failure, render_restore_fallback_alert, RestoreFallbackPrompt,
 };
@@ -68,8 +68,7 @@ enum ArchivedKind {
 #[derive(Clone, Debug)]
 struct ArchivedItem {
     kind: ArchivedKind,
-    runtime: Option<String>,
-    role_handle: Option<String>,
+    identity: Option<ChatIdentity>,
     id: String,
     project_id: Option<String>,
     title: String,
@@ -85,12 +84,9 @@ struct ArchivedRestoreFallback {
 
 impl ArchivedItem {
     fn icon(&self) -> ChatIcon {
-        if let Some(handle) = self.role_handle.as_deref() {
-            return ChatIcon::for_role_avatar(handle.to_owned());
-        }
-        self.runtime
-            .as_deref()
-            .map_or_else(|| ChatIcon::generic("rocket.svg"), ChatIcon::for_runtime)
+        self.identity
+            .as_ref()
+            .map_or_else(|| ChatIcon::generic("rocket.svg"), ChatIdentity::icon)
     }
 }
 
@@ -754,8 +750,7 @@ fn merge_archived_items(missions: &[Mission], chats: &[DirectSessionEntry]) -> V
         .filter_map(|mission| {
             mission.archived_at.map(|archived_at| ArchivedItem {
                 kind: ArchivedKind::Mission,
-                runtime: None,
-                role_handle: None,
+                identity: None,
                 id: mission.id.clone(),
                 project_id: mission.project_id.clone(),
                 title: mission.title.clone(),
@@ -766,12 +761,7 @@ fn merge_archived_items(missions: &[Mission], chats: &[DirectSessionEntry]) -> V
         .chain(chats.iter().filter_map(|chat| {
             chat.archived_at.map(|archived_at| ArchivedItem {
                 kind: ArchivedKind::Chat,
-                runtime: Some(chat.agent_runtime.clone()),
-                role_handle: crate::chat_icon::role_avatar_seed_for_session(
-                    chat.role_id.as_deref(),
-                    chat.handle.as_deref(),
-                )
-                .map(str::to_owned),
+                identity: Some(ChatIdentity::direct(chat)),
                 id: chat.session_id.clone(),
                 project_id: chat.project_id.clone(),
                 title: chat_title(chat),
@@ -950,7 +940,13 @@ mod tests {
         ] {
             plain_chat.agent_runtime = runtime.into();
             let items = merge_archived_items(&[], std::slice::from_ref(&plain_chat));
-            assert_eq!(items[0].runtime.as_deref(), Some(runtime));
+            assert_eq!(
+                items[0]
+                    .identity
+                    .as_ref()
+                    .map(|identity| identity.runtime.as_str()),
+                Some(runtime)
+            );
             assert_eq!(items[0].icon().role_avatar_seed(), None);
             assert_eq!(items[0].icon().asset_path(), path);
             assert_eq!(

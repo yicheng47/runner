@@ -38,15 +38,12 @@ impl NativeRoot {
                 .then(|| self.split_menu(SplitMenuSurface::Pane, &layout.id, &pane_id, cx));
             let close_pane_id = pane_id.clone();
             let close_behavior =
-                pane_close_behavior(entry.as_ref().map(|entry| entry.agent_runtime.as_str()));
+                pane_close_behavior(entry.as_ref().map(|entry| entry.identity.runtime.as_str()));
             let close_session_id = entry.as_ref().map(|entry| entry.session_id.clone());
             let rename_input = entry
                 .as_ref()
                 .and_then(|entry| self.panes.rename_input_for(&entry.session_id));
-            let mark_icon = pane_identity_icon(
-                entry.as_ref().map(|entry| entry.agent_runtime.as_str()),
-                entry.as_ref().and_then(SessionDisplay::role_avatar_seed),
-            );
+            let mark_icon = pane_identity_icon(entry.as_ref().map(|entry| &entry.identity));
             let mark_live = entry
                 .as_ref()
                 .is_some_and(|entry| entry.status == SessionStatus::Running);
@@ -132,7 +129,7 @@ impl NativeRoot {
                     .then(|| self.attached_title(&session_id, cx))
                     .flatten();
                 let label = entry.label(live.as_deref());
-                let shell = entry.agent_runtime == "shell";
+                let shell = entry.identity.runtime == "shell";
                 let status = self
                     .front_page_status(&entry.session_id, cx)
                     .filter(|_| !shell)
@@ -224,7 +221,7 @@ impl NativeRoot {
                     .as_ref()
                     .and_then(|status| {
                         pane_lifecycle_action(
-                            &entry.agent_runtime,
+                            &entry.identity.runtime,
                             entry.status == SessionStatus::Running,
                             status.kind,
                             self.session_lifecycle_disabled(&entry.session_id, cx),
@@ -753,7 +750,7 @@ impl NativeRoot {
                         .into_any_element(),
                     ),
                     PaneOverlayState::Resuming => Some(
-                        if Runtime::parse(&entry.agent_runtime).is_some_and(Runtime::is_shell) {
+                        if Runtime::parse(&entry.identity.runtime).is_some_and(Runtime::is_shell) {
                             SessionOverlay::transition(
                                 format!("resuming-{session_id}"),
                                 SessionOverlayKind::Resuming,
@@ -774,7 +771,10 @@ impl NativeRoot {
                             SessionOverlayKind::Starting,
                         );
                         Some(
-                            match starting_overlay_label(&entry.agent_runtime, fork_materializing) {
+                            match starting_overlay_label(
+                                &entry.identity.runtime,
+                                fork_materializing,
+                            ) {
                                 Some(label) => overlay.label(label).into_any_element(),
                                 None => overlay.into_any_element(),
                             },
@@ -785,10 +785,10 @@ impl NativeRoot {
                         resumable,
                         exit_code,
                     } => {
-                        if Runtime::parse(&entry.agent_runtime).is_some_and(Runtime::is_shell) {
+                        if Runtime::parse(&entry.identity.runtime).is_some_and(Runtime::is_shell) {
                             None
                         } else {
-                            match Runtime::parse(&entry.agent_runtime).and_then(|runtime| {
+                            match Runtime::parse(&entry.identity.runtime).and_then(|runtime| {
                                 self.agent_recovery_overlay(
                                     &pane_id,
                                     &session_id,

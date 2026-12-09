@@ -1059,7 +1059,7 @@ impl NativeRoot {
         };
         let is_shell = self
             .front_page_session(&session_id, cx)
-            .is_some_and(|entry| entry.agent_runtime == "shell");
+            .is_some_and(|entry| entry.identity.runtime == "shell");
         if is_shell {
             cx.propagate();
             return;

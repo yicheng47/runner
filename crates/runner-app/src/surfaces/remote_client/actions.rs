@@ -383,7 +383,7 @@ impl RemoteClient {
         {
             return None;
         }
-        let shell = self.session(session, cx)?.agent_runtime == "shell";
+        let shell = self.session(session, cx)?.identity.runtime == "shell";
         if drawer {
             draft.remove_drawer_shell(session);
         } else if let Some(pane) = pane {

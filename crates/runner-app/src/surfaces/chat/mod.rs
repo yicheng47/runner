@@ -795,7 +795,7 @@ impl NativeRoot {
             .filter(|id| {
                 !self
                     .front_page_session(id, cx)
-                    .and_then(|entry| Runtime::parse(&entry.agent_runtime))
+                    .and_then(|entry| Runtime::parse(&entry.identity.runtime))
                     .is_some_and(Runtime::is_shell)
             })
             .collect::<Vec<_>>();
