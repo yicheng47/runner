@@ -19,7 +19,7 @@ use model::{computer_rows, state, Access, Command};
 use runner_app::ui::ButtonVariant;
 use runner_core::remote::{Computer, DeviceKind, PairedDevice, RemoteStatus, RemoteTrust};
 
-pub(crate) use model::Connection;
+pub(crate) use model::{Connection, LinkQuality};
 pub(crate) use pairing::PairDialog;
 pub(crate) use picker::SwitchComputerEntry;
 pub(crate) use usage::usage_snapshot;
@@ -68,7 +68,7 @@ impl RemoteClient {
                     .workspace
                     .as_ref()
                     .is_some_and(|remote| remote.computer.id == update.computer);
-                if viewing && (update.slow_changed || root.remote_client.ui.picker_open) {
+                if viewing && (update.quality_changed || root.remote_client.ui.picker_open) {
                     cx.notify();
                 }
             });
