@@ -28,7 +28,7 @@ fn native_identity_is_captured_and_only_used_for_resume() {
     assert_eq!(OpenCode.launch_role_args(&args), strings(&["--keep"]));
     assert_eq!(
         OpenCode.first_turn_argv(Some("中文\nspaces ' \" $()")),
-        strings(&["--prompt", "中文\nspaces ' \" $()"])
+        strings(&["--prompt", "中文\nspaces ' \" $() "])
     );
     assert!(OpenCode.fork_plan("ses_a", "label").is_none());
 }
@@ -916,4 +916,90 @@ fn opencode_instructions_merge_preserves_config_deduplicates_and_handles_windows
             1
         );
     }
+}
+
+#[test]
+fn opencode_first_turn_appends_one_trailing_space_while_other_runtimes_stay_exact() {
+    for body in ["Wait for @codex.", "等待 @codex。", "plain text"] {
+        let expected = format!("{body} ");
+        assert_eq!(
+            OpenCode.first_turn_argv(Some(body)),
+            strings(&["--prompt", &expected])
+        );
+        assert_eq!(OpenCode.first_turn_text(body), expected);
+        assert_eq!(OpenCode.first_turn_text(&expected), expected);
+        assert_eq!(
+            OpenCode.first_turn_argv(Some(&expected)),
+            strings(&["--prompt", &expected])
+        );
+    }
+
+    let ceiling = "x".repeat(FIRST_TURN_ARGV_MAX_BYTES);
+    let argv = OpenCode.first_turn_argv(Some(&ceiling));
+    assert_eq!(argv.len(), 2);
+    assert_eq!(argv[0], "--prompt");
+    assert_eq!(argv[1].len(), FIRST_TURN_ARGV_MAX_BYTES + 1);
+    assert!(argv[1].ends_with(' '));
+
+    for runtime in Runtime::ALL {
+        if runtime == Runtime::OpenCode || runtime.is_shell() {
+            continue;
+        }
+        let adapter = crate::runtimes::adapter(runtime);
+        for body in ["Wait for @codex.", "等待 @codex。", "plain text"] {
+            assert_eq!(adapter.first_turn_text(body), body, "{runtime}");
+            let argv = adapter.first_turn_argv(Some(body));
+            if let Some(last) = argv.last() {
+                assert_eq!(last, body, "{runtime}");
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn opencode_plugin_configs_use_ordinary_windows_paths() {
+    let root = tempfile::tempdir().unwrap();
+    let mut object = serde_json::Map::new();
+    status::model_config(&mut object, root.path(), "deepseek/deepseek-chat", "low").unwrap();
+    let model_doc = Value::Object(object);
+    let model_json = model_doc.to_string();
+    assert!(
+        !model_json.contains(r"\\?\") && !model_json.contains(r"\\\\?\\"),
+        "model_config must not emit verbatim Windows paths: {model_json}"
+    );
+    let model_pkg = model_doc["plugins"][0]["package"]
+        .as_str()
+        .expect("model_config plugin package string");
+    assert!(
+        !model_pkg.starts_with(r"\\?\") && !model_pkg.contains(r"\\?\"),
+        "model_config plugin package path must be ordinary Windows path: {model_pkg}"
+    );
+    assert!(
+        Path::new(model_pkg).is_dir(),
+        "model_config plugin path must exist: {model_pkg}"
+    );
+
+    let env = BTreeMap::from([(
+        "OPENCODE_CLI_CONFIG_CONTENT".into(),
+        r#"{"plugins":[]}"#.into(),
+    )]);
+    let launch_json = status::launch_config(root.path(), &env).unwrap();
+    assert!(
+        !launch_json.contains(r"\\?\") && !launch_json.contains(r"\\\\?\\"),
+        "launch_config must not emit verbatim Windows paths: {launch_json}"
+    );
+    let launch_doc: Value = serde_json::from_str(&launch_json).unwrap();
+    let launch_pkg = launch_doc["plugins"][0]["package"]
+        .as_str()
+        .expect("launch_config plugin package string");
+    assert!(
+        !launch_pkg.starts_with(r"\\?\") && !launch_pkg.contains(r"\\?\"),
+        "launch_config plugin package path must be ordinary Windows path: {launch_pkg}"
+    );
+    assert!(
+        Path::new(launch_pkg).is_dir(),
+        "launch_config plugin path must exist: {launch_pkg}"
+    );
+    assert_eq!(model_pkg, launch_pkg);
 }

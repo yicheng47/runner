@@ -103,7 +103,7 @@ The dispatcher uses the `StdinInjector` port implemented by `SessionManager`. Re
 | --- | --- |
 | `Pending` | Session registered, spawn not completed. |
 | `Unavailable` | No live session handle; keep the backlog for resume. |
-| `Starting` | Startup delivery hold has not cleared. |
+| `Starting` | Startup delivery hold has not cleared. A pending first turn that is not confirmed to start releases after 60 seconds from first output (or earlier if Windows batch-shim submission times out) with one mission warning. |
 | `NeedsYou` | A surfaced interaction, such as an approval, needs a human response. |
 | `InFlight` | Another reserved delivery or queued local-input ticket owns the input path. |
 | `Drafting` | Composer observations or pending local input require preserving a draft. |
@@ -113,7 +113,7 @@ The dispatcher uses the `StdinInjector` port implemented by `SessionManager`. Re
 | `Unconfirmed` | Marked Busy by a submit or a confirmed delivery, but the agent has reported no turn. The session manager withdraws such a Busy 10 seconds after it was set, so one that lasts is stuck. |
 | `Ready { idle }` | An attempt may start only with `idle: true`, including for a new message. `idle: false` is a member whose agent is reporting a turn. |
 
-[`StartupDelivery`](../../crates/runner-daemon/src/session/manager/startup.rs) uses suitable hook ready/idle evidence, with an outcome required when an initial turn is pending. Output-only fallback requires output to have begun, a ten-second startup grace and the normal quiet interval. A short pause during initialization is insufficient.
+[`StartupDelivery`](../../crates/runner-daemon/src/session/manager/startup.rs) uses suitable hook ready/idle evidence, with an outcome required when an initial turn is pending. Output-only fallback requires output to have begun, a ten-second startup grace and the normal quiet interval. A short pause during initialization is insufficient. When a pending first turn has not been seen to start (no `working`, hook turn or outcome) within 60 seconds of the agent's first output—or when Windows batch-shim first-turn submission times out at 30 seconds—the gate releases once (`StartupReady`), logs the signals observed and posts one mission feed warning for a mission member; a direct chat's report gate releases silently. A resumed session or a first turn that starts inside the window behaves unchanged.
 
 Draft holds come from [`SessionModel::draft_hold`](../../crates/runner-daemon/src/session/state/mod.rs), using native input observations when available, otherwise terminal observations and local-input tracking. [`InputTracker`](../../crates/runner-terminal/src/input_state.rs) interprets the runtime's composer. Recent local input holds delivery for up to two seconds. A screen-observed `Drafting` holds only while `last_local_input_at` is less than ten minutes old; no keystroke since attach means no draft hold. Every input-method composition update refreshes that time, even if its reported state stays unchanged. Pi’s native `EditorDraft` remains uncapped, as does Runner’s own `Unsent` notice. An unknown composer with no pending local input or recent typing does not itself create a hold; draft protection depends on the evidence these paths can observe.
 

@@ -1495,11 +1495,11 @@ fn pi_retry_claude_no_osc_first_turn_failure_and_pi_untrusted_bridge_unavailable
         );
         core.sessions.startup_output(&id, &stop, b"API Error", now);
         core.sessions
-            .release_settled_startup(&id, &stop, now + Duration::from_secs(60));
+            .release_settled_startup(&id, &stop, now + Duration::from_secs(59));
         assert_eq!(
             core.sessions.report_readiness(&id),
             router::DeliveryReadiness::Starting,
-            "pending first turn without OSC stays Starting until terminal error or finish"
+            "pending first turn without OSC stays Starting until terminal error, finish, or the 60s first-turn deadline"
         );
         core.sessions.publish_agent_event(
             &id,
@@ -2495,11 +2495,11 @@ fn grok_and_opencode_osc7501_chats_and_missions_cover_waits_delivery_outcomes_ca
         );
         core.sessions.startup_output(&id, &stop, b"ready", now);
         core.sessions
-            .release_settled_startup(&id, &stop, now + Duration::from_secs(60));
+            .release_settled_startup(&id, &stop, now + Duration::from_secs(59));
         assert_eq!(
             core.sessions.report_readiness(&id),
             router::DeliveryReadiness::Starting,
-            "{runtime:?}: first turn without OSC stays Starting until turn finishes"
+            "{runtime:?}: first turn without OSC stays Starting until turn finishes or the 60s first-turn deadline"
         );
         core.sessions
             .publish_agent_event(&id, A::ProgramTurnFinished, events.as_ref());

@@ -136,6 +136,50 @@ impl ForwarderEmitCtx {
             .append(self.session_status_draft(state, source, status))
             .map(|_| ())
     }
+
+    pub(super) fn append_mission_warning(&self, message: impl Into<String>) {
+        let message = message.into();
+        let draft = EventDraft::signal(
+            self.crew_id.as_deref(),
+            self.mission_id.clone(),
+            "router",
+            SignalType::new("mission_warning"),
+            serde_json::json!({ "message": message }),
+        );
+        match self.event_log.try_append(draft.clone()) {
+            Ok(_) => {}
+            Err(TryAppendError::Contended) => {
+                // Keep the PTY forwarder non-blocking without dropping the single startup
+                // warning once the gate has already been cleared.
+                let log = Arc::clone(&self.event_log);
+                let mission_id = self.mission_id.clone();
+                let handle = self.handle.clone();
+                if let Err(error) = thread::Builder::new()
+                    .name("startup-warning".into())
+                    .spawn(move || {
+                        if let Err(error) = log.append(draft) {
+                            log::warn!(
+                                "append mission_warning for mission {mission_id} (@{handle}): {error}"
+                            );
+                        }
+                    })
+                {
+                    log::warn!(
+                        "spawn startup-warning writer for mission {} (@{}): {error}",
+                        self.mission_id,
+                        self.handle,
+                    );
+                }
+            }
+            Err(TryAppendError::Failed(error)) => {
+                log::warn!(
+                    "append mission_warning for mission {} (@{}): {error}",
+                    self.mission_id,
+                    self.handle,
+                );
+            }
+        }
+    }
 }
 
 /// Streak indices at which the forwarder consumer logs a WARN about

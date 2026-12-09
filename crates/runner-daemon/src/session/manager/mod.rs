@@ -286,6 +286,8 @@ struct SessionState {
     program_turn_confirmed: u64,
     #[cfg(all(test, unix))]
     turn_notify: Arc<Condvar>,
+    #[cfg(test)]
+    last_startup_timeout: Option<startup::TimedOutStartup>,
     /// The latest line the router typed, and whether the agent has reported a turn from it.
     delivery_line: Option<String>,
     delivery_prompted: bool,

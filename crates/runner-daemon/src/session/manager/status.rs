@@ -604,17 +604,22 @@ impl SessionManager {
                     live: true
                 }
             );
-            let program_turn_finished = matches!(
-                &event,
+            let program_turn_finished = match &event {
                 SessionEvent::Agent {
-                    event: super::super::state::agent::AgentEvent::ProgramTurnFinished
-                        | super::super::state::agent::AgentEvent::ProgramSessionFinished {
+                    event: super::super::state::agent::AgentEvent::ProgramTurnFinished,
+                    live: true,
+                } => true,
+                SessionEvent::Agent {
+                    event:
+                        super::super::state::agent::AgentEvent::ProgramSessionFinished {
+                            session_id,
                             superseded: false,
                             ..
                         },
-                    live: true
-                }
-            );
+                    live: true,
+                } => session.model.matches_or_unset_key(session_id),
+                _ => false,
+            };
             let program_identity_unavailable = matches!(
                 &event,
                 SessionEvent::Agent {
@@ -666,8 +671,14 @@ impl SessionManager {
                 if bridge_failed {
                     startup.bridge_failed();
                 }
+                if effects.program_status_received {
+                    startup.record_program_status_received();
+                }
                 if program_session_started {
                     startup.program_session_started();
+                }
+                if program_turn_confirmed_event {
+                    startup.program_turn_confirmed();
                 }
                 if program_identity_unavailable {
                     startup.identity_bridge_unavailable();
@@ -676,6 +687,8 @@ impl SessionManager {
                     startup.outcome_source_unavailable();
                 }
                 if (program_turn_finished && startup.program_turn_finished())
+                    || (effects.program_root_session_finished
+                        && startup.program_root_session_finished())
                     || startup.observation(&status.observation)
                 {
                     handle.startup = None;

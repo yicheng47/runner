@@ -603,6 +603,11 @@ pub trait RuntimeAdapter: Send + Sync {
     fn launch_role_args(&self, args: &[String]) -> Vec<String> {
         args.to_vec()
     }
+    /// Normalize a non-empty first-turn body before delivering it via argv or
+    /// the Windows batch-shim paste fallback.
+    fn first_turn_text(&self, body: &str) -> String {
+        body.to_owned()
+    }
     fn first_turn_argv(&self, body: Option<&str>) -> Vec<String>;
     fn resume_plan(&self, prior_key: Option<&str>) -> ResumePlan;
     fn model_effort_args(&self, _model: Option<&str>, _effort: Option<&str>) -> Vec<String> {

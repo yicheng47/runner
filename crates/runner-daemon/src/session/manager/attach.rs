@@ -224,6 +224,11 @@ impl SessionManager {
                 state_guard
                     .model
                     .set_native_attention(semantics.native_attention);
+                state_guard
+                    .model
+                    .set_program_pending_first_turn(startup.pending_turn());
+            } else {
+                state_guard.model.set_program_pending_first_turn(false);
             }
             state_guard.handle = Some(handle);
             state_guard
@@ -232,6 +237,10 @@ impl SessionManager {
             state_guard.mission_status_sink = mission_status_sink;
             state_guard.killed = false;
             state_guard.killed_generation = None;
+            #[cfg(test)]
+            {
+                state_guard.last_startup_timeout = None;
+            }
 
             let requested_size = state_guard.last_requested_size;
             let requested_cell = state_guard.last_requested_cell_size;

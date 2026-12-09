@@ -130,8 +130,19 @@ impl RuntimeAdapter for OpenCode {
     fn launch_role_args(&self, args: &[String]) -> Vec<String> {
         LAUNCH_OPTIONS.strip(args)
     }
+    fn first_turn_text(&self, body: &str) -> String {
+        // OpenCode opens its mention autocomplete when the prompt ends on an `@token`,
+        // swallowing `--prompt` auto-submit and Return unless trailing whitespace follows.
+        if body.ends_with(' ') {
+            body.to_owned()
+        } else {
+            format!("{body} ")
+        }
+    }
     fn first_turn_argv(&self, body: Option<&str>) -> Vec<String> {
-        prefixed_first_turn("--prompt", body)
+        first_turn_body(body)
+            .map(|body| vec!["--prompt".into(), self.first_turn_text(body)])
+            .unwrap_or_default()
     }
     fn prompt_channels(&self) -> PromptChannels {
         PromptChannels {

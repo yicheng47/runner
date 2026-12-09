@@ -1115,6 +1115,7 @@ fn command_lines(
             || code.contains("<role prompt,")
             || code.contains("<mission goal or kickoff>")
         {
+            code = code.trim_end().to_owned();
             note = if mission {
                 Note::FirstTurn
             } else {

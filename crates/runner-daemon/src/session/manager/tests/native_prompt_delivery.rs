@@ -257,9 +257,10 @@ fn native_direct_chats_quiet_start_initial_prompt_and_exact_bytes() {
             std::fs::read_to_string(&turn_prompt_path).unwrap(),
             exact_role
         );
+        let expected_turn = crate::runtimes::for_key(runtime).first_turn_text(exact_turn);
         assert_eq!(
             turn_one_from_spec(runtime, &spec).as_deref(),
-            Some(exact_turn),
+            Some(expected_turn.as_str()),
             "{runtime}"
         );
         mgr.kill(&with_turn.id).unwrap();
@@ -479,9 +480,11 @@ async fn native_mission_member_split_resume_restart_and_empty_goal_kickoff() {
         assert!(fresh_instructions.contains("ORIG_TEAM_RULES"));
         assert!(fresh_instructions.contains("ORIG_ROLE_BRIEF"));
         assert!(!fresh_instructions.contains("INITIAL_GOAL"));
+        let expected_goal =
+            crate::runtimes::for_key(runtime).first_turn_text("== Mission goal ==\nINITIAL_GOAL");
         assert_eq!(
             turn_one_from_spec(runtime, &fresh_spec).as_deref(),
-            Some("== Mission goal ==\nINITIAL_GOAL")
+            Some(expected_goal.as_str())
         );
 
         // Assign a native conversation key for OpenCode (Claude/pi already have assigned UUIDs),
@@ -564,7 +567,7 @@ async fn native_mission_member_split_resume_restart_and_empty_goal_kickoff() {
         assert!(!restarted_instructions.contains("EDITED_TEAM_RULES"));
         assert_eq!(
             turn_one_from_spec(runtime, &restarted_spec).as_deref(),
-            Some("== Mission goal ==\nINITIAL_GOAL")
+            Some(expected_goal.as_str())
         );
         let restarted_def = crate::repo::session::get_row(&core.db.get().unwrap(), &session_id)
             .unwrap()
@@ -1385,7 +1388,7 @@ fn conflict_fallback_warnings_opencode_merge_and_pinned_resume_fork_refusals() {
         );
         assert_eq!(
             turn_one_from_spec("opencode", &spec).as_deref(),
-            Some("OC_PERSONA")
+            Some("OC_PERSONA ")
         );
         assert!(prompt_files_in(data.path()).is_empty());
         let warnings = take_native_prompt_warnings();
@@ -1879,7 +1882,7 @@ fn fork_and_mission_launch_snapshot_options_and_shell_env_atomically() {
             .contains("SNAP_OC_BRIEF"));
         assert_eq!(
             turn_one_from_spec("opencode", &spec).as_deref(),
-            Some("== Mission goal ==\nGOAL")
+            Some("== Mission goal ==\nGOAL ")
         );
         mgr.kill(&session_id).unwrap();
         wait_for_session_exit(&mgr, &pool, &session_id);

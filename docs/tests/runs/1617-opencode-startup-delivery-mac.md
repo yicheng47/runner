@@ -1,0 +1,26 @@
+# #1617 OpenCode startup delivery — macOS live QA
+
+2026-12-09, reviewed candidate `4c7e1a9585bdd6c732b4802080805c52de63922a` on `fix/1617-opencode-startup-delivery`. The worktree was clean at build time. The neon trio brief authorized L1–L3 on the development app. L4 remains open for [#1635](https://github.com/yicheng47/runner/issues/1635).
+
+Environment: macOS 26.6.2 (25G83), arm64, Runner 0.21.2 dev, OpenCode v2.3.2, Codex 0.173.0. L1 and L2 used `deepseek/deepseek-flash` at low effort. The sender used `gpt-6-luna` at low effort. The run used the existing sign-ins and separate canonical scratch folders per mission.
+
+Built and started via `env -u NO_COLOR make run` with the implementation mission's Runner variables cleared. Verified the app and agent CLI copies byte-for-byte before opening the temporary native wrapper, then verified the development CLI's `status --json` pointed to `com.wycstudios.runner-dev/runnerd.sock`. Used the development CLI for fixture creation and structured evidence, and native computer use to inspect the mission feed and OpenCode terminal. Evidence is under `/private/tmp/runner-1617.s4sSMm/evidence/`. This includes the build identity, binary hashes, per-mission `mission feed --all --json` output, `session show --json` output, and session-scoped daemon logs.
+
+## Results
+
+| Check | Result | Observation and evidence |
+| --- | --- | --- |
+| L1 — English trailing mention | Passed | The native `--prompt` argument ended in `Wait for @codex. `, with exactly one trailing space. OpenCode ran without keyboard input, posted `QA1617_L1_STARTED` 2.7 seconds after joining, and showed an empty composer with no mention popup. When Codex later posted its probe, the terminal showed the pushed inbox notice and the matching echo. The worker's `inbox_read.up_to` equals the addressed probe event ID `01M9CE1Y9ZB65QRQXXMARVSS1M`. See `L1-first-turn.png`, `L1-terminal-start.png`, `L1-delivery.png`, and `L1-feed.json`. |
+| L2 — CJK trailing mention | Passed | The native `--prompt` argument ended in `等待 @codex。 `, with exactly one trailing space. OpenCode ran without keyboard input and posted `QA1617_L2_STARTED` 4.4 seconds after joining. The terminal showed the pushed notice and the matching echo. The worker's `inbox_read.up_to` equals probe event `01M9CE286ZA8J4NH4PEG5T5ENF`. See `L2-first-turn.png`, `L2-delivery.png`, `L2-feed.json`, and `prompt-argv-summary.txt`. |
+| L3 — first turn cannot run | Passed | The invalid-model retry showed DeepSeek's rejection and accepted the Codex inbox notice. A separate no-usable-model fixture held the Codex probe until the startup deadline, produced one warning in the feed and `RECENT WARNINGS`, and typed the queued notice into the OpenCode composer. See `L3-retry-inbox-confirmed.png`, `L3-stalled-before-release.png`, `L3-stalled-feed-warning.png`, `L3-stalled-inbox.png`, and the corresponding session JSON and daemon logs. |
+| L4 — Windows batch shim, plugin path and OSC 7501 | Blocked | No Windows host was available for this run. The native Windows check remains open and `needs-live-test` stays on. |
+
+## L3 fixture and timing
+
+- Initial fixture: an unregistered model ID silently fell back to DeepSeek Flash in OpenCode v2.3.2. That attempt could only check normal delivery. Retained `L3-fallback-terminal.png` and the archived mission record.
+- Invalid-model retry: a test-role-only model catalog entry exposed `deepseek/nonexistent-model-1617-s4ssmm` to OpenCode, with DeepSeek the only enabled provider. At 03:38:29.942 UTC, roughly 0.85 seconds after spawn, the daemon released `Starting`. Native status had briefly shown `working`, then idle, followed by the failed outcome. Codex posted at 03:38:51.531 and the daemon confirmed the inbox delivery at 03:38:53.134. The terminal showed the unsupported-model error and the submitted inbox notice. This fixture establishes delivery after a provider rejection. The timeout fixture below exercises the new release when no native turn starts.
+- Stalled fixture: the test role requested the same invalid DeepSeek model and intentionally exposed zero usable models through its launch-only provider settings. OpenCode showed no provider selected, no native conversation key, and the bootstrap still in the composer. Codex posted at 03:39:55.359. At 03:40:41.047 the feed recorded one `mission_warning` and the daemon reported `reason=first_turn_deadline program_status=true hook=true first_output=true`, about 60.2 seconds after the first observed native idle status. The daemon released `Starting` and the screenshot shows the queued three-message inbox notice appended to the bootstrap. The fixture could not submit a model turn, so the router logged the attempt as `Unverified`. No model read was expected for this fixture.
+
+## Cleanup
+
+Stopped and archived all five QA missions. Verified all ten agent PIDs had exited and their sessions showed stopped. Quit the temporary app, stopped its development daemon, verified the development socket was gone, and released the QA lock. Removed the five pre-authorized Codex trust entries and verified the global Codex config matched its pre-run snapshot byte-for-byte. The disposable roles, scratch folders and archived conversations were retained with the evidence. See `cleanup-missions.txt`, `cleanup-processes.txt`, `cleanup-codex-trust.json`, and `cleanup-lock.txt`.

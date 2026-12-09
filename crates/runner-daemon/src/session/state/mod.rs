@@ -225,6 +225,13 @@ pub(crate) struct Effects {
     /// viewed the session) so the manager may drop its durable CAS rollback
     /// snapshot.
     pub clear_optimistic_completion: bool,
+    /// True when a validated `SessionEvent::ProgramStatus` carried an actual
+    /// OSC report trigger (`update.trigger.is_some()`), independent of whether
+    /// it updated the root observation.
+    pub program_status_received: bool,
+    /// True when a live, non-superseded `ProgramSessionFinished` matched the
+    /// session's root conversation while the session is still running.
+    pub program_root_session_finished: bool,
     pub persist_key: Option<PersistKey>,
 }
 
@@ -357,6 +364,8 @@ pub(crate) struct SessionModel {
     program_status_cancel_interrupt: bool,
     program_status_idle_completes: bool,
     program_status_suppress_child_tasks: bool,
+    program_pending_first_turn: bool,
+    program_seen_native_working: bool,
     program_cancel_pending: bool,
     program_error_is_abort: bool,
     program_idle_completed: bool,
@@ -398,6 +407,16 @@ impl SessionModel {
     }
     pub fn set_program_status_suppress_child_tasks(&mut self, enabled: bool) {
         self.program_status_suppress_child_tasks = enabled;
+    }
+    pub fn set_program_pending_first_turn(&mut self, pending: bool) {
+        self.program_pending_first_turn = pending;
+    }
+
+    pub fn matches_or_unset_key(&self, session_id: &str) -> bool {
+        self.key
+            .as_ref()
+            .and_then(|persisted| persisted.key.as_deref())
+            .is_none_or(|key| key == session_id)
     }
     pub fn set_native_attention(&mut self, enabled: bool) {
         self.native_attention = enabled;
@@ -599,369 +618,10 @@ impl SessionModel {
                     return effects;
                 }
                 self.program_status_seq = (seq, subseq);
-                // Codex with status hooks enabled overlays native waits onto
-                // live hook or baseline status rather than taking over full
-                // ProgramStatus (which would suppress baseline Idle before
-                // hook takeover or after bridge loss).
-                if self.native_attention && !self.program_status_authority {
-                    return self.apply_native_attention(update.trigger, live, now);
-                }
-                if self.hook_status_armed {
-                    return effects;
-                }
-                use runner_terminal::program_status::State;
-                let suppress_child_tasks = self.program_status_suppress_child_tasks;
-                let active_children = |app: &str| -> usize {
-                    if suppress_child_tasks {
-                        return 0;
-                    }
-                    update
-                        .active_children
-                        .iter()
-                        .filter(|entry| entry.app.as_deref() == Some(app))
-                        .map(|entry| entry.active)
-                        .sum()
-                };
-                let report = if let Some(app) = self.program_status_root_app {
-                    match update.trigger {
-                        Some(trigger) => {
-                            if !trigger.id.is_empty() {
-                                if trigger.state == State::Clear {
-                                    if trigger.app.is_some() && trigger.app.as_deref() != Some(app)
-                                    {
-                                        return effects;
-                                    }
-                                    self.program_active_children.remove(&trigger.id);
-                                } else {
-                                    if trigger.app.as_deref() != Some(app) {
-                                        return effects;
-                                    }
-                                    if matches!(trigger.state, State::Working | State::Blocked) {
-                                        self.program_active_children.insert(trigger.id.clone());
-                                        self.program_turn_sessions.insert(trigger.id.clone());
-                                    } else {
-                                        self.program_active_children.remove(&trigger.id);
-                                    }
-                                }
-                                // Child records only contribute background-task detail text and
-                                // never alter root status, unread badges or crew delivery (#1051).
-                                let count = active_children(app);
-                                if count == self.program_status_children {
-                                    return effects;
-                                }
-                                self.program_status_children = count;
-                                if let Some(evidence) =
-                                    self.status.observation.program_status.as_mut()
-                                {
-                                    evidence.background_tasks = count;
-                                    let state = self.activity.unwrap_or(SessionActivityState::Idle);
-                                    effects.publication =
-                                        Some((state, StatusSource::ProgramStatus));
-                                }
-                                return effects;
-                            }
-                            if trigger.state == State::Clear {
-                                if trigger.app.is_some() && trigger.app.as_deref() != Some(app) {
-                                    return effects;
-                                }
-                                self.program_status_children = 0;
-                                self.program_active_children.clear();
-                                None
-                            } else {
-                                if trigger.app.as_deref() != Some(app) {
-                                    return effects;
-                                }
-                                self.program_status_children = active_children(app);
-                                Some(trigger)
-                            }
-                        }
-                        None => match update.root {
-                            Some(root) if root.app.as_deref() == Some(app) => {
-                                // Root survived a prompt/reset boundary (e.g. Done/Error across
-                                // shell 133;D+133;A) while active children may have been cleared.
-                                let count = active_children(app);
-                                if count != self.program_status_children {
-                                    self.program_status_children = count;
-                                    if let Some(evidence) =
-                                        self.status.observation.program_status.as_mut()
-                                    {
-                                        evidence.background_tasks = count;
-                                        let state =
-                                            self.activity.unwrap_or(SessionActivityState::Idle);
-                                        effects.publication =
-                                            Some((state, StatusSource::ProgramStatus));
-                                    }
-                                }
-                                return effects;
-                            }
-                            _ => {
-                                self.program_status_children = 0;
-                                None
-                            }
-                        },
-                    }
-                } else {
-                    self.program_status_children = 0;
-                    update.current
-                };
-                let Some(report) = report else {
-                    self.program_status_wait = None;
-                    self.program_turn = ProgramTurn::default();
-                    self.program_turn_outcome = None;
-                    self.program_cancel_pending = false;
-                    self.program_error_is_abort = false;
-                    self.program_idle_completed = false;
-                    self.program_idle_turn = None;
-                    self.program_cancelled_sessions.clear();
-                    self.program_pending_session_outcomes.clear();
-                    self.program_active_children.clear();
-                    self.program_turn_sessions.clear();
-                    self.program_turn_started_at = None;
-                    self.program_last_turn_idle_at = None;
-                    self.program_status_children = 0;
-                    if self.status.observation.program_status.is_some() {
-                        let completion_armed = self.completion_armed;
-                        let mut fallback = AgentObservation {
-                            activity: match self.baseline_activity {
-                                Some(SessionActivityState::Busy) => Activity::Working,
-                                Some(SessionActivityState::Idle) => Activity::Idle,
-                                None => Activity::Unavailable,
-                            },
-                            source: if self.baseline_activity.is_some() {
-                                ObservationSource::Baseline
-                            } else {
-                                ObservationSource::Unavailable
-                            },
-                            ..Default::default()
-                        };
-                        if let Some(overlay) = &self.program_wait_overlay {
-                            fallback.interactions.push(overlay.clone());
-                        }
-                        effects = self.publish_snapshot(fallback, live, now);
-                        self.completion_armed = if self.program_status_authority {
-                            false
-                        } else {
-                            completion_armed
-                        };
-                        effects.publication = effects
-                            .publication
-                            .map(|(state, _)| (state, StatusSource::ProgramStatus));
-                    }
-                    return effects;
-                };
-                let report_state = report.state;
-                let was_working = self.program_turn.native_working;
-                let was_native_active =
-                    self.program_turn.native_working || self.program_status_wait.is_some();
-                let started_turn = match report_state {
-                    State::Working => self.program_turn.on_working(),
-                    State::Blocked => false,
-                    State::Idle => {
-                        self.program_turn.on_native_end(false);
-                        false
-                    }
-                    State::Done | State::Error => {
-                        self.program_turn.on_native_end(true);
-                        false
-                    }
-                    State::Clear => {
-                        self.program_turn = ProgramTurn::default();
-                        false
-                    }
-                };
-                let is_abort_message =
-                    report.message.as_deref() == Some("This operation was aborted");
-                let cancelled_abort_error = report_state == State::Error
-                    && self.program_status_cancel_interrupt
-                    && is_abort_message
-                    && (self.program_cancel_pending
-                        || (was_native_active
-                            && self.program_turn_outcome == Some(TurnOutcome::Interrupted)));
-                let mut idle_completed_now = false;
-                match report_state {
-                    State::Idle => {
-                        let prev_turn_idle_at = self.program_last_turn_idle_at;
-                        if was_working {
-                            self.program_last_turn_idle_at = Some(now.wall_millis);
-                        }
-                        if self.program_status_cancel_interrupt
-                            && std::mem::take(&mut self.program_cancel_pending)
-                        {
-                            let mut sessions = std::mem::take(&mut self.program_turn_sessions);
-                            sessions.extend(self.program_active_children.iter().cloned());
-                            self.program_turn_outcome = Some(TurnOutcome::Interrupted);
-                            self.program_error_is_abort = false;
-                            self.program_idle_completed = false;
-                            self.program_idle_turn = None;
-                            self.program_cancelled_sessions = sessions;
-                            self.program_pending_session_outcomes
-                                .retain(|_, pending| pending.ended_at_ms >= now.wall_millis);
-                        } else if was_working {
-                            self.program_cancelled_sessions.clear();
-                            let mut sessions = std::mem::take(&mut self.program_turn_sessions);
-                            sessions.extend(self.program_active_children.iter().cloned());
-                            if self.program_turn_outcome.is_none() && !sessions.is_empty() {
-                                let mut matched: Option<TurnOutcome> = None;
-                                for sid in &sessions {
-                                    if let Some(pending) =
-                                        self.program_pending_session_outcomes.remove(sid)
-                                    {
-                                        if prev_turn_idle_at
-                                            .is_none_or(|prev| pending.ended_at_ms >= prev)
-                                        {
-                                            matched = match (matched, pending.outcome) {
-                                                (Some(TurnOutcome::Failed), _)
-                                                | (_, TurnOutcome::Failed) => {
-                                                    Some(TurnOutcome::Failed)
-                                                }
-                                                (_, other) => Some(other),
-                                            };
-                                        }
-                                    }
-                                }
-                                if let Some(outcome) = matched {
-                                    self.program_turn_outcome = Some(outcome);
-                                }
-                            }
-                            self.program_pending_session_outcomes
-                                .retain(|_, pending| pending.ended_at_ms >= now.wall_millis);
-                            if self.program_status_idle_completes
-                                && self.program_turn_outcome.is_none()
-                            {
-                                idle_completed_now = true;
-                                self.program_idle_completed = true;
-                                self.program_idle_turn = Some(IdleCompletedTurn {
-                                    sessions,
-                                    min_ended_at: prev_turn_idle_at,
-                                    prev_unread: self.status.unread_since,
-                                    written_unread: None,
-                                    viewed: false,
-                                });
-                            } else {
-                                self.program_idle_completed = false;
-                                self.program_idle_turn = None;
-                            }
-                        }
-                    }
-                    State::Blocked => {}
-                    // Delayed Working pairing with an already-confirmed turn must not erase
-                    // that same turn's transcript outcome (e.g. UserPromptSubmit -> turn_aborted
-                    // ahead of PTY Working -> Idle) or an in-flight Esc/Ctrl+C cancel.
-                    State::Working if !started_turn => {
-                        if self.program_turn_started_at.is_none() {
-                            self.program_turn_started_at = Some(now.wall_millis);
-                        }
-                    }
-                    State::Working => {
-                        self.program_cancel_pending = false;
-                        self.program_error_is_abort = false;
-                        self.program_idle_completed = false;
-                        self.program_turn_outcome = None;
-                        self.program_turn_started_at = Some(now.wall_millis);
-                        self.program_turn_sessions = self.program_active_children.clone();
-                    }
-                    State::Error if cancelled_abort_error => {
-                        self.program_cancel_pending = false;
-                        self.program_error_is_abort = false;
-                        self.program_idle_completed = false;
-                        self.program_idle_turn = None;
-                        self.program_turn_sessions.clear();
-                        self.program_turn_outcome = Some(TurnOutcome::Interrupted);
-                    }
-                    State::Error if self.program_status_transcript_outcomes => {
-                        self.program_cancel_pending = false;
-                        self.program_error_is_abort = is_abort_message;
-                        self.program_idle_completed = false;
-                        self.program_idle_turn = None;
-                        self.program_turn_sessions.clear();
-                        self.program_turn_outcome = Some(TurnOutcome::Failed);
-                    }
-                    State::Error => {
-                        self.program_cancel_pending = false;
-                        self.program_error_is_abort = is_abort_message;
-                        self.program_idle_completed = false;
-                        self.program_idle_turn = None;
-                        self.program_turn_sessions.clear();
-                        self.program_turn_outcome = None;
-                    }
-                    _ => {
-                        self.program_cancel_pending = false;
-                        self.program_error_is_abort = false;
-                        self.program_idle_completed = false;
-                        self.program_idle_turn = None;
-                        self.program_turn_sessions.clear();
-                        self.program_turn_outcome = None;
-                    }
-                }
-                let mut observation = AgentObservation {
-                    activity: if report_state == State::Working {
-                        Activity::Working
-                    } else {
-                        Activity::Idle
-                    },
-                    source: ObservationSource::Baseline,
-                    outcome: match report_state {
-                        State::Done => Some(TurnOutcome::Completed),
-                        State::Error if cancelled_abort_error => Some(TurnOutcome::Interrupted),
-                        State::Error => Some(TurnOutcome::Failed),
-                        State::Idle if idle_completed_now || self.program_idle_completed => {
-                            Some(TurnOutcome::Completed)
-                        }
-                        State::Idle => self.program_turn_outcome,
-                        _ => None,
-                    },
-                    program_status: Some(runner_core::protocol::status::ProgramStatusEvidence {
-                        message: report.message.map(|message| {
-                            message.chars().filter(|c| !matches!(*c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')).collect()
-                        }),
-                        background_tasks: self.program_status_children,
-                    }),
-                    ..Default::default()
-                };
-                if report_state == State::Blocked {
-                    let reason = Self::wait_reason(report.kind.as_deref());
-                    let same_wait = self
-                        .program_status_wait
-                        .as_ref()
-                        .is_some_and(|(id, wait)| *id == report.id && wait.reason == reason);
-                    if !same_wait {
-                        self.next_program_status_wait += 1;
-                        self.program_status_wait = Some((
-                            report.id,
-                            HumanInteraction {
-                                id: format!("program-status:{}", self.next_program_status_wait),
-                                reason,
-                                owners: Vec::new(),
-                                since: now.wall_millis,
-                            },
-                        ));
-                    }
-                    observation
-                        .interactions
-                        .push(self.program_status_wait.as_ref().unwrap().1.clone());
-                } else {
-                    self.program_status_wait = None;
-                    if let Some(overlay) = &self.program_wait_overlay {
-                        observation.interactions.push(overlay.clone());
-                    }
-                }
-                let completion_armed = self.completion_armed;
-                effects = self.publish_snapshot(observation, live, now);
-                if self.program_status_authority {
-                    if report_state == State::Idle && !idle_completed_now {
-                        self.completion_armed = false;
-                    }
-                } else {
-                    self.completion_armed = completion_armed;
-                }
-                effects.program_turn_started = started_turn && self.program_status_authority;
-                effects.program_done = self.program_status_authority
-                    && (report_state == State::Done || idle_completed_now);
-                effects.program_idle_completed =
-                    self.program_status_authority && idle_completed_now;
-                effects.publication = effects
-                    .publication
-                    .map(|(state, _)| (state, StatusSource::ProgramStatus));
+                let program_status_received = update.trigger.is_some();
+                let mut effects = self.apply_program_status(*update, live, now);
+                effects.program_status_received = program_status_received;
+                return effects;
             }
             #[cfg(test)]
             SessionEvent::TestPending(pending) => self.local_input_pending = pending,
@@ -985,6 +645,7 @@ impl SessionModel {
                 self.codex_attention = None;
                 self.program_turn = ProgramTurn::default();
                 self.program_turn_outcome = None;
+                self.program_seen_native_working = false;
                 self.program_cancel_pending = false;
                 self.program_error_is_abort = false;
                 self.program_idle_completed = false;
@@ -1012,6 +673,8 @@ impl SessionModel {
                 self.codex_attention = None;
                 self.program_turn = ProgramTurn::default();
                 self.program_turn_outcome = None;
+                self.program_seen_native_working = false;
+                self.program_pending_first_turn = false;
                 self.program_cancel_pending = false;
                 self.program_error_is_abort = false;
                 self.program_idle_completed = false;
@@ -1086,6 +749,7 @@ impl SessionModel {
                         self.program_turn.on_compacted();
                     }
                     if conversation_changed {
+                        self.program_pending_first_turn = false;
                         let cleared = self.apply_program_wait_overlay(false, live, now);
                         if cleared.publication.is_some() || cleared.input_cleared {
                             effects = cleared;
@@ -1138,6 +802,7 @@ impl SessionModel {
                     return effects;
                 }
                 if matches!(event, agent::AgentEvent::ProgramTurnFinished) {
+                    self.program_pending_first_turn = false;
                     self.program_idle_completed = false;
                     self.program_idle_turn = None;
                     effects.clear_optimistic_completion = true;
@@ -1151,6 +816,17 @@ impl SessionModel {
                 {
                     if superseded {
                         return effects;
+                    }
+                    if self
+                        .key
+                        .as_ref()
+                        .and_then(|persisted| persisted.key.as_deref())
+                        .is_some_and(|key| key == session_id)
+                    {
+                        self.program_pending_first_turn = false;
+                        if !matches!(self.status.lifecycle, Lifecycle::Stopped | Lifecycle::Error) {
+                            effects.program_root_session_finished = true;
+                        }
                     }
                     self.program_cancelled_sessions.remove(&session_id);
                     if self
@@ -1290,7 +966,23 @@ impl SessionModel {
                                                 .min_ended_at
                                                 .is_none_or(|min| ended_at_ms >= min)
                                     });
-                                if !matches_idle_turn {
+                                // A fresh first turn that fails before OSC 7501 ever enters
+                                // `working` never produces an idle-completed turn; settle it
+                                // immediately for the root session instead of buffering forever.
+                                let matches_root = self
+                                    .key
+                                    .as_ref()
+                                    .and_then(|persisted| persisted.key.as_deref())
+                                    .is_none_or(|key| key == session_id);
+                                let unstarted_first_turn = self.program_status_idle_completes
+                                    && self.program_pending_first_turn
+                                    && !self.program_seen_native_working
+                                    && matches_root
+                                    && matches!(
+                                        outcome,
+                                        TurnOutcome::Failed | TurnOutcome::Interrupted
+                                    );
+                                if !matches_idle_turn && !unstarted_first_turn {
                                     if outcome == TurnOutcome::Interrupted
                                         && self.program_cancelled_sessions.remove(&session_id)
                                     {
@@ -1318,6 +1010,7 @@ impl SessionModel {
                         return effects;
                     }
                     let reverted_idle = self.program_idle_completed;
+                    self.program_pending_first_turn = false;
                     self.program_idle_completed = false;
                     let idle_turn = self.program_idle_turn.take();
                     self.program_turn.native_working = false;
@@ -1385,6 +1078,7 @@ impl SessionModel {
                         _ => {}
                     }
                     let reverted_idle_completion = std::mem::take(&mut self.program_idle_completed);
+                    self.program_pending_first_turn = false;
                     let idle_turn = self.program_idle_turn.take();
                     self.program_turn.native_working = false;
                     self.program_status_wait = None;
@@ -1427,6 +1121,8 @@ impl SessionModel {
             SessionEvent::BridgeFailed { live } => {
                 self.program_turn = ProgramTurn::default();
                 self.program_turn_outcome = None;
+                self.program_seen_native_working = false;
+                self.program_pending_first_turn = false;
                 self.program_cancel_pending = false;
                 self.program_error_is_abort = false;
                 self.program_idle_completed = false;
@@ -1675,6 +1371,8 @@ impl SessionModel {
                 self.codex_attention = None;
                 self.program_turn = ProgramTurn::default();
                 self.program_turn_outcome = None;
+                self.program_seen_native_working = false;
+                self.program_pending_first_turn = false;
                 self.program_cancel_pending = false;
                 self.program_error_is_abort = false;
                 self.program_idle_completed = false;
@@ -1767,6 +1465,380 @@ impl SessionModel {
             Some("question") => WaitReason::Answer,
             _ => WaitReason::Unknown,
         }
+    }
+
+    fn apply_program_status(
+        &mut self,
+        update: runner_terminal::program_status::Update,
+        live: bool,
+        now: Now,
+    ) -> Effects {
+        let mut effects = Effects::default();
+        // Codex with status hooks enabled overlays native waits onto
+        // live hook or baseline status rather than taking over full
+        // ProgramStatus (which would suppress baseline Idle before
+        // hook takeover or after bridge loss).
+        if self.native_attention && !self.program_status_authority {
+            return self.apply_native_attention(update.trigger, live, now);
+        }
+        if self.hook_status_armed {
+            return effects;
+        }
+        use runner_terminal::program_status::State;
+        let suppress_child_tasks = self.program_status_suppress_child_tasks;
+        let active_children = |app: &str| -> usize {
+            if suppress_child_tasks {
+                return 0;
+            }
+            update
+                .active_children
+                .iter()
+                .filter(|entry| entry.app.as_deref() == Some(app))
+                .map(|entry| entry.active)
+                .sum()
+        };
+        let report = if let Some(app) = self.program_status_root_app {
+            match update.trigger {
+                Some(trigger) => {
+                    if !trigger.id.is_empty() {
+                        if trigger.state == State::Clear {
+                            if trigger.app.is_some() && trigger.app.as_deref() != Some(app) {
+                                return effects;
+                            }
+                            self.program_active_children.remove(&trigger.id);
+                        } else {
+                            if trigger.app.as_deref() != Some(app) {
+                                return effects;
+                            }
+                            if matches!(trigger.state, State::Working | State::Blocked) {
+                                self.program_active_children.insert(trigger.id.clone());
+                                self.program_turn_sessions.insert(trigger.id.clone());
+                            } else {
+                                self.program_active_children.remove(&trigger.id);
+                            }
+                        }
+                        // Child records only contribute background-task detail text and
+                        // never alter root status, unread badges or crew delivery (#1051).
+                        let count = active_children(app);
+                        if count == self.program_status_children {
+                            return effects;
+                        }
+                        self.program_status_children = count;
+                        if let Some(evidence) = self.status.observation.program_status.as_mut() {
+                            evidence.background_tasks = count;
+                            let state = self.activity.unwrap_or(SessionActivityState::Idle);
+                            effects.publication = Some((state, StatusSource::ProgramStatus));
+                        }
+                        return effects;
+                    }
+                    if trigger.state == State::Clear {
+                        if trigger.app.is_some() && trigger.app.as_deref() != Some(app) {
+                            return effects;
+                        }
+                        self.program_status_children = 0;
+                        self.program_active_children.clear();
+                        None
+                    } else {
+                        if trigger.app.as_deref() != Some(app) {
+                            return effects;
+                        }
+                        self.program_status_children = active_children(app);
+                        Some(trigger)
+                    }
+                }
+                None => match update.root {
+                    Some(root) if root.app.as_deref() == Some(app) => {
+                        // Root survived a prompt/reset boundary (e.g. Done/Error across
+                        // shell 133;D+133;A) while active children may have been cleared.
+                        let count = active_children(app);
+                        if count != self.program_status_children {
+                            self.program_status_children = count;
+                            if let Some(evidence) = self.status.observation.program_status.as_mut()
+                            {
+                                evidence.background_tasks = count;
+                                let state = self.activity.unwrap_or(SessionActivityState::Idle);
+                                effects.publication = Some((state, StatusSource::ProgramStatus));
+                            }
+                        }
+                        return effects;
+                    }
+                    _ => {
+                        self.program_status_children = 0;
+                        None
+                    }
+                },
+            }
+        } else {
+            self.program_status_children = 0;
+            update.current
+        };
+        let Some(report) = report else {
+            self.program_status_wait = None;
+            self.program_turn = ProgramTurn::default();
+            self.program_turn_outcome = None;
+            self.program_cancel_pending = false;
+            self.program_error_is_abort = false;
+            self.program_idle_completed = false;
+            self.program_idle_turn = None;
+            self.program_cancelled_sessions.clear();
+            self.program_pending_session_outcomes.clear();
+            self.program_active_children.clear();
+            self.program_turn_sessions.clear();
+            self.program_turn_started_at = None;
+            self.program_last_turn_idle_at = None;
+            self.program_status_children = 0;
+            if self.status.observation.program_status.is_some() {
+                let completion_armed = self.completion_armed;
+                let mut fallback = AgentObservation {
+                    activity: match self.baseline_activity {
+                        Some(SessionActivityState::Busy) => Activity::Working,
+                        Some(SessionActivityState::Idle) => Activity::Idle,
+                        None => Activity::Unavailable,
+                    },
+                    source: if self.baseline_activity.is_some() {
+                        ObservationSource::Baseline
+                    } else {
+                        ObservationSource::Unavailable
+                    },
+                    ..Default::default()
+                };
+                if let Some(overlay) = &self.program_wait_overlay {
+                    fallback.interactions.push(overlay.clone());
+                }
+                effects = self.publish_snapshot(fallback, live, now);
+                self.completion_armed = if self.program_status_authority {
+                    false
+                } else {
+                    completion_armed
+                };
+                effects.publication = effects
+                    .publication
+                    .map(|(state, _)| (state, StatusSource::ProgramStatus));
+            }
+            return effects;
+        };
+        let report_state = report.state;
+        let was_working = self.program_turn.native_working;
+        let was_native_active =
+            self.program_turn.native_working || self.program_status_wait.is_some();
+        let started_turn = match report_state {
+            State::Working => self.program_turn.on_working(),
+            State::Blocked => false,
+            State::Idle => {
+                self.program_turn.on_native_end(false);
+                false
+            }
+            State::Done | State::Error => {
+                self.program_turn.on_native_end(true);
+                false
+            }
+            State::Clear => {
+                self.program_turn = ProgramTurn::default();
+                false
+            }
+        };
+        let is_abort_message = report.message.as_deref() == Some("This operation was aborted");
+        let cancelled_abort_error = report_state == State::Error
+            && self.program_status_cancel_interrupt
+            && is_abort_message
+            && (self.program_cancel_pending
+                || (was_native_active
+                    && self.program_turn_outcome == Some(TurnOutcome::Interrupted)));
+        let mut idle_completed_now = false;
+        match report_state {
+            State::Idle => {
+                let prev_turn_idle_at = self.program_last_turn_idle_at;
+                if was_working {
+                    self.program_last_turn_idle_at = Some(now.wall_millis);
+                }
+                if self.program_status_cancel_interrupt
+                    && std::mem::take(&mut self.program_cancel_pending)
+                {
+                    let mut sessions = std::mem::take(&mut self.program_turn_sessions);
+                    sessions.extend(self.program_active_children.iter().cloned());
+                    self.program_turn_outcome = Some(TurnOutcome::Interrupted);
+                    self.program_error_is_abort = false;
+                    self.program_idle_completed = false;
+                    self.program_idle_turn = None;
+                    self.program_cancelled_sessions = sessions;
+                    self.program_pending_session_outcomes
+                        .retain(|_, pending| pending.ended_at_ms >= now.wall_millis);
+                } else if was_working {
+                    self.program_cancelled_sessions.clear();
+                    let mut sessions = std::mem::take(&mut self.program_turn_sessions);
+                    sessions.extend(self.program_active_children.iter().cloned());
+                    if self.program_turn_outcome.is_none() && !sessions.is_empty() {
+                        let mut matched: Option<TurnOutcome> = None;
+                        for sid in &sessions {
+                            if let Some(pending) = self.program_pending_session_outcomes.remove(sid)
+                            {
+                                if prev_turn_idle_at.is_none_or(|prev| pending.ended_at_ms >= prev)
+                                {
+                                    matched = match (matched, pending.outcome) {
+                                        (Some(TurnOutcome::Failed), _)
+                                        | (_, TurnOutcome::Failed) => Some(TurnOutcome::Failed),
+                                        (_, other) => Some(other),
+                                    };
+                                }
+                            }
+                        }
+                        if let Some(outcome) = matched {
+                            self.program_turn_outcome = Some(outcome);
+                        }
+                    }
+                    self.program_pending_session_outcomes
+                        .retain(|_, pending| pending.ended_at_ms >= now.wall_millis);
+                    if self.program_status_idle_completes && self.program_turn_outcome.is_none() {
+                        idle_completed_now = true;
+                        self.program_idle_completed = true;
+                        self.program_idle_turn = Some(IdleCompletedTurn {
+                            sessions,
+                            min_ended_at: prev_turn_idle_at,
+                            prev_unread: self.status.unread_since,
+                            written_unread: None,
+                            viewed: false,
+                        });
+                    } else {
+                        self.program_idle_completed = false;
+                        self.program_idle_turn = None;
+                    }
+                }
+            }
+            State::Blocked => {}
+            // Delayed Working pairing with an already-confirmed turn must not erase
+            // that same turn's transcript outcome (e.g. UserPromptSubmit -> turn_aborted
+            // ahead of PTY Working -> Idle) or an in-flight Esc/Ctrl+C cancel.
+            State::Working if !started_turn => {
+                self.program_seen_native_working = true;
+                self.program_pending_first_turn = false;
+                if self.program_turn_started_at.is_none() {
+                    self.program_turn_started_at = Some(now.wall_millis);
+                }
+            }
+            State::Working => {
+                self.program_seen_native_working = true;
+                self.program_pending_first_turn = false;
+                self.program_cancel_pending = false;
+                self.program_error_is_abort = false;
+                self.program_idle_completed = false;
+                self.program_turn_outcome = None;
+                self.program_turn_started_at = Some(now.wall_millis);
+                self.program_turn_sessions = self.program_active_children.clone();
+            }
+            State::Error if cancelled_abort_error => {
+                self.program_pending_first_turn = false;
+                self.program_cancel_pending = false;
+                self.program_error_is_abort = false;
+                self.program_idle_completed = false;
+                self.program_idle_turn = None;
+                self.program_turn_sessions.clear();
+                self.program_turn_outcome = Some(TurnOutcome::Interrupted);
+            }
+            State::Error if self.program_status_transcript_outcomes => {
+                self.program_pending_first_turn = false;
+                self.program_cancel_pending = false;
+                self.program_error_is_abort = is_abort_message;
+                self.program_idle_completed = false;
+                self.program_idle_turn = None;
+                self.program_turn_sessions.clear();
+                self.program_turn_outcome = Some(TurnOutcome::Failed);
+            }
+            State::Error => {
+                self.program_pending_first_turn = false;
+                self.program_cancel_pending = false;
+                self.program_error_is_abort = is_abort_message;
+                self.program_idle_completed = false;
+                self.program_idle_turn = None;
+                self.program_turn_sessions.clear();
+                self.program_turn_outcome = None;
+            }
+            State::Done => {
+                self.program_pending_first_turn = false;
+                self.program_cancel_pending = false;
+                self.program_error_is_abort = false;
+                self.program_idle_completed = false;
+                self.program_idle_turn = None;
+                self.program_turn_sessions.clear();
+                self.program_turn_outcome = None;
+            }
+            State::Clear => {
+                self.program_cancel_pending = false;
+                self.program_error_is_abort = false;
+                self.program_idle_completed = false;
+                self.program_idle_turn = None;
+                self.program_turn_sessions.clear();
+                self.program_turn_outcome = None;
+            }
+        }
+        let mut observation = AgentObservation {
+            activity: if report_state == State::Working {
+                Activity::Working
+            } else {
+                Activity::Idle
+            },
+            source: ObservationSource::Baseline,
+            outcome: match report_state {
+                State::Done => Some(TurnOutcome::Completed),
+                State::Error if cancelled_abort_error => Some(TurnOutcome::Interrupted),
+                State::Error => Some(TurnOutcome::Failed),
+                State::Idle if idle_completed_now || self.program_idle_completed => {
+                    Some(TurnOutcome::Completed)
+                }
+                State::Idle => self.program_turn_outcome,
+                _ => None,
+            },
+            program_status: Some(runner_core::protocol::status::ProgramStatusEvidence {
+                message: report.message.map(|message| {
+                    message.chars().filter(|c| !matches!(*c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')).collect()
+                }),
+                background_tasks: self.program_status_children,
+            }),
+            ..Default::default()
+        };
+        if report_state == State::Blocked {
+            let reason = Self::wait_reason(report.kind.as_deref());
+            let same_wait = self
+                .program_status_wait
+                .as_ref()
+                .is_some_and(|(id, wait)| *id == report.id && wait.reason == reason);
+            if !same_wait {
+                self.next_program_status_wait += 1;
+                self.program_status_wait = Some((
+                    report.id,
+                    HumanInteraction {
+                        id: format!("program-status:{}", self.next_program_status_wait),
+                        reason,
+                        owners: Vec::new(),
+                        since: now.wall_millis,
+                    },
+                ));
+            }
+            observation
+                .interactions
+                .push(self.program_status_wait.as_ref().unwrap().1.clone());
+        } else {
+            self.program_status_wait = None;
+            if let Some(overlay) = &self.program_wait_overlay {
+                observation.interactions.push(overlay.clone());
+            }
+        }
+        let completion_armed = self.completion_armed;
+        effects = self.publish_snapshot(observation, live, now);
+        if self.program_status_authority {
+            if report_state == State::Idle && !idle_completed_now {
+                self.completion_armed = false;
+            }
+        } else {
+            self.completion_armed = completion_armed;
+        }
+        effects.program_turn_started = started_turn && self.program_status_authority;
+        effects.program_done =
+            self.program_status_authority && (report_state == State::Done || idle_completed_now);
+        effects.program_idle_completed = self.program_status_authority && idle_completed_now;
+        effects.publication = effects
+            .publication
+            .map(|(state, _)| (state, StatusSource::ProgramStatus));
+        effects
     }
 
     fn apply_native_attention(
