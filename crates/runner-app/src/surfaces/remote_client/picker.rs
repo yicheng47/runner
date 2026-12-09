@@ -354,8 +354,8 @@ impl RemoteClient {
                     .px_2()
                     .py_1p5()
                     .rounded(rems(6. / 16.))
-                    .hover(|row| row.bg(theme::chrome_hover()))
-                    .focus_visible(|row| row.bg(theme::chrome_hover()))
+                    .hover(|row| row.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
+                    .focus_visible(|row| row.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
                     .cursor_pointer()
                     .on_click(
                         cx.listener(move |root, event: &gpui::ClickEvent, window, cx| {
@@ -583,8 +583,10 @@ impl RemoteClient {
                         .px_2()
                         .py_2()
                         .rounded(rems(6. / 16.))
-                        .hover(|row| row.bg(theme::chrome_hover()))
-                        .focus_visible(|row| row.bg(theme::chrome_hover()))
+                        .hover(|row| row.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
+                        .focus_visible(|row| {
+                            row.bg(theme::with_alpha(theme::surface_selected(), 0.6))
+                        })
                         .cursor_pointer()
                         .on_click(cx.listener(move |root, _, window, cx| {
                             root.open_this_computer_settings(Some(pane), window, cx);

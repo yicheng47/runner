@@ -1199,13 +1199,16 @@ impl Sidebar {
                 .target
                 .matches(runner_core::protocol::node::NodeType::Tab, &tab_id)
         });
-        let mark = HEAD_SHIFT + mark_x(head.node().pinned_position.is_some() && !renaming);
+        // Under PINNED there is no project rule to clear, so the group keeps no gutter.
+        let flush = drop_kind == DropKind::Pinned;
+        let shift = if flush { ACTIVE_HEAD_SHIFT } else { HEAD_SHIFT };
+        let mark = shift + mark_x(head.node().pinned_position.is_some() && !renaming);
         let selected = self.tab_selected(&tab_id, cx)
             || missions.iter().any(|row| {
                 matches!(row, SidebarRow::Mission { summary, .. }
                     if self.mission_selected(&summary.mission.id, cx))
             });
-        let toggle = self.link_group_toggle(&tab_id, collapsed, false, cx);
+        let toggle = self.link_group_toggle(&tab_id, collapsed, flush, cx);
         let after_marker = format!(
             "{}:{tab_id}:true",
             super::rows_render::marker_prefix(drop_kind)
@@ -1230,6 +1233,7 @@ impl Sidebar {
                     links: (!collapsed).then_some(missions.len()),
                     summary: collapsed.then(|| state.summary(&tab_id, theme::text_caption())),
                     in_group: true,
+                    flush,
                 },
                 cx,
             ),
@@ -1244,7 +1248,8 @@ impl Sidebar {
             ),
         };
         // The head's box reaches the outline's inner edge; its own padding holds the chevron.
-        let head_box = gpui::div().ml(rems(-ROW_REACH / 16.)).child(head);
+        let reach = if flush { 0. } else { ROW_REACH };
+        let head_box = gpui::div().ml(rems(-reach / 16.)).child(head);
         let head_row = gpui::div()
             .relative()
             .child(head_box)
@@ -1260,8 +1265,9 @@ impl Sidebar {
             .flex()
             .flex_col()
             .gap(rems(GROUP_GAP / 16.))
-            .ml(rems(-GUTTER / 16.))
-            .pl(rems(GUTTER / 16.))
+            .when(!flush, |group| {
+                group.ml(rems(-GUTTER / 16.)).pl(rems(GUTTER / 16.))
+            })
             .pt(gpui::px(1.))
             .when(collapsed, |group| group.pb(gpui::px(1.)))
             .when(!collapsed, |group| group.pb(rems(2. / 16.)))
@@ -1269,7 +1275,7 @@ impl Sidebar {
         group = group_fill(group, selected);
         if collapsed {
             return group
-                .child(group_outline(&tab_id, selected))
+                .child(group_outline(&tab_id, self.hairline))
                 .into_any_element();
         }
         let group_ids = missions
@@ -1297,7 +1303,14 @@ impl Sidebar {
                 DropKind::Leaf,
                 mission_parent,
                 group_ids.clone(),
-                Some((tab_id.clone(), MissionShape::projects(mark, index == last))),
+                Some((
+                    tab_id.clone(),
+                    if flush {
+                        MissionShape::flush(mark, index == last)
+                    } else {
+                        MissionShape::projects(mark, index == last)
+                    },
+                )),
                 cx,
             );
             group = group.child(linked_mission(
@@ -1306,13 +1319,13 @@ impl Sidebar {
                 index,
                 mark,
                 index == last,
-                ROW_REACH,
+                reach,
             ));
         }
         let line_after = (self.drop_marker.as_deref() == Some(after_marker.as_str()))
             .then(|| super::rows_render::drop_line(self.drop_hint.as_ref(), true));
         group
-            .child(group_outline(&tab_id, selected))
+            .child(group_outline(&tab_id, self.hairline))
             .children(line_after.into_iter().flatten())
             .into_any_element()
     }
@@ -1429,6 +1442,7 @@ pub(super) fn active_link_group(
     selected: bool,
     pinned: bool,
     line_after: Option<Vec<AnyElement>>,
+    hairline: gpui::Pixels,
 ) -> gpui::Div {
     let mark = ACTIVE_HEAD_SHIFT + mark_x(pinned);
     let last = missions.len().saturating_sub(1);
@@ -1455,7 +1469,7 @@ pub(super) fn active_link_group(
         .children(missions.into_iter().enumerate().map(|(index, mission)| {
             linked_mission(mission, tab_id, index, mark, index == last, 0.)
         }))
-        .child(group_outline(tab_id, selected))
+        .child(group_outline(tab_id, hairline))
         .children(line_after.into_iter().flatten())
 }
 
@@ -1491,10 +1505,16 @@ const HEAD_RADIUS: f32 = 5.;
 
 /// A group head's row, renaming or not: the outline is its border, so it spans the
 /// outline's inner width, holds the chevron in its own padding and follows its corners.
+/// `flush`: a pinned group, which has no project rule to clear and so lies flush
+/// with the pinned rows, as in Active (#1649).
 pub(super) fn head_shape(
     row: gpui::Stateful<gpui::Div>,
     collapsed: bool,
+    flush: bool,
 ) -> gpui::Stateful<gpui::Div> {
+    if flush {
+        return active_head_shape(row, collapsed);
+    }
     shape_row(row, true, collapsed, HEAD_PAD, HEAD_RADIUS)
 }
 
@@ -1534,8 +1554,13 @@ impl MissionShape {
 
     /// The same in Active, whose rows lie under the outline itself.
     pub(super) fn active(pinned: bool, last: bool) -> Self {
+        Self::flush(ACTIVE_HEAD_SHIFT + mark_x(pinned), last)
+    }
+
+    /// Under a chat whose mark is at `mark` in a group with no gutter.
+    pub(super) fn flush(mark: f32, last: bool) -> Self {
         Self {
-            pad: ACTIVE_HEAD_SHIFT + mark_x(pinned) + MISSION_INDENT_FROM_MARK + 10.,
+            pad: mark + MISSION_INDENT_FROM_MARK + 10.,
             radius: HEAD_RADIUS + 1.,
             last,
         }
@@ -1573,30 +1598,28 @@ fn link_color() -> gpui::Hsla {
     theme::faint()
 }
 
-/// A selected group's faint fill, under its rows and inside its outline.
+/// A group's card under its rows and inside its outline: one selection for the
+/// whole group while the chat or one of its missions is selected (#1649).
 fn group_fill<E: Styled>(group: E, selected: bool) -> E {
-    if !selected {
-        return group;
-    }
+    let group = group.rounded(rems(6. / 16.)).bg(if selected {
+        theme::chrome_selected()
+    } else {
+        theme::chrome_group()
+    });
+    #[cfg(test)]
+    let group = crate::theme_snapshot::note_fill("LINK_GROUP_FILL_STYLE", group);
     group
-        .rounded(rems(6. / 16.))
-        .bg(theme::with_alpha(gpui::white(), 0.02))
 }
 
-/// The outline around a group, over its rows so it never moves them. While the
-/// chat or one of its missions is selected it takes the selected rows' border.
-fn group_outline(tab: &str, selected: bool) -> impl IntoElement {
+/// The hairline around a group, over its rows so it never moves them.
+fn group_outline(tab: &str, hairline: gpui::Pixels) -> impl IntoElement {
     let tab = tab.to_owned();
     let outline = gpui::div()
         .absolute()
         .inset_0()
         .rounded(rems(6. / 16.))
-        .border_1()
-        .border_color(if selected {
-            theme::chrome_selected_border()
-        } else {
-            theme::border()
-        });
+        .border(hairline)
+        .border_color(theme::chrome_selected_border());
     #[cfg(test)]
     let outline = crate::theme_snapshot::record_border("LINK_GROUP_OUTLINE_STYLE", outline);
     outline.debug_selector(move || format!("LINK_GROUP_OUTLINE {tab}"))

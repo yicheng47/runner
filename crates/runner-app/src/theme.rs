@@ -331,7 +331,7 @@ pub const CARBON: ThemeColors = ThemeColors {
     line: 0x2b2d36,
     line_strong: 0x393c47,
     sidebar: 0x15161a,
-    sidebar_selected: 0x222329,
+    sidebar_selected: 0x24262d,
     sidebar_selected_border: 0x30323a,
     surface_selected: 0x363842,
     fg: 0xdcdce0,
@@ -353,7 +353,7 @@ pub const RUNNER_MIDNIGHT: ThemeColors = ThemeColors {
     line: 0x262934,
     line_strong: 0x333846,
     sidebar: 0x111318,
-    sidebar_selected: 0x1d2028,
+    sidebar_selected: 0x20232d,
     sidebar_selected_border: 0x2a2e39,
     surface_selected: 0x313644,
     fg: 0xe2e3e8,
@@ -375,7 +375,7 @@ pub const CATPPUCCIN_MOCHA: ThemeColors = ThemeColors {
     line: 0x45475a,
     line_strong: 0x585b70,
     sidebar: 0x181825,
-    sidebar_selected: 0x262637,
+    sidebar_selected: 0x313244,
     sidebar_selected_border: 0x36364c,
     surface_selected: 0x585b70,
     fg: 0xcdd6f4,
@@ -441,7 +441,7 @@ pub const ROSE_PINE_MOON: ThemeColors = ThemeColors {
     line: 0x393552,
     line_strong: 0x56526e,
     sidebar: 0x1b192b,
-    sidebar_selected: 0x28253d,
+    sidebar_selected: 0x2a273f,
     sidebar_selected_border: 0x393552,
     surface_selected: 0x44415a,
     fg: 0xe0def4,
@@ -463,7 +463,7 @@ pub const TOKYO_NIGHT: ThemeColors = ThemeColors {
     line: 0x292e42,
     line_strong: 0x3b4261,
     sidebar: 0x13151f,
-    sidebar_selected: 0x212435,
+    sidebar_selected: 0x24283b,
     sidebar_selected_border: 0x323750,
     surface_selected: 0x3b4261,
     fg: 0xc0caf5,
@@ -485,7 +485,7 @@ pub const GRUVBOX_DARK: ThemeColors = ThemeColors {
     line: 0x3c3836,
     line_strong: 0x504945,
     sidebar: 0x1d2021,
-    sidebar_selected: 0x2e2b2a,
+    sidebar_selected: 0x32302f,
     sidebar_selected_border: 0x433e3c,
     surface_selected: 0x504945,
     fg: 0xebdbb2,
@@ -507,7 +507,7 @@ pub const SOLARIZED_DARK: ThemeColors = ThemeColors {
     line: 0x0e4552,
     line_strong: 0x165361,
     sidebar: 0x002029,
-    sidebar_selected: 0x05303b,
+    sidebar_selected: 0x073642,
     sidebar_selected_border: 0x124856,
     surface_selected: 0x165363,
     fg: 0x93a1a1,
@@ -881,31 +881,26 @@ pub fn chrome_border() -> Hsla {
     }
 }
 
+/// Opaque under Glass too, so a selection reads the same over any wallpaper (#1649).
 pub fn chrome_selected() -> Hsla {
-    if is_glass() {
-        with_alpha(
-            if active_variant().is_light() {
-                text()
-            } else {
-                gpui::white()
-            },
-            if active_variant().is_light() {
-                0.047
-            } else {
-                0.071
-            },
-        )
-    } else {
-        sidebar_selected()
-    }
+    sidebar_selected()
 }
 
+/// The resting island rim, drawn as a hairline around sidebar selections.
 pub fn chrome_selected_border() -> Hsla {
-    if is_glass() {
-        chrome_border()
-    } else {
-        sidebar_selected_border()
-    }
+    with_alpha(
+        if active_variant().is_light() {
+            text()
+        } else {
+            gpui::white()
+        },
+        0.10,
+    )
+}
+
+/// An idle linked group's card, halfway between the sidebar and a selection.
+pub fn chrome_group() -> Hsla {
+    surface_tint(sidebar(), sidebar_selected(), 0.5)
 }
 
 pub fn chrome_hover() -> Hsla {
@@ -1277,6 +1272,64 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_selection_is_an_opaque_chip_over_a_halfway_group_card() {
+        let _guard = crate::theme_snapshot::ThemeGuard::new();
+        let luminance = |color: Hsla| {
+            let color: gpui::Rgba = color.into();
+            let channel = |c: f32| {
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
+        };
+        for glass in [false, true] {
+            set_glass(glass);
+            for variant in ThemeVariant::ALL {
+                set_active_variant(variant);
+                assert_eq!(chrome_selected(), sidebar_selected(), "{variant:?}");
+                assert_eq!(chrome_group().a, 1., "{variant:?}");
+                assert_eq!(chrome_selected_border().a, 0.10, "{variant:?}");
+                let (sidebar, group, selected) = (
+                    luminance(sidebar()),
+                    luminance(chrome_group()),
+                    luminance(chrome_selected()),
+                );
+                assert!(
+                    sidebar.min(selected) < group && group < sidebar.max(selected),
+                    "{variant:?}: the idle group card sits between the sidebar and a selection"
+                );
+            }
+        }
+        for dark in DarkTheme::ALL {
+            let colors = colors_for(dark.variant());
+            assert_eq!(colors.sidebar_selected, colors.panel, "{dark:?}");
+        }
+    }
+
+    #[test]
+    fn panel_menu_selection_and_highlight_lift_off_the_panel() {
+        let _guard = crate::theme_snapshot::ThemeGuard::new();
+        let luminance = |color: Hsla| {
+            let color: gpui::Rgba = color.into();
+            0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b
+        };
+        for variant in ThemeVariant::ALL {
+            set_active_variant(variant);
+            let panel = panel();
+            let selected = surface_tint(panel, surface_selected(), 1.);
+            let highlight = surface_tint(panel, surface_selected(), 0.6);
+            let lift = |color: Hsla| (luminance(color) - luminance(panel)).abs();
+            assert!(
+                lift(highlight) > 0. && lift(selected) > lift(highlight),
+                "{variant:?}: a panel menu's highlight and selection must lift off the panel"
+            );
+        }
+    }
+
+    #[test]
     fn every_theme_elevates_workspace_over_a_darker_sidebar() {
         fn luminance(hex: u32) -> f64 {
             let channel = |shift: u32| {
@@ -1482,7 +1535,7 @@ mod tests {
     #[test]
     fn shipped_roles_match_react_tokens() {
         assert_eq!(CARBON.accent, 0x00ff9c);
-        assert_eq!(CATPPUCCIN_MOCHA.sidebar_selected, 0x262637);
+        assert_eq!(CATPPUCCIN_MOCHA.sidebar_selected, 0x313244);
         assert_eq!(RUNNER_LIGHT.panel, 0xf8f8fa);
         assert_eq!(CATPPUCCIN_LATTE.sidebar_selected_border, 0xc8ccda);
     }

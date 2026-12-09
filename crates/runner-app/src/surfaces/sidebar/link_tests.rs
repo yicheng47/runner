@@ -2613,7 +2613,7 @@ fn remote_link_unlink_and_drag_wait_for_overview_push_and_surface_errors_without
 }
 
 #[test]
-fn a_group_takes_the_selected_border_while_one_of_its_rows_is_selected_without_moving() {
+fn a_group_is_one_card_that_takes_the_selection_without_moving() {
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     let temp = tempfile::tempdir().unwrap();
     let mut cx = TestAppContext::single();
@@ -2631,7 +2631,12 @@ fn a_group_takes_the_selected_border_while_one_of_its_rows_is_selected_without_m
     let outline = f.visual.debug_bounds(selector).unwrap();
     assert_eq!(
         crate::theme_snapshot::recorded_border("LINK_GROUP_OUTLINE_STYLE"),
-        Some(theme::border())
+        Some(theme::chrome_selected_border())
+    );
+    assert_eq!(
+        crate::theme_snapshot::recorded_fill("LINK_GROUP_FILL_STYLE"),
+        Some(gpui::Fill::from(theme::chrome_group())),
+        "an idle group is a card of its own"
     );
 
     window
@@ -2641,9 +2646,14 @@ fn a_group_takes_the_selected_border_while_one_of_its_rows_is_selected_without_m
         .unwrap();
     f.visual.run_until_parked();
     assert_eq!(
+        crate::theme_snapshot::recorded_fill("LINK_GROUP_FILL_STYLE"),
+        Some(gpui::Fill::from(theme::chrome_selected())),
+        "a selected linked mission selects its whole group"
+    );
+    assert_eq!(
         crate::theme_snapshot::recorded_border("LINK_GROUP_OUTLINE_STYLE"),
         Some(theme::chrome_selected_border()),
-        "a selected linked mission selects its group's outline"
+        "the outline stays the same hairline"
     );
     assert_eq!(
         f.visual.debug_bounds(selector),
@@ -2653,7 +2663,7 @@ fn a_group_takes_the_selected_border_while_one_of_its_rows_is_selected_without_m
     assert_eq!(
         crate::theme_snapshot::recorded_border("LINKED_MISSION_ROW_STYLE"),
         Some(gpui::transparent_black()),
-        "its row shows the fill and no border of its own"
+        "its row shows no border of its own"
     );
 
     crate::theme_snapshot::clear_border("LINKED_MISSION_ROW_STYLE");
@@ -2974,6 +2984,51 @@ fn a_groups_line_starts_at_the_chats_mark_and_its_rows_align_with_flat_rows() {
         );
     }
     crate::theme_snapshot::assert_fill_color(&mut f.visual, "LINK_STUB_FILL", Some(theme::faint()));
+}
+
+#[test]
+fn a_pinned_link_group_in_projects_lines_up_with_the_pinned_rows() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let mut f = ActiveDragFixture::new(&mut cx, temp.path());
+    f.select_view(crate::app_settings::PresetKind::Projects);
+    f.set_pinned_section(crate::app_settings::PresetKind::Projects, true);
+    f.link("m-b1", "chat-b");
+    let (tab_a, tab_b) = (f.tab_a.clone(), f.tab_b.clone());
+    f.pin_node(&tab_a, true);
+    f.pin_node(&tab_b, true);
+    f.refresh_ui();
+
+    let row = f.bounds(&format!("SIDEBAR_ROW sidebar-tab-{tab_a}"));
+    let rim = f.bounds(&format!("SIDEBAR_ROW_RIM sidebar-tab-{tab_a}"));
+    let outline = f.bounds(&format!("LINK_GROUP_OUTLINE {tab_b}"));
+    assert_eq!(rim, row, "a row's rim covers its whole box");
+    assert_eq!(
+        (outline.left(), outline.right()),
+        (row.left(), row.right()),
+        "the pinned group spans the pinned rows' width (#1649)"
+    );
+
+    let near = |a: gpui::Pixels, b: gpui::Pixels| (a - b).abs() <= px(1.);
+    let toggle = f.bounds(&format!("LINK_GROUP_TOGGLE {tab_b}"));
+    let mark = f.bounds(&format!("SIDEBAR_MARK sidebar-tab-{tab_b}"));
+    let stub = f.bounds(&format!("LINK_STUB {tab_b}"));
+    let flag = f.bounds("SIDEBAR_MARK sidebar-mission-m-b1");
+    let mission = f.bounds("SIDEBAR_ROW sidebar-mission-m-b1");
+    assert!(
+        near(toggle.left() - (outline.left() + px(1.)), px(9.)),
+        "the chevron sits 9 px inside the outline: {toggle:?} {outline:?}"
+    );
+    assert!(near(stub.center().x, mark.center().x), "{stub:?} {mark:?}");
+    assert!(
+        near(flag.left(), mark.left() + px(20.)),
+        "{flag:?} {mark:?}"
+    );
+    assert!(
+        near(mission.left(), outline.left()) && near(mission.right(), outline.right()),
+        "the mission row spans the group: {mission:?} {outline:?}"
+    );
 }
 
 #[test]

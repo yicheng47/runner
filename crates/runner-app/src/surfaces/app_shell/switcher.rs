@@ -256,11 +256,24 @@ impl NativeRoot {
                 .gap(rems(8. / 16.))
                 .rounded_sm()
                 .cursor_pointer()
-                .when(is_highlighted, |row| row.bg(theme::chrome_hover()))
-                .when(selected && !is_highlighted, |row| {
-                    row.bg(theme::chrome_selected())
+                .when(is_highlighted, |row| {
+                    row.bg(theme::with_alpha(theme::surface_selected(), 0.6))
                 })
-                .hover(|row| row.bg(theme::chrome_hover()))
+                .when(selected && !is_highlighted, |row| {
+                    row.bg(theme::surface_selected())
+                })
+                .hover(|row| row.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
+                .map(|row| {
+                    #[cfg(test)]
+                    let row = if is_highlighted {
+                        crate::theme_snapshot::note_fill("SIDEBAR_SWITCHER_HIGHLIGHT_STYLE", row)
+                    } else if selected {
+                        crate::theme_snapshot::note_fill("SIDEBAR_SWITCHER_SELECTED_STYLE", row)
+                    } else {
+                        row
+                    };
+                    row
+                })
                 .text_size(theme::text_ui())
                 .font_weight(if selected {
                     FontWeight::SEMIBOLD

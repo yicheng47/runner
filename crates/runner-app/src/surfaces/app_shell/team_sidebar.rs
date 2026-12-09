@@ -1209,7 +1209,7 @@ impl NativeRoot {
                 .py(rems(6. / 16.))
                 .rounded_sm()
                 .cursor_pointer()
-                .hover(|r| r.bg(theme::chrome_hover()))
+                .hover(|r| r.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
                 .flex()
                 .items_center()
                 .gap(rems(8. / 16.))
