@@ -165,51 +165,25 @@ impl NativeRoot {
                 let a = self.render_card_pane_node(&split.a, layout, transition, allow_resize, cx);
                 let b = self.render_card_pane_node(&split.b, layout, transition, allow_resize, cx);
                 let split_bloom = transition.and_then(|active| match &active.kind {
-                    PaneTransitionKind::Split { split_id, .. } if split_id == &split.id => Some((
+                    PaneTransitionKind::Split {
+                        split_id,
+                        target_sizes,
+                        ..
+                    } if split_id == &split.id => Some((
+                        split_animated_shares(*target_sizes, active.progress),
+                        split_animated_gutter(active.progress),
                         split_bloom_scale(active.progress),
-                        split_bloom_opacity(active.progress),
+                        split_bloom_opacity(active.raw_progress),
+                        active.progress,
                     )),
                     _ => None,
                 });
-                let first = split.sizes[0] / 100.;
-                let second = split.sizes[1] / 100.;
                 let split_id = split.id.clone();
                 let orientation = split.orientation;
+                let zoom = self.settings(cx).app_zoom;
                 let drag = SplitResizeDrag {
                     split_id: split.id.clone(),
                     orientation,
-                };
-                let a_wrap = div()
-                    .min_w(px(0.))
-                    .min_h(px(0.))
-                    .when(orientation == SplitOrientation::Row, |pane| {
-                        pane.flex_basis(px(0.)).flex_grow(first).h_full()
-                    })
-                    .when(orientation == SplitOrientation::Column, |pane| {
-                        pane.flex_basis(px(0.)).flex_grow(first).w_full()
-                    })
-                    .child(a);
-                let b_wrap = div()
-                    .min_w(px(0.))
-                    .min_h(px(0.))
-                    .when(orientation == SplitOrientation::Row, |pane| {
-                        pane.flex_basis(px(0.)).flex_grow(second).h_full()
-                    })
-                    .when(orientation == SplitOrientation::Column, |pane| {
-                        pane.flex_basis(px(0.)).flex_grow(second).w_full()
-                    });
-                let b_wrap = match split_bloom {
-                    Some((scale, opacity)) => b_wrap.flex().items_center().justify_center().child(
-                        div()
-                            .flex_none()
-                            .w(gpui::relative(scale))
-                            .h(gpui::relative(scale))
-                            .min_w(px(0.))
-                            .min_h(px(0.))
-                            .opacity(opacity)
-                            .child(b),
-                    ),
-                    None => b_wrap.child(b),
                 };
                 let gutter = resize_strip(
                     "pane-gutter",
@@ -219,7 +193,7 @@ impl NativeRoot {
                     },
                     self.front_page_resizing_split() == Some(split.id.as_str()),
                     runner_app::ui::work_card::ISLAND_GAP,
-                    self.settings(cx).app_zoom,
+                    zoom,
                     None,
                     false,
                 )
@@ -233,16 +207,146 @@ impl NativeRoot {
                     !self.front_page_client(cx).supports(&["layout"]),
                     |gutter| gutter.cursor(CursorStyle::Arrow),
                 );
-                div()
+                let content = match split_bloom {
+                    Some((anim_sizes, anim_gutter, scale, opacity, progress)) => {
+                        let anim_first = anim_sizes[0] / 100.;
+                        let anim_second = anim_sizes[1] / 100.;
+                        let anim_gutter_px = anim_gutter * zoom;
+                        let a_wrap = div()
+                            .min_w(px(0.))
+                            .min_h(px(0.))
+                            .when(orientation == SplitOrientation::Row, |pane| {
+                                pane.flex_basis(px(0.)).flex_grow(anim_first).h_full()
+                            })
+                            .when(orientation == SplitOrientation::Column, |pane| {
+                                pane.flex_basis(px(0.)).flex_grow(anim_first).w_full()
+                            })
+                            .child(a);
+                        let b_spacer = div()
+                            .min_w(px(0.))
+                            .min_h(px(0.))
+                            .when(orientation == SplitOrientation::Row, |pane| {
+                                pane.flex_basis(px(0.)).flex_grow(anim_second).h_full()
+                            })
+                            .when(orientation == SplitOrientation::Column, |pane| {
+                                pane.flex_basis(px(0.)).flex_grow(anim_second).w_full()
+                            });
+                        let base_gutter = match orientation {
+                            SplitOrientation::Row => {
+                                div().w(px(anim_gutter_px)).h_full().flex_none()
+                            }
+                            SplitOrientation::Column => {
+                                div().h(px(anim_gutter_px)).w_full().flex_none()
+                            }
+                        };
+                        let base_layer = div()
+                            .size_full()
+                            .flex()
+                            .when(orientation == SplitOrientation::Column, |container| {
+                                container.flex_col()
+                            })
+                            .child(a_wrap)
+                            .child(base_gutter)
+                            .child(b_spacer);
+
+                        let first = split.sizes[0] / 100.;
+                        let second = split.sizes[1] / 100.;
+                        let a_spacer = div()
+                            .min_w(px(0.))
+                            .min_h(px(0.))
+                            .when(orientation == SplitOrientation::Row, |pane| {
+                                pane.flex_basis(px(0.)).flex_grow(first).h_full()
+                            })
+                            .when(orientation == SplitOrientation::Column, |pane| {
+                                pane.flex_basis(px(0.)).flex_grow(first).w_full()
+                            });
+                        let shadow_alpha = ((1. - progress) * 0.55).clamp(0., 0.55);
+                        let b_slot = div()
+                            .min_w(px(0.))
+                            .min_h(px(0.))
+                            .when(orientation == SplitOrientation::Row, |pane| {
+                                pane.flex_basis(px(0.)).flex_grow(second).h_full()
+                            })
+                            .when(orientation == SplitOrientation::Column, |pane| {
+                                pane.flex_basis(px(0.)).flex_grow(second).w_full()
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(gpui::relative(scale))
+                                    .h(gpui::relative(scale))
+                                    .min_w(px(0.))
+                                    .min_h(px(0.))
+                                    .rounded(rems(12. / 16.))
+                                    .opacity(opacity)
+                                    .when(shadow_alpha > 0.01, |card| {
+                                        card.shadow(vec![gpui::BoxShadow {
+                                            color: gpui::hsla(0., 0., 0., shadow_alpha),
+                                            offset: gpui::point(px(0.), px(8. * zoom)),
+                                            blur_radius: px(24. * zoom),
+                                            spread_radius: px(0.),
+                                            inset: false,
+                                        }])
+                                    })
+                                    .child(b),
+                            );
+                        let bloom_layer = div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .when(orientation == SplitOrientation::Column, |container| {
+                                container.flex_col()
+                            })
+                            .child(a_spacer)
+                            .child(gutter)
+                            .child(b_slot);
+                        div()
+                            .relative()
+                            .size_full()
+                            .min_w(px(0.))
+                            .min_h(px(0.))
+                            .child(base_layer)
+                            .child(bloom_layer)
+                    }
+                    None => {
+                        let first = split.sizes[0] / 100.;
+                        let second = split.sizes[1] / 100.;
+                        let a_wrap = div()
+                            .min_w(px(0.))
+                            .min_h(px(0.))
+                            .when(orientation == SplitOrientation::Row, |pane| {
+                                pane.flex_basis(px(0.)).flex_grow(first).h_full()
+                            })
+                            .when(orientation == SplitOrientation::Column, |pane| {
+                                pane.flex_basis(px(0.)).flex_grow(first).w_full()
+                            })
+                            .child(a);
+                        let b_wrap = div()
+                            .min_w(px(0.))
+                            .min_h(px(0.))
+                            .when(orientation == SplitOrientation::Row, |pane| {
+                                pane.flex_basis(px(0.)).flex_grow(second).h_full()
+                            })
+                            .when(orientation == SplitOrientation::Column, |pane| {
+                                pane.flex_basis(px(0.)).flex_grow(second).w_full()
+                            })
+                            .child(b);
+                        div()
+                            .size_full()
+                            .flex()
+                            .when(orientation == SplitOrientation::Column, |container| {
+                                container.flex_col()
+                            })
+                            .child(a_wrap)
+                            .child(gutter)
+                            .child(b_wrap)
+                    }
+                };
+                content
                     .id(SharedString::from(format!("split-{}", split.id)))
-                    .size_full()
-                    .flex()
-                    .when(orientation == SplitOrientation::Column, |container| {
-                        container.flex_col()
-                    })
-                    .child(a_wrap)
-                    .child(gutter)
-                    .child(b_wrap)
                     .on_drag_move::<SplitResizeDrag>(cx.listener(
                         move |this, event: &DragMoveEvent<SplitResizeDrag>, _, cx| {
                             let drag = event.drag(cx);
@@ -268,6 +372,7 @@ impl NativeRoot {
                     initial_closing_size,
                     ghost,
                 },
+            ..
         }) = transition
         else {
             return inner;
@@ -331,6 +436,7 @@ impl NativeRoot {
         let fixed_gutter_px = runner_app::ui::work_card::ISLAND_GAP * zoom;
         let ghost_scale = close_ghost_scale(*progress);
         let ghost_opacity = close_ghost_opacity(*progress);
+        let shadow_alpha = ((1. - *progress) * 0.40).clamp(0., 0.40);
         let fixed_surviving_spacer = div()
             .min_w(px(0.))
             .min_h(px(0.))
@@ -371,7 +477,17 @@ impl NativeRoot {
                     .h(gpui::relative(ghost_scale))
                     .min_w(px(0.))
                     .min_h(px(0.))
+                    .rounded(rems(12. / 16.))
                     .opacity(ghost_opacity)
+                    .when(shadow_alpha > 0.01, |card| {
+                        card.shadow(vec![gpui::BoxShadow {
+                            color: gpui::hsla(0., 0., 0., shadow_alpha),
+                            offset: gpui::point(px(0.), px(8. * zoom)),
+                            blur_radius: px(24. * zoom),
+                            spread_radius: px(0.),
+                            inset: false,
+                        }])
+                    })
                     .child(self.render_closing_pane_ghost(ghost)),
             );
         let ghost_layer = div()

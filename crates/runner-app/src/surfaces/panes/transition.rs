@@ -7,28 +7,29 @@ use runner_core::pane_layout::{PaneLayout, PaneNode, SplitOrientation};
 use super::{restored_pane_size, PaneKey};
 use crate::chat_icon::ChatIcon;
 
-pub(crate) const PANE_SPLIT_TRANSITION_MS: u64 = 200;
-pub(crate) const SPLIT_BLOOM_START_SCALE: f32 = 0.84;
-pub(crate) const CLOSE_BLOOM_END_SCALE: f32 = 0.86;
+pub(crate) const PANE_SPLIT_TRANSITION_MS: u64 = 250;
+pub(crate) const SPLIT_BLOOM_START_SCALE: f32 = 0.62;
+pub(crate) const CLOSE_BLOOM_END_SCALE: f32 = 0.65;
+pub(crate) const SPLIT_OPACITY_RAMP_FRACTION: f32 = 0.44;
 
-/// Cubic ease-out (`1 - (1 - t)^3`) for pane split/close bloom transitions.
-pub(crate) fn ease_out_cubic(t: f32) -> f32 {
+/// Quartic ease-out (`1 - (1 - t)^4`) for layered pane split/close transitions.
+pub(crate) fn ease_out_quart(t: f32) -> f32 {
     let t = t.clamp(0., 1.);
-    1. - (1. - t).powi(3)
+    1. - (1. - t).powi(4)
 }
 
-/// Symmetrical 2-axis scale (`0.84 → 1.00`) for an incoming split pane card.
+/// Symmetrical 2-axis scale (`0.62 → 1.00`) for an incoming split pane card.
 pub(crate) fn split_bloom_scale(progress: f32) -> f32 {
     let p = progress.clamp(0., 1.);
     SPLIT_BLOOM_START_SCALE + (1. - SPLIT_BLOOM_START_SCALE) * p
 }
 
-/// Opacity (`0.00 → 1.00`) for an incoming split pane card.
-pub(crate) fn split_bloom_opacity(progress: f32) -> f32 {
-    progress.clamp(0., 1.)
+/// Fast opacity ramp (`0.00 → 1.00` over the first ~110 ms) for an incoming split pane card.
+pub(crate) fn split_bloom_opacity(raw_progress: f32) -> f32 {
+    (raw_progress / SPLIT_OPACITY_RAMP_FRACTION).clamp(0., 1.)
 }
 
-/// Symmetrical 2-axis scale (`1.00 → 0.86`) for a closing pane ghost card.
+/// Symmetrical 2-axis scale (`1.00 → 0.65`) for a closing pane ghost card.
 pub(crate) fn close_ghost_scale(progress: f32) -> f32 {
     let p = progress.clamp(0., 1.);
     1. - (1. - CLOSE_BLOOM_END_SCALE) * p
@@ -433,6 +434,20 @@ fn normalized_share(raw: f32, total: f32) -> f32 {
     }
 }
 
+/// Returns `[existing_share, incoming_share]` summing to `100.`, parting from
+/// `[100., 0.]` to the normalized `target_sizes`.
+pub(crate) fn split_animated_shares(target_sizes: [f32; 2], progress: f32) -> [f32; 2] {
+    let p = progress.clamp(0., 1.);
+    let target_b = normalized_share(target_sizes[1], target_sizes[0] + target_sizes[1]);
+    let second = target_b * p;
+    [100. - second, second]
+}
+
+/// Unzoomed gutter width/height in logical pixels for `resize_strip` during split.
+pub(crate) fn split_animated_gutter(progress: f32) -> f32 {
+    runner_app::ui::work_card::ISLAND_GAP * progress.clamp(0., 1.)
+}
+
 pub(crate) fn close_initial_share(sizes: [f32; 2], side: SplitChildSide) -> f32 {
     let raw = match side {
         SplitChildSide::First => sizes[0],
@@ -502,6 +517,7 @@ pub(crate) struct PaneTransition {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ActivePaneTransition {
+    pub(crate) raw_progress: f32,
     pub(crate) progress: f32,
     pub(crate) kind: PaneTransitionKind,
 }
@@ -551,7 +567,8 @@ impl PaneTransition {
         }
         let delta = (elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0., 1.);
         Some(ActivePaneTransition {
-            progress: ease_out_cubic(delta),
+            raw_progress: delta,
+            progress: ease_out_quart(delta),
             kind: self.kind.clone(),
         })
     }
@@ -615,23 +632,32 @@ mod tests {
     }
 
     #[test]
-    fn ease_out_cubic_and_bloom_scales_cover_endpoints_and_midpoint() {
-        assert_eq!(ease_out_cubic(-0.5), 0.);
-        assert_eq!(ease_out_cubic(0.), 0.);
-        assert!((ease_out_cubic(0.5) - 0.875).abs() < 1e-6);
-        assert_eq!(ease_out_cubic(1.), 1.);
-        assert_eq!(ease_out_cubic(1.5), 1.);
+    fn ease_out_quart_and_layered_bloom_helpers_cover_endpoints_and_midpoint() {
+        assert_eq!(ease_out_quart(-0.5), 0.);
+        assert_eq!(ease_out_quart(0.), 0.);
+        assert!((ease_out_quart(0.5) - 0.9375).abs() < 1e-6);
+        assert_eq!(ease_out_quart(1.), 1.);
+        assert_eq!(ease_out_quart(1.5), 1.);
 
-        assert!((split_bloom_scale(0.) - 0.84).abs() < 1e-6);
-        assert!((split_bloom_scale(0.5) - 0.92).abs() < 1e-6);
+        assert_eq!(split_animated_shares([50., 50.], 0.), [100., 0.]);
+        assert_eq!(split_animated_shares([50., 50.], 0.5), [75., 25.]);
+        assert_eq!(split_animated_shares([50., 50.], 1.), [50., 50.]);
+        assert_eq!(split_animated_gutter(0.), 0.);
+        assert_eq!(split_animated_gutter(0.5), ISLAND_GAP * 0.5);
+        assert_eq!(split_animated_gutter(1.), ISLAND_GAP);
+
+        assert!((split_bloom_scale(0.) - 0.62).abs() < 1e-6);
+        assert!((split_bloom_scale(0.5) - 0.81).abs() < 1e-6);
         assert!((split_bloom_scale(1.) - 1.0).abs() < 1e-6);
+
         assert_eq!(split_bloom_opacity(0.), 0.);
-        assert_eq!(split_bloom_opacity(0.5), 0.5);
+        assert!((split_bloom_opacity(0.22) - 0.5).abs() < 1e-6);
+        assert_eq!(split_bloom_opacity(0.44), 1.);
         assert_eq!(split_bloom_opacity(1.), 1.);
 
         assert!((close_ghost_scale(0.) - 1.0).abs() < 1e-6);
-        assert!((close_ghost_scale(0.5) - 0.93).abs() < 1e-6);
-        assert!((close_ghost_scale(1.) - 0.86).abs() < 1e-6);
+        assert!((close_ghost_scale(0.5) - 0.825).abs() < 1e-6);
+        assert!((close_ghost_scale(1.) - 0.65).abs() < 1e-6);
         assert_eq!(close_ghost_opacity(0.), 1.);
         assert_eq!(close_ghost_opacity(0.5), 0.5);
         assert_eq!(close_ghost_opacity(1.), 0.);
@@ -755,12 +781,18 @@ mod tests {
         };
 
         let at_0 = transition.evaluate(&layout, t0, false).unwrap();
+        assert_eq!(at_0.raw_progress, 0.);
         assert_eq!(at_0.progress, 0.);
 
         let at_mid = transition
-            .evaluate(&layout, t0 + Duration::from_millis(100), false)
+            .evaluate(
+                &layout,
+                t0 + Duration::from_millis(PANE_SPLIT_TRANSITION_MS / 2),
+                false,
+            )
             .unwrap();
-        assert!((at_mid.progress - 0.875).abs() < 1e-4);
+        assert!((at_mid.raw_progress - 0.5).abs() < 1e-4);
+        assert!((at_mid.progress - 0.9375).abs() < 1e-4);
 
         // Settles at PANE_SPLIT_TRANSITION_MS.
         assert!(transition
