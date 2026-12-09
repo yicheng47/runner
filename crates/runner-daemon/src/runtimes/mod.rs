@@ -116,23 +116,25 @@ impl PromptChannels {
         mission_goal: Option<&str>,
         resuming: bool,
     ) -> (Option<String>, Option<String>) {
-        let body = Some(crate::router::prompt::compose_member_first_turn(
-            system_prompt,
-            crew_addendum,
-            mission_goal,
-        ));
-        if self.system_prompt && resuming {
-            (body, None)
+        if self.system_prompt {
+            let instructions = crate::router::prompt::compose_member_native_instructions(
+                system_prompt,
+                crew_addendum,
+            );
+            let turn = (!resuming)
+                .then(|| crate::router::prompt::compose_member_native_first_turn(mission_goal));
+            (Some(instructions), turn)
+        } else if resuming {
+            (None, None)
         } else {
-            self.split(SessionPromptKind::Member, body)
-        }
-    }
-    pub fn system_prompt_args(&self, prompt: Option<&str>) -> Vec<String> {
-        match prompt {
-            Some(prompt) if self.system_prompt && !prompt.trim().is_empty() => {
-                helpers::strings(&["--append-system-prompt", prompt])
-            }
-            _ => Vec::new(),
+            (
+                None,
+                Some(crate::router::prompt::compose_member_first_turn(
+                    system_prompt,
+                    crew_addendum,
+                    mission_goal,
+                )),
+            )
         }
     }
 }
@@ -608,6 +610,9 @@ pub trait RuntimeAdapter: Send + Sync {
     }
     fn prompt_channels(&self) -> PromptChannels {
         PromptChannels::default()
+    }
+    fn system_prompt_args(&self, _prompt: Option<&str>) -> Vec<String> {
+        Vec::new()
     }
     fn launch_args(&self, ctx: &LaunchContext<'_>) -> Vec<String> {
         self.first_turn_argv(if ctx.resuming { None } else { ctx.first_turn })

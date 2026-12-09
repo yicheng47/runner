@@ -258,6 +258,7 @@ fn direct_input_gate_timeout_is_bounded_and_does_not_pin_the_queue() {
         rollout_capture: None,
         forwarder: None,
         input: Default::default(),
+        system_prompt_path: None,
         stop: Arc::new(AtomicBool::new(false)),
     });
     gate.state.lock().unwrap().in_flight = true;

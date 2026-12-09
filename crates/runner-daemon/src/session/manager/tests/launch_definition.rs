@@ -233,7 +233,12 @@ fn failed_runtime_changing_restart_keeps_definition_and_conversation_key_consist
     edited.system_prompt = Some("EDITED_PERSONA".into());
     update_role_row(&conn, &edited);
     drop(conn);
-    let expected = crate::session::launch_definition::from_effective(&edited);
+    let mut expected = crate::session::launch_definition::from_effective(&edited);
+    expected.prompt_delivery = crate::model::PromptDelivery::NativeFile;
+    expected.native_member_instructions = Some(router::prompt::compose_member_native_instructions(
+        Some("EDITED_PERSONA"),
+        Some("TEAM_RULES"),
+    ));
     let fake = fake_runtime();
     *fake.spawn_failure_handle.lock().unwrap() = Some("slot".into());
     let mgr = mgr_with_fake(None, fake.clone());

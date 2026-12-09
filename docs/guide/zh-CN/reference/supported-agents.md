@@ -12,7 +12,7 @@ Runner 将智能体分为两级支持。**一级支持**的智能体是 Claude C
 
 ### 启动选项
 
-每个智能体页面都有 **启动（Launch）** 卡片和只读 **命令（Command）** 预览，并包含聊天和任务共用的 **自定义参数（Custom flags）** 字段。切换 **聊天（Chat）** 或 **任务（Mission）** 可查看 Runner 组装的命令，模型、思考力度和首条消息以占位符显示。**复制（Copy）** 复制显示的命令，短暂显示对勾与 **已复制（Copied）** 后恢复为 **复制**，在命令预览不可用时保持禁用。Claude Code 仅在启动时设置了 `CLAUDE_CONFIG_DIR` 的情况下显示该变量；原生账号启动时不额外添加该变量。
+每个智能体页面都有 **启动（Launch）** 卡片和只读 **命令（Command）** 预览，并包含聊天和任务共用的 **自定义参数（Custom flags）** 字段。切换 **聊天（Chat）** 或 **任务（Mission）** 可查看 Runner 组装的命令，模型、思考力度、角色指令文件（在 Claude Code、pi 和 OpenCode v2 上）以及首条消息或任务目标均以占位符显示。**复制（Copy）** 复制显示的命令，短暂显示对勾与 **已复制（Copied）** 后恢复为 **复制**，在命令预览不可用时保持禁用。Claude Code 仅在启动时设置了 `CLAUDE_CONFIG_DIR` 的情况下显示该变量（原生账号启动时不额外添加该变量），OpenCode v2 会显示一条包含 `<role instruction file>` 的脱敏 `OPENCODE_CONFIG_CONTENT` 预览行，且不会向磁盘写入真实文件。
 
 | 选项 | 智能体 | 默认值 | 适用范围 |
 | --- | --- | --- | --- |
@@ -33,7 +33,7 @@ Copilot CLI 的 **聊天中的状态钩子（Status hooks in chats）** 开关�
 
 **自定义参数** 会添加到该智能体从下次启动开始的每一次会话中，包括普通聊天、角色聊天、任务、恢复和分叉。Runner 自身的辅助命令（如版本和帮助探测、模型发现、用量读取和无头分叉步骤）不会带上这些参数。按 Enter 或离开输入框保存，按 Escape 恢复已保存的值，清空输入框则移除所有自定义参数。
 
-Runner 在全平台都按 shell 词法拆分 **自定义参数**，且不展开 `~` 或环境变量：空格用于分隔参数，粘贴的换行视为空格，单引号、双引号或反斜杠可将含空格的参数值保持为一项。保存时按以下顺序检查并仅显示第一个问题：引号未闭合或末尾带有单独反斜杠时拒绝保存；与 Runner 自身为该智能体管理的参数冲突时拒绝保存（包括权限参数以及 Codex 的保留 `-c`/`--config` 配置键，但允许其他 `-c` 键和重复的 `--add-dir`）；参数名未出现在 `<command> --help` 中时仍会保存并显示琥珀色警告（打开 Launch 卡片时会重新检查，若无法读取帮助输出则不显示警告）。自定义参数位于前置的恢复子命令之后、角色自身参数之前，因此当 CLI 采用最后出现的值时，角色参数仍会覆盖它。更改在会话下次启动时生效。
+Runner 在全平台都按 shell 词法拆分 **自定义参数**，且不展开 `~` 或环境变量：空格用于分隔参数，粘贴的换行视为空格，单引号、双引号或反斜杠可将含空格的参数值保持为一项。保存时按以下顺序检查并仅显示第一个问题：引号未闭合或末尾带有单独反斜杠时拒绝保存；与 Runner 自身为该智能体管理的参数冲突时拒绝保存（包括权限参数、原生角色指令参数——Claude Code 的 `--append-system-prompt-file` 与 pi 的 `--append-system-prompt`——以及 Codex 的保留 `-c`/`--config` 配置键，但允许其他 `-c` 键和重复的 `--add-dir`）；参数名未出现在 `<command> --help` 中时仍会保存并显示琥珀色警告（打开 Launch 卡片时会重新检查，若无法读取帮助输出则不显示警告）。自定义参数位于前置的恢复子命令之后、角色自身参数之前，因此当 CLI 采用最后出现的值时，角色参数仍会覆盖它。如果已有的自定义参数、角色保存的参数（例如 `--system-prompt*`、`--append-system-prompt*` 或 Claude Code 的 `--agent`）或格式错误的 `OPENCODE_CONFIG_CONTENT` 与原生角色指令投递冲突，全新启动会保留这些配置并附带告警回退为首轮投递，而已固定为原生投递的会话在恢复或分叉前会被直接拒绝，直到清除冲突为止。更改在会话下次启动时生效。
 
 ### 钩子
 
@@ -89,6 +89,7 @@ Codex、Claude Code、Grok Build（macOS 和 Linux）、pi 与 OpenCode v2 的�
 | 用量指示器 | 是 | 是 | 1.5.8+（macOS 已检查） | 否 | 否 | 否 | 否 |
 | 技能 | 目录与开关 | 目录与开关 | 目录 | 目录 | 目录与开关 | 目录 | 目录 |
 | 安装 Runner 技能 | 是 | 是 | 是 | 是 | 是 | 是 | 是 |
+| 原生角色指令 | 首轮消息 | 文件（`--append-system-prompt-file`） | 首轮消息 | 文件（`--append-system-prompt`） | 首轮消息 | 首轮消息 | 首轮消息 |
 | 任务权限 | Bypass | Bypass | Bypass | 受信任工作区 | Bypass | Bypass | Bypass |
 | 终端渲染有 fixture 覆盖 | 是 | 是 | 是 | 否 | 否 | 否 | 是 |
 
@@ -100,7 +101,7 @@ Codex、Claude Code、Grok Build（macOS 和 Linux）、pi 与 OpenCode v2 的�
 
 **pi** 聊天标题仅接受以 `π - ` 或 `pi - ` 开头的终端 OSC 标题，防止扩展启动时运行的子进程（例如 `npm view` 或 `cmd.exe` 命令）覆盖聊天名称。在默认 pi 中，`/name` 与 `pi.setSessionName()` 会发送带前缀的 `π - <name> - <cwd>` 标题并自动更新聊天名称；不带 `π - ` 或 `pi - ` 前缀的自定义 `piConfig.name` 前缀与任意 `ctx.ui.setTitle()` 标题会被忽略。
 
-**OpenCode v2** 支持聊天、角色、小队、精确会话标识、动态模型与模型变体、OSC 7501 程序状态（2.1.0+，含审批与问题等待以及 `opencode.db` 失败/中断结果）、技能目录、MCP 设置、Runner 技能以及针对过旧 2.0.x 安装的 `opencode upgrade` 恢复。没有聊天分叉、用量指示器或全局技能开关。后端/原生数据检查覆盖回复、协调与停止/恢复；Windows 检查尚未验证。任务使用其自动权限模式。
+**OpenCode v2** 支持聊天、角色（在 `--standalone` 下将临时指令文件追加到 `OPENCODE_CONFIG_CONTENT.instructions` 以原生投递角色与任务指令，同时保留已有配置键）、小队、精确会话标识、动态模型与模型变体、OSC 7501 程序状态（2.1.0+，含审批与问题等待以及 `opencode.db` 失败/中断结果）、技能目录、MCP 设置、Runner 技能以及针对过旧 2.0.x 安装的 `opencode upgrade` 恢复。没有聊天分叉、用量指示器或全局技能开关。后端/原生数据检查覆盖回复、协调与停止/恢复；Windows 检查尚未验证。任务使用其自动权限模式。
 
 **TRAE CLI 2.0** 仍需主动启用（默认关闭），因为字节跳动当前仅面向企业旗舰版账号开放公开版 TRAE CLI 2.0。Runner 要求 **0.217.0 或更新版本**，通过公开发布清单检查新版本并支持 `traecli update`，并以无钩子 OSC 7501 程序状态（`app=traecli`）报告工作中、审批/提问/认证等待、`done` 完成未读徽标以及 `error` 回复失败（在 `traecli` 随后发送的 `idle` 后仍保留失败结果）；按 `Esc` 取消会回到普通空闲而非已中断。Runner 同时支持 `TRAE_HOME`（默认 `~/.trae`，存放 `traecli.toml` 与 `skills/`）和 `TRAECLI_HOME`（默认 `$TRAE_HOME/cli`，存放 `sessions/` 与 `archived_sessions/`）、文件夹信任预写入、终端聊天标题、任务 `--add-dir` 与 bypass 权限、基于 `RolloutScan` 的初始会话捕获与恢复探测（不支持会话中途 `/new` 换键）、原生无界面聊天分叉（`traecli exec fork`）、技能目录与 MCP 配置。OSC 7501 状态、rollout 文件、标题与 `exec fork` 已在 macOS 上基于公开版 `traecli 0.217.0` 配合本地模拟 OpenAI Responses SSE 服务探测验证；真实企业旗舰版账号鉴权会话、动态模型发现与 Windows 原生 ConPTY 运行尚未验证。
 

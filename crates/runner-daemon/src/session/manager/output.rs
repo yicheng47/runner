@@ -140,7 +140,6 @@ impl SessionManager {
         resume_check: Option<ConversationCheck>,
         emit_activity: bool,
         emit_ctx: Option<ForwarderEmitCtx>,
-        app_data_dir: PathBuf,
     ) -> thread::JoinHandle<()> {
         let manager_t: Arc<SessionManager> = Arc::clone(self);
         let started_at = std::time::Instant::now();
@@ -399,8 +398,8 @@ impl SessionManager {
             // output channel closed. Skipped if `kill` already did it.
             let _ = manager_t.runtime.stop(&rt_session);
 
-            let was_killed = manager_t.take_killed(&session_id);
-            crate::session::system_prompt::remove(&app_data_dir, &session_id);
+            let was_killed = manager_t.take_killed_for_generation(&session_id, &stop);
+            manager_t.remove_handle_system_prompt(&session_id, &stop);
             let elapsed = started_at.elapsed();
             let early_resume_exit =
                 resume_check.is_some() && !success && !was_killed && elapsed < EARLY_RESUME_EXIT;
@@ -564,7 +563,11 @@ impl SessionManager {
                 exit_code,
                 success,
             });
-            let _ = manager_t.forget_runtime_handle(&session_id, &rt_session);
+            let _ = manager_t.forget_runtime_handle_for_generation(
+                &session_id,
+                &rt_session,
+                Some(&stop),
+            );
             if closed_shell {
                 manager_t.forget_session_state(&session_id);
             }

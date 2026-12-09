@@ -51,11 +51,34 @@ pub(super) fn apply_launch_env(
 /// supplies a locale (Windows and Linux leave POSIX locale vars unset so Git
 /// for Windows/MSYS2 default to `C.UTF-8` and glibc is never handed bare
 /// `UTF-8`, #1433).
+pub(crate) fn apply_launch_env_map(
+    env: &mut BTreeMap<String, String>,
+    entries: BTreeMap<String, String>,
+    fold_case: bool,
+) {
+    for (name, value) in entries {
+        if fold_case {
+            env.retain(|existing, _| !existing.eq_ignore_ascii_case(&name));
+        }
+        env.insert(name, value);
+    }
+}
+
 pub(super) fn agent_env(
     shell_vars: BTreeMap<String, String>,
     role_env: &HashMap<String, String>,
     extra_env: BTreeMap<String, String>,
     runtime_key: &str,
+) -> BTreeMap<String, String> {
+    agent_env_with_case(shell_vars, role_env, extra_env, runtime_key, cfg!(windows))
+}
+
+pub(crate) fn agent_env_with_case(
+    shell_vars: BTreeMap<String, String>,
+    role_env: &HashMap<String, String>,
+    extra_env: BTreeMap<String, String>,
+    runtime_key: &str,
+    fold_case: bool,
 ) -> BTreeMap<String, String> {
     let mut env = shell_vars;
     #[cfg(test)]
@@ -63,8 +86,25 @@ pub(super) fn agent_env(
         env.remove(crate::runtime_status::TEST_ISOLATE_PATH_ENV);
         env.remove(crate::runtime_status::TEST_FALLBACK_PATH_ENV);
     }
-    for (k, v) in role_env {
-        env.insert(k.clone(), v.clone());
+    if fold_case {
+        let mut winning_opencode_config: Option<(&String, &String)> = None;
+        for (k, v) in role_env {
+            if k.eq_ignore_ascii_case("OPENCODE_CONFIG_CONTENT") {
+                // Preserve prior Windows BTreeMap iteration precedence where the
+                // lexicographically last matching spelling reaches the child.
+                if winning_opencode_config.is_none_or(|(best_k, _)| k > best_k) {
+                    winning_opencode_config = Some((k, v));
+                }
+            } else {
+                env.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some((k, v)) = winning_opencode_config {
+            env.retain(|existing, _| !existing.eq_ignore_ascii_case("OPENCODE_CONFIG_CONTENT"));
+            env.insert(k.clone(), v.clone());
+        }
+    } else {
+        env.extend(role_env.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
     env.insert("TERM".into(), "xterm-256color".into());
     env.insert("COLORTERM".into(), "truecolor".into());
@@ -75,7 +115,7 @@ pub(super) fn agent_env(
     apply_launch_env(
         &mut env,
         crate::runtimes::for_key(runtime_key).launch_env(),
-        cfg!(windows),
+        fold_case,
     );
     #[cfg(target_os = "macos")]
     {
@@ -85,6 +125,149 @@ pub(super) fn agent_env(
         ensure_utf8_locale(&mut env, process_has_locale);
     }
     env
+}
+
+pub(crate) fn ensure_direct_first_turn_fits(body: &str) -> Result<()> {
+    let max = crate::router::runtime::FIRST_TURN_ARGV_MAX_BYTES;
+    if body.len() > max {
+        return Err(Error::msg(format!(
+            "composed first-turn prompt is {} bytes; exceeds the {} KB runtime argv ceiling. Trim the role brief or initial message.",
+            body.len(),
+            max / 1024,
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn combine_direct_first_turn(
+    persona: Option<String>,
+    initial_prompt: Option<String>,
+) -> Option<String> {
+    match (persona, initial_prompt) {
+        (Some(persona), Some(initial)) => Some(format!("{persona}\n\n{initial}")),
+        (Some(persona), None) => Some(persona),
+        (None, Some(initial)) => Some(initial),
+        (None, None) => None,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MemberPromptPlan {
+    pub(crate) delivery: crate::model::PromptDelivery,
+    pub(crate) system_prompt: Option<String>,
+    pub(crate) first_turn: Option<String>,
+    pub(crate) conflict: Option<crate::runtimes::custom_flags::PromptConflict>,
+    pub(crate) launch_options: Option<runner_core::protocol::runtime::RuntimeLaunchOptions>,
+    pub(crate) shell_env: Option<crate::shell_path::LoginShellEnv>,
+}
+
+impl SessionManager {
+    pub(super) fn runtime_launch_options(
+        pool: &DbPool,
+        runtime: &str,
+    ) -> runner_core::protocol::runtime::RuntimeLaunchOptions {
+        crate::db::runtime_launch_options(pool)
+            .ok()
+            .and_then(|options| options.get(runtime).cloned())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn plan_fresh_member_prompt(
+        &self,
+        pool: &DbPool,
+        role: &Role,
+        slot: &crate::model::Slot,
+        crew_addendum: Option<&str>,
+        mission_goal: Option<&str>,
+    ) -> Result<MemberPromptPlan> {
+        let mut effective = resolve_runtime_override(
+            role,
+            slot.runtime_override.as_deref(),
+            slot.model_override.as_deref(),
+            slot.effort_override.as_deref(),
+        )?
+        .unwrap_or_else(|| role.clone());
+        effective.args = crate::runtimes::for_key(&effective.runtime)
+            .permissions()
+            .apply_mission(&effective.args);
+        let launch_options = Self::runtime_launch_options(pool, &effective.runtime);
+        let custom_flags = crate::runtimes::custom_flags::parse_lossy(&launch_options.custom_flags);
+        let shell_env = self
+            .shell_env
+            .read()
+            .expect("runtime shell environment lock poisoned")
+            .clone();
+        let env = agent_env(
+            shell_env.vars.clone(),
+            &effective.env,
+            BTreeMap::new(),
+            &effective.runtime,
+        );
+        let mut plan = Self::plan_fresh_member_prompt_for_effective(
+            &effective,
+            &slot.slot_handle,
+            crew_addendum,
+            mission_goal,
+            &custom_flags,
+            &env,
+        )?;
+        plan.launch_options = Some(launch_options);
+        plan.shell_env = Some(shell_env);
+        Ok(plan)
+    }
+
+    pub(crate) fn plan_fresh_member_prompt_for_effective(
+        effective_role: &Role,
+        slot_handle: &str,
+        crew_addendum: Option<&str>,
+        mission_goal: Option<&str>,
+        custom_flags: &[String],
+        env: &BTreeMap<String, String>,
+    ) -> Result<MemberPromptPlan> {
+        let adapter = crate::runtimes::for_key(&effective_role.runtime);
+        let channels = adapter.prompt_channels();
+        let conflict = channels
+            .system_prompt
+            .then(|| {
+                crate::runtimes::custom_flags::detect_prompt_conflict(
+                    Runtime::parse(&effective_role.runtime),
+                    custom_flags,
+                    &effective_role.args,
+                    env,
+                )
+            })
+            .flatten();
+        let (delivery, effective_channels) = if conflict.is_some() {
+            (
+                crate::model::PromptDelivery::FirstTurn,
+                crate::runtimes::PromptChannels {
+                    system_prompt: false,
+                    ..channels
+                },
+            )
+        } else if channels.system_prompt {
+            (crate::model::PromptDelivery::NativeFile, channels)
+        } else {
+            (crate::model::PromptDelivery::Legacy, channels)
+        };
+        let (system_prompt, first_turn) = effective_channels.member(
+            effective_role.system_prompt.as_deref(),
+            crew_addendum,
+            mission_goal,
+            false,
+        );
+        if let Some(body) = first_turn.as_deref() {
+            crate::ops::mission::ensure_first_turn_fits(slot_handle, body)?;
+        }
+        Ok(MemberPromptPlan {
+            delivery,
+            system_prompt,
+            first_turn,
+            conflict,
+            launch_options: None,
+            shell_env: None,
+        })
+    }
 }
 
 impl SessionManager {
@@ -233,6 +416,32 @@ impl SessionManager {
             .read()
             .expect("runtime shell environment lock poisoned")
             .clone();
+        self.base_spawn_spec_with_shell_env(
+            session_id,
+            role,
+            cwd,
+            mission,
+            shim_dir,
+            bundled_bin_dir,
+            initial_size,
+            extra_env,
+            shell_env,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn base_spawn_spec_with_shell_env(
+        &self,
+        session_id: String,
+        role: &Role,
+        cwd: Option<String>,
+        mission: bool,
+        shim_dir: Option<PathBuf>,
+        bundled_bin_dir: Option<PathBuf>,
+        initial_size: Option<(u16, u16)>,
+        extra_env: BTreeMap<String, String>,
+        shell_env: crate::shell_path::LoginShellEnv,
+    ) -> SpawnSpec {
         let mut env = agent_env(shell_env.vars, &role.env, extra_env, &role.runtime);
         // Every agent session can address itself, so `runner mission start`
         // from a chat links the mission to it (#748). Terminals cannot be linked.
@@ -313,6 +522,7 @@ impl SessionManager {
     /// positional. Returns whether the body was delivered via argv
     /// so the caller can warn if a supported runtime somehow missed
     /// the deterministic path.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_runtime_args(
         &self,
@@ -326,10 +536,35 @@ impl SessionManager {
         pool: Option<&DbPool>,
     ) -> bool {
         let options = pool
-            .and_then(|pool| crate::db::runtime_launch_options(pool).ok())
-            .and_then(|options| options.get(&role.runtime).cloned())
+            .map(|pool| Self::runtime_launch_options(pool, &role.runtime))
             .unwrap_or_default();
-        let effective_role = crate::runtimes::apply_launch_options(role, spec.mission, &options);
+        self.apply_runtime_args_with_options(
+            spec,
+            role,
+            plan,
+            app_data_dir,
+            system_prompt_path,
+            first_turn,
+            mission_bus_dir,
+            pool,
+            &options,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_runtime_args_with_options(
+        &self,
+        spec: &mut SpawnSpec,
+        role: &Role,
+        plan: &router::runtime::ResumePlan,
+        app_data_dir: &Path,
+        system_prompt_path: Option<&Path>,
+        first_turn: Option<&str>,
+        mission_bus_dir: Option<&Path>,
+        pool: Option<&DbPool>,
+        options: &runner_core::protocol::runtime::RuntimeLaunchOptions,
+    ) -> bool {
+        let effective_role = crate::runtimes::apply_launch_options(role, spec.mission, options);
         let role = &effective_role;
         spec.args.clone_from(&role.args);
         let supports_status_hooks = Runtime::parse(&role.runtime).is_some_and(|runtime| {
@@ -402,25 +637,25 @@ impl SessionManager {
             let env = hooks.env(&role.args, plan, app_data_dir, spec);
             spec.env.extend(env);
         }
-        spec.env
-            .extend(adapter.launch_context_env(&crate::runtimes::LaunchContext {
-                default_model: default_model.as_deref(),
-                env: &spec.env,
-                cwd: spec.cwd.as_deref(),
-                role_args: &role.args,
-                app_data_dir,
-                session_id: &spec.session_id,
-                resuming: plan.resuming,
-                mission: spec.mission,
-                model: role.model.as_deref(),
-                effort: role.effort.as_deref(),
-                codex_speed: role.codex_speed,
-                codex_tui_workspace: options.tui_workspace,
-                system_prompt: None,
-                first_turn,
-            }));
-        let custom_flags = crate::runtimes::custom_flags::parse_lossy(&options.custom_flags);
         let system_prompt = system_prompt_path.map(|path| path.to_string_lossy());
+        let ctx_env = adapter.launch_context_env(&crate::runtimes::LaunchContext {
+            default_model: default_model.as_deref(),
+            env: &spec.env,
+            cwd: spec.cwd.as_deref(),
+            role_args: &role.args,
+            app_data_dir,
+            session_id: &spec.session_id,
+            resuming: plan.resuming,
+            mission: spec.mission,
+            model: role.model.as_deref(),
+            effort: role.effort.as_deref(),
+            codex_speed: role.codex_speed,
+            codex_tui_workspace: options.tui_workspace,
+            system_prompt: system_prompt.as_deref(),
+            first_turn,
+        });
+        apply_launch_env_map(&mut spec.env, ctx_env, cfg!(windows));
+        let custom_flags = crate::runtimes::custom_flags::parse_lossy(&options.custom_flags);
         let launch_ctx = crate::runtimes::LaunchContext {
             default_model: default_model.as_deref(),
             env: &spec.env,
@@ -717,8 +952,26 @@ pub(crate) fn compose_preview_args(
             }
         }
     }
+    let custom_flags = crate::runtimes::custom_flags::parse_lossy(&options.custom_flags);
+    let has_prompt_conflict = crate::runtimes::custom_flags::detect_prompt_conflict(
+        Some(runtime),
+        &custom_flags,
+        &[],
+        &env,
+    )
+    .is_some();
+    let native_prompt = adapter.prompt_channels().system_prompt && !has_prompt_conflict;
+    let system_prompt = if has_prompt_conflict {
+        None
+    } else {
+        system_prompt.or_else(|| native_prompt.then_some("<role instruction file>"))
+    };
     let first_turn = if mission {
-        "<role prompt, crew notes and mission goal>"
+        if native_prompt {
+            "<mission goal or kickoff>"
+        } else {
+            "<role prompt, crew notes and mission goal>"
+        }
     } else {
         "<first message>"
     };
@@ -738,7 +991,6 @@ pub(crate) fn compose_preview_args(
         system_prompt,
         first_turn: Some(first_turn),
     };
-    let custom_flags = crate::runtimes::custom_flags::parse_lossy(&options.custom_flags);
     let (args, custom_range, _) = compose_args(
         adapter,
         &custom_flags,
@@ -831,6 +1083,8 @@ fn command_lines(
             "--plugin-dir",
             "--log-file",
             "--session-id",
+            "--append-system-prompt-file",
+            "--append-system-prompt",
             "--prompt",
             "--",
         ]
@@ -854,7 +1108,13 @@ fn command_lines(
         if code.contains("<mission folder>") {
             note = Note::MissionFiles;
         }
-        if code.contains("<first message>") || code.contains("<role prompt,") {
+        if code.contains("<role instruction file>") {
+            note = Note::FromRole;
+        }
+        if code.contains("<first message>")
+            || code.contains("<role prompt,")
+            || code.contains("<mission goal or kickoff>")
+        {
             note = if mission {
                 Note::FirstTurn
             } else {
@@ -987,7 +1247,9 @@ fn command_lines(
         let index = lines
             .iter()
             .position(|line| {
-                line.command.contains("<first message>") || line.command.contains("<role prompt,")
+                line.command.contains("<first message>")
+                    || line.command.contains("<role prompt,")
+                    || line.command.contains("<mission goal or kickoff>")
             })
             .unwrap_or(lines.len());
         lines.splice(index..index, hook_lines);

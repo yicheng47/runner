@@ -115,6 +115,7 @@ impl StartupFixture {
                 rollout_capture: None,
                 forwarder: None,
                 input: Default::default(),
+                system_prompt_path: None,
                 stop: output.stop_flag(),
             },
             Some(ForwarderEmitCtx {
@@ -1929,7 +1930,6 @@ fn the_forwarder_loop_withdraws_a_submit_busy_that_outlived_its_window() {
         SessionActivityState::Busy
     );
     let rt_session = fixture.manager.live_runtime_session("session").unwrap();
-    let app_data = tempfile::tempdir().unwrap();
     let forwarder = fixture.manager.start_forwarder_thread(
         "session".into(),
         String::new(),
@@ -1942,7 +1942,6 @@ fn the_forwarder_loop_withdraws_a_submit_busy_that_outlived_its_window() {
         None,
         true,
         None,
-        app_data.path().to_path_buf(),
     );
     let deadline = Instant::now() + Duration::from_secs(5);
     while fixture.manager.activity_snapshot()["session"] != SessionActivityState::Idle {

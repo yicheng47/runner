@@ -162,27 +162,6 @@ impl SessionManager {
             manager: Arc::downgrade(self),
             session_id: session_id.clone(),
         };
-        let (system_prompt, persona_first_turn) = crate::runtimes::for_key(&role.runtime)
-            .prompt_channels()
-            .split(router::prompt::SessionPromptKind::Direct, first_turn);
-        let initial_prompt = initial_prompt
-            .map(|prompt| prompt.trim().to_string())
-            .filter(|prompt| !prompt.is_empty());
-        let first_turn = match (persona_first_turn, initial_prompt) {
-            (Some(persona), Some(initial)) => Some(format!("{persona}\n\n{initial}")),
-            (Some(persona), None) => Some(persona),
-            (None, Some(initial)) => Some(initial),
-            (None, None) => None,
-        };
-        let system_prompt_path = system_prompt
-            .as_deref()
-            .map(|body| crate::session::system_prompt::write(app_data_dir, &session_id, body))
-            .transpose()?;
-        let (first_turn, capture_prompt_marker) =
-            Self::capture_prompt_marker(&role.runtime, &session_id, first_turn);
-        let started_at_dt = Utc::now();
-        let started_at = started_at_dt.to_rfc3339();
-
         let mut spec = self.base_spawn_spec(
             session_id.clone(),
             &role,
@@ -193,15 +172,67 @@ impl SessionManager {
             initial_size,
             direct_env,
         );
-        let first_turn_delivered_via_argv = self.apply_runtime_args(
+        let persona = router::prompt::nonblank(first_turn.as_deref()).map(str::to_string);
+        let initial_prompt =
+            router::prompt::nonblank(initial_prompt.as_deref()).map(str::to_string);
+        let launch_options = Self::runtime_launch_options(&pool, &role.runtime);
+        let custom_flags = crate::runtimes::custom_flags::parse_lossy(&launch_options.custom_flags);
+        let adapter = crate::runtimes::for_key(&role.runtime);
+        let channels = adapter.prompt_channels();
+        let conflict = (channels.system_prompt && persona.is_some())
+            .then(|| {
+                crate::runtimes::custom_flags::detect_prompt_conflict(
+                    Runtime::parse(&role.runtime),
+                    &custom_flags,
+                    &role.args,
+                    &spec.env,
+                )
+            })
+            .flatten();
+        let effective_channels = if let Some(conflict) = conflict {
+            crate::runtimes::custom_flags::warn_prompt_fallback(
+                &role.runtime,
+                &session_id,
+                &conflict,
+            );
+            launch_definition.prompt_delivery = crate::model::PromptDelivery::FirstTurn;
+            crate::runtimes::PromptChannels {
+                system_prompt: false,
+                ..channels
+            }
+        } else {
+            if channels.system_prompt && persona.is_some() {
+                launch_definition.prompt_delivery = crate::model::PromptDelivery::NativeFile;
+            }
+            channels
+        };
+        let (system_prompt, turn_persona) =
+            effective_channels.split(crate::router::prompt::SessionPromptKind::Direct, persona);
+        let first_turn = spawn_spec::combine_direct_first_turn(turn_persona, initial_prompt);
+        if let Some(body) = first_turn.as_deref() {
+            spawn_spec::ensure_direct_first_turn_fits(body)?;
+        }
+        let prompt_file = system_prompt
+            .as_deref()
+            .map(|body| crate::session::system_prompt::write(app_data_dir, &session_id, body))
+            .transpose()?;
+        let (first_turn, capture_prompt_marker) =
+            Self::capture_prompt_marker(&role.runtime, &session_id, first_turn);
+        let started_at_dt = Utc::now();
+        let started_at = started_at_dt.to_rfc3339();
+
+        let first_turn_delivered_via_argv = self.apply_runtime_args_with_options(
             &mut spec,
             &role,
             &plan,
             app_data_dir,
-            system_prompt_path.as_deref(),
+            prompt_file
+                .as_ref()
+                .and_then(crate::session::system_prompt::PromptFile::path),
             first_turn.as_deref(),
             None,
             Some(&pool),
+            &launch_options,
         );
         if let Some(accounts) = crate::runtimes::for_key(&role.runtime).accounts() {
             accounts.apply_spawn_spec(&pool, &launch_definition, &role, &mut spec)?;
@@ -213,7 +244,7 @@ impl SessionManager {
         // role template to rebuild from, and role-backed chats keep
         // their identity and resume engine even if the role template's
         // runtime is edited later.
-        let insert_result = self.report_key(
+        self.report_key(
             &session_id,
             PersistKey {
                 key: plan.assigned_key.clone(),
@@ -236,11 +267,7 @@ impl SessionManager {
                 crate::repo::session::insert(&conn, &row)?;
                 Ok(true)
             },
-        );
-        if let Err(error) = insert_result {
-            crate::session::system_prompt::remove(app_data_dir, &session_id);
-            return Err(error);
-        }
+        )?;
         after_row_insert();
 
         // Same gate as the mission spawn path — direct chats are
@@ -254,7 +281,6 @@ impl SessionManager {
         // session row is gone; spawning a PTY now would attach to
         // nothing.
         if !Self::session_row_exists(&pool, &session_id) {
-            crate::session::system_prompt::remove(app_data_dir, &session_id);
             return Err(Error::msg(format!(
                 "direct-chat session {session_id} row vanished before spawn — role deleted?"
             )));
@@ -275,7 +301,6 @@ impl SessionManager {
             Ok(trusted) => trusted,
             Err(error) => {
                 let _ = delete_session_row(&pool, &session_id);
-                crate::session::system_prompt::remove(app_data_dir, &session_id);
                 return Err(error);
             }
         };
@@ -286,6 +311,8 @@ impl SessionManager {
             };
         let spawning = self.shutdown.read().unwrap();
         if *spawning {
+            drop(spawning);
+            let _ = delete_session_row(&pool, &session_id);
             return Err(Error::msg("runnerd is stopping"));
         }
         let status_hooks_enabled = crate::runtimes::status_hooks_enabled(&spec.env);
@@ -294,7 +321,6 @@ impl SessionManager {
             Ok(p) => p,
             Err(e) => {
                 let _ = delete_session_row(&pool, &session_id);
-                crate::session::system_prompt::remove(app_data_dir, &session_id);
                 return Err(Error::msg(format!("spawn {}: {e}", role.command)));
             }
         };
@@ -310,7 +336,6 @@ impl SessionManager {
                      {session_id}: {e}"
                 );
             }
-            crate::session::system_prompt::remove(app_data_dir, &session_id);
             return Err(Error::msg(format!(
                 "direct-chat session {session_id} row vanished mid-spawn — role deleted?"
             )));
@@ -384,6 +409,8 @@ impl SessionManager {
                 forwarder: None,
                 input: Default::default(),
                 stop: output.stop_flag(),
+                system_prompt_path: prompt_file
+                    .and_then(crate::session::system_prompt::PromptFile::into_path),
             },
             None,
             initial_size,
@@ -423,7 +450,6 @@ impl SessionManager {
             None,
             emit_activity,
             None, // direct chats are off-bus — no log to append session_status to
-            app_data_dir.to_path_buf(),
         );
         self.install_forwarder(&session_id, forwarder);
 

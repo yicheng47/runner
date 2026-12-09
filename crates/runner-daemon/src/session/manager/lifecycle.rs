@@ -97,7 +97,9 @@ impl SessionManager {
                         );
                     }
                 }
-                crate::session::system_prompt::remove(&handle.app_data_dir, &handle.session_id);
+                if let Some(path) = handle.system_prompt_path.as_deref() {
+                    crate::session::system_prompt::remove_file(path);
+                }
                 entry.cleared.store(true, Ordering::Release);
                 Ok(true)
             }
@@ -236,12 +238,17 @@ impl SessionManager {
         let Some(state) = self.session_state(session_id) else {
             return self.stop_retained_late_handles_for_session(session_id);
         };
-        let rt_session = {
+        let (rt_session, gen_stop) = {
             let mut state = state.lock().unwrap();
-            match state.handle.as_ref().map(|h| h.runtime_session.clone()) {
-                Some(rt_session) => {
+            match state
+                .handle
+                .as_ref()
+                .map(|h| (h.runtime_session.clone(), Arc::clone(&h.stop)))
+            {
+                Some((rt_session, gen_stop)) => {
                     state.killed = true;
-                    rt_session
+                    state.killed_generation = Some(Arc::clone(&gen_stop));
+                    (rt_session, gen_stop)
                 }
                 None => {
                     // Already gone from live map; still retry any retained late handle.
@@ -254,19 +261,42 @@ impl SessionManager {
         // Stop verifies that the child is dead and reaped. Returns Err
         // while either half of that contract is unmet.
         if let Err(e) = self.runtime.stop(&rt_session) {
-            // Roll back: child is alive, the handle stays
-            // in the map, the killed marker is cleared. The
-            // caller sees the error.
-            state.lock().unwrap().killed = false;
-            Self::rearm_deferred_resize_after_rollback(session_id, &state);
+            // Roll back only if the same generation is still installed; if it
+            // retired and another generation took its place while stop was in
+            // flight, leave the replacement's state untouched.
+            let still_same = {
+                let mut state = state.lock().unwrap();
+                let matches = state
+                    .handle
+                    .as_ref()
+                    .is_some_and(|h| Arc::ptr_eq(&h.stop, &gen_stop));
+                if matches {
+                    state.killed = false;
+                    state.killed_generation = None;
+                }
+                matches
+            };
+            if still_same {
+                Self::rearm_deferred_resize_after_rollback(session_id, &state);
+            }
             return Err(e.into());
         }
 
-        // Stop succeeded. Now tear down the handle and reconcile.
+        // Stop succeeded. Tear down the handle only if the same generation we
+        // stopped is still installed; if the old forwarder retired while stop
+        // was in flight and a newer generation replaced it, never touch the
+        // replacement handle or its prompt file.
         let gate = state.lock().unwrap().delivery_gate.clone();
-        let (stop, forwarder) = {
+        let (stop, forwarder, prompt_path) = {
             let mut delivery = gate.state.lock().unwrap();
             let mut state = state.lock().unwrap();
+            let matches = state
+                .handle
+                .as_ref()
+                .is_some_and(|h| Arc::ptr_eq(&h.stop, &gen_stop));
+            if !matches {
+                return Ok(());
+            }
             match state.handle.take() {
                 Some(mut h) => {
                     delivery.generation = delivery.generation.wrapping_add(1);
@@ -287,11 +317,18 @@ impl SessionManager {
                     state.last_requested_size_dirty = false;
                     state.bump_resize_stamp();
                     state.pending_resize = None;
-                    (h.stop.clone(), h.forwarder.take())
+                    (
+                        h.stop.clone(),
+                        h.forwarder.take(),
+                        h.system_prompt_path.take(),
+                    )
                 }
                 None => return Ok(()), // raced with another caller; no-op
             }
         };
+        if let Some(path) = prompt_path.as_deref() {
+            crate::session::system_prompt::remove_file(path);
+        }
         self.notify_delivery_event(session_id, router::SessionDeliveryEvent::Exited);
 
         // Flip the explicit cancellation flag so the consumer
@@ -305,7 +342,7 @@ impl SessionManager {
         if let Some(h) = forwarder {
             let _ = h.join();
         }
-        self.clear_killed(session_id);
+        self.clear_killed_for_generation(session_id, &gen_stop);
         self.stop_retained_late_handles_for_session(session_id)
     }
 
@@ -433,10 +470,33 @@ impl SessionManager {
             .map_err(|error| Error::msg(format!("failed to kill runner sessions: {error}")))
     }
 
+    pub(super) fn remove_handle_system_prompt(&self, session_id: &str, stop: &Arc<AtomicBool>) {
+        let path = self.session_state(session_id).and_then(|state| {
+            let mut state = state.lock().unwrap();
+            state
+                .handle
+                .as_mut()
+                .filter(|h| Arc::ptr_eq(&h.stop, stop))
+                .and_then(|h| h.system_prompt_path.take())
+        });
+        if let Some(path) = path.as_deref() {
+            crate::session::system_prompt::remove_file(path);
+        }
+    }
+
     pub(super) fn forget_runtime_handle(
         &self,
         session_id: &str,
         runtime_session: &RuntimeSession,
+    ) -> Result<()> {
+        self.forget_runtime_handle_for_generation(session_id, runtime_session, None)
+    }
+
+    pub(super) fn forget_runtime_handle_for_generation(
+        &self,
+        session_id: &str,
+        runtime_session: &RuntimeSession,
+        stop: Option<&Arc<AtomicBool>>,
     ) -> Result<()> {
         let retain_terminal = {
             #[cfg(test)]
@@ -453,23 +513,26 @@ impl SessionManager {
         let control = self.terminal_control.lock().unwrap();
         let mut exited = false;
         let mut workers = Vec::new();
+        let mut prompt_path = None;
         // Update tasks retain output until dismissal or their success timeout.
         if let Some(state) = self.session_state(session_id) {
             let gate = state.lock().unwrap().delivery_gate.clone();
             let mut delivery = gate.state.lock().unwrap();
             let mut state = state.lock().unwrap();
-            if state
-                .handle
-                .as_ref()
-                .is_some_and(|h| Self::runtime_session_matches(&h.runtime_session, runtime_session))
-            {
+            if state.handle.as_ref().is_some_and(|h| {
+                Self::runtime_session_matches(&h.runtime_session, runtime_session)
+                    && stop.is_none_or(|expected| Arc::ptr_eq(&h.stop, expected))
+            }) {
                 delivery.generation = delivery.generation.wrapping_add(1);
                 delivery.in_flight = false;
                 delivery.next_ticket = 0;
                 delivery.next_served = 0;
                 delivery.cancelled_tickets.clear();
                 gate.ready.notify_all();
-                state.handle = None;
+                prompt_path = state
+                    .handle
+                    .take()
+                    .and_then(|mut handle| handle.system_prompt_path.take());
                 workers = if retain_terminal {
                     state.finish_companion_terminals();
                     state.terminal_input = None;
@@ -489,6 +552,9 @@ impl SessionManager {
             }
         }
         drop(control);
+        if let Some(path) = prompt_path.as_deref() {
+            crate::session::system_prompt::remove_file(path);
+        }
         // A handle can install while these finish: a retired input worker's input and a
         // released terminal's replies are refused.
         for worker in workers {

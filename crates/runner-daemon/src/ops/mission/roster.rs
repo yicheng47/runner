@@ -825,16 +825,20 @@ mod tests {
                 event_log::EventLog::open(&event_log::mission_dir(data.path(), Some("c"), "m"))
                     .unwrap();
             let loaded = load(&state.db.get().unwrap(), data.path(), &mission).unwrap();
-            let (_, body) = crate::router::prompt::member_prompt_channels(
-                crate::runtimes::for_key("claude-code"),
-                &loaded.slots[0],
-                &loaded.file,
-                &log,
-                false,
-            );
-            let body = body.unwrap();
-            assert!(body.contains("ORIGINAL_RULES"));
-            assert!(!body.contains("new-worker") && !body.contains("EDITED_RULES"));
+            let goal = crate::router::LaunchInputs::latest_mission_goal_text(&log);
+            let (instructions, goal_turn) = crate::runtimes::for_key("claude-code")
+                .prompt_channels()
+                .member(
+                    loaded.slots[0].role.system_prompt.as_deref(),
+                    loaded.file.crew_addendum.as_deref(),
+                    Some(&goal),
+                    false,
+                );
+            let instructions = instructions.unwrap();
+            assert!(instructions.contains("ORIGINAL_RULES"));
+            assert!(!instructions.contains("new-worker") && !instructions.contains("EDITED_RULES"));
+            let goal_turn = goal_turn.unwrap();
+            assert!(!goal_turn.contains("ORIGINAL_RULES"));
             assert_eq!(
                 mission::mission_roster(&state, "m").unwrap()[0]
                     .slot

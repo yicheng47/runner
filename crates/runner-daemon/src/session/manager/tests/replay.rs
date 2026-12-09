@@ -393,6 +393,7 @@ fn install_replay_handle(
         rollout_capture: None,
         forwarder: None,
         input: Default::default(),
+        system_prompt_path: None,
         stop: Arc::new(AtomicBool::new(false)),
     };
     let sink = ForwarderEmitCtx {

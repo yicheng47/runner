@@ -618,24 +618,58 @@ impl SessionManager {
     }
 
     pub(super) fn take_killed(&self, session_id: &str) -> bool {
+        self.take_killed_matching(session_id, None)
+    }
+
+    pub(super) fn take_killed_for_generation(
+        &self,
+        session_id: &str,
+        stop: &Arc<AtomicBool>,
+    ) -> bool {
+        self.take_killed_matching(session_id, Some(stop))
+    }
+
+    fn take_killed_matching(&self, session_id: &str, stop: Option<&Arc<AtomicBool>>) -> bool {
         let Some(state) = self.session_state(session_id) else {
             return false;
         };
         let was_killed = {
             let mut state = state.lock().unwrap();
+            let belongs = match (stop, state.killed_generation.as_ref()) {
+                (Some(expected), Some(owner)) => Arc::ptr_eq(owner, expected),
+                _ => true,
+            };
+            if !belongs {
+                return false;
+            }
             let was_killed = state.killed;
             state.last_exit_was_killed = was_killed;
             state.killed = false;
+            state.killed_generation = None;
             was_killed
         };
         self.prune_empty_session_state(session_id);
         was_killed
     }
 
-    pub(super) fn clear_killed(&self, session_id: &str) {
+    pub(super) fn clear_killed_for_generation(&self, session_id: &str, stop: &Arc<AtomicBool>) {
         if let Some(state) = self.session_state(session_id) {
-            state.lock().unwrap().killed = false;
-            Self::rearm_deferred_resize_after_rollback(session_id, &state);
+            let rearm = {
+                let mut guard = state.lock().unwrap();
+                let matches = guard.killed
+                    && guard
+                        .killed_generation
+                        .as_ref()
+                        .is_some_and(|owner| Arc::ptr_eq(owner, stop));
+                if matches {
+                    guard.killed = false;
+                    guard.killed_generation = None;
+                }
+                matches && guard.handle.is_none()
+            };
+            if rearm {
+                Self::rearm_deferred_resize_after_rollback(session_id, &state);
+            }
         }
         self.prune_empty_session_state(session_id);
     }

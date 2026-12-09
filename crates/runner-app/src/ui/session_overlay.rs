@@ -860,7 +860,7 @@ mod tests {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div().size_full().child(SessionOverlay::ended(
                 "test-slot-stopped",
-                "@worker's PTY is closed; 2 other slots are still running. Resume continues its conversation where it left off. Restart discards it and starts over with the brief, the same first turn a cold start gives the slot.",
+                "@worker's PTY is closed; 2 other slots are still running. Resume continues its conversation where it left off. Restart discards it and starts over with a fresh cold-start launch of its role brief, crew rules, and mission goal.",
                 |_, _| {}, |_, _| {},
             ).slot_stopped())
         }

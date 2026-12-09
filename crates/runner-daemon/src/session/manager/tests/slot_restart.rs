@@ -113,11 +113,17 @@ fn worker_restart_reuses_row_replaces_claude_key_and_delivers_first_turn_once() 
         .restart(&id, None, None, app_data.path(), pool.clone(), capture())
         .unwrap();
     let spec = fake.last_spawn_spec().unwrap();
-    let body = router::prompt::compose_member_first_turn(
-        Some("SLOT_BRIEF"),
-        Some("TEAM_RULES"),
-        Some("LATEST_GOAL"),
+    let prompt_pair = spec
+        .args
+        .windows(2)
+        .find(|pair| pair[0] == "--append-system-prompt-file")
+        .expect("restarted claude member must pass --append-system-prompt-file");
+    let prompt_path = std::path::PathBuf::from(&prompt_pair[1]);
+    assert_eq!(
+        std::fs::read_to_string(&prompt_path).unwrap(),
+        router::prompt::compose_member_native_instructions(Some("SLOT_BRIEF"), Some("TEAM_RULES"),)
     );
+    let body = router::prompt::compose_member_native_first_turn(Some("LATEST_GOAL"));
     assert_eq!(spec.args.last(), Some(&body));
     assert!(!spec.args.iter().any(|arg| arg == "--resume"));
     assert_eq!(out.id, id);
@@ -141,6 +147,8 @@ fn worker_restart_reuses_row_replaces_claude_key_and_delivers_first_turn_once() 
     assert!(fake.bytes_writes().is_empty());
     assert!(fake.keys().is_empty());
     mgr.kill(&id).unwrap();
+    wait_for_session_exit(&mgr, &pool, &id);
+    assert!(!prompt_path.exists());
 }
 
 #[test]
@@ -160,8 +168,28 @@ fn legacy_slot_restart_and_missing_conversation_resume_deliver_member_prompt() {
         }
         let spec = fake.last_spawn_spec().unwrap();
         let body = spec.args.last().unwrap();
-        for text in ["SLOT_BRIEF", "TEAM_RULES", "LATEST_GOAL", "runner msg read"] {
-            assert!(body.contains(text), "missing {text}: {body}");
+        if fresh {
+            let prompt_pair = spec
+                .args
+                .windows(2)
+                .find(|pair| pair[0] == "--append-system-prompt-file")
+                .expect("explicit restart upgrades claude slot to native instruction file");
+            let instructions = std::fs::read_to_string(&prompt_pair[1]).unwrap();
+            for text in ["SLOT_BRIEF", "TEAM_RULES", "runner msg read"] {
+                assert!(
+                    instructions.contains(text),
+                    "missing {text}: {instructions}"
+                );
+            }
+            assert_eq!(body, "== Mission goal ==\nLATEST_GOAL");
+        } else {
+            assert!(!spec
+                .args
+                .iter()
+                .any(|arg| arg == "--append-system-prompt-file"));
+            for text in ["SLOT_BRIEF", "TEAM_RULES", "LATEST_GOAL", "runner msg read"] {
+                assert!(body.contains(text), "missing {text}: {body}");
+            }
         }
         assert!(!spec.args.iter().any(|arg| arg == "--resume"));
         assert!(fake.bytes_writes().is_empty());

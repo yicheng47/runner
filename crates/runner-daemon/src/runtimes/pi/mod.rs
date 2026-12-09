@@ -239,6 +239,14 @@ impl RuntimeAdapter for Pi {
             resend_persona_on_fresh: true,
         }
     }
+    fn system_prompt_args(&self, prompt: Option<&str>) -> Vec<String> {
+        match prompt {
+            Some(prompt) if !prompt.trim().is_empty() => {
+                strings(&["--append-system-prompt", prompt])
+            }
+            _ => Vec::new(),
+        }
+    }
     fn conversation_exists(&self, key: &str, ctx: &ProbeContext<'_>) -> Option<bool> {
         Some(pi_conversation_exists(ctx.cwd, key, ctx.role_env))
     }
@@ -255,7 +263,7 @@ impl RuntimeAdapter for Pi {
         }
         out.extend(self.model_effort_args(ctx.model, ctx.effort));
         out.extend(pi_status_args(ctx.app_data_dir));
-        out.extend(self.prompt_channels().system_prompt_args(ctx.system_prompt));
+        out.extend(self.system_prompt_args(ctx.system_prompt));
         out.extend(self.first_turn_argv(if ctx.resuming { None } else { ctx.first_turn }));
         out
     }

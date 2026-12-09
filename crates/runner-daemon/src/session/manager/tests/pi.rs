@@ -1,5 +1,27 @@
 use super::*;
 
+fn prompt_path_from_args(args: &[String], flag: &str) -> std::path::PathBuf {
+    let idx = args
+        .iter()
+        .position(|arg| arg == flag)
+        .unwrap_or_else(|| panic!("expected {flag} in {args:?}"));
+    std::path::PathBuf::from(&args[idx + 1])
+}
+
+fn has_prompt_file_for(app_data: &std::path::Path, session_id: &str) -> bool {
+    let dir = app_data.join("session-prompts");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let prefix = format!("{session_id}-");
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".md"))
+    })
+}
+
 #[test]
 fn pi_direct_spawn_and_relocated_agent_dir_resume_use_recorded_prompt_file_and_never_approve() {
     let pool = pool_with_schema();
@@ -59,8 +81,18 @@ fn pi_direct_spawn_and_relocated_agent_dir_resume_use_recorded_prompt_file_and_n
         .unwrap(),
         1
     );
-    let prompt_path = crate::session::system_prompt::path(app_data.path(), &spawned.id);
     let fresh = fake.last_spawn_spec().unwrap();
+    let prompt_path = prompt_path_from_args(&fresh.args, "--append-system-prompt");
+    assert_eq!(
+        prompt_path.parent(),
+        Some(app_data.path().join("session-prompts").as_path())
+    );
+    assert!(prompt_path
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with(&format!("{}-", spawned.id)));
     let extension_path = crate::runtimes::pi::pi_status::extension_path(app_data.path());
     assert_eq!(
         fresh.args,
@@ -123,11 +155,16 @@ fn pi_direct_spawn_and_relocated_agent_dir_resume_use_recorded_prompt_file_and_n
     })
     .unwrap();
     let resumed = fake.last_spawn_spec().unwrap();
+    let resumed_prompt_path = prompt_path_from_args(&resumed.args, "--append-system-prompt");
+    assert_ne!(
+        resumed_prompt_path, prompt_path,
+        "resume writes a fresh generation-scoped prompt file"
+    );
     assert!(has_arg_pair(&resumed.args, "--session-id", &key));
     assert!(has_arg_pair(
         &resumed.args,
         "--append-system-prompt",
-        prompt_path.to_str().unwrap()
+        resumed_prompt_path.to_str().unwrap()
     ));
     assert!(has_arg_pair(
         &resumed.args,
@@ -151,7 +188,10 @@ fn pi_direct_spawn_and_relocated_agent_dir_resume_use_recorded_prompt_file_and_n
     assert!(stale_rekey.exists());
     assert!(!resumed.args.iter().any(|arg| arg == "--"));
     assert!(!resumed.args.iter().any(|arg| arg == "--approve"));
-    assert_eq!(std::fs::read_to_string(&prompt_path).unwrap(), "PERSONA_V1");
+    assert_eq!(
+        std::fs::read_to_string(&resumed_prompt_path).unwrap(),
+        "PERSONA_V1"
+    );
     assert_eq!(
         crate::repo::session::get_row(&pool.get().unwrap(), &spawned.id)
             .unwrap()
@@ -387,17 +427,24 @@ fn pi_restart_running_member_sends_current_brief_after_old_forwarder_exits() {
     .unwrap();
 
     let spec = fake.last_spawn_spec().unwrap();
+    let prompt_path = prompt_path_from_args(&spec.args, "--append-system-prompt");
     assert_eq!(
-        spec.args.last(),
-        Some(&router::prompt::compose_member_first_turn(
+        std::fs::read_to_string(&prompt_path).unwrap(),
+        router::prompt::compose_member_native_instructions(
             Some("UPDATED_BRIEF"),
             Some("TEAM_RULES"),
-            Some("LATEST_GOAL"),
-        ))
+        )
     );
-    assert!(!spec.args.iter().any(|arg| arg == "--append-system-prompt"));
+    assert_eq!(
+        spec.args.last(),
+        Some(&router::prompt::compose_member_native_first_turn(Some(
+            "LATEST_GOAL"
+        )))
+    );
     assert_eq!(fake.spawn_count(), 2);
     mgr.kill(&id).unwrap();
+    wait_for_session_exit(&mgr, &pool, &id);
+    assert!(!prompt_path.exists());
 }
 
 #[test]
@@ -436,8 +483,8 @@ fn pi_direct_fork_uses_native_args_and_gets_its_own_prompt_file() {
         .unwrap()
         .unwrap();
     let fork_key = row.agent_session_key.unwrap();
-    let prompt_path = crate::session::system_prompt::path(app_data.path(), &forked.id);
     let spec = fake.last_spawn_spec().unwrap();
+    let prompt_path = prompt_path_from_args(&spec.args, "--append-system-prompt");
     assert_eq!(
         &spec.args[..5],
         [
@@ -453,12 +500,18 @@ fn pi_direct_fork_uses_native_args_and_gets_its_own_prompt_file() {
         "--append-system-prompt",
         prompt_path.to_str().unwrap()
     ));
+    assert!(prompt_path
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with(&format!("{}-", forked.id)));
     assert_eq!(
         std::fs::read_to_string(&prompt_path).unwrap(),
         "FORK_PERSONA"
     );
     assert_ne!(forked.id, source_id);
-    assert!(!crate::session::system_prompt::path(app_data.path(), &source_id).exists());
+    assert!(!has_prompt_file_for(app_data.path(), &source_id));
     mgr.kill(&forked.id).unwrap();
 }
 
@@ -494,7 +547,7 @@ fn pi_existing_mission_resumes_restore_member_context_without_a_new_turn() {
             assert_eq!(resumed.id, id);
             let spec = fake.last_spawn_spec().unwrap();
             assert!(has_arg_pair(&spec.args, "--session-id", &key));
-            let prompt_path = crate::session::system_prompt::path(data.path(), &id);
+            let prompt_path = prompt_path_from_args(&spec.args, "--append-system-prompt");
             assert!(has_arg_pair(
                 &spec.args,
                 "--append-system-prompt",

@@ -751,6 +751,7 @@ fn direct_chat_initial_prompt_respects_prompt_channels_for_role_and_roleless_cha
         for (id, handle, rt, cmd) in [
             ("role-pi", "pi-role", "pi", "pi"),
             ("role-claude", "c-role", "claude-code", "claude"),
+            ("role-codex", "x-role", "codex", "codex"),
         ] {
             crate::test_support::insert_test_role(&conn, id, handle, rt, cmd);
             conn.execute(
@@ -773,11 +774,23 @@ fn direct_chat_initial_prompt_respects_prompt_channels_for_role_and_roleless_cha
         },
     )
     .unwrap();
-    // Claude Code (`PromptChannels.system_prompt == false`): persona and initial_prompt combine into first_turn.
+    // Claude Code (`PromptChannels.system_prompt == true`): persona goes to `--append-system-prompt-file`
+    // while initial_prompt stays cleanly in first_turn.
     let claude_role_out = session::session_start_chat(
         &core,
         StartDirectSessionArgs {
             role_id: Some("role-claude".into()),
+            cwd: Some(temp.path().to_string_lossy().into_owned()),
+            initial_prompt: Some("Inspect README.md".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Codex (`PromptChannels.system_prompt == false`): persona and initial_prompt combine into first_turn.
+    let codex_role_out = session::session_start_chat(
+        &core,
+        StartDirectSessionArgs {
+            role_id: Some("role-codex".into()),
             cwd: Some(temp.path().to_string_lossy().into_owned()),
             initial_prompt: Some("Inspect README.md".into()),
             ..Default::default()
@@ -797,7 +810,7 @@ fn direct_chat_initial_prompt_respects_prompt_channels_for_role_and_roleless_cha
     .unwrap();
 
     let spawns = runtime.spawns.lock().unwrap().clone();
-    assert_eq!(spawns.len(), 3);
+    assert_eq!(spawns.len(), 4);
     let pi_prompt_flag = spawns[0]
         .args
         .windows(2)
@@ -809,19 +822,35 @@ fn direct_chat_initial_prompt_respects_prompt_channels_for_role_and_roleless_cha
         spawns[0].args.last().map(String::as_str),
         Some("Inspect README.md")
     );
+    let claude_prompt_flag = spawns[1]
+        .args
+        .windows(2)
+        .find(|pair| pair[0] == "--append-system-prompt-file")
+        .expect("claude-code should pass --append-system-prompt-file");
+    let claude_prompt_body = std::fs::read_to_string(&claude_prompt_flag[1]).unwrap();
+    assert_eq!(claude_prompt_body, "Persona instructions");
     assert_eq!(
         spawns[1].args.last().map(String::as_str),
-        Some("Persona instructions\n\nInspect README.md")
+        Some("Inspect README.md")
     );
-    assert!(!spawns[2]
+    assert!(
+        spawns[2]
+            .args
+            .last()
+            .is_some_and(|arg| arg.starts_with("Persona instructions\n\nInspect README.md")),
+        "codex fallback should combine persona and initial_prompt: {:?}",
+        spawns[2].args
+    );
+    assert!(!spawns[3]
         .args
         .iter()
-        .any(|arg| arg == "--append-system-prompt"));
-    assert_eq!(spawns[2].args.last().map(String::as_str), Some("Say hello"));
+        .any(|arg| arg == "--append-system-prompt-file"));
+    assert_eq!(spawns[3].args.last().map(String::as_str), Some("Say hello"));
 
     for id in [
         pi_role_out.session.id,
         claude_role_out.session.id,
+        codex_role_out.session.id,
         claude_direct_out.session.id,
     ] {
         session::session_kill(&core, &id).unwrap();

@@ -51,6 +51,7 @@ impl SessionManager {
                 forwarder: None,
                 input: Default::default(),
                 stop: Arc::clone(&stop),
+                system_prompt_path: None,
             },
             None,
             initial_size,
