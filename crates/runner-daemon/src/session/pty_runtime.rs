@@ -619,6 +619,21 @@ impl SessionRuntime for PtyRuntime {
         }))
     }
 
+    #[cfg(unix)]
+    fn terminal_input_hint(&self, id: &str) -> bool {
+        let Ok(handle) = lookup(self, id) else {
+            return false;
+        };
+        let master = handle.master.lock().expect("SessionHandle.master poisoned");
+        master
+            .as_ref()
+            .and_then(|pty| pty.get_termios())
+            .is_some_and(|mode| {
+                let flags = mode.local_flags.bits();
+                flags & libc::ICANON == 0 || flags & libc::ECHO == 0
+            })
+    }
+
     fn has_foreground_process(&self, session: &RuntimeSession) -> RuntimeResult<Option<bool>> {
         let handle = match self
             .sessions

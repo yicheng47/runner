@@ -361,6 +361,10 @@ pub trait SessionRuntime: Send + Sync {
     /// `exit_code`. Errors are reserved for transport failures.
     fn status(&self, session: &RuntimeSession) -> RuntimeResult<Option<SessionStatus>>;
 
+    fn terminal_input_hint(&self, _id: &str) -> bool {
+        false
+    }
+
     /// Whether the PTY's foreground process group differs from the spawned
     /// shell. Runtimes without a local PTY can leave this unknown.
     fn has_foreground_process(&self, _session: &RuntimeSession) -> RuntimeResult<Option<bool>> {

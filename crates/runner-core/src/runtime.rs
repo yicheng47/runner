@@ -239,10 +239,7 @@ mod tests {
                 Some("1.5.8")
             )
         );
-        assert_eq!(
-            crate::protocol::runtime::npm_install_command(Runtime::Antigravity),
-            None
-        );
+        assert!(agy.installer.is_some());
         let client = crate::protocol::McpClientId::OpenCode;
         assert_eq!(client.key(), "opencode");
         assert_eq!(client.label(), "OpenCode v2");
@@ -286,10 +283,7 @@ mod tests {
                 Some("0.217.0")
             )
         );
-        assert_eq!(
-            crate::protocol::runtime::npm_install_command(Runtime::Trae),
-            None
-        );
+        assert!(catalog.installer.is_none());
         let client = crate::protocol::McpClientId::Trae;
         assert_eq!(client.key(), "trae");
         assert_eq!(client.label(), "TRAE CLI 2.0");

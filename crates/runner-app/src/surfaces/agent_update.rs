@@ -1,4 +1,4 @@
-//! An explicitly opened view of a daemon-owned update task's terminal.
+//! Live terminal for a daemon-owned install or update task.
 
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -36,7 +36,7 @@ pub(crate) struct AgentUpdateRequest {
     pub(crate) runtime: Runtime,
     pub(crate) kind: runner_core::protocol::RuntimeTaskKind,
     pub(crate) display_name: String,
-    /// Catalog command name (`codex`), for the `codex update` label.
+    /// The host installer command or the catalog executable for an update.
     pub(crate) command: String,
     pub(crate) installed: String,
     pub(crate) available: String,
@@ -44,13 +44,10 @@ pub(crate) struct AgentUpdateRequest {
 
 impl AgentUpdateRequest {
     fn command_label(&self) -> String {
-        let catalog = runner_core::protocol::runtime_metadata::catalog_for(self.runtime);
         if self.kind == runner_core::protocol::RuntimeTaskKind::Install {
-            return catalog
-                .and_then(|definition| definition.npm_package)
-                .map(|pkg| format!("npm install -g {pkg}"))
-                .unwrap_or_else(|| self.command.clone());
+            return self.command.clone();
         }
+        let catalog = runner_core::protocol::runtime_metadata::catalog_for(self.runtime);
         let args = catalog
             .map(|definition| definition.update_args.join(" "))
             .unwrap_or_default();
@@ -298,7 +295,6 @@ impl AgentUpdateDialog {
         }
     }
 
-    /// Attach only when the person asks to see or answer the task.
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let client = self
             .request
@@ -410,8 +406,7 @@ impl AgentUpdateDialog {
                 running_sessions: task.running_sessions,
             },
             State::Failed | State::BrokenAfterStop => Phase::Failed(
-                task.message
-                    .clone()
+                super::agent_install::failure_message(task)
                     .unwrap_or_else(|| exit_message(task.kind, task.exit_code)),
             ),
             State::Verifying => Phase::Verifying,
@@ -555,7 +550,8 @@ impl AgentUpdateDialog {
                             .gap(rems(2. / 16.))
                             .children(footer.lines.into_iter().map(|(text, tone)| {
                                 div()
-                                    .whitespace_normal()
+                                    .when(footer.busy, |line| line.truncate())
+                                    .when(!footer.busy, |line| line.whitespace_normal())
                                     .text_size(theme::text_ui())
                                     .line_height(rems(18. / 16.))
                                     .text_color(match tone {
@@ -569,18 +565,21 @@ impl AgentUpdateDialog {
                     ),
             )
             .children(footer.button.map(|label| {
-                div().debug_selector(|| "AGENT_UPDATE_CLOSE".into()).child(
-                    Button::new("agent-update-close", label)
-                        .size(ButtonSize::Sm)
-                        .variant(if label == crate::i18n::text("ui.done") {
-                            ButtonVariant::Primary
-                        } else {
-                            ButtonVariant::Secondary
-                        })
-                        .on_press(move |window, cx| {
-                            let _ = done.update(cx, |dialog, cx| dialog.dismiss(window, cx));
-                        }),
-                )
+                div()
+                    .flex_none()
+                    .debug_selector(|| "AGENT_UPDATE_CLOSE".into())
+                    .child(
+                        Button::new("agent-update-close", label)
+                            .size(ButtonSize::Sm)
+                            .variant(if label == crate::i18n::text("ui.done") {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .on_press(move |window, cx| {
+                                let _ = done.update(cx, |dialog, cx| dialog.dismiss(window, cx));
+                            }),
+                    )
             }))
             .into_any_element()
     }
@@ -733,6 +732,7 @@ impl Render for AgentUpdateDialog {
                             .child(
                                 div()
                                     .min_w(px(0.))
+                                    .flex_1()
                                     .flex()
                                     .flex_col()
                                     .gap(rems(2. / 16.))
@@ -747,6 +747,7 @@ impl Render for AgentUpdateDialog {
                                             .font_family(theme::UI_MONOSPACE_FONT)
                                             .text_size(theme::text_meta())
                                             .text_color(theme::muted())
+                                            .truncate()
                                             .child(subtitle),
                                     ),
                             )
@@ -830,7 +831,11 @@ mod tests {
     fn install_request_formats_command_and_completion() {
         let mut request = request();
         request.kind = runner_core::protocol::RuntimeTaskKind::Install;
-        assert_eq!(request.command_label(), "npm install -g @openai/codex");
+        request.command = "irm https://chatgpt.com/codex/install.ps1 | iex".into();
+        assert_eq!(
+            request.command_label(),
+            "irm https://chatgpt.com/codex/install.ps1 | iex"
+        );
         assert_eq!(
             footer(
                 &Phase::Succeeded {

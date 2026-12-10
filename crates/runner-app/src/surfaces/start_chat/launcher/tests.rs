@@ -375,6 +375,7 @@ fn a_gated_pane_launches_after_success_without_replacing_new_work_or_focus() {
         assert!(root.launcher_page_visible());
         root.apply_agent_tasks(
             vec![RuntimeUpdateTask {
+                install_command: None,
                 id: "successful-update".into(),
                 runtime: Runtime::Codex,
                 kind: runner_core::protocol::RuntimeTaskKind::Update,
@@ -461,6 +462,7 @@ fn shared_update_queues_both_panes_behind_the_tabs_active_start() {
         );
         root.apply_agent_tasks(
             vec![RuntimeUpdateTask {
+                install_command: None,
                 id: "one-update".into(),
                 runtime: Runtime::Codex,
                 kind: runner_core::protocol::RuntimeTaskKind::Update,
@@ -3166,6 +3168,7 @@ fn failed_and_version_gated_starts_preserve_sample_prompt_until_spawn_succeeds()
             assert!(prompts.lock().unwrap().is_empty());
             root.apply_agent_tasks(
                 vec![RuntimeUpdateTask {
+                    install_command: None,
                     id: "prompt-gate-update".into(),
                     runtime: Runtime::Codex,
                     kind: RuntimeTaskKind::Update,

@@ -9190,6 +9190,7 @@ pub(crate) fn update_gate_error() -> ClientError {
 
 pub(crate) fn completed_update() -> serde_json::Value {
     serde_json::to_value(runner_core::protocol::RuntimeUpdateTask {
+        install_command: None,
         id: "host-update".into(),
         runtime: runner_core::protocol::Runtime::Codex,
         kind: runner_core::protocol::RuntimeTaskKind::Update,

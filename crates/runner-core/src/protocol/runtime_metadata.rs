@@ -264,6 +264,13 @@ pub mod codex {
             efforts: codex_efforts,
             skills_dirs: SKILL_DIRS,
             update_args: &["update"],
+            installer: Some(RuntimeInstaller {
+                unix_command: "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+                unix_tools: &["curl", "bash", "sh", "tar"],
+                windows: WindowsInstaller::PowerShell(
+                    "irm https://chatgpt.com/codex/install.ps1 | iex",
+                ),
+            }),
             npm_package: Some("@openai/codex"),
         })
     }
@@ -351,6 +358,11 @@ pub mod claude_code {
             efforts: claude_efforts,
             skills_dirs: SKILL_DIRS,
             update_args: &["update"],
+            installer: Some(RuntimeInstaller {
+                unix_command: "curl -fsSL https://claude.ai/install.sh | bash",
+                unix_tools: &["curl", "bash"],
+                windows: WindowsInstaller::PowerShell("irm https://claude.ai/install.ps1 | iex"),
+            }),
             npm_package: Some("@anthropic-ai/claude-code"),
         })
     }
@@ -468,6 +480,13 @@ pub mod antigravity {
                 .collect(),
             skills_dirs: SKILL_DIRS,
             update_args: &["update"],
+            installer: Some(RuntimeInstaller {
+                unix_command: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+                unix_tools: &["curl", "bash", "tar"],
+                windows: WindowsInstaller::PowerShell(
+                    "irm https://antigravity.google/cli/install.ps1 | iex",
+                ),
+            }),
             npm_package: None,
         })
     }
@@ -580,9 +599,14 @@ pub mod copilot {
                 )
                 .collect(),
             skills_dirs: SKILL_DIRS,
-    update_args: &["update"],
-    npm_package: Some("@github/copilot"),
-})
+            update_args: &["update"],
+            installer: Some(RuntimeInstaller {
+                unix_command: "curl -fsSL https://gh.io/copilot-install | bash",
+                unix_tools: &["curl", "bash", "tar"],
+                windows: WindowsInstaller::WinGet("GitHub.Copilot"),
+            }),
+            npm_package: Some("@github/copilot"),
+        })
     }
     pub const SKILL_DIRS: &[&str] = &[".copilot/skills", ".agents/skills"];
 }
@@ -620,6 +644,11 @@ pub mod pi {
                 .collect(),
             skills_dirs: SKILL_DIRS,
             update_args: &["update"],
+            installer: Some(RuntimeInstaller {
+                unix_command: "curl -fsSL https://pi.dev/install.sh | sh",
+                unix_tools: &["curl", "bash", "sh", "cat"],
+                windows: WindowsInstaller::PowerShell("irm https://pi.dev/install.ps1 | iex"),
+            }),
             npm_package: Some("@earendil-works/pi-coding-agent"),
         })
     }
@@ -673,6 +702,7 @@ pub mod trae {
             efforts: common_efforts(),
             skills_dirs: SKILL_DIRS,
             update_args: &["update"],
+            installer: None,
             npm_package: None,
         })
     }
@@ -727,6 +757,13 @@ pub mod cursor_agent {
             efforts: vec![default_effort()],
             skills_dirs: SKILL_DIRS,
             update_args: &[],
+            installer: Some(RuntimeInstaller {
+                unix_command: "curl https://cursor.com/install -fsS | bash",
+                unix_tools: &["curl", "bash", "tar"],
+                windows: WindowsInstaller::PowerShell(
+                    "irm 'https://cursor.com/install?win32=true' | iex",
+                ),
+            }),
             npm_package: None,
         })
     }
@@ -796,6 +833,11 @@ pub mod grok {
             efforts: vec![default_effort()],
             skills_dirs: SKILL_DIRS,
             update_args: &["update"],
+            installer: Some(RuntimeInstaller {
+                unix_command: "curl -fsSL https://x.ai/cli/install.sh | bash",
+                unix_tools: &["curl", "bash"],
+                windows: WindowsInstaller::PowerShell("irm https://x.ai/cli/install.ps1 | iex"),
+            }),
             npm_package: None,
         })
     }
@@ -845,6 +887,11 @@ pub mod opencode {
             efforts: vec![default_effort()],
             skills_dirs: SKILL_DIRS,
             update_args: &["upgrade"],
+            installer: Some(RuntimeInstaller {
+                unix_command: "curl -fsSL https://opencode.ai/v2/install | bash",
+                unix_tools: &["curl", "bash", "tar"],
+                windows: WindowsInstaller::Npm("@opencode/cli"),
+            }),
             npm_package: None,
         })
     }
@@ -1134,5 +1181,59 @@ mod mid_turn_tests {
         for key in ["shell", "unknown", ""] {
             assert!(!for_key(key).accepts_input_mid_turn(), "{key}");
         }
+    }
+}
+
+#[test]
+fn installers_are_distinct_from_update_metadata() {
+    for (runtime, unix, windows) in [
+        (
+            Runtime::ClaudeCode,
+            "claude.ai/install.sh",
+            "claude.ai/install.ps1",
+        ),
+        (
+            Runtime::Codex,
+            "chatgpt.com/codex/install.sh",
+            "chatgpt.com/codex/install.ps1",
+        ),
+        (
+            Runtime::Antigravity,
+            "antigravity.google/cli/install.sh",
+            "antigravity.google/cli/install.ps1",
+        ),
+        (Runtime::Pi, "pi.dev/install.sh | sh", "pi.dev/install.ps1"),
+        (
+            Runtime::Copilot,
+            "gh.io/copilot-install",
+            "winget install GitHub.Copilot",
+        ),
+        (
+            Runtime::Cursor,
+            "cursor.com/install",
+            "cursor.com/install?win32=true",
+        ),
+        (Runtime::Grok, "x.ai/cli/install.sh", "x.ai/cli/install.ps1"),
+        (
+            Runtime::OpenCode,
+            "opencode.ai/v2/install",
+            "npm install -g @opencode/cli",
+        ),
+    ] {
+        let catalog = catalog_for(runtime).unwrap();
+        let installer = catalog.installer.unwrap();
+        assert!(installer.command(false).contains(unix));
+        assert!(installer.command(true).contains(windows));
+        assert!(!installer.command(false).contains("| cat"));
+        assert_eq!(
+            catalog.npm_package.is_some(),
+            matches!(
+                runtime,
+                Runtime::ClaudeCode | Runtime::Codex | Runtime::Pi | Runtime::Copilot
+            )
+        );
+    }
+    for runtime in [Runtime::Trae, Runtime::Omp] {
+        assert!(catalog_for(runtime).unwrap().installer.is_none());
     }
 }

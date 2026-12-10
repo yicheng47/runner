@@ -3,7 +3,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
-use crate::runtime_status::{OverrideValidationError, RuntimeCommandSource, RuntimeStatusResponse};
+use crate::runtime_status::{
+    installer_program, installer_tool, OverrideValidationError, RuntimeCommandSource,
+    RuntimeStatusResponse,
+};
 use crate::AppCore;
 
 pub use runner_core::protocol::runtime::RuntimeDefinition;
@@ -458,29 +461,105 @@ pub fn runtime_check_updates(state: &AppCore, force: bool) {
     );
 }
 
-/// argv, env and cwd for a global npm install of a runtime (#1171).
+fn installer_args(
+    runtime: Runtime,
+    installer: runner_core::protocol::RuntimeInstaller,
+    windows: bool,
+    use_shell_path: bool,
+) -> Vec<String> {
+    use runner_core::protocol::WindowsInstaller;
+    if !windows {
+        let mut pipeline = installer.command(false);
+        if runtime == Runtime::Pi {
+            // pi reads earlier prompts from /dev/tty but offers to exec pi only on a TTY stdout.
+            pipeline.push_str(" | cat");
+        }
+        if use_shell_path {
+            pipeline = format!(
+                "export PATH=\"$RUNNER_INSTALL_PATH\"; unset RUNNER_INSTALL_PATH; {pipeline}"
+            );
+        }
+        return vec!["-o".into(), "pipefail".into(), "-c".into(), pipeline];
+    }
+    match installer.windows {
+        WindowsInstaller::PowerShell(command) => {
+            let path = if use_shell_path {
+                "$env:PATH = $env:RUNNER_INSTALL_PATH; $env:RUNNER_INSTALL_PATH = $null; "
+            } else {
+                ""
+            };
+            vec![
+                "-NoProfile".into(),
+                "-ExecutionPolicy".into(),
+                "Bypass".into(),
+                "-Command".into(),
+                format!("$ErrorActionPreference = 'Stop'; {path}{command}"),
+            ]
+        }
+        WindowsInstaller::WinGet(id) => [
+            "install",
+            "--id",
+            id,
+            "--exact",
+            "--accept-source-agreements",
+            "--accept-package-agreements",
+        ]
+        .map(str::to_owned)
+        .into(),
+        WindowsInstaller::Npm(package) => vec!["install".into(), "-g".into(), package.into()],
+    }
+}
+
 pub fn runtime_install_spawn_spec(
     state: &AppCore,
     runtime: Runtime,
     size: (u16, u16),
 ) -> Result<crate::session::runtime::SpawnSpec> {
-    let package = crate::runtimes::adapter(runtime)
+    let installer = crate::runtimes::adapter(runtime)
         .catalog()
-        .and_then(|definition| definition.npm_package)
-        .ok_or_else(|| Error::msg(format!("{runtime} cannot be installed via npm")))?;
-    let shell_env = state
-        .runtime_shell_env
-        .read()
-        .map_err(|_| Error::msg("runtime shell environment lock poisoned"))?;
-    let path = crate::runtime_status::direct_chat_path(&shell_env);
-    let npm = crate::runtime_status::find_executable("npm", &path)
-        .ok_or_else(|| Error::msg("npm was not found on PATH; install Node.js first"))?;
-    Ok(state.sessions.update_spawn_spec(
-        npm.display().to_string(),
-        vec!["install".into(), "-g".into(), package.to_owned()],
+        .and_then(|definition| definition.installer)
+        .ok_or_else(|| Error::msg(format!("{runtime} requires manual installation")))?;
+    let (path, login_path) = {
+        let shell_env = state
+            .runtime_shell_env
+            .read()
+            .map_err(|_| Error::msg("runtime shell environment lock poisoned"))?;
+        (
+            crate::runtime_status::direct_chat_path(&shell_env),
+            shell_env.path.clone(),
+        )
+    };
+    let program = installer_program(installer, cfg!(windows), |tool| installer_tool(tool, &path))
+        .map_err(|tool| Error::msg(format!("{tool} was not found on PATH")))?;
+    // Discovery fallbacks hide pi's and Copilot's PATH prompts. Pass PATH as data, never shell code.
+    let install_path = login_path
+        .or_else(|| std::env::var("PATH").ok())
+        .filter(|path| {
+            if cfg!(windows) {
+                runtime == Runtime::Pi && !path.is_empty()
+            } else {
+                matches!(runtime, Runtime::Pi | Runtime::Copilot)
+                    && installer_program(installer, false, |name| installer_tool(name, path))
+                        .is_ok()
+            }
+        });
+    let mut spec = state.sessions.update_spawn_spec(
+        program.display().to_string(),
+        installer_args(runtime, installer, cfg!(windows), install_path.is_some()),
         runner_core::app_paths::home_dir(),
         size,
-    ))
+    );
+    if let Some(path) = install_path {
+        spec.env
+            .retain(|k, _| !k.eq_ignore_ascii_case("RUNNER_INSTALL_PATH"));
+        spec.env.insert("RUNNER_INSTALL_PATH".into(), path);
+    }
+    if runtime == Runtime::Codex {
+        spec.env
+            .retain(|k, _| !k.eq_ignore_ascii_case("CODEX_NON_INTERACTIVE"));
+        spec.env.insert("CODEX_NON_INTERACTIVE".into(), "1".into());
+    }
+    Ok(spec)
 }
 
 /// argv, env and cwd for a runtime's own update (#533): the effective

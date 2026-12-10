@@ -1516,3 +1516,117 @@ fn command_preview_reflects_saved_prompt_conflicts_and_malformed_opencode_env() 
         }
     }
 }
+
+#[test]
+fn installer_programs_and_argv_use_host_tools_and_static_commands() {
+    use std::path::PathBuf;
+    let installer = |runtime| {
+        crate::runtimes::adapter(runtime)
+            .catalog()
+            .unwrap()
+            .installer
+            .unwrap()
+    };
+    let pi = installer(Runtime::Pi);
+    assert_eq!(
+        installer_args(Runtime::Pi, pi, false, false),
+        [
+            "-o",
+            "pipefail",
+            "-c",
+            "curl -fsSL https://pi.dev/install.sh | sh | cat"
+        ]
+    );
+    for tool in ["curl", "bash", "sh", "cat"] {
+        assert_eq!(
+            installer_program(pi, false, |name| (name != tool).then(|| name.into())),
+            Err(tool)
+        );
+    }
+    for preferred in ["pwsh.exe", "powershell.exe"] {
+        let names = ["pwsh.exe", "powershell.exe"];
+        let available = &names[names.iter().position(|name| *name == preferred).unwrap()..];
+        assert_eq!(
+            installer_program(pi, true, |name| available
+                .contains(&name)
+                .then(|| name.into())),
+            Ok(PathBuf::from(preferred))
+        );
+    }
+    assert_eq!(installer_program(pi, true, |_| None), Err("PowerShell"));
+    assert_eq!(
+        installer_args(Runtime::Pi, pi, true, false),
+        [
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            "$ErrorActionPreference = 'Stop'; irm https://pi.dev/install.ps1 | iex"
+        ]
+    );
+    assert_eq!(
+        installer_args(Runtime::Pi, pi, true, true)[4],
+        "$ErrorActionPreference = 'Stop'; $env:PATH = $env:RUNNER_INSTALL_PATH; $env:RUNNER_INSTALL_PATH = $null; irm https://pi.dev/install.ps1 | iex"
+    );
+    let copilot = installer(Runtime::Copilot);
+    assert_eq!(installer_program(copilot, true, |_| None), Err("winget"));
+    assert_eq!(
+        installer_args(Runtime::Copilot, copilot, true, false),
+        [
+            "install",
+            "--id",
+            "GitHub.Copilot",
+            "--exact",
+            "--accept-source-agreements",
+            "--accept-package-agreements"
+        ]
+    );
+    let opencode = installer(Runtime::OpenCode);
+    assert_eq!(installer_program(opencode, true, |_| None), Err("npm"));
+    assert_eq!(
+        installer_args(Runtime::OpenCode, opencode, true, false),
+        ["install", "-g", "@opencode/cli"]
+    );
+}
+
+#[test]
+fn codex_install_spec_suppresses_launch_without_changing_display_command() {
+    let bin = tempfile::tempdir().unwrap();
+    for name in ["pwsh.exe", "bash", "curl", "sh", "tar", "cat"] {
+        let path = bin.path().join(name);
+        std::fs::write(&path, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let core = crate::test_support::test_core();
+    crate::test_support::isolate_runtime_path(&core, Some(bin.path()));
+    let pi = runtime_install_spawn_spec(&core, Runtime::Pi, (90, 28)).unwrap();
+    assert_eq!(
+        pi.env["RUNNER_INSTALL_PATH"],
+        bin.path().display().to_string()
+    );
+    assert!(pi.args.last().unwrap().contains("RUNNER_INSTALL_PATH"));
+    let spec = runtime_install_spawn_spec(&core, Runtime::Codex, (90, 28)).unwrap();
+    assert_eq!(spec.env["CODEX_NON_INTERACTIVE"], "1");
+    let row = runtime_status_list(&core)
+        .unwrap()
+        .runtimes
+        .into_iter()
+        .find(|r| r.name == Runtime::Codex)
+        .unwrap();
+    assert!(row.can_install);
+    assert!(!row
+        .install_command
+        .unwrap()
+        .contains("CODEX_NON_INTERACTIVE"));
+    assert_eq!(
+        spec.command,
+        bin.path()
+            .join(if cfg!(windows) { "pwsh.exe" } else { "bash" })
+            .display()
+            .to_string()
+    );
+}

@@ -303,7 +303,10 @@ impl NativeRoot {
             .capture_key_down(move |event, window, cx| {
                 if event.keystroke.key == "escape" {
                     usage_root.update(cx, |this, cx| {
-                        if this.usage.close() {
+                        if this.agent_update.is_some() && this.quit_dialog.is_none() {
+                            cx.stop_propagation();
+                            this.close_agent_update(window, cx);
+                        } else if this.usage.close() {
                             cx.stop_propagation();
                             cx.notify();
                         } else if this.sidebar_switcher.open {

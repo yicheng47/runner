@@ -5136,6 +5136,7 @@ fn generic_adapter_latch_first_and_non_osc_silence_baseline_end_to_end() {
         icon: "terminal.svg",
         min_version: None,
         update_args: &[],
+        installer: None,
         npm_package: None,
     };
     static GENERIC: crate::runtimes::generic::GenericAdapter =
