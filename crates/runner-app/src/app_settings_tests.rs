@@ -309,7 +309,8 @@ fn zoom_values_snap_and_nudge_within_the_shipped_domain() {
 #[test]
 fn panel_corner_radius_values_snap_and_nudge_within_the_shipped_domain() {
     assert_eq!(AppSettings::default().panel_corner_radius, 10.);
-    assert_eq!(normalize_panel_corner_radius(9.), 10.);
+    assert_eq!(normalize_panel_corner_radius(9.), 8.);
+    assert_eq!(normalize_panel_corner_radius(9.1), 10.);
     assert_eq!(normalize_panel_corner_radius(99.), 16.);
     assert_eq!(normalize_panel_corner_radius(1.), 0.);
     assert_eq!(normalize_panel_corner_radius(0.), 0.);
