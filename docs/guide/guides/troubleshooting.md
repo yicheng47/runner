@@ -23,7 +23,7 @@ For runtimes with a **Status hooks** switch (Copilot CLI), turning it off switch
 3. Check the chat's working directory and model choice. Select a model available to that agent and account, or use its default.
 4. Read the terminal for an authentication, folder trust or provider error. Runner cannot complete the provider's login for you.
 
-On Windows, npm shims need Node.js, and Claude Code and pi's bash tool need Git for Windows. Cursor, Grok and other newer integrations have platform-specific validation gaps listed under [Supported agents](../reference/supported-agents.md). An enabled runtime is not a guarantee that its provider supports every platform.
+On Windows, agents packaged as Node scripts need Node.js. Claude Code and pi's bash tool need Git for Windows. Cursor, Grok and other newer integrations have platform-specific validation gaps listed under [Supported agents](../reference/supported-agents.md). An enabled runtime is not a guarantee that its provider supports every platform.
 
 ## The `runner` command is missing
 

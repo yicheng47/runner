@@ -612,7 +612,7 @@ impl SessionManager {
             && (plan.resuming
                 || first_turn
                     .is_none_or(|b| b.len() <= router::runtime::FIRST_TURN_ARGV_MAX_BYTES)))
-        .then(|| launch::unwrap_windows_node_shim(spec))
+        .then(|| launch::unwrap_windows_cmd_shim(spec))
         .flatten();
         #[cfg(windows)]
         let first_turn = first_turn
@@ -687,11 +687,11 @@ impl SessionManager {
         let (args, delivered_via_argv) = match windows_shim {
             Some(shim)
                 if launch::windows_command_line_utf16_len(
-                    &shim.node,
+                    &shim.program,
                     shim.prefix_args.iter().chain(&args).map(String::as_str),
                 ) <= launch::WINDOWS_CREATE_PROCESS_ARGV_SAFE_LIMIT =>
             {
-                spec.command = shim.node;
+                spec.command = shim.program;
                 if let Some(p) = shim.node_path_prefix.as_deref() {
                     launch::merge_windows_node_path(
                         &mut spec.env,
