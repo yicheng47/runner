@@ -8,16 +8,16 @@ Use [Full smoke test procedure](../full-smoke-test.md) for authorization, candid
 
 | Area | File | Cases | Smoke | Additional full |
 | --- | --- | ---: | ---: | ---: |
-| Runtime lifecycle, conversation identity, status and hooks | [runtimes.md](runtimes.md) | 63 | 10 | 53 |
-| Native terminal rendering, input, resize, history, find, clipboard and settings | [terminal.md](terminal.md) | 58 | 5 | 53 |
-| Windows, tabs, panes, sidebar and its Active view, cwd, drawers, worktrees and right sidebar files and changes | [workspace.md](workspace.md) | 91 | 6 | 85 |
+| Runtime lifecycle, conversation identity, status and hooks | [runtimes.md](runtimes.md) | 65 | 10 | 55 |
+| Native terminal rendering, input, resize, history, find, clipboard and settings | [terminal.md](terminal.md) | 59 | 5 | 54 |
+| Windows, tabs, panes, sidebar and its Active view, cwd, drawers, worktrees and right sidebar files and changes | [workspace.md](workspace.md) | 93 | 6 | 87 |
 | Crews, missions, membership, delivery, asks, feed, linked chats and reports | [missions.md](missions.md) | 57 | 5 | 52 |
-| Quit, daemon lifetime, reconnect and recovery | [daemon.md](daemon.md) | 24 | 4 | 20 |
-| Agents, first-run setup, Claude accounts, settings, themes, list preferences, language, notifications, privacy, skills, MCP, right sidebar, launch flags, installation and updates | [settings.md](settings.md) | 90 | 4 | 86 |
-| Candidate CLI commands, output, feeds and connection | [cli.md](cli.md) | 17 | 4 | 13 |
-| Remote access: account, pairing, remote windows, terminals and missions | [remote.md](remote.md) | 62 | 6 | 56 |
+| Quit, daemon lifetime, reconnect and recovery | [daemon.md](daemon.md) | 26 | 4 | 22 |
+| Agents, first-run setup, Claude accounts, settings, themes, list preferences, language, notifications, privacy, skills, MCP, right sidebar, launch flags, installation and updates | [settings.md](settings.md) | 93 | 4 | 89 |
+| Candidate CLI commands, output, feeds and connection | [cli.md](cli.md) | 18 | 4 | 14 |
+| Remote access: account, pairing, remote windows, terminals and missions | [remote.md](remote.md) | 64 | 6 | 58 |
 | Linux desktop, input, packages, updates, service and hosted remote acceptance | [linux.md](linux.md) | 8 | 0 | 8 |
-| **Total** | | **470** | **44** | **426** |
+| **Total** | | **483** | **44** | **439** |
 
 `regression/` holds this README and one table file per area, with feature sections. Historical feature records remain in `../archive/` and are never edited to turn their old result into a current result. New run results live separately under `docs/tests/runs/`: feature/bug QA runs use `<issue>-<slug>-<platform>.md`, and full smoke or release runs use `YYYY-MM-DD-<platform>.md`, where platform is `mac`, `win`, `linux` or `both`. Repeated runs on the same issue or smoke date append a separately identified candidate/attempt block to that file. Existing dated filenames remain stable. No run record is needed merely to edit this suite.
 
@@ -67,6 +67,8 @@ Follow the results table with findings (expected/actual, minimal repro, severity
 When a feature's test record is archived in a [release's docs sweep](../../../AGENTS.md#docs-sweep-at-release), add its lasting live checks here, or have the record state why none apply. Trace every promoted case to its record/spec/issue/code, reconcile its expectation with current code, set platform/needs/tier and retain the evidence requirements. Results, temporary investigation recipes and automated-only assertions stay with the run/archive or owning test. Change navigation/counts when adding or retiring rows, check all relative links with a script and review at least two cases per area against origin and current code.
 
 ## Not carried over
+
+The 0.21.3 sweep added 15 full-tier cases and retired 2 superseded ones (net +13): `WS-CARD-05` replacing retired `WS-CARD-04` for #1647/#1649/#1655 (also reconciling `WS-CARD-03` to 5 px gutters and updating `SET-THEME-01` to the archived [#1647 spec](../../features/archive/1647-pane-elevation.md)), `WS-ACTIVE-06` replacing retired `WS-ACTIVE-03` for #1588 (#1616), `WS-PANE-10` from #1437 (#1622; also reconciling `WS-SIDEBAR-06` with the modifier latch and #1649's 150 ms restore), `WS-SIDEBAR-09` from #1619/#1623/#1584 (#1621, #1633), `TERM-RENDER-09` from #1618 (#1620), `SET-PREF-05` from #1568 (#1612), `SET-USAGE-10` from #1610, `SET-NOTIF-10` from #1559 (#1561), `RT-START-11` from #1602 Phase 1 (#1625), `RT-OPENCODE-04` from #1617/#1635 (#1644, #1656; also extending `RT-START-03` to Windows native `.exe` `.cmd` shims), `DAE-CRASH-04` from #1626 (#1634), `DAE-IO-02` from #1637 (#1642), `CLI-WAIT-01` from #1329 (#1608; also reconciling `CLI-FEED-01` to `--watch`), `REMOTE-WS-07` from #1627/#1628 (#1629), and `REMOTE-LINK-04` from #1643. Promotion establishes no new pass: recorded run gaps — including native Linux checks, Claude Code replies blocked by expired login on the Windows #1602 host, the Windows #1568 expanded background-task list fixture, bare-`Ctrl` hold pill capture and waived Animation Effects / 125%–150% DPI / sleep-wake checks on Windows (#1653), Windows Notification Center and installer toast-icon checks (#1559), and post-QA Windows verification of #1655 light frosted-veil selections — remain in their run records and PRs.
 
 The 0.21.2 sweep added 13 full-tier cases and retired 1 superseded one (net +12): `WS-CREATE-22` from #1555 (#1583), `WS-CREATE-23`, `WS-SIDEBAR-07` and `REMOTE-WS-06` from #1590/#1417 (#1591), `WS-SIDEBAR-08` and `SET-SIDEBAR-01` from #1330 Phase 1a (#1574, #1582), `WS-FEEDBACK-01` from #1529 (#1603), `WS-PALETTE-03` from #1482 (#1589), `WS-PALETTE-04` replacing retired `WS-PALETTE-01` for #1576 (#1600), `WS-CHROME-09` from #1577 (#1581), `DAE-IO-01` and `REMOTE-WS-05` from #1511/#1507 (#1587), and `REMOTE-TERM-13` from #1518/#1592 (#1598, #1594). `TERM-GFX-01` now points to the archived [#1489 spec](../../features/archive/1489-kitty-graphics-protocol.md). Promotion establishes no new pass: recorded run gaps — including native Windows and Linux live checks across this release's changes (#1330/#1582, #1590/#1417, #1529, #1482, #1576, #1577, #1555, #1511/#1507, #1592), physical MacBook sleep/DarkWake/FullWake and display-sleep/clamshell checks (#1518), live Wi-Fi/proxy transitions and 3 s silent-socket probe timeouts (#1592), the live hosted-relay retryable placement Retry toast (#1529), native macOS IME composition in the inline project editor (#1590), held-modifier shortcut pill capture (#1330), and waived hover-tooltip variants (#1482) — remain in their run records and PRs.
 
