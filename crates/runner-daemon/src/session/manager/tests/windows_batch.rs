@@ -311,6 +311,156 @@ fn windows_npm_shim_unwraps_multiline_first_turn_over_real_pty() {
 }
 
 #[cfg(windows)]
+fn write_npm_opencode_shim(dir: &Path, flags: &str) -> (PathBuf, PathBuf) {
+    let shim = dir.join("opencode.cmd");
+    let exe_dir = dir.join(r"node_modules\@opencode\cli\bin");
+    std::fs::create_dir_all(&exe_dir).unwrap();
+    let body = format!(
+        "@ECHO off\r\n\
+         GOTO start\r\n\
+         :find_dp0\r\n\
+         SET dp0=%~dp0\r\n\
+         EXIT /b\r\n\
+         :start\r\n\
+         SETLOCAL\r\n\
+         CALL :find_dp0\r\n\
+         \"%dp0%\\node_modules\\@opencode\\cli\\bin\\opencode.exe\" {flags}  %*\r\n"
+    );
+    std::fs::write(&shim, body).unwrap();
+    (shim, exe_dir.join("opencode.exe"))
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_npm_opencode_shim_starts_native_exe_with_prompt_over_real_pty() {
+    let dir = tempfile::tempdir().unwrap();
+    // Use a native argv probe so this PTY never starts a model.
+    let (shim, exe) = write_npm_opencode_shim(dir.path(), "--require=./argv-probe.cjs --eval=0 --");
+    let node = host_node_dir().join("node.exe");
+    if std::fs::hard_link(&node, &exe).is_err() {
+        std::fs::copy(&node, &exe).unwrap();
+    }
+    std::fs::write(
+        dir.path().join("argv-probe.cjs"),
+        "const fs = require('fs');\n\
+         fs.writeFileSync('argv.tmp', JSON.stringify(process.argv));\n\
+         fs.renameSync('argv.tmp', 'argv.json');\n\
+         setInterval(() => {}, 1000);\n",
+    )
+    .unwrap();
+
+    let command = shim.to_str().unwrap();
+    let mut role = role(command, &[]);
+    role.runtime = Runtime::OpenCode.key().into();
+    let goal = "first line\nsecond line @mention";
+    let first_turn = router::prompt::compose_member_native_first_turn(Some(goal));
+    let expected_prompt = format!("{first_turn} ");
+    let pool = pool_with_schema();
+    let mut mission = mission();
+    mission.crew_id = Some("c".into());
+    mission.cwd = Some(dir.path().to_str().unwrap().into());
+    let mut slot = slot_for(&role);
+    slot.id = insert_crew_role(&pool, &mission.id, &role.id);
+    let mission_dir = runner_core::event_log::path::mission_dir(
+        dir.path(),
+        mission.crew_id.as_deref(),
+        &mission.id,
+    );
+    std::fs::create_dir_all(&mission_dir).unwrap();
+    let mgr = manager_with_runtime(
+        Default::default(),
+        Arc::new(crate::session::pty_runtime::PtyRuntime::new()),
+    );
+    let spawned = mgr
+        .spawn(
+            &mission,
+            &role,
+            &slot,
+            dir.path(),
+            mission_dir.join("events.ndjson"),
+            Arc::clone(&pool),
+            capture_for(&mgr),
+            Some(first_turn),
+        )
+        .unwrap();
+
+    let output = dir.path().join("argv.json");
+    wait_until(Duration::from_secs(15), || output.is_file());
+    let pending_first_turn = mgr
+        .session_state(&spawned.id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .handle
+        .as_ref()
+        .expect("live native process")
+        .pending_first_turn
+        .is_some();
+    mgr.kill(&spawned.id).unwrap();
+    wait_until(Duration::from_secs(15), || !mgr.session_live(&spawned.id));
+
+    let argv: Vec<String> = serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+    assert_eq!(Path::new(&argv[0]), exe);
+    assert!(
+        argv.windows(2)
+            .any(|pair| pair == ["--prompt", expected_prompt.as_str()]),
+        "{argv:?}"
+    );
+    assert!(!pending_first_turn);
+    let row = crate::repo::session::get_row(&pool.get().unwrap(), &spawned.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.agent_command.as_deref(), Some(command));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_npm_opencode_shim_queues_oversized_prompt_for_batch_paste() {
+    let dir = tempfile::tempdir().unwrap();
+    let (shim, exe) = write_npm_opencode_shim(dir.path(), "");
+    std::fs::write(exe, "").unwrap();
+    let command = shim.to_str().unwrap();
+    let mut role = role(command, &[]);
+    role.runtime = Runtime::OpenCode.key().into();
+    let goal = "a".repeat(30_500);
+    let pool = pool_with_schema();
+    insert_crew_role(&pool, "opencode-oversized", &role.id);
+    let fake = fake_runtime();
+    let mgr = mgr_with_fake(None, fake.clone());
+    let spawned = mgr
+        .spawn_direct(
+            &role,
+            DirectLaunch {
+                cwd: Some(dir.path().to_str().unwrap().into()),
+                initial_prompt: Some(goal.clone()),
+                ..Default::default()
+            },
+            dir.path(),
+            Arc::clone(&pool),
+            capture(),
+        )
+        .unwrap();
+
+    let spec = fake.last_spawn_spec().unwrap();
+    assert_eq!(spec.command, command);
+    assert!(!spec.args.iter().any(|arg| arg == "--prompt"));
+    let state = mgr.session_state(&spawned.id).unwrap();
+    let pending = state
+        .lock()
+        .unwrap()
+        .handle
+        .as_ref()
+        .unwrap()
+        .pending_first_turn
+        .as_ref()
+        .expect("oversized prompt queued for paste fallback")
+        .body
+        .clone();
+    assert_eq!(pending, format!("{goal} "));
+    mgr.kill(&spawned.id).unwrap();
+}
+
+#[cfg(windows)]
 #[test]
 fn windows_pnpm_shim_unwraps_and_prepends_node_path_over_real_pty() {
     let dir = tempfile::tempdir().unwrap();

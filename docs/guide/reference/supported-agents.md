@@ -108,7 +108,7 @@ All listed runtimes except TRAE CLI 2.0 are enabled by default when detected. Th
 ## Platform and resume notes
 
 - Runner ships for macOS (Apple Silicon and Intel) and Windows x64. References to Linux above describe a runtime adapter's behavior; the Linux beta's install and validation scope is in [Install Runner](../getting-started/install.md).
-- Windows agents run natively, without WSL. Claude Code and pi's bash tool need Git for Windows. npm-installed agents need Node.js; Copilot's npm installation requires Node.js 22. PowerShell 7 is optional.
+- Windows agents run natively, without WSL. Claude Code and pi's bash tool need Git for Windows. Agents packaged as Node scripts need Node.js. Copilot's npm installation requires Node.js 22. Runner can launch the native executable behind a recognized package manager shim, including OpenCode's npm `opencode.cmd`, and pass the initial prompt directly. PowerShell 7 is optional.
 - Antigravity CLI and pi have Windows implementation paths but no completed native Windows smoke check. Cursor, Grok, OpenCode v2 and TRAE CLI 2.0 also have Windows validation gaps.
 - Grok chats, missions and stop/resume were checked on macOS; full app-relaunch persistence remains unverified. Switching an already loaded Grok dashboard conversation updates Runner's resume key on the next prompt, not an idle dashboard switch.
 - A resume key identifies the runtime's conversation. The runtime must still have that conversation history. Working/idle and needs-input indicators depend on the runtime's reporting and do not certify completion of a task.
