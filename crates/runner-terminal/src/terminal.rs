@@ -591,7 +591,7 @@ enum MirrorCommand {
         bytes: Vec<u8>,
         reply: Sender<(bool, bool)>,
     },
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     FeedOutputAt {
         seq: u64,
         bytes: Vec<u8>,
@@ -3741,7 +3741,7 @@ impl MirrorActor {
                 let needs_resync = std::mem::take(&mut self.handoff_resync_needed);
                 let _ = reply.send((parsed, needs_resync));
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             MirrorCommand::FeedOutputAt {
                 seq,
                 bytes,
@@ -6902,8 +6902,7 @@ impl TerminalMirror {
         *self.shared.after_drain_slice.lock().unwrap() = hook;
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_feed_at(&self, seq: u64, bytes: &[u8], now: Instant) {
+    pub fn test_feed_at(&self, seq: u64, bytes: &[u8], now: Instant) {
         let (tx, rx) = mpsc::channel();
         if self
             .cmd_tx

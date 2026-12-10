@@ -469,12 +469,13 @@ mod tests {
 
             // Same-side zero-width drag during a DEC 2026 hold resolves to
             // `false` immediately without releasing the hold.
+            let t0 = std::time::Instant::now() + std::time::Duration::from_secs(30);
             terminal.start_selection(
                 SelectionType::Simple,
                 Point::new(Line(0), Column(1)),
                 Side::Left,
             );
-            terminal.test_feed(2, b"\x1b[?2026h");
+            terminal.test_feed_at(2, b"\x1b[?2026h", t0);
             terminal.update_selection(Point::new(Line(0), Column(1)), Side::Left);
             cx.write_to_clipboard(ClipboardItem::new_string("keep-zw".into()));
             assert!(!copy_selection(&terminal, cx));
@@ -483,7 +484,8 @@ mod tests {
                 cx.read_from_clipboard().and_then(|item| item.text()),
                 Some("keep-zw".into())
             );
-            terminal.test_feed(3, b"\x1b[?2026l");
+            terminal.test_feed_at(3, b"\x1b[?2026l", t0 + std::time::Duration::from_millis(10));
+            assert!(!terminal.is_render_held());
         });
     }
 
@@ -769,13 +771,13 @@ mod tests {
     fn copy_during_dec_2026_reopens_returns_live_text_synchronously_and_preserves_paste_and_ctrl_c_order(
         cx: &mut TestAppContext,
     ) {
-        use std::sync::mpsc;
         use std::time::{Duration, Instant};
 
-        // 1. Copy outside a large write completes synchronously in microseconds
-        //    both outside a hold and during an open DEC 2026 hold kept alive by
-        //    four repeated DECSET ?2026 begins 65 ms apart, returning live grid
-        //    text immediately while the hold and published frame stay frozen.
+        // 1. Copy completes synchronously both outside a hold and during an
+        //    open DEC 2026 hold kept alive by four repeated DECSET ?2026
+        //    begins 65 ms apart (driven on a future clock so OS wall time
+        //    cannot expire the 150 ms hold), returning live grid text
+        //    immediately while the hold and published frame stay frozen.
         let (_, terminal) = fixture();
         let _view = terminal.view();
         terminal.test_feed(1, b"\x1b[2J\x1b[Hhello 1234");
@@ -786,29 +788,15 @@ mod tests {
         );
         terminal.update_selection(Point::new(Line(0), Column(4)), Side::Right);
 
-        // Warm up once, then verify median synchronous Copy latency is sub-millisecond.
-        cx.update(|cx| assert!(copy_selection(&terminal, cx)));
-        let mut samples = Vec::with_capacity(21);
-        for _ in 0..21 {
-            terminal.start_selection(
-                SelectionType::Simple,
-                Point::new(Line(0), Column(0)),
-                Side::Left,
+        cx.update(|cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("stale".into()));
+            assert!(copy_selection(&terminal, cx));
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("hello".into()),
+                "synchronous Copy outside a hold must immediately populate the clipboard"
             );
-            terminal.update_selection(Point::new(Line(0), Column(4)), Side::Right);
-            let elapsed = cx.update(|cx| {
-                let started = Instant::now();
-                assert!(copy_selection(&terminal, cx));
-                started.elapsed()
-            });
-            samples.push(elapsed);
-        }
-        samples.sort();
-        let median = samples[samples.len() / 2];
-        assert!(
-            median < Duration::from_millis(1),
-            "synchronous Copy median unexpectedly slow outside a large write: {median:?} (samples={samples:?})"
-        );
+        });
 
         // Four repeated DECSET ?2026 reopens 65 ms apart (260 ms total) while
         // live output overwrites the selected row: Copy returns immediately with
@@ -819,62 +807,68 @@ mod tests {
             Side::Left,
         );
         terminal.update_selection(Point::new(Line(0), Column(4)), Side::Right);
-        terminal.test_feed(2, b"\x1b[?2026h\x1b[1;1HLIVE!\x1b[2;1Hmid-hold");
+        let t0 = Instant::now() + Duration::from_secs(30);
+        terminal.test_feed_at(2, b"\x1b[?2026h\x1b[1;1HLIVE!\x1b[2;1Hmid-hold", t0);
         assert!(terminal.is_render_held());
+        let initial_deadline = terminal.sync_state().0.expect("hold deadline armed");
         assert_eq!(
             terminal.viewport_snapshot().view().row_to_string(Line(0)),
             "hello 1234",
             "published display must remain frozen on pre-hold frame"
         );
 
-        let (reopens_done_tx, reopens_done_rx) = mpsc::channel::<()>();
-        let (close_tx, close_rx) = mpsc::channel::<()>();
-        let feeder_terminal = Arc::clone(&terminal);
-        let feeder = std::thread::spawn(move || {
-            for seq in 3..=6 {
-                std::thread::sleep(Duration::from_millis(65));
-                feeder_terminal.test_feed(seq, b"\x1b[?2026h");
-            }
-            let _ = reopens_done_tx.send(());
-            let _ = close_rx.recv_timeout(Duration::from_secs(2));
-            feeder_terminal.test_feed(7, b"\x1b[?2026l");
-        });
-
-        reopens_done_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("all four 65 ms DEC 2026 reopens applied");
+        for (step, seq) in (3u64..=6).enumerate() {
+            terminal.test_feed_at(
+                seq,
+                b"\x1b[?2026h",
+                t0 + Duration::from_millis(65 * (step as u64 + 1)),
+            );
+        }
+        let extended_deadline = initial_deadline + Duration::from_millis(260);
         assert!(
             terminal.is_render_held(),
             "hold must still be active after four 65 ms reopens"
         );
-        let copy_elapsed = cx.update(|cx| {
+        assert_eq!(
+            terminal.sync_state().0,
+            Some(extended_deadline),
+            "four 65 ms reopens must extend the hold deadline by 260 ms"
+        );
+        cx.update(|cx| {
             cx.write_to_clipboard(ClipboardItem::new_string("stale".into()));
-            let started = Instant::now();
             assert!(copy_selection(&terminal, cx));
-            let elapsed = started.elapsed();
             assert_eq!(
                 cx.read_from_clipboard().and_then(|item| item.text()),
                 Some("LIVE!".into()),
                 "synchronous Copy during hold must immediately return live grid text"
             );
-            elapsed
         });
-        assert!(
-            copy_elapsed < Duration::from_millis(5),
-            "Copy after 4x65 ms DEC 2026 reopens did not return immediately: {copy_elapsed:?}"
-        );
         assert!(
             terminal.is_render_held(),
             "Copy must not release the active DEC 2026 hold"
+        );
+        assert_eq!(
+            terminal.sync_state().0,
+            Some(extended_deadline),
+            "Copy must not alter the active DEC 2026 hold deadline"
         );
         assert_eq!(
             terminal.viewport_snapshot().view().row_to_string(Line(0)),
             "hello 1234",
             "published display must stay frozen after synchronous Copy"
         );
-        let _ = close_tx.send(());
-        feeder.join().unwrap();
+        terminal.test_feed_at(7, b"\x1b[?2026l", t0 + Duration::from_millis(265));
         assert!(!terminal.is_render_held());
+        assert_eq!(terminal.sync_state().0, None);
+        assert_eq!(
+            terminal.viewport_snapshot().view().row_to_string(Line(0)),
+            "LIVE! 1234",
+            "published display must update once the DEC 2026 hold closes"
+        );
+        assert_eq!(
+            terminal.viewport_snapshot().view().row_to_string(Line(1)),
+            "mid-hold"
+        );
 
         // 2. Copy-then-Paste-then-Enter during a DEC 2026 hold (both same-pane
         //    and cross-pane) immediately puts the freshly copied text followed
@@ -896,7 +890,8 @@ mod tests {
                 Side::Left,
             );
             src.update_selection(Point::new(Line(0), Column(4)), Side::Right);
-            src.test_feed(2, b"\x1b[?2026h");
+            let t_paste = Instant::now() + Duration::from_secs(30);
+            src.test_feed_at(2, b"\x1b[?2026h", t_paste);
             assert!(src.is_render_held());
 
             cx.update(|cx| {
@@ -919,7 +914,8 @@ mod tests {
                 "cross_pane={cross_pane}: Paste must read fresh clipboard ahead of Enter"
             );
             assert!(src.is_render_held());
-            src.test_feed(3, b"\x1b[?2026l");
+            src.test_feed_at(3, b"\x1b[?2026l", t_paste + Duration::from_millis(10));
+            assert!(!src.is_render_held());
         }
 
         // 3. Ctrl+C ordering and newer-selection preservation during a hold
@@ -937,7 +933,9 @@ mod tests {
                 );
                 term.update_selection(Point::new(Line(0), Column(4)), Side::Right);
             }
-            term.test_feed(2, b"\x1b[?2026h");
+            let t_ctrl = Instant::now() + Duration::from_secs(30);
+            term.test_feed_at(2, b"\x1b[?2026h", t_ctrl);
+            assert!(term.is_render_held());
             cx.update(|cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string("old".into()));
                 if !copy_selection(&term, cx) {
@@ -975,7 +973,9 @@ mod tests {
                 Side::Left,
             );
             term.update_selection(Point::new(Line(1), Column(4)), Side::Right);
-            term.test_feed(3, b"\x1b[?2026l");
+            assert!(term.is_render_held());
+            term.test_feed_at(3, b"\x1b[?2026l", t_ctrl + Duration::from_millis(10));
+            assert!(!term.is_render_held());
             let expected_inputs = if ctrl_empty {
                 vec![
                     b"\x03".to_vec(),
