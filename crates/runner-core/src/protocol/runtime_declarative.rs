@@ -135,7 +135,58 @@ impl DeclarativeRuntimeSpec {
     }
 }
 
-pub const DECLARATIVE_SPECS: &[DeclarativeRuntimeSpec] = &[];
+static OMP_PERMISSIONS: Permissions = Permissions {
+    equals_on_bool: true,
+    ..Permissions::baseline(
+        &[
+            ("--yolo", false),
+            ("--auto-approve", false),
+            ("--approval-mode", true),
+        ],
+        Some(&["--yolo"]),
+    )
+};
+
+pub const DECLARATIVE_SPECS: &[DeclarativeRuntimeSpec] = &[DeclarativeRuntimeSpec {
+    runtime: Runtime::Omp,
+    display_name: "oh-my-pi",
+    command: "omp",
+    description: "oh-my-pi coding agent (bring your own model provider)",
+    install_url: "https://github.com/can1357/oh-my-pi",
+    default_enabled: true,
+    default_args: &[],
+    default_env: &[],
+    strip_role_value_flags: &[],
+    first_turn: FirstTurnDelivery::DoubleDash,
+    system_prompt: SystemPromptDelivery::FileFlag("--append-system-prompt"),
+    permissions: &OMP_PERMISSIONS,
+    mission_dir_flag: Some("--add-dir"),
+    model_flag: Some("--model"),
+    effort_flag: Some("--thinking"),
+    effort_lowercase: true,
+    effort_needs_launch_model: false,
+    static_models: &[],
+    static_efforts: &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+    resume: ResumeStrategy::SessionId {
+        create_flag: "--session-id",
+        resume_flag: "--session-id",
+        prepend: false,
+    },
+    skills_dirs: &[".omp/agent/skills", ".agents/skills"],
+    managed_skill_root: Some(".agents/skills"),
+    osc_7501: Osc7501Policy {
+        root_app: Some("omp"),
+        idle_completes: false,
+        cancel_interrupt: true,
+        suppress_child_tasks: false,
+    },
+    title_decorations: &["omp", "oh-my-pi"],
+    custom_flags_placeholder: "--no-lsp --profile work",
+    icon: "omp.svg",
+    min_version: Some("19.4.11"),
+    update_args: &[],
+    npm_package: None,
+}];
 
 pub fn declarative_spec(runtime: Runtime) -> Option<&'static DeclarativeRuntimeSpec> {
     DECLARATIVE_SPECS
@@ -305,5 +356,92 @@ mod tests {
         assert_eq!(decoded, generic);
         assert!(!decoded.supports_resume);
         assert!(decoded.generic_baseline);
+    }
+
+    #[test]
+    fn omp_declarative_spec_catalog_permissions_and_titles() {
+        let spec = declarative_spec(Runtime::Omp).expect("Runtime::Omp declarative spec");
+        assert_eq!(Runtime::Omp.key(), "omp");
+        assert_eq!(Runtime::Omp.display_name(), "oh-my-pi");
+        assert_eq!(Runtime::Omp.command(), Some("omp"));
+        assert_eq!(Runtime::Omp.managed_skill_root(), Some(".agents/skills"));
+
+        let catalog = crate::protocol::runtime_metadata::catalog_for(Runtime::Omp)
+            .expect("Runtime::Omp catalog");
+        assert_eq!(catalog.name, Runtime::Omp);
+        assert_eq!(catalog.display_name, "oh-my-pi");
+        assert_eq!(catalog.command, "omp");
+        assert!(catalog.default_enabled);
+        assert!(!catalog.native_fork);
+        assert_eq!(catalog.min_version, spec.min_version);
+        assert!(catalog.update_args.is_empty());
+        assert_eq!(catalog.npm_package, None);
+        assert_eq!(
+            catalog.skills_dirs,
+            &[".omp/agent/skills", ".agents/skills"]
+        );
+        assert_eq!(catalog.models.len(), 1);
+        assert_eq!(catalog.models[0].value, "");
+        assert_eq!(
+            catalog
+                .efforts
+                .iter()
+                .map(|option| option.value.as_str())
+                .collect::<Vec<_>>(),
+            ["", "off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        );
+        assert!(catalog.capabilities.generic_baseline);
+        assert!(catalog.capabilities.supports_resume);
+        assert!(!catalog.capabilities.usage);
+        assert!(!catalog.capabilities.global_skill_toggle);
+        assert!(!catalog.capabilities.codex_speed);
+        assert!(!catalog.capabilities.effort_needs_launch_model);
+        assert_eq!(
+            crate::protocol::runtime_metadata::withhold_below_version(Runtime::Omp),
+            spec.min_version
+        );
+        assert!(
+            !crate::protocol::runtime_metadata::runtime_updatable_for_version(
+                Runtime::Omp,
+                Some("1.0.0"),
+            )
+        );
+
+        let raw: Vec<String> = [
+            "--yolo",
+            "--yolo=true",
+            "--auto-approve",
+            "--auto-approve=true",
+            "--approval-mode",
+            "write",
+            "--approval-mode=always-ask",
+            "--no-lsp",
+            "--profile",
+            "work",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let perms = crate::protocol::runtime_metadata::for_key("omp").permissions();
+        assert_eq!(perms.strip(&raw), vec!["--no-lsp", "--profile", "work"]);
+        assert_eq!(
+            perms.apply_mission(&raw),
+            vec!["--no-lsp", "--profile", "work", "--yolo"]
+        );
+        assert!(perms.offered.is_empty());
+
+        let cwd = Some("/repos/runner");
+        for raw in ["omp", "oh-my-pi", "π", "omp | runner", "oh-my-pi - runner"] {
+            assert_eq!(
+                session_title::osc_provider_title(raw, Runtime::Omp, cwd),
+                None,
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            session_title::osc_provider_title("omp | Fix preset | runner", Runtime::Omp, cwd)
+                .as_deref(),
+            Some("Fix preset")
+        );
     }
 }

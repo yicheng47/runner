@@ -2,7 +2,7 @@
 
 Runner 启动独立安装的智能体 CLI，并保留其原生终端界面。在 **设置 → 智能体（Settings → Agents）** 中启用智能体、检查检测到的可执行文件，或指定可执行文件覆盖。
 
-Runner 将智能体分为两级支持。**一级支持**的智能体是 Claude Code、Codex、Antigravity CLI 和 pi：这四个运行时是 Runner 的一等公民，会持续开发、测试并跟进上游 CLI 变更。**社区支持**的智能体是 Grok Build、GitHub Copilot CLI、Cursor、OpenCode v2 和 TRAE CLI 2.0：它们按尽力支持原则运行聊天和任务，排查故障与适配上游变更主要依赖社区[提交 issue](https://github.com/yicheng47/runner/issues/new) 或 PR。同一级别内，各智能体的功能仍有差异；下文分别说明每个智能体支持的功能。
+Runner 将智能体分为三级支持。**一级支持**的智能体是 Claude Code、Codex、Antigravity CLI 和 pi：这四个运行时是 Runner 的一等公民，会持续开发、测试并跟进上游 CLI 变更。**社区支持**的智能体是 Grok Build、GitHub Copilot CLI、Cursor、OpenCode v2 和 TRAE CLI 2.0：它们拥有独立适配器并按尽力支持原则维护，排查故障与适配上游变更主要依赖社区[提交 issue](https://github.com/yicheng47/runner/issues/new) 或 PR。**基础支持（Baseline）**的智能体（首批为 oh-my-pi）通过 Runner 的通用无钩子适配器运行聊天和任务，不提供用量指示器、多账户管理、MCP 配置编辑、原生分叉、应用内更新和动态模型发现；若实际使用量超出通用适配器边界，再升级为社区支持。同一级别内，各智能体的功能仍有差异；下文分别说明每个智能体支持的功能。
 
 ## 智能体设置
 
@@ -12,7 +12,7 @@ Runner 将智能体分为两级支持。**一级支持**的智能体是 Claude C
 
 ### 启动选项
 
-每个智能体页面都有 **启动（Launch）** 卡片和只读 **命令（Command）** 预览，并包含聊天和任务共用的 **自定义参数（Custom flags）** 字段。切换 **聊天（Chat）** 或 **任务（Mission）** 可查看 Runner 组装的命令，模型、思考力度、角色指令文件（在 Claude Code、pi 和 OpenCode v2 上）以及首条消息或任务目标均以占位符显示。**复制（Copy）** 复制显示的命令，短暂显示对勾与 **已复制（Copied）** 后恢复为 **复制**，在命令预览不可用时保持禁用。Claude Code 仅在启动时设置了 `CLAUDE_CONFIG_DIR` 的情况下显示该变量（原生账号启动时不额外添加该变量），OpenCode v2 会显示一条包含 `<role instruction file>` 的脱敏 `OPENCODE_CONFIG_CONTENT` 预览行，且不会向磁盘写入真实文件。
+每个智能体页面都有 **启动（Launch）** 卡片和只读 **命令（Command）** 预览，并包含聊天和任务共用的 **自定义参数（Custom flags）** 字段。切换 **聊天（Chat）** 或 **任务（Mission）** 可查看 Runner 组装的命令，模型、思考力度、角色指令文件（在 Claude Code、pi、OpenCode v2 和 oh-my-pi 上）以及首条消息或任务目标均以占位符显示。**复制（Copy）** 复制显示的命令，短暂显示对勾与 **已复制（Copied）** 后恢复为 **复制**，在命令预览不可用时保持禁用。Claude Code 仅在启动时设置了 `CLAUDE_CONFIG_DIR` 的情况下显示该变量（原生账号启动时不额外添加该变量），OpenCode v2 会显示一条包含 `<role instruction file>` 的脱敏 `OPENCODE_CONFIG_CONTENT` 预览行，且不会向磁盘写入真实文件。
 
 | 选项 | 智能体 | 默认值 | 适用范围 |
 | --- | --- | --- | --- |
@@ -29,11 +29,11 @@ Bypass 让聊天无需权限确认即可运行；Codex 还会跳过沙盒。仅�
 
 保持 **TUI 工作区** 关闭时，Codex 会显示本地 Markdown 文件路径而非打开内置 TUI 侧栏预览，便于在 Runner 的右侧边栏中打开点击的文件链接。Runner 仅为交互式 Codex 启动（聊天、恢复和任务）添加 `-c features.tui_workspace=false`，不修改 Codex 配置文件，也不影响无界面 `codex exec fork`。开启后可使用 Codex 内置的文件预览和侧边窗格。
 
-Copilot CLI 的 **聊天中的状态钩子（Status hooks in chats）** 开关位于 **启动** 正下方的 **钩子（Hooks）** 分区中，而不再放在 **启动** 卡片内；切换该开关仍会立即刷新 **启动 → 命令** 预览。Codex、Claude Code、pi、Grok、OpenCode v2、Antigravity CLI、TRAE CLI 2.0 与 Cursor 均没有状态钩子开关。
+Copilot CLI 的 **聊天中的状态钩子（Status hooks in chats）** 开关位于 **启动** 正下方的 **钩子（Hooks）** 分区中，而不再放在 **启动** 卡片内；切换该开关仍会立即刷新 **启动 → 命令** 预览。Codex、Claude Code、pi、Grok、OpenCode v2、Antigravity CLI、TRAE CLI 2.0、Cursor 与 oh-my-pi 均没有状态钩子开关。
 
 **自定义参数** 会添加到该智能体从下次启动开始的每一次会话中，包括普通聊天、角色聊天、任务、恢复和分叉。Runner 自身的辅助命令（如版本和帮助探测、模型发现、用量读取和无头分叉步骤）不会带上这些参数。按 Enter 或离开输入框保存，按 Escape 恢复已保存的值，清空输入框则移除所有自定义参数。
 
-Runner 在全平台都按 shell 词法拆分 **自定义参数**，且不展开 `~` 或环境变量：空格用于分隔参数，粘贴的换行视为空格，单引号、双引号或反斜杠可将含空格的参数值保持为一项。保存时按以下顺序检查并仅显示第一个问题：引号未闭合或末尾带有单独反斜杠时拒绝保存；与 Runner 自身为该智能体管理的参数冲突时拒绝保存（包括权限参数、原生角色指令参数——Claude Code 的 `--append-system-prompt-file` 与 pi 的 `--append-system-prompt`——以及 Codex 的保留 `-c`/`--config` 配置键，但允许其他 `-c` 键和重复的 `--add-dir`）；参数名未出现在 `<command> --help` 中时仍会保存并显示琥珀色警告（打开 Launch 卡片时会重新检查，若无法读取帮助输出则不显示警告）。自定义参数位于前置的恢复子命令之后、角色自身参数之前，因此当 CLI 采用最后出现的值时，角色参数仍会覆盖它。如果已有的自定义参数、角色保存的参数（例如 `--system-prompt*`、`--append-system-prompt*` 或 Claude Code 的 `--agent`）或格式错误的 `OPENCODE_CONFIG_CONTENT` 与原生角色指令投递冲突，全新启动会保留这些配置并附带告警回退为首轮投递，而已固定为原生投递的会话在恢复或分叉前会被直接拒绝，直到清除冲突为止。更改在会话下次启动时生效。
+Runner 在全平台都按 shell 词法拆分 **自定义参数**，且不展开 `~` 或环境变量：空格用于分隔参数，粘贴的换行视为空格，单引号、双引号或反斜杠可将含空格的参数值保持为一项。保存时按以下顺序检查并仅显示第一个问题：引号未闭合或末尾带有单独反斜杠时拒绝保存；与 Runner 自身为该智能体管理的参数冲突时拒绝保存（包括权限参数、原生角色指令参数——Claude Code 的 `--append-system-prompt-file` 与 pi、oh-my-pi 的 `--append-system-prompt`——以及 Codex 的保留 `-c`/`--config` 配置键，但允许其他 `-c` 键和重复的 `--add-dir`）；参数名未出现在 `<command> --help` 中时仍会保存并显示琥珀色警告（打开 Launch 卡片时会重新检查，若无法读取帮助输出则不显示警告）。自定义参数位于前置的恢复子命令之后、角色自身参数之前，因此当 CLI 采用最后出现的值时，角色参数仍会覆盖它。如果已有的自定义参数、角色保存的参数（例如 `--system-prompt*`、`--append-system-prompt*` 或 Claude Code 的 `--agent`）或格式错误的 `OPENCODE_CONFIG_CONTENT` 与原生角色指令投递冲突，全新启动会保留这些配置并附带告警回退为首轮投递，而已固定为原生投递的会话在恢复或分叉前会被直接拒绝，直到清除冲突为止。更改在会话下次启动时生效。
 
 ### 钩子
 
@@ -50,6 +50,7 @@ Runner 在全平台都按 shell 词法拆分 **自定义参数**，且不展开 
 | Antigravity CLI | 0 | 终端（OSC 7501） | 无 | 未注入状态或协调钩子——Runner 不会向 Antigravity 注入状态或任务协调钩子；状态原生来自终端 OSC 7501。Runner 仅通过独立的 `--settings` 标题回调（`runner hook title`）更新聊天标题。 |
 | TRAE CLI 2.0 | 0 | 终端（OSC 7501） | 无 | 未注入钩子——Runner 启动 TRAE CLI 2.0 时不注入任何钩子脚本或扩展；状态原生来自终端 OSC 7501。 |
 | Cursor | 0 | 终端活动 | 无 | 未注入 CLI 钩子——Runner 不会向 Cursor 添加任何钩子参数；在 macOS 和 Linux 上，Runner 仅在本地监听 `~/.cursor` 会话文件以支持恢复聊天。 |
+| oh-my-pi | 0 | 终端（OSC 7501） | 无 | 未注入钩子——Runner 启动 oh-my-pi 时不注入任何钩子脚本或扩展；状态原生来自终端 OSC 7501，在禁用时自动回退到终端活动。 |
 
 Codex、Claude Code、Grok Build（macOS 和 Linux）、pi 与 OpenCode v2 的必需会话标识与任务协调钩子为只读展示、不提供关闭开关：终端 OSC 7501 已原生负责会话状态，其余钩子用于聊天恢复、`/clear` 换键、对话记录错误/中断检查，以及任务投递确认或草稿暂缓。在 Copilot CLI 中，关闭 **聊天中的状态钩子** 后聊天将回退为根据终端活动判断状态，同时仍保留 `SessionStart` 以支持恢复；任务始终加载完整的 13 事件插件。如需在不加载任何 Runner 钩子或插件的情况下运行智能体 CLI，请打开普通终端标签页（macOS 为 `⌘T`，Windows 与 Linux 为 `Ctrl+Shift+T`）并直接运行 CLI；在 macOS 和 Linux 上运行 Grok Build 时，`GROK_HOME/hooks/runner-status.json` 会留在磁盘上，但由于未设置 `RUNNER_HOOK_EXECUTABLE`，钩子命令不生效并绕过 Runner 上报。
 
@@ -68,6 +69,7 @@ Codex、Claude Code、Grok Build（macOS 和 Linux）、pi 与 OpenCode v2 的�
 | Grok Build | `grok` | [Grok Build 设置](https://docs.x.ai/build/overview)；使用已有 grok.com 登录；自动更新 |
 | OpenCode v2 | `opencode` | [OpenCode v2 文档](https://opencode.ai/v2/docs)；配置可用提供商与模型 |
 | TRAE CLI 2.0 | `trae` | [TRAE CLI 2.0 设置](https://docs.trae.cn/cli/get-started-with-trae-cli-2)；需要企业旗舰版账号；需主动启用——安装并通过 `traecli login` 登录后在设置 → 智能体中开启；通过公开发布清单检查新版本并支持在 Runner 中更新（`traecli update`） |
+| oh-my-pi | `omp` | [oh-my-pi 设置](https://github.com/can1357/oh-my-pi)；可通过 `https://omp.sh/install` 安装脚本、`brew install can1357/tap/omp` 或 bun（`@oh-my-pi/pi-coding-agent`，需 bun 1.4.4+）安装；配置你的模型提供商 |
 
 除 TRAE CLI 2.0 外，列出的运行时被检测到后默认启用。运行时名称是 Runner 标识，不一定等于可执行文件名称。例如 Claude Code 的运行时为 `claude-code`，可执行文件为 `claude`。
 
@@ -75,25 +77,25 @@ Codex、Claude Code、Grok Build（macOS 和 Linux）、pi 与 OpenCode v2 的�
 
 “是”表示已实现集成。下方平台说明区分实现与原生验证。“目录”表示可显示和编辑技能文档，但没有该运行时的全局技能开关。
 
-| 能力 | Codex | Claude Code | Antigravity CLI | pi | Copilot CLI | Cursor | Grok |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 聊天、任务与已保存对话恢复 | 是 | 是 | 是 | 是 | 是 | 是 | macOS 已检查；重启恢复存在缺口 |
-| 原生对话切换更新恢复标识 | 是 | 是 | 是 | 是 | 否 | macOS/Linux 集成 | macOS/Linux 集成 |
-| Windows | 是 | 是 | 未验证 | 未验证 | 是 | 未验证 | 未验证 |
-| 分叉聊天 | 是 | 是 | 否 | 是 | 否 | 否 | 是 |
-| 智能体钩子报告工作中/空闲 | OSC 7501（0.164.0+） | OSC 7501（2.1.295+） | OSC 7501（1.5.8+） | OSC 7501（1.1.0+） | 是 | 终端活动 | OSC 7501（1.0.89+） |
-| OSC 7501 程序状态 | 0.164.0+ | 2.1.295+ | 1.5.8+ | 1.1.0+ | 未声称支持 | 未声称支持 | 1.0.89+ |
-| 需要输入报告 | 通过 OSC 7501 报告审批、问题与认证（0.164.0+） | 通过 OSC 7501 报告审批、问题与认证（2.1.295+） | 通过 OSC 7501 报告审批、问题与认证（1.5.8+） | 通过 OSC 7501 报告审批、问题与认证（1.1.0+），另含自定义对话框等待叠加 | 审批与问题 | 否 | 通过 OSC 7501 报告审批、问题与认证（1.0.89+） |
-| 从 CLI 发现模型 | 是 | 是 | 是 | 是 | 否 | 是 | 是 |
-| 通过设置 → 智能体更新 | 是 | 是 | 是 | 是 | 是 | 否 | 低于最低版本时 |
-| 用量指示器 | 是 | 是 | 1.5.8+（macOS 已检查） | 否 | 否 | 否 | 否 |
-| 技能 | 目录与开关 | 目录与开关 | 目录 | 目录 | 目录与开关 | 目录 | 目录 |
-| 安装 Runner 技能 | 是 | 是 | 是 | 是 | 是 | 是 | 是 |
-| 原生角色指令 | 首轮消息 | 文件（`--append-system-prompt-file`） | 首轮消息 | 文件（`--append-system-prompt`） | 首轮消息 | 首轮消息 | 首轮消息 |
-| 任务权限 | Bypass | Bypass | Bypass | 受信任工作区 | Bypass | Bypass | Bypass |
-| 终端渲染有 fixture 覆盖 | 是 | 是 | 是 | 否 | 否 | 否 | 是 |
+| 能力 | Codex | Claude Code | Antigravity CLI | pi | Copilot CLI | Cursor | Grok | oh-my-pi |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 聊天、任务与已保存对话恢复 | 是 | 是 | 是 | 是 | 是 | 是 | macOS 已检查；重启恢复存在缺口 | 是（`--session-id`） |
+| 原生对话切换更新恢复标识 | 是 | 是 | 是 | 是 | 否 | macOS/Linux 集成 | macOS/Linux 集成 | 否 |
+| Windows | 是 | 是 | 未验证 | 未验证 | 是 | 未验证 | 未验证 | 未验证 |
+| 分叉聊天 | 是 | 是 | 否 | 是 | 否 | 否 | 是 | 否 |
+| 智能体钩子报告工作中/空闲 | OSC 7501（0.164.0+） | OSC 7501（2.1.295+） | OSC 7501（1.5.8+） | OSC 7501（1.1.0+） | 是 | 终端活动 | OSC 7501（1.0.89+） | OSC 7501（19.4.11+） |
+| OSC 7501 程序状态 | 0.164.0+ | 2.1.295+ | 1.5.8+ | 1.1.0+ | 未声称支持 | 未声称支持 | 1.0.89+ | 19.4.11+ |
+| 需要输入报告 | 通过 OSC 7501 报告审批、问题与认证（0.164.0+） | 通过 OSC 7501 报告审批、问题与认证（2.1.295+） | 通过 OSC 7501 报告审批、问题与认证（1.5.8+） | 通过 OSC 7501 报告审批、问题与认证（1.1.0+），另含自定义对话框等待叠加 | 审批与问题 | 否 | 通过 OSC 7501 报告审批、问题与认证（1.0.89+） | 通过 OSC 7501 报告审批与问题（19.4.11+） |
+| 从 CLI 发现模型 | 是 | 是 | 是 | 是 | 否 | 是 | 是 | 否 |
+| 通过设置 → 智能体更新 | 是 | 是 | 是 | 是 | 是 | 否 | 低于最低版本时 | 否 |
+| 用量指示器 | 是 | 是 | 1.5.8+（macOS 已检查） | 否 | 否 | 否 | 否 | 否 |
+| 技能 | 目录与开关 | 目录与开关 | 目录 | 目录 | 目录与开关 | 目录 | 目录 | 目录 |
+| 安装 Runner 技能 | 是 | 是 | 是 | 是 | 是 | 是 | 是 | 是 |
+| 原生角色指令 | 首轮消息 | 文件（`--append-system-prompt-file`） | 首轮消息 | 文件（`--append-system-prompt`） | 首轮消息 | 首轮消息 | 首轮消息 | 文件（`--append-system-prompt`） |
+| 任务权限 | Bypass | Bypass | Bypass | 受信任工作区 | Bypass | Bypass | Bypass | Bypass（`--yolo`） |
+| 终端渲染有 fixture 覆盖 | 是 | 是 | 是 | 否 | 否 | 否 | 是 | 否 |
 
-**终端程序状态** 使用 [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status)。Antigravity CLI 1.5.8+、Claude Code 2.1.295+、pi 1.1.0+、Grok 1.0.89+ 与 OpenCode v2 2.1.0+ 通过探测检测支持；Codex 0.164.0+ 与 TRAE CLI 2.0 0.217.0+ 无条件报告。在终端标签页手动启动这些智能体，可通过已有左侧边栏和标题栏指示器显示工作中、空闲与需要你。标题栏有空间时，阻塞消息显示在状态详情。Codex、Claude Code、pi、Grok、OpenCode v2、Antigravity CLI 与 TRAE CLI 2.0 聊天与任务均直接以 OSC 7501 作为会话状态来源，报告已完成回复、失败，以及审批、提问和认证等待；不发送 OSC 7501 的会话（例如设置了 `CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1`、`PI_PROGRAM_STATUS=0`，或 Grok 的 `program_status = "off"`）回退到终端活动。对于带钩子的受管理智能体聊天（Copilot CLI），实时钩子桥接保持状态权威，流报告不能替代更新的钩子状态；终端标签页中的被动状态本身也不会产生未读回复。
+**终端程序状态** 使用 [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status)。Antigravity CLI 1.5.8+、Claude Code 2.1.295+、pi 1.1.0+、Grok 1.0.89+、OpenCode v2 2.1.0+ 与 oh-my-pi 19.4.11+ 通过探测检测支持；Codex 0.164.0+ 与 TRAE CLI 2.0 0.217.0+ 无条件报告。在终端标签页手动启动这些智能体，可通过已有左侧边栏和标题栏指示器显示工作中、空闲与需要你。标题栏有空间时，阻塞消息显示在状态详情。Codex、Claude Code、pi、Grok、OpenCode v2、Antigravity CLI、TRAE CLI 2.0 与 oh-my-pi 聊天与任务均直接以 OSC 7501 作为会话状态来源，报告已完成回复、失败，以及审批、提问和认证等待（oh-my-pi 仅报告审批与提问等待）；不发送 OSC 7501 的会话（例如设置了 `CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1`、`PI_PROGRAM_STATUS=0`，或 Grok 的 `program_status = "off"`）回退到终端活动。对于带钩子的受管理智能体聊天（Copilot CLI），实时钩子桥接保持状态权威，流报告不能替代更新的钩子状态；终端标签页中的被动状态本身也不会产生未读回复。
 
 **Codex、Claude Code、pi、Grok 与 OpenCode v2 状态与输入关注** 通过共享的程序状态解析器为聊天和任务读取各智能体的原生 OSC 7501 根记录报告，不再安装状态钩子。`working` 覆盖常规轮次、工具调用与上下文压缩；`blocked` 携带 `kind=permission`（**需要审批（Approval needed）**）、`kind=question`（**需要回答（Answer needed）**）或 `kind=auth`/缺省（通用 **需要你处理（Needs you）**）并在等待打开期间暂停小队投递；`done`（对于从不发送 `done` 的 OpenCode v2，则为根记录的 `working` → `idle`）在未聚焦时记录完成未读徽标；`error` 显示 **回复失败（Response failed）**；`idle` 结束当前轮次。对于 Claude Code 与 Grok，带 `id=` 的子记录（后台任务和子智能体）绝不改变工作中、已完成、未读徽标或小队投递，仅补充例如“2 个后台任务”的详情文本。OpenCode v2 会发送一条根汇总记录（`app=opencode`，当单个 TUI 中同时运行多个会话时显示 `N sessions working` 或 `N sessions need input`）以及按会话划分的子记录，子记录绝不改变根状态、未读徽标或小队投递。对于 pi，Runner 的扩展还在 `ui_prompt_start`/`ui_prompt_end`（及 `session_shutdown`）上保留去重于 OSC 7501 `blocked` 之下的窄等待叠加层，使独立打开或叠加在其它提示之上的未标注 `ctx.ui.custom(factory)` 对话框仍显示 **需要你处理** 并暂停小队投递，而原生与已标注的对话框去重为单一等待，且 OSC 7501 仍掌握工作中、已完成、失败和已中断的状态权威。除此之外 Runner 仅保留会话标识与协调钩子（Codex、Claude Code 和 Grok 保留 `SessionStart` 与 `UserPromptSubmit`；OpenCode v2 保留对话路由标识快照；pi 保留 `session_start`、`input` 与原生编辑器草稿跟踪），并结合原生对话记录/存储与取消按键识别 **已中断（Interrupted）** 与 API 错误 **回复失败** 结果（Grok 读取 `updates.jsonl`；OpenCode v2 读取 `opencode.db` 中的 `session_v2.idle_outcome`）。若禁用了 OSC 7501（例如 Claude Code 设置 `CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1`、pi 设置 `PI_PROGRAM_STATUS=0`，或 Grok 在 `~/.grok/config.toml` 中设置 `program_status = "off"`），会话将回退到终端活动，除 pi 的自定义对话框等待叠加外不声称提供对话框投递保护。
 
@@ -105,11 +107,13 @@ Codex、Claude Code、Grok Build（macOS 和 Linux）、pi 与 OpenCode v2 的�
 
 **TRAE CLI 2.0** 仍需主动启用（默认关闭），因为字节跳动当前仅面向企业旗舰版账号开放公开版 TRAE CLI 2.0。Runner 要求 **0.217.0 或更新版本**，通过公开发布清单检查新版本并支持 `traecli update`，并以无钩子 OSC 7501 程序状态（`app=traecli`）报告工作中、审批/提问/认证等待、`done` 完成未读徽标以及 `error` 回复失败（在 `traecli` 随后发送的 `idle` 后仍保留失败结果）；按 `Esc` 取消会回到普通空闲而非已中断。Runner 同时支持 `TRAE_HOME`（默认 `~/.trae`，存放 `traecli.toml` 与 `skills/`）和 `TRAECLI_HOME`（默认 `$TRAE_HOME/cli`，存放 `sessions/` 与 `archived_sessions/`）、文件夹信任预写入、终端聊天标题、任务 `--add-dir` 与 bypass 权限、基于 `RolloutScan` 的初始会话捕获与恢复探测（不支持会话中途 `/new` 换键）、原生无界面聊天分叉（`traecli exec fork`）、技能目录与 MCP 配置。OSC 7501 状态、rollout 文件、标题与 `exec fork` 已在 macOS 上基于公开版 `traecli 0.217.0` 配合本地模拟 OpenAI Responses SSE 服务探测验证；真实企业旗舰版账号鉴权会话、动态模型发现与 Windows 原生 ConPTY 运行尚未验证。
 
+**oh-my-pi**（`omp`）是 Runner 首个**基础支持（Baseline）**运行时，由通用无钩子适配器驱动，检测到后默认启用。它支持直接聊天、任务（`--yolo` 与 `--add-dir`）、附加角色系统提示词（`--append-system-prompt`）、`--model` 与 `--thinking` 覆盖、由调用方指定 `--session-id` 的对话恢复、原生 OSC 7501 状态（`app=omp`，并在禁用时自动回退到终端活动）、只读/可编辑技能目录（`.omp/agent/skills` 与 `.agents/skills`）以及 Runner 技能。作为基础支持运行时，它不提供注入钩子、用量指示器、多账户管理、MCP 配置编辑、原生聊天分叉、应用内更新、动态模型发现（需手动输入提供商/模型 ID）以及会话中途原生切换对话时的恢复标识更新。oh-my-pi 不弹出文件夹信任提示，但在 `--yolo` 下仍会针对用户或工具配置的 `deny`/`prompt` 策略、`tools.restrictedFolders` 以及其电脑操控提示请求确认。Windows 尚未验证。
+
 ## 平台与恢复说明
 
 - Runner 提供 macOS（Apple Silicon 与 Intel）与 Windows x64 构建。上文 Linux 引用描述的是运行时适配器行为，不表示 Runner 的 Linux 构建能力；Linux 测试版安装与验证范围见[安装 Runner](../getting-started/install.md)。
 - Windows 智能体原生运行，无需 WSL。Claude Code 和 pi 的 bash 工具需要 Git for Windows。npm 安装的智能体需要 Node.js；Copilot 的 npm 安装需要 Node.js 22。PowerShell 7 可选。
-- Antigravity CLI 与 pi 有 Windows 实现路径，但没有完成原生 Windows 冒烟检查。Cursor、Grok、OpenCode v2 和 TRAE CLI 2.0 也存在 Windows 验证缺口。
+- Antigravity CLI 与 pi 有 Windows 实现路径，但没有完成原生 Windows 冒烟检查。Cursor、Grok、OpenCode v2、TRAE CLI 2.0 和 oh-my-pi 也存在 Windows 验证缺口。
 - Grok 聊天、任务与停止/恢复已在 macOS 检查；完整应用重启持久化仍未验证。在已加载 Grok 仪表盘切换对话，会在下次提示时更新恢复标识，而非空闲时切换就更新。
 - 恢复标识用于识别运行时对话，运行时仍须保有该历史。工作中/空闲与需要输入标记依赖运行时报告，不能证明任务完成。
 
@@ -117,7 +121,7 @@ Codex、Claude Code、Grok Build（macOS 和 Linux）、pi 与 OpenCode v2 的�
 
 ## 最低版本与智能体更新
 
-Codex 需要 **0.164.0 或更新版本**、Claude Code 需要 **2.1.295 或更新版本**、Antigravity CLI 需要 **1.5.8 或更新版本**、pi 需要 **1.1.0 或更新版本**、Grok 需要 **1.0.89 或更新版本**、OpenCode v2 需要 **2.1.0 或更新版本**、TRAE CLI 2.0 需要 **0.217.0 或更新版本**以提供原生 OSC 7501 程序状态（及 Antigravity CLI 的 Unix 用量探测），并在适用运行时配合 Runner 的会话标识钩子。启动器只在过旧智能体的智能体行标记 **需要更新（Update needed）**；角色行不显示更新标签或操作。提示说明启动该智能体或使用它的角色时，会先更新对应 CLI（`codex update`、`claude update`、`agy update`、`pi update`、`grok update`、`traecli update`，或针对 OpenCode 2.0.x 的 `opencode upgrade`），窗格显示等待卡片；更新成功后聊天自动启动。恢复或分叉被拒绝时也提供同样的恢复方式。无法确定版本时，Runner 仍允许尝试启动。
+Codex 需要 **0.164.0 或更新版本**、Claude Code 需要 **2.1.295 或更新版本**、Antigravity CLI 需要 **1.5.8 或更新版本**、pi 需要 **1.1.0 或更新版本**、Grok 需要 **1.0.89 或更新版本**、OpenCode v2 需要 **2.1.0 或更新版本**、TRAE CLI 2.0 需要 **0.217.0 或更新版本**、oh-my-pi 需要 **19.4.11 或更新版本**以提供原生 OSC 7501 程序状态（及 Antigravity CLI 的 Unix 用量探测），并在适用运行时配合 Runner 的会话标识钩子。启动器只在过旧智能体的智能体行标记 **需要更新（Update needed）**；角色行不显示更新标签或操作。提示说明启动该智能体或使用它的角色时，会先更新对应 CLI（`codex update`、`claude update`、`agy update`、`pi update`、`grok update`、`traecli update`，或针对 OpenCode 2.0.x 的 `opencode upgrade`），窗格显示等待卡片；更新成功后聊天自动启动。恢复或分叉被拒绝时也提供同样的恢复方式；没有应用内更新器的运行时（例如基础支持的 oh-my-pi）在低于最低版本时会保留在 **未安装（Not installed）** 列表并提供 **打开设置（Open Settings）**。无法确定版本时，Runner 仍允许尝试启动。
 
 当 `PATH` 中仅检测到 OpenCode v1（`0.15.x` 或 `1.x`，缺少 `--standalone`）时，Runner 仍会在 **设置 → 智能体** 中将 **OpenCode v2** 保留在 **未安装（Not installed）** 列表，说明检测到的版本并从启动器的已安装智能体中隐藏。低于 2.0.0 的显式 OpenCode 可执行文件覆盖会被拒绝；因为从 v1 升级到 v2 需要安装 OpenCode v2，被拒绝的 v1 启动或恢复会提供 **打开设置（Open Settings）** 而非更新任务。
 

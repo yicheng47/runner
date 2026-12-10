@@ -728,6 +728,7 @@ mod tests {
                 (Runtime::Cursor, "Cursor", "cursor-agent"),
                 (Runtime::Grok, "Grok", "grok"),
                 (Runtime::OpenCode, "OpenCode v2", "opencode"),
+                (Runtime::Omp, "oh-my-pi", "omp"),
             ],
         );
     }

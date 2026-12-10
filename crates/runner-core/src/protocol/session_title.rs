@@ -18,11 +18,12 @@ pub fn preferred_title(
                 .filter(|title| !title.trim().is_empty())
                 .map(str::to_owned);
         }
-        let extra = parsed.map_or(&[][..], runtime_decorations);
-        live.and_then(|title| provider_title_with_decorations(title, cwd, extra))
-            .or_else(|| {
-                persisted_live.and_then(|title| provider_title_with_decorations(title, cwd, extra))
-            })
+        let extract = |raw: &str| match parsed {
+            Some(runtime) => provider_title_for_runtime(raw, runtime, cwd),
+            None => provider_title(raw, cwd),
+        };
+        live.and_then(extract)
+            .or_else(|| persisted_live.and_then(extract))
     })
 }
 
@@ -61,7 +62,12 @@ pub fn osc_provider_title(raw: &str, runtime: Runtime, cwd: Option<&str>) -> Opt
     if matches!(runtime, Runtime::Codex | Runtime::Trae) && is_codex_rename_progress(&clean) {
         return None;
     }
-    provider_title_clean(&clean, cwd, runtime_decorations(runtime))
+    let clean = if runtime == Runtime::Omp {
+        strip_omp_title_prefix(&clean)
+    } else {
+        clean.as_str()
+    };
+    provider_title_clean(clean, cwd, runtime_decorations(runtime))
 }
 
 /// Codex titles a thread `[<frame> ]renaming... <frame>[ | <project>]` while it names it.
@@ -91,7 +97,13 @@ pub fn provider_title_for_runtime(
     runtime: Runtime,
     cwd: Option<&str>,
 ) -> Option<String> {
-    provider_title_clean(&sanitize_raw(raw), cwd, runtime_decorations(runtime))
+    let clean = sanitize_raw(raw);
+    let clean = if runtime == Runtime::Omp {
+        strip_omp_title_prefix(&clean)
+    } else {
+        clean.as_str()
+    };
+    provider_title_clean(clean, cwd, runtime_decorations(runtime))
 }
 
 pub fn provider_title_with_decorations(
@@ -121,6 +133,38 @@ fn has_pi_brand_prefix(clean: &str) -> bool {
     };
     let brand = left.trim();
     brand == "π" || brand.eq_ignore_ascii_case("pi")
+}
+
+/// oh-my-pi formats terminal titles as `π <sep>[ <label>]` (with `>` idle,
+/// `!` attention, `:` static, or a single spinner glyph while working) or
+/// `π:[ <label>]` when spinner titles are disabled.
+fn strip_omp_title_prefix(clean: &str) -> &str {
+    let trimmed = clean.trim();
+    if let Some(rest) = trimmed.strip_prefix("π:") {
+        return rest.trim();
+    }
+    let Some(rest) = trimmed.strip_prefix("π ") else {
+        return clean;
+    };
+    let mut chars = rest.chars();
+    let Some(sep) = chars.next() else {
+        return clean;
+    };
+    let is_omp_sep = matches!(
+        sep,
+        '>' | '!' | ':' | '-' | '\\' | '|' | '/' | '○' | '◔' | '◑' | '◕' | '●'
+    ) || ('\u{2800}'..='\u{28ff}').contains(&sep);
+    if !is_omp_sep {
+        return clean;
+    }
+    let tail = chars.as_str();
+    if tail.is_empty() {
+        ""
+    } else if let Some(label) = tail.strip_prefix(' ') {
+        label.trim()
+    } else {
+        clean
+    }
 }
 
 fn provider_title_clean(
@@ -671,5 +715,56 @@ mod tests {
             Some("Demo")
         );
         assert_eq!(provider_title("Demo", None).as_deref(), Some("Demo"));
+    }
+
+    #[test]
+    fn omp_titles_strip_pi_state_separators_and_keep_generated_topics() {
+        let cwd = Some("/tmp/omp-probe/work");
+        for raw in [
+            "π >",
+            "π ⠙",
+            "π !",
+            "π:",
+            "π > work",
+            "π ⠙ work",
+            "π ⠸ work",
+            "π ! work",
+            "π: work",
+            "omp",
+            "oh-my-pi",
+        ] {
+            assert_eq!(osc_provider_title(raw, Runtime::Omp, cwd), None, "{raw}");
+            assert_eq!(
+                preferred_title(None, Some(raw), None, "omp", cwd),
+                None,
+                "{raw}"
+            );
+        }
+        let expected = "🥭 MANGO: Write probe file, echo bash, keep secret";
+        for raw in [
+            "π > 🥭 MANGO: Write probe file, echo bash, keep secret",
+            "π ⠙ 🥭 MANGO: Write probe file, echo bash, keep secret",
+            "π ⠸ 🥭 MANGO: Write probe file, echo bash, keep secret",
+            "π ! 🥭 MANGO: Write probe file, echo bash, keep secret",
+            "π : 🥭 MANGO: Write probe file, echo bash, keep secret",
+            "π: 🥭 MANGO: Write probe file, echo bash, keep secret",
+            "π ◔ 🥭 MANGO: Write probe file, echo bash, keep secret",
+        ] {
+            assert_eq!(
+                osc_provider_title(raw, Runtime::Omp, cwd).as_deref(),
+                Some(expected),
+                "{raw}"
+            );
+            assert_eq!(
+                preferred_title(None, Some(raw), None, "omp", cwd).as_deref(),
+                Some(expected),
+                "{raw}"
+            );
+        }
+        // Non-omp runtimes keep literal `π > ...` titles untouched.
+        assert_eq!(
+            osc_provider_title("π > 3", Runtime::Codex, cwd).as_deref(),
+            Some("π > 3")
+        );
     }
 }

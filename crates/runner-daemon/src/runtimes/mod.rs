@@ -818,8 +818,6 @@ impl RuntimeAdapter for NoAgent {
 const DECLARATIVE_COUNT: usize =
     runner_core::protocol::runtime_declarative::DECLARATIVE_SPECS.len();
 
-// Empty until preset sub-issues (#1545, #1605, #1606) populate DECLARATIVE_SPECS.
-#[allow(clippy::absurd_extreme_comparisons)]
 static GENERIC_ADAPTERS: [Option<generic::GenericAdapter>; DECLARATIVE_COUNT] = {
     let mut adapters = [None; DECLARATIVE_COUNT];
     let mut index = 0;

@@ -2504,4 +2504,140 @@ mod launch_preview_tests {
             mission.lines
         );
     }
+
+    #[test]
+    fn omp_command_preview_matches_chat_and_mission_expectations() {
+        use runner_core::protocol::runtime::{
+            RuntimeCommandNote as Note, RuntimeLaunchOption, RuntimeLaunchOptions,
+        };
+
+        let core = crate::test_support::test_core();
+        let root = tempfile::tempdir().unwrap();
+        let options = RuntimeLaunchOptions {
+            bypass: true,
+            custom_flags: "--no-lsp".into(),
+            ..Default::default()
+        };
+
+        let chat = core.sessions.command_preview(
+            Runtime::Omp,
+            "omp",
+            false,
+            &options,
+            root.path(),
+            BTreeMap::new(),
+        );
+        assert_eq!(chat.lines[0].command, "omp");
+        assert!(
+            chat.lines
+                .iter()
+                .any(|l| l.command.trim() == "--no-lsp" && l.note == Note::CustomFlags),
+            "{:?}",
+            chat.lines
+        );
+        assert!(
+            chat.lines
+                .iter()
+                .any(|l| l.command.trim() == "--session-id <session id>" && l.note == Note::Always),
+            "{:?}",
+            chat.lines
+        );
+        assert!(
+            chat.lines.iter().any(|l| {
+                l.command.trim() == "--model <model> --thinking <effort>"
+                    && l.note == Note::FromChat
+            }),
+            "{:?}",
+            chat.lines
+        );
+        assert!(
+            chat.lines.iter().any(|l| {
+                l.command.trim() == "--append-system-prompt <role instruction file>"
+                    && l.note == Note::FromRole
+            }),
+            "{:?}",
+            chat.lines
+        );
+        assert!(
+            chat.lines
+                .iter()
+                .any(|l| l.command.trim() == "-- <first message>" && l.note == Note::FromChat),
+            "{:?}",
+            chat.lines
+        );
+        assert!(
+            !chat.lines.iter().any(|l| {
+                l.command.contains("--yolo")
+                    || l.command.contains("--add-dir")
+                    || l.option == Some(RuntimeLaunchOption::StatusHooks)
+                    || l.option == Some(RuntimeLaunchOption::Bypass)
+            }),
+            "omp chat preview must omit mission bypass, --add-dir, and switches: {:?}",
+            chat.lines
+        );
+
+        let mission = core.sessions.command_preview(
+            Runtime::Omp,
+            "omp",
+            true,
+            &options,
+            root.path(),
+            BTreeMap::new(),
+        );
+        assert_eq!(mission.lines[0].command, "omp");
+        assert!(
+            mission
+                .lines
+                .iter()
+                .any(|l| l.command.trim() == "--no-lsp" && l.note == Note::CustomFlags),
+            "{:?}",
+            mission.lines
+        );
+        assert!(
+            mission
+                .lines
+                .iter()
+                .any(|l| l.command.trim() == "--yolo" && l.note == Note::AlwaysInMissions),
+            "{:?}",
+            mission.lines
+        );
+        assert!(
+            mission
+                .lines
+                .iter()
+                .any(|l| l.command.trim() == "--session-id <session id>" && l.note == Note::Always),
+            "{:?}",
+            mission.lines
+        );
+        assert!(
+            mission.lines.iter().any(|l| {
+                l.command.trim() == "--add-dir <mission folder>" && l.note == Note::MissionFiles
+            }),
+            "{:?}",
+            mission.lines
+        );
+        assert!(
+            mission.lines.iter().any(|l| {
+                l.command.trim() == "--model <model> --thinking <effort>"
+                    && l.note == Note::FromRole
+            }),
+            "{:?}",
+            mission.lines
+        );
+        assert!(
+            mission.lines.iter().any(|l| {
+                l.command.trim() == "--append-system-prompt <role instruction file>"
+                    && l.note == Note::FromRole
+            }),
+            "{:?}",
+            mission.lines
+        );
+        assert!(
+            mission.lines.iter().any(|l| {
+                l.command.trim() == "-- <mission goal or kickoff>" && l.note == Note::FirstTurn
+            }),
+            "{:?}",
+            mission.lines
+        );
+    }
 }

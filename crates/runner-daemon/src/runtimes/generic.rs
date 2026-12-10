@@ -1076,4 +1076,161 @@ mod tests {
         );
         assert!(subdir.is_dir(), "subdirectory must survive cleanup");
     }
+
+    #[test]
+    fn omp_adapter_fresh_chat_mission_resume_permissions_and_reserved_flags() {
+        let adapter = crate::runtimes::adapter(Runtime::Omp);
+        assert!(adapter.status_hooks().is_none());
+        assert!(!adapter.delivers_first_turn_via_paste());
+        assert_eq!(
+            adapter.skills().roots,
+            &[".omp/agent/skills", ".agents/skills"]
+        );
+        let semantics = adapter.status_semantics();
+        assert!(semantics.program_status_authority);
+        assert_eq!(
+            semantics.program_status_root_filter,
+            ProgramStatusRootFilter::Fixed("omp")
+        );
+        assert!(!semantics.program_status_idle_completes);
+        assert!(semantics.program_status_cancel_interrupt);
+        assert!(!semantics.program_status_suppress_child_tasks);
+
+        let channels = adapter.prompt_channels();
+        assert!(channels.system_prompt);
+        assert_eq!(channels.system_prompt_flag, Some("--append-system-prompt"));
+        assert!(!channels.system_prompt_inline);
+        assert!(channels.resend_persona_on_fresh);
+
+        let app_data = tempfile::tempdir().unwrap();
+        let mission_dir = app_data.path().join("mission-bus");
+        let env = BTreeMap::new();
+
+        // Direct chat: permission flags stripped, fresh UUID assigned, system prompt + `--` first turn passed.
+        let stored_role_args: Vec<String> = [
+            "--yolo",
+            "--yolo=true",
+            "--auto-approve",
+            "--auto-approve=true",
+            "--approval-mode",
+            "write",
+            "--approval-mode=always-ask",
+            "--no-lsp",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let direct_args = adapter.permissions().strip(&stored_role_args);
+        assert_eq!(direct_args, vec!["--no-lsp"]);
+
+        let fresh_plan = adapter.resume_plan_in(&ResumeContext {
+            app_data_dir: app_data.path(),
+            session_id: "sess-omp-1",
+            prior_key: None,
+        });
+        assert!(!fresh_plan.resuming);
+        assert!(!fresh_plan.prepend);
+        let assigned_id = fresh_plan
+            .assigned_key
+            .as_deref()
+            .expect("omp assigns fresh UUID");
+        assert!(is_uuid(assigned_id));
+        assert_eq!(fresh_plan.args, vec!["--session-id", assigned_id]);
+
+        let mut direct_ctx = launch_ctx(&env, app_data.path());
+        direct_ctx.model = Some("deepseek/deepseek-chat");
+        direct_ctx.effort = Some("HIGH");
+        direct_ctx.system_prompt = Some("/tmp/prompt.md");
+        direct_ctx.first_turn = Some("Say hello");
+        assert_eq!(
+            adapter.launch_args(&direct_ctx),
+            vec![
+                "--model",
+                "deepseek/deepseek-chat",
+                "--thinking",
+                "high",
+                "--append-system-prompt",
+                "/tmp/prompt.md",
+                "--",
+                "Say hello",
+            ]
+        );
+
+        // Mission slot: `--yolo`, `--add-dir`, `--session-id`, `--` first turn.
+        let mission_args = adapter.permissions().apply_mission(&stored_role_args);
+        assert_eq!(mission_args, vec!["--no-lsp", "--yolo"]);
+        assert_eq!(
+            adapter.mission_dir_args(Some(&mission_dir)),
+            vec!["--add-dir", mission_dir.to_string_lossy().as_ref()]
+        );
+
+        let mut mission_ctx = launch_ctx(&env, app_data.path());
+        mission_ctx.mission = true;
+        mission_ctx.model = Some("deepseek/deepseek-reasoner");
+        mission_ctx.effort = Some("medium");
+        mission_ctx.first_turn = Some("Mission brief");
+        assert_eq!(
+            adapter.launch_args(&mission_ctx),
+            vec![
+                "--model",
+                "deepseek/deepseek-reasoner",
+                "--thinking",
+                "medium",
+                "--",
+                "Mission brief",
+            ]
+        );
+
+        // Resume with valid UUID reuses `--session-id <uuid>`, keeps `--append-system-prompt`, omits `-- <first_turn>`.
+        let prior = "11111111-2222-4333-8444-555555555555";
+        let resume_plan = adapter.resume_plan_in(&ResumeContext {
+            app_data_dir: app_data.path(),
+            session_id: "sess-omp-1",
+            prior_key: Some(prior),
+        });
+        assert!(resume_plan.resuming);
+        assert!(!resume_plan.prepend);
+        assert_eq!(resume_plan.assigned_key.as_deref(), Some(prior));
+        assert_eq!(resume_plan.args, vec!["--session-id", prior]);
+
+        let mut resume_ctx = launch_ctx(&env, app_data.path());
+        resume_ctx.resuming = true;
+        resume_ctx.system_prompt = Some("/tmp/prompt.md");
+        resume_ctx.first_turn = Some("Must not replay");
+        assert_eq!(
+            adapter.launch_args(&resume_ctx),
+            vec!["--append-system-prompt", "/tmp/prompt.md"]
+        );
+
+        // Malformed prior key falls back to a fresh UUID.
+        let bad_plan = adapter.resume_plan_in(&ResumeContext {
+            app_data_dir: app_data.path(),
+            session_id: "sess-omp-1",
+            prior_key: Some("not-a-uuid"),
+        });
+        assert!(!bad_plan.resuming);
+        assert!(bad_plan.assigned_key.as_deref().is_some_and(is_uuid));
+
+        // Reserved custom flags automatically cover omp's managed flags.
+        let reserved = crate::runtimes::custom_flags::reserved_flags(Runtime::Omp);
+        for flag in [
+            "--yolo",
+            "--auto-approve",
+            "--approval-mode",
+            "--add-dir",
+            "--model",
+            "--thinking",
+            "--append-system-prompt",
+            "--session-id",
+            "--",
+        ] {
+            assert!(
+                reserved.flags.contains(flag),
+                "expected {flag} reserved for omp; got {:?}",
+                reserved.flags
+            );
+        }
+        assert!(!reserved.flags.contains("--no-lsp"));
+        assert!(!reserved.flags.contains("--profile"));
+    }
 }

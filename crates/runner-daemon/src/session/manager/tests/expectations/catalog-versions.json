@@ -72,6 +72,14 @@
     "updatable": false
   },
   {
+    "runtime": "omp",
+    "channel": null,
+    "package": null,
+    "dist_tag": "latest",
+    "manifest": null,
+    "updatable": false
+  },
+  {
     "runtime": "shell",
     "channel": null,
     "package": null,
@@ -145,6 +153,14 @@
   },
   {
     "runtime": "opencode",
+    "channel": "latest",
+    "package": null,
+    "dist_tag": "latest",
+    "manifest": null,
+    "updatable": false
+  },
+  {
+    "runtime": "omp",
     "channel": "latest",
     "package": null,
     "dist_tag": "latest",
@@ -232,6 +248,14 @@
     "updatable": false
   },
   {
+    "runtime": "omp",
+    "channel": "stable",
+    "package": null,
+    "dist_tag": "latest",
+    "manifest": null,
+    "updatable": false
+  },
+  {
     "runtime": "shell",
     "channel": "stable",
     "package": null,
@@ -305,6 +329,14 @@
   },
   {
     "runtime": "opencode",
+    "channel": "unknown",
+    "package": null,
+    "dist_tag": "latest",
+    "manifest": null,
+    "updatable": false
+  },
+  {
+    "runtime": "omp",
     "channel": "unknown",
     "package": null,
     "dist_tag": "latest",

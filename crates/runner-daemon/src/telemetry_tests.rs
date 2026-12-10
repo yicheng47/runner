@@ -316,6 +316,11 @@ fn payload_includes_allowlisted_7d_runtimes_and_requires_recent_multi_agent_miss
         recent_claude.started_at = Some(now - TimeDelta::days(6));
         insert_session_row(&conn, &recent_claude).unwrap();
 
+        let mut recent_omp = test_session_row("s-omp", SessionStatus::Stopped);
+        recent_omp.agent_runtime = Some("omp".into());
+        recent_omp.started_at = Some(now - TimeDelta::days(1));
+        insert_session_row(&conn, &recent_omp).unwrap();
+
         // Excluded: shell, unknown runtime, and >7d stopped session.
         let mut shell = test_session_row("s-shell", SessionStatus::Running);
         shell.agent_runtime = Some("shell".into());
@@ -388,7 +393,7 @@ fn payload_includes_allowlisted_7d_runtimes_and_requires_recent_multi_agent_miss
         serde_json::from_str(&before_multi.payload_preview).unwrap();
     assert_eq!(
         payload_before.meta.active_runtimes,
-        vec!["claude-code", "codex"]
+        vec!["claude-code", "codex", "omp"]
     );
     assert!(
         !payload_before.meta.used_mission_7d,
@@ -426,7 +431,10 @@ fn payload_includes_allowlisted_7d_runtimes_and_requires_recent_multi_agent_miss
     assert_eq!(payload.os, "macos");
     assert_eq!(payload.arch, "aarch64");
     assert!(!payload.remote_enabled);
-    assert_eq!(payload.meta.active_runtimes, vec!["claude-code", "codex"]);
+    assert_eq!(
+        payload.meta.active_runtimes,
+        vec!["claude-code", "codex", "omp"]
+    );
     assert!(payload.meta.used_mission_7d);
 }
 

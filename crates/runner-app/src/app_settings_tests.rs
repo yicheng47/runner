@@ -848,6 +848,7 @@ fn agent_enablement_preserves_shipped_defaults_and_explicit_overrides() {
             Runtime::Cursor,
             Runtime::Grok,
             Runtime::OpenCode,
+            Runtime::Omp,
         ]
     );
     settings.disabled_agents.extend([

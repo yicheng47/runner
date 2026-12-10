@@ -15,11 +15,12 @@ pub enum Runtime {
     Grok,
     #[serde(rename = "opencode")]
     OpenCode,
+    Omp,
     Shell,
 }
 
 impl Runtime {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Codex,
         Self::ClaudeCode,
         Self::Antigravity,
@@ -29,11 +30,12 @@ impl Runtime {
         Self::Cursor,
         Self::Grok,
         Self::OpenCode,
+        Self::Omp,
         Self::Shell,
     ];
 
     /// Priority order used in onboarding and starter-crew ranking.
-    pub const SETUP_ORDER: [Self; 9] = [
+    pub const SETUP_ORDER: [Self; 10] = [
         Self::ClaudeCode,
         Self::Codex,
         Self::Antigravity,
@@ -43,6 +45,7 @@ impl Runtime {
         Self::OpenCode,
         Self::Grok,
         Self::Trae,
+        Self::Omp,
     ];
 
     pub fn setup_rank(self) -> usize {
@@ -63,6 +66,7 @@ impl Runtime {
             Self::Cursor => "cursor",
             Self::Grok => "grok",
             Self::OpenCode => "opencode",
+            Self::Omp => "omp",
             Self::Shell => "shell",
         }
     }
@@ -147,6 +151,7 @@ mod tests {
             (Runtime::Cursor, "cursor"),
             (Runtime::Grok, "grok"),
             (Runtime::OpenCode, "opencode"),
+            (Runtime::Omp, "omp"),
             (Runtime::Shell, "shell"),
         ] {
             let json = format!("\"{key}\"");

@@ -146,6 +146,11 @@
     "commands": []
   },
   {
+    "runtime": "omp",
+    "supported": false,
+    "commands": []
+  },
+  {
     "runtime": "shell",
     "supported": false,
     "commands": []

@@ -2514,6 +2514,7 @@ fn hooks_section_renders_for_every_agent_in_order_installed_and_not_installed() 
         (Runtime::Antigravity, 0, StatusSource::Osc7501, None),
         (Runtime::Trae, 0, StatusSource::Osc7501, None),
         (Runtime::Cursor, 0, StatusSource::TerminalActivity, None),
+        (Runtime::Omp, 0, StatusSource::Osc7501, None),
     ];
     assert_eq!(expected.len(), Runtime::SETUP_ORDER.len());
 

@@ -1493,6 +1493,16 @@ mod tests {
                 "--append-system-prompt=/tmp/a.md",
                 "--append-system-prompt",
             ),
+            (
+                Runtime::Omp,
+                "--append-system-prompt /tmp/a.md",
+                "--append-system-prompt",
+            ),
+            (
+                Runtime::Omp,
+                "--append-system-prompt=/tmp/a.md",
+                "--append-system-prompt",
+            ),
         ] {
             let err = validate_save(runtime, raw, || None).unwrap_err();
             assert_eq!(err.code, "reserved_flag", "{runtime} {raw}");
@@ -1562,6 +1572,26 @@ mod tests {
             ),
             None
         );
+
+        // Baseline oh-my-pi detects its declarative native prompt flag in custom_flags and role_args.
+        let omp_c1 = detect_prompt_conflict(
+            Some(Runtime::Omp),
+            &["--append-system-prompt".into(), "x".into()],
+            &[],
+            &BTreeMap::new(),
+        )
+        .expect("omp custom_flags prompt conflict");
+        assert_eq!(omp_c1.option, "--append-system-prompt");
+        assert_eq!(omp_c1.source, PromptConflictSource::CustomFlags);
+        let omp_c2 = detect_prompt_conflict(
+            Some(Runtime::Omp),
+            &[],
+            &["--append-system-prompt=x".into()],
+            &BTreeMap::new(),
+        )
+        .expect("omp role_args prompt conflict");
+        assert_eq!(omp_c2.option, "--append-system-prompt");
+        assert_eq!(omp_c2.source, PromptConflictSource::RoleArgs);
 
         // OpenCode malformed JSON and non-array instructions report OpenCodeConfigEnv conflict;
         // valid JSON object with array instructions reports None.

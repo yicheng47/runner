@@ -259,6 +259,7 @@ mod tests {
                 Runtime::Copilot,
                 Runtime::Cursor,
                 Runtime::Grok,
+                Runtime::Omp,
                 Runtime::OpenCode,
                 Runtime::Pi
             ]

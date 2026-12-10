@@ -117,6 +117,8 @@ https://github.com/user-attachments/assets/a45d2440-da17-4be4-8de5-0902f59eb1da
 
 **社区支持：** Grok Build、GitHub Copilot CLI、Cursor、OpenCode v2 和 TRAE CLI（按需启用）。它们按尽力支持原则运行聊天和任务，排查故障与适配上游变更主要依赖社区[提交 issue](https://github.com/yicheng47/runner/issues/new) 或 PR。
 
+**基础支持：** oh-my-pi。通过 Runner 的通用无钩子适配器运行聊天和任务，不提供用量指示器、多账户管理、MCP 配置编辑、原生分叉、应用内更新和动态模型发现。
+
 各 agent 的功能和平台支持有所不同。
 
 [Agent 安装、功能对比与平台说明 →](./docs/guide/reference/supported-agents.md)

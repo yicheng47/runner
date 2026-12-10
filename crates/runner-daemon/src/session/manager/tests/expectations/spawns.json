@@ -3215,6 +3215,304 @@
     }
   },
   {
+    "runtime": "omp",
+    "shape": "fresh",
+    "spawn": {
+      "command": "golden-agent",
+      "args": [
+        "--keep",
+        "--session-id",
+        "<ID1>",
+        "--model",
+        "fixture-model",
+        "--thinking",
+        "high",
+        "--append-system-prompt",
+        "<TMP>/session-prompts/<ID2>-<ID3>.md"
+      ],
+      "env_keys": [
+        "CODEX_HOME",
+        "COLORTERM",
+        "COPILOT_HOME",
+        "PI_CODING_AGENT_DIR",
+        "RUNNER_HANDLE",
+        "RUNNER_SESSION_CLI",
+        "RUNNER_SESSION_ID",
+        "TERM"
+      ]
+    }
+  },
+  {
+    "runtime": "omp",
+    "shape": "blank",
+    "spawn": {
+      "command": "golden-agent",
+      "args": [
+        "--keep",
+        "--session-id",
+        "<ID1>"
+      ],
+      "env_keys": [
+        "CODEX_HOME",
+        "COLORTERM",
+        "COPILOT_HOME",
+        "PI_CODING_AGENT_DIR",
+        "RUNNER_HANDLE",
+        "RUNNER_SESSION_CLI",
+        "RUNNER_SESSION_ID",
+        "TERM"
+      ]
+    }
+  },
+  {
+    "runtime": "omp",
+    "shape": "resume",
+    "spawn": {
+      "command": "golden-agent",
+      "args": [
+        "--keep",
+        "--session-id",
+        "<ID1>",
+        "--model",
+        "fixture-model",
+        "--thinking",
+        "high",
+        "--append-system-prompt",
+        "<TMP>/session-prompts/<ID2>-<ID3>.md"
+      ],
+      "env_keys": [
+        "CODEX_HOME",
+        "COLORTERM",
+        "COPILOT_HOME",
+        "PI_CODING_AGENT_DIR",
+        "RUNNER_HANDLE",
+        "RUNNER_SESSION_CLI",
+        "RUNNER_SESSION_ID",
+        "TERM"
+      ]
+    }
+  },
+  {
+    "runtime": "omp",
+    "shape": "missing",
+    "spawn": {
+      "command": "golden-agent",
+      "args": [
+        "--keep",
+        "--session-id",
+        "<ID1>",
+        "--model",
+        "fixture-model",
+        "--thinking",
+        "high",
+        "--append-system-prompt",
+        "<TMP>/session-prompts/<ID2>-<ID3>.md"
+      ],
+      "env_keys": [
+        "CODEX_HOME",
+        "COLORTERM",
+        "COPILOT_HOME",
+        "PI_CODING_AGENT_DIR",
+        "RUNNER_HANDLE",
+        "RUNNER_SESSION_CLI",
+        "RUNNER_SESSION_ID",
+        "TERM"
+      ]
+    }
+  },
+  {
+    "runtime": "omp",
+    "shape": "direct-permission",
+    "mode": "default",
+    "spawn": {
+      "command": "golden-agent",
+      "args": [
+        "--keep",
+        "--session-id",
+        "<ID1>",
+        "--model",
+        "fixture-model",
+        "--thinking",
+        "high",
+        "--append-system-prompt",
+        "<TMP>/session-prompts/<ID2>-<ID3>.md"
+      ],
+      "env_keys": [
+        "CODEX_HOME",
+        "COLORTERM",
+        "COPILOT_HOME",
+        "PI_CODING_AGENT_DIR",
+        "RUNNER_HANDLE",
+        "RUNNER_SESSION_CLI",
+        "RUNNER_SESSION_ID",
+        "TERM"
+      ]
+    }
+  },
+  {
+    "runtime": "omp",
+    "shape": "direct-permission",
+    "mode": "accept_edits",
+    "spawn": {
+      "command": "golden-agent",
+      "args": [
+        "--keep",
+        "--session-id",
+        "<ID1>",
+        "--model",
+        "fixture-model",
+        "--thinking",
+        "high",
+        "--append-system-prompt",
+        "<TMP>/session-prompts/<ID2>-<ID3>.md"
+      ],
+      "env_keys": [
+        "CODEX_HOME",
+        "COLORTERM",
+        "COPILOT_HOME",
+        "PI_CODING_AGENT_DIR",
+        "RUNNER_HANDLE",
+        "RUNNER_SESSION_CLI",
+        "RUNNER_SESSION_ID",
+        "TERM"
+      ]
+    }
+  },
+  {
+    "runtime": "omp",
+    "shape": "direct-permission",
+    "mode": "auto",
+    "spawn": {
+      "command": "golden-agent",
+      "args": [
+        "--keep",
+        "--session-id",
+        "<ID1>",
+        "--model",
+        "fixture-model",
+        "--thinking",
+        "high",
+        "--append-system-prompt",
+        "<TMP>/session-prompts/<ID2>-<ID3>.md"
+      ],
+      "env_keys": [
+        "CODEX_HOME",
+        "COLORTERM",
+        "COPILOT_HOME",
+        "PI_CODING_AGENT_DIR",
+        "RUNNER_HANDLE",
+        "RUNNER_SESSION_CLI",
+        "RUNNER_SESSION_ID",
+        "TERM"
+      ]
+    }
+  },
+  {
+    "runtime": "omp",
+    "shape": "direct-permission",
+    "mode": "bypass",
+    "spawn": {
+      "command": "golden-agent",
+      "args": [
+        "--keep",
+        "--session-id",
+        "<ID1>",
+        "--model",
+        "fixture-model",
+        "--thinking",
+        "high",
+        "--append-system-prompt",
+        "<TMP>/session-prompts/<ID2>-<ID3>.md"
+      ],
+      "env_keys": [
+        "CODEX_HOME",
+        "COLORTERM",
+        "COPILOT_HOME",
+        "PI_CODING_AGENT_DIR",
+        "RUNNER_HANDLE",
+        "RUNNER_SESSION_CLI",
+        "RUNNER_SESSION_ID",
+        "TERM"
+      ]
+    }
+  },
+  {
+    "runtime": "omp",
+    "shape": "mission-member",
+    "mode": "bypass",
+    "spawn": {
+      "command": "golden-agent",
+      "args": [
+        "--keep",
+        "--yolo",
+        "--session-id",
+        "<ID1>",
+        "--add-dir",
+        "<TMP>/crews/c/missions/<ID2>",
+        "--model",
+        "fixture-model",
+        "--thinking",
+        "high",
+        "--append-system-prompt",
+        "<TMP>/session-prompts/<ID3>-<ID4>.md",
+        "--",
+        "== Mission goal ==\nGolden goal"
+      ],
+      "env_keys": [
+        "CODEX_HOME",
+        "COLORTERM",
+        "COPILOT_HOME",
+        "MISSION_CWD",
+        "PI_CODING_AGENT_DIR",
+        "RUNNER_CREW_ID",
+        "RUNNER_EVENT_LOG",
+        "RUNNER_HANDLE",
+        "RUNNER_MISSION_ID",
+        "RUNNER_SESSION_CLI",
+        "RUNNER_SESSION_ID",
+        "TERM"
+      ]
+    }
+  },
+  {
+    "runtime": "omp",
+    "shape": "mission-legacy-flag",
+    "mode": "bypass",
+    "spawn": {
+      "command": "golden-agent",
+      "args": [
+        "--keep",
+        "--yolo",
+        "--session-id",
+        "<ID1>",
+        "--add-dir",
+        "<TMP>/crews/c/missions/<ID2>",
+        "--model",
+        "fixture-model",
+        "--thinking",
+        "high",
+        "--append-system-prompt",
+        "<TMP>/session-prompts/<ID3>-<ID4>.md",
+        "--",
+        "== Mission goal ==\nGolden goal"
+      ],
+      "env_keys": [
+        "CODEX_HOME",
+        "COLORTERM",
+        "COPILOT_HOME",
+        "MISSION_CWD",
+        "PI_CODING_AGENT_DIR",
+        "RUNNER_CREW_ID",
+        "RUNNER_EVENT_LOG",
+        "RUNNER_HANDLE",
+        "RUNNER_MISSION_ID",
+        "RUNNER_SESSION_CLI",
+        "RUNNER_SESSION_ID",
+        "TERM"
+      ]
+    }
+  },
+  {
     "runtime": "shell",
     "shape": "fresh",
     "spawn": {
