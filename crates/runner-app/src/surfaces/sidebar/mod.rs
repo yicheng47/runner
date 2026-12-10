@@ -199,7 +199,7 @@ impl Render for SidebarNodeDrag {
             .rounded_sm()
             .border_1()
             .border_color(theme::chrome_selected_border())
-            .bg(theme::chrome_selected())
+            .bg(theme::sidebar_selected())
             .shadow_lg()
             .text_size(theme::text_body())
             .text_color(theme::text())

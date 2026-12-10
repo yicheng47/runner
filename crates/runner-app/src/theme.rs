@@ -367,7 +367,7 @@ pub const RUNNER_LIGHT: ThemeColors = ThemeColors {
     line: 0xd9dbe1,
     line_strong: 0xcdd0d7,
     sidebar: 0xe2e4e9,
-    sidebar_selected: 0xd6d9e0,
+    sidebar_selected: 0xf2f3f5,
     sidebar_selected_border: 0xcaced7,
     surface_selected: 0xd6d9e0,
     fg: 0x1c1d22,
@@ -389,7 +389,7 @@ pub const CATPPUCCIN_LATTE: ThemeColors = ThemeColors {
     line: 0xccd0da,
     line_strong: 0xbcc0cc,
     sidebar: 0xe6e9ef,
-    sidebar_selected: 0xdce0ea,
+    sidebar_selected: 0xf4f5f8,
     sidebar_selected_border: 0xc8ccda,
     surface_selected: 0xdce0ea,
     fg: 0x4c4f69,
@@ -499,7 +499,7 @@ pub const ROSE_PINE_DAWN: ThemeColors = ThemeColors {
     line: 0xe8ded7,
     line_strong: 0xcecacd,
     sidebar: 0xf2e9e1,
-    sidebar_selected: 0xdfdad9,
+    sidebar_selected: 0xf9f5f2,
     sidebar_selected_border: 0xcecacd,
     surface_selected: 0xdfdad9,
     fg: 0x575279,
@@ -521,7 +521,7 @@ pub const TOKYO_NIGHT_DAY: ThemeColors = ThemeColors {
     line: 0xc4c8da,
     line_strong: 0xb4b8cc,
     sidebar: 0xd0d5e3,
-    sidebar_selected: 0xc4c8da,
+    sidebar_selected: 0xeaecf2,
     sidebar_selected_border: 0xb2b7cc,
     surface_selected: 0xc4c8da,
     fg: 0x3760bf,
@@ -543,7 +543,7 @@ pub const GRUVBOX_LIGHT: ThemeColors = ThemeColors {
     line: 0xd5c4a1,
     line_strong: 0xbdae93,
     sidebar: 0xebdbb2,
-    sidebar_selected: 0xd5c4a1,
+    sidebar_selected: 0xf6eed5,
     sidebar_selected_border: 0xbdae93,
     surface_selected: 0xd5c4a1,
     fg: 0x3c3836,
@@ -565,7 +565,7 @@ pub const SOLARIZED_LIGHT: ThemeColors = ThemeColors {
     line: 0xe0d8c0,
     line_strong: 0xd3cab1,
     sidebar: 0xeee8d5,
-    sidebar_selected: 0xe4dcc4,
+    sidebar_selected: 0xf7f5ec,
     sidebar_selected_border: 0xd3cab1,
     surface_selected: 0xe4dcc4,
     fg: 0x586e75,
@@ -845,31 +845,42 @@ pub fn chrome_border() -> Hsla {
     }
 }
 
-/// Opaque under Glass too, so a selection reads the same over any wallpaper (#1649).
+/// Opaque panel chip in dark themes (#1649); a 55% frosted veil of `seg_selected`
+/// in light themes so it stays calm over dark Glass wallpapers while matching
+/// `sidebar_selected` in Solid and over bright wallpapers.
 pub fn chrome_selected() -> Hsla {
-    sidebar_selected()
+    if active_variant().is_light() {
+        with_alpha(seg_selected(), 0.55)
+    } else {
+        sidebar_selected()
+    }
 }
 
-/// The resting island rim, drawn as a hairline around sidebar selections.
+/// Hairline rim around sidebar selections and linked groups.
 pub fn chrome_selected_border() -> Hsla {
-    with_alpha(
-        if active_variant().is_light() {
-            text()
-        } else {
-            gpui::white()
-        },
-        0.10,
-    )
+    if active_variant().is_light() {
+        with_alpha(text(), 0.12)
+    } else {
+        with_alpha(gpui::white(), 0.10)
+    }
 }
 
-/// An idle linked group's card, halfway between the sidebar and a selection.
+/// An idle linked group's card, sitting softly between the sidebar and a selection.
 pub fn chrome_group() -> Hsla {
-    surface_tint(sidebar(), sidebar_selected(), 0.5)
+    if active_variant().is_light() {
+        with_alpha(seg_selected(), 0.24)
+    } else {
+        surface_tint(sidebar(), sidebar_selected(), 0.5)
+    }
 }
 
 pub fn chrome_hover() -> Hsla {
-    let selected = chrome_selected();
-    with_alpha(selected, selected.a * 0.4)
+    if active_variant().is_light() {
+        with_alpha(seg_selected(), 0.35)
+    } else {
+        let selected = chrome_selected();
+        with_alpha(selected, selected.a * 0.4)
+    }
 }
 
 pub fn danger() -> Hsla {
@@ -1068,7 +1079,12 @@ mod tests {
             set_active_variant(variant);
             set_glass(false);
             assert_eq!(chrome(), sidebar());
-            assert_eq!(chrome_selected(), sidebar_selected());
+            let expected_selected = if variant.is_light() {
+                with_alpha(seg_selected(), 0.55)
+            } else {
+                sidebar_selected()
+            };
+            assert_eq!(chrome_selected(), expected_selected);
             let opaque_bg = bg();
             let opaque_panel = panel();
             let opaque_raised = raised();
@@ -1199,7 +1215,7 @@ mod tests {
                 line: 0xd9dbe1,
                 line_strong: 0xcdd0d7,
                 sidebar: 0xe2e4e9,
-                sidebar_selected: 0xd6d9e0,
+                sidebar_selected: 0xf2f3f5,
                 sidebar_selected_border: 0xcaced7,
                 surface_selected: 0xd6d9e0,
                 fg: 0x1c1d22,
@@ -1223,8 +1239,20 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_selection_is_an_opaque_chip_over_a_halfway_group_card() {
+    fn sidebar_selection_lifts_above_group_and_sidebar_across_all_themes() {
         let _guard = crate::theme_snapshot::ThemeGuard::new();
+        let composite_over = |fg: Hsla, bg: Hsla| {
+            let fg: gpui::Rgba = fg.into();
+            let bg: gpui::Rgba = bg.into();
+            let a = fg.a.clamp(0., 1.);
+            let inv = 1. - a;
+            Hsla::from(gpui::Rgba {
+                r: fg.r * a + bg.r * inv,
+                g: fg.g * a + bg.g * inv,
+                b: fg.b * a + bg.b * inv,
+                a: 1.,
+            })
+        };
         let luminance = |color: Hsla| {
             let color: gpui::Rgba = color.into();
             let channel = |c: f32| {
@@ -1240,18 +1268,68 @@ mod tests {
             set_glass(glass);
             for variant in ThemeVariant::ALL {
                 set_active_variant(variant);
-                assert_eq!(chrome_selected(), sidebar_selected(), "{variant:?}");
-                assert_eq!(chrome_group().a, 1., "{variant:?}");
-                assert_eq!(chrome_selected_border().a, 0.10, "{variant:?}");
-                let (sidebar, group, selected) = (
-                    luminance(sidebar()),
-                    luminance(chrome_group()),
-                    luminance(chrome_selected()),
-                );
-                assert!(
-                    sidebar.min(selected) < group && group < sidebar.max(selected),
-                    "{variant:?}: the idle group card sits between the sidebar and a selection"
-                );
+                if variant.is_light() {
+                    assert_eq!(
+                        chrome_selected(),
+                        with_alpha(seg_selected(), 0.55),
+                        "{variant:?}"
+                    );
+                    assert_eq!(
+                        chrome_group(),
+                        with_alpha(seg_selected(), 0.24),
+                        "{variant:?}"
+                    );
+                    assert_eq!(
+                        chrome_hover(),
+                        with_alpha(seg_selected(), 0.35),
+                        "{variant:?}"
+                    );
+                    assert_eq!(chrome_selected_border().a, 0.12, "{variant:?}");
+                    let backdrops = if glass {
+                        [
+                            composite_over(chrome(), gpui::black()),
+                            composite_over(chrome(), gpui::white()),
+                        ]
+                    } else {
+                        [sidebar(), sidebar()]
+                    };
+                    for base in backdrops {
+                        let base_l = luminance(base);
+                        let group_l = luminance(composite_over(chrome_group(), base));
+                        let hover_l = luminance(composite_over(chrome_hover(), base));
+                        let sel_l = luminance(composite_over(chrome_selected(), base));
+                        assert!(
+                            base_l < group_l && group_l < hover_l && hover_l < sel_l,
+                            "{variant:?}: light sidebar ladder must rise sidebar < group < hover < selected"
+                        );
+                    }
+                    let expected_solid: gpui::Rgba =
+                        surface_tint(sidebar(), seg_selected(), 0.55).into();
+                    let actual_solid: gpui::Rgba = sidebar_selected().into();
+                    for (a, e) in [
+                        (actual_solid.r, expected_solid.r),
+                        (actual_solid.g, expected_solid.g),
+                        (actual_solid.b, expected_solid.b),
+                    ] {
+                        assert!(
+                            ((a - e) * 255.).abs() <= 1.0,
+                            "{variant:?}: opaque sidebar_selected should match Solid frosted veil"
+                        );
+                    }
+                } else {
+                    assert_eq!(chrome_selected(), sidebar_selected(), "{variant:?}");
+                    assert_eq!(chrome_group().a, 1., "{variant:?}");
+                    assert_eq!(chrome_selected_border().a, 0.10, "{variant:?}");
+                    let (sidebar_l, group_l, selected_l) = (
+                        luminance(sidebar()),
+                        luminance(chrome_group()),
+                        luminance(chrome_selected()),
+                    );
+                    assert!(
+                        sidebar_l.min(selected_l) < group_l && group_l < sidebar_l.max(selected_l),
+                        "{variant:?}: the idle group card sits between the sidebar and a selection"
+                    );
+                }
             }
         }
         for dark in DarkTheme::ALL {
