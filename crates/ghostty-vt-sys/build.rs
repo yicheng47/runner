@@ -183,7 +183,7 @@ fn main() {
     let zig_prefix = out_dir.join("zig-out");
     let shared_profile_cache = out_dir
         .ancestors()
-        .nth(2)
+        .nth(3)
         .filter(|dir| dir.file_name().and_then(|n| n.to_str()) == Some("build"))
         .and_then(Path::parent)
         .map(|profile_dir| profile_dir.join("ghostty-vt-zig-cache"));

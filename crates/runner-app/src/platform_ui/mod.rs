@@ -100,24 +100,21 @@ pub(crate) fn sync_system_reduce_motion(cx: &mut gpui::App) {
 /// synced on startup/activation) with live OS queries where reading the native
 /// preference is cheap in-process.
 pub(crate) fn reduce_motion(cx: &gpui::App) -> bool {
-    if cx.reduce_motion() {
-        return true;
-    }
     #[cfg(all(target_os = "macos", not(test)))]
     {
-        macos::system_reduce_motion()
+        cx.reduce_motion() || macos::system_reduce_motion()
     }
     #[cfg(all(windows, not(test)))]
     {
-        windows::system_reduce_motion()
+        cx.reduce_motion() || windows::system_reduce_motion()
     }
     #[cfg(all(target_os = "linux", not(test)))]
     {
-        false
+        cx.reduce_motion()
     }
     #[cfg(test)]
     {
-        TEST_SYSTEM_REDUCE_MOTION.get().unwrap_or(false)
+        cx.reduce_motion() || TEST_SYSTEM_REDUCE_MOTION.get().unwrap_or(false)
     }
 }
 

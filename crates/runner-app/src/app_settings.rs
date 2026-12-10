@@ -1287,22 +1287,20 @@ fn normalize_changes_base_entry_key(raw_key: &str) -> String {
 }
 
 fn changes_base_keys_match(a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
-    }
     #[cfg(windows)]
     {
-        match (a.split_once("::"), b.split_once("::")) {
-            (Some((top_a, branch_a)), Some((top_b, branch_b))) => {
-                top_a.eq_ignore_ascii_case(top_b) && branch_a == branch_b
+        a == b
+            || match (a.split_once("::"), b.split_once("::")) {
+                (Some((top_a, branch_a)), Some((top_b, branch_b))) => {
+                    top_a.eq_ignore_ascii_case(top_b) && branch_a == branch_b
+                }
+                (None, None) => a.eq_ignore_ascii_case(b),
+                _ => false,
             }
-            (None, None) => a.eq_ignore_ascii_case(b),
-            _ => false,
-        }
     }
     #[cfg(not(windows))]
     {
-        false
+        a == b
     }
 }
 

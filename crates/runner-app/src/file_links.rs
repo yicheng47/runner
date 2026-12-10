@@ -496,26 +496,25 @@ pub(crate) fn sniff_file_content(path: &Path) -> FileLinkContent {
 /// instead of opening an inspection viewer when invoked automatically from a
 /// local terminal click.
 pub(crate) fn is_unsafe_os_open(path: &Path, content: FileLinkContent) -> bool {
-    if matches!(content, FileLinkContent::Executable)
-        || matches!(classify_file_link(path), FileLinkKind::Executable(_))
-    {
-        return true;
-    }
+    let common = matches!(content, FileLinkContent::Executable)
+        || matches!(classify_file_link(path), FileLinkKind::Executable(_));
     #[cfg(windows)]
     {
-        path.extension()
-            .and_then(|ext| ext.to_str())
-            .map(str::to_ascii_lowercase)
-            .is_some_and(|ext| {
-                matches!(
-                    ext.as_str(),
-                    "bat" | "cmd" | "ps1" | "psm1" | "vbs" | "vbe" | "wsf" | "wsh"
-                )
-            })
+        common
+            || path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(str::to_ascii_lowercase)
+                .is_some_and(|ext| {
+                    matches!(
+                        ext.as_str(),
+                        "bat" | "cmd" | "ps1" | "psm1" | "vbs" | "vbe" | "wsf" | "wsh"
+                    )
+                })
     }
     #[cfg(not(windows))]
     {
-        false
+        common
     }
 }
 

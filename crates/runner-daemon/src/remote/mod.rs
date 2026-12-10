@@ -3085,9 +3085,12 @@ impl Clock {
     }
     fn native_watch(&self) -> bool {
         #[cfg(test)]
-        if self.disable_native_watch {
-            return false;
+        {
+            !self.disable_native_watch
         }
-        true
+        #[cfg(not(test))]
+        {
+            true
+        }
     }
 }

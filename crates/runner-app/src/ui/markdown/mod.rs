@@ -604,8 +604,9 @@ impl Page {
         }
         let mut copied = String::new();
         let mut emitted = false;
-        for row in start.row..=end.row.min(self.rows.len().saturating_sub(1)) {
-            let line = &self.rows[row];
+        let last_row = end.row.min(self.rows.len().saturating_sub(1));
+        for (offset, line) in self.rows[start.row..=last_row].iter().enumerate() {
+            let row = start.row + offset;
             if matches!(line.kind, RowKind::CodeHeader { .. }) {
                 continue;
             }
