@@ -1012,21 +1012,70 @@ fn most_recently_focused(
         .map(|(_, window)| window)
 }
 
-fn open_local_window(cx: &mut App) -> Option<gpui::WindowHandle<NativeRoot>> {
-    let label = match crate::open_new_runner_window(None, cx) {
-        Ok(label) => label,
-        Err(error) => {
-            eprintln!("Runner notification window open failed: {error:#}");
-            return None;
+fn apply_notification_open(
+    window: gpui::WindowHandle<NativeRoot>,
+    is_remote_paired: bool,
+    is_usage: bool,
+    target: Option<Target>,
+    cx: &mut App,
+) {
+    let _ = window.update(cx, |root, window, cx| {
+        window.activate_window();
+        if is_remote_paired {
+            root.open_this_computer_settings(Some("remote"), window, cx);
+            return;
         }
-    };
-    cx.windows()
-        .into_iter()
-        .filter_map(|window| window.downcast::<NativeRoot>())
-        .find(|window| window.read(cx).is_ok_and(|root| root.window_label == label))
+        if is_usage {
+            root.open_this_computer_settings(Some("usage"), window, cx);
+            return;
+        }
+
+        match target {
+            Some(Target::Chat(id)) => {
+                if !root.open_chat_session(&id, window, cx) {
+                    match root.reload_tabs(cx) {
+                        Ok(()) => {
+                            root.open_chat_session(&id, window, cx);
+                        }
+                        Err(error) => root.show_chat_error(error.to_string(), cx),
+                    }
+                }
+            }
+            Some(Target::Slot { mission, session }) => {
+                root.update_app_settings(cx, true, |settings| {
+                    settings
+                        .last_mission_terminal_ids
+                        .insert(mission.clone(), session.clone());
+                    true
+                });
+                root.open_mission(mission.clone(), window, cx);
+                root.mission_workspace.update(cx, |workspace, cx| {
+                    workspace.focus_status_session(&mission, &session, window, cx)
+                });
+            }
+            Some(Target::Question { mission } | Target::MissionIdle { mission }) => {
+                root.update_app_settings(cx, true, |settings| {
+                    settings.last_mission_terminal_ids.remove(&mission);
+                    true
+                });
+                root.open_mission(mission.clone(), window, cx);
+                root.mission_workspace.update(cx, |workspace, cx| {
+                    workspace.focus_feed(&mission, window, cx)
+                });
+            }
+            None => {}
+        }
+    });
+    cx.activate(true);
+    view_changed(cx);
 }
 
 pub(crate) fn open(tag: &str, cx: &mut App) {
+    if crate::window_layout_checkpoints_suppressed(cx) {
+        let tag = tag.to_owned();
+        crate::run_after_startup_restore(cx, move |cx| open(&tag, cx));
+        return;
+    }
     let is_remote_paired = tag.starts_with("remote-paired:");
     let is_usage = tag.starts_with("usage:");
     let target = if is_remote_paired || is_usage {
@@ -1119,59 +1168,27 @@ pub(crate) fn open(tag: &str, cx: &mut App) {
                 .flatten()
         })
         .or(active_local)
-        .or_else(|| most_recently_focused(windows, &entries, active_local, cx))
-        .or_else(|| open_local_window(cx));
+        .or_else(|| most_recently_focused(windows, &entries, active_local, cx));
     if let Some(window) = window {
-        let _ = window.update(cx, |root, window, cx| {
-            window.activate_window();
-            if is_remote_paired {
-                root.open_this_computer_settings(Some("remote"), window, cx);
-                return;
-            }
-            if is_usage {
-                root.open_this_computer_settings(Some("usage"), window, cx);
-                return;
-            }
-
-            match target {
-                Some(Target::Chat(id)) => {
-                    if !root.open_chat_session(&id, window, cx) {
-                        match root.reload_tabs(cx) {
-                            Ok(()) => {
-                                root.open_chat_session(&id, window, cx);
-                            }
-                            Err(error) => root.show_chat_error(error.to_string(), cx),
-                        }
-                    }
-                }
-                Some(Target::Slot { mission, session }) => {
-                    root.update_app_settings(cx, true, |settings| {
-                        settings
-                            .last_mission_terminal_ids
-                            .insert(mission.clone(), session.clone());
-                        true
-                    });
-                    root.open_mission(mission.clone(), window, cx);
-                    root.mission_workspace.update(cx, |workspace, cx| {
-                        workspace.focus_status_session(&mission, &session, window, cx)
-                    });
-                }
-                Some(Target::Question { mission } | Target::MissionIdle { mission }) => {
-                    root.update_app_settings(cx, true, |settings| {
-                        settings.last_mission_terminal_ids.remove(&mission);
-                        true
-                    });
-                    root.open_mission(mission.clone(), window, cx);
-                    root.mission_workspace.update(cx, |workspace, cx| {
-                        workspace.focus_feed(&mission, window, cx)
-                    });
-                }
-                None => {}
-            }
-        });
+        apply_notification_open(window, is_remote_paired, is_usage, target, cx);
+        return;
     }
-    cx.activate(true);
-    view_changed(cx);
+    let open = crate::open_new_runner_window(None, cx);
+    cx.spawn(async move |cx| match open.await {
+        Ok(opened) => {
+            cx.update(|cx| {
+                apply_notification_open(opened.handle, is_remote_paired, is_usage, target, cx);
+            });
+        }
+        Err(error) => {
+            eprintln!("Runner notification window open failed: {error:#}");
+            cx.update(|cx| {
+                cx.activate(true);
+                view_changed(cx);
+            });
+        }
+    })
+    .detach();
 }
 
 #[cfg(test)]

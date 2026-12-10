@@ -289,8 +289,8 @@ mod windows_tests {
             // `WindowsPlatform::new(true)` initializes this thread as an OLE STA
             // (matching the real UI thread) and exposes the production threadpool
             // `BackgroundExecutor`.
-            let platform =
-                gpui_windows::WindowsPlatform::new(true).expect("headless WindowsPlatform");
+            let platform = gpui_platform_windows::WindowsPlatform::new(true)
+                .expect("headless WindowsPlatform");
 
             let class_name = HSTRING::from(format!(
                 "RunnerPermQueryStaTest_{}_{}",

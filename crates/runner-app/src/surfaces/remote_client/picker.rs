@@ -33,22 +33,19 @@ impl RemoteClient {
         cx: &mut Context<NativeRoot>,
     ) {
         if new_window {
-            cx.defer(move |cx| match open_new_runner_window(None, cx) {
-                Ok(label) => {
-                    let window = cx
-                        .windows()
-                        .into_iter()
-                        .filter_map(|window| window.downcast::<NativeRoot>())
-                        .find(|window| {
-                            window.read(cx).is_ok_and(|root| root.window_label == label)
-                        });
-                    if let Some(window) = window {
-                        let _ = window.update(cx, |root, window, cx| {
-                            root.visit_computer(computer, window, cx)
+            cx.defer(move |cx| {
+                let open = open_new_runner_window(None, cx);
+                cx.spawn(async move |cx| match open.await {
+                    Ok(opened) => {
+                        cx.update(|cx| {
+                            let _ = opened.handle.update(cx, |root, window, cx| {
+                                root.visit_computer(computer, window, cx)
+                            });
                         });
                     }
-                }
-                Err(error) => tracing::error!("open remote window: {error}"),
+                    Err(error) => tracing::error!("open remote window: {error}"),
+                })
+                .detach();
             });
         } else {
             cx.spawn(async move |weak, cx| {

@@ -6117,6 +6117,8 @@ pub struct TerminalBridge {
     drop_pool: Arc<BoundedRpcPool>,
     worker: Arc<(Mutex<BridgeWorkerState>, Condvar)>,
     own: Weak<Self>,
+    #[cfg(any(test, feature = "test-support"))]
+    sync_palette: AtomicBool,
 }
 
 impl Drop for TerminalBridge {
@@ -6148,6 +6150,8 @@ impl TerminalBridge {
             drop_pool: BoundedRpcPool::new("terminal-bridge-drop", 2),
             worker: Arc::clone(&worker),
             own: own.clone(),
+            #[cfg(any(test, feature = "test-support"))]
+            sync_palette: AtomicBool::new(false),
         });
         let weak = Arc::downgrade(&bridge);
         thread::Builder::new()
@@ -6703,6 +6707,11 @@ impl TerminalBridge {
         for session in mirrors {
             session.set_bridge_palette(palette, version);
         }
+        #[cfg(any(test, feature = "test-support"))]
+        if self.sync_palette.load(Ordering::Acquire) {
+            self.send_palette(palette);
+            return;
+        }
         let mut state = self.worker.0.lock().unwrap();
         if version > state.latest_palette_version {
             state.latest_palette_version = version;
@@ -6717,6 +6726,11 @@ impl TerminalBridge {
 
     pub fn live_session_count(&self) -> usize {
         self.sessions.lock().unwrap().mirrors.len()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_sync_palette(&self, sync: bool) {
+        self.sync_palette.store(sync, Ordering::Release);
     }
 
     #[cfg(any(test, feature = "test-support"))]

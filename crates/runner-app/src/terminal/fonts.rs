@@ -343,7 +343,7 @@ fn probe_layout(
     text_system.layout_line(probe_text, font_size, &[run], None)
 }
 
-/// On Windows, `gpui-pre-windows` `DirectWriteState::generate_font_fallbacks`
+/// On Windows, `gpui_platform_windows` `DirectWriteState::generate_font_fallbacks`
 /// (`direct_write.rs`) resolves fallback families strictly against the system
 /// font collection and passes `None` to `IDWriteFontFallbackBuilder::AddMapping`,
 /// so bundled `BUNDLED_FONT` (loaded in `custom_font_collection`) is silently
@@ -406,7 +406,7 @@ mod fallback_tests {
 
     use gpui::{
         font, point, px, FontFallbacks, FontId, FontStyle, FontWeight, GlyphId, LineLayout,
-        ShapedGlyph, ShapedRun,
+        ShapedGlyph, ShapedGlyphs, ShapedRun,
     };
 
     use super::{
@@ -430,7 +430,7 @@ mod fallback_tests {
                 .into_iter()
                 .map(|(font_id, glyphs)| ShapedRun {
                     font_id: FontId(font_id),
-                    glyphs,
+                    glyphs: ShapedGlyphs::from_vec(glyphs),
                 })
                 .collect(),
             ..Default::default()
@@ -665,7 +665,7 @@ mod windows_fallback_tests {
                 .clear();
 
             let platform =
-                gpui_windows::WindowsPlatform::new(false).expect("windowed WindowsPlatform");
+                gpui_platform_windows::WindowsPlatform::new(false).expect("windowed WindowsPlatform");
             let text_system = Arc::new(TextSystem::new(platform.text_system()));
             text_system
                 .add_fonts(

@@ -111,6 +111,9 @@ pub(crate) fn checkpoint_window_layout_on_quit(cx: &mut App) {
 }
 
 pub(crate) fn save_window_layout_checkpoint(cx: &mut App, force: bool) {
+    if window_layout_checkpoints_suppressed(cx) {
+        return;
+    }
     let app_data_dir = global_app_store(cx).read(cx).app_data_dir.clone();
     let (layout, windows) = collect_window_layout(cx);
     let main_frame = windows

@@ -590,6 +590,12 @@ impl AppStore {
             local_volume,
             local_app_data_canonical,
         } = prepared;
+        #[cfg(test)]
+        if cx.background_executor().dispatcher().as_test().is_some() {
+            // Avoid waking `TestScheduler` broadcast subscribers from the bridge's
+            // background OS thread when tests apply themes or open `NativeRoot`.
+            bridge.set_sync_palette(true);
+        }
         let remote_clients = cx.new(|cx| {
             crate::surfaces::remote_client::model::ClientState::new(host.client.clone(), cx)
         });

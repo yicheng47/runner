@@ -32,7 +32,16 @@ impl NativeRoot {
         self.remote_client.ui.picker_open = false;
         if computer.is_self {
             if new_window {
-                let _ = open_new_runner_window(None, cx);
+                cx.defer(|cx| {
+                    let open = open_new_runner_window(None, cx);
+                    cx.spawn(async move |cx| match open.await {
+                        Ok(_) => {
+                            cx.update(|cx| cx.activate(true));
+                        }
+                        Err(error) => tracing::error!("open local window: {error}"),
+                    })
+                    .detach();
+                });
             } else {
                 self.return_to_this_computer(window, cx);
             }

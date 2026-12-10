@@ -1880,7 +1880,9 @@ mod platform {
                 );
                 return Self { task: None };
             }
-            let async_fd = match tokio::io::unix::AsyncFd::new(fd) {
+            // SAFETY: `fd` is a valid, non-blocking `OwnedFd` whose ownership
+            // moves into `AsyncFd` and stays open until `AsyncFd` drops.
+            let async_fd = match unsafe { tokio::io::unix::AsyncFd::register(fd) } {
                 Ok(async_fd) => async_fd,
                 Err(err) => {
                     log::warn!(

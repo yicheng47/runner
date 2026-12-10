@@ -506,7 +506,7 @@ mod tests {
     }
 
     /// Mirrors GPUI `Window::paint_glyph`'s `SUBPIXEL_VARIANTS_X = 4` quantization
-    /// (`gpui-pre-0.3.14/src/window.rs`).
+    /// (`gpui-0.3.0/src/window.rs`).
     fn gpui_subpixel_variant_x(logical_x: Pixels, scale_factor: f32) -> u8 {
         const SUBPIXEL_VARIANTS_X: u8 = 4;
         let scaled = f32::from(logical_x) * scale_factor;

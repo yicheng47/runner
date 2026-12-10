@@ -247,8 +247,9 @@ pub(crate) fn run() -> Result<()> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let application = gpui_platform::application();
     #[cfg(windows)]
-    let application =
-        gpui::Application::with_platform(Rc::new(gpui_windows::WindowsPlatform::new(false)?));
+    let application = gpui::Application::with_platform(Rc::new(
+        gpui_platform_windows::WindowsPlatform::new(false)?,
+    ));
     let application = application.with_assets(Assets);
     #[cfg(target_os = "macos")]
     let application = application.with_quit_mode(QuitMode::Explicit);
@@ -307,6 +308,9 @@ pub(crate) fn run() -> Result<()> {
         let quit_relaunches = relaunches.clone();
         cx.on_app_quit(move |cx| {
             quit_flag.store(true, std::sync::atomic::Ordering::Release);
+            if startup_restore_in_progress(cx) {
+                abort_startup_restore(cx);
+            }
             if let Some(mut guard) = quit_watchdog.lock().unwrap().take() {
                 guard.stop();
             }
@@ -357,14 +361,22 @@ pub(crate) fn run() -> Result<()> {
                     if let Some(choice) = choice {
                         surfaces::quit_dialog::finish_quit(choice, cx);
                     } else {
-                        handle_reopen(cx);
-                        if let Some(window) = cx
-                            .active_window()
-                            .and_then(|window| window.downcast::<NativeRoot>())
-                        {
-                            let _ =
-                                window.update(cx, |this, window, cx| this.request_quit(window, cx));
-                        }
+                        let reopen = reopen_main_window(cx);
+                        cx.spawn(async move |cx| match reopen.await {
+                            Ok(window) => {
+                                cx.update(|cx| {
+                                    cx.activate(true);
+                                    let _ = window.update(cx, |this, window, cx| {
+                                        window.activate_window();
+                                        this.request_quit(window, cx)
+                                    });
+                                });
+                            }
+                            Err(error) => {
+                                eprintln!("Runner main-window reopen failed: {error:#}");
+                            }
+                        })
+                        .detach();
                     }
                 } else {
                     surfaces::quit_dialog::finish_quit(runner_app::lifecycle::QuitChoice::Keep, cx);
@@ -446,15 +458,7 @@ pub(crate) fn run() -> Result<()> {
             }
         });
         cx.on_action(|_: &NewWindow, cx| {
-            cx.defer(|cx| {
-                if cx.try_global::<GlobalAppStore>().is_none() {
-                    return;
-                }
-                if let Err(error) = open_new_runner_window(None, cx) {
-                    eprintln!("Runner new window failed: {error:#}");
-                }
-                cx.activate(true);
-            });
+            cx.defer(request_new_window);
         });
         #[cfg(target_os = "macos")]
         cx.on_action(|_: &AboutRunner, _| {
@@ -462,39 +466,7 @@ pub(crate) fn run() -> Result<()> {
         });
         cx.on_action(|_: &CheckForUpdates, cx| {
             let active = cx.active_window();
-            cx.defer(move |cx| {
-                if cx.try_global::<GlobalAppStore>().is_none()
-                    || cx.try_global::<GlobalUpdater>().is_none()
-                {
-                    return;
-                }
-                let native_window = |cx: &App| {
-                    cx.windows()
-                        .into_iter()
-                        .find_map(|window| window.downcast::<NativeRoot>())
-                };
-                let mut window = active
-                    .and_then(|window| window.downcast::<NativeRoot>())
-                    .or_else(|| native_window(cx));
-                if window.is_none() {
-                    if let Err(error) = open_new_runner_window(None, cx) {
-                        eprintln!("Runner check for updates failed: {error:#}");
-                        return;
-                    }
-                    window = native_window(cx);
-                }
-                let Some(window) = window else {
-                    return;
-                };
-                cx.activate(true);
-                let result = window.update(cx, |root, window, cx| {
-                    window.activate_window();
-                    crate::surfaces::update_ui::check_for_updates_from_menu(root, window, cx);
-                });
-                if let Err(error) = result {
-                    eprintln!("Runner check for updates failed: {error:#}");
-                }
-            });
+            cx.defer(move |cx| request_check_for_updates(active, cx));
         });
 
         let bg_client = core.client.clone();
@@ -533,9 +505,9 @@ pub(crate) fn run() -> Result<()> {
         cx.spawn(async move |cx| {
             let (settings, settings_error, system_locale, restored_layout, prepared) =
                 bootstrap_task.await;
-            cx.update(|cx| {
+            let restore_plan = cx.update(|cx| {
                 if bootstrap_quitting.load(std::sync::atomic::Ordering::Acquire) {
-                    return;
+                    return None;
                 }
                 i18n::set_active_locale(settings.language.resolve(system_locale.as_deref()));
                 let app_store = cx.new(|cx| {
@@ -551,38 +523,62 @@ pub(crate) fn run() -> Result<()> {
                     )
                 });
                 install_post_store_globals(app_store, &app_data_dir, true, cx);
+                begin_startup_restore(cx);
 
                 for warning in &restored_layout.warnings {
                     eprintln!("Runner window-layout: restore fallback: {warning}");
                 }
-                let mut restored_labels = Vec::new();
-                for restored in window_state::restore_order(restored_layout.layout) {
-                    let result = match restored {
-                        window_state::RestoredWindowState::Main(state) => {
-                            open_runner_window("main".into(), state.route, None, cx)
+                Some(window_state::restore_order(restored_layout.layout))
+            });
+            let Some(restore_plan) = restore_plan else {
+                return;
+            };
+            let mut restored_labels = Vec::new();
+            for restored in restore_plan {
+                if bootstrap_quitting.load(std::sync::atomic::Ordering::Acquire) {
+                    cx.update(abort_startup_restore);
+                    return;
+                }
+                let open_task = cx.update(|cx| match restored {
+                    window_state::RestoredWindowState::Main(state) => {
+                        open_runner_window("main".into(), state.route, None, cx)
+                    }
+                    window_state::RestoredWindowState::Secondary(state) => open_runner_window(
+                        runner_core::protocol::window::allocate_label(),
+                        state.route,
+                        Some(state.frame),
+                        cx,
+                    ),
+                });
+                match open_task.await {
+                    Ok(opened) => restored_labels.push(opened.label),
+                    Err(error) => eprintln!("Runner window-layout restore failed: {error:#}"),
+                }
+            }
+            if bootstrap_quitting.load(std::sync::atomic::Ordering::Acquire) {
+                cx.update(abort_startup_restore);
+                return;
+            }
+            if restored_labels.is_empty() {
+                let open_task = cx.update(|cx| open_runner_window("main".into(), None, None, cx));
+                match open_task.await {
+                    Ok(opened) => restored_labels.push(opened.label),
+                    Err(error) => {
+                        if bootstrap_quitting.load(std::sync::atomic::Ordering::Acquire) {
+                            cx.update(abort_startup_restore);
+                            return;
                         }
-                        window_state::RestoredWindowState::Secondary(state) => open_runner_window(
-                            runner_core::protocol::window::allocate_label(),
-                            state.route,
-                            Some(state.frame),
-                            cx,
-                        ),
-                    };
-                    match result {
-                        Ok(label) => restored_labels.push(label),
-                        Err(error) => eprintln!("Runner window-layout restore failed: {error:#}"),
+                        eprintln!("Runner could not open a window: {error:#}");
+                        // A normal quit would save this windowless layout over the saved one.
+                        std::process::exit(1);
                     }
                 }
-                if restored_labels.is_empty() {
-                    match open_runner_window("main".into(), None, None, cx) {
-                        Ok(label) => restored_labels.push(label),
-                        Err(error) => {
-                            eprintln!("Runner could not open a window: {error:#}");
-                            // A normal quit would save this windowless layout over the saved one.
-                            std::process::exit(1);
-                        }
-                    }
-                }
+            }
+            if bootstrap_quitting.load(std::sync::atomic::Ordering::Acquire) {
+                cx.update(abort_startup_restore);
+                return;
+            }
+            cx.update(|cx| {
                 bootstrap_windows_restored.store(true, std::sync::atomic::Ordering::Release);
                 if let Some(label) = restored_labels.last() {
                     focus_other_window(label, cx);
@@ -594,21 +590,49 @@ pub(crate) fn run() -> Result<()> {
                     format_window_layout_details(&restored_windows),
                 );
                 cx.activate(true);
+                finish_startup_restore(cx);
                 #[cfg(windows)]
-                cx.spawn(async move |cx| {
-                    while let Some(handoff) = relaunches.next().await {
-                        cx.update(|cx| {
-                            // Refused during a committed quit, so the launch starts once this one exits.
-                            if quit_committed(cx) {
-                                return;
-                            }
-                            handle_reopen(cx);
-                            focus_other_window("main", cx);
-                            handoff.accept();
-                        });
-                    }
-                })
-                .detach();
+                {
+                    let relaunch_quitting = Arc::clone(&bootstrap_quitting);
+                    cx.spawn(async move |cx| {
+                        while let Some(handoff) = relaunches.next().await {
+                            let reopen = cx.update(|cx| {
+                                // Refused during a committed quit, so the launch starts once this one exits.
+                                if quit_committed(cx)
+                                    || relaunch_quitting.load(std::sync::atomic::Ordering::Acquire)
+                                {
+                                    return None;
+                                }
+                                Some(reopen_main_window(cx))
+                            });
+                            let Some(reopen) = reopen else {
+                                continue;
+                            };
+                            let result = reopen.await;
+                            cx.update(|cx| {
+                                if quit_committed(cx)
+                                    || relaunch_quitting.load(std::sync::atomic::Ordering::Acquire)
+                                {
+                                    // Drop unaccepted so the launching process waits for exit and takes over.
+                                    drop(handoff);
+                                    return;
+                                }
+                                match result {
+                                    Ok(handle) => {
+                                        let _ = handle
+                                            .update(cx, |_, window, _| window.activate_window());
+                                        cx.activate(true);
+                                    }
+                                    Err(error) => {
+                                        eprintln!("Runner main-window reopen failed: {error:#}");
+                                    }
+                                }
+                                handoff.accept();
+                            });
+                        }
+                    })
+                    .detach();
+                }
             });
         })
         .detach();

@@ -200,7 +200,7 @@ impl Sidebar {
     }
 
     /// A hovered row swaps its status for the "more" button in the same slot.
-    /// A hover style cannot do this: gpui-pre resolves group hover differently
+    /// A hover style cannot do this: gpui resolves group hover differently
     /// in prepaint and paint, and a child hidden in one and shown in the other
     /// panics.
     pub(super) fn set_row_hovered(&mut self, id: &str, hovered: bool, cx: &mut Context<Self>) {

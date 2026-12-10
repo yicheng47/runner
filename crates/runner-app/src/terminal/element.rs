@@ -7826,7 +7826,7 @@ mod tests {
             len: 3,
             runs: vec![gpui::ShapedRun {
                 font_id: gpui::FontId(1),
-                glyphs: vec![
+                glyphs: gpui::ShapedGlyphs::from_vec(vec![
                     gpui::ShapedGlyph {
                         id: gpui::GlyphId(10),
                         position: point(px(0.), px(0.)),
@@ -7851,7 +7851,7 @@ mod tests {
                         index: 2,
                         is_emoji: false,
                     },
-                ],
+                ]),
             }],
         });
         let synthetic_span = AsciiSpan {
@@ -8836,7 +8836,7 @@ mod tests {
                     descent: font_size * 0.2,
                     runs: vec![gpui::ShapedRun {
                         font_id: gpui::FontId(1),
-                        glyphs,
+                        glyphs: gpui::ShapedGlyphs::from_vec(glyphs),
                     }],
                     len: text.len(),
                 }
@@ -9183,7 +9183,7 @@ mod tests {
                             .first()
                             .map(|r| r.font_id)
                             .unwrap_or(gpui::FontId(0)),
-                        glyphs,
+                        glyphs: gpui::ShapedGlyphs::from_vec(glyphs),
                     });
                 }
                 let bounds = line.get_typographic_bounds();
