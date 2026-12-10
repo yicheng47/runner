@@ -2,7 +2,7 @@
 
 Runner 启动独立安装的智能体 CLI，并保留其原生终端界面。在 **设置 → 智能体（Settings → Agents）** 中启用智能体、检查检测到的可执行文件，或指定可执行文件覆盖。
 
-Runner 将智能体分为两级支持。**一级支持**的智能体是 Claude Code、Codex、Antigravity CLI 和 pi：这四个运行时是 Runner 的一等公民，会持续开发、测试并跟进上游 CLI 变更。**社区支持**的智能体是 Grok Build、GitHub Copilot CLI、Cursor、OpenCode v2 和 TRAE CLI 2.0：它们按尽力支持原则运行聊天和任务，排查故障与适配上游变更主要依赖社区[提交 issue](https://github.com/yicheng47/runner/issues/new) 或 PR。同一级别内，各智能体的功能仍有差异；下文分别说明每个智能体支持的功能。
+Runner 将智能体分为两级支持。**一级支持**的智能体是 Claude Code、Codex、Antigravity CLI 和 pi：这四个运行时是 Runner 的一等公民，会持续开发、测试并跟进上游 CLI 变更。**社区支持**的智能体是 Grok Build、GitHub Copilot CLI、Cursor、OpenCode v2、TRAE CLI 2.0 和 Devin CLI：它们按尽力支持原则运行聊天和任务，排查故障与适配上游变更主要依赖社区[提交 issue](https://github.com/yicheng47/runner/issues/new) 或 PR。同一级别内，各智能体的功能仍有差异；下文分别说明每个智能体支持的功能。
 
 ## 智能体设置
 
@@ -19,17 +19,18 @@ Runner 将智能体分为两级支持。**一级支持**的智能体是 Claude C
 | 跳过审批和沙盒 | Codex | 关闭 | 聊天 |
 | 跳过权限确认 | Claude Code | 关闭 | 所有账号的聊天 |
 | 跳过权限确认 | Antigravity CLI | 关闭 | 聊天 |
+| 跳过权限确认 | Devin CLI | 关闭 | 聊天 |
 | 远程插件目录 | Codex | 开启 | 聊天、恢复、任务和分叉 |
 | TUI 工作区 | Codex | 关闭 | 聊天、恢复和任务 |
 | 自定义参数 | 所有智能体 | 空 | 聊天、角色、任务、恢复和分叉 |
 
-Bypass 让聊天无需权限确认即可运行；Codex 还会跳过沙盒。仅对信任的文件夹开启。Bypass 开关适用于所有 Codex、Claude Code 和 Antigravity CLI 聊天，包括使用角色的聊天。聊天启动、恢复和分叉都会去除角色已保存的权限参数；关闭 Bypass 时，由智能体自身配置决定审批行为。任务始终使用宽松权限与（受支持运行时的）状态钩子，不受聊天开关影响。
+Bypass 让聊天无需权限确认即可运行；Codex 还会跳过沙盒。仅对信任的文件夹开启。Bypass 开关适用于所有 Codex、Claude Code、Antigravity CLI 和 Devin CLI 聊天，包括使用角色的聊天。聊天启动、恢复和分叉都会去除角色已保存的权限参数；关闭 Bypass 时，由智能体自身配置决定审批行为。任务始终使用宽松权限与（受支持运行时的）状态钩子，不受聊天开关影响。
 
 关闭 **远程插件目录** 可跳过 Codex 每次启动时的目录下载，但目录中的插件也将不再加载。Runner 仅为该进程添加 `-c features.remote_plugin=false`，不修改 Codex 配置文件。
 
 保持 **TUI 工作区** 关闭时，Codex 会显示本地 Markdown 文件路径而非打开内置 TUI 侧栏预览，便于在 Runner 的右侧边栏中打开点击的文件链接。Runner 仅为交互式 Codex 启动（聊天、恢复和任务）添加 `-c features.tui_workspace=false`，不修改 Codex 配置文件，也不影响无界面 `codex exec fork`。开启后可使用 Codex 内置的文件预览和侧边窗格。
 
-Copilot CLI 的 **聊天中的状态钩子（Status hooks in chats）** 开关位于 **启动** 正下方的 **钩子（Hooks）** 分区中，而不再放在 **启动** 卡片内；切换该开关仍会立即刷新 **启动 → 命令** 预览。Codex、Claude Code、pi、Grok、OpenCode v2、Antigravity CLI、TRAE CLI 2.0 与 Cursor 均没有状态钩子开关。
+Copilot CLI 的 **聊天中的状态钩子（Status hooks in chats）** 开关位于 **启动** 正下方的 **钩子（Hooks）** 分区中，而不再放在 **启动** 卡片内；切换该开关仍会立即刷新 **启动 → 命令** 预览。Codex、Claude Code、pi、Grok、OpenCode v2、Antigravity CLI、TRAE CLI 2.0、Cursor 与 Devin CLI 均没有状态钩子开关。
 
 **自定义参数** 会添加到该智能体从下次启动开始的每一次会话中，包括普通聊天、角色聊天、任务、恢复和分叉。Runner 自身的辅助命令（如版本和帮助探测、模型发现、用量读取和无头分叉步骤）不会带上这些参数。按 Enter 或离开输入框保存，按 Escape 恢复已保存的值，清空输入框则移除所有自定义参数。
 
@@ -43,6 +44,7 @@ Runner 在全平台都按 shell 词法拆分 **自定义参数**，且不展开 
 | --- | ---: | --- | --- | --- |
 | Codex | 2 | 终端（OSC 7501） | `-c hooks.<event> · runnerd IPC` | `SessionStart`（聊天和任务）：捕获对话 ID 和记录文件路径，用于恢复聊天、跟踪 `/clear` 以及检测已中断或 API 错误的轮次。`UserPromptSubmit`（任务必需）：确认已投递的任务提示已开始新一轮回复，之后 Runner 才会清除或重试收件箱投递。 |
 | Claude Code | 2 | 终端（OSC 7501） | `--settings {"hooks":{…2 events}}` | `SessionStart`（聊天和任务）：捕获对话 ID 和记录文件路径，用于恢复聊天、跟踪 `/clear` 及切换 Claude 账户时的会话连续性。`UserPromptSubmit`（任务必需）：确认已投递的任务提示已开始新一轮回复，之后 Runner 才会清除或重试收件箱投递。 |
+| Devin CLI | 3（macOS/Linux）/ 0（Windows） | 终端（OSC 7501） | `.devin/hooks.v1.json · runnerd IPC`（macOS/Linux）/ 无（Windows） | 在 macOS 和 Linux 上：`SessionStart`（聊天和任务）：捕获 Devin 原生会话 ID 用于恢复。`UserPromptSubmit`（任务必需）：确认已投递的任务提示已开始新一轮回复，之后 Runner 才会清除或重试收件箱投递。`SessionEnd`（聊天和任务）：确认会话已结束。Runner 不安装 Stop 钩子，因为 Stop 触发时用户 Stop 钩子仍可阻止完成，无法证明回复已完成。在 Windows 上：不安装钩子，因为 Devin 的 hook 命令执行方式尚未验证；状态原生来自终端 OSC 7501。 |
 | Grok Build | 2（macOS/Linux）/ 0（Windows） | 终端（OSC 7501） | `hooks/runner-status.json · runnerd IPC`（macOS/Linux）/ 无（Windows） | 在 macOS 和 Linux 上：`SessionStart`（聊天和任务）：捕获对话 ID，用于恢复聊天和跟踪 `/clear`。`UserPromptSubmit`（任务必需）：确认已投递的任务提示已开始新一轮回复，之后 Runner 才会清除或重试收件箱投递。配置保留在 `GROK_HOME/hooks/runner-status.json` 中，未设置 `RUNNER_HOOK_EXECUTABLE` 时不生效。在 Windows 上：不安装钩子；状态原生来自终端 OSC 7501。 |
 | pi | 5 | 终端（OSC 7501） | `-e runner-status.ts · runnerd IPC` | `session_start`（聊天和任务）：捕获 pi 会话 ID 和会话文件路径，用于恢复聊天和 `/clear` 换键。`input`（任务必需）：确认已投递的任务提示已被接收，然后再清除投递记录。`editor_draft`（任务必需）：检测输入框中未发送的草稿内容，使 Runner 暂缓投递团队消息，直到草稿清空。`ui_prompt_start / end`（聊天和任务）：跟踪交互式扩展对话框，使 Runner 将会话标记为等待输入。`session_shutdown`（聊天和任务）：在 pi 退出时干净地停止草稿轮询。 |
 | OpenCode v2 | 1 | 终端（OSC 7501） | `OPENCODE_CLI_CONFIG_CONTENT · tui.mjs` | 根会话 ID 轮询（聊天和任务）：从 OpenCode 的 TUI 路由轮询当前根会话 ID，用于恢复聊天和跟踪 `/clear` 换键。 |
@@ -51,7 +53,7 @@ Runner 在全平台都按 shell 词法拆分 **自定义参数**，且不展开 
 | TRAE CLI 2.0 | 0 | 终端（OSC 7501） | 无 | 未注入钩子——Runner 启动 TRAE CLI 2.0 时不注入任何钩子脚本或扩展；状态原生来自终端 OSC 7501。 |
 | Cursor | 0 | 终端活动 | 无 | 未注入 CLI 钩子——Runner 不会向 Cursor 添加任何钩子参数；在 macOS 和 Linux 上，Runner 仅在本地监听 `~/.cursor` 会话文件以支持恢复聊天。 |
 
-Codex、Claude Code、Grok Build（macOS 和 Linux）、pi 与 OpenCode v2 的必需会话标识与任务协调钩子为只读展示、不提供关闭开关：终端 OSC 7501 已原生负责会话状态，其余钩子用于聊天恢复、`/clear` 换键、对话记录错误/中断检查，以及任务投递确认或草稿暂缓。在 Copilot CLI 中，关闭 **聊天中的状态钩子** 后聊天将回退为根据终端活动判断状态，同时仍保留 `SessionStart` 以支持恢复；任务始终加载完整的 13 事件插件。如需在不加载任何 Runner 钩子或插件的情况下运行智能体 CLI，请打开普通终端标签页（macOS 为 `⌘T`，Windows 与 Linux 为 `Ctrl+Shift+T`）并直接运行 CLI；在 macOS 和 Linux 上运行 Grok Build 时，`GROK_HOME/hooks/runner-status.json` 会留在磁盘上，但由于未设置 `RUNNER_HOOK_EXECUTABLE`，钩子命令不生效并绕过 Runner 上报。
+Codex、Claude Code、Devin CLI（macOS 和 Linux）、Grok Build（macOS 和 Linux）、pi 与 OpenCode v2 的必需会话标识与任务协调钩子为只读展示、不提供关闭开关：终端 OSC 7501 已原生负责会话状态，其余钩子用于聊天恢复、`/clear` 换键、对话记录错误/中断检查，以及任务投递确认或草稿暂缓。在 Copilot CLI 中，关闭 **聊天中的状态钩子** 后聊天将回退为根据终端活动判断状态，同时仍保留 `SessionStart` 以支持恢复；任务始终加载完整的 13 事件插件。如需在不加载任何 Runner 钩子或插件的情况下运行智能体 CLI，请打开普通终端标签页（macOS 为 `⌘T`，Windows 与 Linux 为 `Ctrl+Shift+T`）并直接运行 CLI；在 macOS 和 Linux 上运行 Grok Build 时，`GROK_HOME/hooks/runner-status.json` 会留在磁盘上，但由于未设置 `RUNNER_HOOK_EXECUTABLE`，钩子命令不生效并绕过 Runner 上报。
 
 ## 安装与登录
 
@@ -68,6 +70,7 @@ Codex、Claude Code、Grok Build（macOS 和 Linux）、pi 与 OpenCode v2 的�
 | Grok Build | `grok` | [Grok Build 设置](https://docs.x.ai/build/overview)；使用已有 grok.com 登录；自动更新 |
 | OpenCode v2 | `opencode` | [OpenCode v2 文档](https://opencode.ai/v2/docs)；配置可用提供商与模型 |
 | TRAE CLI 2.0 | `trae` | [TRAE CLI 2.0 设置](https://docs.trae.cn/cli/get-started-with-trae-cli-2)；需要企业旗舰版账号；需主动启用——安装并通过 `traecli login` 登录后在设置 → 智能体中开启；通过公开发布清单检查新版本并支持在 Runner 中更新（`traecli update`） |
+| Devin CLI | `devin` | [Devin CLI 设置](https://docs.devin.ai/cli)；通过 Devin 登录；Runner 要求 3000.13.4 或更新版本，并可对低于最低版本的安装运行 `devin update`；由于没有经验证的最新版本源，Runner 不检查 Devin 新版本 |
 
 除 TRAE CLI 2.0 外，列出的运行时被检测到后默认启用。运行时名称是 Runner 标识，不一定等于可执行文件名称。例如 Claude Code 的运行时为 `claude-code`，可执行文件为 `claude`。
 
@@ -105,6 +108,12 @@ Codex、Claude Code、Grok Build（macOS 和 Linux）、pi 与 OpenCode v2 的�
 
 **TRAE CLI 2.0** 仍需主动启用（默认关闭），因为字节跳动当前仅面向企业旗舰版账号开放公开版 TRAE CLI 2.0。Runner 要求 **0.217.0 或更新版本**，通过公开发布清单检查新版本并支持 `traecli update`，并以无钩子 OSC 7501 程序状态（`app=traecli`）报告工作中、审批/提问/认证等待、`done` 完成未读徽标以及 `error` 回复失败（在 `traecli` 随后发送的 `idle` 后仍保留失败结果）；按 `Esc` 取消会回到普通空闲而非已中断。Runner 同时支持 `TRAE_HOME`（默认 `~/.trae`，存放 `traecli.toml` 与 `skills/`）和 `TRAECLI_HOME`（默认 `$TRAE_HOME/cli`，存放 `sessions/` 与 `archived_sessions/`）、文件夹信任预写入、终端聊天标题、任务 `--add-dir` 与 bypass 权限、基于 `RolloutScan` 的初始会话捕获与恢复探测（不支持会话中途 `/new` 换键）、原生无界面聊天分叉（`traecli exec fork`）、技能目录与 MCP 配置。OSC 7501 状态、rollout 文件、标题与 `exec fork` 已在 macOS 上基于公开版 `traecli 0.217.0` 配合本地模拟 OpenAI Responses SSE 服务探测验证；真实企业旗舰版账号鉴权会话、动态模型发现与 Windows 原生 ConPTY 运行尚未验证。
 
+**Devin CLI** 支持聊天、角色、小队、动态模型发现、任务投递、技能目录、MCP 设置与 Runner 技能。在 macOS 和 Linux 上，Runner 会捕获精确会话标识用于恢复，并提供基于钩子的任务投递确认。交互式会话在 Runner 的原生 PTY 中保留 Devin REPL。Runner 使用 `--process-model in-process` 启动 Devin，使会话及其钩子环境属于被拉起的进程，而不是共享后台守护进程。首条提示以 `devin -- <prompt>` 传入，模型选择以 `--model <model>` 传入；角色保存参数中的 `--model` 和 `--process-model` 会被移除，因为模型选择与进程隔离由 Runner 管理；角色提供的 `--config` 会保留。Runner 不会传 `--respect-workspace-trust false`，Devin 原生的工作区信任确认仍然有效。动态模型发现运行 `devin models list --format json`，使用每个模型家族的 `slug` 作为值、`family_label` 作为显示名。Devin 支持 steering，因此 Runner 允许在回复进行中提交输入，Devin 会把它交给正在运行的轮次。Runner 将 Accept edits 映射为 `accept-edits`、Auto 映射为 `smart`；任务会先去除角色保存参数中的托管权限参数，再始终追加 `--permission-mode bypass`。Devin 会原生读取项目级 `.devin/skills` 与 `.agents/skills` 目录；Runner 的全局技能目录展示 `~/.config/devin/skills`（Windows 为 `%APPDATA%\devin\skills`）与 `~/.agents/skills`，安装在 `~/.agents/skills` 中的 Runner 技能也可供 Devin 使用。Runner 不暴露思考力度选择器，因为 Devin 官方仅记录会话内切换思考级别，没有稳定的启动时力度参数。
+
+在 macOS 和 Linux 上，Runner 会把三个 Devin 钩子条目持久合并到启动目录所属 Git 或 Jujutsu 根（不在工作树时则为启动目录本身）的项目级 `.devin/hooks.v1.json`。合并采用跨进程锁与原子替换，保留无关事件、用户钩子和未知 JSON 字段，只替换带 Runner 所有权标记的条目，跨各种钩子形状去重，重复启动幂等；配置损坏、合法 JSONC、符号链接或无写入权限只记录警告，不阻止 Devin 启动。项目文件不包含 Runner 的绝对路径：受保护的 shell 桥接只使用启动时的 `RUNNER_HOOK_*` 环境；当环境、钩子可执行文件、Runner 守护进程或 IPC 端点不可用时仍会成功退出。`SessionStart` 捕获之后用于 `--resume <id>` 的原生 ID；`UserPromptSubmit` 确认任务提示已投递；`SessionEnd` 清理钩子生命周期状态。Runner 有意不安装 Stop 钩子：Stop 触发时用户 Stop 钩子仍可阻止完成，因此它不能证明回复结束，也不能安全解除输入等待。Runner 不从 `PermissionRequest`、`PreToolUse` 或 `PostToolUse` 推断等待状态，因为这些事件到 Runner 状态的映射并非无歧义；在 Devin 发送 OSC 7501 时仍以程序状态作为权威状态来源。在 Windows 上，由于 Devin 的 hook 命令执行方式尚未验证，Runner 不自动安装项目钩子、不启动 hook receiver，也不声称有基于钩子的会话捕获或任务投递确认；PTY 启动和 OSC 7501 状态仍然可用。对于在 macOS/Linux 上写入 POSIX 桥接后被复制到 Windows 的 hook 文件，Runner 也不声称其安全。
+
+Devin CLI 虽记录了 `devin list --format json`，但没有公开稳定的 JSON schema 或按 ID 查询契约，不能作为 Runner 的会话存在性判定接口。因此 Runner 不在启动前验证保存的恢复标识；恢复沿用 Runner 保存的标识，若该对话不可用则由 Devin 报错。Runner 不支持 Devin 账户用量指示：Devin 交互式 `/usage` 与 `/session-stats` 确实存在，但没有经过验证的公开非交互 API 或稳定本地数据路径可用于账户用量集成。聊天分叉也不支持。Runner 要求 Devin CLI 3000.13.4 或更新版本，因为可靠的按会话钩子隔离依赖 `--process-model`；Windows 行为尚未验证。
+
 ## 平台与恢复说明
 
 - Runner 提供 macOS（Apple Silicon 与 Intel）与 Windows x64 构建。上文 Linux 引用描述的是运行时适配器行为，不表示 Runner 的 Linux 构建能力；Linux 测试版安装与验证范围见[安装 Runner](../getting-started/install.md)。
@@ -117,7 +126,7 @@ Codex、Claude Code、Grok Build（macOS 和 Linux）、pi 与 OpenCode v2 的�
 
 ## 最低版本与智能体更新
 
-Codex 需要 **0.164.0 或更新版本**、Claude Code 需要 **2.1.295 或更新版本**、Antigravity CLI 需要 **1.5.8 或更新版本**、pi 需要 **1.1.0 或更新版本**、Grok 需要 **1.0.89 或更新版本**、OpenCode v2 需要 **2.1.0 或更新版本**、TRAE CLI 2.0 需要 **0.217.0 或更新版本**以提供原生 OSC 7501 程序状态（及 Antigravity CLI 的 Unix 用量探测），并在适用运行时配合 Runner 的会话标识钩子。启动器只在过旧智能体的智能体行标记 **需要更新（Update needed）**；角色行不显示更新标签或操作。提示说明启动该智能体或使用它的角色时，会先更新对应 CLI（`codex update`、`claude update`、`agy update`、`pi update`、`grok update`、`traecli update`，或针对 OpenCode 2.0.x 的 `opencode upgrade`），窗格显示等待卡片；更新成功后聊天自动启动。恢复或分叉被拒绝时也提供同样的恢复方式。无法确定版本时，Runner 仍允许尝试启动。
+Codex 需要 **0.164.0 或更新版本**、Claude Code 需要 **2.1.295 或更新版本**、Antigravity CLI 需要 **1.5.8 或更新版本**、pi 需要 **1.1.0 或更新版本**、Grok 需要 **1.0.89 或更新版本**、OpenCode v2 需要 **2.1.0 或更新版本**、TRAE CLI 2.0 需要 **0.217.0 或更新版本**以提供原生 OSC 7501 程序状态（及 Antigravity CLI 的 Unix 用量探测），并在适用运行时配合 Runner 的会话标识钩子。启动器只在过旧智能体的智能体行标记 **需要更新（Update needed）**；角色行不显示更新标签或操作。提示说明启动该智能体或使用它的角色时，会先更新对应 CLI（`codex update`、`claude update`、`agy update`、`pi update`、`grok update`、`traecli update`、`devin update`，或针对 OpenCode 2.0.x 的 `opencode upgrade`），窗格显示等待卡片；更新成功后聊天自动启动。恢复或分叉被拒绝时也提供同样的恢复方式。无法确定版本时，Runner 仍允许尝试启动。
 
 当 `PATH` 中仅检测到 OpenCode v1（`0.15.x` 或 `1.x`，缺少 `--standalone`）时，Runner 仍会在 **设置 → 智能体** 中将 **OpenCode v2** 保留在 **未安装（Not installed）** 列表，说明检测到的版本并从启动器的已安装智能体中隐藏。低于 2.0.0 的显式 OpenCode 可执行文件覆盖会被拒绝；因为从 v1 升级到 v2 需要安装 OpenCode v2，被拒绝的 v1 启动或恢复会提供 **打开设置（Open Settings）** 而非更新任务。
 

@@ -1801,6 +1801,7 @@ mod tests {
                 McpClientId::Copilot,
                 McpClientId::Grok,
                 McpClientId::OpenCode,
+                McpClientId::Devin,
             ]
         );
         assert!(configured_differently(github));
@@ -1875,6 +1876,7 @@ mod tests {
                 McpClientId::Trae,
                 McpClientId::Grok,
                 McpClientId::OpenCode,
+                McpClientId::Devin,
             ]
         );
         assert_eq!(
@@ -1886,6 +1888,7 @@ mod tests {
                 McpClientId::Copilot,
                 McpClientId::Grok,
                 McpClientId::OpenCode,
+                McpClientId::Devin,
             ]
         );
         settings.disabled_agents.insert("claude-code".into());
@@ -1896,7 +1899,8 @@ mod tests {
                 McpClientId::Codex,
                 McpClientId::Copilot,
                 McpClientId::Grok,
-                McpClientId::OpenCode
+                McpClientId::OpenCode,
+                McpClientId::Devin,
             ]
         );
     }
@@ -1954,6 +1958,7 @@ mod tests {
                         McpClientId::Copilot,
                         McpClientId::Grok,
                         McpClientId::OpenCode,
+                        McpClientId::Devin,
                     ])
                 );
                 detail.editor.update(cx, |e, cx| e.reset("[]", cx));

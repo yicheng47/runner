@@ -5,6 +5,7 @@ pub(crate) mod codex;
 pub(crate) mod copilot;
 pub(crate) mod cursor_agent;
 pub(crate) mod custom_flags;
+pub(crate) mod devin;
 pub(crate) mod grok;
 mod helpers;
 pub(crate) mod opencode;
@@ -61,7 +62,7 @@ pub(crate) fn apply_launch_options(
         && options.bypass
         && matches!(
             Runtime::parse(&role.runtime),
-            Some(Runtime::Codex | Runtime::ClaudeCode | Runtime::Antigravity)
+            Some(Runtime::Codex | Runtime::ClaudeCode | Runtime::Antigravity | Runtime::Devin)
         )
     {
         role.args = permissions.apply_mission(&role.args);
@@ -787,6 +788,7 @@ pub fn adapter(runtime: Runtime) -> &'static dyn RuntimeAdapter {
         Runtime::Cursor => &cursor_agent::CursorAgent,
         Runtime::Grok => &grok::Grok,
         Runtime::OpenCode => &opencode::OpenCode,
+        Runtime::Devin => &devin::Devin,
         Runtime::Shell => &NoAgent,
     }
 }

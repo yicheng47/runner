@@ -1827,6 +1827,7 @@ mod tests {
         assert!(updatable(Runtime::Trae));
         assert!(!updatable(Runtime::Grok));
         assert!(!updatable(Runtime::OpenCode));
+        assert!(!updatable(Runtime::Devin));
         assert!(!updatable(Runtime::Cursor));
         assert!(!updatable(Runtime::Shell));
     }

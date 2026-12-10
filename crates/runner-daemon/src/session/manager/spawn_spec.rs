@@ -629,6 +629,7 @@ impl SessionManager {
                             | Runtime::Pi
                             | Runtime::Cursor
                             | Runtime::OpenCode
+                            | Runtime::Devin
                             | Runtime::Copilot
                             | Runtime::Grok
                     )
@@ -1147,6 +1148,8 @@ fn command_lines(
                 Note::CodexBypass
             } else if runtime == Runtime::Antigravity {
                 Note::AntigravityBypass
+            } else if runtime == Runtime::Devin {
+                Note::DevinBypass
             } else {
                 Note::ClaudeBypass
             };

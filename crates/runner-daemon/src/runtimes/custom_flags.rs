@@ -279,7 +279,6 @@ pub(crate) fn reserved_flags(runtime: Runtime) -> ReservedFlags {
     if let Some(ForkPlan::Direct(plan)) = adapter.fork_plan(prior, "fork") {
         reserved.collect_args(&plan.args);
     }
-
     reserved
 }
 
@@ -1083,6 +1082,19 @@ mod tests {
             let words = parse_custom_flags(input).unwrap();
             let err = check_reserved_flags(runtime, &words).unwrap_err();
             assert_eq!(err.message, expected, "{runtime}: {input}");
+        }
+    }
+
+    #[test]
+    fn devin_config_is_allowed_and_process_model_is_reserved() {
+        for input in ["--config other.json", "--config=other.json"] {
+            let words = parse_custom_flags(input).unwrap();
+            check_reserved_flags(Runtime::Devin, &words).unwrap();
+        }
+        for input in ["--process-model daemon", "--process-model=daemon"] {
+            let words = parse_custom_flags(input).unwrap();
+            let err = check_reserved_flags(Runtime::Devin, &words).unwrap_err();
+            assert_eq!(err.code, "reserved_flag", "{input}");
         }
     }
 

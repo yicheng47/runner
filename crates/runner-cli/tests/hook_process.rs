@@ -15,7 +15,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 fn command_failures_are_neutral_without_autostart() {
     let root = tempfile::tempdir().unwrap();
     for payload in [b"{".as_slice(), b"{}"] {
-        for provider in ["codex", "claude-code", "copilot", "antigravity"] {
+        for provider in ["codex", "claude-code", "copilot", "antigravity", "devin"] {
             let mut child = Command::new(env!("CARGO_BIN_EXE_runner-agent-cli"))
                 .args([
                     "hook",
@@ -48,6 +48,43 @@ fn command_failures_are_neutral_without_autostart() {
         }
     }
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn missing_hook_environment_is_neutral_without_autostart() {
+    for variables in [
+        Vec::<(&str, String)>::new(),
+        vec![
+            (hook::SESSION_ENV, "session".to_string()),
+            (hook::GENERATION_ENV, "generation".to_string()),
+        ],
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_runner-agent-cli"));
+        command
+            .args([
+                "hook",
+                "report",
+                "--runtime",
+                "devin",
+                "--event",
+                "SessionStart",
+            ])
+            .env_remove(hook::ENDPOINT_ENV)
+            .env_remove(hook::SESSION_ENV)
+            .env_remove(hook::GENERATION_ENV)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (name, value) in variables {
+            command.env(name, value);
+        }
+        let mut child = command.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(b"{}").unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(result.status.success());
+        assert!(result.stdout.is_empty());
+        assert!(result.stderr.is_empty());
+    }
 }
 
 #[test]

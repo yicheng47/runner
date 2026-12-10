@@ -2455,6 +2455,20 @@ fn chat_without_status_hooks_uses_output_settle_even_with_identity_hooks() {
         );
     }
 
+    // A Devin project-hook installation failure disables the hook bridge, but startup
+    // delivery does not depend on that bridge: native OSC 7501 still opens the gate.
+    let mut devin_without_hooks =
+        super::super::startup::StartupDelivery::for_reports(Runtime::Devin.key(), false, now)
+            .with_status_hooks(false);
+    devin_without_hooks.output(b"Devin workspace trust prompt", now);
+    assert!(!devin_without_hooks.output_settled(now + Duration::from_secs(60)));
+    assert!(devin_without_hooks.observation(&AgentObservation {
+        activity: Activity::Idle,
+        source: ObservationSource::Baseline,
+        program_status: Some(Default::default()),
+        ..Default::default()
+    }));
+
     let mut trusted_codex = super::super::startup::StartupDelivery::for_trusted_reports(
         Runtime::Codex.key(),
         false,

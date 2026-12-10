@@ -170,6 +170,24 @@ const GROK_ROWS: &[HookRowSpec] = &[
     },
 ];
 
+const DEVIN_ROWS: &[HookRowSpec] = &[
+    HookRowSpec {
+        event: HookEventName::Literal("SessionStart"),
+        scope: HookScope::ChatsAndMissions,
+        description_key: "ui.hooks_devin_session_start",
+    },
+    HookRowSpec {
+        event: HookEventName::Literal("UserPromptSubmit"),
+        scope: HookScope::MissionRequired,
+        description_key: "ui.hooks_user_prompt_submit",
+    },
+    HookRowSpec {
+        event: HookEventName::Literal("SessionEnd"),
+        scope: HookScope::ChatsAndMissions,
+        description_key: "ui.hooks_devin_session_end",
+    },
+];
+
 const PI_ROWS: &[HookRowSpec] = &[
     HookRowSpec {
         event: HookEventName::Literal("session_start"),
@@ -264,6 +282,27 @@ pub(super) fn hooks_spec_for_platform(runtime: Runtime, windows: bool) -> Option
                 status_hooks_toggle: false,
                 rows: GROK_ROWS,
                 caption: HooksCaption::GrokConfig,
+            },
+        }),
+        Runtime::Devin if windows => Some(HooksSpec {
+            count: 0,
+            status_source: StatusSource::Osc7501,
+            content: HooksContent::Zero(ZeroHooksSpec {
+                icon: "circle-check.svg",
+                accent_icon: true,
+                title_key: "ui.hooks_none_title",
+                body_key: "ui.hooks_devin_windows_none_body",
+            }),
+        }),
+        Runtime::Devin => Some(HooksSpec {
+            count: 3,
+            status_source: StatusSource::Osc7501,
+            content: HooksContent::Injected {
+                mechanism_label_key: "ui.hooks_mechanism_devin",
+                mechanism_code: ".devin/hooks.v1.json · runnerd IPC",
+                status_hooks_toggle: false,
+                rows: DEVIN_ROWS,
+                caption: HooksCaption::Hooks,
             },
         }),
         Runtime::Pi => Some(HooksSpec {

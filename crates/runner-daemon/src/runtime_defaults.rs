@@ -71,25 +71,121 @@ pub(crate) fn json_defaults(path: &Path, comments: bool) -> RuntimeDefaults {
 }
 
 pub(crate) fn jsonc_document(raw: &str) -> serde_json::Result<serde_json::Value> {
-    let mut bytes = raw.as_bytes().to_vec();
+    let without_comments = strip_jsonc_comments(raw);
+    let Some(without_comments) = without_comments else {
+        return serde_json::from_str(raw);
+    };
+    let Some(stripped) = strip_jsonc_trailing_commas(&without_comments) else {
+        return serde_json::from_str(raw);
+    };
+    serde_json::from_str(&stripped)
+}
+
+fn strip_jsonc_comments(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
     let mut in_string = false;
     let mut index = 0;
     while index < bytes.len() {
-        match bytes[index] {
-            b'\\' if in_string => index += 1,
-            b'"' => in_string = !in_string,
-            b'/' if !in_string && bytes.get(index + 1) == Some(&b'/') => {
+        let byte = bytes[index];
+        if in_string {
+            out.push(byte);
+            if byte == b'\\' {
+                index += 1;
+                if index >= bytes.len() {
+                    return None;
+                }
+                out.push(bytes[index]);
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'"' => {
+                in_string = true;
+                out.push(byte);
+                index += 1;
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'/') => {
+                out.push(b' ');
+                index += 2;
                 while index < bytes.len() && !matches!(bytes[index], b'\n' | b'\r') {
-                    bytes[index] = b' ';
                     index += 1;
                 }
-                continue;
             }
-            _ => {}
+            b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                out.push(b' ');
+                index += 2;
+                let mut closed = false;
+                while index + 1 < bytes.len() {
+                    if bytes[index] == b'*' && bytes[index + 1] == b'/' {
+                        index += 2;
+                        closed = true;
+                        break;
+                    }
+                    index += 1;
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            _ => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    if in_string {
+        return None;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn strip_jsonc_trailing_commas(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut in_string = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            out.push(byte);
+            if byte == b'\\' {
+                index += 1;
+                if index >= bytes.len() {
+                    return None;
+                }
+                out.push(bytes[index]);
+            } else if byte == b'"' {
+                in_string = false;
+            }
+        } else {
+            match byte {
+                b'"' => {
+                    in_string = true;
+                    out.push(byte);
+                }
+                b',' => {
+                    let mut next = index + 1;
+                    while next < bytes.len() && matches!(bytes[next], b' ' | b'\t' | b'\n' | b'\r')
+                    {
+                        next += 1;
+                    }
+                    if !matches!(bytes.get(next), Some(b'}' | b']')) {
+                        out.push(byte);
+                    }
+                }
+                _ => out.push(byte),
+            }
         }
         index += 1;
     }
-    serde_json::from_slice(&bytes)
+    if in_string {
+        return None;
+    }
+    String::from_utf8(out).ok()
 }
 
 pub(crate) fn json_string(document: &serde_json::Value, key: &str) -> Option<String> {
@@ -107,6 +203,20 @@ mod tests {
         let path = home.join(relative);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn jsonc_document_accepts_comments_and_trailing_commas_without_touching_strings() {
+        let value = jsonc_document(
+            r#"/* before */ {"url":"https://example.test//x","array":[1,2,], // line
+            "object":{"nested":true,},}
+"#,
+        )
+        .unwrap();
+        assert_eq!(value["url"], "https://example.test//x");
+        assert_eq!(value["array"], serde_json::json!([1, 2]));
+        assert_eq!(value["object"]["nested"], true);
+        assert!(jsonc_document("/* unterminated").is_err());
     }
 
     #[test]
@@ -313,6 +423,14 @@ fn native_defaults_catalog_golden() {
                 (".copilot/settings.json", "// comment\n{\"model\":\" copilot-model \",\"effortLevel\":\" medium \"}"),
                 (".pi/agent/settings.json", r#"{"defaultProvider":" provider ","defaultModel":" pi-model ","defaultThinkingLevel":" xhigh "}"#),
                 (".gemini/antigravity-cli/settings.json", r#"{"model":"Gemini 3.8 Flash (High)"}"#),
+                (
+                    if cfg!(windows) {
+                        "AppData/Roaming/devin/config.json"
+                    } else {
+                        ".config/devin/config.json"
+                    },
+                    r#"{"agent":{"model":" devin-model "}}"#,
+                ),
             ] {
                 let path = home.path().join(relative);
                 std::fs::create_dir_all(path.parent().unwrap()).unwrap();

@@ -64,6 +64,7 @@ pub enum McpClientId {
     Antigravity,
     Grok,
     OpenCode,
+    Devin,
 }
 impl McpClientId {
     pub fn all() -> Vec<Self> {
@@ -73,7 +74,7 @@ impl McpClientId {
             .collect()
     }
     pub fn parse(raw: &str) -> Result<Self, ClientError> {
-        Self::all().into_iter().find(|client| client.key() == raw).ok_or_else(|| ClientError::msg(format!("unknown MCP client: {raw:?} (expected codex, claude_code, antigravity, copilot, trae, grok, or opencode)")))
+        Self::all().into_iter().find(|client| client.key() == raw).ok_or_else(|| ClientError::msg(format!("unknown MCP client: {raw:?} (expected codex, claude_code, antigravity, copilot, trae, grok, opencode, or devin)")))
     }
     pub fn key(self) -> &'static str {
         match self {
@@ -84,6 +85,7 @@ impl McpClientId {
             Self::Trae => "trae",
             Self::Grok => "grok",
             Self::OpenCode => "opencode",
+            Self::Devin => "devin",
         }
     }
     pub fn for_runtime(runtime: Runtime) -> Option<Self> {
@@ -95,6 +97,7 @@ impl McpClientId {
             Runtime::Trae => Some(Self::Trae),
             Runtime::Grok => Some(Self::Grok),
             Runtime::OpenCode => Some(Self::OpenCode),
+            Runtime::Devin => Some(Self::Devin),
             _ => None,
         }
     }
@@ -107,6 +110,7 @@ impl McpClientId {
             Self::Trae => Runtime::Trae,
             Self::Grok => Runtime::Grok,
             Self::OpenCode => Runtime::OpenCode,
+            Self::Devin => Runtime::Devin,
         }
     }
     pub fn label(self) -> &'static str {
@@ -121,6 +125,7 @@ impl McpClientId {
             Self::Trae => "~/.trae/traecli.toml",
             Self::Grok => "~/.grok/config.toml",
             Self::OpenCode => "~/.config/opencode/opencode.jsonc",
+            Self::Devin => "~/.config/devin/mcp_config.json",
         }
     }
     pub fn entry_key(self, name: &str) -> String {

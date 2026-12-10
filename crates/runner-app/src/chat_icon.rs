@@ -208,6 +208,7 @@ mod tests {
                 ("pi", "pi.svg", theme::text()),
                 ("cursor", "cursor.svg", theme::text()),
                 ("grok", "grok.svg", theme::text()),
+                ("devin", "code.svg", theme::text()),
                 ("opencode", "opencode-icon.png", theme::text()),
                 ("antigravity", "antigravity-icon.png", theme::text()),
             ] {
