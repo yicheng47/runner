@@ -26,7 +26,7 @@ A negotiated, additive wire change; the companion protocol version stays 1.
 
 - **Host.** Each stream keeps the last 256 KiB of the `output` and `resized` messages it sent, with their `seq`. When a channel drops, its streams linger for 60 seconds, still subscribed and queueing, keyed by the device's fingerprint and the session. Control is released at once, as today, so the host desktop is never held by a client that is gone.
 - **Client.** After a reconnect, each open terminal's `attach` carries `resume` with the last `seq` it applied. It keeps its snapshot and replay instead of marking them invalid.
-- **Reply.** If the lingering stream still holds everything after that `seq`, the host answers `{"resumed": true}`, replays from `seq + 1` and continues; the pane neither resyncs nor repaints, and keeps its scroll position. Otherwise, and on any host without `resume` in `features`, the host answers as today and sends a snapshot.
+- **Reply.** If the lingering stream still holds everything after that `seq`, the host answers `{"resumed": true}`, replays from `seq + 1` and continues; the pane neither resyncs nor repaints, and keeps its scroll position. Otherwise, and on any host without `terminalResume` in `features`, the host answers as today and sends a snapshot. (The feature is named `terminalResume` because `resume` is already advertised for the stopped-chat resume action; Jason, 2026-12-09.)
 - A resumed terminal is attached with `ifFree`, as a reconnect attaches today, so control follows the existing rules.
 - **Switching routes.** A lingering stream is matched by device and session, not by route, so resume also carries a terminal across a switch between Tailscale and the relay. The client opens the new route, drops the old channel, and only then attaches with `resume`; an attach while the old channel is still open gets a snapshot.
 
@@ -34,7 +34,7 @@ A negotiated, additive wire change; the companion protocol version stays 1.
 
 | New client, older host | Older client, new host |
 | --- | --- |
-| Client sends no `resume`; snapshot as today | Host never receives `resume`; snapshot as today |
+| Host lacks `terminalResume`; client sends no `resume`; snapshot as today | Host never receives `resume`; snapshot as today |
 
 The iPhone app adopts `resume` in [runner-ios#66](https://github.com/yicheng47/runner-ios/issues/66).
 

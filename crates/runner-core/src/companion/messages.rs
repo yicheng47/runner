@@ -143,7 +143,8 @@ impl ClientMessage {
                 cols: u16 => "an unsigned 16-bit integer", rows: u16 => "an unsigned 16-bit integer",
                 cellWidth: Option<u16> => "an unsigned 16-bit integer or null",
                 cellHeight: Option<u16> => "an unsigned 16-bit integer or null",
-                control: ControlMode => "a string", history: Option<u32> => "an unsigned 32-bit integer or null"),
+                control: ControlMode => "a string", history: Option<u32> => "an unsigned 32-bit integer or null",
+                resume: Option<u64> => "an unsigned 64-bit integer or null"),
             "input" => decode!(Input, session: String => "a string",
                 data: TerminalBytes => "standard padded base64"),
             "takeControl" => decode!(TakeControl, session: String => "a string",
@@ -337,6 +338,8 @@ pub struct AttachRequest {
     pub cell_height: Option<u16>,
     pub control: ControlMode,
     pub history: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<u64>,
 }
 
 impl AttachRequest {

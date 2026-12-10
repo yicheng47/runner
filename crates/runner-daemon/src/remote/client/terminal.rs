@@ -131,6 +131,9 @@ struct Stream {
     assembling: Option<TerminalSnapshot>,
     complete: bool,
     requested: bool,
+    resume_eligible: bool,
+    resuming: bool,
+    reattaching: bool,
     resync_pending: usize,
     closed: bool,
     scanner: runner_terminal::kitty::Scanner,
@@ -169,6 +172,9 @@ impl Terminals {
                 assembling: None,
                 complete: false,
                 requested: false,
+                resume_eligible: false,
+                resuming: false,
+                reattaching: false,
                 resync_pending: 0,
                 closed: false,
                 // Remote panes never execute Kitty commands, so buffer 0 payload bytes.
@@ -224,6 +230,9 @@ impl Terminals {
         }
         // Only attach can claim a free terminal without stealing its controller.
         stream.requested = true;
+        stream.resume_eligible = false;
+        stream.resuming = false;
+        stream.reattaching = false;
         stream.request = handle.next_id();
         stream.assembling = None;
         stream.complete = false;
@@ -243,6 +252,7 @@ impl Terminals {
                 c::ControlMode::IfFree
             },
             history: None,
+            resume: None,
         }))
     }
     #[allow(clippy::too_many_arguments)]
@@ -304,6 +314,8 @@ impl Terminals {
         }
         let id = handle.next_id();
         stream.requested = true;
+        stream.resuming = false;
+        stream.reattaching = false;
         stream.request = id;
         stream.assembling = None;
         stream.complete = false;
@@ -318,19 +330,36 @@ impl Terminals {
                 cell_height: wire_ch,
                 control: c::ControlMode::IfFree,
                 history: None,
+                resume: None,
             }),
             reply,
         );
-        if !session.has_pending(id) {
+        if session.has_pending(id) {
+            stream.resume_eligible = false;
+        } else {
             stream.requested = false;
         }
     }
-    pub fn reattach(&mut self, session: &mut route::Session, handle: &route::Handle) -> Result<()> {
+    pub fn reattach(
+        &mut self,
+        session: &mut route::Session,
+        handle: &route::Handle,
+        can_resume: bool,
+    ) -> Result<()> {
         for (target, stream) in &mut self.streams {
             if stream.closed {
                 continue;
             }
+            let resume = (can_resume && stream.resume_eligible).then_some(stream.seq);
+            stream.resume_eligible = false;
+            if resume.is_none() {
+                stream.replay_valid = false;
+                stream.scanner.reset();
+                stream.boundary.reset();
+            }
             stream.requested = true;
+            stream.resuming = resume.is_some();
+            stream.reattaching = true;
             stream.request = handle.next_id();
             stream.assembling = None;
             stream.complete = false;
@@ -346,7 +375,69 @@ impl Terminals {
                 cell_height,
                 control: c::ControlMode::IfFree,
                 history: None,
+                resume,
             }))?;
+        }
+        Ok(())
+    }
+    pub fn attach_result(
+        &mut self,
+        request: u64,
+        result: &serde_json::Value,
+        session: &mut route::Session,
+        handle: &route::Handle,
+    ) -> Result<()> {
+        let Some((target, stream)) = self
+            .streams
+            .iter_mut()
+            .find(|(_, s)| s.requested && s.request == request)
+        else {
+            return Ok(());
+        };
+        let resumed = stream.resuming
+            && result.get("resumed").and_then(serde_json::Value::as_bool) == Some(true);
+        stream.resuming = false;
+        if resumed {
+            stream.requested = false;
+            stream.reattaching = false;
+            if !stream.waiting.is_empty() {
+                if stream.replay_valid {
+                    stream.resume_eligible = true;
+                    stream.deliver(handle);
+                } else {
+                    let target = target.clone();
+                    stream.requested = true;
+                    stream.resume_eligible = false;
+                    stream.request = handle.next_id();
+                    stream.assembling = None;
+                    stream.complete = false;
+                    stream.resync_pending = 0;
+                    let (cell_width, cell_height) =
+                        super::wire_cell_size(stream.config.cell_width, stream.config.cell_height);
+                    session.queue(c::ClientMessage::Attach(c::AttachRequest {
+                        id: stream.request,
+                        session: target,
+                        cols: stream.config.cols,
+                        rows: stream.config.rows,
+                        cell_width,
+                        cell_height,
+                        control: if stream.config.take_control {
+                            c::ControlMode::Take
+                        } else {
+                            c::ControlMode::IfFree
+                        },
+                        history: None,
+                        resume: None,
+                    }))?;
+                }
+            } else {
+                stream.resume_eligible = true;
+            }
+        } else {
+            stream.resume_eligible = false;
+            if stream.reattaching {
+                stream.replay_valid = false;
+            }
         }
         Ok(())
     }
@@ -413,11 +504,16 @@ impl Terminals {
         for stream in self.streams.values_mut() {
             stream.assembling = None;
             stream.complete = false;
+            stream.requested = false;
+            stream.resuming = false;
+            stream.reattaching = false;
             stream.resync_pending = 0;
-            stream.scanner.reset();
-            stream.boundary.reset();
-            if !stream.closed {
-                stream.replay_valid = false;
+            if !stream.resume_eligible {
+                stream.scanner.reset();
+                stream.boundary.reset();
+                if !stream.closed {
+                    stream.replay_valid = false;
+                }
             }
             for reply in stream.waiting.drain(..) {
                 let _ = reply.send(Err(error.into()));
@@ -442,6 +538,7 @@ impl Terminals {
                     return Ok(());
                 };
                 if stream.assembling.is_none() {
+                    stream.resume_eligible = false;
                     stream.assembling = Some(TerminalSnapshot {
                         seq: chunk.seq,
                         activity: None,
@@ -550,12 +647,15 @@ impl Terminals {
                     stream.replay_valid = true;
                     stream.complete = false;
                     stream.requested = false;
+                    stream.resume_eligible = true;
+                    stream.resuming = false;
+                    stream.reattaching = false;
                     stream.resync_pending = resync_listeners;
                     stream.deliver(handle);
                 } else if stream.assembling.is_some() {
                     return Err("Resize interrupted a remote snapshot".into());
                 } else {
-                    if resized.seq != stream.seq + 1 {
+                    if stream.reattaching || resized.seq != stream.seq + 1 {
                         return Err("Remote terminal resize sequence changed".into());
                     }
                     let (cell_width, cell_height) =
@@ -583,7 +683,8 @@ impl Terminals {
                 if stream.snapshot.is_none() {
                     return Err("Output arrived before a remote snapshot".into());
                 }
-                if stream.assembling.is_some() || output.seq != stream.seq + 1 {
+                if stream.reattaching || stream.assembling.is_some() || output.seq != stream.seq + 1
+                {
                     return Err("Remote terminal output sequence changed".into());
                 }
                 stream.seq = output.seq;
@@ -599,6 +700,7 @@ impl Terminals {
             c::HostMessage::Closed(closed) => {
                 if let Some(stream) = self.streams.get_mut(&closed.session) {
                     stream.closed = true;
+                    stream.resume_eligible = false;
                     for queue in stream.listeners.values() {
                         queue.close();
                     }

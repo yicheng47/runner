@@ -12,6 +12,7 @@ struct Relay {
     routes: Option<Channels>,
     writes: Arc<TrustWrites>,
     companion: Arc<std::sync::OnceLock<Arc<dyn crate::companion::core::Core>>>,
+    linger: Arc<crate::companion::LingerStore>,
     machine: Machine,
     root: tempfile::TempDir,
     events: crate::events::EventChannel,
@@ -36,7 +37,13 @@ impl Relay {
             super::super::ApplyError::Command(error) => error,
             super::super::ApplyError::Persistence(error) => error.into(),
         })?;
-        transition(&mut self.routes, &mut self.machine, &effects, None);
+        transition(
+            &mut self.routes,
+            &self.linger,
+            &mut self.machine,
+            &effects,
+            None,
+        );
         let tx = super::super::Snapshots {
             status: tokio::sync::watch::channel(self.machine.status.clone()).0,
             trust: tokio::sync::watch::channel(self.machine.trust()).0,
@@ -120,10 +127,16 @@ impl Relay {
         });
         machine.host = remote::HostInfo::normalized("test-host", "macos", "arm64", "test", "test");
         let writes = Arc::new(TrustWrites::default());
+        let linger = crate::companion::LingerStore::new();
         Self {
-            routes: Some(Channels::new(writes.clone(), companion.clone())),
+            routes: Some(Channels::new(
+                writes.clone(),
+                companion.clone(),
+                linger.clone(),
+            )),
             writes,
             companion,
+            linger,
             machine,
             root: tempfile::tempdir().unwrap(),
             events: crate::events::EventChannel::new(),
@@ -256,6 +269,7 @@ impl Relay {
             .unwrap();
         transition(
             &mut self.routes,
+            &self.linger,
             &mut self.machine,
             &effects,
             revoke.as_deref(),
@@ -305,7 +319,11 @@ fn assert_fresh_load_refuses_pending_pair(
     machine.identity = Identity::load(store).unwrap();
     machine.trust = Trust::load(relay.root.path()).unwrap();
     let writes = Arc::new(TrustWrites::default());
-    let mut channels = Channels::new(writes.clone(), relay.companion.clone());
+    let mut channels = Channels::new(
+        writes.clone(),
+        relay.companion.clone(),
+        relay.linger.clone(),
+    );
     let host = machine.identity.as_ref().unwrap().host_key().unwrap();
     for (device, allowed) in [(2, false), (1, keeps_confirmed)] {
         let id = u32::from(device) + 20;
@@ -784,6 +802,7 @@ async fn pause_disconnect_reset_and_route_loss_close_all_channels() {
     relay.open(2);
     transition(
         &mut relay.routes,
+        &relay.linger,
         &mut relay.machine,
         &[Effect::Close],
         None,
@@ -841,6 +860,7 @@ async fn failed_pairing_persistence_survives_route_loss_and_blocks_provisional_i
     );
     transition(
         &mut relay.routes,
+        &relay.linger,
         &mut relay.machine,
         &[Effect::Close],
         None,
@@ -849,7 +869,11 @@ async fn failed_pairing_persistence_survives_route_loss_and_blocks_provisional_i
     let completion = relay.writes.next().await;
     assert!(!completion.saved);
     std::fs::remove_dir(relay.root.path().join("remote-trust.json")).unwrap();
-    relay.routes = Some(Channels::new(relay.writes.clone(), relay.companion.clone()));
+    relay.routes = Some(Channels::new(
+        relay.writes.clone(),
+        relay.companion.clone(),
+        relay.linger.clone(),
+    ));
     relay.open(1);
     let (_, connect) = BrowserConnect::start(
         NoiseKeys {
@@ -921,11 +945,16 @@ async fn persisted_pairing_after_route_loss_cannot_open_a_reused_channel_number(
     let old_instance = completion.instance;
     transition(
         &mut relay.routes,
+        &relay.linger,
         &mut relay.machine,
         &[Effect::Close],
         None,
     );
-    relay.routes = Some(Channels::new(relay.writes.clone(), relay.companion.clone()));
+    relay.routes = Some(Channels::new(
+        relay.writes.clone(),
+        relay.companion.clone(),
+        relay.linger.clone(),
+    ));
     relay.open(1);
     relay.writes.complete(
         completion,
@@ -1844,7 +1873,7 @@ impl crate::companion::core::Core for GatedCore {
         };
         Ok(crate::companion::core::Attachment {
             terminal: make()?,
-            resync: Arc::new(make),
+            resync: Arc::new(move |_| make()),
         })
     }
     fn resize(
@@ -2266,7 +2295,7 @@ fn dropping_stream_and_lease_on_single_tokio_worker_does_not_block_worker_1377()
             loop {
                 let msg = relay.message(1, &mut browser).await;
                 relay.flush(1, &mut browser);
-                if msg["type"] == "result" && msg["id"] == 1 {
+                if msg["type"] == "resized" {
                     return;
                 }
             }
@@ -2275,32 +2304,28 @@ fn dropping_stream_and_lease_on_single_tokio_worker_does_not_block_worker_1377()
         .unwrap();
 
         let detach_entered = core.detach_gate.entered.notified();
+        let release_entered = core.release_gate.entered.notified();
         core.detach_gate.hold();
         core.release_gate.hold();
 
-        // Aborting channel 1 drops Adapter -> Stream + Lease on the lone Tokio worker.
+        // Aborting channel 1 parks the resumable stream in LingerStore and drops Lease immediately
+        // on the lone Tokio worker, releasing channel control without blocking the worker.
         relay.routes.as_mut().unwrap().closed(1);
-        tokio::time::timeout(Duration::from_secs(5), detach_entered)
+        tokio::time::timeout(Duration::from_secs(5), release_entered)
             .await
-            .expect("Stream::drop offloads detach onto blocking pool");
+            .expect("Lease::drop offloads release_channel onto blocking pool at once");
 
-        // The single Tokio worker must still schedule async tasks while detach/release block.
+        // The single Tokio worker must still schedule async tasks while release blocks.
         let heartbeat = tokio::time::timeout(
             Duration::from_secs(5),
             tokio::spawn(async { 42u32 }),
         )
         .await
-        .expect("single Tokio worker stays responsive while Stream/Lease cleanup blocks")
+        .expect("single Tokio worker stays responsive while Lease cleanup blocks")
         .unwrap();
         assert_eq!(heartbeat, 42);
 
-        let release_entered = core.release_gate.entered.notified();
-        core.detach_gate.release();
-        tokio::time::timeout(Duration::from_secs(5), release_entered)
-            .await
-            .expect("Lease::drop runs after Stream detach");
         core.release_gate.release();
-
         tokio::time::timeout(Duration::from_secs(5), async {
             while core.released_channels.lock().unwrap().as_slice() != [1] {
                 tokio::task::yield_now().await;
@@ -2308,5 +2333,308 @@ fn dropping_stream_and_lease_on_single_tokio_worker_does_not_block_worker_1377()
         })
         .await
         .unwrap();
+
+        // Dropping lingering streams offloads Stream::drop detach onto the blocking pool too.
+        relay.linger.drop_all();
+        tokio::time::timeout(Duration::from_secs(5), detach_entered)
+            .await
+            .expect("Stream::drop offloads detach onto blocking pool");
+        let heartbeat = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::spawn(async { 43u32 }),
+        )
+        .await
+        .expect("single Tokio worker stays responsive while Stream cleanup blocks")
+        .unwrap();
+        assert_eq!(heartbeat, 43);
+        core.detach_gate.release();
     });
+}
+
+async fn connect_channel(relay: &mut Relay, id: u32, key: &[u8; 32], host: &[u8]) -> Records {
+    let (connecting, connect) = BrowserConnect::start(
+        NoiseKeys {
+            private: key,
+            fixed_ephemeral: None,
+        },
+        host,
+    )
+    .unwrap();
+    relay.open(id);
+    relay.feed(id, &connect);
+    let accept = relay.frame(id).await;
+    let mut browser = Records::new(connecting.accept(&accept).unwrap());
+    let welcome = relay.hello(id, &mut browser).await;
+    assert_eq!(welcome["type"], "welcome");
+    assert!(welcome["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f == companion::TERMINAL_RESUME_FEATURE));
+    browser
+}
+
+async fn attach_and_wait_resized(
+    relay: &mut Relay,
+    id: u32,
+    browser: &mut Records,
+    req_id: u64,
+    session: &str,
+) -> u64 {
+    let attach = serde_json::json!({
+        "type": "attach",
+        "id": req_id,
+        "session": session,
+        "cols": 80,
+        "rows": 24,
+        "control": "take",
+        "history": 2
+    });
+    browser.queue(serde_json::to_vec(&attach).unwrap()).unwrap();
+    relay.flush(id, browser);
+    loop {
+        let msg = relay.message(id, browser).await;
+        relay.flush(id, browser);
+        if msg["type"] == "resized" {
+            return msg["seq"].as_u64().unwrap();
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn revoke_reset_identity_and_remote_access_off_drop_lingering_streams_at_once() {
+    // 1. Revoke clears every parked lingering stream across devices while leaving unrelated live
+    //    channels usable and blocking late parking by the revoked device.
+    let mut relay = Relay::new();
+    let (mut dev_a, host) = relay.pair_finish(1, "012345").await;
+    assert_eq!(relay.hello(1, &mut dev_a).await["type"], "welcome");
+    let seq_a = attach_and_wait_resized(&mut relay, 1, &mut dev_a, 10, "s1").await;
+
+    let (mut dev_b, _) = relay.pair_finish(2, "012345").await;
+    assert_eq!(relay.hello(2, &mut dev_b).await["type"], "welcome");
+    let seq_b = attach_and_wait_resized(&mut relay, 2, &mut dev_b, 11, "s1").await;
+
+    let (mut dev_c, _) = relay.pair_finish(3, "012345").await;
+    assert_eq!(relay.hello(3, &mut dev_c).await["type"], "welcome");
+    let seq_c = attach_and_wait_resized(&mut relay, 3, &mut dev_c, 12, "s1").await;
+
+    let fp_a = relay.machine.trust.devices[0].fingerprint.clone();
+    let fp_b = relay.machine.trust.devices[1].fingerprint.clone();
+    let fp_c = relay.machine.trust.devices[2].fingerprint.clone();
+
+    relay.routes.as_mut().unwrap().closed(1);
+    relay.routes.as_mut().unwrap().closed(2);
+    while relay.linger.len() < 2 {
+        tokio::task::yield_now().await;
+    }
+    assert!(relay.linger.contains(&fp_a, "s1"));
+    assert!(relay.linger.contains(&fp_b, "s1"));
+
+    // Revoking Device A drops EVERY parked lingering stream (both A and B) immediately.
+    relay.command(Command::RevokeDevice(fp_a.clone()));
+    assert_eq!(relay.linger.len(), 0);
+    assert!(!relay.linger.contains(&fp_a, "s1"));
+    assert!(!relay.linger.contains(&fp_b, "s1"));
+
+    // Unrelated live Device C remains connected and usable.
+    dev_c
+        .queue(serde_json::to_vec(&serde_json::json!({"type":"ping","id":99})).unwrap())
+        .unwrap();
+    relay.flush(3, &mut dev_c);
+    assert_eq!(
+        relay.message(3, &mut dev_c).await,
+        serde_json::json!({"type":"pong","id":99})
+    );
+
+    // Device B falls back to a snapshot since its parked stream was cleared by Revoke.
+    let mut dev_b_again = connect_channel(&mut relay, 4, &[2; 32], &host).await;
+    dev_b_again
+        .queue(
+            serde_json::to_vec(&serde_json::json!({
+                "type": "attach", "id": 13, "session": "s1", "cols": 80, "rows": 24,
+                "control": "ifFree", "history": null, "resume": seq_b
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    relay.flush(4, &mut dev_b_again);
+    assert_eq!(
+        relay.message(4, &mut dev_b_again).await,
+        serde_json::json!({"type":"result","id":13,"result":null})
+    );
+    assert_eq!(relay.message(4, &mut dev_b_again).await["type"], "snapshot");
+    assert_eq!(relay.message(4, &mut dev_b_again).await["type"], "resized");
+
+    // Even if Device A re-pairs with the exact same static key, its pre-revoke lingering stream is gone.
+    relay.open(5);
+    let (browser_pair, pair_msg) = BrowserPair::start(
+        NoiseKeys {
+            private: &[1; 32],
+            fixed_ephemeral: None,
+        },
+        "012345",
+        [5; 16],
+        [9; 32],
+    )
+    .unwrap();
+    relay.feed(5, &pair_msg);
+    let pair_reply = relay.frame(5).await;
+    let (transport, finish, _) = browser_pair.finish(&pair_reply, "test browser").unwrap();
+    relay.feed(5, &finish);
+    let mut dev_a_again = Records::new(transport);
+    assert_eq!(relay.hello(5, &mut dev_a_again).await["type"], "welcome");
+    assert_eq!(
+        relay
+            .routes
+            .as_ref()
+            .unwrap()
+            .entries
+            .get(&5)
+            .and_then(|e| e.fingerprint.as_deref()),
+        Some(fp_a.as_str())
+    );
+    let resume_req = serde_json::json!({
+        "type": "attach", "id": 14, "session": "s1", "cols": 80, "rows": 24,
+        "control": "ifFree", "history": null, "resume": seq_a
+    });
+    dev_a_again
+        .queue(serde_json::to_vec(&resume_req).unwrap())
+        .unwrap();
+    relay.flush(5, &mut dev_a_again);
+    assert_eq!(
+        relay.message(5, &mut dev_a_again).await,
+        serde_json::json!({"type":"result","id":14,"result":null})
+    );
+    assert_eq!(relay.message(5, &mut dev_a_again).await["type"], "snapshot");
+    assert_eq!(relay.message(5, &mut dev_a_again).await["type"], "resized");
+
+    // 2. Revoking an OPEN channel must not let its unwinding Adapter::drop park into LingerStore,
+    //    while unrelated live Device C still stays usable and resumable on a later drop.
+    relay.command(Command::RevokeDevice(fp_a.clone()));
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(relay.linger.len(), 0);
+    assert!(!relay.linger.contains(&fp_a, "s1"));
+
+    relay.routes.as_mut().unwrap().closed(3);
+    while !relay.linger.contains(&fp_c, "s1") {
+        tokio::task::yield_now().await;
+    }
+    let mut dev_c_again = connect_channel(&mut relay, 6, &[3; 32], &host).await;
+    dev_c_again
+        .queue(
+            serde_json::to_vec(&serde_json::json!({
+                "type": "attach", "id": 15, "session": "s1", "cols": 80, "rows": 24,
+                "control": "ifFree", "history": null, "resume": seq_c
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    relay.flush(6, &mut dev_c_again);
+    assert_eq!(
+        relay.message(6, &mut dev_c_again).await,
+        serde_json::json!({"type":"result","id":15,"result":{"resumed":true}})
+    );
+
+    // 3. Turning remote access off (Pause(true)) drops all lingering streams immediately.
+    relay.routes.as_mut().unwrap().closed(6);
+    while !relay.linger.contains(&fp_c, "s1") {
+        tokio::task::yield_now().await;
+    }
+    relay.command(Command::Pause(true));
+    assert_eq!(relay.linger.len(), 0);
+
+    // 4. Logout drops all lingering streams immediately.
+    let mut relay = Relay::new();
+    let (mut dev, _) = relay.pair_finish(1, "012345").await;
+    assert_eq!(relay.hello(1, &mut dev).await["type"], "welcome");
+    attach_and_wait_resized(&mut relay, 1, &mut dev, 1, "s1").await;
+    relay.routes.as_mut().unwrap().closed(1);
+    while relay.linger.len() == 0 {
+        tokio::task::yield_now().await;
+    }
+    relay.command(Command::Logout);
+    assert_eq!(relay.linger.len(), 0);
+
+    // 5. Reset identity drops all lingering streams immediately.
+    let mut relay = Relay::new();
+    let (mut dev, _) = relay.pair_finish(1, "012345").await;
+    assert_eq!(relay.hello(1, &mut dev).await["type"], "welcome");
+    attach_and_wait_resized(&mut relay, 1, &mut dev, 1, "s1").await;
+    relay.routes.as_mut().unwrap().closed(1);
+    while relay.linger.len() == 0 {
+        tokio::task::yield_now().await;
+    }
+    relay.command(Command::ResetIdentity(Identity::generate().unwrap()));
+    assert_eq!(relay.linger.len(), 0);
+
+    // 6. Relay restart (Effect::Close while Reconnecting) preserves lingering streams across Channels rebuild.
+    let mut relay = Relay::new();
+    let (mut dev, host) = relay.pair_finish(1, "012345").await;
+    assert_eq!(relay.hello(1, &mut dev).await["type"], "welcome");
+    let seq = attach_and_wait_resized(&mut relay, 1, &mut dev, 1, "s1").await;
+    let fp = relay.machine.trust.devices[0].fingerprint.clone();
+    relay.machine.status.state = remote::RemoteState::Reconnecting {
+        attempt: 1,
+        next_retry_at: chrono::Utc::now(),
+    };
+    transition(
+        &mut relay.routes,
+        &relay.linger,
+        &mut relay.machine,
+        &[Effect::Close],
+        None,
+    );
+    assert!(relay.routes.is_none());
+    while !relay.linger.contains(&fp, "s1") {
+        tokio::task::yield_now().await;
+    }
+    relay.machine.status.state = remote::RemoteState::Connected {
+        since: chrono::Utc::now(),
+    };
+    relay.routes = Some(Channels::new(
+        relay.writes.clone(),
+        relay.companion.clone(),
+        relay.linger.clone(),
+    ));
+    let mut dev2 = connect_channel(&mut relay, 2, &[1; 32], &host).await;
+    let resume_req = serde_json::json!({
+        "type": "attach", "id": 2, "session": "s1", "cols": 80, "rows": 24,
+        "control": "ifFree", "history": null, "resume": seq
+    });
+    dev2.queue(serde_json::to_vec(&resume_req).unwrap())
+        .unwrap();
+    relay.flush(2, &mut dev2);
+    assert_eq!(
+        relay.message(2, &mut dev2).await,
+        serde_json::json!({"type":"result","id":2,"result":{"resumed":true}})
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn older_client_without_resume_gets_snapshot_and_clears_lingering_stream() {
+    let mut relay = Relay::new();
+    let (mut dev1, host) = relay.pair_finish(1, "012345").await;
+    assert_eq!(relay.hello(1, &mut dev1).await["type"], "welcome");
+    attach_and_wait_resized(&mut relay, 1, &mut dev1, 1, "s1").await;
+    relay.routes.as_mut().unwrap().closed(1);
+    while relay.linger.len() == 0 {
+        tokio::task::yield_now().await;
+    }
+
+    let mut dev2 = connect_channel(&mut relay, 2, &[1; 32], &host).await;
+    let attach = serde_json::json!({
+        "type": "attach", "id": 2, "session": "s1", "cols": 80, "rows": 24,
+        "control": "ifFree", "history": null
+    });
+    dev2.queue(serde_json::to_vec(&attach).unwrap()).unwrap();
+    relay.flush(2, &mut dev2);
+    assert_eq!(
+        relay.message(2, &mut dev2).await,
+        serde_json::json!({"type":"result","id":2,"result":null})
+    );
+    assert_eq!(relay.message(2, &mut dev2).await["type"], "snapshot");
+    assert_eq!(relay.message(2, &mut dev2).await["type"], "resized");
+    assert_eq!(relay.linger.len(), 0);
 }

@@ -1653,6 +1653,45 @@ impl SessionManager {
         Ok(())
     }
 
+    pub fn browser_reattach_subscriber(
+        &self,
+        id: &str,
+        subscriber: u64,
+        channel: u64,
+        pool: &DbPool,
+    ) -> Result<bool> {
+        let mut attachments = self.terminal_control.lock().unwrap();
+        let live = self.session_state(id).is_some_and(|state| {
+            state
+                .lock()
+                .unwrap()
+                .subscribers
+                .iter()
+                .any(|sub| sub.id == subscriber)
+        });
+        if !live {
+            return Ok(false);
+        }
+        let (group, _) = self.control_group(id, pool)?;
+        if subscriber != 0
+            && attachments
+                .attachments
+                .keys()
+                .any(|(owner, member, existing)| {
+                    *owner == channel && member == id && *existing > subscriber
+                })
+        {
+            return Ok(true);
+        }
+        attachments.attachments.retain(|(owner, member, prev), _| {
+            !(*owner == channel && member == id && *prev < subscriber)
+        });
+        attachments
+            .attachments
+            .insert((channel, id.to_owned(), subscriber), group);
+        Ok(true)
+    }
+
     pub fn browser_detached(
         &self,
         id: &str,
@@ -1864,6 +1903,12 @@ impl SessionManager {
                 Controller::Browser { name, .. } => Wire::Browser { name: name.clone() },
             })
             .unwrap_or(Wire::None)
+    }
+    pub fn browser_controller_cutoff_seq(&self, id: &str) -> Option<u64> {
+        let _control = self.terminal_control.lock().unwrap();
+        let state = self.session_state(id)?;
+        let state = state.lock().unwrap();
+        (state.controller != Controller::None).then_some(state.output_seq)
     }
 }
 

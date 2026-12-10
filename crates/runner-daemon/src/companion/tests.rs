@@ -1,4 +1,5 @@
 use super::*;
+use base64::Engine;
 use runner_core::protocol::{terminal::TerminalSubscription, ClientError};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -8,6 +9,7 @@ pub struct Fake {
     pub input: Mutex<Vec<(String, Vec<u8>, InputEvent)>>,
     pub history: Mutex<Vec<usize>>,
     pub released: Mutex<Vec<u64>>,
+    pub detached: Mutex<Vec<(String, u64, u64, bool)>>,
     pub snapshots: AtomicU64,
     overview_calls: AtomicU64,
     overview_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
@@ -32,6 +34,7 @@ pub struct Fake {
     continuation: Mutex<(Option<char>, usize)>,
     frames: Mutex<Option<Box<dyn TerminalSubscription>>>,
     closed_reason: Mutex<ClosedReason>,
+    reject_reattach: AtomicBool,
 }
 impl Default for Fake {
     fn default() -> Self {
@@ -47,6 +50,7 @@ impl Default for Fake {
             input: Default::default(),
             history: Default::default(),
             released: Default::default(),
+            detached: Default::default(),
             snapshots: AtomicU64::new(0),
             overview_calls: AtomicU64::new(0),
             overview_gate: Default::default(),
@@ -71,6 +75,7 @@ impl Default for Fake {
             continuation: Mutex::new((None, 0)),
             frames: Default::default(),
             closed_reason: Mutex::new(ClosedReason::Exited),
+            reject_reattach: AtomicBool::new(false),
         }
     }
 }
@@ -258,9 +263,9 @@ impl Core for Fake {
         let session = session.to_owned();
         Ok(core::Attachment {
             terminal,
-            resync: Arc::new(move || {
+            resync: Arc::new(move |channel| {
                 self.clone()
-                    .attach(&session, history, 0)
+                    .attach(&session, history, channel)
                     .map(|a| a.terminal)
             }),
         })
@@ -283,7 +288,15 @@ impl Core for Fake {
             .push((session.into(), bytes.to_vec(), classify_input(bytes)));
         Ok(())
     }
-    fn detach(&self, _: &str, _: u64, _: u64, _: bool) {}
+    fn detach(&self, session: &str, subscriber: u64, channel: u64, release: bool) {
+        self.detached
+            .lock()
+            .unwrap()
+            .push((session.to_owned(), subscriber, channel, release));
+    }
+    fn reattach_channel(&self, _: &str, _: u64, _: u64) -> core::Result<bool> {
+        Ok(!self.reject_reattach.load(Ordering::Relaxed))
+    }
     fn closed_reason(&self, _: &str) -> ClosedReason {
         self.closed_reason.lock().unwrap().clone()
     }
@@ -2288,11 +2301,15 @@ async fn a_ping_never_fails_the_channel_however_full_its_reply_queue_is() {
 
 #[test]
 fn every_action_and_served_feed_request_is_advertised() {
-    for name in ActionRequest::NAMES
-        .iter()
-        .copied()
-        .chain(["feed", "follow", "unfollow", "answer", "post", "ping"])
-    {
+    for name in ActionRequest::NAMES.iter().copied().chain([
+        "feed",
+        "follow",
+        "unfollow",
+        "answer",
+        "post",
+        "ping",
+        TERMINAL_RESUME_FEATURE,
+    ]) {
         assert!(FEATURES.contains(&name), "{name}");
     }
 }
@@ -3434,7 +3451,7 @@ async fn replacement_stream_delayed_cleanup_after_detach_releases_control_1377()
             let app = self.app.clone();
             Ok(core::Attachment {
                 terminal,
-                resync: Arc::new(move || {
+                resync: Arc::new(move |channel| {
                     let attachment = source.attach().map_err(core::failed)?;
                     app.sessions
                         .browser_attached(&session, attachment.subscriber_id, channel, &app.db)
@@ -3752,7 +3769,7 @@ async fn companion_defers_unavailable_snapshot_without_blanking_prior_screen() {
             let app = self.app.clone();
             Ok(core::Attachment {
                 terminal,
-                resync: Arc::new(move || {
+                resync: Arc::new(move |channel| {
                     let attachment = source.attach().map_err(core::failed)?;
                     app.sessions
                         .browser_attached(&session, attachment.subscriber_id, channel, &app.db)
@@ -4848,4 +4865,1215 @@ async fn create_project_bounds_trimmed_metadata_once_and_lets_next_action_run_15
         );
         assert_eq!(reply3["id"], 3);
     }
+}
+
+fn push_test_frame(queue: &TestQueue, frame: TerminalFrame) {
+    queue.state.lock().unwrap().0.push_back(frame);
+    queue.ready.notify_one();
+}
+
+async fn recv_message(adapter: &mut Adapter) -> serde_json::Value {
+    loop {
+        if let Some(bytes) = adapter.next(true).await.unwrap() {
+            return serde_json::from_slice(&bytes).unwrap();
+        }
+        adapter.changed().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_resume_replays_buffered_output_and_resized_with_contiguous_seq_and_releases_control_at_once(
+) {
+    let fake = Arc::new(Fake::default());
+    let queue = Arc::new(TestQueue::default());
+    *fake.frames.lock().unwrap() = Some(Box::new(Frames(queue.clone())));
+    let linger = LingerStore::new();
+
+    let token = linger.token("fp-a");
+    let mut ch1 = Adapter::with_linger(
+        fake.clone(),
+        1,
+        "Client A".into(),
+        linger.clone(),
+        "fp-a".into(),
+        token,
+    )
+    .unwrap();
+    ch1.request(request(serde_json::json!({
+        "type": "attach", "id": 1, "session": "a", "cols": 80, "rows": 24,
+        "control": "take", "history": 2
+    })))
+    .await
+    .unwrap();
+    assert_eq!(
+        recv_message(&mut ch1).await,
+        serde_json::json!({"type":"result","id":1,"result":null})
+    );
+    assert_eq!(recv_message(&mut ch1).await["type"], "snapshot");
+    let initial = recv_message(&mut ch1).await;
+    assert_eq!(initial["type"], "resized");
+    let base_seq = initial["seq"].as_u64().unwrap();
+    assert_eq!(fake.snapshots.load(Ordering::Relaxed), 1);
+
+    push_test_frame(
+        &queue,
+        TerminalFrame::Output {
+            seq: 1,
+            bytes: b"one".to_vec().into(),
+        },
+    );
+    let m1 = recv_message(&mut ch1).await;
+    assert_eq!(m1["type"], "output");
+    assert_eq!(m1["seq"], base_seq + 1);
+
+    push_test_frame(
+        &queue,
+        TerminalFrame::Resized {
+            seq: 2,
+            cols: 90,
+            rows: 30,
+            cell_width: 0,
+            cell_height: 0,
+            controller: TerminalController::Browser {
+                channel: 1,
+                name: "Client A".into(),
+            },
+        },
+    );
+    let m2 = recv_message(&mut ch1).await;
+    assert_eq!(m2["type"], "resized");
+    assert_eq!(m2["seq"], base_seq + 2);
+    assert_eq!(m2["cols"], 90);
+
+    tokio::time::advance(OUTPUT_WINDOW).await;
+    push_test_frame(
+        &queue,
+        TerminalFrame::Output {
+            seq: 3,
+            bytes: b"two".to_vec().into(),
+        },
+    );
+    let m3 = recv_message(&mut ch1).await;
+    assert_eq!(m3["type"], "output");
+    assert_eq!(m3["seq"], base_seq + 3);
+
+    // Drop channel 1: control is released at once while the stream lingers.
+    drop(ch1);
+    assert!(linger.contains("fp-a", "a"));
+    while !fake.released.lock().unwrap().contains(&1) {
+        tokio::task::yield_now().await;
+    }
+    assert!(fake.detached.lock().unwrap().is_empty());
+
+    // Output arriving while lingering is queued for the resumed channel.
+    push_test_frame(
+        &queue,
+        TerminalFrame::Output {
+            seq: 4,
+            bytes: b"while-gone".to_vec().into(),
+        },
+    );
+
+    // Channel 2 resumes from base_seq + 1 (simulating m2 & m3 lost in flight + while-gone).
+    let mut ch2 = Adapter::with_linger(
+        fake.clone(),
+        2,
+        "Client A".into(),
+        linger.clone(),
+        "fp-a".into(),
+        linger.token("fp-a"),
+    )
+    .unwrap();
+    ch2.request(request(serde_json::json!({
+        "type": "attach", "id": 2, "session": "a", "cols": 90, "rows": 30,
+        "control": "ifFree", "history": null, "resume": base_seq + 1
+    })))
+    .await
+    .unwrap();
+    assert_eq!(
+        recv_message(&mut ch2).await,
+        serde_json::json!({"type":"result","id":2,"result":{"resumed":true}})
+    );
+    assert_eq!(fake.snapshots.load(Ordering::Relaxed), 1);
+
+    let r2 = recv_message(&mut ch2).await;
+    assert_eq!(r2["type"], "resized");
+    assert_eq!(r2["seq"], base_seq + 2);
+    assert_eq!(r2["cols"], 90);
+
+    // Drop channel 2 mid-replay before m3/while-gone leave, then resume again on channel 3.
+    drop(ch2);
+    assert!(linger.contains("fp-a", "a"));
+    let mut ch3 = Adapter::with_linger(
+        fake.clone(),
+        3,
+        "Client A".into(),
+        linger.clone(),
+        "fp-a".into(),
+        linger.token("fp-a"),
+    )
+    .unwrap();
+    ch3.request(request(serde_json::json!({
+        "type": "attach", "id": 3, "session": "a", "cols": 90, "rows": 30,
+        "control": "ifFree", "history": null, "resume": base_seq + 2
+    })))
+    .await
+    .unwrap();
+    assert_eq!(
+        recv_message(&mut ch3).await,
+        serde_json::json!({"type":"result","id":3,"result":{"resumed":true}})
+    );
+    let r3 = recv_message(&mut ch3).await;
+    assert_eq!(r3["type"], "output");
+    assert_eq!(r3["seq"], base_seq + 3);
+    assert_eq!(
+        serde_json::from_value::<TerminalBytes>(r3["data"].clone())
+            .unwrap()
+            .0,
+        b"two"
+    );
+    let r4 = recv_message(&mut ch3).await;
+    assert_eq!(r4["type"], "output");
+    assert_eq!(r4["seq"], base_seq + 4);
+    assert_eq!(
+        serde_json::from_value::<TerminalBytes>(r4["data"].clone())
+            .unwrap()
+            .0,
+        b"while-gone"
+    );
+    assert_eq!(fake.snapshots.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_resume_falls_back_to_snapshot_past_256_kib_buffer_both_sent_and_while_lingering()
+{
+    // 1. Sent messages exceeding 256 KiB evict older seqs; an evicted seq falls back to snapshot.
+    let fake = Arc::new(Fake::default());
+    let queue = Arc::new(TestQueue::default());
+    *fake.frames.lock().unwrap() = Some(Box::new(Frames(queue.clone())));
+    let linger = LingerStore::new();
+    let mut ch1 = Adapter::with_linger(
+        fake.clone(),
+        1,
+        "Client".into(),
+        linger.clone(),
+        "fp-a".into(),
+        linger.token("fp-a"),
+    )
+    .unwrap();
+    ch1.request(request(serde_json::json!({
+        "type": "attach", "id": 1, "session": "a", "cols": 80, "rows": 24,
+        "control": "take", "history": 2
+    })))
+    .await
+    .unwrap();
+    assert_eq!(recv_message(&mut ch1).await["type"], "result");
+    assert_eq!(recv_message(&mut ch1).await["type"], "snapshot");
+    let base_seq = recv_message(&mut ch1).await["seq"].as_u64().unwrap();
+
+    // Send 9 chunks of 32 KiB (> 256 KiB total), evicting base_seq + 1.
+    for i in 0..9u64 {
+        push_test_frame(
+            &queue,
+            TerminalFrame::Output {
+                seq: i + 1,
+                bytes: vec![b'a' + (i as u8); TERMINAL_CHUNK_SIZE].into(),
+            },
+        );
+        let msg = recv_message(&mut ch1).await;
+        assert_eq!(msg["type"], "output");
+        assert_eq!(msg["seq"], base_seq + i + 1);
+    }
+    drop(ch1);
+
+    let mut ch2 = Adapter::with_linger(
+        fake.clone(),
+        2,
+        "Client".into(),
+        linger.clone(),
+        "fp-a".into(),
+        linger.token("fp-a"),
+    )
+    .unwrap();
+    ch2.request(request(serde_json::json!({
+        "type": "attach", "id": 2, "session": "a", "cols": 80, "rows": 24,
+        "control": "ifFree", "history": null, "resume": base_seq
+    })))
+    .await
+    .unwrap();
+    assert_eq!(
+        recv_message(&mut ch2).await,
+        serde_json::json!({"type":"result","id":2,"result":null})
+    );
+    assert_eq!(recv_message(&mut ch2).await["type"], "snapshot");
+    assert_eq!(recv_message(&mut ch2).await["type"], "resized");
+    assert_eq!(fake.snapshots.load(Ordering::Relaxed), 2);
+    drop(ch2);
+    linger.drop_all();
+
+    // 2. Output > 256 KiB arriving while lingering overflows and reaps without leaking memory.
+    let fake = Arc::new(Fake::default());
+    let queue = Arc::new(TestQueue::default());
+    *fake.frames.lock().unwrap() = Some(Box::new(Frames(queue.clone())));
+    let linger = LingerStore::new();
+    let mut ch1 = Adapter::with_linger(
+        fake.clone(),
+        1,
+        "Client".into(),
+        linger.clone(),
+        "fp-a".into(),
+        linger.token("fp-a"),
+    )
+    .unwrap();
+    ch1.request(request(serde_json::json!({
+        "type": "attach", "id": 1, "session": "a", "cols": 80, "rows": 24,
+        "control": "take", "history": 2
+    })))
+    .await
+    .unwrap();
+    assert_eq!(recv_message(&mut ch1).await["type"], "result");
+    assert_eq!(recv_message(&mut ch1).await["type"], "snapshot");
+    let base_seq = recv_message(&mut ch1).await["seq"].as_u64().unwrap();
+    drop(ch1);
+    assert!(linger.contains("fp-a", "a"));
+
+    for i in 0..9u64 {
+        push_test_frame(
+            &queue,
+            TerminalFrame::Output {
+                seq: i + 1,
+                bytes: vec![b'z'; TERMINAL_CHUNK_SIZE].into(),
+            },
+        );
+    }
+    while linger.len() > 0 {
+        tokio::task::yield_now().await;
+    }
+    while fake.detached.lock().unwrap().is_empty() {
+        tokio::task::yield_now().await;
+    }
+
+    let mut ch2 = Adapter::with_linger(
+        fake.clone(),
+        2,
+        "Client".into(),
+        linger.clone(),
+        "fp-a".into(),
+        linger.token("fp-a"),
+    )
+    .unwrap();
+    ch2.request(request(serde_json::json!({
+        "type": "attach", "id": 2, "session": "a", "cols": 80, "rows": 24,
+        "control": "ifFree", "history": null, "resume": base_seq
+    })))
+    .await
+    .unwrap();
+    assert_eq!(
+        recv_message(&mut ch2).await,
+        serde_json::json!({"type":"result","id":2,"result":null})
+    );
+    assert_eq!(recv_message(&mut ch2).await["type"], "snapshot");
+    assert_eq!(fake.snapshots.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_resume_expires_after_sixty_seconds_and_reaps_without_reconnect() {
+    let fake = Arc::new(Fake::default());
+    let queue = Arc::new(TestQueue::default());
+    *fake.frames.lock().unwrap() = Some(Box::new(Frames(queue.clone())));
+    let linger = LingerStore::new();
+
+    let mut ch1 = Adapter::with_linger(
+        fake.clone(),
+        1,
+        "Client".into(),
+        linger.clone(),
+        "fp-a".into(),
+        linger.token("fp-a"),
+    )
+    .unwrap();
+    ch1.request(request(serde_json::json!({
+        "type": "attach", "id": 1, "session": "a", "cols": 80, "rows": 24,
+        "control": "take", "history": 2
+    })))
+    .await
+    .unwrap();
+    assert_eq!(recv_message(&mut ch1).await["type"], "result");
+    assert_eq!(recv_message(&mut ch1).await["type"], "snapshot");
+    let base_seq = recv_message(&mut ch1).await["seq"].as_u64().unwrap();
+    drop(ch1);
+
+    assert_eq!(linger.len(), 1);
+    tokio::time::advance(Duration::from_secs(59)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(linger.len(), 1);
+    assert!(fake.detached.lock().unwrap().is_empty());
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    while linger.len() > 0 {
+        tokio::task::yield_now().await;
+    }
+    while fake.detached.lock().unwrap().is_empty() {
+        tokio::task::yield_now().await;
+    }
+
+    let mut ch2 = Adapter::with_linger(
+        fake.clone(),
+        2,
+        "Client".into(),
+        linger.clone(),
+        "fp-a".into(),
+        linger.token("fp-a"),
+    )
+    .unwrap();
+    ch2.request(request(serde_json::json!({
+        "type": "attach", "id": 2, "session": "a", "cols": 80, "rows": 24,
+        "control": "ifFree", "history": null, "resume": base_seq
+    })))
+    .await
+    .unwrap();
+    assert_eq!(
+        recv_message(&mut ch2).await,
+        serde_json::json!({"type":"result","id":2,"result":null})
+    );
+    assert_eq!(recv_message(&mut ch2).await["type"], "snapshot");
+    assert_eq!(fake.snapshots.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_resume_enforces_device_key_isolation_and_route_switch_ordering() {
+    let fake = Arc::new(Fake::default());
+    let queue = Arc::new(TestQueue::default());
+    *fake.frames.lock().unwrap() = Some(Box::new(Frames(queue.clone())));
+    let linger = LingerStore::new();
+
+    let mut ch1 = Adapter::with_linger(
+        fake.clone(),
+        1,
+        "Device A".into(),
+        linger.clone(),
+        "fp-a".into(),
+        linger.token("fp-a"),
+    )
+    .unwrap();
+    ch1.request(request(serde_json::json!({
+        "type": "attach", "id": 1, "session": "a", "cols": 80, "rows": 24,
+        "control": "take", "history": 2
+    })))
+    .await
+    .unwrap();
+    assert_eq!(recv_message(&mut ch1).await["type"], "result");
+    assert_eq!(recv_message(&mut ch1).await["type"], "snapshot");
+    let base_seq = recv_message(&mut ch1).await["seq"].as_u64().unwrap();
+
+    // Drop old channel first -> now stream lingers for fp-a.
+    drop(ch1);
+    assert!(linger.contains("fp-a", "a"));
+
+    // Different device key gets a snapshot and cannot steal fp-a's lingering stream.
+    let mut other = Adapter::with_linger(
+        fake.clone(),
+        4,
+        "Device B".into(),
+        linger.clone(),
+        "fp-b".into(),
+        linger.token("fp-b"),
+    )
+    .unwrap();
+    other
+        .request(request(serde_json::json!({
+            "type": "attach", "id": 4, "session": "a", "cols": 80, "rows": 24,
+            "control": "ifFree", "history": null, "resume": base_seq
+        })))
+        .await
+        .unwrap();
+    assert_eq!(
+        recv_message(&mut other).await,
+        serde_json::json!({"type":"result","id":4,"result":null})
+    );
+    assert_eq!(recv_message(&mut other).await["type"], "snapshot");
+    assert_eq!(recv_message(&mut other).await["type"], "resized");
+    assert!(linger.contains("fp-a", "a"));
+
+    // Same device key then attaches with resume and continues from the lingering stream.
+    let mut resumed = Adapter::with_linger(
+        fake.clone(),
+        5,
+        "Device A".into(),
+        linger.clone(),
+        "fp-a".into(),
+        linger.token("fp-a"),
+    )
+    .unwrap();
+    resumed
+        .request(request(serde_json::json!({
+            "type": "attach", "id": 5, "session": "a", "cols": 80, "rows": 24,
+            "control": "ifFree", "history": null, "resume": base_seq
+        })))
+        .await
+        .unwrap();
+    assert_eq!(
+        recv_message(&mut resumed).await,
+        serde_json::json!({"type":"result","id":5,"result":{"resumed":true}})
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_resume_overlapping_routes_both_close_orders_never_mix_histories() {
+    // Close order 1: A stays open, B attaches early (gets snapshot), B drops while A is open,
+    // C attaches while A is open (must not take B's history), then A drops late (superseded by B,
+    // must not park over B), and D conservatively gets a fresh snapshot.
+    let fake = Arc::new(Fake::default());
+    let q_a = Arc::new(TestQueue::default());
+    *fake.frames.lock().unwrap() = Some(Box::new(Frames(q_a.clone())));
+    *fake.bytes.lock().unwrap() = b"snap-a".to_vec();
+    let linger = LingerStore::new();
+
+    let mut ch_a = Adapter::with_linger(
+        fake.clone(),
+        1,
+        "Device A".into(),
+        linger.clone(),
+        "fp-a".into(),
+        linger.token("fp-a"),
+    )
+    .unwrap();
+    ch_a.request(request(serde_json::json!({
+        "type": "attach", "id": 1, "session": "a", "cols": 80, "rows": 24,
+        "control": "take", "history": 2
+    })))
+    .await
+    .unwrap();
+    assert_eq!(recv_message(&mut ch_a).await["type"], "result");
+    assert_eq!(recv_message(&mut ch_a).await["type"], "snapshot");
+    assert_eq!(recv_message(&mut ch_a).await["type"], "resized");
+    push_test_frame(
+        &q_a,
+        TerminalFrame::Output {
+            seq: 1,
+            bytes: b"from-a-live".to_vec().into(),
+        },
+    );
+    let out_a = recv_message(&mut ch_a).await;
+    assert_eq!(out_a["type"], "output");
+    let seq_a = out_a["seq"].as_u64().unwrap();
+
+    // B attaches early while A is still open -> gets fresh snapshot B.
+    let q_b = Arc::new(TestQueue::default());
+    *fake.frames.lock().unwrap() = Some(Box::new(Frames(q_b.clone())));
+    *fake.bytes.lock().unwrap() = b"snap-b".to_vec();
+    let mut ch_b = Adapter::with_linger(
+        fake.clone(),
+        2,
+        "Device A".into(),
+        linger.clone(),
+        "fp-a".into(),
+        linger.token("fp-a"),
+    )
+    .unwrap();
+    ch_b.request(request(serde_json::json!({
+        "type": "attach", "id": 2, "session": "a", "cols": 80, "rows": 24,
+        "control": "ifFree", "history": null, "resume": seq_a
+    })))
+    .await
+    .unwrap();
+    assert_eq!(
+        recv_message(&mut ch_b).await,
+        serde_json::json!({"type":"result","id":2,"result":null})
+    );
+    assert_eq!(recv_message(&mut ch_b).await["type"], "snapshot");
+    let seq_b = recv_message(&mut ch_b).await["seq"].as_u64().unwrap();
+    push_test_frame(
+        &q_b,
+        TerminalFrame::Output {
+            seq: 1,
+            bytes: b"from-b-wrong".to_vec().into(),
+        },
+    );
+    let _ = recv_message(&mut ch_b).await;
+
+    // B drops while A is still open: ownership is ambiguous, so B must NOT park.
+    drop(ch_b);
+    assert!(!linger.contains("fp-a", "a"));
+
+    // C reconnects with A's seq while A is still open -> gets fresh snapshot, never B's history.
+    *fake.bytes.lock().unwrap() = b"snap-c".to_vec();
+    let mut ch_c = Adapter::with_linger(
+        fake.clone(),
+        3,
+        "Device A".into(),
+        linger.clone(),
+        "fp-a".into(),
+        linger.token("fp-a"),
+    )
+    .unwrap();
+    ch_c.request(request(serde_json::json!({
+        "type": "attach", "id": 3, "session": "a", "cols": 80, "rows": 24,
+        "control": "ifFree", "history": null, "resume": seq_b
+    })))
+    .await
+    .unwrap();
+    assert_eq!(
+        recv_message(&mut ch_c).await,
+        serde_json::json!({"type":"result","id":3,"result":null})
+    );
+    let snap_c = recv_message(&mut ch_c).await;
+    assert_eq!(snap_c["type"], "snapshot");
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(snap_c["data"].as_str().unwrap())
+            .unwrap(),
+        b"snap-c"
+    );
+    assert_eq!(recv_message(&mut ch_c).await["type"], "resized");
+    ch_c.request(request(
+        serde_json::json!({"type":"detach","id":4,"session":"a"}),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(recv_message(&mut ch_c).await["type"], "result");
+    drop(ch_c);
+
+    // Late close of A (superseded by B and C) must NOT park A's stale history.
+    push_test_frame(
+        &q_a,
+        TerminalFrame::Output {
+            seq: 2,
+            bytes: b"from-a-stale".to_vec().into(),
+        },
+    );
+    drop(ch_a);
+    assert!(!linger.contains("fp-a", "a"));
+
+    *fake.bytes.lock().unwrap() = b"snap-d".to_vec();
+    let mut ch_d = Adapter::with_linger(
+        fake.clone(),
+        4,
+        "Device A".into(),
+        linger.clone(),
+        "fp-a".into(),
+        linger.token("fp-a"),
+    )
+    .unwrap();
+    ch_d.request(request(serde_json::json!({
+        "type": "attach", "id": 5, "session": "a", "cols": 80, "rows": 24,
+        "control": "ifFree", "history": null, "resume": seq_a
+    })))
+    .await
+    .unwrap();
+    assert_eq!(
+        recv_message(&mut ch_d).await,
+        serde_json::json!({"type":"result","id":5,"result":null})
+    );
+    let snap_d = recv_message(&mut ch_d).await;
+    assert_eq!(snap_d["type"], "snapshot");
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(snap_d["data"].as_str().unwrap())
+            .unwrap(),
+        b"snap-d"
+    );
+    drop(ch_d);
+
+    // Close order 2: A attaches, B attaches early while A is open (gets snapshot), A drops FIRST
+    // (superseded -> must not park), then B drops SECOND (sole remaining latest owner -> parks B's
+    // history), and C resumes B's distinguishable output (not A's).
+    let fake = Arc::new(Fake::default());
+    let q_a = Arc::new(TestQueue::default());
+    *fake.frames.lock().unwrap() = Some(Box::new(Frames(q_a.clone())));
+    *fake.bytes.lock().unwrap() = b"snap-a2".to_vec();
+    let linger = LingerStore::new();
+
+    let mut ch_a = Adapter::with_linger(
+        fake.clone(),
+        10,
+        "Device A".into(),
+        linger.clone(),
+        "fp-a".into(),
+        linger.token("fp-a"),
+    )
+    .unwrap();
+    ch_a.request(request(serde_json::json!({
+        "type": "attach", "id": 10, "session": "a", "cols": 80, "rows": 24,
+        "control": "take", "history": 2
+    })))
+    .await
+    .unwrap();
+    assert_eq!(recv_message(&mut ch_a).await["type"], "result");
+    assert_eq!(recv_message(&mut ch_a).await["type"], "snapshot");
+    let seq_a2 = recv_message(&mut ch_a).await["seq"].as_u64().unwrap();
+
+    let q_b = Arc::new(TestQueue::default());
+    *fake.frames.lock().unwrap() = Some(Box::new(Frames(q_b.clone())));
+    *fake.bytes.lock().unwrap() = b"snap-b2".to_vec();
+    let mut ch_b = Adapter::with_linger(
+        fake.clone(),
+        11,
+        "Device A".into(),
+        linger.clone(),
+        "fp-a".into(),
+        linger.token("fp-a"),
+    )
+    .unwrap();
+    ch_b.request(request(serde_json::json!({
+        "type": "attach", "id": 11, "session": "a", "cols": 80, "rows": 24,
+        "control": "ifFree", "history": null, "resume": seq_a2
+    })))
+    .await
+    .unwrap();
+    assert_eq!(
+        recv_message(&mut ch_b).await,
+        serde_json::json!({"type":"result","id":11,"result":null})
+    );
+    assert_eq!(recv_message(&mut ch_b).await["type"], "snapshot");
+    let seq_b2 = recv_message(&mut ch_b).await["seq"].as_u64().unwrap();
+
+    // A drops first -> superseded by B, must not park.
+    push_test_frame(
+        &q_a,
+        TerminalFrame::Output {
+            seq: 1,
+            bytes: b"from-a2-never".to_vec().into(),
+        },
+    );
+    drop(ch_a);
+    assert!(!linger.contains("fp-a", "a"));
+
+    // B drops second -> now sole owner, parks cleanly.
+    drop(ch_b);
+    assert!(linger.contains("fp-a", "a"));
+    push_test_frame(
+        &q_b,
+        TerminalFrame::Output {
+            seq: 1,
+            bytes: b"from-b2-only".to_vec().into(),
+        },
+    );
+
+    let mut ch_c = Adapter::with_linger(
+        fake.clone(),
+        12,
+        "Device A".into(),
+        linger.clone(),
+        "fp-a".into(),
+        linger.token("fp-a"),
+    )
+    .unwrap();
+    ch_c.request(request(serde_json::json!({
+        "type": "attach", "id": 12, "session": "a", "cols": 80, "rows": 24,
+        "control": "ifFree", "history": null, "resume": seq_b2
+    })))
+    .await
+    .unwrap();
+    assert_eq!(
+        recv_message(&mut ch_c).await,
+        serde_json::json!({"type":"result","id":12,"result":{"resumed":true}})
+    );
+    let out = recv_message(&mut ch_c).await;
+    assert_eq!(out["type"], "output");
+    assert_eq!(out["seq"], seq_b2 + 1);
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(out["data"].as_str().unwrap())
+            .unwrap(),
+        b"from-b2-only"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_resume_rejects_and_reaps_ended_subscription_when_session_restarts() {
+    let fake = Arc::new(Fake::default());
+    let q_old = Arc::new(TestQueue::default());
+    *fake.frames.lock().unwrap() = Some(Box::new(Frames(q_old.clone())));
+    *fake.bytes.lock().unwrap() = b"old-process".to_vec();
+    let linger = LingerStore::new();
+
+    let mut ch1 = Adapter::with_linger(
+        fake.clone(),
+        1,
+        "Client".into(),
+        linger.clone(),
+        "fp-a".into(),
+        linger.token("fp-a"),
+    )
+    .unwrap();
+    ch1.request(request(serde_json::json!({
+        "type": "attach", "id": 1, "session": "a", "cols": 80, "rows": 24,
+        "control": "take", "history": 2
+    })))
+    .await
+    .unwrap();
+    assert_eq!(recv_message(&mut ch1).await["type"], "result");
+    assert_eq!(recv_message(&mut ch1).await["type"], "snapshot");
+    let base_seq = recv_message(&mut ch1).await["seq"].as_u64().unwrap();
+
+    drop(ch1);
+    assert!(linger.contains("fp-a", "a"));
+
+    // Simulate host stopping the old session (closing its terminal subscription) and restarting
+    // a fresh process under the same session ID within the 60s linger window.
+    {
+        let mut state = q_old.state.lock().unwrap();
+        state.1 = true;
+        q_old.ready.notify_one();
+    }
+    while linger.len() > 0 {
+        std::thread::yield_now();
+        tokio::task::yield_now().await;
+    }
+    assert!(!linger.contains("fp-a", "a"));
+
+    let q_new = Arc::new(TestQueue::default());
+    *fake.frames.lock().unwrap() = Some(Box::new(Frames(q_new.clone())));
+    *fake.bytes.lock().unwrap() = b"restarted-process".to_vec();
+
+    let mut ch2 = Adapter::with_linger(
+        fake.clone(),
+        2,
+        "Client".into(),
+        linger.clone(),
+        "fp-a".into(),
+        linger.token("fp-a"),
+    )
+    .unwrap();
+    ch2.request(request(serde_json::json!({
+        "type": "attach", "id": 2, "session": "a", "cols": 80, "rows": 24,
+        "control": "ifFree", "history": null, "resume": base_seq
+    })))
+    .await
+    .unwrap();
+    assert_eq!(
+        recv_message(&mut ch2).await,
+        serde_json::json!({"type":"result","id":2,"result":null})
+    );
+    let snap = recv_message(&mut ch2).await;
+    assert_eq!(snap["type"], "snapshot");
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(snap["data"].as_str().unwrap())
+            .unwrap(),
+        b"restarted-process"
+    );
+    assert_eq!(recv_message(&mut ch2).await["type"], "resized");
+
+    // Also cover a stream that already ended right before channel drop (enter_linger must reject).
+    {
+        let mut state = q_new.state.lock().unwrap();
+        state.1 = true;
+        q_new.ready.notify_one();
+    }
+    while !ch2.streams[0].queue.lock().unwrap().ended {
+        std::thread::yield_now();
+        tokio::task::yield_now().await;
+    }
+    drop(ch2);
+    assert!(!linger.contains("fp-a", "a"));
+
+    // Also cover the race where the session restarted and SessionManager already removed the old
+    // subscriber while the old reader thread still has ended=false: reattach_channel returns
+    // Ok(false) and the host falls back to a fresh snapshot without returning resumed or Closed.
+    let q_stale = Arc::new(TestQueue::default());
+    *fake.frames.lock().unwrap() = Some(Box::new(Frames(q_stale.clone())));
+    *fake.bytes.lock().unwrap() = b"before-restart".to_vec();
+    let mut ch3 = Adapter::with_linger(
+        fake.clone(),
+        3,
+        "Client".into(),
+        linger.clone(),
+        "fp-a".into(),
+        linger.token("fp-a"),
+    )
+    .unwrap();
+    ch3.request(request(serde_json::json!({
+        "type": "attach", "id": 3, "session": "a", "cols": 80, "rows": 24,
+        "control": "take", "history": 2
+    })))
+    .await
+    .unwrap();
+    assert_eq!(recv_message(&mut ch3).await["type"], "result");
+    assert_eq!(recv_message(&mut ch3).await["type"], "snapshot");
+    let seq_before_restart = recv_message(&mut ch3).await["seq"].as_u64().unwrap();
+    drop(ch3);
+    assert!(linger.contains("fp-a", "a"));
+
+    // Do NOT close q_stale (ended stays false); simulate the stale subscriber ID check failing.
+    fake.reject_reattach.store(true, Ordering::Relaxed);
+    let q_live = Arc::new(TestQueue::default());
+    *fake.frames.lock().unwrap() = Some(Box::new(Frames(q_live.clone())));
+    *fake.bytes.lock().unwrap() = b"after-restart-race".to_vec();
+
+    let mut ch4 = Adapter::with_linger(
+        fake.clone(),
+        4,
+        "Client".into(),
+        linger.clone(),
+        "fp-a".into(),
+        linger.token("fp-a"),
+    )
+    .unwrap();
+    ch4.request(request(serde_json::json!({
+        "type": "attach", "id": 4, "session": "a", "cols": 80, "rows": 24,
+        "control": "ifFree", "history": null, "resume": seq_before_restart
+    })))
+    .await
+    .unwrap();
+    assert_eq!(
+        recv_message(&mut ch4).await,
+        serde_json::json!({"type":"result","id":4,"result":null})
+    );
+    let snap = recv_message(&mut ch4).await;
+    assert_eq!(snap["type"], "snapshot");
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(snap["data"].as_str().unwrap())
+            .unwrap(),
+        b"after-restart-race"
+    );
+    assert_eq!(recv_message(&mut ch4).await["type"], "resized");
+    push_test_frame(
+        &q_live,
+        TerminalFrame::Output {
+            seq: 1,
+            bytes: b"live-after-race".to_vec().into(),
+        },
+    );
+    let live_out = recv_message(&mut ch4).await;
+    assert_eq!(live_out["type"], "output");
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(live_out["data"].as_str().unwrap())
+            .unwrap(),
+        b"live-after-race"
+    );
+    drop(ch4);
+}
+
+#[tokio::test]
+async fn terminal_resume_with_real_session_manager_releases_control_at_once_and_reclaims_if_free() {
+    struct LiveCore {
+        app: Arc<crate::AppCore>,
+    }
+    impl Core for LiveCore {
+        fn overview(&self) -> core::Result<Overview> {
+            Err(Failure(ErrorCode::Failed, "unused", None))
+        }
+        fn statuses(&self) -> core::Result<BTreeMap<String, SessionStatus>> {
+            Ok(BTreeMap::new())
+        }
+        fn subscribe(&self) -> core::Result<broadcast::Receiver<AppEvent>> {
+            Ok(self.app.events.subscribe())
+        }
+        fn attach(
+            self: Arc<Self>,
+            session: &str,
+            history: usize,
+            channel: u64,
+        ) -> core::Result<core::Attachment> {
+            let (terminal, source) = self
+                .app
+                .sessions
+                .attach_companion_terminal(session, history)
+                .map_err(core::failed)?;
+            self.app
+                .sessions
+                .browser_attached(session, terminal.subscriber_id, channel, &self.app.db)
+                .map_err(core::failed)?;
+            let session = session.to_owned();
+            let app = self.app.clone();
+            Ok(core::Attachment {
+                terminal,
+                resync: Arc::new(move |channel| {
+                    let attachment = source.attach().map_err(core::failed)?;
+                    app.sessions
+                        .browser_attached(&session, attachment.subscriber_id, channel, &app.db)
+                        .map_err(core::failed)?;
+                    Ok(attachment)
+                }),
+            })
+        }
+        fn resize(
+            &self,
+            session: &str,
+            channel: u64,
+            name: &str,
+            size: (u16, u16),
+            cell_size: (u16, u16),
+            control: Control,
+        ) -> core::Result<()> {
+            self.app
+                .sessions
+                .browser_resize(
+                    session,
+                    channel,
+                    name,
+                    size.0,
+                    size.1,
+                    cell_size.0,
+                    cell_size.1,
+                    matches!(control, Control::Take),
+                    matches!(control, Control::Viewport),
+                    &self.app.db,
+                )
+                .map_err(core::failed)
+        }
+        fn input(&self, session: &str, channel: u64, bytes: &[u8]) -> core::Result<()> {
+            self.app
+                .sessions
+                .browser_input(session, channel, bytes)
+                .map_err(core::failed)
+        }
+        fn detach(&self, session: &str, subscriber: u64, channel: u64, release: bool) {
+            self.app.sessions.detach_terminal(session, subscriber);
+            let _ = self.app.sessions.browser_detached(
+                session,
+                subscriber,
+                channel,
+                release,
+                &self.app.db,
+            );
+        }
+        fn reattach_channel(
+            &self,
+            session: &str,
+            subscriber: u64,
+            channel: u64,
+        ) -> core::Result<bool> {
+            self.app
+                .sessions
+                .browser_reattach_subscriber(session, subscriber, channel, &self.app.db)
+                .map_err(core::failed)
+        }
+        fn controller_cutoff_seq(&self, session: &str) -> Option<u64> {
+            self.app.sessions.browser_controller_cutoff_seq(session)
+        }
+        fn closed_reason(&self, _: &str) -> ClosedReason {
+            ClosedReason::Unknown
+        }
+        fn release_channel(&self, channel: u64) {
+            self.app.sessions.release_browser_channel(channel);
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let app = Arc::new(crate::test_support::test_core_in(root.path().to_owned()));
+    let events: Arc<dyn crate::session::manager::SessionEvents> = Arc::new(app.session_events());
+    app.sessions
+        .prepare_unlisted_terminal("s1", (80, 24), &app.db, &events)
+        .unwrap();
+    let input_rx = app.sessions.record_terminal_input("s1");
+    let backend = Arc::new(LiveCore { app: app.clone() });
+    let linger = LingerStore::new();
+
+    // Channel 1 takes control and receives initial snapshot.
+    let mut ch1 = Adapter::with_linger(
+        backend.clone(),
+        1,
+        "Laptop".into(),
+        linger.clone(),
+        "fp-laptop".into(),
+        linger.token("fp-laptop"),
+    )
+    .unwrap();
+    ch1.request(request(serde_json::json!({
+        "type": "attach", "id": 1, "session": "s1", "cols": 80, "rows": 24,
+        "control": "take", "history": 10
+    })))
+    .await
+    .unwrap();
+    assert_eq!(recv_message(&mut ch1).await["type"], "result");
+    assert_eq!(recv_message(&mut ch1).await["type"], "snapshot");
+    let initial = recv_message(&mut ch1).await;
+    assert_eq!(initial["type"], "resized");
+    assert_eq!(initial["controller"]["kind"], "you");
+    let last_seq = initial["seq"].as_u64().unwrap();
+
+    // Channel 1 drops: control must be released at once while the stream lingers.
+    drop(ch1);
+    assert!(linger.contains("fp-laptop", "s1"));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while app.sessions.browser_controller("s1", 1) != Controller::None {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("channel drop must release terminal control immediately");
+
+    // Channel 2 resumes with ifFree: reclaims control without flashing transient None.
+    let mut ch2 = Adapter::with_linger(
+        backend.clone(),
+        2,
+        "Laptop".into(),
+        linger.clone(),
+        "fp-laptop".into(),
+        linger.token("fp-laptop"),
+    )
+    .unwrap();
+    ch2.request(request(serde_json::json!({
+        "type": "attach", "id": 2, "session": "s1", "cols": 80, "rows": 24,
+        "control": "ifFree", "history": null, "resume": last_seq
+    })))
+    .await
+    .unwrap();
+    assert_eq!(
+        recv_message(&mut ch2).await,
+        serde_json::json!({"type":"result","id":2,"result":{"resumed":true}})
+    );
+    let reclaimed = recv_message(&mut ch2).await;
+    assert_eq!(reclaimed["type"], "resized");
+    assert_eq!(reclaimed["seq"], last_seq + 1);
+    assert_eq!(reclaimed["controller"]["kind"], "you");
+    assert_eq!(app.sessions.browser_controller("s1", 2), Controller::You);
+
+    // Input works on channel 2, and explicit Detach releases control back to None.
+    ch2.request(request(serde_json::json!({
+        "type": "input", "id": 3, "session": "s1", "data": "aGk="
+    })))
+    .await
+    .unwrap();
+    assert_eq!(
+        recv_message(&mut ch2).await,
+        serde_json::json!({"type":"result","id":3,"result":null})
+    );
+    assert_eq!(
+        input_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        b"hi"
+    );
+
+    // Triggering a resync on a resumed stream rebinds the new subscriber to channel 2 (not old channel 1).
+    let prev_seq = reclaimed["seq"].as_u64().unwrap();
+    {
+        let mut q = ch2.streams[0].queue.lock().unwrap();
+        q.resync = true;
+    }
+    ch2.ready.notify_one();
+    let resync_snap = recv_message(&mut ch2).await;
+    assert_eq!(resync_snap["type"], "snapshot");
+    assert!(resync_snap["seq"].as_u64().unwrap() > prev_seq);
+    let resync_resized = recv_message(&mut ch2).await;
+    assert_eq!(resync_resized["type"], "resized");
+    assert_eq!(resync_resized["controller"]["kind"], "you");
+
+    // Explicit detach on channel 2 releases control cleanly back to None.
+    ch2.request(request(
+        serde_json::json!({"type": "detach", "id": 4, "session": "s1"}),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        recv_message(&mut ch2).await,
+        serde_json::json!({"type":"result","id":4,"result":null})
+    );
+    assert_eq!(app.sessions.browser_controller("s1", 2), Controller::None);
+    assert!(!linger.contains("fp-laptop", "s1"));
+
+    // Re-attach on channel 2, drop channel 2, let host desktop take back control, then resume on
+    // channel 3 even with control="take": host must enforce ifFree and never steal desktop control.
+    ch2.request(request(serde_json::json!({
+        "type": "attach", "id": 5, "session": "s1", "cols": 80, "rows": 24,
+        "control": "take", "history": 10
+    })))
+    .await
+    .unwrap();
+    assert_eq!(recv_message(&mut ch2).await["type"], "result");
+    assert_eq!(recv_message(&mut ch2).await["type"], "snapshot");
+    let reattached = recv_message(&mut ch2).await;
+    assert_eq!(reattached["type"], "resized");
+    let seq_before_desktop = reattached["seq"].as_u64().unwrap();
+    drop(ch2);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while app.sessions.browser_controller("s1", 2) != Controller::None {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    app.sessions
+        .take_back_terminal("s1", 100, 30, 0, 0, &app.db)
+        .unwrap();
+    let mut ch3 = Adapter::with_linger(
+        backend.clone(),
+        3,
+        "Laptop".into(),
+        linger.clone(),
+        "fp-laptop".into(),
+        linger.token("fp-laptop"),
+    )
+    .unwrap();
+    ch3.request(request(serde_json::json!({
+        "type": "attach", "id": 6, "session": "s1", "cols": 80, "rows": 24,
+        "control": "take", "history": null, "resume": seq_before_desktop
+    })))
+    .await
+    .unwrap();
+    assert_eq!(
+        recv_message(&mut ch3).await,
+        serde_json::json!({"type":"result","id":6,"result":{"resumed":true}})
+    );
+    let desktop = recv_message(&mut ch3).await;
+    assert_eq!(desktop["type"], "resized");
+    assert_eq!(desktop["seq"], seq_before_desktop + 1);
+    assert_eq!(desktop["cols"], 100);
+    assert_eq!(desktop["rows"], 30);
+    assert_eq!(desktop["controller"]["kind"], "desktop");
+    assert_eq!(
+        app.sessions.browser_controller("s1", 3),
+        Controller::Desktop
+    );
+
+    // Input from channel 3 is rejected while desktop owns control.
+    ch3.request(request(serde_json::json!({
+        "type": "input", "id": 7, "session": "s1", "data": "aGk="
+    })))
+    .await
+    .unwrap();
+    let err = recv_message(&mut ch3).await;
+    assert_eq!(err["type"], "error");
+    assert_eq!(err["id"], 7);
+    assert_eq!(
+        app.sessions.browser_controller("s1", 3),
+        Controller::Desktop
+    );
+
+    // Verify real SessionManager::browser_reattach_subscriber rejects a stale subscriber ID
+    // (as happens when a session restarts under the same ID before the old reader sees closure)
+    // and triggers snapshot fallback instead of resuming the stale subscription.
+    let live_sub = ch3.streams[0].subscriber;
+    assert!(app
+        .sessions
+        .browser_reattach_subscriber("s1", live_sub, 3, &app.db)
+        .unwrap());
+    assert!(!app
+        .sessions
+        .browser_reattach_subscriber("s1", live_sub + 999, 4, &app.db)
+        .unwrap());
+    let seq_before_stale = desktop["seq"].as_u64().unwrap();
+    // Mutate the lingering stream's subscriber to a stale ID before dropping ch3 so ended stays
+    // false while SessionManager no longer knows that subscriber.
+    ch3.streams[0].subscriber = live_sub + 999;
+    drop(ch3);
+    assert!(linger.contains("fp-laptop", "s1"));
+    let mut ch4 = Adapter::with_linger(
+        backend.clone(),
+        4,
+        "Laptop".into(),
+        linger.clone(),
+        "fp-laptop".into(),
+        linger.token("fp-laptop"),
+    )
+    .unwrap();
+    ch4.request(request(serde_json::json!({
+        "type": "attach", "id": 8, "session": "s1", "cols": 80, "rows": 24,
+        "control": "ifFree", "history": null, "resume": seq_before_stale
+    })))
+    .await
+    .unwrap();
+    assert_eq!(
+        recv_message(&mut ch4).await,
+        serde_json::json!({"type":"result","id":8,"result":null})
+    );
+    assert_eq!(recv_message(&mut ch4).await["type"], "snapshot");
+    let fallback_resized = recv_message(&mut ch4).await;
+    assert_eq!(fallback_resized["type"], "resized");
+    assert_eq!(fallback_resized["controller"]["kind"], "desktop");
+    app.sessions.detach_terminal("s1", live_sub);
 }
