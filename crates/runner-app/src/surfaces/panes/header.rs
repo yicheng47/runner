@@ -1330,7 +1330,7 @@ impl NativeRoot {
             .overflow_hidden()
             .when(chat_card || sheet, |panel| {
                 panel
-                    .rounded(rems(runner_app::ui::work_card::ISLAND_CORNER_RADIUS / 16.))
+                    .rounded(rems(runner_app::theme::panel_corner_radius() / 16.))
                     .border(hairline)
                     .border_color(runner_app::ui::work_card::island_border_color(false))
                     .bg(theme::bg())

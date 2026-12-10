@@ -101,20 +101,26 @@ impl NativeRoot {
                 crate::i18n::text("appearance.caption"),
             ))
             .child(SettingsCard::new({
-                let rows = vec![SettingsRow::new(
+                let mut rows = vec![SettingsRow::new(
                     crate::i18n::text("appearance.mode"),
                     self.render_theme_segmented(cx),
                 )
                 .subtitle(crate::i18n::text("appearance.mode_description"))
                 .into_any_element()];
                 #[cfg(target_os = "macos")]
-                let rows = {
-                    let mut rows = rows;
-                    rows.push(SettingsRow::new(crate::i18n::text("ui.window_material"), self.render_material_segmented(cx))
-                        .subtitle(crate::i18n::text("ui.glass_adds_depth_to_the_sidebar_and_window_chrome"))
-                        .into_any_element());
-                    rows
-                };
+                rows.push(SettingsRow::new(crate::i18n::text("ui.window_material"), self.render_material_segmented(cx))
+                    .subtitle(crate::i18n::text("ui.glass_adds_depth_to_the_sidebar_and_window_chrome"))
+                    .into_any_element());
+                rows.push(
+                    SettingsRow::new(
+                        crate::i18n::text("appearance.panel_corner_radius"),
+                        self.render_panel_corner_radius_stepper(cx),
+                    )
+                    .subtitle(crate::i18n::text(
+                        "appearance.panel_corner_radius_description",
+                    ))
+                    .into_any_element(),
+                );
                 rows
             }))
             .child(theme_gallery_section(
@@ -224,6 +230,55 @@ impl NativeRoot {
         });
         runner_app::appearance::configure(material, cx);
         cx.refresh_windows();
+    }
+
+    pub(crate) fn set_panel_corner_radius(&self, radius: f32, cx: &mut Context<Self>) {
+        self.update_app_settings(cx, true, |settings| {
+            if settings.panel_corner_radius == radius {
+                return false;
+            }
+            settings.panel_corner_radius = radius;
+            true
+        });
+        theme::set_panel_corner_radius(radius);
+        cx.refresh_windows();
+    }
+
+    pub(super) fn render_panel_corner_radius_stepper(&self, cx: &mut Context<Self>) -> AnyElement {
+        let radius_value = normalize_panel_corner_radius(self.settings(cx).panel_corner_radius);
+        let radius_index = PANEL_CORNER_RADIUS_STEPS
+            .iter()
+            .position(|step| *step == radius_value)
+            .unwrap_or(3);
+        let decrement_root = cx.entity();
+        let increment_root = decrement_root.clone();
+        let decrement: StepHandler = Rc::new(move |_, cx| {
+            decrement_root.update(cx, |this, root_cx| {
+                this.set_panel_corner_radius(nudge_panel_corner_radius(radius_value, -1), root_cx)
+            });
+        });
+        let increment: StepHandler = Rc::new(move |_, cx| {
+            increment_root.update(cx, |this, root_cx| {
+                this.set_panel_corner_radius(nudge_panel_corner_radius(radius_value, 1), root_cx)
+            });
+        });
+        Stepper::new(
+            "settings-panel-corner-radius",
+            56.,
+            div()
+                .font_family(theme::UI_MONOSPACE_FONT)
+                .text_size(theme::text_ui())
+                .font_weight(FontWeight::MEDIUM)
+                .child(format!(
+                    "{} px",
+                    PANEL_CORNER_RADIUS_STEPS[radius_index] as u16
+                )),
+            decrement,
+            increment,
+        )
+        .decrement_disabled(radius_index == 0)
+        .increment_disabled(radius_index == PANEL_CORNER_RADIUS_STEPS.len() - 1)
+        .into_any_element()
     }
 
     pub(super) fn render_theme_segmented(&self, cx: &mut Context<Self>) -> AnyElement {

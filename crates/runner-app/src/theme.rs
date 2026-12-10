@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 use gpui::{rems, rgb, Hsla, Rems};
 use runner_terminal::palette::{self, TerminalPalette};
@@ -811,6 +811,27 @@ pub fn is_glass() -> bool {
     GLASS.load(Ordering::Relaxed)
 }
 
+/// Corner radius of the main panels (conversation, settings and sidebar
+/// islands), in px before zoom. Mirrors the `panel_corner_radius` app
+/// setting; 0 is square. The initial value is that setting's default.
+static PANEL_CORNER_RADIUS: AtomicU32 = AtomicU32::new(10f32.to_bits());
+
+pub fn set_panel_corner_radius(radius: f32) {
+    #[cfg(any(test, debug_assertions))]
+    if testing::set_panel_corner_radius_if_scoped(radius) {
+        return;
+    }
+    PANEL_CORNER_RADIUS.store(radius.to_bits(), Ordering::Relaxed);
+}
+
+pub fn panel_corner_radius() -> f32 {
+    #[cfg(any(test, debug_assertions))]
+    if let Some(radius) = testing::panel_corner_radius() {
+        return radius;
+    }
+    f32::from_bits(PANEL_CORNER_RADIUS.load(Ordering::Relaxed))
+}
+
 pub fn chrome() -> Hsla {
     if is_glass() {
         with_alpha(
@@ -984,6 +1005,7 @@ pub mod testing {
     struct State {
         variant: ThemeVariant,
         glass: bool,
+        panel_corner_radius: f32,
     }
 
     thread_local! { static OVERRIDE: Cell<Option<State>> = const { Cell::new(None) }; }
@@ -994,6 +1016,10 @@ pub mod testing {
 
     pub(super) fn glass() -> Option<bool> {
         OVERRIDE.get().map(|state| state.glass)
+    }
+
+    pub(super) fn panel_corner_radius() -> Option<f32> {
+        OVERRIDE.get().map(|state| state.panel_corner_radius)
     }
 
     pub(super) fn set_variant_if_scoped(variant: ThemeVariant) -> bool {
@@ -1009,6 +1035,16 @@ pub mod testing {
     pub(super) fn set_glass_if_scoped(glass: bool) -> bool {
         if let Some(mut state) = OVERRIDE.get() {
             state.glass = glass;
+            OVERRIDE.set(Some(state));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn set_panel_corner_radius_if_scoped(radius: f32) -> bool {
+        if let Some(mut state) = OVERRIDE.get() {
+            state.panel_corner_radius = radius;
             OVERRIDE.set(Some(state));
             true
         } else {
@@ -1032,6 +1068,7 @@ pub mod testing {
         let state = State {
             variant: super::active_variant(),
             glass: super::is_glass(),
+            panel_corner_radius: super::panel_corner_radius(),
         };
         ThemeScope {
             previous: OVERRIDE.replace(Some(state)),

@@ -42,8 +42,9 @@ use runner_core::protocol::command::{
 use crate::surfaces::*;
 
 use crate::app_settings::{
-    normalize_terminal_line_height, normalize_terminal_scrollback, normalize_zoom, nudge_zoom,
-    TerminalCursorStyle, TerminalFontFamily, TERMINAL_FONT_SIZE_MAX, TERMINAL_FONT_SIZE_MIN,
+    normalize_panel_corner_radius, normalize_terminal_line_height, normalize_terminal_scrollback,
+    normalize_zoom, nudge_panel_corner_radius, nudge_zoom, TerminalCursorStyle, TerminalFontFamily,
+    PANEL_CORNER_RADIUS_STEPS, TERMINAL_FONT_SIZE_MAX, TERMINAL_FONT_SIZE_MIN,
     TERMINAL_LINE_HEIGHT_MAX, TERMINAL_LINE_HEIGHT_MIN, TERMINAL_SCROLLBACK_PRESETS, ZOOM_STEPS,
 };
 
@@ -186,6 +187,7 @@ impl SettingsPane {
                 "appearance.mode",
                 "ui.theme",
                 "ui.window_material",
+                "appearance.panel_corner_radius",
                 "appearance.light_mode_theme",
                 "appearance.dark_mode_theme",
                 "ui.light_theme",

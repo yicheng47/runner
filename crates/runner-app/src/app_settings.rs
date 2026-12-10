@@ -17,6 +17,10 @@ pub const SIDEBAR_DEFAULT: f32 = 240.;
 pub const ZOOM_STEPS: [f32; 15] = [
     0.6, 0.7, 0.8, 0.9, 1., 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.,
 ];
+/// Corner radius of the main panels (conversation, settings and sidebar
+/// islands), in px before zoom. 0 is square.
+pub const PANEL_CORNER_RADIUS_STEPS: [f32; 6] = [0., 4., 8., 10., 12., 16.];
+pub const PANEL_CORNER_RADIUS_DEFAULT: f32 = 10.;
 pub const TERMINAL_FONT_SIZE_MIN: u16 = 8;
 pub const TERMINAL_FONT_SIZE_MAX: u16 = 32;
 pub const TERMINAL_FONT_SIZE_DEFAULT: u16 = 13;
@@ -860,6 +864,7 @@ pub struct AppSettings {
     pub light_app_theme: LightTheme,
     pub dark_app_theme: DarkTheme,
     pub app_zoom: f32,
+    pub panel_corner_radius: f32,
     pub terminal_font_family: TerminalFontFamily,
     pub terminal_font_size: u16,
     pub terminal_line_height: f32,
@@ -943,6 +948,7 @@ impl Default for AppSettings {
             light_app_theme: LightTheme::RunnerLight,
             dark_app_theme: DarkTheme::Runner,
             app_zoom: 1.,
+            panel_corner_radius: PANEL_CORNER_RADIUS_DEFAULT,
             terminal_font_family: TerminalFontFamily::default(),
             terminal_font_size: TERMINAL_FONT_SIZE_DEFAULT,
             terminal_line_height: TERMINAL_LINE_HEIGHT_DEFAULT,
@@ -1051,6 +1057,7 @@ impl AppSettings {
 
     pub fn normalize(&mut self) {
         self.app_zoom = normalize_zoom(self.app_zoom);
+        self.panel_corner_radius = normalize_panel_corner_radius(self.panel_corner_radius);
         self.terminal_font_size = normalize_terminal_font_size(self.terminal_font_size);
         self.terminal_line_height = normalize_terminal_line_height(self.terminal_line_height);
         self.terminal_scrollback_lines =
@@ -1332,6 +1339,37 @@ pub fn nudge_zoom(current: f32, direction: i8) -> f32 {
         std::cmp::Ordering::Greater => ZOOM_STEPS[(index + 1).min(ZOOM_STEPS.len() - 1)],
         std::cmp::Ordering::Less => ZOOM_STEPS[index.saturating_sub(1)],
         std::cmp::Ordering::Equal => 1.,
+    }
+}
+
+pub fn normalize_panel_corner_radius(value: f32) -> f32 {
+    if !value.is_finite() || value < 0. {
+        return PANEL_CORNER_RADIUS_DEFAULT;
+    }
+    let mut nearest = PANEL_CORNER_RADIUS_STEPS[0];
+    let mut distance = (nearest - value).abs();
+    for step in &PANEL_CORNER_RADIUS_STEPS[1..] {
+        let next_distance = (*step - value).abs();
+        if next_distance < distance {
+            nearest = *step;
+            distance = next_distance;
+        }
+    }
+    nearest
+}
+
+pub fn nudge_panel_corner_radius(current: f32, direction: i8) -> f32 {
+    let normalized = normalize_panel_corner_radius(current);
+    let index = PANEL_CORNER_RADIUS_STEPS
+        .iter()
+        .position(|step| *step == normalized)
+        .unwrap_or(3);
+    match direction.cmp(&0) {
+        std::cmp::Ordering::Greater => {
+            PANEL_CORNER_RADIUS_STEPS[(index + 1).min(PANEL_CORNER_RADIUS_STEPS.len() - 1)]
+        }
+        std::cmp::Ordering::Less => PANEL_CORNER_RADIUS_STEPS[index.saturating_sub(1)],
+        std::cmp::Ordering::Equal => PANEL_CORNER_RADIUS_DEFAULT,
     }
 }
 

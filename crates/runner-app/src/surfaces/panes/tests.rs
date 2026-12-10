@@ -9188,7 +9188,7 @@ fn runner_light_session_pane_blends_with_cream_terminal_while_launcher_stays_coo
     const {
         assert!(
             crate::surfaces::panes::TERMINAL_SURFACE_PADDING_BOTTOM
-                >= runner_app::ui::work_card::ISLAND_CORNER_RADIUS,
+                >= crate::app_settings::PANEL_CORNER_RADIUS_DEFAULT,
         );
     }
     let inner_radius =

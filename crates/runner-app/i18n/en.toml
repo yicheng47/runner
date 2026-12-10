@@ -1949,6 +1949,8 @@
 "appearance.caption" = "Choose a mode, then the theme each mode uses. A theme sets the app and terminal colours together."
 "appearance.mode" = "Mode"
 "appearance.mode_description" = "Follow the system, or always use light or dark."
+"appearance.panel_corner_radius" = "Panel corner radius"
+"appearance.panel_corner_radius_description" = "Corner radius of the conversation, settings and sidebar panels. 0 is square."
 "appearance.light_mode_theme" = "Light mode theme"
 "appearance.dark_mode_theme" = "Dark mode theme"
 "appearance.used_while_light" = "Used while Runner is light"
