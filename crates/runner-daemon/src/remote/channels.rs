@@ -76,6 +76,7 @@ struct QueuedFrame {
 struct Entry {
     instance: u64,
     input: mpsc::UnboundedSender<QueuedFrame>,
+    closing: Option<oneshot::Sender<companion::ClosingReason>>,
     budget: Arc<Semaphore>,
     abort: AbortHandle,
     pair: Option<(HostPair, u64)>,
@@ -323,6 +324,7 @@ impl Channels {
             return Err(Reject::Busy);
         }
         let (input, rx) = mpsc::unbounded_channel();
+        let (closing, closing_rx) = oneshot::channel();
         let budget = Arc::new(Semaphore::new(companion::MAX_MESSAGE_SIZE));
         let tx = self.tx.clone();
         let instance = self.writes.issued.fetch_add(1, Ordering::Relaxed) + 1;
@@ -347,6 +349,7 @@ impl Channels {
                 id,
                 instance,
                 rx,
+                closing_rx,
                 &tx,
                 deadline,
                 initialize_timeout,
@@ -375,6 +378,7 @@ impl Channels {
             Entry {
                 instance,
                 input,
+                closing: Some(closing),
                 budget,
                 abort: task.abort_handle(),
                 pair: None,
@@ -384,6 +388,20 @@ impl Channels {
             },
         );
         Ok(())
+    }
+    pub fn begin_closing(
+        &mut self,
+        reason: companion::ClosingReason,
+    ) -> std::collections::HashSet<u32> {
+        let mut pending = std::collections::HashSet::new();
+        for (&id, entry) in &mut self.entries {
+            if let Some(tx) = entry.closing.take() {
+                if tx.send(reason.clone()).is_ok() {
+                    pending.insert(id);
+                }
+            }
+        }
+        pending
     }
     pub fn closed(&mut self, id: u32) {
         if let Some(entry) = self.entries.remove(&id) {
@@ -746,6 +764,7 @@ async fn serve(
     id: u32,
     instance: u64,
     mut input: mpsc::UnboundedReceiver<QueuedFrame>,
+    mut closing_rx: oneshot::Receiver<companion::ClosingReason>,
     tx: &mpsc::Sender<Event>,
     deadline: Instant,
     initialize_timeout: Duration,
@@ -792,12 +811,16 @@ async fn serve(
             }
         }
     };
-    let transport = match tokio::time::timeout_at(deadline, handshake).await {
-        Ok(result) => result?,
-        Err(_) => {
-            send(tx, id, instance, Reject::BadHandshake.frame()).await?;
-            return Err("handshake deadline");
-        }
+    let transport = tokio::select! {
+        biased;
+        _ = &mut closing_rx => return Ok(()),
+        result = tokio::time::timeout_at(deadline, handshake) => match result {
+            Ok(result) => result?,
+            Err(_) => {
+                send(tx, id, instance, Reject::BadHandshake.frame()).await?;
+                return Err("handshake deadline");
+            }
+        },
     };
     let Some((transport, name, fingerprint, linger_token)) = transport else {
         return Ok(());
@@ -808,6 +831,7 @@ async fn serve(
     let mut pending = VecDeque::new();
     let mut queued = 0;
     let mut ending = false;
+    let mut closing_closed = false;
     loop {
         if let Some(adapter) = &mut adapter {
             crate::companion::Adapter::in_flight(adapter, records.queued_bytes());
@@ -816,13 +840,17 @@ async fn serve(
             let message = if let Some(message) = pending.pop_front() {
                 queued -= Vec::<u8>::len(&message);
                 Some(message)
-            } else if let Some(adapter) = &mut adapter {
-                crate::companion::Adapter::next_paced(
-                    adapter,
-                    records.send_credit() > 0,
-                    records.output_paced(Instant::now().into_std()),
-                )
-                .await?
+            } else if !ending {
+                if let Some(adapter) = &mut adapter {
+                    crate::companion::Adapter::next_paced(
+                        adapter,
+                        records.send_credit() > 0,
+                        records.output_paced(Instant::now().into_std()),
+                    )
+                    .await?
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -841,6 +869,31 @@ async fn serve(
             return Ok(());
         }
         let incoming = tokio::select! {
+            biased;
+            reason = &mut closing_rx, if !ending && !closing_closed => {
+                match reason {
+                    Ok(reason) => {
+                        if hello && adapter.is_some() {
+                            adapter = None;
+                            pending.clear();
+                            queued = 0;
+                            let bytes = serde_json::to_vec(&companion::HostMessage::Closing(
+                                companion::Closing { reason },
+                            ))
+                            .map_err(|_| "companion encoding failed")?;
+                            queued += bytes.len();
+                            pending.push_back(bytes);
+                            ending = true;
+                            continue;
+                        }
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        closing_closed = true;
+                        continue;
+                    }
+                }
+            }
             _ = tokio::time::sleep_until(deadline), if !hello => return Err("hello deadline"),
             frame = input.recv() => Some(frame.ok_or("route closed")?.frame),
             changed = async {
@@ -894,7 +947,12 @@ async fn serve(
                         }
                         .map_err(|_| "core unavailable")?;
                         serving.set_initialize_timeout(initialize_timeout);
-                        serving.initialize_with_permit(Some(permit)).await?;
+                        let initialized = tokio::select! {
+                            biased;
+                            _ = &mut closing_rx => return Ok(()),
+                            result = serving.initialize_with_permit(Some(permit)) => result,
+                        };
+                        initialized?;
                         adapter = Some(serving);
                         Some(companion::HostMessage::Welcome(welcome.clone()))
                     }

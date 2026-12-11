@@ -583,7 +583,7 @@ async fn reconnect_past_buffer_and_after_sixty_seconds_fall_back_to_snapshot() {
     loop {
         let event = events.recv().await.unwrap();
         if event.name == "remote/connection"
-            && event.payload["state"] == "reconnecting"
+            && event.payload["state"] == "offline"
             && event.payload["error"] == "service busy"
         {
             break;
@@ -641,4 +641,307 @@ async fn new_client_against_older_host_without_terminal_resume_falls_back_to_sna
     let fresh = fixture.client.attach(terminal_config()).await.unwrap();
     assert_eq!(fresh.snapshot.bytes, b"older-host-snapshot");
     drop((attachment, fresh));
+}
+
+async fn next_connection_state(
+    events: &mut tokio::sync::broadcast::Receiver<crate::events::AppEvent>,
+) -> String {
+    for _ in 0..400 {
+        while let Ok(event) = events.try_recv() {
+            if event.name == "remote/connection" {
+                return event.payload["state"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+            }
+        }
+        tokio::time::advance(Duration::from_millis(100)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+    panic!("timed out waiting for remote/connection event");
+}
+
+#[tokio::test(start_paused = true)]
+async fn paused_close_reason_reports_paused_without_reconnecting_and_recovers_on_unpause() {
+    let fixture = Fixture::new().await;
+    fixture.pair().await;
+    fixture.client.follow("2".into(), 1, true).await.unwrap();
+    fixture.client.overview("2".into()).await.unwrap();
+    let mut events = fixture.client.0.events.subscribe();
+
+    fixture.host(HostCommand::Pause(true)).await;
+    assert_eq!(next_connection_state(&mut events).await, "paused");
+
+    // runnerd emits "paused" only once for the live closing notice; subsequent failed retries
+    // emit "offline" (never "reconnecting" and never repeating "paused"), so an existing viewer
+    // keeps its sticky Paused state while any fresh viewer sees Offline even if the route stays live.
+    let opens_before = fixture.relay.opens.load(Ordering::Relaxed);
+    let mut retries_observed = 0;
+    while retries_observed < 3 {
+        let state = next_connection_state(&mut events).await;
+        assert_eq!(
+            state, "offline",
+            "retries after the one-shot pause notice must emit offline, never reconnecting or repeated paused"
+        );
+        retries_observed += 1;
+    }
+    assert!(fixture.relay.opens.load(Ordering::Relaxed) > opens_before);
+
+    // A second viewer attaching while viewer 1 keeps the route alive never gets a repeated "paused".
+    let mut second_viewer_events = fixture.client.0.events.subscribe();
+    fixture.client.follow("2".into(), 2, true).await.unwrap();
+    assert!(fixture.client.overview("2".into()).await.is_err());
+    assert_eq!(
+        next_connection_state(&mut second_viewer_events).await,
+        "offline",
+        "a second viewer on a live paused route must receive offline, never a repeated pause"
+    );
+
+    // Turning remote access back on recovers to connected.
+    fixture.host(HostCommand::Pause(false)).await;
+    loop {
+        let state = next_connection_state(&mut events).await;
+        assert_ne!(state, "paused");
+        assert_ne!(state, "reconnecting");
+        if state == "connected" {
+            break;
+        }
+        assert_eq!(state, "offline");
+    }
+    fixture.client.overview("2".into()).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn unknown_closing_reason_does_not_claim_paused() {
+    let fixture = Fixture::new().await;
+    fixture.pair().await;
+    fixture.client.follow("2".into(), 1, true).await.unwrap();
+    fixture.client.overview("2".into()).await.unwrap();
+    let mut events = fixture.client.0.events.subscribe();
+
+    fixture
+        .push_closing(c::ClosingReason::Unrecognized("routeDisabled".into()))
+        .await;
+    assert_eq!(next_connection_state(&mut events).await, "reconnecting");
+
+    loop {
+        let state = next_connection_state(&mut events).await;
+        assert_ne!(state, "paused");
+        if state == "connected" {
+            break;
+        }
+    }
+    fixture.client.overview("2".into()).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn bare_drop_shows_reconnecting_then_offline_and_recovers_in_background() {
+    let fixture = Fixture::new().await;
+    fixture.pair().await;
+    fixture.client.follow("2".into(), 1, true).await.unwrap();
+    fixture.client.overview("2".into()).await.unwrap();
+    let mut events = fixture.client.0.events.subscribe();
+
+    fixture.set_host_offline(true);
+    fixture.drop_route().await;
+
+    // Initial drop enters reconnecting, and stays reconnecting for the first two retry failures.
+    assert_eq!(next_connection_state(&mut events).await, "reconnecting");
+    assert_eq!(next_connection_state(&mut events).await, "reconnecting");
+    assert_eq!(next_connection_state(&mut events).await, "reconnecting");
+
+    // On the third failed attempt, the grace window ends and the client reports offline.
+    assert_eq!(next_connection_state(&mut events).await, "offline");
+    let opens_at_offline = fixture.relay.opens.load(Ordering::Relaxed);
+    assert_eq!(next_connection_state(&mut events).await, "offline");
+    assert!(
+        fixture.relay.opens.load(Ordering::Relaxed) > opens_at_offline,
+        "background retries must continue after transitioning to offline"
+    );
+
+    // When the host returns, background retries reconnect without manual intervention.
+    fixture.set_host_offline(false);
+    loop {
+        let state = next_connection_state(&mut events).await;
+        assert_ne!(state, "paused");
+        if state == "connected" {
+            break;
+        }
+        assert_eq!(state, "offline");
+    }
+    fixture.client.overview("2".into()).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn never_connected_offline_host_reports_offline_without_reconnecting_or_paused() {
+    let fixture = Fixture::new().await;
+    fixture.pair().await;
+    fixture.client.follow("2".into(), 1, true).await.unwrap();
+    fixture.client.overview("2".into()).await.unwrap();
+    let route = fixture.client.route("2").await.unwrap();
+    // Pause while viewer 1 is connected, then quit viewer 1 (Keep: same running daemon).
+    fixture.host(HostCommand::Pause(true)).await;
+    fixture.client.owner_gone(1).await;
+    tokio::time::timeout(Duration::from_secs(5), route.cancel.cancelled())
+        .await
+        .expect("viewer 1 route must exit on owner_gone");
+
+    // Fresh viewer 2 opens the still-paused host against the same running daemon.
+    let mut events = fixture.client.0.events.subscribe();
+    fixture.client.follow("2".into(), 2, true).await.unwrap();
+    assert!(fixture.client.overview("2".into()).await.is_err());
+
+    let first = next_connection_state(&mut events).await;
+    assert_eq!(
+        first, "offline",
+        "an offline host after viewer restart must report offline immediately, never paused or reconnecting"
+    );
+    assert_eq!(next_connection_state(&mut events).await, "offline");
+
+    fixture.host(HostCommand::Pause(false)).await;
+    loop {
+        let state = next_connection_state(&mut events).await;
+        assert_ne!(state, "paused");
+        assert_ne!(state, "reconnecting");
+        if state == "connected" {
+            break;
+        }
+    }
+    fixture.client.overview("2".into()).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn long_retry_after_cooldown_and_offline_directory_settle_reconnecting_to_offline() {
+    // 1. A 429 Retry-After exceeding remaining grace reports offline immediately while honoring
+    // the full server cooldown before the next dial.
+    let fixture = Fixture::new().await;
+    fixture.pair().await;
+    fixture.client.follow("2".into(), 1, true).await.unwrap();
+    fixture.client.overview("2".into()).await.unwrap();
+    let mut events = fixture.client.0.events.subscribe();
+
+    *fixture.relay.next_open_failure.lock().unwrap() = Some(transport::Failure {
+        retry: remote::Retry::After(120),
+        message: "Remote route refused: rate_limited (HTTP 429).".into(),
+        code: "rate_limited".into(),
+    });
+    fixture.drop_route().await;
+    assert_eq!(next_connection_state(&mut events).await, "reconnecting");
+    assert_eq!(
+        next_connection_state(&mut events).await,
+        "offline",
+        "Retry-After: 120 exceeds remaining grace and must report offline immediately"
+    );
+    let opens_after_429 = fixture.relay.opens.load(Ordering::Relaxed);
+    // Requests sent during a Retry-After cooldown fail immediately without buffering stale
+    // mutations for later execution on recovery and without bypassing the server cooldown.
+    let stale_mutation = c::ClientMessage::decode(
+        br#"{"type":"fork","id":9,"session":"session","cols":80,"rows":24}"#,
+    )
+    .unwrap();
+    let err = fixture
+        .client
+        .request("2".into(), stale_mutation)
+        .await
+        .unwrap_err();
+    assert!(
+        err.message.contains("rate_limited"),
+        "cooldown request should fail immediately with 429 error, got: {}",
+        err.message
+    );
+    *fixture.wall.lock().unwrap() += chrono::Duration::seconds(115);
+    tokio::time::advance(Duration::from_secs(115)).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        fixture.relay.opens.load(Ordering::Relaxed),
+        opens_after_429,
+        "server Retry-After: 120 must not be bypassed early"
+    );
+    *fixture.wall.lock().unwrap() += chrono::Duration::seconds(10);
+    tokio::time::advance(Duration::from_secs(10)).await;
+    loop {
+        let state = next_connection_state(&mut events).await;
+        assert_ne!(state, "paused");
+        assert_ne!(state, "reconnecting");
+        if state == "connected" {
+            break;
+        }
+    }
+    assert_eq!(
+        fixture.core.fork_calls.load(Ordering::Relaxed),
+        0,
+        "failed cooldown mutation must never replay on recovery"
+    );
+    fixture.client.overview("2".into()).await.unwrap();
+
+    // 2. A pause emits "paused" once, then subsequent 429 retries emit "offline" while honoring
+    // the full server cooldown (viewer keeps its sticky Paused notice until recovery).
+    *fixture.relay.next_open_failure.lock().unwrap() = Some(transport::Failure {
+        retry: remote::Retry::After(120),
+        message: "Remote route refused: rate_limited (HTTP 429).".into(),
+        code: "rate_limited".into(),
+    });
+    fixture.host(HostCommand::Pause(true)).await;
+    assert_eq!(next_connection_state(&mut events).await, "paused");
+    assert_eq!(
+        next_connection_state(&mut events).await,
+        "offline",
+        "Retry-After after one-shot pause notice must emit offline (never reconnecting or repeated paused)"
+    );
+    let opens_while_paused_429 = fixture.relay.opens.load(Ordering::Relaxed);
+    *fixture.wall.lock().unwrap() += chrono::Duration::seconds(115);
+    tokio::time::advance(Duration::from_secs(115)).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        fixture.relay.opens.load(Ordering::Relaxed),
+        opens_while_paused_429,
+        "server Retry-After: 120 must still be respected while paused"
+    );
+    fixture.host(HostCommand::Pause(false)).await;
+    *fixture.wall.lock().unwrap() += chrono::Duration::seconds(10);
+    tokio::time::advance(Duration::from_secs(10)).await;
+    loop {
+        let state = next_connection_state(&mut events).await;
+        assert_ne!(state, "paused");
+        assert_ne!(state, "reconnecting");
+        if state == "connected" {
+            break;
+        }
+        assert_eq!(state, "offline");
+    }
+    fixture.client.overview("2".into()).await.unwrap();
+
+    // 3. A fresh directory listing with online=false settles a recovering route to offline
+    // without waiting for retries to exhaust, then recovers when the host returns.
+    fixture.set_host_offline(true);
+    fixture.relay.hosts.lock().unwrap()[0].online = false;
+    fixture.drop_route().await;
+    assert_eq!(next_connection_state(&mut events).await, "reconnecting");
+    fixture.client.clear_directory().await;
+    let listed = fixture.client.computers().await.unwrap();
+    assert!(!listed[0].online);
+    assert_eq!(
+        next_connection_state(&mut events).await,
+        "offline",
+        "affirmative online=false directory listing must settle reconnecting to offline"
+    );
+
+    fixture.relay.hosts.lock().unwrap()[0].online = true;
+    fixture.set_host_offline(false);
+    loop {
+        let state = next_connection_state(&mut events).await;
+        assert_ne!(state, "paused");
+        assert_ne!(state, "reconnecting");
+        if state == "connected" {
+            break;
+        }
+        assert_eq!(state, "offline");
+    }
+    fixture.client.overview("2".into()).await.unwrap();
 }

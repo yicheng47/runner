@@ -110,6 +110,9 @@ impl Sidebar {
             self.link_drop = None;
             self.active_drop = None;
         }
+        if self.front_page.is_remote() && !self.has_remote_overview(cx) {
+            return sidebar_contents(div().flex_1().into_any_element()).into_any_element();
+        }
         let session_view = self.active_session_view(cx);
         let is_projects = session_view.preset == PresetKind::Projects;
         let launcher_row = self.launcher_row_scope(cx);

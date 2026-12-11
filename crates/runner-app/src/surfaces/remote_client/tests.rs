@@ -3132,6 +3132,20 @@ fn popup_marks_cover_each_connection_state() {
             theme::warning(),
         ),
         (
+            Connection::Paused,
+            false,
+            Icon("cloud-off.svg"),
+            theme::muted(),
+            theme::muted(),
+        ),
+        (
+            Connection::Offline,
+            false,
+            Icon("unplug.svg"),
+            theme::danger(),
+            theme::danger(),
+        ),
+        (
             Connection::Unreachable,
             false,
             Icon("unplug.svg"),
@@ -3412,6 +3426,8 @@ fn every_connection_state_has_a_host_tone_and_a_row_label() {
         (Connection::Connected, theme::accent(), theme::faint()),
         (Connection::Opening, theme::accent(), theme::faint()),
         (Connection::Reconnecting, theme::warning(), theme::warning()),
+        (Connection::Paused, theme::muted(), theme::muted()),
+        (Connection::Offline, theme::danger(), theme::danger()),
         (Connection::Unreachable, theme::danger(), theme::danger()),
         (Connection::Revoked, theme::danger(), theme::danger()),
         (Connection::Forgotten, theme::muted(), theme::muted()),
@@ -3429,6 +3445,8 @@ fn every_connection_state_has_a_host_tone_and_a_row_label() {
                 "Connected · relay · encrypted",
                 "Connecting through the relay…",
                 "Reconnecting to Studio…",
+                "Remote access was turned off on Studio.",
+                "Studio is offline.",
                 "Can’t reach Studio",
                 "Access not recognized · pair again",
                 "Forgotten here · pair to open",
@@ -3440,6 +3458,8 @@ fn every_connection_state_has_a_host_tone_and_a_row_label() {
                 "已连接 · 中继 · 已加密",
                 "正在通过中继连接…",
                 "正在重新连接 Studio…",
+                "Studio 已关闭远程访问。",
+                "Studio 已离线。",
                 "无法连接 Studio",
                 "访问未被识别 · 请重新配对",
                 "本机已忘记 · 配对后打开",
@@ -3451,6 +3471,8 @@ fn every_connection_state_has_a_host_tone_and_a_row_label() {
                 Connection::Connected,
                 Connection::Opening,
                 Connection::Reconnecting,
+                Connection::Paused,
+                Connection::Offline,
                 Connection::Unreachable,
                 Connection::Revoked,
                 Connection::Forgotten,
@@ -5609,35 +5631,63 @@ fn hidden_remote_tabs_keep_mirrors_across_transient_reconnect_but_teardown_on_da
     );
     assert_eq!(fake.cancels.load(Ordering::SeqCst), 0);
 
-    // Transient route reconnect keeps both visible and hidden attached mirrors intact.
-    fake.emit(
-        "remote/connection",
-        serde_json::json!({"computer":"host","state":"reconnecting","error":"route closed"}),
-    );
-    cx.run_until_parked();
-    assert!(Arc::ptr_eq(
-        &mirror_s,
-        &mirror(&mut cx, "s").expect("hidden mirror kept during reconnecting")
-    ));
-    assert!(Arc::ptr_eq(
-        &mirror_b,
-        &mirror(&mut cx, "b").expect("visible mirror kept during reconnecting")
-    ));
-    assert_eq!(fake.cancels.load(Ordering::SeqCst), 0);
+    // Recoverable disconnected states (reconnecting, paused, offline) keep both visible and
+    // hidden attached mirrors intact so switching tabs keeps the last screen and reconnect resumes.
+    for state in ["reconnecting", "paused", "offline"] {
+        fake.emit(
+            "remote/connection",
+            serde_json::json!({"computer":"host","state":state,"error":"route closed"}),
+        );
+        cx.run_until_parked();
+        assert!(
+            Arc::ptr_eq(
+                &mirror_s,
+                &mirror(&mut cx, "s").expect("hidden mirror kept while disconnected")
+            ),
+            "hidden mirror lost in {state}"
+        );
+        assert!(
+            Arc::ptr_eq(
+                &mirror_b,
+                &mirror(&mut cx, "b").expect("visible mirror kept while disconnected")
+            ),
+            "visible mirror lost in {state}"
+        );
+        assert_eq!(fake.cancels.load(Ordering::SeqCst), 0, "{state}");
 
-    fake.emit(
-        "remote/connection",
-        serde_json::json!({"computer":"host","state":"connected","error":""}),
-    );
-    cx.run_until_parked();
-    assert!(Arc::ptr_eq(
-        &mirror_s,
-        &mirror(&mut cx, "s").expect("hidden mirror kept after reconnect")
-    ));
-    assert!(Arc::ptr_eq(
-        &mirror_b,
-        &mirror(&mut cx, "b").expect("visible mirror kept after reconnect")
-    ));
+        // Switching to the hidden tab while disconnected still shows its preserved mirror.
+        select(&mut cx, Item::Tab("remote-tab".into()));
+        assert!(
+            Arc::ptr_eq(
+                &mirror_s,
+                &mirror(&mut cx, "s").expect("revisited hidden tab keeps same mirror disconnected")
+            ),
+            "revisited hidden mirror lost in {state}"
+        );
+        select(&mut cx, Item::Tab("tab-b".into()));
+
+        fake.emit(
+            "remote/connection",
+            serde_json::json!({"computer":"host","state":"connected","error":""}),
+        );
+        cx.run_until_parked();
+        assert!(
+            Arc::ptr_eq(
+                &mirror_s,
+                &mirror(&mut cx, "s").expect("hidden mirror kept after reconnect")
+            ),
+            "hidden mirror lost after recovering from {state}"
+        );
+        assert!(
+            Arc::ptr_eq(
+                &mirror_b,
+                &mirror(&mut cx, "b").expect("visible mirror kept after reconnect")
+            ),
+            "visible mirror lost after recovering from {state}"
+        );
+        assert_eq!(attached(&fake).len(), 2, "{state}");
+        assert_eq!(fake.cancels.load(Ordering::SeqCst), 0, "{state}");
+    }
     select(&mut cx, Item::Tab("remote-tab".into()));
     assert!(Arc::ptr_eq(
         &mirror_s,
@@ -17087,4 +17137,366 @@ fn host_store_syncs_sidebar_and_full_enabled_runtimes_and_resyncs_after_disconne
     assert!(core.usage.shows_in_sidebar(Runtime::ClaudeCode));
     assert!(!core.usage.is_runtime_enabled(Runtime::Copilot, true));
     assert!(core.usage.is_runtime_enabled(Runtime::Trae, false));
+}
+
+#[test]
+fn host_state_banners_disable_input_keep_workspace_and_selected_tab_in_english_and_chinese() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    for (locale, paused_text, offline_text, reconnecting_text) in [
+        (
+            Locale::English,
+            "Remote access was turned off on Studio.",
+            "Studio is offline.",
+            "Reconnecting…",
+        ),
+        (
+            Locale::SimplifiedChinese,
+            "Studio 已关闭远程访问。",
+            "Studio 已离线。",
+            "正在重新连接…",
+        ),
+    ] {
+        with_locale(locale, || {
+            let paused = workspace::status_banner(Connection::Paused, "Studio").unwrap();
+            assert_eq!(paused.0, "cloud-off.svg");
+            assert_eq!(paused.1, theme::muted());
+            assert_eq!(paused.2, theme::border());
+            assert_eq!(paused.3, paused_text);
+            assert!(!paused.3.contains("Anything typed") && !paused.3.contains("丢弃"));
+
+            let offline = workspace::status_banner(Connection::Offline, "Studio").unwrap();
+            assert_eq!(offline.0, "cloud-off.svg");
+            assert_eq!(offline.1, theme::muted());
+            assert_eq!(offline.2, theme::border());
+            assert_eq!(offline.3, offline_text);
+
+            let reconnecting =
+                workspace::status_banner(Connection::Reconnecting, "Studio").unwrap();
+            assert_eq!(reconnecting.0, "refresh-cw.svg");
+            assert_eq!(reconnecting.1, theme::warning());
+            assert_eq!(reconnecting.2, theme::surface_border(theme::warning()));
+            assert_eq!(reconnecting.3, reconnecting_text);
+            assert!(!reconnecting.3.contains("Anything typed") && !reconnecting.3.contains("丢弃"));
+            assert!(workspace::status_banner(Connection::Connected, "Studio").is_none());
+        });
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    fake.set_overview(two_tab_overview());
+    let window = add_window(&mut cx, &store, temp.path(), "host-state-banners");
+    window.update(&mut cx, choose_host).unwrap();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    wait_until(&mut visual, "initial remote workspace connected", |v| {
+        clients.read_with(v, |state, _| state.connection("host")) == Connection::Connected
+            && window
+                .read_with(v, |root, _| {
+                    root.remote_client
+                        .workspace()
+                        .is_some_and(|remote| remote.terminals.contains_key("s"))
+                })
+                .unwrap()
+    });
+
+    // Switch to the second tab so recovery must preserve the selected tab.
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.select_remote_item(RemoteItem::Tab("tab-b".into()), cx);
+        })
+        .unwrap();
+    wait_until(&mut visual, "tab-b selected and attached", |v| {
+        window
+            .read_with(v, |root, _| {
+                root.remote_client.workspace().is_some_and(|remote| {
+                    remote.active == Some(RemoteItem::Tab("tab-b".into()))
+                        && remote.terminals.contains_key("b")
+                })
+            })
+            .unwrap()
+    });
+
+    for (state, expected, expected_border) in [
+        ("paused", Connection::Paused, theme::border()),
+        (
+            "reconnecting",
+            Connection::Reconnecting,
+            theme::surface_border(theme::warning()),
+        ),
+        ("offline", Connection::Offline, theme::border()),
+    ] {
+        fake.emit(
+            "remote/connection",
+            serde_json::json!({"computer": "host", "state": state}),
+        );
+        wait_until(&mut visual, state, |v| {
+            clients.read_with(v, |clients, _| clients.connection("host")) == expected
+                && v.debug_bounds("REMOTE_RECONNECTING_PILL").is_some()
+        });
+        assert!(visual.debug_bounds("REMOTE_CONNECTION_CARD").is_none());
+        assert!(visual.debug_bounds("LAUNCHER_PAGE").is_none());
+        crate::theme_snapshot::assert_border(
+            &mut visual,
+            "REMOTE_RECONNECTING_PILL",
+            expected_border,
+        );
+        window
+            .read_with(&visual, |root, cx| {
+                let remote = root.remote_client.workspace().unwrap();
+                assert_eq!(remote.connection, expected);
+                assert!(remote.active == Some(RemoteItem::Tab("tab-b".into())));
+                assert!(!root.remote_client.connection_marker().unwrap().1);
+                assert!(!root.remote_client.remote_terminal_interactive("b", cx));
+                assert!(remote.terminals.contains_key("b"));
+            })
+            .unwrap();
+
+        // Host comes back: pill clears, input resumes, and tab-b stays selected.
+        fake.emit(
+            "remote/connection",
+            serde_json::json!({"computer": "host", "state": "connected"}),
+        );
+        wait_until(&mut visual, "host recovered with tab-b kept", |v| {
+            clients.read_with(v, |clients, _| clients.connection("host")) == Connection::Connected
+                && v.debug_bounds("REMOTE_RECONNECTING_PILL").is_none()
+        });
+        window
+            .read_with(&visual, |root, _| {
+                let remote = root.remote_client.workspace().unwrap();
+                assert_eq!(remote.connection, Connection::Connected);
+                assert!(remote.active == Some(RemoteItem::Tab("tab-b".into())));
+                assert!(root.remote_client.connection_marker().unwrap().1);
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn never_loaded_unavailable_host_shows_unreachable_card_without_empty_start_surface() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    *fake.fail_overview_error.lock().unwrap() = Some("Remote route closed: offline (4409).".into());
+    // Clear the overview that fixture()'s initial attention follow preloaded so this window
+    // opens a host whose overview has never loaded.
+    clients.update(&mut cx, |clients, cx| {
+        clients.overviews.remove("host");
+        clients.connections.remove("host");
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let window = add_window(&mut cx, &store, temp.path(), "never-loaded-unavailable");
+    window.update(&mut cx, choose_host).unwrap();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.run_until_parked();
+
+    // Before any overview loads, reconnecting / offline / paused must show the unreachable
+    // card instead of "Start something new" or empty sidebar placeholders.
+    for (state, expected) in [
+        ("reconnecting", Connection::Reconnecting),
+        ("offline", Connection::Offline),
+        ("paused", Connection::Paused),
+    ] {
+        fake.emit(
+            "remote/connection",
+            serde_json::json!({"computer": "host", "state": state}),
+        );
+        wait_until(&mut visual, state, |v| {
+            clients.read_with(v, |clients, _| clients.connection("host")) == expected
+                && v.debug_bounds("REMOTE_CONNECTION_CARD").is_some()
+        });
+        assert!(visual.debug_bounds("REMOTE_RECONNECTING_PILL").is_none());
+        assert!(visual.debug_bounds("LAUNCHER_PAGE").is_none());
+        assert!(visual.debug_bounds("SIDEBAR_EMPTY_ROOT_LABEL").is_none());
+        clients.read_with(&visual, |clients, _| {
+            assert!(!clients.overviews.contains_key("host"));
+        });
+    }
+
+    // Clicking Reconnect on a never-loaded paused/offline host keeps the card visible while
+    // retrying instead of flashing Opening over an empty body.
+    let calls_before = fake.overview_calls.load(Ordering::SeqCst);
+    window
+        .update(&mut visual, |root, _, cx| {
+            assert!(root.remote_client.reconnect_current(cx));
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        clients.read_with(&visual, |clients, _| clients.connection("host")),
+        Connection::Paused
+    );
+    assert!(visual.debug_bounds("REMOTE_CONNECTION_CARD").is_some());
+    assert!(visual.debug_bounds("LAUNCHER_PAGE").is_none());
+    wait_until(&mut visual, "retry overview dispatched", |_| {
+        fake.overview_calls.load(Ordering::SeqCst) > calls_before
+    });
+
+    // Once the host comes back and pushes an overview, the card clears and the workspace loads.
+    *fake.fail_overview_error.lock().unwrap() = None;
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer": "host", "state": "connected"}),
+    );
+    fake.emit(
+        "remote/overview",
+        serde_json::json!({"computer": "host", "overview": overview()}),
+    );
+    wait_until(&mut visual, "host loaded after recovery", |v| {
+        clients.read_with(v, |clients, _| {
+            clients.connection("host") == Connection::Connected
+                && clients.overviews.contains_key("host")
+        }) && v.debug_bounds("REMOTE_CONNECTION_CARD").is_none()
+    });
+}
+
+#[test]
+fn offline_directory_reconnect_and_daemon_blip_preserve_confirmed_host_states() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    let window = add_window(&mut cx, &store, temp.path(), "confirmed-host-states");
+    window.update(&mut cx, choose_host).unwrap();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    wait_until(&mut visual, "connected", |v| {
+        clients.read_with(v, |clients, _| clients.connection("host")) == Connection::Connected
+    });
+
+    // 1. Fresh directory listing with online=false settles Reconnecting -> Offline immediately,
+    // and a lagging reconnecting event cannot regress Offline back to Reconnecting.
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer": "host", "state": "reconnecting"}),
+    );
+    wait_until(&mut visual, "reconnecting", |v| {
+        clients.read_with(v, |clients, _| clients.connection("host")) == Connection::Reconnecting
+    });
+    let mut offline_list = computers();
+    offline_list[1].online = false;
+    *fake.computers.lock().unwrap() = offline_list.clone();
+    clients.read_with(&visual, |clients, _| clients.send(Command::Refresh));
+    wait_until(
+        &mut visual,
+        "directory online=false settles to offline",
+        |v| clients.read_with(v, |clients, _| clients.connection("host")) == Connection::Offline,
+    );
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer": "host", "state": "reconnecting"}),
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        clients.read_with(&visual, |clients, _| clients.connection("host")),
+        Connection::Offline
+    );
+
+    // 2. Local daemon transport events and reconnect_current keep Offline intact until host connects.
+    *fake.fail_overview_error.lock().unwrap() = Some("Remote route closed: offline (4409).".into());
+    fake.emit("daemon/disconnected", serde_json::Value::Null);
+    fake.emit("daemon/reconnected", serde_json::Value::Null);
+    visual.run_until_parked();
+    assert_eq!(
+        clients.read_with(&visual, |clients, _| clients.connection("host")),
+        Connection::Offline
+    );
+    assert!(visual.debug_bounds("REMOTE_RECONNECTING_PILL").is_some());
+    let calls_before = fake.overview_calls.load(Ordering::SeqCst);
+    window
+        .update(&mut visual, |root, _, cx| {
+            assert!(root.remote_client.reconnect_current(cx));
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        clients.read_with(&visual, |clients, _| clients.connection("host")),
+        Connection::Offline
+    );
+    assert!(visual.debug_bounds("REMOTE_RECONNECTING_PILL").is_some());
+    wait_until(&mut visual, "retry while offline dispatched", |_| {
+        fake.overview_calls.load(Ordering::SeqCst) > calls_before
+    });
+
+    // 3. Recover to connected, pause host, and confirm directory online=false, reconnect_current,
+    // and local daemon blips all retain Paused (turned-off banner) until host reconnects.
+    *fake.fail_overview_error.lock().unwrap() = None;
+    *fake.computers.lock().unwrap() = computers();
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer": "host", "state": "connected"}),
+    );
+    wait_until(&mut visual, "reconnected", |v| {
+        clients.read_with(v, |clients, _| clients.connection("host")) == Connection::Connected
+    });
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer": "host", "state": "paused"}),
+    );
+    wait_until(&mut visual, "paused", |v| {
+        clients.read_with(v, |clients, _| clients.connection("host")) == Connection::Paused
+            && v.debug_bounds("REMOTE_RECONNECTING_PILL").is_some()
+    });
+    *fake.fail_overview_error.lock().unwrap() = Some("Remote route closed: offline (4409).".into());
+    *fake.computers.lock().unwrap() = offline_list;
+    clients.read_with(&visual, |clients, _| clients.send(Command::Refresh));
+    // Subsequent daemon retries emit "offline", route teardown emits "disconnected", and local
+    // daemon blips/retries happen: this viewer remembers Paused until the host reconnects.
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer": "host", "state": "offline"}),
+    );
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer": "host", "state": "disconnected"}),
+    );
+    fake.emit("daemon/disconnected", serde_json::Value::Null);
+    fake.emit("daemon/reconnected", serde_json::Value::Null);
+    window
+        .update(&mut visual, |root, _, cx| {
+            assert!(root.remote_client.reconnect_current(cx));
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        clients.read_with(&visual, |clients, _| clients.connection("host")),
+        Connection::Paused
+    );
+    assert!(visual.debug_bounds("REMOTE_RECONNECTING_PILL").is_some());
+    assert!(visual.debug_bounds("REMOTE_CONNECTION_CARD").is_none());
+
+    // Closing and reopening the paused host in the SAME viewer keeps Paused even as runnerd
+    // reports "disconnected" on close and "offline" on reopen.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.return_to_this_computer(window, cx);
+        })
+        .unwrap();
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer": "host", "state": "disconnected"}),
+    );
+    visual.run_until_parked();
+    window.update(&mut visual, choose_host).unwrap();
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer": "host", "state": "offline"}),
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        clients.read_with(&visual, |clients, _| clients.connection("host")),
+        Connection::Paused
+    );
+    assert!(visual.debug_bounds("REMOTE_RECONNECTING_PILL").is_some());
+
+    // Host actually comes back online -> replaces Paused with Connected.
+    *fake.fail_overview_error.lock().unwrap() = None;
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer": "host", "state": "connected"}),
+    );
+    wait_until(&mut visual, "paused host recovered", |v| {
+        clients.read_with(v, |clients, _| clients.connection("host")) == Connection::Connected
+            && v.debug_bounds("REMOTE_RECONNECTING_PILL").is_none()
+    });
 }

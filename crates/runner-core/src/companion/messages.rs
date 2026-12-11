@@ -216,6 +216,7 @@ pub enum HostMessage {
     Closed(Closed),
     Clipboard(ClipboardPush),
     Pong(Pong),
+    Closing(Closing),
     #[serde(untagged)]
     Unknown(UnknownPush),
 }
@@ -257,6 +258,7 @@ impl<'de> Deserialize<'de> for HostMessage {
             "closed" => decode!(Closed),
             "clipboard" => decode!(Clipboard),
             "pong" => decode!(Pong),
+            "closing" => decode!(Closing),
             _ => serde_json::from_value(value)
                 .map(Self::Unknown)
                 .map_err(D::Error::custom),
@@ -580,6 +582,16 @@ wire_enum!(ClosedReason, Unknown, {
 pub struct Closed {
     pub session: String,
     pub reason: ClosedReason,
+}
+
+wire_enum!(ClosingReason, Unknown, {
+    Paused => "paused", Unknown => "unknown",
+});
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Closing {
+    pub reason: ClosingReason,
 }
 
 /// A piece of an OSC 52 write by the program in an attached terminal.

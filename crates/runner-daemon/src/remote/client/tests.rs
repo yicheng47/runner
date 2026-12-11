@@ -13,7 +13,10 @@ use std::sync::{
     Mutex as StdMutex,
 };
 use tokio_tungstenite::{
-    tungstenite::{protocol::Role, Message},
+    tungstenite::{
+        protocol::{CloseFrame, Role},
+        Message,
+    },
     WebSocketStream,
 };
 
@@ -21,6 +24,7 @@ enum RelayCommand {
     Open(Box<transport::Socket>),
     Frame(u32, Option<Vec<u8>>),
     Host(HostCommand, oneshot::Sender<()>),
+    PushClosing(c::ClosingReason, oneshot::Sender<()>),
     Drop(oneshot::Sender<()>),
 }
 struct Relay {
@@ -29,6 +33,7 @@ struct Relay {
     listings: AtomicU32,
     directory_error: AtomicBool,
     directory_unavailable: AtomicBool,
+    host_offline: AtomicBool,
     opens: AtomicU32,
     writer: Arc<WriteGate>,
     closes: Arc<StdMutex<Vec<u16>>>,
@@ -131,12 +136,23 @@ impl Service for Relay {
                 None,
             )
             .await;
-            let host = WebSocketStream::from_raw_socket(
+            let mut host = WebSocketStream::from_raw_socket(
                 Box::new(host) as Box<dyn transport::Connection>,
                 Role::Server,
                 None,
             )
             .await;
+            if self.host_offline.load(Ordering::Acquire) {
+                tokio::spawn(async move {
+                    let _ = host
+                        .send(Message::Close(Some(CloseFrame {
+                            code: 4409u16.into(),
+                            reason: "".into(),
+                        })))
+                        .await;
+                });
+                return Ok((client, None));
+            }
             self.tx.send(RelayCommand::Open(Box::new(host))).unwrap();
             Ok((client, None))
         })
@@ -254,6 +270,7 @@ impl Fixture {
             listings: AtomicU32::new(0),
             directory_error: AtomicBool::new(false),
             directory_unavailable: AtomicBool::new(false),
+            host_offline: AtomicBool::new(false),
             opens: AtomicU32::new(0),
             writer: Default::default(),
             closes: closes.clone(),
@@ -285,6 +302,7 @@ impl Fixture {
         channels.features = features.to_vec();
         let path = root.path().to_path_buf();
         let stop = cancel.clone();
+        let relay_for_task = relay.clone();
         tokio::spawn(async move {
             let mut sockets = HashMap::new();
             let mut next = 1u32;
@@ -321,6 +339,7 @@ impl Fixture {
                             RelayCommand::Frame(id, None) => { channels.closed(id); sockets.remove(&id); }
                             RelayCommand::Host(command, reply) => {
                                 let revoke = if let HostCommand::RevokeDevice(f) = &command { Some(f.clone()) } else { None };
+                                let paused_cmd = matches!(command, HostCommand::Pause(true));
                                 let (effects, _) = machine.step(Input::Command(command), chrono::Utc::now(), &mut || 0).unwrap();
                                 if machine.shutting_down
                                     || matches!(
@@ -332,6 +351,29 @@ impl Fixture {
                                 {
                                     linger.drop_all();
                                 }
+                                if paused_cmd && matches!(machine.status.state, RemoteState::Paused) {
+                                    relay_for_task.host_offline.store(true, Ordering::Release);
+                                    let mut closing = channels.begin_closing(c::ClosingReason::Paused);
+                                    while !closing.is_empty() {
+                                        let event = channels.next().await;
+                                        if let super::super::channels::Event::Finished {
+                                            channel,
+                                            ..
+                                        } = &event
+                                        {
+                                            closing.remove(channel);
+                                        }
+                                        if let Some(frame) = channels.handle(event, &mut machine, &path, &Clock::default(), &events) {
+                                            deliver(frame, &mut sockets).await;
+                                        }
+                                    }
+                                }
+                                if effects.iter().any(|e| matches!(e, super::super::machine::Effect::Connect)) {
+                                    machine.status.state = RemoteState::Connected {
+                                        since: chrono::Utc::now(),
+                                    };
+                                    relay_for_task.host_offline.store(false, Ordering::Release);
+                                }
                                 if let Some(f) = &revoke {
                                     linger.revoke_device(f);
                                 }
@@ -340,6 +382,23 @@ impl Fixture {
                                     sockets.clear(); for id in 1..next { channels.closed(id); } Vec::new()
                                 } else if let Some(f) = revoke { channels.revoke(&f) } else { Vec::new() };
                                 for frame in frames { deliver(frame, &mut sockets).await; }
+                                let _ = reply.send(());
+                            }
+                            RelayCommand::PushClosing(reason, reply) => {
+                                let mut closing = channels.begin_closing(reason);
+                                while !closing.is_empty() {
+                                    let event = channels.next().await;
+                                    if let super::super::channels::Event::Finished {
+                                        channel,
+                                        ..
+                                    } = &event
+                                    {
+                                        closing.remove(channel);
+                                    }
+                                    if let Some(frame) = channels.handle(event, &mut machine, &path, &Clock::default(), &events) {
+                                        deliver(frame, &mut sockets).await;
+                                    }
+                                }
                                 let _ = reply.send(());
                             }
                             RelayCommand::Drop(reply) => { for socket in sockets.values_mut() { let _ = socket.send(Message::Close(None)).await; }
@@ -384,6 +443,17 @@ impl Fixture {
         let (tx, rx) = oneshot::channel();
         self.relay.tx.send(RelayCommand::Drop(tx)).unwrap();
         rx.await.unwrap();
+    }
+    async fn push_closing(&self, reason: c::ClosingReason) {
+        let (tx, rx) = oneshot::channel();
+        self.relay
+            .tx
+            .send(RelayCommand::PushClosing(reason, tx))
+            .unwrap();
+        rx.await.unwrap();
+    }
+    fn set_host_offline(&self, offline: bool) {
+        self.relay.host_offline.store(offline, Ordering::Release);
     }
 }
 async fn deliver(
