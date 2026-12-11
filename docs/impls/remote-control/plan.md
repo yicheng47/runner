@@ -4,56 +4,19 @@ The detail behind the [program record](README.md), gathered from the issues and 
 
 ## Step 1: smooth reconnects
 
-[#1263](https://github.com/yicheng47/runner/issues/1263), designed in its [spec](../../features/1263-remote-route-hardening.md). The host keeps the last 256 KiB sent on each attached terminal and keeps a dropped channel's terminals for 60 seconds; a reconnecting client resumes from the last sequence number it applied, with no repaint and no lost scroll position. Two points from the multi-route plan:
+[#1263](https://github.com/yicheng47/runner/issues/1263), designed in its [spec](../../features/1263-remote-route-hardening.md) — **desktop shipped on `main`** (2026-12-10). The host keeps the last 256 KiB sent on each attached terminal and keeps a dropped channel's terminals for 60 seconds; a reconnecting client resumes from the last sequence number it applied, with no repaint and no lost scroll position. Two points from the multi-route plan:
 
-- A lingering terminal is matched by the device's key and the session, not by the route, so resume works across a switch between the relay and Tailscale. A switch therefore opens the new route, drops the old channel, and only then attaches with resume; attaching while the old channel is still open gets a fresh snapshot.
-- The iPhone app adopts resume too ([runner-ios#66](https://github.com/yicheng47/runner-ios/issues/66)); it reconnects more often than the desktop.
+- A lingering terminal is matched by the device's key and the session, not by the route, so resume works across switches between LAN, Tailscale, and the relay. A switch therefore opens the new route, drops the old channel, and only then attaches with resume; attaching while the old channel is still open gets a fresh snapshot.
+- The iPhone app adopts resume in [runner-ios#66](https://github.com/yicheng47/runner-ios/issues/66); it reconnects more often than the desktop.
 
-## Step 2: direct over Tailscale
+## Step 2: direct over Local network (LAN) and Tailscale
 
-[#954](https://github.com/yicheng47/runner/issues/954), with [#1593](https://github.com/yicheng47/runner/issues/1593) and the iPhone's [runner-ios#111](https://github.com/yicheng47/runner-ios/issues/111). The design and spec come first.
+Superseded in full detail by the signed-off feature spec [docs/features/954-tailscale-remote-access.md](../../features/954-tailscale-remote-access.md) and designs (`YeelinksCo/yeelinks_design` `runner/desktop/specs/954-tailscale-remote-access.pen` and `runner/ios/specs/111-tailscale-remote-access.pen`). Covers [#1640](https://github.com/yicheng47/runner/issues/1640) (LAN), [#954](https://github.com/yicheng47/runner/issues/954) (Tailscale), [#1041](https://github.com/yicheng47/runner/issues/1041) (paused/offline/reconnecting states), and iPhone [runner-ios#111](https://github.com/yicheng47/runner-ios/issues/111). ([#1593](https://github.com/yicheng47/runner/issues/1593) closed via `#1594` in `0.21.2`.)
 
-### Identity and routes
+Implementation splits into two sequential pull requests on one shared architecture so both ship cleanly in `0.22.0`:
 
-- Client keys are already stored per host fingerprint (`remote/store.rs`, `ClientKeys`). What still uses the relay's numeric `host_id` moves to the fingerprint: the `computer` parameter of every `remote_*` client-protocol request (`runner-core/src/protocol/api.rs`), the `remote_sidebars` app setting (`runner-app/src/app_settings.rs`), restored remote windows (`Subject::RemoteChat`) and the route lookup in `Client::route`. The persisted keys migrate.
-- Today the list of computers comes from the hosted service. Client `runnerd` keeps its own list, keyed by fingerprint with each computer's name and learned routes, so a client with no relay account still lists, opens and forgets computers; the service's list merges into it by fingerprint.
-- Pairing on any route trusts the device on every route. Falling back to the relay needs the client signed in to the host's account; a computer reached only over Tailscale has no fallback.
-
-### The listener
-
-- One opt-in WebSocket listener in host `runnerd`, off by default, bound to the computer's Tailscale address (`100.x`). It rebinds when interfaces change, which is why [#1593](https://github.com/yicheng47/runner/issues/1593)'s spurious macOS network refreshes are part of this step.
-- It carries the existing Noise channel (`XXpsk3` with CPace to pair, `IK` to connect) and companion protocol v1 unchanged.
-- A client can enter a MagicDNS name (`*.ts.net`) or an address by hand, in case the learned address is missing or wrong.
-
-### Listener security
-
-The relay lets only a computer on the host's own account try a PIN. A listener lets any device that reaches it try, and five wrong PINs lock PIN entry until someone unlocks it in Settings (`remote/trust.rs`). Tailscale limits that to the person's own devices, but these rules hold for any direct listener:
-
-- **Pairing only while it is open.** The host opens pairing from **Pair a device** for about five minutes. Outside that window a pairing attempt is refused before CPace and counts no PIN failure. Paired devices connect at any time.
-- **No browsers.** An upgrade carrying an `Origin` header is refused. Runner clients never send one and browsers always do, so a web page cannot spend PIN attempts.
-- **Limits per address** on open connections and handshakes, and a bounded pairing timeout.
-- **Nothing before Noise.** The listener answers only the WebSocket upgrade on one path and closes anything else without a reply.
-
-### Choosing a route
-
-- Prefer Tailscale, fall back fast to the relay, and return to Tailscale when it answers again. Tailscale addresses are learned from the host's authenticated `welcome` or overview while connected through the relay.
-- A failed direct attempt only marks that route unreachable. An `unknownDevice` reply or a wrong host key on it never shows the not-recognized or Pair again state, because a learned address can reach a different machine, for example on another tailnet.
-- A switch follows the order in step 1.
-- Phones recover from Tailscale tunnels that drop silently while the app is in the background.
-
-### Settings and states
-
-- **Settings → Remote access** puts the computer first: **This computer** (fingerprint, PIN, pairing, paired devices) and **Other computers** work with no relay account, beside separate Tailscale and relay cards.
-- From [#1041](https://github.com/yicheng47/runner/issues/1041): "Remote access was turned off on {computer}." when that is reliably known, "{computer} is offline" as the neutral fallback, and **Reconnecting…** while recovering. A deliberately unavailable host never leads with "Anything typed until then is dropped", and input stays disabled while disconnected. A loaded workspace is kept; with nothing loaded, an unavailable state replaces the empty workspace. Recovery keeps the selected tab.
-
-### iPhone
-
-Check App Transport Security for plain `ws://` to `*.ts.net` names and Tailscale addresses, then build the multi-route client, QR pairing and resume in `yicheng47/runner-ios`.
-
-### Checks
-
-- **Automated:** the listener is reachable only on its bound address and refuses an upgrade with an `Origin` header; pairing outside the window is refused without changing the PIN failure count, and a one-time code works once; a direct attempt that reaches the wrong host or gets `unknownDevice` falls back without the not-recognized state; persisted `host_id` keys migrate.
-- **Live,** on the same-Mac two-host fixture extended with a Tailscale route (the spec defines how): a client with no relay account pairs, opens a terminal, types and resizes; with both routes up the computer appears once, and cutting and restoring the Tailscale route switches with no repaint or lost scroll position; an unpaired or revoked device cannot connect; the paused, offline and reconnecting states in English and Simplified Chinese; sessions survive every rejection, disconnect and switch.
+- **Step 2a — Direct core + Local network (LAN / same Wi-Fi) (PR 1):** Moves client keying to `host_fingerprint` with migration, adds the local computer directory (`remote-computers.json`), builds the shared `/runner/v1/channel` direct WebSocket listener with pre-Noise security gates (`Origin` rejection, path lock, per-IP caps, 5-minute pairing window) bound to primary LAN IPv4 addresses, replaces static 6-digit PINs with unified zero-PIN QR / `runner://pair?v=1&...` and `runner remote pair` pairing across all routes, ships the 3-route-ready Toggle-and-Order failover engine + `#1041` states + `Nav A`/Option A Settings UI + route telemetry. Solves iOS's single-VPN conflict with mainland China proxy apps (Surge/Shadowrocket) and allows full live QA with zero VPN or account.
+- **Step 2b — Tailscale route (PR 2):** Plugs OS Tailscale `100.x` / `fd7a:...` interface binding, bounded `tailscale status --json` MagicDNS discovery + 4 listener states (`Off`, `Not installed`, `Disconnected`, `Port conflict`), `&ts=` in `runner://pair` / `Welcome.tailscale`, and the expanded desktop/iOS Tailscale UI into Step 2a's listener and 3-route priority chain (`1 Local network → 2 Tailscale → 3 Runner relay`).
 
 ## Step 3: instant typing
 
@@ -92,7 +55,6 @@ Check App Transport Security for plain `ws://` to `*.ts.net` names and Tailscale
 
 ## Later
 
-- **Same Wi-Fi** ([#1640](https://github.com/yicheng47/runner/issues/1640)): an "Also allow same Wi-Fi" option on step 2's listener that also binds the LAN address. The listener security matters most here, since anyone on the Wi-Fi can reach it; the iPhone asks for Local Network permission; and a learned LAN address can reach a different machine on another network.
 - **Lean data path** ([#1641](https://github.com/yicheng47/runner/issues/1641)): `quietInput` removes one reply per keystroke, and `rawTerminal` sends terminal bytes raw instead of base64 inside JSON, about a quarter fewer bytes for snapshots and floods. Their design is in the 1263 spec at [a fixed revision](https://github.com/yicheng47/runner/blob/90a5d4227a090487eac9df5378e6a18b25beb14a/docs/features/1263-remote-route-hardening.md#phase-4-lean-data-path).
 - **Measure slow keystrokes** ([#1638](https://github.com/yicheng47/runner/issues/1638)): below.
 
