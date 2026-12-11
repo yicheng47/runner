@@ -39,6 +39,7 @@ fn core_at(app_data_dir: PathBuf, db: Arc<runner_daemon::db::DbPool>) -> AppCore
         app_data_dir,
         runtime_shell_env,
         runtime_discovery,
+        wsl: Arc::new(runner_daemon::wsl::WslService::new()),
         usage: Arc::new(runner_daemon::usage::UsageService::default()),
         telemetry: Arc::new(runner_daemon::telemetry::TelemetryService::without_network()),
         claude_accounts: Arc::new(

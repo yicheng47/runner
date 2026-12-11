@@ -839,6 +839,7 @@ fn sidebar_and_mission_fills_follow_carbon_and_runner_light() {
         role_handle: String::new(),
         lead: false,
         agent_session_key: None,
+        execution_target: Default::default(),
     };
     {
         let conn = core.db.get().unwrap();
@@ -1411,6 +1412,7 @@ fn cached_mission_header_tabs_and_feed_span_the_content_column() {
                     agent_effort: None,
                     live_title: None,
                     agent_session_key: None,
+                    execution_target: Default::default(),
                 })
                 .collect();
             workspace.roster = vec![runner_core::protocol::model::SlotWithRole {
@@ -1560,6 +1562,7 @@ fn mission_rail_scrolls_long_roster_and_goal_above_corner_padding() {
                     agent_effort: None,
                     live_title: None,
                     agent_session_key: None,
+                    execution_target: Default::default(),
                 })
                 .collect();
             workspace
@@ -1652,6 +1655,7 @@ fn a_rail_widened_by_an_open_file_lays_the_roster_two_per_row() {
                     agent_effort: None,
                     live_title: None,
                     agent_session_key: None,
+                    execution_target: Default::default(),
                 })
                 .collect();
             workspace
@@ -2264,6 +2268,7 @@ fn mission_rail_long_values_truncate_without_overlapping_fixed_controls() {
                     agent_effort: (id != "short").then(|| "xhigh".into()),
                     live_title: None,
                     agent_session_key: (id != "short").then(|| session_key.into()),
+                    execution_target: Default::default(),
                 })
                 .collect();
                 workspace.sync_mission_copy_entities(cx);
@@ -5157,6 +5162,7 @@ fn osc52_visibility_follows_the_mission_terminals_a_window_draws() {
                 agent_effort: None,
                 live_title: None,
                 agent_session_key: None,
+                execution_target: Default::default(),
             }];
             workspace.active_tab = MissionTab::Session("member".into());
             workspace.layout.drawer.add("shell".into());
@@ -8618,6 +8624,7 @@ fn mission_card_runtime_line_formats_values_and_omits_unknown_and_shell() {
                 id: "s".into(),
                 status: SessionStatus::Running,
                 cwd: None,
+                execution_target: Default::default(),
             },
             handle: "coder".into(),
             runtime: runtime.into(),
@@ -8750,6 +8757,7 @@ fn mission_rail_cards_show_runtime_line_omit_shell_and_fit_two_up() {
                 agent_effort: effort.map(str::to_owned),
                 live_title: None,
                 agent_session_key: key.map(str::to_owned),
+                execution_target: Default::default(),
             })
             .collect();
             workspace.sync_mission_copy_entities(cx);

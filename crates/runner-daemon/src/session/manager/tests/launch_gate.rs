@@ -125,6 +125,7 @@ fn custom_claude_settings_do_not_prepare_a_status_watcher() {
             shell_path: None,
             initial_size: Some((80, 24)),
             initial_cell_size: None,
+            ..Default::default()
         };
         mgr_with_fake(None, fake_runtime()).apply_runtime_args(
             &mut spec,
@@ -164,6 +165,7 @@ fn spawn_argv_injects_runtime_settings_for_fresh_and_resume() {
             shell_path: None,
             initial_size: Some((80, 24)),
             initial_cell_size: None,
+            ..Default::default()
         };
         mgr_with_fake(None, fake_runtime()).apply_runtime_args(
             &mut spec,

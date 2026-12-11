@@ -702,15 +702,68 @@ fn is_missing_last_modified_time_column(error: &rusqlite::Error) -> bool {
     }
 }
 
+const MAX_WSL_SQLITE_SNAPSHOT_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Copies a WSL2-hosted SQLite database (plus optional `-wal` sidecar, omitting
+/// `-shm`) into a local temporary directory so Windows `rusqlite` never holds
+/// Win32 byte-range locks or maps `-shm` across 9P against a live Linux WAL
+/// writer (#988).
+fn snapshot_wsl_sqlite(path: &Path) -> std::io::Result<(tempfile::TempDir, PathBuf)> {
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > MAX_WSL_SQLITE_SNAPSHOT_BYTES {
+        return Err(std::io::Error::other(format!(
+            "WSL SQLite summary DB exceeds {} MB snapshot ceiling",
+            MAX_WSL_SQLITE_SNAPSHOT_BYTES / (1024 * 1024)
+        )));
+    }
+    let dir = tempfile::tempdir()?;
+    let file_name = path
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("conversation_summaries.db"));
+    let local_db = dir.path().join(file_name);
+    std::fs::copy(path, &local_db)?;
+    let mut wal_src = path.as_os_str().to_os_string();
+    wal_src.push("-wal");
+    let wal_src = PathBuf::from(wal_src);
+    if let Ok(wal_meta) = std::fs::metadata(&wal_src) {
+        if wal_meta.is_file() && wal_meta.len() <= MAX_WSL_SQLITE_SNAPSHOT_BYTES {
+            let mut wal_dst = local_db.as_os_str().to_os_string();
+            wal_dst.push("-wal");
+            let _ = std::fs::copy(&wal_src, PathBuf::from(wal_dst));
+        }
+    }
+    Ok((dir, local_db))
+}
+
 fn read_summary_title(path: &Path, conversation_id: &str) -> rusqlite::Result<Option<SummaryRow>> {
     use rusqlite::{Connection, OpenFlags, OptionalExtension};
     if matches!(path.try_exists(), Ok(false)) {
         return Ok(None);
     }
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    let is_wsl_unc = runner_core::wsl_paths::parse_wsl_unc(&path.to_string_lossy()).is_some();
+    let _snapshot_guard;
+    let (open_path, flags) = if is_wsl_unc {
+        match snapshot_wsl_sqlite(path) {
+            Ok((dir, local_db)) => {
+                _snapshot_guard = Some(dir);
+                // Open read-write on the private local copy so SQLite can
+                // recover any copied `-wal` into a local `-shm`, while
+                // `query_only` keeps all statements strictly read-only.
+                (
+                    local_db,
+                    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+            }
+            Err(_) => return Ok(None),
+        }
+    } else {
+        _snapshot_guard = None;
+        (
+            path.to_path_buf(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+    };
+    let conn = Connection::open_with_flags(&open_path, flags)?;
     let _ = conn.busy_timeout(Duration::from_millis(50));
     let _ = conn.pragma_update(None, "query_only", true);
     match conn

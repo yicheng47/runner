@@ -171,6 +171,18 @@ pub(crate) fn is_broad_trust_root(cwd: &Path, home: Option<&Path>) -> bool {
 }
 
 pub(crate) fn resolve_project_trust_root(cwd: &Path) -> crate::error::Result<PathBuf> {
+    resolve_project_trust_root_with_wsl(cwd, None)
+}
+
+/// Resolves the host-accessible repository / linked-worktree main root for
+/// folder-trust seeding. When `wsl` is `Some((distro, automount_root))`,
+/// leading-`/` Linux `gitdir:` and backlink paths inside `.git` files are
+/// mapped through `linux_to_host_path` rather than treated as relative Windows
+/// paths (#988).
+pub(crate) fn resolve_project_trust_root_with_wsl(
+    cwd: &Path,
+    wsl: Option<(&str, &str)>,
+) -> crate::error::Result<PathBuf> {
     let cwd = std::fs::canonicalize(cwd)
         .map_err(|e| crate::error::Error::msg(format!("realpath {}: {e}", cwd.display())))?;
     for ancestor in cwd.ancestors() {
@@ -179,27 +191,45 @@ pub(crate) fn resolve_project_trust_root(cwd: &Path) -> crate::error::Result<Pat
             return Ok(ancestor.to_path_buf());
         }
         if git_marker.is_file() {
-            return Ok(
-                resolve_worktree_main_root(ancestor).unwrap_or_else(|| ancestor.to_path_buf())
-            );
+            return Ok(resolve_worktree_main_root_with_wsl(ancestor, wsl)
+                .unwrap_or_else(|| ancestor.to_path_buf()));
         }
     }
     Ok(cwd)
 }
 
-fn resolve_worktree_main_root(cwd: &Path) -> Option<PathBuf> {
+/// Resolves a `gitdir:` or backlink entry against `base_dir`, translating
+/// leading-`/` Linux absolute paths when inspecting a WSL2 checkout from Windows.
+pub(crate) fn resolve_gitdir_entry(
+    base_dir: &Path,
+    raw_entry: &str,
+    wsl: Option<(&str, &str)>,
+) -> PathBuf {
+    if let Some((distro, automount_root)) = wsl {
+        if raw_entry.starts_with('/') {
+            return PathBuf::from(runner_core::wsl_paths::linux_to_host_path(
+                distro,
+                raw_entry,
+                automount_root,
+            ));
+        }
+    }
+    let entry = Path::new(raw_entry);
+    if entry.is_absolute() {
+        entry.to_path_buf()
+    } else {
+        base_dir.join(entry)
+    }
+}
+
+fn resolve_worktree_main_root_with_wsl(cwd: &Path, wsl: Option<(&str, &str)>) -> Option<PathBuf> {
     let git_file = cwd.join(".git");
     let git_dir_reference = std::fs::read_to_string(&git_file).ok()?;
     let git_dir_path = git_dir_reference.trim().strip_prefix("gitdir:")?.trim();
     if git_dir_path.is_empty() {
         return None;
     }
-    let git_dir_path = Path::new(git_dir_path);
-    let git_dir = if git_dir_path.is_absolute() {
-        git_dir_path.to_path_buf()
-    } else {
-        cwd.join(git_dir_path)
-    };
+    let git_dir = resolve_gitdir_entry(cwd, git_dir_path, wsl);
     let worktrees_dir = git_dir.parent()?;
     if worktrees_dir.file_name()? != "worktrees" {
         return None;
@@ -210,12 +240,7 @@ fn resolve_worktree_main_root(cwd: &Path) -> Option<PathBuf> {
     if backlink_path.is_empty() {
         return None;
     }
-    let backlink_path = Path::new(backlink_path);
-    let backlink = if backlink_path.is_absolute() {
-        backlink_path.to_path_buf()
-    } else {
-        git_dir.join(backlink_path)
-    };
+    let backlink = resolve_gitdir_entry(&git_dir, backlink_path, wsl);
     let canonical_backlink = std::fs::canonicalize(backlink).ok()?;
     let canonical_git_file = std::fs::canonicalize(&git_file).ok()?;
     if canonical_backlink != canonical_git_file {
@@ -224,6 +249,14 @@ fn resolve_worktree_main_root(cwd: &Path) -> Option<PathBuf> {
 
     let main_root = worktrees_dir.parent()?.parent()?;
     std::fs::canonicalize(main_root).ok()
+}
+
+pub(crate) fn is_broad_wsl_trust_root(linux_root: &str, linux_home: Option<&str>) -> bool {
+    let trimmed = linux_root.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return true;
+    }
+    linux_home.is_some_and(|home| trimmed == home.trim_end_matches('/'))
 }
 
 pub(crate) fn resolve_config_write_path(config_path: &Path) -> crate::error::Result<PathBuf> {
@@ -311,6 +344,25 @@ pub(super) fn hook_env(
 /// The reporter bounds its own delivery to `hook::DEADLINE`, so this only
 /// covers starting it: on Windows a shell plus `runner.exe` can pass 2 s.
 pub(super) const HOOK_TIMEOUT_SECS: u64 = 10;
+
+pub(super) fn hook_report_command_for_target(
+    app_data_dir: &Path,
+    runtime: Runtime,
+    event: &str,
+    target: Option<&RuntimeTargetContext>,
+) -> String {
+    if let Some(exe) = target
+        .filter(|t| t.is_wsl())
+        .and_then(|t| t.target_runner_exe.as_deref())
+    {
+        return format!(
+            "{} hook report --runtime {} --event {event} 2>/dev/null || :",
+            crate::session::launch::shell_quote(exe),
+            runtime.key()
+        );
+    }
+    hook_report_command(app_data_dir, runtime, event, false)
+}
 
 pub(super) fn hook_report_command(
     app_data_dir: &Path,

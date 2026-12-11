@@ -114,10 +114,26 @@ pub(crate) fn antigravity_title_command(exe: &Path, windows: bool) -> String {
 }
 
 pub(crate) fn antigravity_settings_args(role_args: &[String], app_data_dir: &Path) -> Vec<String> {
+    antigravity_settings_args_for_target(role_args, app_data_dir, None)
+}
+
+pub(crate) fn antigravity_settings_args_for_target(
+    role_args: &[String],
+    app_data_dir: &Path,
+    target: Option<&RuntimeTargetContext>,
+) -> Vec<String> {
     if !inject_antigravity_settings(role_args) {
         return Vec::new();
     }
-    let command = antigravity_title_command(&hook_executable(app_data_dir), cfg!(windows));
+    let command = if let Some(exe) = target
+        .filter(|t| t.is_wsl())
+        .and_then(|t| t.target_runner_exe.as_deref())
+    {
+        antigravity_title_command(Path::new(exe), false)
+    } else {
+        let target_windows = target.map_or(cfg!(windows), |t| t.target_os.is_windows());
+        antigravity_title_command(&hook_executable(app_data_dir), target_windows)
+    };
     let settings = serde_json::json!({
         "title": {
             "type": "command",
@@ -128,12 +144,27 @@ pub(crate) fn antigravity_settings_args(role_args: &[String], app_data_dir: &Pat
     vec!["--settings".into(), settings.to_string()]
 }
 
+#[cfg(test)]
 pub(crate) fn antigravity_summaries_db_path(
     role_args: &[String],
     role_env: &std::collections::HashMap<String, String>,
 ) -> Option<PathBuf> {
+    antigravity_summaries_db_path_for_target(role_args, role_env, None)
+}
+
+pub(crate) fn antigravity_summaries_db_path_for_target(
+    role_args: &[String],
+    role_env: &std::collections::HashMap<String, String>,
+    target: Option<&RuntimeTargetContext>,
+) -> Option<PathBuf> {
     if !inject_antigravity_settings(role_args) {
         return None;
+    }
+    if let Some(wsl) = target.filter(|t| t.is_wsl()) {
+        return wsl
+            .host_home
+            .as_ref()
+            .map(|home| home.join(".gemini/antigravity-cli/conversation_summaries.db"));
     }
     let env_home = role_env
         .get(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
@@ -145,7 +176,21 @@ pub(crate) fn antigravity_summaries_db_path(
     let home = env_home.or_else(runner_core::app_paths::home_dir);
     home.map(|home| home.join(".gemini/antigravity-cli/conversation_summaries.db"))
 }
+#[cfg(test)]
 pub fn antigravity_conversation_exists(key: &str) -> bool {
+    antigravity_conversation_exists_for_target(key, None)
+}
+
+pub(crate) fn antigravity_conversation_exists_for_target(
+    key: &str,
+    target: Option<&RuntimeTargetContext>,
+) -> bool {
+    if let Some(wsl) = target.filter(|t| t.is_wsl()) {
+        return wsl
+            .host_home
+            .as_deref()
+            .is_none_or(|home| antigravity_conversation_exists_at(home, key));
+    }
     #[cfg(test)]
     {
         CONVERSATION_HOME.with_borrow(|home| {
@@ -183,7 +228,8 @@ impl RuntimeAdapter for Antigravity {
         &self,
         ctx: crate::runtimes::PrepareCaptureContext<'_>,
     ) -> crate::runtimes::PreparedRuntimeCapture {
-        let summaries_db_path = antigravity_summaries_db_path(ctx.role_args, ctx.role_env);
+        let summaries_db_path =
+            antigravity_summaries_db_path_for_target(ctx.role_args, ctx.role_env, ctx.target);
         crate::runtimes::PreparedRuntimeCapture {
             antigravity: Some(agy_capture::PreparedCapture::prepare(
                 #[cfg(test)]
@@ -237,7 +283,11 @@ impl RuntimeAdapter for Antigravity {
         if let Some(capture) = prepared.antigravity {
             capture.spawn(request);
         } else {
-            let summaries_db_path = antigravity_summaries_db_path(&ctx.role_args, &ctx.role_env);
+            let summaries_db_path = antigravity_summaries_db_path_for_target(
+                &ctx.role_args,
+                &ctx.role_env,
+                ctx.target.as_ref(),
+            );
             agy_capture::spawn_capture(agy_capture::CaptureRequest {
                 summaries_db_path,
                 ..request
@@ -245,7 +295,11 @@ impl RuntimeAdapter for Antigravity {
         }
     }
     fn start_capture(&self, ctx: CaptureContext) {
-        let summaries_db_path = antigravity_summaries_db_path(&ctx.role_args, &ctx.role_env);
+        let summaries_db_path = antigravity_summaries_db_path_for_target(
+            &ctx.role_args,
+            &ctx.role_env,
+            ctx.target.as_ref(),
+        );
         agy_capture::spawn_capture(agy_capture::CaptureRequest {
             log_path: agy_capture::log_path(&ctx.app_data_dir, &ctx.session_id),
             summaries_db_path,
@@ -305,6 +359,23 @@ impl RuntimeAdapter for Antigravity {
         }
         Ok(())
     }
+    fn seed_trust_for_target(
+        &self,
+        session_id: &str,
+        cwd: Option<&Path>,
+        copilot_home: Option<&str>,
+        claude_config_dir: Option<&str>,
+        env: &std::collections::BTreeMap<String, String>,
+        target: Option<&RuntimeTargetContext>,
+    ) -> crate::error::Result<()> {
+        if let Some(wsl) = target.filter(|t| t.is_wsl()) {
+            if let Some(cwd) = trust_cwd(session_id, Runtime::Antigravity, cwd) {
+                agy_trust::seed_project_trust_for_wsl(cwd, wsl)?;
+            }
+            return Ok(());
+        }
+        self.seed_trust(session_id, cwd, copilot_home, claude_config_dir, env)
+    }
 
     fn catalog(&self) -> Option<RuntimeCatalog> {
         runner_core::protocol::runtime_metadata::antigravity::catalog()
@@ -358,8 +429,8 @@ impl RuntimeAdapter for Antigravity {
     }
     // agy sorts active workspaces lexicographically to choose run_command's cwd;
     // missions already use --dangerously-skip-permissions and reach the bus via `runner`.
-    fn conversation_exists(&self, key: &str, _ctx: &ProbeContext<'_>) -> Option<bool> {
-        Some(antigravity_conversation_exists(key))
+    fn conversation_exists(&self, key: &str, ctx: &ProbeContext<'_>) -> Option<bool> {
+        Some(antigravity_conversation_exists_for_target(key, ctx.target))
     }
     fn launch_env(&self) -> &'static [(&'static str, &'static str)] {
         antigravity_launch_env(cfg!(windows))
@@ -367,13 +438,18 @@ impl RuntimeAdapter for Antigravity {
     fn launch_args(&self, ctx: &LaunchContext<'_>) -> Vec<String> {
         let mut out = Vec::new();
         out.extend(self.model_effort_args(ctx.model, ctx.effort));
-        out.extend([
-            "--log-file".into(),
-            crate::runtimes::antigravity::agy_capture::log_path(ctx.app_data_dir, ctx.session_id)
-                .to_string_lossy()
-                .into_owned(),
-        ]);
-        out.extend(antigravity_settings_args(ctx.role_args, ctx.app_data_dir));
+        let host_log =
+            crate::runtimes::antigravity::agy_capture::log_path(ctx.app_data_dir, ctx.session_id);
+        let log_arg = ctx
+            .wsl_target()
+            .and_then(|wsl| wsl.translate_host_path_to_target(&host_log))
+            .unwrap_or_else(|| host_log.to_string_lossy().into_owned());
+        out.extend(["--log-file".into(), log_arg]);
+        out.extend(antigravity_settings_args_for_target(
+            ctx.role_args,
+            ctx.app_data_dir,
+            ctx.target,
+        ));
         out.extend(self.first_turn_argv(if ctx.resuming { None } else { ctx.first_turn }));
         out
     }

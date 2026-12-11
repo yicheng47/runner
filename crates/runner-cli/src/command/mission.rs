@@ -126,6 +126,7 @@ pub(super) async fn run_mission(
             speed,
             task,
             task_file,
+            target,
         } => {
             if matches!(context, BusContext::Mission(_)) {
                 return Err(CliError::usage(
@@ -135,14 +136,18 @@ pub(super) async fn run_mission(
             let mission_id = resolve_mission(client, mission).await?;
             let role = resolve_role(client, role).await?;
             let task = read_text(task.as_deref(), task_file.as_deref(), "task")?;
-            call(
-                client,
-                "mission_add_role",
-                json!({"mission_id": mission_id, "role_id": role.id,
-                "handle": handle, "runtime": runtime, "model": model, "effort": effort,
-                "speed": speed.map(SpeedArg::value), "task": task}),
-            )
-            .await
+            let mut body = json!({
+                "mission_id": mission_id,
+                "role_id": role.id,
+                "handle": handle,
+                "runtime": runtime,
+                "model": model,
+                "effort": effort,
+                "speed": speed.map(SpeedArg::value),
+                "task": task,
+            });
+            insert_target(&mut body, *target)?;
+            call(client, "mission_add_role", body).await
         }
         MissionCommand::RemoveRole { mission, handle } => {
             if matches!(context, BusContext::Mission(_)) {

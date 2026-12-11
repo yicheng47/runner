@@ -64,7 +64,14 @@ enum Body {
     Loading,
     Remote,
     Choose,
-    Missing { path: PathBuf },
+    Missing {
+        path: PathBuf,
+    },
+    WslStopped {
+        path: PathBuf,
+        distro: String,
+        waking: bool,
+    },
     Root(Box<RootState>),
     Failed(SharedString),
 }
@@ -457,7 +464,11 @@ impl FilesView {
             Body::Root(state) if state.root.git.is_some() => {
                 state.tree.status().map(|status| status.changed > 0)
             }
-            Body::Root(_) | Body::Choose | Body::Missing { .. } | Body::Remote => Some(false),
+            Body::Root(_)
+            | Body::Choose
+            | Body::Missing { .. }
+            | Body::WslStopped { .. }
+            | Body::Remote => Some(false),
             Body::Loading | Body::Failed(_) => None,
         }
     }
@@ -588,6 +599,7 @@ impl FilesView {
             Body::Remote => "remote",
             Body::Choose => "choose",
             Body::Missing { .. } => "missing",
+            Body::WslStopped { .. } => "wsl_stopped",
             Body::Root(_) => "root",
             Body::Failed(_) => "failed",
         }
@@ -743,6 +755,16 @@ impl Render for FilesView {
             Body::Missing { path } => {
                 let path = path.clone();
                 self.render_missing(&path, cx)
+            }
+            Body::WslStopped {
+                path,
+                distro,
+                waking,
+            } => {
+                let path = path.clone();
+                let distro = distro.clone();
+                let waking = *waking;
+                self.render_wsl_stopped(&path, &distro, waking, cx)
             }
             Body::Root(_) => self.render_tree(window, cx),
             Body::Failed(error) => {

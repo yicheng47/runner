@@ -308,6 +308,9 @@ mod tests {
             min_version: None,
             below_minimum,
             sign_in,
+            execution_preference: Default::default(),
+            wsl_supported: runner_core::wsl_paths::wsl_v1_supported(runtime),
+            wsl: None,
         }
     }
 

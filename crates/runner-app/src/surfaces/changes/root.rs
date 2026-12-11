@@ -202,6 +202,15 @@ impl ChangesView {
                 self.body = Body::Missing { path };
                 self.notify_owner(cx);
             }
+            Ok(FilesRootOutcome::WslStopped { path, distro }) => {
+                self.pending_restore = None;
+                self.body = Body::WslStopped {
+                    path,
+                    distro,
+                    waking: false,
+                };
+                self.notify_owner(cx);
+            }
             Err(error) => {
                 self.pending_restore = None;
                 self.body = Body::Failed(error.to_string().into());
@@ -214,6 +223,38 @@ impl ChangesView {
         }
         self.watched_root_changed(cx);
         cx.notify();
+    }
+
+    pub(super) fn wake_wsl_root(&mut self, cx: &mut Context<Self>) {
+        if let Body::WslStopped { waking, .. } = &mut self.body {
+            if *waking {
+                return;
+            }
+            *waking = true;
+            cx.notify();
+        } else {
+            return;
+        }
+        let subject = subject(&self.context);
+        let panel_subject = self.context.subject.clone();
+        let origin = cx.entity_id();
+        self.request(
+            cx,
+            move |client| client.files_root_wake(&subject),
+            move |this, result, cx| {
+                let woke_root = matches!(&result, Ok(FilesRootOutcome::Root(_)));
+                let client = this.client.clone();
+                this.apply_outcome(result, cx);
+                if woke_root {
+                    files::hub(&client, cx).update(cx, |_, cx| {
+                        cx.emit(FilesEvent::RootChanged {
+                            subject: panel_subject,
+                            origin,
+                        });
+                    });
+                }
+            },
+        );
     }
 
     pub(super) fn show_choose_screen(&mut self, cx: &mut Context<Self>) {
@@ -306,7 +347,9 @@ impl ChangesView {
             .shown
             .then(|| self.watched_git_root().map(Path::to_path_buf))
             .flatten();
-        if let Some(root) = &wanted
+        let is_wsl_stopped = matches!(&self.body, Body::WslStopped { .. });
+        if !is_wsl_stopped
+            && let Some(root) = &wanted
             && !runner_core::app_paths::is_existing_dir(root)
         {
             self.unwatch(cx);
@@ -338,7 +381,11 @@ impl ChangesView {
                         .watched_git_root()
                         .is_some_and(|watched| picker::same_checkout_path(watched, &changed.root))
                 {
-                    self.load_snapshot(cx);
+                    if matches!(&self.body, Body::WslStopped { .. }) {
+                        self.resolve(cx);
+                    } else {
+                        self.load_snapshot(cx);
+                    }
                 }
             }
             FilesEvent::Status { root, .. } => {
@@ -347,7 +394,11 @@ impl ChangesView {
                         .watched_git_root()
                         .is_some_and(|watched| picker::same_checkout_path(watched, root))
                 {
-                    self.load_snapshot(cx);
+                    if matches!(&self.body, Body::WslStopped { .. }) {
+                        self.resolve(cx);
+                    } else {
+                        self.load_snapshot(cx);
+                    }
                 }
             }
             FilesEvent::Viewed(viewed) => {

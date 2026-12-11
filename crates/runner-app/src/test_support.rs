@@ -24,6 +24,7 @@ pub(crate) fn core(
         sessions,
         runtime_shell_env,
         runtime_discovery,
+        wsl: Arc::new(runner_daemon::wsl::WslService::new()),
         usage: Arc::new(runner_daemon::usage::UsageService::without_fetch()),
         telemetry: Arc::new(runner_daemon::telemetry::TelemetryService::without_network()),
         claude_accounts: Arc::new(

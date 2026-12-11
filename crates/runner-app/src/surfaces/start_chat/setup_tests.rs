@@ -35,6 +35,9 @@ fn runtime_exec(
         min_version: None,
         below_minimum: false,
         sign_in,
+        execution_preference: Default::default(),
+        wsl_supported: runner_core::wsl_paths::wsl_v1_supported(name),
+        wsl: None,
     }
 }
 
@@ -53,6 +56,7 @@ fn runtime_status(
         },
         npm_available,
         runtimes,
+        wsl: None,
     }
 }
 
@@ -85,6 +89,7 @@ fn test_catalog() -> Vec<RuntimeCatalogEntry> {
                 models: Vec::new(),
                 efforts: Vec::new(),
                 capabilities,
+                wsl_distro: None,
             }
         })
         .collect()

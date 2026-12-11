@@ -6,12 +6,13 @@
 // We don't read any other env. PATH manipulation, signal handling, etc.
 // are out of scope — the parent process owns those.
 
+use runner_core::wsl_paths::{CREW_ID_ENV, EVENT_LOG_ENV, HANDLE_ENV, MISSION_ID_ENV};
 use std::path::PathBuf;
 
-const VAR_CREW: &str = "RUNNER_CREW_ID";
-const VAR_MISSION: &str = "RUNNER_MISSION_ID";
-const VAR_HANDLE: &str = "RUNNER_HANDLE";
-const VAR_LOG: &str = "RUNNER_EVENT_LOG";
+const VAR_CREW: &str = CREW_ID_ENV;
+const VAR_MISSION: &str = MISSION_ID_ENV;
+const VAR_HANDLE: &str = HANDLE_ENV;
+const VAR_LOG: &str = EVENT_LOG_ENV;
 
 /// Per-process env after presence resolution.
 pub enum BusContext {
@@ -136,5 +137,33 @@ mod tests {
         assert!(missing.contains(&VAR_HANDLE));
         assert!(missing.contains(&VAR_LOG));
         assert_eq!(missing.len(), 2);
+    }
+
+    #[test]
+    fn wsl_forwarded_env_keys_cover_every_cli_and_hook_env_var() {
+        let forwarded = runner_core::wsl_paths::wsl_forwarded_env_keys();
+        for key in [
+            VAR_CREW,
+            VAR_MISSION,
+            VAR_HANDLE,
+            VAR_LOG,
+            runner_core::wsl_paths::MISSION_CWD_ENV,
+            runner_core::protocol::SESSION_ID_ENV,
+            runner_core::protocol::hook::ENDPOINT_ENV,
+            runner_core::protocol::hook::SESSION_ENV,
+            runner_core::protocol::hook::GENERATION_ENV,
+            runner_core::protocol::hook::EXECUTABLE_ENV,
+            runner_core::wsl_paths::RUNNER_WSL_DISTRO_ENV,
+            runner_core::wsl_paths::RUNNER_WSL_PWD_ENV,
+        ] {
+            assert!(
+                forwarded.contains(&key),
+                "WSLENV forwarded keys missing {key}"
+            );
+        }
+        assert!(
+            !forwarded.contains(&runner_core::protocol::SESSION_CLI_ENV),
+            "RUNNER_SESSION_CLI must never be forwarded across WSL interop (#1149)"
+        );
     }
 }

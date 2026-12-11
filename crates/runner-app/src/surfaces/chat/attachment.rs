@@ -687,21 +687,33 @@ impl NativeRoot {
         if self.chat_secondary_state(session_id, cx).secondary {
             return;
         }
+        let entry = self.session_entry(session_id, cx);
+        let runtime = entry.and_then(|entry| Runtime::parse(&entry.agent_runtime));
+        let execution_target = entry
+            .map(|entry| entry.execution_target.clone())
+            .unwrap_or_default();
         let item = cx.read_from_clipboard();
-        let Some(paste) = runner_app::terminal_paste::resolve_terminal_paste(item.as_ref(), || {
-            self.core(cx)
-                .session_clipboard_file_paths()
-                .unwrap_or_default()
-        }) else {
+        let Some(paste) = runner_app::terminal_paste::resolve_terminal_paste_for_target(
+            item.as_ref(),
+            || {
+                self.core(cx)
+                    .session_clipboard_file_paths()
+                    .unwrap_or_default()
+            },
+            &execution_target,
+            runner_core::wsl_paths::DEFAULT_AUTOMOUNT_ROOT,
+        ) else {
             return;
         };
-        let runtime = self
-            .session_entry(session_id, cx)
-            .and_then(|entry| Runtime::parse(&entry.agent_runtime));
         let Some(chat) = self.attached.get(session_id) else {
             return;
         };
-        if let Err(error) = crate::terminal::input::paste(&chat.terminal, &paste, runtime) {
+        if let Err(error) = crate::terminal::input::paste_for_target(
+            &chat.terminal,
+            &paste,
+            runtime,
+            &execution_target,
+        ) {
             self.show_chat_error(error.to_string(), cx);
         }
     }
@@ -718,7 +730,15 @@ impl NativeRoot {
         if self.chat_secondary_state(session_id, cx).secondary {
             return;
         }
-        let Some(text) = runner_app::terminal_paste::dropped_paths_text(paths) else {
+        let execution_target = self
+            .session_entry(session_id, cx)
+            .map(|entry| entry.execution_target.clone())
+            .unwrap_or_default();
+        let Some(text) = runner_app::terminal_paste::dropped_paths_text_for_target(
+            paths,
+            &execution_target,
+            runner_core::wsl_paths::DEFAULT_AUTOMOUNT_ROOT,
+        ) else {
             return;
         };
         match pane_id {

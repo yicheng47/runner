@@ -5,7 +5,34 @@ use super::*;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
+#[cfg(test)]
 pub(crate) fn pi_status_args(app_data_dir: &Path) -> Vec<String> {
+    pi_status_args_for_target(app_data_dir, None)
+}
+
+pub(crate) fn pi_status_args_for_target(
+    app_data_dir: &Path,
+    target: Option<&RuntimeTargetContext>,
+) -> Vec<String> {
+    if let Some(wsl) = target.filter(|t| t.is_wsl()) {
+        if !Pi
+            .status_hooks()
+            .is_some_and(|hooks| hooks.supported(false))
+        {
+            return Vec::new();
+        }
+        let (Some(host_dir), Some(linux_dir)) = (
+            wsl.host_session_dir.as_deref(),
+            wsl.target_session_dir.as_deref(),
+        ) else {
+            return Vec::new();
+        };
+        if let Err(error) = crate::runtimes::pi::pi_status::stage_wsl_extension(host_dir) {
+            log::warn!("stage WSL2 pi status extension: {error}");
+            return Vec::new();
+        }
+        return vec!["-e".into(), format!("{linux_dir}/runner-status.ts")];
+    }
     if !Pi
         .status_hooks()
         .is_some_and(|hooks| hooks.supported(cfg!(windows)))
@@ -41,11 +68,49 @@ pub(crate) fn pi_project_slug(cwd: &str) -> String {
 const PI_AGENT_DIR_ENV: &str = "PI_CODING_AGENT_DIR";
 const PI_SESSION_DIR_ENV: &str = "PI_CODING_AGENT_SESSION_DIR";
 
-pub fn pi_conversation_exists(
+pub(crate) fn pi_conversation_exists_for_target(
     cwd: Option<&str>,
     key: &str,
     role_env: &HashMap<String, String>,
+    target: Option<&RuntimeTargetContext>,
 ) -> bool {
+    if let Some(wsl) = target.filter(|t| t.is_wsl()) {
+        let Some(linux_cwd) = wsl.target_cwd.as_deref() else {
+            return true;
+        };
+        let session_dir = role_env
+            .get(PI_SESSION_DIR_ENV)
+            .or_else(|| wsl.captured_env.get(PI_SESSION_DIR_ENV))
+            .map(String::as_str)
+            .filter(|value| !value.trim().is_empty());
+        let agent_dir = role_env
+            .get(PI_AGENT_DIR_ENV)
+            .or_else(|| wsl.captured_env.get(PI_AGENT_DIR_ENV))
+            .map(String::as_str)
+            .filter(|value| !value.trim().is_empty());
+        let directory = if let Some(dir) = session_dir {
+            wsl.resolve_target_env_dir_on_host(dir, Some(linux_cwd))
+        } else if let Some(dir) = agent_dir {
+            wsl.resolve_target_env_dir_on_host(dir, Some(linux_cwd))
+                .map(|root| root.join("sessions").join(pi_project_slug(linux_cwd)))
+        } else {
+            wsl.host_home.as_ref().map(|home| {
+                home.join(".pi")
+                    .join("agent")
+                    .join("sessions")
+                    .join(pi_project_slug(linux_cwd))
+            })
+        };
+        let Some(directory) = directory else {
+            return true;
+        };
+        let suffix = format!("_{key}.jsonl");
+        return std::fs::read_dir(directory).ok().is_some_and(|entries| {
+            entries.filter_map(Result::ok).any(|entry| {
+                entry.path().is_file() && entry.file_name().to_string_lossy().ends_with(&suffix)
+            })
+        });
+    }
     let Some(cwd) = cwd else {
         return true;
     };
@@ -248,7 +313,12 @@ impl RuntimeAdapter for Pi {
         }
     }
     fn conversation_exists(&self, key: &str, ctx: &ProbeContext<'_>) -> Option<bool> {
-        Some(pi_conversation_exists(ctx.cwd, key, ctx.role_env))
+        Some(pi_conversation_exists_for_target(
+            ctx.cwd,
+            key,
+            ctx.role_env,
+            ctx.target,
+        ))
     }
     fn missing_conversation(&self) -> MissingConversation {
         MissingConversation {
@@ -262,7 +332,7 @@ impl RuntimeAdapter for Pi {
             out.push("--approve".into());
         }
         out.extend(self.model_effort_args(ctx.model, ctx.effort));
-        out.extend(pi_status_args(ctx.app_data_dir));
+        out.extend(pi_status_args_for_target(ctx.app_data_dir, ctx.target));
         out.extend(self.system_prompt_args(ctx.system_prompt));
         out.extend(self.first_turn_argv(if ctx.resuming { None } else { ctx.first_turn }));
         out
@@ -273,12 +343,21 @@ struct Hooks;
 impl StatusHooks for Hooks {
     fn start_receiver(
         &self,
-        _spec: &SpawnSpec,
+        spec: &SpawnSpec,
         receiver: crate::session::hook_queue::HookReceiver,
     ) -> Option<Box<dyn HookWatcher>> {
-        Some(Box::new(pi_status::PiStatusWatcher::from_receiver(
-            receiver,
-        )))
+        let automount = spec
+            .wsl_target
+            .as_ref()
+            .map(|t| t.automount_root.as_str())
+            .unwrap_or(runner_core::wsl_paths::DEFAULT_AUTOMOUNT_ROOT);
+        Some(Box::new(
+            pi_status::PiStatusWatcher::from_receiver_for_target(
+                receiver,
+                spec.execution_target.clone(),
+                automount.to_owned(),
+            ),
+        ))
     }
     fn supported(&self, _windows: bool) -> bool {
         true
@@ -297,10 +376,23 @@ impl StatusHooks for Hooks {
         app_data_dir: &Path,
         spec: &SpawnSpec,
     ) -> std::collections::BTreeMap<String, String> {
-        if !(self.supported(cfg!(windows))) {
+        let target_windows = !spec.execution_target.is_wsl() && cfg!(windows);
+        if !(self.supported(target_windows)) {
             return std::collections::BTreeMap::new();
         }
-        hook_env(app_data_dir, &spec.session_id)
+        let mut env = hook_env(app_data_dir, &spec.session_id);
+        if let Some(linux_runner) = spec
+            .wsl_target
+            .as_ref()
+            .filter(|t| t.is_wsl())
+            .and_then(|t| t.target_runner_exe.as_ref())
+        {
+            env.insert(
+                runner_core::protocol::hook::EXECUTABLE_ENV.into(),
+                linux_runner.clone(),
+            );
+        }
+        env
     }
 }
 

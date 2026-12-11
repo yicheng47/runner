@@ -278,6 +278,25 @@ impl ChatLauncher {
         self.update_retry.is_some()
     }
 
+    fn pending_wsl_distro(&self) -> Option<&str> {
+        let Choice::Chat(key) = self.pending.as_ref()? else {
+            return None;
+        };
+        let runtime_key = match key {
+            EntryKey::Agent(key) => key.as_str(),
+            EntryKey::Role(handle) => self
+                .roles
+                .iter()
+                .find(|role| role.handle == *handle)?
+                .runtime
+                .as_str(),
+        };
+        self.runtimes
+            .iter()
+            .find(|runtime| runtime.name.key() == runtime_key)
+            .and_then(|runtime| runtime.wsl_distro.as_deref())
+    }
+
     fn reload_recents(&mut self, cx: &mut Context<Self>) {
         self.recent_revision = RECENT_REVISION.load(std::sync::atomic::Ordering::Acquire);
         self.recents = RecentStore::load(&self.app_data_dir);
@@ -2130,11 +2149,60 @@ impl Render for ChatLauncher {
                     .children(location)
                     .children(new_worktree_form)
                     .children(sample_prompt)
+                    .children(self.pending_wsl_distro().map(|distro| {
+                        div()
+                            .debug_selector(|| "LAUNCHER_WSL_BOOTING".into())
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .rounded(rems(8. / 16.))
+                            .border_1()
+                            .border_color(theme::border())
+                            .bg(theme::panel())
+                            .child(runner_app::ui::button::spinner(
+                                "launcher-wsl-boot-spinner",
+                                12.,
+                                theme::accent(),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(theme::text_ui())
+                                    .text_color(theme::text())
+                                    .child(crate::i18n::tf(
+                                        "wsl.starting_distro",
+                                        &[("distro", distro.to_owned())],
+                                    )),
+                            )
+                    }))
                     .children(self.error.as_ref().map(|error| {
-                        runner_app::ui::InlineAlert::new(
+                        let alert = runner_app::ui::InlineAlert::new(
                             runner_app::ui::Tone::Danger,
                             error.clone(),
-                        )
+                        );
+                        let is_wsl_error = !self.client.is_remote()
+                            && (error.contains("WSL") || error.contains("wsl"));
+                        if is_wsl_error {
+                            let root = self.root.clone();
+                            alert.action(
+                                Button::new(
+                                    "launcher-open-wsl-settings",
+                                    crate::i18n::text("wsl.open_settings_agents"),
+                                )
+                                .debug_selector("LAUNCHER_OPEN_WSL_SETTINGS")
+                                .size(runner_app::ui::ButtonSize::Sm)
+                                .variant(ButtonVariant::Secondary)
+                                .on_press(move |window, cx| {
+                                    let _ = root.update(cx, |root, cx| {
+                                        root.start_chat_modal = None;
+                                        root.enter_settings_route(Some("agents"), window, cx);
+                                    });
+                                }),
+                            )
+                        } else {
+                            alert
+                        }
                     }))
                     .when(!hide_card, |column| column.child(card))
                     .children(

@@ -9,6 +9,7 @@ fn windows_resume_defers_history_validation_to_cursor() {
             &ProbeContext {
                 cwd: Some(r"C:\workspace"),
                 role_env: &Default::default(),
+                target: None,
             },
         ),
         None
@@ -34,6 +35,7 @@ fn fresh_prompt_and_explicit_model_preserve_the_body_without_effort() {
             codex_tui_workspace: false,
             system_prompt: None,
             first_turn: Some(body),
+            target: None,
         });
         let mut expected = if resuming {
             strings(&["--model", "account-model"])

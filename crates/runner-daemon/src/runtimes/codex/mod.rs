@@ -21,11 +21,20 @@ use std::env::var_os as capture_var_os;
 fn capture_sessions_root(
     env: &std::collections::BTreeMap<String, String>,
     cwd: Option<&Path>,
+    target: Option<&RuntimeTargetContext>,
 ) -> Option<PathBuf> {
-    codex_home(env, cwd).map(|home| home.join("sessions"))
+    codex_home_for_target(env, cwd, target).map(|home| home.join("sessions"))
 }
 
 fn probe_home(ctx: &ProbeContext<'_>) -> Option<PathBuf> {
+    if let Some(wsl) = ctx.wsl_target() {
+        let env: std::collections::BTreeMap<String, String> = ctx
+            .role_env
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        return codex_home_for_target(&env, ctx.cwd.map(Path::new), Some(wsl));
+    }
     #[cfg(test)]
     if !ctx.role_env.contains_key("CODEX_HOME") && crate::runtimes::test_home().is_none() {
         return None;
@@ -36,6 +45,24 @@ fn probe_home(ctx: &ProbeContext<'_>) -> Option<PathBuf> {
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
     codex_home(&env, ctx.cwd.map(Path::new))
+}
+
+pub(crate) fn codex_home_for_target(
+    env: &std::collections::BTreeMap<String, String>,
+    cwd: Option<&Path>,
+    target: Option<&RuntimeTargetContext>,
+) -> Option<PathBuf> {
+    if let Some(wsl) = target.filter(|t| t.is_wsl()) {
+        let explicit = env
+            .get("CODEX_HOME")
+            .or_else(|| wsl.captured_env.get("CODEX_HOME"))
+            .filter(|value| !value.trim().is_empty());
+        if let Some(raw) = explicit {
+            return wsl.resolve_target_env_dir_on_host(raw, wsl.target_cwd.as_deref());
+        }
+        return wsl.host_home.as_ref().map(|home| home.join(".codex"));
+    }
+    codex_home(env, cwd)
 }
 
 /// The Codex home a session spawned with `env` in `cwd` reads.
@@ -135,11 +162,16 @@ pub(crate) fn codex_status_args(
     app_data_dir: &Path,
     _session_id: &str,
 ) -> Vec<String> {
-    codex_hook_args(role_args, app_data_dir)
+    codex_hook_args(role_args, app_data_dir, None)
 }
 
-fn codex_hook_args(role_args: &[String], app_data_dir: &Path) -> Vec<String> {
-    if !inject_codex_hooks(role_args, cfg!(windows)) {
+fn codex_hook_args(
+    role_args: &[String],
+    app_data_dir: &Path,
+    target: Option<&RuntimeTargetContext>,
+) -> Vec<String> {
+    let target_windows = target.map_or(cfg!(windows), |t| t.target_os.is_windows());
+    if !inject_codex_hooks(role_args, target_windows) {
         return Vec::new();
     }
     use runner_core::protocol::hook;
@@ -148,11 +180,33 @@ fn codex_hook_args(role_args: &[String], app_data_dir: &Path) -> Vec<String> {
         "hooks".into(),
         "--dangerously-bypass-hook-trust".into(),
     ];
-    let executable =
-        toml_edit::Value::from(hook_executable(app_data_dir).to_string_lossy().as_ref());
+    let is_wsl = target.is_some_and(RuntimeTargetContext::is_wsl);
+    let executable = if let Some(exe) = target
+        .filter(|t| t.is_wsl())
+        .and_then(|t| t.target_runner_exe.as_deref())
+    {
+        toml_edit::Value::from(exe)
+    } else {
+        toml_edit::Value::from(hook_executable(app_data_dir).to_string_lossy().as_ref())
+    };
+    let env_vars = if is_wsl {
+        format!(
+            "[\"{}\",\"{}\",\"{}\",\"WSL_INTEROP\",\"WSL_DISTRO_NAME\"]",
+            hook::ENDPOINT_ENV,
+            hook::SESSION_ENV,
+            hook::GENERATION_ENV,
+        )
+    } else {
+        format!(
+            "[\"{}\",\"{}\",\"{}\"]",
+            hook::ENDPOINT_ENV,
+            hook::SESSION_ENV,
+            hook::GENERATION_ENV,
+        )
+    };
     args.extend([
         "-c".into(),
-        format!("mcp_servers.runner_hooks={{command={executable},args=[\"hook\",\"serve\"],env_vars=[\"{}\",\"{}\",\"{}\"],required=false,enabled=true}}", hook::ENDPOINT_ENV, hook::SESSION_ENV, hook::GENERATION_ENV),
+        format!("mcp_servers.runner_hooks={{command={executable},args=[\"hook\",\"serve\"],env_vars={env_vars},required=false,enabled=true}}"),
     ]);
     for event in crate::runtimes::codex::codex_status::EVENTS {
         let mut input = toml_edit::InlineTable::new();
@@ -290,6 +344,23 @@ impl RuntimeAdapter for Codex {
                 codex_trust::trust_decided(cwd, &home.join("config.toml"))
             })
     }
+    fn starts_trusted_for_target(
+        &self,
+        cwd: Option<&Path>,
+        args: &[String],
+        env: &std::collections::BTreeMap<String, String>,
+        target: Option<&RuntimeTargetContext>,
+    ) -> bool {
+        if let Some(wsl) = target.filter(|t| t.is_wsl()) {
+            return !overrides_trust_lookup(args)
+                && cwd
+                    .zip(codex_home_for_target(env, cwd, Some(wsl)))
+                    .is_some_and(|(cwd, home)| {
+                        codex_trust::trust_decided_for_wsl(cwd, &home.join("config.toml"), wsl)
+                    });
+        }
+        self.starts_trusted(cwd, args, env)
+    }
     fn status_hooks(&self) -> Option<&'static dyn StatusHooks> {
         Some(&Hooks)
     }
@@ -301,12 +372,16 @@ impl RuntimeAdapter for Codex {
     }
     fn key_capture(&self) -> KeyCapture {
         KeyCapture::RolloutScan {
-            sessions_root: capture_sessions_root(&Default::default(), None),
+            sessions_root: capture_sessions_root(&Default::default(), None, None),
         }
     }
     fn key_capture_for_spawn(&self, spec: &SpawnSpec) -> KeyCapture {
         KeyCapture::RolloutScan {
-            sessions_root: capture_sessions_root(&spec.env, spec.cwd.as_deref()),
+            sessions_root: capture_sessions_root(
+                &spec.env,
+                spec.cwd.as_deref(),
+                spec.wsl_target.as_ref(),
+            ),
         }
     }
     fn seed_trust(
@@ -322,6 +397,30 @@ impl RuntimeAdapter for Codex {
             codex_trust::seed_project_trust(cwd)?;
         }
         hook_server
+    }
+    fn seed_trust_for_target(
+        &self,
+        session_id: &str,
+        cwd: Option<&Path>,
+        copilot_home: Option<&str>,
+        claude_config_dir: Option<&str>,
+        env: &std::collections::BTreeMap<String, String>,
+        target: Option<&RuntimeTargetContext>,
+    ) -> crate::error::Result<()> {
+        if let Some(wsl) = target.filter(|t| t.is_wsl()) {
+            let Some(home) = codex_home_for_target(env, cwd, Some(wsl)) else {
+                return Err(crate::error::Error::msg(
+                    "WSL2 Codex home directory is not available",
+                ));
+            };
+            let config_path = home.join("config.toml");
+            let hook_server = codex_trust::seed_hook_server_at(&config_path);
+            if let Some(cwd) = trust_cwd(session_id, Runtime::Codex, cwd) {
+                codex_trust::seed_project_trust_for_wsl(cwd, &config_path, wsl)?;
+            }
+            return hook_server;
+        }
+        self.seed_trust(session_id, cwd, copilot_home, claude_config_dir, env)
     }
 
     fn catalog(&self) -> Option<RuntimeCatalog> {
@@ -358,6 +457,18 @@ impl RuntimeAdapter for Codex {
     }
     fn mission_dir_args(&self, dir: Option<&Path>) -> Vec<String> {
         add_dir(dir)
+    }
+    fn mission_dir_args_for_target(
+        &self,
+        dir: Option<&Path>,
+        target: Option<&RuntimeTargetContext>,
+    ) -> Vec<String> {
+        if let (Some(dir), Some(wsl)) = (dir, target.filter(|t| t.is_wsl())) {
+            if let Some(linux_dir) = wsl.translate_host_path_to_target(dir) {
+                return vec!["--add-dir".into(), linux_dir];
+            }
+        }
+        self.mission_dir_args(dir)
     }
     fn probe_uses_shell_env(&self) -> bool {
         true
@@ -396,7 +507,7 @@ impl RuntimeAdapter for Codex {
         if !ctx.codex_tui_workspace {
             out.extend(strings(&["-c", "features.tui_workspace=false"]));
         }
-        out.extend(codex_hook_args(ctx.role_args, ctx.app_data_dir));
+        out.extend(codex_hook_args(ctx.role_args, ctx.app_data_dir, ctx.target));
         out.extend(self.first_turn_argv(if ctx.resuming { None } else { ctx.first_turn }));
         out
     }
@@ -406,12 +517,21 @@ struct Hooks;
 impl StatusHooks for Hooks {
     fn start_receiver(
         &self,
-        _spec: &SpawnSpec,
+        spec: &SpawnSpec,
         receiver: crate::session::hook_queue::HookReceiver,
     ) -> Option<Box<dyn HookWatcher>> {
-        Some(Box::new(codex_status::CodexStatusWatcher::from_receiver(
-            receiver,
-        )))
+        let automount = spec
+            .wsl_target
+            .as_ref()
+            .map(|t| t.automount_root.as_str())
+            .unwrap_or(runner_core::wsl_paths::DEFAULT_AUTOMOUNT_ROOT);
+        Some(Box::new(
+            codex_status::CodexStatusWatcher::from_receiver_for_target(
+                receiver,
+                spec.execution_target.clone(),
+                automount.to_owned(),
+            ),
+        ))
     }
     fn supported(&self, _windows: bool) -> bool {
         true

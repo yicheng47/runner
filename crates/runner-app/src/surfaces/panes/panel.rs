@@ -326,6 +326,39 @@ fn info_identity_slot(role_handle: Option<&str>, runtime: &str) -> AnyElement {
         .into_any_element()
 }
 
+fn wsl_info_rows(
+    target: &runner_core::wsl_paths::ExecutionTarget,
+    cwd: Option<&str>,
+) -> Vec<AnyElement> {
+    let runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, user } = target else {
+        return Vec::new();
+    };
+    let mut rows = vec![side_panel_row(
+        crate::i18n::text("wsl.info_environment"),
+        side_panel_value(crate::i18n::tf(
+            "wsl.info_environment_value",
+            &[("distro", distro.clone()), ("user", user.clone())],
+        )),
+    )];
+    if let Some(host_cwd) = cwd.map(str::trim).filter(|path| !path.is_empty()) {
+        rows.push(side_panel_row(
+            crate::i18n::text("wsl.info_host_path"),
+            side_panel_value(host_cwd.to_owned()),
+        ));
+        if let Ok(linux_cwd) = runner_core::wsl_paths::host_to_linux_path(
+            host_cwd,
+            distro,
+            runner_core::wsl_paths::DEFAULT_AUTOMOUNT_ROOT,
+        ) {
+            rows.push(side_panel_row(
+                crate::i18n::text("wsl.info_linux_cwd"),
+                side_panel_value(linux_cwd),
+            ));
+        }
+    }
+    rows
+}
+
 pub(super) fn render_s2_remote_chat_info_card(
     session: SessionDisplay,
     branch: Option<InfoBranchRow>,
@@ -335,6 +368,8 @@ pub(super) fn render_s2_remote_chat_info_card(
     let runtime = &session.identity.runtime;
     let role_handle = session.identity.role_handle.as_deref();
     let location = resolve_info_location_rows(session.cwd.as_deref(), branch.as_ref());
+    let wsl_rows = wsl_info_rows(&session.execution_target, session.cwd.as_deref());
+    let has_wsl_rows = !wsl_rows.is_empty();
     div()
         .when(cfg!(test), |el| {
             el.debug_selector(|| "S2_CHAT_INFO_CARD".into())
@@ -411,7 +446,7 @@ pub(super) fn render_s2_remote_chat_info_card(
                 })),
         )
         .when(
-            location.worktree.is_some() || location.cwd.is_some(),
+            has_wsl_rows || location.worktree.is_some() || location.cwd.is_some(),
             |el| {
                 el.child(div().h(px(1.)).w_full().bg(theme::border()))
                     .child(
@@ -419,14 +454,16 @@ pub(super) fn render_s2_remote_chat_info_card(
                             .flex()
                             .flex_col()
                             .gap(rems(6. / 16.))
+                            .children(wsl_rows)
                             .children(
                                 location
                                     .worktree
                                     .map(|wt| render_worktree_row(wt, worktree_copy)),
                             )
                             .children(
-                                location
-                                    .cwd
+                                (!has_wsl_rows)
+                                    .then_some(location.cwd)
+                                    .flatten()
                                     .map(|cwd| side_panel_row("cwd", side_panel_value(cwd))),
                             ),
                     )
@@ -657,19 +694,23 @@ pub(super) fn render_s2_chat_info_card(
         )
     });
 
+    let wsl_rows = wsl_info_rows(&detail.execution_target, cwd.as_deref());
+    let has_wsl_rows = !wsl_rows.is_empty();
     let metadata_rows = div()
         .flex()
         .flex_col()
         .gap(rems(6. / 16.))
         .children(account_row)
+        .children(wsl_rows)
         .children(
             location
                 .worktree
                 .map(|wt| render_worktree_row(wt, worktree_copy)),
         )
         .children(
-            location
-                .cwd
+            (!has_wsl_rows)
+                .then_some(location.cwd)
+                .flatten()
                 .map(|cwd| side_panel_row("cwd", side_panel_value(cwd))),
         )
         .children(

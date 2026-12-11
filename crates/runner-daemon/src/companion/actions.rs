@@ -1047,6 +1047,7 @@ impl DaemonCore {
                         effort,
                         speed,
                         task,
+                        execution_target: None,
                     },
                     Some(size),
                 )

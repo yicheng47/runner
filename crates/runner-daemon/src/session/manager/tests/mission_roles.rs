@@ -36,6 +36,7 @@ fn added_slot_records_overrides_resumes_restarts_and_removal_stops_it() {
             effort: Some("xhigh".into()),
             speed: Some(crate::model::CodexSpeed::Fast),
             task: Some("small task".into()),
+            execution_target: None,
         },
     )
     .unwrap();
@@ -365,6 +366,7 @@ fn empty_mission_mounts_adds_workers_and_remounts_without_a_crew() {
                 effort: None,
                 speed: None,
                 task: Some(format!("TASK_{role}")),
+                execution_target: None,
             },
         )
         .unwrap();
@@ -469,6 +471,7 @@ fn deleting_a_crew_keeps_its_mission_roster_status_and_add_role() {
             effort: None,
             speed: None,
             task: None,
+            execution_target: None,
         },
     )
     .unwrap();
@@ -646,6 +649,7 @@ fn session_list_carries_added_role_overrides_and_omits_unset_slot_values() {
             effort: Some("xhigh".into()),
             speed: None,
             task: Some("review".into()),
+            execution_target: None,
         },
     )
     .unwrap();

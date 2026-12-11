@@ -3693,6 +3693,7 @@ fn link_probe_budget_caps_lookups_and_extra_root_resolves_via_link_at_with() {
             Point::new(Line(0), Column(4)),
             &FileLinkContext {
                 extra_root: Some(extra_dir),
+                wsl: None,
             },
         )
         .expect("resolved under extra_root");
@@ -11418,4 +11419,44 @@ fn composition_clear_retry_serializes_with_set_composing_without_blocking_actor_
         !mirror.shared.composition_clear.0.lock().unwrap().pending,
         "set_composing(true) must leave composition clear non-pending"
     );
+}
+
+#[test]
+fn wsl_file_link_context_maps_linux_paths_and_mounts_to_host_paths() {
+    let wsl = WslLinkContext {
+        distro: "Ubuntu".into(),
+        automount_root: "/mnt".into(),
+    };
+    assert_eq!(
+        candidate_paths_with_wsl("/home/alice/repo/src/main.rs", &[], None, true, Some(&wsl)),
+        vec![PathBuf::from(
+            r"\\wsl.localhost\Ubuntu\home\alice\repo\src\main.rs"
+        )]
+    );
+    assert_eq!(
+        candidate_paths_with_wsl("/mnt/d/work/README.md", &[], None, true, Some(&wsl)),
+        vec![PathBuf::from(r"D:\work\README.md")]
+    );
+    let term = link_term(80, b"open /home/alice/repo/src/main.rs:42:7 now");
+    let mut probed = Vec::new();
+    let link = terminal_link_at_with_prober_and_wsl(
+        &term.screen(),
+        Point::new(Line(0), Column(10)),
+        &[],
+        Some(&wsl),
+        &mut |path| {
+            probed.push(path.to_path_buf());
+            path == Path::new(r"\\wsl.localhost\Ubuntu\home\alice\repo\src\main.rs")
+        },
+    )
+    .expect("WSL Linux file path resolves to UNC target");
+    assert_eq!(
+        link.target,
+        LinkTarget::File {
+            path: PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\repo\src\main.rs"),
+            line: Some(42),
+            column: Some(7),
+        }
+    );
+    assert!(!probed.is_empty());
 }

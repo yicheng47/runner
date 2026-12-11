@@ -1514,3 +1514,54 @@ fn command_preview_reflects_saved_prompt_conflicts_and_malformed_opencode_env() 
         }
     }
 }
+
+#[test]
+fn runtime_execution_preference_persists_for_v1_runtimes_and_rejects_community_runtimes() {
+    use runner_core::wsl_paths::ExecutionPreference;
+
+    let state = crate::test_support::test_core();
+    let mut rx = state.events.subscribe();
+
+    // First-class v1 runtimes accept Wsl2 and round-trip through runtime_status_list.
+    for rt in [
+        Runtime::Codex,
+        Runtime::ClaudeCode,
+        Runtime::Antigravity,
+        Runtime::Pi,
+    ] {
+        let resp = runtime_set_execution_preference(&state, rt, ExecutionPreference::Wsl2).unwrap();
+        let row = resp.runtimes.iter().find(|r| r.name == rt).unwrap();
+        assert!(row.wsl_supported);
+        assert_eq!(row.execution_preference, ExecutionPreference::Wsl2);
+    }
+
+    // Setting back to Native clears the persisted preference cleanly.
+    let cleared =
+        runtime_set_execution_preference(&state, Runtime::Codex, ExecutionPreference::Native)
+            .unwrap();
+    let codex = cleared
+        .runtimes
+        .iter()
+        .find(|r| r.name == Runtime::Codex)
+        .unwrap();
+    assert_eq!(codex.execution_preference, ExecutionPreference::Native);
+
+    // Community runtimes and shell reject Wsl2 in v1.
+    for rt in [Runtime::OpenCode, Runtime::Copilot, Runtime::Shell] {
+        let err = runtime_set_execution_preference(&state, rt, ExecutionPreference::Wsl2)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not support WSL2"), "{rt}: {err}");
+    }
+
+    let mut saw_change = false;
+    while let Ok(ev) = rx.try_recv() {
+        if ev.name == "runtime/changed" {
+            saw_change = true;
+        }
+    }
+    assert!(
+        saw_change,
+        "execution preference change must emit runtime/changed"
+    );
+}

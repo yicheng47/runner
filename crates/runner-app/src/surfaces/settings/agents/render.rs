@@ -80,8 +80,11 @@ impl AgentsPane {
                     .flatten(),
             )
             .children(
-                (self.tab == AgentTab::General && installed && runtime.name == Runtime::ClaudeCode)
-                    .then(|| self.accounts.clone()),
+                (self.tab == AgentTab::General
+                    && installed
+                    && runtime.name == Runtime::ClaudeCode
+                    && !runtime_uses_wsl(runtime))
+                .then(|| self.accounts.clone()),
             )
             .into_any_element()
     }
@@ -102,7 +105,37 @@ impl AgentsPane {
             self.saving.contains(&name),
         );
         let catalog = self.catalog.iter().find(|entry| entry.name == name);
-        let detail = if installed {
+        let wsl_active = runtime_uses_wsl(runtime);
+        let wsl_distro = self
+            .status
+            .as_ref()
+            .and_then(|status| status.wsl.as_ref())
+            .and_then(|wsl| wsl.distro.as_deref())
+            .unwrap_or("WSL2");
+        let detail = if wsl_active {
+            let mut parts = vec![crate::i18n::tf(
+                "wsl.subtitle_inline",
+                &[("distro", wsl_distro.to_owned())],
+            )];
+            if let Some(probe) = &runtime.wsl {
+                if let Some(version) = &probe.installed_version {
+                    parts.push(version.clone());
+                }
+                if let Some(path) = &probe.detected_path {
+                    parts.push(path.clone());
+                } else if probe.error.is_some() {
+                    parts.push(crate::i18n::tf(
+                        "wsl.executable_not_found",
+                        &[("distro", wsl_distro.to_owned())],
+                    ));
+                } else {
+                    parts.push(crate::i18n::text("wsl.state_stopped_cached").to_owned());
+                }
+            } else {
+                parts.push(crate::i18n::text("wsl.state_stopped_cached").to_owned());
+            }
+            parts.join(" · ")
+        } else if installed {
             let mut parts = Vec::new();
             if let Some(version) = &runtime.installed_version {
                 parts.push(version.clone());
@@ -211,6 +244,7 @@ impl AgentsPane {
                             )
                             .when(
                                 installed
+                                    && !wsl_active
                                     && !matches!(
                                         presentation.tone,
                                         BadgeTone::Accent | BadgeTone::Neutral
@@ -396,6 +430,9 @@ impl AgentsPane {
         runtime: &RuntimeExecutableStatus,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if runtime_uses_wsl(runtime) {
+            return None;
+        }
         if let Some(task) = self.tasks.iter().find(|task| task.runtime == runtime.name) {
             use runner_core::protocol::RuntimeUpdateState as State;
             let name = task.runtime;
@@ -702,6 +739,7 @@ impl AgentsPane {
                                 .children(install)
                         }),
                 )
+                .children(self.render_wsl_environment_section(runtime, cx))
                 .child(runtime_section_header(
                     crate::i18n::text("ui.executable"),
                     None,
@@ -827,10 +865,11 @@ impl AgentsPane {
             .get(&name)
             .is_some_and(|field| !field.read(cx).text().trim().is_empty());
         let reset_pane = cx.entity();
+        let wsl_active = runtime_uses_wsl(runtime);
         let default_action = self.render_default_action(
             name,
             runtime_default_eligible(runtime, &self.catalog, &self.app_store.read(cx).settings),
-            runtime.state == RuntimeRowState::Checking,
+            !wsl_active && runtime.state == RuntimeRowState::Checking,
             cx,
         );
         let update_caption =
@@ -871,10 +910,11 @@ impl AgentsPane {
                                     )
                                     .children(default_action)
                                     .when(
-                                        !matches!(
-                                            presentation.tone,
-                                            BadgeTone::Accent | BadgeTone::Neutral
-                                        ),
+                                        !wsl_active
+                                            && !matches!(
+                                                presentation.tone,
+                                                BadgeTone::Accent | BadgeTone::Neutral
+                                            ),
                                         |identity| {
                                             identity.child(runtime_badge(name, &presentation))
                                         },
@@ -893,8 +933,9 @@ impl AgentsPane {
                             ),
                     )
                     .children(
-                        presentation
-                            .caption
+                        (!wsl_active)
+                            .then_some(presentation.caption)
+                            .flatten()
                             .map(|caption| runtime_caption(caption, validation.is_some())),
                     )
                     .children(update_caption.map(|caption| {
@@ -910,73 +951,497 @@ impl AgentsPane {
                 page.child(self.mcp.clone())
             })
             .when(self.tab == AgentTab::General, |page| {
-                page.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(runtime_section_header(
-                            crate::i18n::text("ui.executable"),
-                            None,
-                        ))
-                        .child(
+                page.children(self.render_wsl_environment_section(runtime, cx))
+                    .child(if wsl_active {
+                        self.render_wsl_executable_section(runtime, cx)
+                    } else {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(runtime_section_header(
+                                crate::i18n::text("ui.executable"),
+                                None,
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .debug_selector(|| format!("AGENT_EXECUTABLE_{name}"))
+                                            .min_w_0()
+                                            .flex_1()
+                                            .children(self.render_browse_field(name, cx)),
+                                    )
+                                    .children(presentation.show_reset.then(|| {
+                                        Button::new(
+                                            SharedString::from(format!("agent-reset-{name}")),
+                                            crate::i18n::text("ui.reset"),
+                                        )
+                                        .variant(ButtonVariant::Ghost)
+                                        .disabled(saving)
+                                        .on_press(
+                                            move |_, cx| {
+                                                reset_pane.update(cx, |this, cx| {
+                                                    this.reset_override(name, cx)
+                                                });
+                                            },
+                                        )
+                                    })),
+                            )
+                            .child(runtime_section_caption(crate::i18n::text(
+                                "ui.agent_executable_hint",
+                            )))
+                            .into_any_element()
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(runtime_section_header(
+                                crate::i18n::text("ui.defaults"),
+                                None,
+                            ))
+                            .child(
+                                runtime_property_line(name, "MODEL", crate::i18n::text("ui.model"))
+                                    .child(runtime_property_value(runtime_default_value(
+                                        runtime.default_model.as_deref(),
+                                    )))
+                                    .child(div().text_color(theme::muted()).child("·"))
+                                    .child(
+                                        div()
+                                            .text_color(theme::muted())
+                                            .child(crate::i18n::text("ui.effort")),
+                                    )
+                                    .child(runtime_property_value(runtime_default_effort_value(
+                                        runtime.default_effort.as_deref(),
+                                    ))),
+                            )
+                            .child(runtime_section_caption(crate::i18n::text(
+                                "ui.agent_defaults_hint",
+                            ))),
+                    )
+            })
+            .into_any_element()
+    }
+
+    pub(super) fn render_wsl_card(
+        &self,
+        wsl: &WslStatusSnapshot,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pane = cx.entity();
+        let distro_name = wsl.distro.as_deref().unwrap_or("WSL2");
+        let subtitle = match (wsl.distro.as_deref(), wsl.user.as_deref()) {
+            (Some(distro), Some(user)) => crate::i18n::tf(
+                "wsl.card_subtitle_distro",
+                &[("distro", distro.to_owned()), ("user", user.to_owned())],
+            ),
+            (Some(distro), None) => crate::i18n::tf(
+                "wsl.card_subtitle_no_user",
+                &[("distro", distro.to_owned())],
+            ),
+            (None, _) => crate::i18n::text("wsl.card_subtitle_unavailable").to_owned(),
+        };
+        let (state_label, state_tone) = match wsl.state {
+            WslDistroState::Running => (crate::i18n::text("wsl.state_running"), Tone::Accent),
+            WslDistroState::Stopped => {
+                let has_cache = wsl.cached || wsl.captured_at.is_some();
+                (
+                    if has_cache {
+                        crate::i18n::text("wsl.state_stopped_cached")
+                    } else {
+                        crate::i18n::text("wsl.state_stopped")
+                    },
+                    Tone::Muted,
+                )
+            }
+            WslDistroState::UnsupportedWsl1
+            | WslDistroState::InteropDisabled
+            | WslDistroState::Unavailable => {
+                (crate::i18n::text("wsl.state_unavailable"), Tone::Warning)
+            }
+        };
+        let diagnostic = match wsl.state {
+            WslDistroState::UnsupportedWsl1 => Some(crate::i18n::tf(
+                "wsl.banner_wsl1",
+                &[("distro", distro_name.to_owned())],
+            )),
+            WslDistroState::InteropDisabled => Some(crate::i18n::tf(
+                "wsl.banner_interop_disabled",
+                &[("distro", distro_name.to_owned())],
+            )),
+            WslDistroState::Unavailable if !wsl.available => {
+                Some(crate::i18n::text("wsl.banner_unavailable").to_owned())
+            }
+            _ => None,
+        };
+        let extra_error = wsl
+            .error
+            .clone()
+            .filter(|err| !err.trim().is_empty() && diagnostic.as_deref() != Some(err.as_str()));
+
+        let chips = wsl.runtimes.iter().map(|probe| {
+            let display_name = runner_core::protocol::runtime_metadata::catalog_for(probe.runtime)
+                .map(|c| c.display_name)
+                .unwrap_or_else(|| probe.runtime.key());
+            let (label, tone) = if probe.detected_path.is_some() {
+                if probe.below_minimum {
+                    (
+                        crate::i18n::tf(
+                            "wsl.chip_below_min",
+                            &[("runtime", display_name.to_owned())],
+                        ),
+                        Tone::Warning,
+                    )
+                } else {
+                    (
+                        crate::i18n::tf("wsl.chip_ready", &[("runtime", display_name.to_owned())]),
+                        Tone::Accent,
+                    )
+                }
+            } else if probe.error.is_some()
+                || wsl.state == WslDistroState::Running
+                || wsl.captured_at.is_some()
+            {
+                (
+                    crate::i18n::tf("wsl.chip_missing", &[("runtime", display_name.to_owned())]),
+                    Tone::Muted,
+                )
+            } else {
+                (
+                    crate::i18n::tf("wsl.chip_unknown", &[("runtime", display_name.to_owned())]),
+                    Tone::Muted,
+                )
+            };
+            div()
+                .debug_selector(|| format!("WSL_CHIP_{}", probe.runtime))
+                .child(Badge::new(label, tone))
+                .into_any_element()
+        });
+
+        let wake_button = Button::new(
+            "wsl-wake-refresh",
+            if self.wsl_waking {
+                crate::i18n::text("wsl.waking")
+            } else {
+                crate::i18n::text("wsl.wake_and_refresh")
+            },
+        )
+        .debug_selector("WSL_WAKE_REFRESH")
+        .icon("refresh-cw.svg")
+        .size(ButtonSize::Sm)
+        .variant(ButtonVariant::Secondary)
+        .loading(self.wsl_waking)
+        .disabled(self.wsl_waking || !wsl.available)
+        .on_press(move |_, cx| {
+            pane.update(cx, |this, cx| this.wake_refresh_wsl(cx));
+        });
+
+        div()
+            .debug_selector(|| "AGENTS_WSL_SECTION".into())
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .debug_selector(|| "AGENTS_WSL_CARD".into())
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_4()
+                    .rounded(rems(12. / 16.))
+                    .border_1()
+                    .border_color(theme::border())
+                    .bg(theme::panel())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_size(theme::text_body())
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme::text())
+                                                    .child(crate::i18n::text("wsl.card_title")),
+                                            )
+                                            .child(Badge::new(state_label, state_tone)),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(theme::text_meta())
+                                            .text_color(theme::muted())
+                                            .child(subtitle),
+                                    ),
+                            )
+                            .child(wake_button),
+                    )
+                    .children(diagnostic.map(|message| InlineAlert::new(Tone::Warning, message)))
+                    .children(extra_error.map(|message| InlineAlert::new(Tone::Warning, message)))
+                    .when(!wsl.runtimes.is_empty(), |card| {
+                        card.child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .gap_2()
-                                .child(
-                                    div()
-                                        .debug_selector(|| format!("AGENT_EXECUTABLE_{name}"))
-                                        .min_w_0()
-                                        .flex_1()
-                                        .children(self.render_browse_field(name, cx)),
-                                )
-                                .children(presentation.show_reset.then(|| {
-                                    Button::new(
-                                        SharedString::from(format!("agent-reset-{name}")),
-                                        crate::i18n::text("ui.reset"),
-                                    )
-                                    .variant(ButtonVariant::Ghost)
-                                    .disabled(saving)
-                                    .on_press(move |_, cx| {
-                                        reset_pane
-                                            .update(cx, |this, cx| this.reset_override(name, cx));
+                                .children(chips),
+                        )
+                    })
+                    .child(runtime_section_caption(crate::i18n::text("wsl.card_hint"))),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn render_wsl_environment_section(
+        &self,
+        runtime: &RuntimeExecutableStatus,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !runtime.wsl_supported {
+            return None;
+        }
+        let wsl = self.status.as_ref()?.wsl.as_ref()?;
+        let name = runtime.name;
+        let is_wsl = runtime_uses_wsl(runtime);
+        let saving = self.saving_execution_preference.contains(&name);
+        let wsl_ready =
+            wsl.available && matches!(wsl.state, WslDistroState::Running | WslDistroState::Stopped);
+        let wsl_label = match wsl.distro.as_deref() {
+            Some(distro) => crate::i18n::tf("wsl.env_wsl2", &[("distro", distro.to_owned())]),
+            None => crate::i18n::text("wsl.env_wsl2_plain").to_owned(),
+        };
+        let pane_native = cx.entity();
+        let pane_wsl = cx.entity();
+        let control = SegmentedControl::new([
+            SegmentOption::new(
+                SharedString::from(format!("agent-env-native-{name}")),
+                crate::i18n::text("wsl.env_windows"),
+                !is_wsl,
+                move |_, cx| {
+                    pane_native.update(cx, |this, cx| {
+                        this.set_execution_preference(name, ExecutionPreference::Native, cx);
+                    });
+                },
+            )
+            .disabled(saving)
+            .debug_selector("AGENT_ENV_WINDOWS"),
+            SegmentOption::new(
+                SharedString::from(format!("agent-env-wsl-{name}")),
+                wsl_label,
+                is_wsl,
+                move |_, cx| {
+                    pane_wsl.update(cx, |this, cx| {
+                        this.set_execution_preference(name, ExecutionPreference::Wsl2, cx);
+                    });
+                },
+            )
+            .disabled(saving || (!wsl_ready && !is_wsl))
+            .debug_selector("AGENT_ENV_WSL2"),
+        ])
+        .debug_selector("AGENT_ENV_SEGMENTED");
+
+        let caption = if !wsl_ready {
+            crate::i18n::text("wsl.env_hint_unavailable").to_owned()
+        } else if is_wsl {
+            crate::i18n::tf(
+                "wsl.env_hint_wsl2",
+                &[(
+                    "distro",
+                    wsl.distro.clone().unwrap_or_else(|| "WSL2".into()),
+                )],
+            )
+        } else {
+            crate::i18n::text("wsl.env_hint_windows").to_owned()
+        };
+
+        Some(
+            div()
+                .debug_selector(|| format!("AGENT_WSL_ENV_{name}"))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(runtime_section_header(
+                    crate::i18n::text("wsl.env_section"),
+                    None,
+                ))
+                .child(SettingsCard::new([SettingsRow::new(
+                    crate::i18n::text("wsl.env_run_in"),
+                    control,
+                )
+                .wrap_control()
+                .into_any_element()]))
+                .child(runtime_section_caption(caption))
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn render_wsl_executable_section(
+        &self,
+        runtime: &RuntimeExecutableStatus,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let name = runtime.name;
+        let wsl = self.status.as_ref().and_then(|status| status.wsl.as_ref());
+        let distro = wsl.and_then(|w| w.distro.as_deref()).unwrap_or("WSL2");
+        let probe = runtime.wsl.as_ref();
+        let pane = cx.entity();
+
+        let (path_text, path_muted, badge) = match probe {
+            Some(probe) if probe.detected_path.is_some() => {
+                let path = probe.detected_path.clone().unwrap_or_default();
+                let badge = if probe.below_minimum {
+                    Badge::new(
+                        crate::i18n::tf(
+                            "wsl.chip_below_min",
+                            &[("runtime", runtime.display_name.clone())],
+                        ),
+                        Tone::Warning,
+                    )
+                } else if let Some(version) = &probe.installed_version {
+                    Badge::new(
+                        crate::i18n::tf("wsl.executable_ready", &[("version", version.clone())]),
+                        Tone::Accent,
+                    )
+                } else {
+                    Badge::new(
+                        crate::i18n::text("wsl.executable_ready_no_version"),
+                        Tone::Accent,
+                    )
+                };
+                (path, false, Some(badge))
+            }
+            Some(probe)
+                if probe.error.is_some()
+                    || wsl.is_some_and(|w| {
+                        w.state == WslDistroState::Running || w.captured_at.is_some()
+                    }) =>
+            {
+                (
+                    crate::i18n::tf("wsl.executable_not_found", &[("distro", distro.to_owned())]),
+                    true,
+                    Some(Badge::new(crate::i18n::text("ui.not_found"), Tone::Danger)),
+                )
+            }
+            _ => (
+                crate::i18n::text("wsl.executable_not_probed").to_owned(),
+                true,
+                Some(Badge::new(
+                    crate::i18n::text("wsl.state_stopped_cached"),
+                    Tone::Muted,
+                )),
+            ),
+        };
+
+        let below_min_alert = probe.filter(|p| p.below_minimum).map(|p| {
+            let version = p.installed_version.clone().unwrap_or_default();
+            let min_version = p
+                .min_version
+                .clone()
+                .or_else(|| runtime.min_version.clone())
+                .unwrap_or_default();
+            InlineAlert::new(
+                Tone::Warning,
+                crate::i18n::tf(
+                    "wsl.below_minimum_notice",
+                    &[
+                        ("runtime", runtime.display_name.clone()),
+                        ("version", version),
+                        ("min_version", min_version),
+                        ("distro", distro.to_owned()),
+                    ],
+                ),
+            )
+        });
+
+        let refresh_button = Button::new(
+            SharedString::from(format!("agent-wsl-refresh-{name}")),
+            if self.wsl_waking {
+                crate::i18n::text("wsl.waking")
+            } else {
+                crate::i18n::text("wsl.wake_and_refresh")
+            },
+        )
+        .debug_selector(format!("AGENT_WSL_REFRESH_{name}"))
+        .icon("refresh-cw.svg")
+        .size(ButtonSize::Sm)
+        .variant(ButtonVariant::Secondary)
+        .loading(self.wsl_waking)
+        .disabled(self.wsl_waking || !wsl.is_some_and(|w| w.available))
+        .on_press(move |_, cx| {
+            pane.update(cx, |this, cx| this.wake_refresh_wsl(cx));
+        });
+
+        div()
+            .debug_selector(|| format!("AGENT_WSL_EXECUTABLE_{name}"))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(runtime_section_header(
+                crate::i18n::text("ui.executable"),
+                None,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .rounded(rems(8. / 16.))
+                    .border_1()
+                    .border_color(theme::border())
+                    .bg(theme::panel())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(theme::UI_MONOSPACE_FONT)
+                                    .text_size(theme::text_meta())
+                                    .text_color(if path_muted {
+                                        theme::muted()
+                                    } else {
+                                        theme::text()
                                     })
-                                })),
-                        )
-                        .child(runtime_section_caption(crate::i18n::text(
-                            "ui.agent_executable_hint",
-                        ))),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(runtime_section_header(
-                            crate::i18n::text("ui.defaults"),
-                            None,
-                        ))
-                        .child(
-                            runtime_property_line(name, "MODEL", crate::i18n::text("ui.model"))
-                                .child(runtime_property_value(runtime_default_value(
-                                    runtime.default_model.as_deref(),
-                                )))
-                                .child(div().text_color(theme::muted()).child("·"))
-                                .child(
-                                    div()
-                                        .text_color(theme::muted())
-                                        .child(crate::i18n::text("ui.effort")),
-                                )
-                                .child(runtime_property_value(runtime_default_effort_value(
-                                    runtime.default_effort.as_deref(),
-                                ))),
-                        )
-                        .child(runtime_section_caption(crate::i18n::text(
-                            "ui.agent_defaults_hint",
-                        ))),
-                )
-            })
+                                    .child(path_text),
+                            )
+                            .children(badge),
+                    )
+                    .child(refresh_button),
+            )
+            .children(below_min_alert)
+            .child(runtime_section_caption(crate::i18n::tf(
+                "wsl.executable_wsl_hint",
+                &[("distro", distro.to_owned())],
+            )))
             .into_any_element()
     }
 }
@@ -1106,6 +1571,7 @@ impl Render for AgentsPane {
                                 ))
                             }),
                     )
+                    .children(status.wsl.as_ref().map(|wsl| self.render_wsl_card(wsl, cx)))
                     .children(if not_installed.is_empty() {
                         (!status.shell.checking).then(|| {
                             runtime_section_caption(crate::i18n::text(ALL_AGENTS_INSTALLED))

@@ -26,7 +26,7 @@ On first launch, Runner opens **Setup** in place of the launcher so you can chec
 2. Open your usual terminal (or click **Open terminal** from Setup) and run the agent. Complete its sign-in or provider configuration and confirm it can answer a prompt.
 3. Click **Recheck** in Setup, or **Refresh** in **Settings → Agents**, after installing Node.js or an agent CLI. Confirm the agent is enabled and that Runner shows its executable and version; use **Browse** to select its executable if it is outside `PATH`.
 
-On Windows, agents run natively without WSL. Claude Code and pi's bash tool need Git for Windows; npm-installed CLIs also need Node.js. PowerShell 7 is optional.
+On Windows, agents run natively by default without WSL. Claude Code and pi's bash tool need Git for Windows; npm-installed CLIs also need Node.js. PowerShell 7 is optional. You can also run the four first-tier agents (**Codex**, **Claude Code**, **Antigravity CLI**, and **pi**) inside your default **WSL2** distribution: open **Settings → Agents**, inspect the **WSL2** card (click **Wake & refresh** if your distribution is stopped), and switch an agent’s **Environment** to **WSL2**. WSL2 execution requires a WSL2 default distribution (`wsl --set-version <distro> 2`) with Windows interop enabled (`[interop] enabled=true` in `/etc/wsl.conf`).
 
 Runner does not supply agent subscriptions, and automatic installs cover only npm-packaged CLIs when `npm` is on `PATH` (vendor shell scripts remain manual via **Guide** and **Copy**). Where supported, **Settings → Agents** also offers **Update** when a newer CLI version is available. Both **Install** and **Update** run in background terminal tasks.
 

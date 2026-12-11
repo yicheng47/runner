@@ -15,6 +15,7 @@ pub(super) type ConversationCheck = Box<dyn FnOnce() -> Option<bool> + Send>;
 
 /// A session with an account origin checks that folder through the adapter's
 /// accounts hook; every other chat asks its runtime adapter directly.
+#[cfg(test)]
 pub(super) fn conversation_exists(
     adapter: &dyn crate::runtimes::RuntimeAdapter,
     account_origin: Option<&Path>,
@@ -22,10 +23,30 @@ pub(super) fn conversation_exists(
     env: &HashMap<String, String>,
     key: &str,
 ) -> Option<bool> {
-    if let (Some(accounts), Some(origin)) = (adapter.accounts(), account_origin) {
-        return accounts.conversation_exists_in(origin, cwd, key);
+    conversation_exists_for_target(adapter, account_origin, cwd, env, key, None)
+}
+
+pub(super) fn conversation_exists_for_target(
+    adapter: &dyn crate::runtimes::RuntimeAdapter,
+    account_origin: Option<&Path>,
+    cwd: Option<&str>,
+    env: &HashMap<String, String>,
+    key: &str,
+    target: Option<&crate::runtimes::RuntimeTargetContext>,
+) -> Option<bool> {
+    if !target.is_some_and(crate::runtimes::RuntimeTargetContext::is_wsl) {
+        if let (Some(accounts), Some(origin)) = (adapter.accounts(), account_origin) {
+            return accounts.conversation_exists_in(origin, cwd, key);
+        }
     }
-    adapter.conversation_exists(key, &crate::runtimes::ProbeContext { cwd, role_env: env })
+    adapter.conversation_exists(
+        key,
+        &crate::runtimes::ProbeContext {
+            cwd,
+            role_env: env,
+            target,
+        },
+    )
 }
 
 // `log::set_logger` is once per process and a remote test owns it.

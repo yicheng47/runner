@@ -27,8 +27,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 #[cfg(unix)]
 const STDOUT_DRAIN_GRACE: Duration = Duration::from_millis(500);
 
-#[cfg(any(unix, test))]
-const CAPTURED_VARS: &[&str] = &[
+pub(crate) const CAPTURED_VARS: &[&str] = &[
     "PATH",
     "HTTP_PROXY",
     "HTTPS_PROXY",

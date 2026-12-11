@@ -16,6 +16,8 @@ pub(crate) const ONBOARDING_COMPLETED_KEY: &str = "onboarding_completed";
 const LOGIN_SHELL_ENV_LKG_KEY: &str = "login_shell_env_lkg";
 const RUNTIME_OVERRIDES_KEY: &str = "runtime_overrides";
 const RUNTIME_LAUNCH_OPTIONS_KEY: &str = "runtime_launch_options";
+const RUNTIME_EXECUTION_PREFERENCES_KEY: &str = "runtime_execution_preferences";
+const WSL_DISCOVERY_LKG_KEY: &str = "wsl_discovery_lkg";
 const TERMINAL_PALETTE_KEY: &str = "terminal_palette";
 const USAGE_LKG_KEY: &str = "usage_lkg";
 const FILES_RECENT_FOLDERS_KEY: &str = "files_recent_folders";
@@ -245,6 +247,68 @@ pub fn set_runtime_override(pool: &DbPool, runtime: &str, path: Option<&str>) ->
         RUNTIME_OVERRIDES_KEY,
         &serde_json::to_string(&overrides)?,
     )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn runtime_execution_preferences(
+    pool: &DbPool,
+) -> Result<BTreeMap<String, runner_core::wsl_paths::ExecutionPreference>> {
+    let conn = pool.get()?;
+    Ok(app_state_get(&conn, RUNTIME_EXECUTION_PREFERENCES_KEY)?
+        .map(|value| serde_json::from_str(&value))
+        .transpose()?
+        .unwrap_or_default())
+}
+
+pub fn set_runtime_execution_preference(
+    pool: &DbPool,
+    runtime: Runtime,
+    preference: runner_core::wsl_paths::ExecutionPreference,
+) -> Result<()> {
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut prefs: BTreeMap<String, runner_core::wsl_paths::ExecutionPreference> =
+        app_state_get(&tx, RUNTIME_EXECUTION_PREFERENCES_KEY)?
+            .map(|value| serde_json::from_str(&value))
+            .transpose()?
+            .unwrap_or_default();
+    if preference.is_native() {
+        prefs.remove(runtime.key());
+    } else {
+        prefs.insert(runtime.key().to_owned(), preference);
+    }
+    app_state_set(
+        &tx,
+        RUNTIME_EXECUTION_PREFERENCES_KEY,
+        &serde_json::to_string(&prefs)?,
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn wsl_discovery_lkg(pool: &DbPool) -> Result<BTreeMap<String, crate::wsl::WslLkgSnapshot>> {
+    let conn = pool.get()?;
+    Ok(app_state_get(&conn, WSL_DISCOVERY_LKG_KEY)?
+        .map(|value| serde_json::from_str(&value))
+        .transpose()?
+        .unwrap_or_default())
+}
+
+pub fn set_wsl_discovery_lkg(
+    pool: &DbPool,
+    distro: &str,
+    snapshot: &crate::wsl::WslLkgSnapshot,
+) -> Result<()> {
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut map: BTreeMap<String, crate::wsl::WslLkgSnapshot> =
+        app_state_get(&tx, WSL_DISCOVERY_LKG_KEY)?
+            .map(|value| serde_json::from_str(&value))
+            .transpose()?
+            .unwrap_or_default();
+    map.insert(distro.to_owned(), snapshot.clone());
+    app_state_set(&tx, WSL_DISCOVERY_LKG_KEY, &serde_json::to_string(&map)?)?;
     tx.commit()?;
     Ok(())
 }

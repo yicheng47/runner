@@ -33,9 +33,9 @@ pub(crate) fn is_managed_worktree(main_checkout: &Path, entry_path: &Path) -> bo
     same_normalized_checkout_path(parent, &managed_worktrees_root(main_checkout))
 }
 
-fn require_git(files: &FilesService) -> Result<Git> {
+fn require_git(files: &FilesService, dir: &Path) -> Result<Git> {
     files
-        .git()
+        .git_for(dir)
         .ok_or_else(|| Error::msg("git executable was not found"))
 }
 
@@ -294,7 +294,7 @@ fn ensure_worktrees_excluded(git: &Git, main_checkout: &Path, common_dir: &Path)
 }
 
 fn remove_prunable_registration(git: &Git, main_checkout: &Path, path: &Path) -> Result<()> {
-    let path_str = path.to_string_lossy();
+    let path_str = git.path_arg_for_git(path);
     run_git_checked(git, main_checkout, &["worktree", "remove", "--", &path_str])?;
     Ok(())
 }
@@ -827,7 +827,7 @@ impl FilesService {
     }
 
     pub fn worktree_default_base(&self, dir: &Path) -> Result<Option<WorktreeDefaultBase>> {
-        let git = require_git(self)?;
+        let git = require_git(self, dir)?;
         let ctx = repo_context(&git, dir)?;
         Ok(
             resolve_default_base_in_main(&git, &ctx.main_checkout)?.map(|branch| {
@@ -845,7 +845,7 @@ impl FilesService {
         branch: &str,
         base: Option<&str>,
     ) -> Result<WorktreeNameCheck> {
-        let git = require_git(self)?;
+        let git = require_git(self, dir)?;
         let ctx = repo_context(&git, dir)?;
         if let Err(error) = validate_branch_name(&git, &ctx.main_checkout, branch) {
             return Ok(WorktreeNameCheck::Invalid {
@@ -906,7 +906,7 @@ impl FilesService {
         branch: &str,
         base: Option<&str>,
     ) -> Result<WorktreeCreated> {
-        let git = require_git(self)?;
+        let git = require_git(self, dir)?;
         let initial_ctx = repo_context(&git, dir)?;
         validate_branch_name(&git, &initial_ctx.main_checkout, branch)?;
 
@@ -934,7 +934,7 @@ impl FilesService {
             return Err(Error::msg(reason));
         }
 
-        let target_str = target_path.to_string_lossy().into_owned();
+        let target_str = git.path_arg_for_git(&target_path);
         if local_branch_commit(&git, &ctx.main_checkout, branch)?.is_some() {
             run_git_checked(
                 &git,
@@ -973,7 +973,7 @@ impl FilesService {
     }
 
     pub fn worktree_list(&self, dir: &Path) -> Result<WorktreeList> {
-        let git = require_git(self)?;
+        let git = require_git(self, dir)?;
         let ctx = repo_context(&git, dir)?;
         let worktrees = ctx
             .entries
@@ -1003,7 +1003,7 @@ impl FilesService {
         target: &str,
     ) -> Result<WorktreeRemoved> {
         let _gate = self.worktree_gate.write();
-        let git = require_git(self)?;
+        let git = require_git(self, dir)?;
         let initial_ctx = repo_context(&git, dir)?;
         let lock = self.repo_lock(&initial_ctx.main_checkout);
         let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -1019,7 +1019,7 @@ impl FilesService {
     ) -> Result<WorktreeRemoved> {
         // Lock order: worktree_gate -> repo_lock -> db pool, matching start/unarchive paths.
         let _gate = self.worktree_gate.write();
-        let git = require_git(self)?;
+        let git = require_git(self, dir)?;
         let initial_ctx = repo_context(&git, dir)?;
         let lock = self.repo_lock(&initial_ctx.main_checkout);
         let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -1060,7 +1060,7 @@ impl FilesService {
         #[cfg(test)]
         self.worktree_gate.fire_before_git_remove();
 
-        let path_str = norm_path.to_string_lossy().into_owned();
+        let path_str = git.path_arg_for_git(&norm_path);
         run_git_checked(
             git,
             &ctx.main_checkout,
@@ -1088,12 +1088,17 @@ impl FilesService {
         deadline: Option<std::time::Instant>,
         resolve_hint: impl FnOnce() -> Result<Option<PathBuf>> + Send + 'static,
     ) -> Result<WorktreeCheckout> {
+        // Pre-P9NP non-waking guard: passive sidebar/tab checkout probes must
+        // never wake a stopped WSL2 distribution (#988).
+        if self.stopped_wsl_distro(cwd).is_some() {
+            return Ok(WorktreeCheckout::Plain { missing: false });
+        }
         let git_lookup = self.git_lookup();
         let cwd_owned = cwd.to_path_buf();
         self.path_lookup
             .run_with_deadline(cwd, deadline, move |budget| {
                 let op_deadline = std::time::Instant::now() + budget;
-                let git = git_lookup.find().map(|git| {
+                let git = git_lookup.find_for(&cwd_owned).map(|git| {
                     git.with_timeout(
                         op_deadline.saturating_duration_since(std::time::Instant::now()),
                     )
@@ -1197,11 +1202,14 @@ impl FilesService {
     }
 
     pub(crate) fn linked_main_checkout(&self, dir: &Path) -> Result<Option<PathBuf>> {
+        if self.stopped_wsl_distro(dir).is_some() {
+            return Ok(None);
+        }
         let git_lookup = self.git_lookup();
         let dir_owned = dir.to_path_buf();
         self.path_lookup.run(dir, move |budget| {
             let op_deadline = std::time::Instant::now() + budget;
-            let Some(git) = git_lookup.find() else {
+            let Some(git) = git_lookup.find_for(&dir_owned) else {
                 return Ok(None);
             };
             let git =
@@ -1215,6 +1223,9 @@ impl FilesService {
         cwd: &Path,
         project_cwd_hint: Option<&Path>,
     ) -> Result<Option<MissingWorktreeInfo>> {
+        if self.stopped_wsl_distro(cwd).is_some() {
+            return Ok(None);
+        }
         let git_lookup = self.git_lookup();
         let cwd_owned = cwd.to_path_buf();
         let hint_owned = project_cwd_hint.map(Path::to_path_buf);
@@ -1223,7 +1234,7 @@ impl FilesService {
             if is_existing_dir(&cwd_owned) {
                 return Ok(None);
             }
-            let Some(git) = git_lookup.find() else {
+            let Some(git) = git_lookup.find_for(&cwd_owned) else {
                 return Ok(None);
             };
             let git =
@@ -1269,7 +1280,7 @@ impl FilesService {
         let Some(info) = self.probe_missing_worktree(cwd, project_cwd_hint)? else {
             return Ok(None);
         };
-        let Some(git) = self.git() else {
+        let Some(git) = self.git_for(&info.main_checkout) else {
             return Ok(None);
         };
 
@@ -1301,7 +1312,7 @@ impl FilesService {
             &branch,
         )?;
 
-        let target_str = info.worktree_root.to_string_lossy().into_owned();
+        let target_str = git.path_arg_for_git(&info.worktree_root);
         if let Err(error) = run_git_checked(
             &git,
             &info.main_checkout,
@@ -1322,7 +1333,10 @@ impl FilesService {
         cwd: &Path,
         project_cwd_hint: Option<&Path>,
     ) -> Result<Option<PathBuf>> {
-        let Some(git) = self.git() else {
+        if self.stopped_wsl_distro(cwd).is_some() {
+            return Ok(None);
+        }
+        let Some(git) = self.git_for(cwd) else {
             return Ok(None);
         };
 

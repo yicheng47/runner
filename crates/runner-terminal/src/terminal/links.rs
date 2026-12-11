@@ -17,9 +17,16 @@ const MAX_URL_SCHEME_PREFIX_LEN: usize = "vscode-insiders://".len();
 const EDITOR_SCHEMES: &[&str] = &["vscode", "vscode-insiders", "cursor", "windsurf", "zed"];
 const KNOWN_OPAQUE_URI_SCHEMES: &[&str] = &["about", "data", "javascript", "mailto", "tel", "urn"];
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WslLinkContext {
+    pub distro: String,
+    pub automount_root: String,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct FileLinkContext {
     pub extra_root: Option<PathBuf>,
+    pub wsl: Option<WslLinkContext>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -69,13 +76,19 @@ impl TerminalLink {
 struct ProbeBudget<'a> {
     remaining: usize,
     is_file: &'a mut dyn FnMut(&Path) -> bool,
+    wsl: Option<&'a WslLinkContext>,
 }
 
 impl<'a> ProbeBudget<'a> {
-    fn new(limit: usize, is_file: &'a mut dyn FnMut(&Path) -> bool) -> Self {
+    fn new(
+        limit: usize,
+        is_file: &'a mut dyn FnMut(&Path) -> bool,
+        wsl: Option<&'a WslLinkContext>,
+    ) -> Self {
         Self {
             remaining: limit,
             is_file,
+            wsl,
         }
     }
 
@@ -278,12 +291,12 @@ fn terminal_hyperlink_at(
         let Some(target) = file_target_from_uri(uri) else {
             return Osc8Lookup::Rejected;
         };
-        target
+        translate_wsl_link_target(target, budget.wsl)
     } else if strip_editor_file_scheme(uri).is_some() {
         let Some(target) = file_target_from_editor_uri(uri) else {
             return Osc8Lookup::Rejected;
         };
-        target
+        translate_wsl_link_target(target, budget.wsl)
     } else {
         match classify_osc8_uri(uri, cfg!(windows)) {
             Osc8SchemeKind::Url => LinkTarget::Url(uri.to_owned()),
@@ -395,23 +408,44 @@ fn link_rows_joined(view: &ScreenView<'_>, line: Line) -> bool {
     }
 }
 
+#[cfg(test)]
 pub(super) fn terminal_link_at(
     view: &ScreenView<'_>,
     point: Point,
     cwds: &[&Path],
 ) -> Option<TerminalLink> {
-    let mut is_file =
-        |path: &Path| std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file());
-    terminal_link_at_with_prober(view, point, cwds, &mut is_file)
+    terminal_link_at_with_wsl(view, point, cwds, None)
 }
 
+pub(super) fn terminal_link_at_with_wsl(
+    view: &ScreenView<'_>,
+    point: Point,
+    cwds: &[&Path],
+    wsl: Option<&WslLinkContext>,
+) -> Option<TerminalLink> {
+    let mut is_file =
+        |path: &Path| std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file());
+    terminal_link_at_with_prober_and_wsl(view, point, cwds, wsl, &mut is_file)
+}
+
+#[cfg(test)]
 pub(super) fn terminal_link_at_with_prober(
     view: &ScreenView<'_>,
     point: Point,
     cwds: &[&Path],
     is_file: &mut dyn FnMut(&Path) -> bool,
 ) -> Option<TerminalLink> {
-    let mut budget = ProbeBudget::new(MAX_LINK_PATH_PROBES, is_file);
+    terminal_link_at_with_prober_and_wsl(view, point, cwds, None, is_file)
+}
+
+pub(super) fn terminal_link_at_with_prober_and_wsl(
+    view: &ScreenView<'_>,
+    point: Point,
+    cwds: &[&Path],
+    wsl: Option<&WslLinkContext>,
+    is_file: &mut dyn FnMut(&Path) -> bool,
+) -> Option<TerminalLink> {
+    let mut budget = ProbeBudget::new(MAX_LINK_PATH_PROBES, is_file, wsl);
     terminal_link_at_with_hard_breaks(view, point, cwds, true, &mut budget)
 }
 
@@ -453,9 +487,9 @@ fn terminal_link_at_with_hard_breaks(
     if let Some(uri_range) = find_uri_range_overlapping(&text, hit_cell) {
         let uri = &text[uri_range.clone()];
         let target = if strip_file_scheme(uri).is_some() {
-            file_target_from_uri(uri)?
+            translate_wsl_link_target(file_target_from_uri(uri)?, budget.wsl)
         } else if strip_editor_file_scheme(uri).is_some() {
-            file_target_from_editor_uri(uri)?
+            translate_wsl_link_target(file_target_from_editor_uri(uri)?, budget.wsl)
         } else {
             LinkTarget::Url(uri.to_owned())
         };
@@ -1870,6 +1904,48 @@ pub(super) fn candidate_paths(
     unique
 }
 
+fn translate_wsl_link_target(target: LinkTarget, wsl: Option<&WslLinkContext>) -> LinkTarget {
+    let Some(wsl) = wsl else {
+        return target;
+    };
+    match target {
+        LinkTarget::File { path, line, column } => {
+            let raw = path.to_string_lossy();
+            let path = if raw.starts_with('/') {
+                PathBuf::from(runner_core::wsl_paths::linux_to_host_path(
+                    &wsl.distro,
+                    &raw,
+                    &wsl.automount_root,
+                ))
+            } else {
+                path
+            };
+            LinkTarget::File { path, line, column }
+        }
+        other => other,
+    }
+}
+
+pub(super) fn candidate_paths_with_wsl(
+    candidate: &str,
+    cwds: &[&Path],
+    home: Option<&Path>,
+    windows: bool,
+    wsl: Option<&WslLinkContext>,
+) -> Vec<PathBuf> {
+    if let Some(wsl) = wsl {
+        if candidate.starts_with('/') {
+            let mapped = runner_core::wsl_paths::linux_to_host_path(
+                &wsl.distro,
+                candidate,
+                &wsl.automount_root,
+            );
+            return vec![PathBuf::from(normalize_windows_path(&mapped))];
+        }
+    }
+    candidate_paths(candidate, cwds, home, windows)
+}
+
 fn resolve_file_candidate_verbatim(
     candidate: &str,
     cwds: &[&Path],
@@ -1880,7 +1956,8 @@ fn resolve_file_candidate_verbatim(
     }
     let home = strip_tilde_prefix(candidate, cfg!(windows))
         .and_then(|_| runner_core::app_paths::home_dir());
-    candidate_paths(candidate, cwds, home.as_deref(), cfg!(windows))
+    let wsl = budget.wsl;
+    candidate_paths_with_wsl(candidate, cwds, home.as_deref(), cfg!(windows), wsl)
         .into_iter()
         .find(|path| budget.probe(path))
 }

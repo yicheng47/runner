@@ -77,16 +77,17 @@ async fn resolve_remove_target(
     cwd: Option<&Path>,
     target: &str,
 ) -> Result<(String, String), CliError> {
+    let translated_target = translate_wsl_path_like_arg(target, false)?;
     if project.is_some() || cwd.is_some() {
         let dir = resolve_worktree_dir(client, project, cwd).await?;
-        return Ok((dir, target.to_owned()));
+        return Ok((dir, translated_target));
     }
-    let target_path = Path::new(target);
+    let target_path = Path::new(&translated_target);
     if target_path.is_absolute() {
         if let Some(dir) = target_path.ancestors().find(|p| p.is_dir()) {
-            return Ok((absolute_path(dir)?, target.to_owned()));
+            return Ok((absolute_path(dir)?, translated_target));
         }
     }
     let dir = absolute_path(Path::new("."))?;
-    Ok((dir, target.to_owned()))
+    Ok((dir, translated_target))
 }

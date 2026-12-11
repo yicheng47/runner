@@ -96,3 +96,10 @@ Runner 仅支持 **OpenCode v2（2.1.0 或更新版本）** 并以 `opencode --s
 ## 智能体更新需要处理
 
 **可能正在等待你的输入（May be waiting for your input）** 是根据安装程序安静的提示状态作出的推测。Runner 不会自动打开任何窗口。打开后台任务列表并选择 **回答（Answer）**，才会将焦点交给安装程序终端；**隐藏（Hide）**、Escape 与关闭按钮都会让它继续运行。失败的更新提供 **重试（Retry）** 与 **显示输出（Show output）**。如果停止更新后可执行文件损坏，请在保留的任务行选择 **重新安装（Reinstall）**。
+
+## Windows WSL2 智能体无法启动或未找到
+
+1. **检测到 WSL1：** Runner 需要 WSL2。请运行 `wsl --set-version <distro> 2` 升级默认发行版，然后在 **设置 → 智能体** 的 **WSL2** 卡片中点击 **唤醒并刷新（Wake & refresh）**。
+2. **Windows 互操作已禁用：** Runner 通过 WSL 互操作将 WSL2 内的 `runner` CLI 调用与钩子桥接到 Windows 侧 `runnerd`。请确认 `/etc/wsl.conf` 中启用了 `[interop] enabled=true`，运行 `wsl --shutdown` 重启 WSL 后点击 **唤醒并刷新**。
+3. **登录 `PATH` 中未找到智能体 CLI（例如使用 `nvm`、`fnm`、`mise`、`volta`）：** Runner 会探测默认 WSL 用户的登录 Shell（`~/.profile`、`~/.bash_profile` 或 `~/.zprofile` 中的 `PATH`）。请确保版本管理器在登录 Shell 配置中初始化，在 WSL 登录 Shell 中确认 `command -v <agent>` 可找到对应命令，然后点击 **唤醒并刷新**。
+4. **“文件”或“变更”面板中的 WSL2 目录处于已停止状态：** 打开侧边面板时 Runner 不会自动唤醒已停止的 WSL2 发行版。点击面板中的 **唤醒 WSL2（Wake WSL2）** 按钮（或启动任意 WSL2 会话）即可浏览 `\\wsl.localhost\<distro>\…` 目录。

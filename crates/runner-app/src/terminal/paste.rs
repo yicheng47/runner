@@ -1,4 +1,5 @@
 use gpui::{ClipboardEntry, ClipboardItem, ExternalPaths};
+use runner_core::wsl_paths::{host_to_linux_path, ExecutionTarget};
 use runner_core::Runtime;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -10,13 +11,49 @@ pub enum TerminalPaste {
 /// The agent reads the image from the system clipboard itself, as it would in
 /// any terminal, so Runner only sends the agent's image-paste shortcut.
 pub fn image_paste_shortcut(runtime: Option<Runtime>) -> &'static [u8] {
+    image_paste_shortcut_for_target(runtime, cfg!(windows))
+}
+
+/// Target-OS-aware variant of [`image_paste_shortcut`]: a WSL2 session on
+/// Windows runs a Linux agent TUI, so `target_windows` is `false` (#988).
+pub fn image_paste_shortcut_for_target(
+    runtime: Option<Runtime>,
+    target_windows: bool,
+) -> &'static [u8] {
     runner_core::protocol::runtime_metadata::for_key(runtime.map(Runtime::key).unwrap_or_default())
-        .image_paste_shortcut(cfg!(windows))
+        .image_paste_shortcut(target_windows)
+}
+
+pub fn translate_host_path_for_target(
+    path: &str,
+    target: &ExecutionTarget,
+    automount_root: &str,
+) -> String {
+    match target {
+        ExecutionTarget::Native => path.to_owned(),
+        ExecutionTarget::Wsl2 { distro, .. } => {
+            host_to_linux_path(path, distro, automount_root).unwrap_or_else(|_| path.to_owned())
+        }
+    }
 }
 
 pub fn resolve_terminal_paste(
     item: Option<&ClipboardItem>,
     file_paths: impl FnOnce() -> Vec<String>,
+) -> Option<TerminalPaste> {
+    resolve_terminal_paste_for_target(
+        item,
+        file_paths,
+        &ExecutionTarget::Native,
+        runner_core::wsl_paths::DEFAULT_AUTOMOUNT_ROOT,
+    )
+}
+
+pub fn resolve_terminal_paste_for_target(
+    item: Option<&ClipboardItem>,
+    file_paths: impl FnOnce() -> Vec<String>,
+    target: &ExecutionTarget,
+    automount_root: &str,
 ) -> Option<TerminalPaste> {
     if item.is_some_and(|item| {
         item.entries()
@@ -40,7 +77,11 @@ pub fn resolve_terminal_paste(
             .collect();
     }
     if !paths.is_empty() {
-        return Some(TerminalPaste::Text(format_pasted_paths(&paths)));
+        let translated: Vec<String> = paths
+            .iter()
+            .map(|path| translate_host_path_for_target(path, target, automount_root))
+            .collect();
+        return Some(TerminalPaste::Text(format_pasted_paths(&translated)));
     }
 
     item.filter(|item| {
@@ -53,10 +94,22 @@ pub fn resolve_terminal_paste(
 }
 
 pub fn dropped_paths_text(paths: &ExternalPaths) -> Option<String> {
+    dropped_paths_text_for_target(
+        paths,
+        &ExecutionTarget::Native,
+        runner_core::wsl_paths::DEFAULT_AUTOMOUNT_ROOT,
+    )
+}
+
+pub fn dropped_paths_text_for_target(
+    paths: &ExternalPaths,
+    target: &ExecutionTarget,
+    automount_root: &str,
+) -> Option<String> {
     let paths: Vec<String> = paths
         .paths()
         .iter()
-        .map(|path| path.to_string_lossy().into_owned())
+        .map(|path| translate_host_path_for_target(&path.to_string_lossy(), target, automount_root))
         .collect();
     (!paths.is_empty()).then(|| format_pasted_paths(&paths))
 }
@@ -189,5 +242,34 @@ mod tests {
             Some(TerminalPaste::Text("/tmp/file-only.png".into()))
         );
         assert_eq!(resolve_terminal_paste(None, Vec::new), None);
+    }
+
+    #[test]
+    fn wsl_target_uses_linux_image_shortcut_and_translates_dropped_paths() {
+        assert_eq!(
+            image_paste_shortcut_for_target(Some(Runtime::ClaudeCode), true),
+            b"\x1bv"
+        );
+        assert_eq!(
+            image_paste_shortcut_for_target(Some(Runtime::ClaudeCode), false),
+            b"\x16"
+        );
+        let wsl = ExecutionTarget::Wsl2 {
+            distro: "Ubuntu".into(),
+            user: "alice".into(),
+        };
+        let paths = ExternalPaths(
+            [
+                r"D:\work\two words\clip.png",
+                r"\\wsl.localhost\Ubuntu\home\alice\repo\src\main.rs",
+            ]
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+        );
+        assert_eq!(
+            dropped_paths_text_for_target(&paths, &wsl, "/mnt"),
+            Some("'/mnt/d/work/two words/clip.png' /home/alice/repo/src/main.rs".into())
+        );
     }
 }

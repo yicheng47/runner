@@ -31,6 +31,9 @@ pub struct SessionRow {
     /// NULL means capture is pending, unavailable, or intentionally
     /// failed closed.
     pub agent_session_key: Option<String>,
+    /// Execution target pinned at creation (`Native` or `Wsl2 { distro, user }`).
+    #[serde(default, skip_serializing_if = "ExecutionTarget::is_native")]
+    pub execution_target: ExecutionTarget,
 }
 
 /// One row per direct-chat *session* in the sidebar SESSION tray. Each
@@ -94,6 +97,9 @@ pub struct DirectSessionEntry {
     /// direct URL. `listRecentDirect` filters these out at SQL, so
     /// rows from that surface always carry `archived_at: None`.
     pub archived_at: Option<Timestamp>,
+    /// Execution target pinned at creation (`Native` or `Wsl2 { distro, user }`).
+    #[serde(default, skip_serializing_if = "ExecutionTarget::is_native")]
+    pub execution_target: ExecutionTarget,
 }
 
 impl DirectSessionEntry {
@@ -182,4 +188,8 @@ pub struct StartDirectSessionArgs {
     /// Optional first user turn sent once the direct chat starts.
     #[serde(default)]
     pub initial_prompt: Option<String>,
+    /// Optional explicit execution target override (`--target native|wsl`).
+    /// When omitted, inherits the runtime's configured preference in Settings → Agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_target: Option<TargetOverride>,
 }

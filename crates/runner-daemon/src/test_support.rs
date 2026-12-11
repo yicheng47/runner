@@ -70,8 +70,12 @@ pub(crate) fn test_core_in_with_runtime(
         Arc::clone(&runtime_discovery),
         runtime,
     );
+    let wsl = Arc::new(crate::wsl::WslService::new());
+    files.set_wsl(Arc::clone(&wsl));
+    files.set_app_data_dir(app_data_dir.clone());
     sessions.set_runtime_events(events.clone());
     sessions.set_path_lookup(files.path_lookup());
+    sessions.set_wsl(Arc::clone(&wsl));
     AppCore {
         remote: Default::default(),
         db: Arc::new(db::open_in_memory().unwrap()),
@@ -80,6 +84,7 @@ pub(crate) fn test_core_in_with_runtime(
         files,
         runtime_shell_env,
         runtime_discovery,
+        wsl,
         usage: Arc::new(crate::usage::UsageService::default()),
         telemetry: Arc::new(crate::telemetry::TelemetryService::without_network()),
         claude_accounts: Arc::new(

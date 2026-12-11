@@ -49,6 +49,7 @@ fn opencode_optional_extensions_keep_existing_agents_on_baseline() {
                         codex_tui_workspace: false,
                         system_prompt: None,
                         first_turn: Some("fixture prompt"),
+                        target: None,
                     })
                     .is_empty(),
                 "{runtime:?} resuming={resuming}"
@@ -360,4 +361,248 @@ fn accounts_hook_defaults_to_none_for_other_runtimes() {
         );
     }
     assert!(for_key("unknown").accounts().is_none());
+}
+
+#[test]
+fn wsl_target_context_translates_transcript_paths_and_env_overrides() {
+    let target = runner_core::wsl_paths::ExecutionTarget::Wsl2 {
+        distro: "Ubuntu".into(),
+        user: "alice".into(),
+    };
+    assert_eq!(
+        translate_target_transcript_path(
+            &target,
+            "/mnt",
+            PathBuf::from("/home/alice/.claude/projects/repo/session.jsonl"),
+        ),
+        PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\.claude\projects\repo\session.jsonl")
+    );
+    assert_eq!(
+        translate_target_transcript_path(&target, "/mnt", PathBuf::from("/mnt/d/work/t.jsonl")),
+        PathBuf::from(r"D:\work\t.jsonl")
+    );
+    assert_eq!(
+        translate_target_transcript_path(&target, "/", PathBuf::from("/d/work/t.jsonl")),
+        PathBuf::from(r"D:\work\t.jsonl")
+    );
+
+    let ctx = RuntimeTargetContext {
+        target_os: TargetOs::Linux,
+        execution_target: target,
+        target_home: Some("/home/alice".into()),
+        target_cwd: Some("/home/alice/repo".into()),
+        host_home: Some(PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice")),
+        host_cwd: Some(PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\repo")),
+        target_session_dir: Some("/home/alice/.cache/runner/sessions/s1".into()),
+        host_session_dir: None,
+        target_runner_exe: Some("/home/alice/.cache/runner/sessions/s1/bin/runner".into()),
+        automount_root: "/mnt".into(),
+        captured_env: Default::default(),
+    };
+    assert_eq!(
+        ctx.resolve_target_env_dir_on_host("~/.codex-alt", None),
+        Some(PathBuf::from(
+            r"\\wsl.localhost\Ubuntu\home\alice\.codex-alt"
+        ))
+    );
+    assert_eq!(
+        ctx.resolve_target_env_dir_on_host("rel-claude", None),
+        Some(PathBuf::from(
+            r"\\wsl.localhost\Ubuntu\home\alice\repo\rel-claude"
+        ))
+    );
+    assert_eq!(
+        ctx.resolve_target_env_dir_on_host("/mnt/c/shared/pi", None),
+        Some(PathBuf::from(r"C:\shared\pi"))
+    );
+}
+
+#[test]
+fn wsl_gitdir_entry_maps_leading_slash_linux_paths_for_worktree_trust() {
+    let base = Path::new(r"\\wsl.localhost\Ubuntu\home\alice\repo\.worktrees\feat");
+    assert_eq!(
+        helpers::resolve_gitdir_entry(
+            base,
+            "/home/alice/repo/.git/worktrees/feat",
+            Some(("Ubuntu", "/mnt")),
+        ),
+        PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\repo\.git\worktrees\feat")
+    );
+    assert_eq!(
+        helpers::resolve_gitdir_entry(
+            base,
+            "/mnt/d/repo/.git/worktrees/feat",
+            Some(("Ubuntu", "/mnt"))
+        ),
+        PathBuf::from(r"D:\repo\.git\worktrees\feat")
+    );
+}
+
+#[test]
+fn wsl_codex_trust_is_case_sensitive_and_hooks_forward_wsl_interop() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config.toml");
+    codex::codex_trust::seed_project_trust_key_at("/home/alice/MyRepo", &config).unwrap();
+    assert!(codex::codex_trust::trust_decided_linux_keys(
+        Some("/home/alice/MyRepo"),
+        Some("/home/alice/MyRepo"),
+        &config,
+    ));
+    assert!(
+        !codex::codex_trust::trust_decided_linux_keys(
+            Some("/home/alice/myrepo"),
+            Some("/home/alice/myrepo"),
+            &config,
+        ),
+        "Linux/WSL2 project trust lookup must remain case-sensitive"
+    );
+
+    let ctx = RuntimeTargetContext {
+        target_os: TargetOs::Linux,
+        execution_target: runner_core::wsl_paths::ExecutionTarget::Wsl2 {
+            distro: "Ubuntu".into(),
+            user: "alice".into(),
+        },
+        target_home: Some("/home/alice".into()),
+        target_cwd: Some("/home/alice/MyRepo".into()),
+        host_home: Some(temp.path().to_path_buf()),
+        host_cwd: Some(PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\MyRepo")),
+        target_session_dir: Some("/home/alice/.cache/runner/sessions/s1".into()),
+        host_session_dir: Some(temp.path().join("s1")),
+        target_runner_exe: Some("/home/alice/.cache/runner/sessions/s1/bin/runner".into()),
+        automount_root: "/mnt".into(),
+        captured_env: Default::default(),
+    };
+    let env = std::collections::BTreeMap::new();
+    let args = adapter(Runtime::Codex).launch_args(&LaunchContext {
+        default_model: None,
+        env: &env,
+        cwd: None,
+        role_args: &[],
+        app_data_dir: Path::new(r"C:\Users\alice\AppData\Roaming\com.wycstudios.runner"),
+        session_id: "s1",
+        resuming: false,
+        mission: false,
+        model: None,
+        effort: None,
+        codex_speed: None,
+        codex_tui_workspace: false,
+        system_prompt: None,
+        first_turn: None,
+        target: Some(&ctx),
+    });
+    let mcp = args
+        .iter()
+        .find(|a| a.starts_with("mcp_servers.runner_hooks="))
+        .expect("codex mcp hook config");
+    assert!(
+        mcp.contains("/home/alice/.cache/runner/sessions/s1/bin/runner"),
+        "{mcp}"
+    );
+    assert!(mcp.contains("\"WSL_INTEROP\""), "{mcp}");
+    assert!(mcp.contains("\"WSL_DISTRO_NAME\""), "{mcp}");
+
+    let dir_args = adapter(Runtime::Codex).mission_dir_args_for_target(
+        Some(Path::new(
+            r"C:\Users\alice\AppData\Roaming\com.wycstudios.runner\missions\m1",
+        )),
+        Some(&ctx),
+    );
+    assert_eq!(
+        dir_args,
+        vec![
+            "--add-dir",
+            "/mnt/c/Users/alice/AppData/Roaming/com.wycstudios.runner/missions/m1"
+        ]
+    );
+}
+
+#[test]
+fn wsl_claude_antigravity_and_pi_launch_args_use_linux_paths_and_posix_quoting() {
+    let temp = tempfile::tempdir().unwrap();
+    let host_session = temp.path().join("session-s1");
+    let ctx = RuntimeTargetContext {
+        target_os: TargetOs::Linux,
+        execution_target: runner_core::wsl_paths::ExecutionTarget::Wsl2 {
+            distro: "Ubuntu".into(),
+            user: "alice".into(),
+        },
+        target_home: Some("/home/alice".into()),
+        target_cwd: Some("/home/alice/repo".into()),
+        host_home: Some(temp.path().to_path_buf()),
+        host_cwd: Some(PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\repo")),
+        target_session_dir: Some("/home/alice/.cache/runner/sessions/s1".into()),
+        host_session_dir: Some(host_session.clone()),
+        target_runner_exe: Some("/home/alice/.cache/runner/sessions/s1/bin/runner".into()),
+        automount_root: "/mnt".into(),
+        captured_env: Default::default(),
+    };
+    let env = std::collections::BTreeMap::new();
+    let app_data = Path::new(r"C:\Users\alice\AppData\Roaming\com.wycstudios.runner");
+    let make_ctx = || LaunchContext {
+        default_model: None,
+        env: &env,
+        cwd: None,
+        role_args: &[],
+        app_data_dir: app_data,
+        session_id: "s1",
+        resuming: false,
+        mission: false,
+        model: None,
+        effort: None,
+        codex_speed: None,
+        codex_tui_workspace: false,
+        system_prompt: None,
+        first_turn: None,
+        target: Some(&ctx),
+    };
+
+    // Claude Code: POSIX command hook using <linux_session_dir>/bin/runner
+    let claude_args = adapter(Runtime::ClaudeCode).launch_args(&make_ctx());
+    let claude_settings = claude_args
+        .windows(2)
+        .find(|w| w[0] == "--settings")
+        .map(|w| w[1].as_str())
+        .unwrap();
+    assert!(
+        claude_settings.contains("'/home/alice/.cache/runner/sessions/s1/bin/runner' hook report"),
+        "{claude_settings}"
+    );
+
+    // Antigravity: POSIX title hook and translated Linux --log-file
+    let agy_args = adapter(Runtime::Antigravity).launch_args(&make_ctx());
+    let agy_log = agy_args
+        .windows(2)
+        .find(|w| w[0] == "--log-file")
+        .map(|w| w[1].as_str())
+        .unwrap();
+    assert!(
+        agy_log.starts_with(
+            "/mnt/c/Users/alice/AppData/Roaming/com.wycstudios.runner/antigravity/logs/s1.log"
+        ),
+        "{agy_log}"
+    );
+    let agy_settings = agy_args
+        .windows(2)
+        .find(|w| w[0] == "--settings")
+        .map(|w| w[1].as_str())
+        .unwrap();
+    assert!(
+        agy_settings.contains("'/home/alice/.cache/runner/sessions/s1/bin/runner' hook title"),
+        "{agy_settings}"
+    );
+
+    // pi: stages runner-status.ts with persistent `hook serve --jsonl` bridge inside session dir
+    let pi_args = adapter(Runtime::Pi).launch_args(&make_ctx());
+    assert!(
+        pi_args
+            .windows(2)
+            .any(|w| w[0] == "-e"
+                && w[1] == "/home/alice/.cache/runner/sessions/s1/runner-status.ts"),
+        "{pi_args:?}"
+    );
+    let staged_ts = std::fs::read_to_string(host_session.join("runner-status.ts")).unwrap();
+    assert!(staged_ts.contains("hook\", \"serve\", \"--jsonl\""));
+    assert!(staged_ts.contains("event.reason !== \"reload\""));
+    assert!(!staged_ts.contains("\r\n"));
 }

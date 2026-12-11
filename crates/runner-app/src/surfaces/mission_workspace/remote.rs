@@ -710,6 +710,9 @@ impl MissionPresentation {
                             })
                             .unwrap_or(SessionStatus::Stopped),
                         cwd: session.and_then(|session| session.cwd.clone()),
+                        execution_target: session
+                            .map(|session| session.execution_target.clone())
+                            .unwrap_or_default(),
                     },
                     handle: member.handle.clone(),
                     runtime: session

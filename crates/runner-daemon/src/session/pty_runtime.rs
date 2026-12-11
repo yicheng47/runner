@@ -59,6 +59,10 @@ const HUP_GRACE: Duration = Duration::from_millis(250);
 const KILL_GRACE: Duration = Duration::from_millis(250);
 #[cfg(windows)]
 const WINDOWS_KILL_GRACE: Duration = Duration::from_secs(2);
+/// Graceful SIGHUP→SIGKILL budget inside WSL2 before Win32 Job termination.
+/// Paired with `WINDOWS_KILL_GRACE` (2 s), total teardown stays within 8 s (#988).
+#[cfg(windows)]
+const WSL_PGID_GRACE: Duration = Duration::from_secs(6);
 pub(super) const STOP_POLL: Duration = Duration::from_millis(10);
 #[cfg(unix)]
 const ORPHAN_SWEEP_CONFIRM: Duration = Duration::from_secs(1);
@@ -124,6 +128,8 @@ struct SessionHandle {
     pid: Option<i32>,
     process_tree: Option<ProcessTree>,
     command: String,
+    /// Staged WSL2 session metadata for graceful PGID stop and post-exit cleanup (#988).
+    wsl_stop_meta: Mutex<Option<crate::wsl::WslStopMeta>>,
 }
 
 const EXIT_UNSET: i32 = i32::MIN;
@@ -352,6 +358,7 @@ impl PtyRuntime {
             pid,
             process_tree,
             command: format_command_summary(&spec.command, &spec.args),
+            wsl_stop_meta: Mutex::new(spec.wsl_stop_meta.clone()),
         });
 
         self.sessions
@@ -497,8 +504,25 @@ impl SessionRuntime for PtyRuntime {
         let Ok(handle) = lookup(self, &session.session_id) else {
             return Ok(());
         };
+        let wsl_meta = handle
+            .wsl_stop_meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(meta) = wsl_meta.as_ref() {
+            if let Err(error) = crate::wsl::WslService::stop_session_pgid_static(
+                &meta.target,
+                &meta.pgid_unc_path,
+                WSL_PGID_GRACE,
+            ) {
+                log::warn!(
+                    "WSL2 PGID teardown warning for session {}: {error}",
+                    session.session_id
+                );
+            }
+        }
         let child = handle.child.lock().expect("child slot poisoned").take();
-        match child {
+        let result = match child {
             Some(mut child) => {
                 match stop_and_reap_child(
                     &session.session_id,
@@ -520,7 +544,11 @@ impl SessionRuntime for PtyRuntime {
                 }
             }
             None => stop_child_owned_by_reader(&session.session_id, &handle),
+        };
+        if result.is_ok() {
+            cleanup_wsl_session_dir(&handle);
         }
+        result
     }
 
     fn send_bytes(&self, session: &RuntimeSession, bytes: &[u8]) -> RuntimeResult<()> {
@@ -1287,6 +1315,7 @@ fn reader_thread(
         }
     }
     drop(child_slot);
+    cleanup_wsl_session_dir(&handle);
     release_pty(&handle);
     drop(entry);
     // tx dropped on scope exit → OutputStream::recv_timeout sees
@@ -1295,6 +1324,24 @@ fn reader_thread(
 }
 
 // --- Helpers ------------------------------------------------------------
+
+fn cleanup_wsl_session_dir(handle: &SessionHandle) {
+    let meta = handle
+        .wsl_stop_meta
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(meta) = meta {
+        if let Err(error) = std::fs::remove_dir_all(&meta.session_dir_unc) {
+            if error.kind() != ErrorKind::NotFound {
+                log::debug!(
+                    "cleanup WSL2 staged session dir {} skipped: {error}",
+                    meta.session_dir_unc.display()
+                );
+            }
+        }
+    }
+}
 
 fn release_pty(handle: &SessionHandle) {
     drop(handle.writer.lock().expect("writer poisoned").take());

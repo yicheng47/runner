@@ -748,6 +748,7 @@ impl NativeRoot {
             .find(|tab| tab.contains_session(session))
             .map(|tab| tab.id.clone());
         let existing_session = session.to_owned();
+        let state_session = session.to_owned();
         let session = session.to_owned();
         FileLinkRoute::new(
             cx.weak_entity(),
@@ -758,9 +759,12 @@ impl NativeRoot {
                     this.show_link_preview_in_tab(tab, cx);
                 }
             },
-            |this: &Self, cx| crate::file_links::FileLinkRouteState {
+            move |this: &Self, cx| crate::file_links::FileLinkRouteState {
                 local: this.remote_client.is_local(),
                 panel_open: this.chat_panel_is_open(cx),
+                wsl_distro: this
+                    .session_entry(&state_session, cx)
+                    .and_then(|entry| entry.execution_target.wsl_distro().map(str::to_owned)),
             },
         )
     }

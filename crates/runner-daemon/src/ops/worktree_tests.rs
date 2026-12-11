@@ -772,6 +772,7 @@ fn restore_unarchive_resume_restart_add_role_and_boot_resume_on_missing_worktree
             effort: None,
             speed: None,
             task: None,
+            execution_target: None,
         },
     )
     .unwrap();

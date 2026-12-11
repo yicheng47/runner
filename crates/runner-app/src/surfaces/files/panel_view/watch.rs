@@ -32,7 +32,7 @@ impl FilesView {
     }
 
     pub(super) fn watched_root_changed(&mut self, cx: &mut Context<Self>) {
-        if self.watched.as_deref() != self.root_path() {
+        if self.watched.as_deref() != self.watch_path() {
             self.unwatch(cx);
         }
         self.sync_watch(cx);
@@ -66,7 +66,7 @@ impl FilesView {
     pub(super) fn sync_watch(&mut self, cx: &mut Context<Self>) {
         let wanted = self
             .shown
-            .then(|| self.root_path().map(Path::to_path_buf))
+            .then(|| self.watch_path().map(Path::to_path_buf))
             .flatten();
         if self.watched == wanted {
             return;
@@ -75,7 +75,14 @@ impl FilesView {
         let Some(root) = wanted else {
             return;
         };
+        let is_wsl_stopped = matches!(self.body, Body::WslStopped { .. });
         self.watched = Some(root.clone());
+        if is_wsl_stopped {
+            self.chain_watch(cx, move |client| {
+                let _ = client.files_watch(&root);
+            });
+            return;
+        }
         // Changes made while unwatched never arrived, so list and read again.
         if let Some(tree) = self.tree_ref() {
             let folders = tree.loaded_folders();
@@ -135,7 +142,16 @@ impl FilesView {
         match event {
             // Hidden, each of these is wasted: showing it reads everything again.
             FilesEvent::Changed(changed) => {
-                if !self.shown || self.root_path() != Some(changed.root.as_path()) {
+                if !self.shown {
+                    return;
+                }
+                if let Body::WslStopped { path, .. } = &self.body {
+                    if path.as_path() == changed.root.as_path() {
+                        self.resolve(cx);
+                    }
+                    return;
+                }
+                if self.root_path() != Some(changed.root.as_path()) {
                     return;
                 }
                 let Body::Root(state) = &self.body else {
@@ -151,7 +167,16 @@ impl FilesView {
                 self.load(folders, cx);
             }
             FilesEvent::Status { root, status } => {
-                if self.shown && self.root_path() == Some(root.as_path()) {
+                if !self.shown {
+                    return;
+                }
+                if let Body::WslStopped { path, .. } = &self.body {
+                    if path.as_path() == root.as_path() {
+                        self.resolve(cx);
+                    }
+                    return;
+                }
+                if self.root_path() == Some(root.as_path()) {
                     self.apply_status(status.clone(), true, cx);
                 }
             }

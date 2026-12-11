@@ -144,6 +144,57 @@ pub struct ShellDiscoveryStatus {
     pub last_known_good_captured_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WslDistroState {
+    Running,
+    Stopped,
+    UnsupportedWsl1,
+    InteropDisabled,
+    #[default]
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WslRuntimeProbe {
+    pub runtime: Runtime,
+    pub detected_path: Option<String>,
+    pub installed_version: Option<String>,
+    pub min_version: Option<String>,
+    #[serde(default)]
+    pub below_minimum: bool,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub default_effort: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WslStatusSnapshot {
+    pub available: bool,
+    pub distro: Option<String>,
+    pub user: Option<String>,
+    pub linux_home: Option<String>,
+    pub shell: Option<String>,
+    #[serde(default = "default_wsl_automount_root")]
+    pub automount_root: String,
+    pub state: WslDistroState,
+    #[serde(default)]
+    pub cached: bool,
+    #[serde(default)]
+    pub captured_at: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub runtimes: Vec<WslRuntimeProbe>,
+}
+
+fn default_wsl_automount_root() -> String {
+    crate::wsl_paths::DEFAULT_AUTOMOUNT_ROOT.to_owned()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeExecutableStatus {
     pub name: Runtime,
@@ -170,6 +221,15 @@ pub struct RuntimeExecutableStatus {
     pub below_minimum: bool,
     #[serde(default)]
     pub sign_in: RuntimeSignInStatus,
+    /// Host-local Windows execution preference (`Native` | `Wsl2`, #988).
+    #[serde(default, skip_serializing_if = "ExecutionPreference::is_native")]
+    pub execution_preference: ExecutionPreference,
+    /// Whether this runtime supports WSL2 execution in v1 (#988).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wsl_supported: bool,
+    /// Detected/cached WSL2 CLI probe for this runtime on Windows (#988).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wsl: Option<WslRuntimeProbe>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,6 +238,9 @@ pub struct RuntimeStatusResponse {
     pub runtimes: Vec<RuntimeExecutableStatus>,
     #[serde(default)]
     pub npm_available: bool,
+    /// Default WSL2 distribution status on Windows (`None` on non-Windows, #988).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wsl: Option<WslStatusSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -264,6 +327,10 @@ pub struct RuntimeCatalogEntry {
     pub default_effort: Option<String>,
     pub models: Vec<RuntimeCatalogOption>,
     pub efforts: Vec<RuntimeCatalogOption>,
+    /// Default WSL2 distribution name when this runtime is configured to run in
+    /// WSL2 on Windows (`None` for native or non-Windows, #988).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wsl_distro: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for RuntimeCatalogEntry {
@@ -290,6 +357,8 @@ impl<'de> Deserialize<'de> for RuntimeCatalogEntry {
             default_effort: Option<String>,
             models: Vec<RuntimeCatalogOption>,
             efforts: Vec<RuntimeCatalogOption>,
+            #[serde(default)]
+            wsl_distro: Option<String>,
         }
         let fields = Fields::deserialize(deserializer)?;
         // Capabilities are immutable registry metadata, omitted from the public catalog JSON.
@@ -314,6 +383,7 @@ impl<'de> Deserialize<'de> for RuntimeCatalogEntry {
             models: fields.models,
             efforts: fields.efforts,
             capabilities,
+            wsl_distro: fields.wsl_distro,
         })
     }
 }
@@ -356,6 +426,7 @@ impl RuntimeCatalog {
             default_effort: None,
             models: self.models,
             efforts: self.efforts,
+            wsl_distro: None,
         }
     }
 }

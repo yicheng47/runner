@@ -141,7 +141,9 @@ impl MissionWorkspace {
                         )
                         .scrollable(interactive)
                         .find(terminal_find.clone())
-                        .file_links(Some(self.file_link_route(cx)))
+                        .file_links(Some(
+                            self.file_link_route_for_session(Some(&session_id), cx),
+                        ))
                         .cached(),
                     )
                     .child(terminal_scrollbar),

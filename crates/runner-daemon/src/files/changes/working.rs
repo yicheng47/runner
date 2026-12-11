@@ -300,6 +300,25 @@ pub(super) fn hash_single_working_path(
     Ok((!oid.is_empty()).then_some(oid))
 }
 
+/// Creates the neutral temp directory for `git diff --no-index`. For WSL2
+/// repos, stages the entire directory under `<wsl_home>/.cache/runner[-dev]/diff-tmp/`
+/// so in-distro `git` reads local ext4 files rather than crossing DrvFS/9P (#988).
+fn create_neutral_diff_dir(git: &Git) -> Result<tempfile::TempDir> {
+    if let Some(base) = git.wsl_diff_tmp_unc() {
+        std::fs::create_dir_all(base).map_err(|error| {
+            Error::msg(format!(
+                "create WSL neutral diff base {}: {error}",
+                base.display()
+            ))
+        })?;
+        return tempfile::Builder::new()
+            .prefix("diff-")
+            .tempdir_in(base)
+            .map_err(|error| Error::msg(format!("create WSL neutral diff dir: {error}")));
+    }
+    tempfile::tempdir().map_err(|error| Error::msg(format!("create neutral diff dir: {error}")))
+}
+
 fn run_git_neutral_no_index(
     git: &Git,
     neutral_dir: &Path,
@@ -310,9 +329,9 @@ fn run_git_neutral_no_index(
     let attrs_path = neutral_dir.join(".empty-attributes");
     std::fs::write(&attrs_path, b"")
         .map_err(|error| Error::msg(format!("write neutral attributes: {error}")))?;
-    let attrs_cfg = format!("core.attributesfile={}", attrs_path.display());
-    let old_s = old_path.to_string_lossy();
-    let new_s = new_path.to_string_lossy();
+    let attrs_cfg = format!("core.attributesfile={}", git.path_arg_for_git(&attrs_path));
+    let old_s = git.path_arg_for_git(old_path);
+    let new_s = git.path_arg_for_git(new_path);
     let mut args = vec![
         "-c",
         "core.autocrlf=false",
@@ -331,8 +350,8 @@ fn run_git_neutral_no_index(
         "--no-textconv",
         "--no-relative",
         "--",
-        old_s.as_ref(),
-        new_s.as_ref(),
+        old_s.as_str(),
+        new_s.as_str(),
     ]);
     run_git_diff_allow_changes(git, neutral_dir, &args)
 }
@@ -344,8 +363,7 @@ pub(super) fn no_index_numstat(
     abs_new: &Path,
     symlink_new_bytes: Option<&[u8]>,
 ) -> Result<DiffCounts> {
-    let neutral_dir = tempfile::tempdir()
-        .map_err(|error| Error::msg(format!("create neutral diff dir: {error}")))?;
+    let neutral_dir = create_neutral_diff_dir(git)?;
     let mut old_tmp = tempfile::NamedTempFile::new_in(neutral_dir.path())
         .map_err(|error| Error::msg(format!("create temp file: {error}")))?;
     if let Some(oid) = old_blob_id {
@@ -388,8 +406,7 @@ pub(super) fn diff_hunks_no_index(
     old_bytes: &[u8],
     new_bytes: &[u8],
 ) -> Result<Vec<DiffHunk>> {
-    let dir = tempfile::tempdir()
-        .map_err(|error| Error::msg(format!("create diff temp dir: {error}")))?;
+    let dir = create_neutral_diff_dir(git)?;
     let old_path = dir.path().join("old");
     let new_path = dir.path().join("new");
     std::fs::write(&old_path, old_bytes)

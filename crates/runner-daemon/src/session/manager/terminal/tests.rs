@@ -302,6 +302,7 @@ fn test_core_with_runtime(root: &std::path::Path, runtime: Arc<dyn SessionRuntim
         ),
         runtime_shell_env,
         runtime_discovery,
+        wsl: Arc::new(crate::wsl::WslService::new()),
         usage: Arc::new(crate::usage::UsageService::default()),
         telemetry: Arc::new(crate::telemetry::TelemetryService::without_network()),
         claude_accounts: Arc::new(

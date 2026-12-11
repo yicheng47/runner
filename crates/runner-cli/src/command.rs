@@ -251,10 +251,15 @@ fn validate_remote_with(
     }
     match &cli.command {
         Command::Mission {
-            command: MissionCommand::AddRole { .. },
-        } if matches!(context, BusContext::Mission(_)) => Err(CliError::usage(
-            "runner mission add-role is for the person; ask the person to add a role",
-        )),
+            command: MissionCommand::AddRole { target, .. },
+        } => {
+            if matches!(context, BusContext::Mission(_)) {
+                return Err(CliError::usage(
+                    "runner mission add-role is for the person; ask the person to add a role",
+                ));
+            }
+            validate_target(*target)
+        }
         Command::Mission {
             command: MissionCommand::RemoveRole { .. },
         } if matches!(context, BusContext::Mission(_)) => Err(CliError::usage(
@@ -379,7 +384,13 @@ fn validate_remote_with(
             Ok(())
         }
         Command::Chat {
-            command: ChatCommand::Start { role, runtime, .. },
+            command:
+                ChatCommand::Start {
+                    role,
+                    runtime,
+                    target,
+                    ..
+                },
         } => {
             if role.is_none() == runtime.is_none() {
                 return Err(CliError::usage(
@@ -389,6 +400,7 @@ fn validate_remote_with(
             if let Some(runtime) = runtime.as_deref() {
                 runtime_command(runtime)?;
             }
+            validate_target(*target)?;
             Ok(())
         }
         Command::Mission {

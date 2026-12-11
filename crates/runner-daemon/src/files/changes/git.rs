@@ -151,7 +151,7 @@ pub(crate) fn worktree_auto_base_with_deadline(
         .path_lookup
         .run_with_deadline(top, deadline, move |budget| {
             let op_deadline = std::time::Instant::now() + budget;
-            let Some(git) = git_lookup.find() else {
+            let Some(git) = git_lookup.find_for(&top_owned) else {
                 return Ok(None);
             };
             let git =

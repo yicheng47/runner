@@ -142,6 +142,7 @@ fn claude_alias_transcripts_resume_from_canonical_or_literal_project_paths() {
             &ProbeContext {
                 cwd: Some(&cwd.to_string_lossy()),
                 role_env: &HashMap::new(),
+                target: None,
             },
             &prior,
         )

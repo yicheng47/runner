@@ -84,5 +84,6 @@ pub(crate) fn trailing_runtime_args(
         codex_tui_workspace: false,
         system_prompt,
         first_turn,
+        target: None,
     })
 }

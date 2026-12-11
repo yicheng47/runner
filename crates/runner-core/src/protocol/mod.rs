@@ -31,6 +31,9 @@ pub mod usage;
 pub mod window;
 pub mod wire;
 pub mod worktree;
+pub use crate::wsl_paths::{
+    wsl_v1_supported, ExecutionPreference, ExecutionTarget, TargetOverride,
+};
 pub use api::{Request, Response};
 pub use client::*;
 pub use crew::*;

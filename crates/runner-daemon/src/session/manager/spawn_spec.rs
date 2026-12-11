@@ -159,6 +159,7 @@ pub(crate) struct MemberPromptPlan {
     pub(crate) conflict: Option<crate::runtimes::custom_flags::PromptConflict>,
     pub(crate) launch_options: Option<runner_core::protocol::runtime::RuntimeLaunchOptions>,
     pub(crate) shell_env: Option<crate::shell_path::LoginShellEnv>,
+    pub(crate) execution_target: runner_core::wsl_paths::ExecutionTarget,
 }
 
 impl SessionManager {
@@ -266,6 +267,7 @@ impl SessionManager {
             conflict,
             launch_options: None,
             shell_env: None,
+            execution_target: runner_core::wsl_paths::ExecutionTarget::Native,
         })
     }
 }
@@ -333,12 +335,243 @@ impl SessionManager {
         Ok(resolved)
     }
 
+    pub(super) fn resolve_role_executable_for_target(
+        &self,
+        role: &Role,
+        pool: &DbPool,
+        target: &runner_core::wsl_paths::ExecutionTarget,
+        wsl_env: Option<&crate::wsl::WslSessionEnv>,
+    ) -> Result<Role> {
+        let runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, .. } = target else {
+            return self.resolve_role_executable(role, pool);
+        };
+        let Some(definition) = crate::runtimes::for_key(&role.runtime).catalog() else {
+            return Ok(role.clone());
+        };
+        let Some(wsl_env) = wsl_env else {
+            return Err(Error::msg(format!(
+                "WSL2 distribution `{distro}` environment was not initialized before launch."
+            )));
+        };
+        // WSL2 bypasses Windows executable overrides and resolves inside the distro.
+        let mut resolved = role.clone();
+        if role.command == definition.command || !role.command.starts_with('/') {
+            let probe = self
+                .wsl()
+                .resolve_runtime_in_wsl(wsl_env, definition.name)?;
+            if probe.below_minimum {
+                if let (Some(installed), Some(min_version)) =
+                    (probe.installed_version, probe.min_version)
+                {
+                    return Err(runner_core::protocol::runtime::RuntimeVersionGate {
+                        runtime: definition.name,
+                        installed_version: installed,
+                        min_version,
+                    }
+                    .into());
+                }
+            }
+            let Some(detected_path) = probe.detected_path else {
+                return Err(Error::msg(format!(
+                    "{} ({}) was not found inside WSL2 distribution `{distro}`. Install it inside WSL2 and click Wake & refresh in Settings → Agents.",
+                    definition.display_name, definition.command
+                )));
+            };
+            resolved.command = detected_path;
+        }
+        Ok(resolved)
+    }
+
+    /// Rewrites `spec` to spawn the agent inside WSL2 via ConPTY `wsl.exe` and
+    /// `<linux_session_dir>/bootstrap.sh` (embedded POSIX-quoted `exec`,
+    /// per-session `bin/runner` wrapper, `wsl-interop.env`, and `/proc/$$/stat`
+    /// PGID capture, #988).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_wsl_spawn_spec(
+        &self,
+        spec: &mut SpawnSpec,
+        target: &runner_core::wsl_paths::ExecutionTarget,
+        wsl_env: &crate::wsl::WslSessionEnv,
+        app_data_dir: &Path,
+        host_cwd: &str,
+        role_env: &HashMap<String, String>,
+        private_files: Vec<String>,
+    ) -> Result<String> {
+        let runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, user } = target else {
+            return Ok(host_cwd.to_owned());
+        };
+        if spec
+            .env
+            .contains_key(runner_core::protocol::hook::GENERATION_ENV)
+        {
+            if let Some(endpoint) = self.hook_endpoint.read().unwrap().as_ref() {
+                spec.env.insert(
+                    runner_core::protocol::hook::ENDPOINT_ENV.into(),
+                    endpoint.0.to_string_lossy().into_owned(),
+                );
+            }
+        }
+        let sidecar_windows = app_data_dir
+            .join("bin")
+            .join(runner_core::cli_install::AGENT_DEST_BIN_NAME);
+        let sidecar_linux = self.wsl().verify_interop(distro, user, &sidecar_windows)?;
+        let linux_cwd = self.wsl().host_to_linux(distro, host_cwd)?;
+
+        let session_dir_linux =
+            crate::wsl::session_dir_linux(&wsl_env.linux_home, app_data_dir, &spec.session_id);
+        let session_dir_unc = crate::wsl::session_dir_unc(
+            distro,
+            &wsl_env.linux_home,
+            app_data_dir,
+            &spec.session_id,
+        );
+        let bin_dir_unc = session_dir_unc.join("bin");
+        std::fs::create_dir_all(&bin_dir_unc)?;
+
+        // Collect baked session/mission env vars for the Linux `bin/runner` shim
+        // so non-login agent tool shells still reach the right mission bus.
+        let mut baked_env = BTreeMap::new();
+        for key in runner_core::wsl_paths::wsl_forwarded_env_keys() {
+            if let Some(val) = spec.env.get(*key) {
+                baked_env.insert((*key).to_owned(), val.clone());
+            }
+        }
+        let shim_content = crate::wsl::render_runner_shim(
+            &sidecar_linux,
+            distro,
+            &session_dir_linux,
+            runner_core::wsl_paths::wsl_forwarded_env_keys(),
+            &baked_env,
+        );
+        std::fs::write(bin_dir_unc.join("runner"), shim_content.as_bytes())?;
+
+        // Reconcile the managed `runner` skill inside WSL if enabled on host.
+        crate::wsl::WslService::reconcile_agent_skill_in_wsl(
+            distro,
+            &wsl_env.linux_home,
+            app_data_dir,
+            &sidecar_linux,
+            cfg!(debug_assertions),
+        );
+
+        // Build Linux-side extra_env from role env overrides, Runner vars, and runtime launch env.
+        let mut linux_extra_env = BTreeMap::new();
+        for (k, v) in role_env {
+            linux_extra_env.insert(k.clone(), v.clone());
+        }
+        for key in runner_core::wsl_paths::wsl_forwarded_env_keys() {
+            if let Some(v) = spec.env.get(*key) {
+                linux_extra_env.insert((*key).to_owned(), v.clone());
+            }
+        }
+        linux_extra_env.insert("TERM".into(), "xterm-256color".into());
+        linux_extra_env.insert("COLORTERM".into(), "truecolor".into());
+        if let Some(rt) = spec.agent_runtime {
+            for &(k, v) in crate::runtimes::adapter(rt).launch_env() {
+                if rt == Runtime::Antigravity && k == "AGY_CLI_DISABLE_AUTO_UPDATE" {
+                    continue;
+                }
+                linux_extra_env.insert(k.to_owned(), v.to_owned());
+            }
+        }
+        for key in &spec.env_remove {
+            linux_extra_env.remove(key);
+        }
+
+        let bootstrap = crate::wsl::render_bootstrap_script(&crate::wsl::BootstrapSpec {
+            session_dir: session_dir_linux.clone(),
+            distro: distro.clone(),
+            captured_env: wsl_env.env.clone(),
+            extra_env: linux_extra_env,
+            private_files,
+            program: spec.command.clone(),
+            args: spec.args.clone(),
+        });
+        std::fs::write(session_dir_unc.join("bootstrap.sh"), bootstrap.as_bytes())?;
+
+        spec.command = "wsl.exe".to_owned();
+        spec.args = vec![
+            "-d".into(),
+            distro.clone(),
+            "-u".into(),
+            user.clone(),
+            "--cd".into(),
+            linux_cwd.clone(),
+            "--".into(),
+            "/bin/sh".into(),
+            format!("{session_dir_linux}/bootstrap.sh"),
+        ];
+        // ConPTY must not run SetCurrentDirectoryW on a \\wsl.localhost UNC path.
+        spec.cwd = None;
+        spec.shim_dir = None;
+        spec.bundled_bin_dir = None;
+        spec.execution_target = target.clone();
+        spec.wsl_stop_meta = Some(crate::wsl::WslStopMeta {
+            target: target.clone(),
+            pgid_unc_path: session_dir_unc.join("pgid"),
+            session_dir_unc,
+        });
+        Ok(linux_cwd)
+    }
+
+    /// Writes a `#1602` file-backed role/system instruction file into the WSL2
+    /// session directory with LF line endings and returns its Linux path.
+    pub(super) fn stage_wsl_system_prompt(
+        target: &runner_core::wsl_paths::ExecutionTarget,
+        wsl_env: &crate::wsl::WslSessionEnv,
+        app_data_dir: &Path,
+        session_id: &str,
+        body: &str,
+    ) -> Result<String> {
+        let runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, .. } = target else {
+            return Err(Error::msg("stage_wsl_system_prompt requires Wsl2 target"));
+        };
+        let session_dir_linux =
+            crate::wsl::session_dir_linux(&wsl_env.linux_home, app_data_dir, session_id);
+        let session_dir_unc =
+            crate::wsl::session_dir_unc(distro, &wsl_env.linux_home, app_data_dir, session_id);
+        std::fs::create_dir_all(&session_dir_unc)?;
+        let normalized = body.replace("\r\n", "\n");
+        std::fs::write(
+            session_dir_unc.join("system-prompt.md"),
+            normalized.as_bytes(),
+        )?;
+        Ok(format!("{session_dir_linux}/system-prompt.md"))
+    }
+
+    /// Builds the unified `RuntimeTargetContext` for a WSL2 launch/probe when
+    /// `execution_target` is `Wsl2` and `wsl_env` was resolved during pre-flight.
+    pub(super) fn build_wsl_target_context(
+        &self,
+        execution_target: &runner_core::wsl_paths::ExecutionTarget,
+        wsl_env: Option<&crate::wsl::WslSessionEnv>,
+        session_staging: Option<(&Path, &str)>,
+        host_cwd: Option<&Path>,
+    ) -> Result<Option<crate::runtimes::RuntimeTargetContext>> {
+        let (runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, .. }, Some(wsl_env)) =
+            (execution_target, wsl_env)
+        else {
+            return Ok(None);
+        };
+        let target_cwd = match host_cwd {
+            Some(cwd) => Some(self.wsl().host_to_linux(distro, &cwd.to_string_lossy())?),
+            None => None,
+        };
+        Ok(crate::runtimes::RuntimeTargetContext::for_wsl(
+            execution_target,
+            wsl_env,
+            session_staging,
+            host_cwd,
+            target_cwd,
+        ))
+    }
+
     pub(super) fn enter_launch_gate(&self, session_id: &str, runtime_key: &str) {
         crate::runtimes::for_key(runtime_key).launch_gate(session_id, &self.launch_gate);
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn seed_runtime_project_trust(
+    pub(super) fn seed_runtime_project_trust_for_target(
         &self,
         session_id: &str,
         runtime_key: &str,
@@ -347,13 +580,15 @@ impl SessionManager {
         claude_config_dir: Option<&str>,
         args: Option<&[String]>,
         env: &BTreeMap<String, String>,
+        target: Option<&crate::runtimes::RuntimeTargetContext>,
     ) -> Result<bool> {
         let Some(cwd) = cwd else {
             return Ok(args.is_some_and(|args| {
-                crate::runtimes::for_key(runtime_key).starts_trusted(None, args, env)
+                crate::runtimes::for_key(runtime_key)
+                    .starts_trusted_for_target(None, args, env, target)
             }));
         };
-        let (sid, rt, cwd_owned, ch, cc, args_owned, env_owned) = (
+        let (sid, rt, cwd_owned, ch, cc, args_owned, env_owned, target_owned) = (
             session_id.to_owned(),
             runtime_key.to_owned(),
             cwd.to_path_buf(),
@@ -361,15 +596,17 @@ impl SessionManager {
             claude_config_dir.map(str::to_owned),
             args.map(<[String]>::to_vec),
             env.clone(),
+            target.cloned(),
         );
         match self.path_lookup().run(cwd, move |_| {
             let adapter = crate::runtimes::for_key(&rt);
-            if let Err(e) = adapter.seed_trust(
+            if let Err(e) = adapter.seed_trust_for_target(
                 &sid,
                 Some(&cwd_owned),
                 ch.as_deref(),
                 cc.as_deref(),
                 &env_owned,
+                target_owned.as_ref(),
             ) {
                 log::warn!(
                     "failed to seed {:?} project trust: session={sid} cwd={} error={e}",
@@ -377,9 +614,14 @@ impl SessionManager {
                     cwd_owned.display()
                 );
             }
-            Ok(args_owned
-                .as_deref()
-                .is_some_and(|args| adapter.starts_trusted(Some(&cwd_owned), args, &env_owned)))
+            Ok(args_owned.as_deref().is_some_and(|args| {
+                adapter.starts_trusted_for_target(
+                    Some(&cwd_owned),
+                    args,
+                    &env_owned,
+                    target_owned.as_ref(),
+                )
+            }))
         }) {
             Ok(trusted) => Ok(trusted),
             Err(error) if error.is_path_unavailable() => Err(error),
@@ -473,6 +715,9 @@ impl SessionManager {
             shell_path: shell_env.path,
             initial_size,
             initial_cell_size: self.last_desktop_cell_size(),
+            execution_target: runner_core::wsl_paths::ExecutionTarget::Native,
+            wsl_stop_meta: None,
+            wsl_target: None,
         }
     }
 
@@ -507,6 +752,9 @@ impl SessionManager {
             shell_path: shell_env.path,
             initial_size: Some(initial_size),
             initial_cell_size: self.last_desktop_cell_size(),
+            execution_target: runner_core::wsl_paths::ExecutionTarget::Native,
+            wsl_stop_meta: None,
+            wsl_target: None,
         }
     }
 
@@ -608,15 +856,19 @@ impl SessionManager {
         #[cfg(windows)]
         use crate::session::launch;
         #[cfg(windows)]
-        let windows_shim = (launch::is_windows_batch(&spec.command)
+        let windows_shim = (!spec.execution_target.is_wsl()
+            && launch::is_windows_batch(&spec.command)
             && (plan.resuming
                 || first_turn
                     .is_none_or(|b| b.len() <= router::runtime::FIRST_TURN_ARGV_MAX_BYTES)))
         .then(|| launch::unwrap_windows_cmd_shim(spec))
         .flatten();
         #[cfg(windows)]
-        let first_turn = first_turn
-            .filter(|_| windows_shim.is_some() || !launch::is_windows_batch(&spec.command));
+        let first_turn = first_turn.filter(|_| {
+            spec.execution_target.is_wsl()
+                || windows_shim.is_some()
+                || !launch::is_windows_batch(&spec.command)
+        });
         adapter.prepare_capture(app_data_dir, &spec.session_id);
         if let Some(hooks) = adapter.status_hooks().filter(|_| {
             options.status_hooks
@@ -638,6 +890,7 @@ impl SessionManager {
             spec.env.extend(env);
         }
         let system_prompt = system_prompt_path.map(|path| path.to_string_lossy());
+        let target_ctx = spec.wsl_target.clone();
         let ctx_env = adapter.launch_context_env(&crate::runtimes::LaunchContext {
             default_model: default_model.as_deref(),
             env: &spec.env,
@@ -653,8 +906,13 @@ impl SessionManager {
             codex_tui_workspace: options.tui_workspace,
             system_prompt: system_prompt.as_deref(),
             first_turn,
+            target: target_ctx.as_ref(),
         });
-        apply_launch_env_map(&mut spec.env, ctx_env, cfg!(windows));
+        apply_launch_env_map(
+            &mut spec.env,
+            ctx_env,
+            !spec.execution_target.is_wsl() && cfg!(windows),
+        );
         let custom_flags = crate::runtimes::custom_flags::parse_lossy(&options.custom_flags);
         let launch_ctx = crate::runtimes::LaunchContext {
             default_model: default_model.as_deref(),
@@ -671,6 +929,7 @@ impl SessionManager {
             system_prompt: system_prompt.as_deref(),
             first_turn,
             mission: spec.mission,
+            target: target_ctx.as_ref(),
         };
         let compose = |ctx: &crate::runtimes::LaunchContext<'_>| {
             compose_args(
@@ -762,6 +1021,27 @@ pub(super) fn resolve_spawn_cwd(
             runner_core::app_paths::home_dir()
                 .and_then(|home| home.into_os_string().into_string().ok())
         })
+}
+
+pub(super) fn resolve_spawn_cwd_for_target(
+    target: &runner_core::wsl_paths::ExecutionTarget,
+    explicit: Option<&str>,
+    role_default: Option<&str>,
+    wsl_home: Option<&str>,
+) -> Option<String> {
+    if let Some(found) = [explicit, role_default]
+        .into_iter()
+        .flatten()
+        .find(|cwd| !cwd.trim().is_empty())
+    {
+        return Some(found.to_owned());
+    }
+    if let (runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, .. }, Some(linux_home)) =
+        (target, wsl_home)
+    {
+        return Some(runner_core::wsl_paths::linux_to_wsl_unc(distro, linux_home));
+    }
+    resolve_spawn_cwd(explicit, role_default)
 }
 
 /// Resolve the role config a spawn should actually use (feature 41).
@@ -880,7 +1160,7 @@ fn compose_args(
     if !plan.prepend {
         args.extend(plan.args.iter().cloned());
     }
-    args.extend(adapter.mission_dir_args(mission_dir));
+    args.extend(adapter.mission_dir_args_for_target(mission_dir, ctx.target));
     args.extend(adapter.launch_args(ctx));
     (
         args,
@@ -990,6 +1270,7 @@ pub(crate) fn compose_preview_args(
         codex_tui_workspace: options.tui_workspace,
         system_prompt,
         first_turn: Some(first_turn),
+        target: None,
     };
     let (args, custom_range, _) = compose_args(
         adapter,
@@ -1387,6 +1668,7 @@ mod launch_preview_tests {
             codex_tui_workspace: false,
             system_prompt: None,
             first_turn: Some("<first message>"),
+            target: None,
         };
         let adapter = crate::runtimes::adapter(Runtime::Trae);
         let (args, _, _) = compose_args(adapter, &[], &[], &adapter.resume_plan(None), None, &ctx);

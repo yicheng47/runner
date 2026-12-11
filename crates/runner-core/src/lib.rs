@@ -16,6 +16,7 @@ pub mod model;
 pub mod runtime;
 pub mod slot_handle;
 pub mod template;
+pub mod wsl_paths;
 pub use runtime::Runtime;
 
 /// Cap on a role's `system_prompt` byte length (16 KiB). Shared by role

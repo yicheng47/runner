@@ -58,9 +58,12 @@ impl RootWatch {
         prepared: PreparedWatch,
         events: EventChannel,
         runs: Arc<StatusRuns>,
+        wsl: Arc<crate::wsl::WslService>,
+        wsl_lru: super::WslWatchedLru,
     ) -> Result<Self> {
         let (tx, rx) = channel();
         let status_runs = Arc::new(AtomicUsize::new(0));
+        let is_wsl = prepared.wsl_distro.is_some();
         let watch = Watch {
             root,
             root_canonical: prepared.root_canonical,
@@ -77,8 +80,13 @@ impl RootWatch {
             worktree_dirs: BTreeMap::new(),
             #[cfg(target_os = "linux")]
             watched: BTreeSet::new(),
-            polling: cfg!(windows),
+            polling: cfg!(windows) || is_wsl,
             root_missing: false,
+            wsl,
+            wsl_distro: prepared.wsl_distro,
+            wsl_dormant: prepared.wsl_dormant,
+            wsl_lru,
+            wsl_stamps: BTreeMap::new(),
         };
         let notify_tx = tx.clone();
         std::thread::Builder::new()
@@ -152,6 +160,22 @@ fn entry_stamp(path: &Path, include_modified: bool) -> Option<EntryStamp> {
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WslPathStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    is_dir: bool,
+}
+
+fn wsl_path_stamp(path: &Path) -> Option<WslPathStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(WslPathStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+        is_dir: meta.is_dir(),
+    })
+}
+
 struct Watch {
     root: PathBuf,
     root_canonical: PathBuf,
@@ -172,10 +196,20 @@ struct Watch {
     /// when it differs.
     polling: bool,
     root_missing: bool,
+    wsl: Arc<crate::wsl::WslService>,
+    wsl_distro: Option<String>,
+    wsl_dormant: bool,
+    wsl_lru: super::WslWatchedLru,
+    wsl_stamps: BTreeMap<String, Option<WslPathStamp>>,
 }
 
 impl Watch {
     fn run(mut self, notify_tx: Sender<Message>, rx: Receiver<Message>) {
+        if self.wsl_distro.is_some() {
+            drop(notify_tx);
+            self.run_wsl_poll_loop(rx);
+            return;
+        }
         let mut watcher = match notify::recommended_watcher(move |event| {
             let _ = notify_tx.send(Message::Fs(event));
         }) {
@@ -255,6 +289,172 @@ impl Watch {
                 }
             }
         }
+    }
+
+    /// Bounded poll-driven watch loop for `\\wsl.localhost\<distro>\…` roots
+    /// (#988): skips `RecommendedWatcher`, never wakes a stopped distro, lifts
+    /// the `repo.is_some()` gate for non-git folders, and checks `(mtime, size)`
+    /// strictly on `.git/{HEAD,index,packed-refs}`, root, and the bounded
+    /// 128-path daemon LRU set (never walking the repo over 9P).
+    fn run_wsl_poll_loop(mut self, rx: Receiver<Message>) {
+        let Some(distro) = self.wsl_distro.clone() else {
+            return;
+        };
+        if !self.wsl_dormant && self.wsl.is_distro_running(&distro) {
+            self.init_wsl_active(true);
+        } else {
+            self.wsl_dormant = true;
+        }
+        let mut next_poll = Instant::now() + POLL;
+        loop {
+            let now = Instant::now();
+            match rx.recv_timeout(next_poll.saturating_duration_since(now)) {
+                Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => return,
+                Ok(Message::Fs(_)) | Err(RecvTimeoutError::Timeout) => {}
+            }
+            if next_poll > Instant::now() {
+                continue;
+            }
+            next_poll = Instant::now() + POLL;
+            if !self.wsl.is_distro_running(&distro) {
+                self.wsl_dormant = true;
+                continue;
+            }
+            if self.wsl_dormant {
+                self.wsl_dormant = false;
+                self.init_wsl_active(true);
+                self.emit_changed(vec![String::new()], Vec::new(), false);
+                continue;
+            }
+            if !runner_core::app_paths::is_existing_dir(&self.root) {
+                if !self.root_missing {
+                    self.root_missing = true;
+                    self.emit_changed(vec![String::new()], Vec::new(), true);
+                }
+                continue;
+            }
+            self.root_missing = false;
+            let status_changed = self.repo.is_some() && self.refresh_wsl_status(false);
+            let (changed_folders, changed_paths, git_meta_changed) = self.poll_wsl_stamps();
+            if status_changed {
+                self.emit_changed(vec![String::new()], changed_paths, false);
+            } else if !changed_folders.is_empty() || !changed_paths.is_empty() {
+                self.emit_changed(changed_folders, changed_paths, false);
+            }
+            if git_meta_changed && !status_changed && self.repo.is_some() {
+                self.events.emit(
+                    FILES_STATUS_EVENT,
+                    &FilesStatusChanged {
+                        root: self.root.clone(),
+                        status: self.status.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    fn init_wsl_active(&mut self, emit_first_status: bool) {
+        if !runner_core::app_paths::is_existing_dir(&self.root) {
+            return;
+        }
+        self.root_canonical = self
+            .root
+            .canonicalize()
+            .unwrap_or_else(|_| self.root.clone());
+        self.repo = self.git.as_ref().and_then(|git| git.rev_parse(&self.root));
+        if self.repo.is_some() {
+            self.refresh_wsl_status(emit_first_status);
+        }
+        self.wsl_stamps = self.snapshot_wsl_stamps();
+    }
+
+    fn refresh_wsl_status(&mut self, first: bool) -> bool {
+        let Some(status) = self.run_status(StatusSince::Now) else {
+            return false;
+        };
+        let changed = status != self.status;
+        self.status = status;
+        if first || changed {
+            self.events.emit(
+                FILES_STATUS_EVENT,
+                &FilesStatusChanged {
+                    root: self.root.clone(),
+                    status: self.status.clone(),
+                },
+            );
+        }
+        changed
+    }
+
+    fn snapshot_wsl_stamps(&self) -> BTreeMap<String, Option<WslPathStamp>> {
+        let mut stamps = BTreeMap::new();
+        stamps.insert(String::new(), wsl_path_stamp(&self.root));
+        if let Some(repo) = &self.repo {
+            stamps.insert(
+                "__git_head".into(),
+                wsl_path_stamp(&repo.git_dir.join("HEAD")),
+            );
+            stamps.insert(
+                "__git_index".into(),
+                wsl_path_stamp(&repo.git_dir.join("index")),
+            );
+            stamps.insert(
+                "__git_packed_refs".into(),
+                wsl_path_stamp(&repo.common_dir.join("packed-refs")),
+            );
+            stamps.insert(
+                "__git_refs".into(),
+                wsl_path_stamp(&repo.common_dir.join("refs/heads")),
+            );
+        }
+        let lru_paths: Vec<String> = self
+            .wsl_lru
+            .lock()
+            .unwrap()
+            .get(&self.root)
+            .map(|queue| queue.iter().cloned().collect())
+            .unwrap_or_default();
+        for rel in lru_paths {
+            if rel.is_empty() {
+                continue;
+            }
+            stamps.insert(rel.clone(), wsl_path_stamp(&self.root.join(&rel)));
+        }
+        stamps
+    }
+
+    fn poll_wsl_stamps(&mut self) -> (Vec<String>, Vec<String>, bool) {
+        let next = self.snapshot_wsl_stamps();
+        let mut folders = BTreeSet::new();
+        let mut paths = BTreeSet::new();
+        let mut git_meta_changed = false;
+        for (key, stamp) in &next {
+            let prev = self.wsl_stamps.get(key);
+            if prev == Some(stamp) || prev.is_none() {
+                continue;
+            }
+            if key.starts_with("__git_") {
+                if key != "__git_index" {
+                    git_meta_changed = true;
+                }
+            } else if key.is_empty() {
+                folders.insert(String::new());
+            } else {
+                let parent = key.rsplit_once('/').map_or("", |(p, _)| p).to_owned();
+                folders.insert(parent);
+                if stamp.as_ref().is_some_and(|s| s.is_dir) {
+                    folders.insert(key.clone());
+                } else {
+                    paths.insert(key.clone());
+                }
+            }
+        }
+        self.wsl_stamps = next;
+        (
+            folders.into_iter().collect(),
+            paths.into_iter().collect(),
+            git_meta_changed,
+        )
     }
 
     fn relative(&self, path: &Path) -> Option<String> {

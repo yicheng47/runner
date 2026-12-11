@@ -129,14 +129,31 @@ pub(crate) struct CodexStatusWatcher {
     feed: HookFeed,
     parser: CodexParser,
     transcript: Option<crate::session::hook_feed::TranscriptTail>,
+    execution_target: runner_core::wsl_paths::ExecutionTarget,
+    automount_root: String,
 }
 
 impl CodexStatusWatcher {
+    #[allow(dead_code)]
     pub(crate) fn from_receiver(receiver: crate::session::hook_queue::HookReceiver) -> Self {
+        Self::from_receiver_for_target(
+            receiver,
+            runner_core::wsl_paths::ExecutionTarget::Native,
+            runner_core::wsl_paths::DEFAULT_AUTOMOUNT_ROOT.to_owned(),
+        )
+    }
+
+    pub(crate) fn from_receiver_for_target(
+        receiver: crate::session::hook_queue::HookReceiver,
+        execution_target: runner_core::wsl_paths::ExecutionTarget,
+        automount_root: String,
+    ) -> Self {
         Self {
             feed: HookFeed::from_receiver(receiver),
             parser: Default::default(),
             transcript: None,
+            execution_target,
+            automount_root,
         }
     }
 
@@ -147,7 +164,15 @@ impl CodexStatusWatcher {
         mut session_start: impl FnMut(String),
     ) -> Result<()> {
         self.feed.drain(|report| {
-            if let Ok(report) = serde_json::from_value::<StatusReport>(report) {
+            if let Ok(mut report) = serde_json::from_value::<StatusReport>(report) {
+                if let Some(path) = report.transcript_path.take() {
+                    report.transcript_path =
+                        Some(crate::runtimes::translate_target_transcript_path(
+                            &self.execution_target,
+                            &self.automount_root,
+                            path,
+                        ));
+                }
                 let previous = self.parser.session_id.clone();
                 let event = self.parser.hook(report);
                 if self.parser.session_id != previous {

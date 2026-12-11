@@ -406,6 +406,7 @@ pub struct SegmentOption {
     label: SharedString,
     icon: Option<SharedString>,
     selected: bool,
+    disabled: bool,
     debug_selector: Option<&'static str>,
     on_select: SegmentHandler,
 }
@@ -422,9 +423,15 @@ impl SegmentOption {
             label: label.into(),
             icon: None,
             selected,
+            disabled: false,
             debug_selector: None,
             on_select: Rc::new(on_select),
         }
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
     }
 
     pub fn icon(mut self, path: impl Into<SharedString>) -> Self {
@@ -478,6 +485,7 @@ impl RenderOnce for SegmentedControl {
             .bg(theme::bg())
             .children(self.options.into_iter().map(|option| {
                 let selected = option.selected;
+                let disabled = option.disabled;
                 let foreground = if selected {
                     theme::text()
                 } else {
@@ -488,8 +496,11 @@ impl RenderOnce for SegmentedControl {
                 let key_select = option.on_select;
                 let mut item = div()
                     .id(option.id)
-                    .when(!selected, |item| item.group(hover_group.clone()))
+                    .when(!selected && !disabled, |item| {
+                        item.group(hover_group.clone())
+                    })
                     .tab_index(0)
+                    .tab_stop(!disabled)
                     .flex()
                     .items_center()
                     .gap(rems(6. / 16.))
@@ -523,8 +534,13 @@ impl RenderOnce for SegmentedControl {
                         FontWeight::MEDIUM
                     })
                     .text_color(foreground)
-                    .cursor(CursorStyle::PointingHand)
-                    .when(!selected, |item| {
+                    .when(disabled, |item| item.opacity(0.45))
+                    .cursor(if disabled {
+                        CursorStyle::OperationNotAllowed
+                    } else {
+                        CursorStyle::PointingHand
+                    })
+                    .when(!selected && !disabled, |item| {
                         item.hover(|item| item.text_color(theme::text()))
                     })
                     .focus_visible(move |style| {
@@ -548,22 +564,25 @@ impl RenderOnce for SegmentedControl {
                             .size(rems(13. / 16.))
                             .flex_none()
                             .text_color(foreground)
-                            .when(!selected, |icon| {
+                            .when(!selected && !disabled, |icon| {
                                 icon.group_hover(hover_group, |icon| icon.text_color(theme::text()))
                             })
                     }))
-                    .child(option.label)
-                    .on_click(move |event, window, cx| {
-                        if !event.is_keyboard() {
-                            click(window, cx);
-                        }
-                    })
-                    .on_key_down(move |event: &KeyDownEvent, window, cx| {
-                        if is_plain_activation_key(event) {
-                            cx.stop_propagation();
-                            key_select(window, cx);
-                        }
-                    });
+                    .child(option.label);
+                if !disabled {
+                    item = item
+                        .on_click(move |event, window, cx| {
+                            if !event.is_keyboard() {
+                                click(window, cx);
+                            }
+                        })
+                        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                            if is_plain_activation_key(event) {
+                                cx.stop_propagation();
+                                key_select(window, cx);
+                            }
+                        });
+                }
                 if let Some(selector) = option.debug_selector {
                     #[cfg(test)]
                     {

@@ -1,14 +1,35 @@
 use super::*;
 
+pub(super) fn runtime_uses_wsl(runtime: &RuntimeExecutableStatus) -> bool {
+    runtime.wsl_supported
+        && runtime.execution_preference == runner_core::wsl_paths::ExecutionPreference::Wsl2
+}
+
+pub(super) fn runtime_wsl_ready(runtime: &RuntimeExecutableStatus) -> bool {
+    runtime_uses_wsl(runtime)
+        && runtime
+            .wsl
+            .as_ref()
+            .is_some_and(|probe| probe.detected_path.is_some() && !probe.below_minimum)
+}
+
 pub(super) fn partition_runtimes(
     runtimes: &[RuntimeExecutableStatus],
 ) -> (Vec<&RuntimeExecutableStatus>, Vec<&RuntimeExecutableStatus>) {
-    runtimes.iter().partition(|runtime| match runtime.state {
-        RuntimeRowState::Detected
-        | RuntimeRowState::Override
-        | RuntimeRowState::Checking
-        | RuntimeRowState::ProbeTimedOut => true,
-        RuntimeRowState::NotFound | RuntimeRowState::InvalidOverride => false,
+    runtimes.iter().partition(|runtime| {
+        if runtime_uses_wsl(runtime) {
+            return runtime
+                .wsl
+                .as_ref()
+                .is_none_or(|probe| probe.detected_path.is_some() || probe.error.is_none());
+        }
+        match runtime.state {
+            RuntimeRowState::Detected
+            | RuntimeRowState::Override
+            | RuntimeRowState::Checking
+            | RuntimeRowState::ProbeTimedOut => true,
+            RuntimeRowState::NotFound | RuntimeRowState::InvalidOverride => false,
+        }
     })
 }
 
@@ -27,11 +48,17 @@ pub(super) fn runtime_default_eligible(
     catalog: &[RuntimeCatalogEntry],
     settings: &AppSettings,
 ) -> bool {
-    matches!(
-        runtime.effective_source,
-        Some(RuntimeCommandSource::Detected | RuntimeCommandSource::Override)
-    ) && runtime_default_enabled(catalog, runtime.name)
-        .is_some_and(|default| settings.is_agent_enabled(runtime.name, default))
+    let available = if runtime_uses_wsl(runtime) {
+        runtime_wsl_ready(runtime)
+    } else {
+        matches!(
+            runtime.effective_source,
+            Some(RuntimeCommandSource::Detected | RuntimeCommandSource::Override)
+        )
+    };
+    available
+        && runtime_default_enabled(catalog, runtime.name)
+            .is_some_and(|default| settings.is_agent_enabled(runtime.name, default))
 }
 
 pub(super) fn reconcile_default_runtime(
@@ -50,10 +77,17 @@ pub(super) fn reconcile_default_runtime(
         .unwrap_or(false);
     let available = status.runtimes.iter().any(|runtime| {
         runtime.name.key() == settings.default_runtime
-            && matches!(
-                runtime.effective_source,
-                Some(RuntimeCommandSource::Detected | RuntimeCommandSource::Override)
-            )
+            && if runtime_uses_wsl(runtime) {
+                runtime.wsl.as_ref().is_none_or(|probe| {
+                    (probe.detected_path.is_some() && !probe.below_minimum)
+                        || (probe.detected_path.is_none() && probe.error.is_none())
+                })
+            } else {
+                matches!(
+                    runtime.effective_source,
+                    Some(RuntimeCommandSource::Detected | RuntimeCommandSource::Override)
+                )
+            }
     });
     if !enabled || (!status.shell.checking && !available) {
         settings.default_runtime.clear();
@@ -123,10 +157,11 @@ pub(super) fn custom_flags_placeholder(runtime: Runtime) -> &'static str {
 }
 
 pub(super) fn runtime_defaults_visible(runtime: &RuntimeExecutableStatus) -> bool {
-    !matches!(
-        runtime.state,
-        RuntimeRowState::NotFound | RuntimeRowState::InvalidOverride
-    )
+    runtime_uses_wsl(runtime)
+        || !matches!(
+            runtime.state,
+            RuntimeRowState::NotFound | RuntimeRowState::InvalidOverride
+        )
 }
 
 pub(super) fn runtime_default_value(value: Option<&str>) -> String {
@@ -347,6 +382,9 @@ pub(super) fn update_action(
     runtime: &RuntimeExecutableStatus,
     running: usize,
 ) -> Option<UpdateAction> {
+    if runtime_uses_wsl(runtime) {
+        return None;
+    }
     let installed = runtime.installed_version.as_deref()?;
     let needs_update = runtime.below_minimum
         && matches!(

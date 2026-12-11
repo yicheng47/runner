@@ -27,10 +27,11 @@ pub(crate) use self::app_state::{
 };
 pub use self::app_state::{
     files_recent_folders, is_onboarding_completed, login_shell_env_lkg, mark_onboarding_completed,
-    onboarding_completed_at, push_files_recent_folder, runtime_launch_options, runtime_overrides,
-    set_login_shell_env_lkg, set_runtime_custom_flags, set_runtime_launch_option,
-    set_runtime_override, set_terminal_palette, set_usage_lkg, terminal_palette, usage_lkg,
-    LoginShellEnvLkg, UsageLkg,
+    onboarding_completed_at, push_files_recent_folder, runtime_execution_preferences,
+    runtime_launch_options, runtime_overrides, set_login_shell_env_lkg, set_runtime_custom_flags,
+    set_runtime_execution_preference, set_runtime_launch_option, set_runtime_override,
+    set_terminal_palette, set_usage_lkg, set_wsl_discovery_lkg, terminal_palette, usage_lkg,
+    wsl_discovery_lkg, LoginShellEnvLkg, UsageLkg,
 };
 pub(crate) use self::seed::{SEED_CODER_PROMPT, SEED_CREW_ADDENDUM, SEED_REVIEWER_PROMPT};
 

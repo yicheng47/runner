@@ -301,6 +301,7 @@ fn spec(session_id: &str, command: &str, args: &[&str]) -> SpawnSpec {
         shell_path: None,
         initial_size: Some((80, 24)),
         initial_cell_size: None,
+        ..Default::default()
     }
 }
 
@@ -2945,6 +2946,7 @@ fn hook_status_argv_survives_a_batch_shim_launch_windows() {
                 system_prompt: None,
                 first_turn: None,
                 mission: false,
+                target: None,
             },
         ));
         args.extend([
