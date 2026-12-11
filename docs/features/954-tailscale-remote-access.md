@@ -29,13 +29,16 @@ Implementing in two sequential phases — **Phase 2a: Direct core + Local networ
 - **Settings navigation `Nav A` (2026-12-11):** Separate **Remote access** from **Cloud** in desktop Settings: create a **`Remote`** sidebar group for **Remote access** (future home of Step 5 `SSH hosts` [#808](https://github.com/yicheng47/runner/issues/808)) and move **Account** into **`System`**, eliminating any single-item `Cloud` group.
 - **Visual restraint (2026-12-11):** Keep **Runner relay** in Runner's neutral monochrome palette (`$raised` / `$text-2`) rather than introducing extra chromatic accents; use emerald `$accent` for the primary/active direct route. Hide default port `41920` in address chips (`mac-studio.tail1a2b.ts.net`, `192.168.1.42`), surfacing `Default port: 41920 · Change` once in the technical strip (showing `:port` only when non-default).
 - **Anonymous route telemetry (2026-12-10):** Count LAN and Tailscale in `remote_enabled` and report allowlisted route-usage enums (`meta.remote_routes_enabled`, `meta.remote_routes_used_7d` over `["lan", "tailscale", "relay"]`) in the existing install heartbeat with zero PII.
+- **No re-pairing on upgrade (2026-12-11):** Computers and phones paired before Step 2 keep connecting with no pairing prompt. Both sides already store pairing keys by host fingerprint (`ClientKeys` on desktop, `computer.<fingerprint>` Keychain items on iPhone), so nothing is re-keyed; the host identity, `remote-trust.json` and the relay wire format stay compatible. The rules, fixtures and upgrade checks are in [No re-pairing on upgrade](../impls/remote-control/phase-2a-lan-direct.md#no-re-pairing-on-upgrade).
+- **Phase 2a as four pull requests (2026-12-11):** host states (`#1041`), fingerprint keying, pairing without a PIN, and the Local network route, in [Phase 2a's plan](../impls/remote-control/phase-2a-lan-direct.md#pull-requests).
+- **iPhone ships with desktop (2026-12-11):** the iPhone app is in private beta, and its build that pairs by link ships with the desktop release that drops the PIN, so older iPhone builds need not keep pairing.
 
 ## Scope & Architecture
 
 ### 1. Host Identity, `host_fingerprint` Keying & Local Computer Directory (Phase 2a)
 
 - **Key computers by `host_fingerprint` everywhere:** Today `ClientKeys` (`crates/runner-daemon/src/remote/store.rs`) is already keyed by host fingerprint, while client-protocol RPCs (`computer` parameter in `crates/runner-core/src/protocol/api.rs`), `Computer.id` (`crates/runner-core/src/remote/client.rs`), `remote_sidebars` (`crates/runner-app/src/app_settings.rs`), restored remote windows (`Subject::RemoteChat` in `crates/runner-app/src/surfaces/windowing/mod.rs`), and `Client::route` (`crates/runner-daemon/src/remote/client/mod.rs`) still key by the hosted relay's numeric `host_id`. Move all of them to `host_fingerprint` (canonical hex string), keeping `relay_host_id: Option<String>` as metadata on the relay route.
-- **Persisted key migration:** Migrate persisted `remote_sidebars` keys, saved window restore subjects, and any `host_id`-indexed state to `host_fingerprint` on load when a matching relay `host_id` is known (either from the local directory or first relay directory refresh), dropping unmigratable stale entries cleanly without crashing.
+- **Persisted key migration:** Migrate persisted `remote_sidebars` keys, saved window restore subjects, and any `host_id`-indexed state to `host_fingerprint` on load when a matching relay `host_id` is known (either from the local directory or first relay directory refresh). An entry that cannot be resolved yet stays pending while the relay list is unavailable, and is dropped only after a successful relay list that does not contain it.
 - **Local computer directory:** Client `runnerd` persists a local directory (`remote-computers.json` under the daemon data directory, atomic write) keyed by `host_fingerprint`, storing:
   - `name`, `info` (`HostInfo`), `paired_at`, `last_seen_at`
   - `lan`: optional `{ address: String, port: u16, auto_learned: bool }`
@@ -44,8 +47,8 @@ Implementing in two sequential phases — **Phase 2a: Direct core + Local networ
   - `route_override`: optional per-computer `ComputerRoutePolicy` (`use_default: bool`, `order: Vec<RouteKind>`, `disabled: Vec<RouteKind>`) where `RouteKind` is `Lan | Tailscale | Relay`
 - **Directory merge:** `remote_computers` merges the local directory with the hosted relay directory (when signed in) by `host_fingerprint`, producing exactly one `Computer` entry per host even when LAN, Tailscale, and Runner relay are all active. When signed out (no Runner account), `remote_computers` works completely from the local directory so users can list, open, edit, and forget direct computers with no relay account.
 - **Extended `Computer` & status payloads (`crates/runner-core/src/remote/client.rs`, `status.rs`):** Add `#[serde(default)]` fields without breaking existing serialization:
-  - On `Computer`: `available_routes: Vec<RouteKind>`, `active_route: Option<RouteKind>`, `active_rtt_ms: Option<u32>`, `lan_address: Option<String>`, `lan_port: Option<u16>`, `tailscale_address: Option<String>`, `tailscale_port: Option<u16>`, `route_pinned: bool`, `route_override: Option<ComputerRoutePolicy>`, and structured host-availability state (`HostAvailability`: `Online`, `RemotePaused`, `Offline`, `Reconnecting`) to support `#1041`.
-  - On `RemoteStatus` / `RemoteTrust`: expose `LanListenerStatus` (`Off`, `Listening { interface, ipv4, port }`, `NoNetwork`, `PortConflict { port, error }`, `Error { message }`), `TailscaleListenerStatus` (`Off`, `Listening { interface, magic_dns, ipv4, port }`, `NotInstalled`, `Disconnected`, `PortConflict { port, error }`, `Error { message }`), global `route_priority: Vec<RouteKind>`, and active pairing-window state (`PairingWindowStatus`: `Closed` or `Open { expires_at, link, routes }` — returned only to privileged local RPCs, never logged).
+  - On `Computer`: `relay_host_id: Option<String>`, `available_routes: Vec<RouteKind>`, `active_route: Option<RouteKind>`, `active_rtt_ms: Option<u32>`, `lan_endpoint: Option<DirectEndpoint>`, `tailscale_endpoint: Option<DirectEndpoint>` (each `{ address, port }`), `route_pinned: bool`, `route_override: Option<ComputerRoutePolicy>`, and structured host-availability state (`availability: HostAvailability`: `Online`, `RemotePaused`, `Offline`, `Reconnecting`) to support `#1041`.
+  - On `RemoteStatus` / `RemoteTrust`: expose `LanListenerStatus` (`Off`, `Listening { interface, ipv4, port }`, `NoNetwork`, `PortConflict { port, error }`, `Error { message }`), `TailscaleListenerStatus` (`Off`, `Listening { interface, magic_dns, ipv4, port }`, `NotInstalled`, `Disconnected`, `PortConflict { port, error }`, `Error { message }`), `direct_port: u16`, global `route_priority: Vec<RouteKind>`, and pairing-window state (`PairingWindowStatus`: `Closed` or `Open { expires_at, routes }`). The pairing link itself is returned only by `remote_pair_open`, never in `remote/status` events or logs.
 
 ### 2. Shared Direct WebSocket Listener (Phase 2a LAN, Phase 2b Tailscale)
 
@@ -70,7 +73,7 @@ Implementing in two sequential phases — **Phase 2a: Direct core + Local networ
   - Triggered by **Pair a device** in desktop **Settings → Remote access** or by running **`runner remote pair`** in an interactive terminal outside an agent session (`login_allowed` gate in `crates/runner-cli/src/remote.rs` so spawned agents cannot mint pairing links).
   - Generates a fresh 128-bit random pairing secret `k` (base64url-encoded, no padding) held strictly in host `runnerd` memory (never written to disk or logs) with a 5-minute TTL (`PAIRING_WINDOW_TTL = 300s`).
   - **Single-use burn + failure cap:** One successful `pairFinish` consumes and immediately closes the pairing window (clicking **Regenerate** or re-running `runner remote pair` opens a fresh window and invalidates the previous secret). Five failed CPace authentication attempts inside a window immediately close and burn that window. Disabling all routes, resetting identity, or shutting down `runnerd` cancels any active window and advances the pairing generation counter (`remote/channels.rs`).
-  - **Same Noise `XXpsk3` + CPace handshake:** Uses the existing CPace + Noise `XXpsk3` implementation (`runner-core/src/channel/cpace.rs`, `handshake.rs`), passing the one-time secret `k` as the CPace password instead of a 6-digit PIN. Works identically across LAN, Tailscale, and Runner relay.
+  - **Same Noise `XXpsk3` + CPace handshake:** Uses the existing CPace + Noise `XXpsk3` implementation (`runner-core/src/companion/channel/cpace.rs`, `handshake.rs`), passing the one-time secret `k` as the CPace password instead of a 6-digit PIN. Works identically across LAN, Tailscale, and Runner relay.
 - **Unified `runner://pair` URI payload (shared across Phase 2a, Phase 2b, and `runner-ios#111`):**
   - Format: `runner://pair?v=1&fp=<host_fingerprint>&k=<one_time_secret>[&n=<url_encoded_host_name>][&lan=<lan_ip>][&ts=<magic_dns_or_ip>][&p=<non_default_port>][&r=<relay_host_id>][&o=<non_default_relay_origin>]`
   - Rules:
@@ -99,14 +102,16 @@ Implementing in two sequential phases — **Phase 2a: Direct core + Local networ
   - Attempt enabled routes in priority order with a bounded direct-connect timeout (`DIRECT_CONNECT_TIMEOUT = 2s` for LAN, `3s` for Tailscale); on failure, fall through immediately to the next enabled route.
   - While connected on a lower-priority route, periodically probe higher-priority enabled routes with bounded backoff (30 s → 60 s → 120 s, plus immediately on network-change refresh). When a higher-priority route answers, switch cleanly using `#1263`'s `terminalResume` sequence: verify/open the new route, close the old channel cleanly, and immediately attach open terminals with `resume: <seq>` so panes keep their contents and scroll position with zero repaint.
   - **Direct-route mismatch safety:** An `unknownDevice` reply or host public-key mismatch on a direct LAN or Tailscale dial MUST ONLY mark that direct route unreachable/mismatched and fall through to the next route — it MUST NEVER trigger the "not recognized / Pair again" state or delete saved keys, because a learned LAN `192.168.x.x` IP (or tailnet IP) on another network can belong to a different machine.
+- **Host close reasons:** before closing channels deliberately, the host sends an additive `HostMessage::Closing { reason }` (older clients ignore it). `paused` means remote access is paused or every route is off. `routeDisabled` means the host turned off only the route this channel uses, while another stays on; the client moves to its next route at once and never shows the turned-off message.
 - **Absorbed `#1041` host-availability & recovery states:**
   - Distinguish three states across desktop remote workspace banners and host switcher:
-    - **Deliberately disabled / paused** (reliably known via relay paused signal or explicit host close reason): `"Remote access was turned off on {computer}."` (`"{computer} 已关闭远程访问。"`).
+    - **Deliberately disabled / paused** (known only from a `paused` close reason; after a client restart the host shows as offline): `"Remote access was turned off on {computer}."` (`"{computer} 已关闭远程访问。"`).
     - **Unknown / unreachable:** `"{computer} is offline."` (`"{computer} 已离线。"`).
     - **Transient recovery:** `"Reconnecting…"` (`"正在重新连接…"`).
   - Never lead with `"Anything typed until then is dropped"` on a deliberately unavailable host; keep terminal input disabled while disconnected.
   - Preserve any previously loaded workspace while unavailable; when no overview has loaded yet, show an unavailable state instead of `"No projects yet / No chats yet"`.
   - Preserve the selected tab on recovery.
+  - The design boards draw no frame for these states: they reuse the existing reconnecting banner and the existing "Can't reach {computer}" view, changing only their text.
 
 ### 5. Desktop UI (`954-tailscale-remote-access.pen`)
 
@@ -120,7 +125,7 @@ Implementing in two sequential phases — **Phase 2a: Direct core + Local networ
      - **Runner relay block:** ON/OFF toggle, rank badge (`#3 · Fallback`), neutral monochrome surface (`$raised` / `$text-2`), signed-in account summary or `"Sign in to Runner Account to enable relay fallback"` link to `Settings → Account`.
   3. **Computers and phones table (`lzZko`):** Unified paired list across all routes with a dedicated **`Route`** column (`LAN · 2 ms`, `Tailscale · 4 ms`, `Relay · 36 ms · Pinned`, `LAN · Incoming`, or idle available routes), **`+ Add computer`** header action (`PmRdY`), and per-computer `⋯` menu (`tZz3Q`) with Fingerprint header, **`Routes`** Toggle + Order popover (`Use default order` toggle + draggable mini chip bar `1 LAN → 2 Tailscale → 3 Relay` + per-route ON/OFF toggles), **`Edit direct address…`**, **`Revoke incoming access`**, and **`Forget computer`**.
   4. **Reset remote access card** & footer.
-- **Zero-PIN Modals (`Board 2` `fUwcy`):**
+- **Zero-PIN Modals (`Board 2` `fUwcy`):** the sample link drawn in both modals (`runner://pair?host=…&fp=2f4b9d01&code=7K9M-2Q4P`) predates this spec; the `runner://pair?v=1&…` format above wins.
   - **`Pair a device` (`NeCv9`):** 5-minute countdown badge, scannable QR code (for iPhone), copyable single-use `runner://pair?...` link, host fingerprint verification line, `Regenerate` / `Close window`, and `Headless / remote host via SSH: runner remote pair` strip (`drnYd`).
   - **`Add computer` (`PmRdY`):** Single `Pairing link` input (`runner://pair?...`) with live parsed destination card (host name, route badge(s), address, fingerprint) and `Connect & pair` button. No 6-digit PIN input boxes.
 - **Runner Light verification (`jotHf` in `Board 3` `HFFNi`):** Verify all updated cards, priority chips, and monochrome relay surfaces in Runner Light.
@@ -149,16 +154,16 @@ Desktop Step 2 defines the shared wire and UX contract consumed by [runner-ios#1
 
 ## Implementation Phases
 
-Step 2 ships across two sequential, independently testable pull requests (both targeting `0.22.0`):
+Step 2 ships in two phases, both targeting `0.22.0`: Phase 2a as four pull requests, then Phase 2b as one.
 
-### Phase 2a — Direct Core & Local Network (LAN / Same Wi-Fi) (PR 1, closes `#1640` and `#1041`)
+### Phase 2a — Direct Core & Local Network (LAN / Same Wi-Fi) (four PRs, closing `#1041` and `#1640`)
 
-Detailed file-by-file plan: [docs/impls/remote-control/phase-2a-lan-direct.md](../impls/remote-control/phase-2a-lan-direct.md).
+Detailed plan, per pull request: [docs/impls/remote-control/phase-2a-lan-direct.md](../impls/remote-control/phase-2a-lan-direct.md).
 
-1. **Core identity & local directory:** Update `runner-core` remote/protocol/telemetry types (`RouteKind::{Lan, Tailscale, Relay}`, `ComputerRoutePolicy`, `HostAvailability`, `runner://pair` parser/encoder); migrate `remote_*` RPCs, `remote_sidebars`, `Subject::RemoteChat`, and `Client::route` to `host_fingerprint`; persist `remote-computers.json` and merge with hosted relay directory.
-2. **Direct WebSocket listener (LAN) & zero-PIN pairing:** Implement the shared `/runner/v1/channel` WebSocket listener with pre-Noise security gates (`Origin`, path, per-IP caps, 10 s timeout, closed-by-default pairing window), LAN NIC filtering + DHCP rebinding, in-memory 5-minute single-use CPace pairing window (retiring static PIN on all routes), `Welcome.lan` endpoint advertisement, and `runner remote pair` host/client CLI (removing `runner remote pin`).
-3. **Multi-route client engine, `#1041` states & telemetry:** Implement draggable global priority + per-computer Toggle-and-Order evaluation, fast LAN → Relay failover and return probing with `#1263` `terminalResume` switch ordering, direct-route mismatch fallback safety, `#1041` paused/offline/reconnecting banners in EN/`zh-CN`, and `meta.remote_routes_*` telemetry.
-4. **Desktop Settings UI & docs:** Implement `Nav A` sidebar move, Option A `Settings → Remote access` with draggable Priority chain bar, Local network block, neutral monochrome Runner relay block, `Route` column, zero-PIN `Pair a device` / `Add computer` modals, Toggle-and-Order `⋯ → Routes` popover, Privacy payload preview, Runner Light polish, and EN/`zh-CN` guide + CLI reference updates.
+1. **PR A, host states (`Fixes #1041`):** the `paused` close reason, `HostAvailability`, and the paused, offline and reconnecting banners in EN/`zh-CN`, with the unavailable view and the kept tab. Independent of B–D; can run at any time.
+2. **PR B, fingerprint keying and local computer list (`Refs #1640`):** `RouteKind`, `DirectEndpoint` and `ComputerRoutePolicy`; `Computer.id` as `host_fingerprint` with `relay_host_id`; `remote_*` RPCs, `remote_sidebars`, `Subject::RemoteChat` and `Client::route` keyed by fingerprint; `remote-computers.json` merged with the relay list. No new route or UI.
+3. **PR C, pairing without a PIN (`Refs #1640`):** the `runner://pair` link and QR code, the in-memory 5-minute single-use pairing window over the relay, `remote_pair_open` / `remote_pair_close` / `remote_pair_link`, `runner remote pair` on both sides (removing `runner remote pin`), the **This computer** card and the `Pair a device` / `Add computer` modals. Ships with the iPhone build that pairs by link.
+4. **PR D, Local network route (`Fixes #1640`):** the shared `/runner/v1/channel` listener on LAN addresses with its pre-Noise checks and rebinding, `Welcome.lan`, the `routeDisabled` close reason, the account-free client, route order, fallback and switching back with `#1263`'s `terminalResume` order, the direct-route mismatch rule, `Nav A`, the Routes card, the **Route** column and `⋯ → Routes` popover, `NSLocalNetworkUsageDescription` in the macOS bundle, telemetry and the Privacy preview.
 
 ### Phase 2b — Tailscale Route (PR 2, closes `#954`)
 
@@ -179,17 +184,31 @@ Detailed file-by-file plan: [docs/impls/remote-control/phase-2a-lan-direct.md](.
 
 - **Listener security & interface binding:** Direct listener binds only to selected LAN (Phase 2a) / Tailscale (Phase 2b) addresses (never `0.0.0.0`, Docker/VM, or AirDrop adapters); rejects non-`/runner/v1/channel` paths without a banner; rejects upgrades carrying an `Origin` header; enforces per-IP connection/handshake caps and 10 s handshake timeout; rejects `pair` (`0x03`) outside an open 5-minute window while still accepting `IK` (`0x01`) from paired devices.
 - **Zero-PIN pairing & compatibility:** `runner://pair` round-trip encodes/decodes single-route and multi-route (`lan`, `ts`, `r`) links (omitting default port `41920` and default origin); one-time secret works once and burns on success or after 5 failures; window expires cleanly at 5 minutes; `runner remote pair` refuses execution when `RUNNER_HANDLE` is set or stdio is not a TTY; existing `remote-trust.json` / `ClientKeys` entries keep connecting over `IK` without re-pairing and auto-learn LAN/Tailscale endpoints from `Welcome`.
-- **Identity migration & directory merge:** Legacy `host_id` keys in `remote_sidebars` and restored remote windows migrate to `host_fingerprint`; direct-only computers list/open/forget with no Runner account; multi-route hosts merge into one `Computer` entry.
+- **Identity migration & directory merge:** Legacy `host_id` keys in `remote_sidebars` and restored remote windows migrate to `host_fingerprint`, stay pending while the relay list is unavailable, and are dropped only after a successful list without them; direct-only computers list/open/forget with no Runner account; multi-route hosts merge into one `Computer` entry.
+- **No re-pairing on upgrade:** files written by `0.21.x` (a `host-identity` secret with a `pin`, a `remote-trust.json` with `failed_pins`, `client-keys`, and `remote_sidebars` keyed by `host_id`) load with the same fingerprint and paired devices; identity creation never replaces an identity that fails to load; the relay channel framing is byte-for-byte unchanged.
+- **Close reasons:** a `paused` close reason gives `RemotePaused`; `routeDisabled` moves the client to its next route without `RemotePaused`; a drop without a reason gives `Reconnecting`, then `Offline`.
 - **Route policy & failover:** Draggable 3-route global priority and per-computer Toggle-and-Order (`use_default`, custom order, disabled route skipping) pick the expected route; direct `unknownDevice` / key mismatch falls through cleanly without triggering "not recognized" or deleting keys; route switch closes the old channel before attaching with `resume`.
 - **Telemetry:** `is_remote_enabled` is true for LAN-only, Tailscale-only, Relay-only, or any combination; `meta.remote_routes_enabled` and `meta.remote_routes_used_7d` emit only allowlisted values (`["lan", "tailscale", "relay"]`) and match **Settings → Privacy** preview.
 
 ### Required Live Checks (`qa` on the same-Mac two-host fixture + direct LAN/Tailscale routes)
 
+Each Phase 2a pull request's own checks are in [its plan](../impls/remote-control/phase-2a-lan-direct.md#pull-requests).
+
 | Check | Phase | Reason |
 | --- | --- | --- |
-| Account-free LAN pairing via **Pair a device** QR/`runner://pair` link → **Add computer** (and `runner remote pair` from terminal), then open a remote terminal, type, and resize | Phase 2a | New direct listener, account-free directory, and zero-PIN pairing flow |
-| Multi-route coexistence & Toggle + Order: enable LAN + Runner relay (2a) and add Tailscale (2b); verify computer appears once, drag Priority chain chips to reorder, and toggle routes off/on in `⋯ → Routes` | Phase 2a & 2b | New 3-chip Priority chain bar, `Route` column, and Toggle-and-Order override UI |
-| Cut and restore the active direct route mid-session with a scrolled-up terminal; verify fast failover to next route and automatic return with no repaint or lost scroll position | Phase 2a & 2b | Multi-route failover + `#1263` `terminalResume` switch order |
-| Unpaired, expired-link, and revoked devices are rejected cleanly; active host sessions survive every rejection, disconnect, and route switch | Phase 2a | Listener security gates and session durability |
-| Host paused vs. offline vs. reconnecting states (`#1041`) verified in both English and Simplified Chinese, preserving loaded workspace and selected tab on recovery | Phase 2a | Absorbed `#1041` user-facing state transitions and translations |
-| Settings navigation (`Nav A`: `Remote → Remote access`, `System → Account`), LAN + Tailscale listener states (including `Not installed` / `Disconnected` / `Port conflict` in 2b), **Settings → Privacy** preview, and Runner Light visual pass | Phase 2a & 2b | New desktop Settings surfaces across dark and light modes |
+| Host paused vs. offline vs. reconnecting states (`#1041`) verified in both English and Simplified Chinese, preserving loaded workspace and selected tab on recovery | 2a, PR A | Absorbed `#1041` user-facing state transitions and translations |
+| Upgrade: instances paired on a `main` build reconnect on the candidate with no pairing prompt, with sidebars and restored remote windows intact; mixed versions connect over the relay in both directions | 2a, PRs B–D | No re-pairing on upgrade |
+| Pairing over the relay via **Pair a device** QR/`runner://pair` link → **Add computer**, and via `runner remote pair` in a user terminal; expired, replaced and closed-window attempts are rejected | 2a, PR C | Zero-PIN pairing flow |
+| Account-free LAN pairing via **Pair a device** → **Add computer** (and `runner remote pair` from terminal), then open a remote terminal, type, and resize | 2a, PR D | New direct listener, account-free directory, and LAN pairing |
+| Multi-route coexistence & Toggle + Order: enable LAN + Runner relay (2a) and add Tailscale (2b); verify computer appears once, drag Priority chain chips to reorder, and toggle routes off/on in `⋯ → Routes` | 2a PR D & 2b | New 3-chip Priority chain bar, `Route` column, and Toggle-and-Order override UI |
+| With a scrolled-up terminal, the host turns the active direct route off while another stays on, then back on; the client moves to the next route without the turned-off message and returns, with no repaint or lost scroll position | 2a PR D & 2b | `routeDisabled`, multi-route failover + `#1263` `terminalResume` switch order |
+| Unpaired, expired-link, and revoked devices, and requests with an `Origin` header or another path, are rejected cleanly; active host sessions survive every rejection, disconnect, and route switch | 2a PRs C–D | Listener security gates and session durability |
+| Settings navigation (`Nav A`: `Remote → Remote access`, `System → Account`), LAN + Tailscale listener states (including `Not installed` / `Disconnected` / `Port conflict` in 2b), **Settings → Privacy** preview, and Runner Light visual pass | 2a PR D & 2b | New desktop Settings surfaces across dark and light modes |
+
+### Checks on the nightly (two real computers)
+
+The two-host fixture runs on one Mac, so these run on the nightly built from PR D's merge:
+
+- Two Macs on the same Wi-Fi: macOS's Local Network prompt appears for Runner, and once allowed the client connects over LAN.
+- Moving one Mac from the Wi-Fi to a phone hotspot moves it to the relay; moving it back returns it to LAN.
+- Windows: turning **Local network** on shows the Windows Defender Firewall prompt, and a refused prompt shows as an error.
