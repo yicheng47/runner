@@ -111,7 +111,7 @@ jobs:
         if: matrix.shard == 1
         run: |
           cargo nextest run --locked -p ghostty-vt-sys --profile ci --cargo-profile ci
-          find target/ci/build/ghostty-vt-sys-*/out/lib -type f -exec ls -lh {} \;
+          find target/ci/build/ghostty-vt-sys/*/out/lib -type f -exec ls -lh {} \;
 
       - name: Check generated CLI reference
         if: matrix.shard == 1
@@ -238,7 +238,7 @@ jobs:
         run: |
           cargo nextest run --locked -p ghostty-vt-sys --profile ci --cargo-profile ci
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-ChildItem target/ci/build/ghostty-vt-sys-*/out/lib -File | Format-Table FullName, Length
+          Get-ChildItem target/ci/build/ghostty-vt-sys/*/out/lib -File | Format-Table FullName, Length
 
       - name: Clippy
         if: matrix.kind == 'checks'
@@ -363,7 +363,7 @@ jobs:
           node-version: 22.14.0
       - name: Install Rust toolchain
         run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.98.1 --profile minimal --component clippy,rustfmt
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.100.1 --profile minimal --component clippy,rustfmt
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Install nextest
         shell: bash
@@ -398,7 +398,7 @@ jobs:
       - name: Build and test ghostty-vt-sys
         run: |
           cargo nextest run --locked -p ghostty-vt-sys --profile ci --cargo-profile ci
-          find target/ci/build/ghostty-vt-sys-*/out/lib -type f -exec ls -lh {} \;
+          find target/ci/build/ghostty-vt-sys/*/out/lib -type f -exec ls -lh {} \;
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings
       - name: Test

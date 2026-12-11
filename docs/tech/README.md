@@ -14,7 +14,7 @@ Dependency notes name the crate version they were written against; internal code
 - [`libghostty-vt.md`](./libghostty-vt.md) — Ghostty `libghostty-vt` `vt-1.0.2` behind `crates/runner-terminal`: Zig `0.17.0` offline build, `!Send`/`!Sync` actor ownership, native effect callbacks, binary local vs. VT companion snapshots, `RenderState`, `selection.h`, lazy VT-row regex search, and `TrackedGridRef` anchoring.
 - [`libghostty-vt-migration.md`](./libghostty-vt-migration.md) — why Runner moved `runner-terminal` from `alacritty_terminal` to `libghostty-vt` (#1508) and the roadmap from the landed Phase 1 engine swap into Phase 2 Kitty graphics (#1489) and `terminal-browser` (#1492).
 - [`markdown-rendering.md`](./markdown-rendering.md) — how Markdown becomes text on screen: the block model and the rows cut from it, CommonMark and GFM, `pulldown-cmark` 0.13.6's event stream and source spans, Runner's two renderers and where they disagree, why rows keep drawing cheap, how Zed's shared renderer and Mermaid work, and the two-phase plan (#1342, #1443), with a glossary and a reading path; Runner `main` `c8cd3b70`, Zed `main` `4aa53044`.
-- [`gpui-rendering.md`](./gpui-rendering.md) — `gpui-pre` 0.3.14 (`zed@f126950`) as Runner uses it for the terminal: the frame lifecycle, the Element trait, the scene and its GPU batches, text shaping and the layout cache, paths, masks, hitboxes, IME input, and entities.
+- [`gpui-rendering.md`](./gpui-rendering.md) — `gpui` 0.3.0 (`zed-industries/gpui@v0.3.0`) as Runner uses it for the terminal: the frame lifecycle, the Element trait, the scene and its GPU batches, text shaping and the layout cache, paths, masks, hitboxes, IME input, and entities.
 
 ## Background reading
 
@@ -34,15 +34,16 @@ Cargo keeps every pinned Rust crate's source on disk, and `libghostty-vt` `vt-1.
 
 ```sh
 ls vendor/libghostty-vt/src/terminal
-ls ~/.cargo/registry/src/*/gpui-pre-0.3.14/src
-ls ~/.cargo/registry/src/*/gpui-pre-macos-0.3.14/src
-ls ~/.cargo/registry/src/*/gpui-pre-windows-0.3.14/src
-ls ~/.cargo/registry/src/*/gpui-pre-apple-0.3.14/src
-ls ~/.cargo/registry/src/*/gpui-pre-linux-0.3.14/src
-ls ~/.cargo/registry/src/*/gpui-pre-wgpu-0.3.14/src
+ls ~/.cargo/registry/src/*/gpui-0.3.0/src
+ls ~/.cargo/registry/src/*/gpui_platform_macos-0.3.0/src
+ls ~/.cargo/registry/src/*/gpui_platform_windows-0.3.0/src
+ls ~/.cargo/registry/src/*/gpui_platform_apple-0.3.0/src
+ls ~/.cargo/registry/src/*/gpui_platform_linux-0.3.0/src
+ls ~/.cargo/registry/src/*/gpui_renderer_d3d11-0.3.0/src
+ls ~/.cargo/registry/src/*/gpui_renderer_wgpu-0.3.0/src
 ls ~/.cargo/registry/src/*/pulldown-cmark-0.13.6/src
 ```
 
-For GPUI, 0.3.14 is the snapshot of `zed@f126950`. Core code is in `gpui-pre`; macOS and Windows window code is in `gpui-pre-macos` and `gpui-pre-windows`, the Apple Metal renderer and CoreText text system are in `gpui-pre-apple`, and Linux windowing and WGPU rendering live in `gpui-pre-linux` and `gpui-pre-wgpu`.
+For GPUI, 0.3.0 is published from `zed-industries/gpui` tag `v0.3.0` (`531fd5d`). Core code is in `gpui`; macOS and Windows window code is in `gpui_platform_macos` and `gpui_platform_windows`, the Apple Metal renderer and CoreText text system are in `gpui_platform_apple`, the Windows Direct3D 11 renderer is in `gpui_renderer_d3d11`, and Linux windowing and WGPU rendering live in `gpui_platform_linux` and `gpui_renderer_wgpu`.
 
 For `libghostty-vt`, `vendor/libghostty-vt.vendor.json` records the upstream `vt-1.0.2` commit and tarball checksums, and `vendor/libghostty-vt.patches.md` lists Runner's tracked local patches.

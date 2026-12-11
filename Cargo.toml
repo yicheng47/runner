@@ -36,22 +36,25 @@ uuid = { version = "1", features = ["v4"] }
 [profile.dev.package."*"]
 opt-level = 2
 
-[profile.dev.package.gpui-pre]
+[profile.dev.package.gpui]
 opt-level = 3
 
-[profile.dev.package.gpui-pre-macos]
+[profile.dev.package.gpui_platform_macos]
 opt-level = 3
 
-[profile.dev.package.gpui-pre-windows]
+[profile.dev.package.gpui_platform_windows]
 opt-level = 3
 
-[profile.dev.package.gpui-pre-apple]
+[profile.dev.package.gpui_platform_apple]
 opt-level = 3
 
-[profile.dev.package.gpui-pre-linux]
+[profile.dev.package.gpui_platform_linux]
 opt-level = 3
 
-[profile.dev.package.gpui-pre-wgpu]
+[profile.dev.package.gpui_renderer_wgpu]
+opt-level = 3
+
+[profile.dev.package.gpui_renderer_d3d11]
 opt-level = 3
 
 [profile.dev.package.taffy]
@@ -65,22 +68,25 @@ debug = "line-tables-only"
 [profile.ci.package."*"]
 opt-level = 1
 
-[profile.ci.package.gpui-pre]
+[profile.ci.package.gpui]
 opt-level = 1
 
-[profile.ci.package.gpui-pre-macos]
+[profile.ci.package.gpui_platform_macos]
 opt-level = 1
 
-[profile.ci.package.gpui-pre-windows]
+[profile.ci.package.gpui_platform_windows]
 opt-level = 1
 
-[profile.ci.package.gpui-pre-apple]
+[profile.ci.package.gpui_platform_apple]
 opt-level = 1
 
-[profile.ci.package.gpui-pre-linux]
+[profile.ci.package.gpui_platform_linux]
 opt-level = 1
 
-[profile.ci.package.gpui-pre-wgpu]
+[profile.ci.package.gpui_renderer_wgpu]
+opt-level = 1
+
+[profile.ci.package.gpui_renderer_d3d11]
 opt-level = 1
 
 [profile.ci.package.taffy]

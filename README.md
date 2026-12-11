@@ -131,7 +131,7 @@ Ready-to-import `.crew.toml` templates live in [`examples/`](./examples/) across
 
 ## Acknowledgements
 
-- **[GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui)** and **[gpui-pre](https://github.com/longbridge/gpui-kit)** — the UI uses a crates.io snapshot of Zed's GPU-accelerated UI framework. Thank you to the Zed team for building and open-sourcing GPUI, and to gpui-kit and Jason Lee (huacnlee) for publishing gpui-pre; Zed's terminal crates were the architectural reference for Runner's terminal split.
+- **[GPUI](https://github.com/zed-industries/gpui)** — Zed's GPU-accelerated Rust UI framework. Thank you to the Zed team for building and open-sourcing GPUI; Zed's terminal crates were the architectural reference for Runner's terminal split.
 - **[Ghostty / libghostty-vt](https://github.com/ghostty-org/ghostty)** (MIT) — the terminal emulation engine, VT parser, scrollback, selection, search and input encoders under every pane.
 - **[xterm.js](https://github.com/xtermjs/xterm.js)** — the procedural box-drawing glyph table is transcribed from the WebGL addon under its MIT notice (`crates/runner-app/LICENSE.xterm`).
 - **[Windows Terminal ConPTY](https://github.com/microsoft/terminal)** — Windows builds bundle Microsoft's `conpty.dll` and `OpenConsole.exe` under the MIT notice (`crates/runner-app/LICENSE.conpty`).
