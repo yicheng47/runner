@@ -169,15 +169,19 @@ impl FolderPicker {
         self.load(None, cx);
     }
 
-    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn close(&mut self, cx: &mut Context<Self>) {
         self.open = false;
         self.loading = false;
         self.generation = self.generation.wrapping_add(1);
+        cx.notify();
+    }
+
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close(cx);
         self.return_focus
             .clone()
             .unwrap_or_else(|| self.input.read(cx).focus_handle())
             .focus(window, cx);
-        cx.notify();
     }
 
     fn choose(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -571,8 +575,17 @@ impl Render for FolderPicker {
             .border_color(theme::border())
             .rounded(rems(6. / 16.))
             .on_key_down(cx.listener(|picker, event: &KeyDownEvent, window, cx| {
+                let modifiers = event.keystroke.modifiers;
+                let plain_or_shift = !(modifiers.platform
+                    || modifiers.control
+                    || modifiers.alt
+                    || modifiers.function);
                 match event.keystroke.key.as_str() {
-                    "escape" | "tab" => {
+                    "escape" => {
+                        cx.stop_propagation();
+                        picker.dismiss(window, cx);
+                    }
+                    "tab" if plain_or_shift => {
                         cx.stop_propagation();
                         picker.dismiss(window, cx);
                     }

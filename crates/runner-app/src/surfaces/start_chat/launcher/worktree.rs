@@ -76,6 +76,7 @@ pub(super) struct NewWorktreeState {
     pub(super) check_gen: u64,
     pub(super) check_pending: bool,
     pub(super) base_picker: Option<LauncherBasePicker>,
+    pub(super) base_focus: FocusHandle,
     pub(super) base_anchor: Rc<Cell<Bounds<Pixels>>>,
     _observe_branch: Subscription,
 }
@@ -351,7 +352,11 @@ impl ChatLauncher {
         (self.cwd.read(cx).text().to_owned(), false)
     }
 
-    pub(super) fn render_checkout_control(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_checkout_control(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         if self.client.is_remote() || !self.default_page {
             return None;
         }
@@ -366,7 +371,10 @@ impl ChatLauncher {
         };
 
         let in_new_worktree = self.new_worktree.is_some();
-        let active = in_new_worktree || self.checkout_picker.is_some();
+        let focused = self.checkout_focus.is_focused(window);
+        let picker_open = self.checkout_picker.is_some();
+        let highlighted = focused || picker_open;
+        let active = in_new_worktree || highlighted;
         let (icon_path, label, icon_color, text_color) = if in_new_worktree {
             (
                 "folder-plus.svg",
@@ -386,7 +394,16 @@ impl ChatLauncher {
                 }
                 (None, None) => crate::i18n::text("ui.detached").to_owned(),
             };
-            (icon, label, theme::muted(), theme::text())
+            (
+                icon,
+                label,
+                if highlighted {
+                    theme::accent()
+                } else {
+                    theme::muted()
+                },
+                theme::text(),
+            )
         };
         let anchor = self.checkout_anchor.clone();
 
@@ -394,6 +411,9 @@ impl ChatLauncher {
             div()
                 .id("launcher-checkout")
                 .debug_selector(|| "LAUNCHER_CHECKOUT".into())
+                .track_focus(&self.checkout_focus)
+                .tab_index(0)
+                .tab_stop(true)
                 .relative()
                 .h(rems(22. / 16.))
                 .max_w(rems(160. / 16.))
@@ -409,14 +429,22 @@ impl ChatLauncher {
                 } else {
                     theme::border()
                 })
-                .bg(if in_new_worktree {
-                    theme::with_alpha(theme::accent(), 0.14)
+                .bg(if active {
+                    launcher_focus_wash()
                 } else {
                     theme::panel()
                 })
+                .when(in_new_worktree && focused, |el| {
+                    el.shadow(runner_app::ui::focus_ring_with_offset(
+                        theme::bg(),
+                        theme::with_alpha(theme::accent(), 0.30),
+                        px(1.),
+                        px(2.),
+                    ))
+                })
                 .cursor_pointer()
-                .hover(|el| {
-                    el.bg(if in_new_worktree {
+                .hover(move |el| {
+                    el.bg(if active {
                         theme::with_alpha(theme::accent(), 0.2)
                     } else {
                         theme::raised()
@@ -425,8 +453,29 @@ impl ChatLauncher {
                 .tooltip(move |_, cx| {
                     tooltip_view(crate::i18n::text("launcher.checkout_tooltip"), cx)
                 })
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    let modifiers = event.keystroke.modifiers;
+                    if modifiers.platform
+                        || modifiers.control
+                        || modifiers.alt
+                        || modifiers.function
+                    {
+                        return;
+                    }
+                    if matches!(
+                        event.keystroke.key.as_str(),
+                        "enter" | "space" | "down" | "up"
+                    ) {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        this.toggle_checkout_picker(window, cx);
+                    }
+                }))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, window, cx| {
+                .on_click(cx.listener(|this, event, window, cx| {
+                    if matches!(event, gpui::ClickEvent::Keyboard(_)) {
+                        return;
+                    }
                     this.toggle_checkout_picker(window, cx);
                 }))
                 .child(
@@ -441,11 +490,7 @@ impl ChatLauncher {
                         .min_w(px(0.))
                         .truncate()
                         .text_size(rems(11. / 16.))
-                        .font_weight(if in_new_worktree {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(text_color)
                         .child(label),
                 )
@@ -454,7 +499,7 @@ impl ChatLauncher {
                         .flex_none()
                         .size(rems(10. / 16.))
                         .path("chevron-down.svg")
-                        .text_color(if in_new_worktree {
+                        .text_color(if active {
                             theme::accent()
                         } else {
                             theme::muted()
@@ -474,13 +519,18 @@ impl ChatLauncher {
         )
     }
 
-    pub(super) fn render_new_worktree_form(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_new_worktree_form(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         if self.client.is_remote() || !self.default_page {
             return None;
         }
         let wt = self.new_worktree.as_ref()?;
         let invalid = wt.is_invalid();
         let base_dimmed = wt.base_dimmed();
+        let branch_focused = wt.branch_field.read(cx).focus_handle().is_focused(window);
         let home = runner_core::app_paths::home_dir();
 
         let (hint_icon, hint_text, hint_color) = format_new_worktree_hint(
@@ -492,6 +542,8 @@ impl ChatLauncher {
 
         let base_anchor = wt.base_anchor.clone();
         let base_picker_open = wt.base_picker.is_some();
+        let base_focused = !base_dimmed && wt.base_focus.is_focused(window);
+        let base_active = !base_dimmed && (base_focused || base_picker_open);
         let base_chip = div()
             .id("launcher-worktree-base")
             .debug_selector(|| "LAUNCHER_WORKTREE_BASE".into())
@@ -505,18 +557,52 @@ impl ChatLauncher {
             .gap(rems(5. / 16.))
             .rounded(rems(6. / 16.))
             .border_1()
-            .border_color(if base_picker_open && !base_dimmed {
+            .border_color(if base_active {
                 theme::accent()
             } else {
                 theme::border()
             })
-            .bg(theme::raised())
+            .bg(if base_active {
+                launcher_focus_wash()
+            } else {
+                theme::raised()
+            })
             .when(base_dimmed, |el| el.opacity(0.45))
             .when(!base_dimmed, |el| {
-                el.cursor_pointer()
-                    .hover(|el| el.bg(theme::surface_selected()))
+                el.track_focus(&wt.base_focus)
+                    .tab_index(0)
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .hover(move |el| {
+                        el.bg(if base_active {
+                            theme::with_alpha(theme::accent(), 0.2)
+                        } else {
+                            theme::surface_selected()
+                        })
+                    })
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        let modifiers = event.keystroke.modifiers;
+                        if modifiers.platform
+                            || modifiers.control
+                            || modifiers.alt
+                            || modifiers.function
+                        {
+                            return;
+                        }
+                        if matches!(
+                            event.keystroke.key.as_str(),
+                            "enter" | "space" | "down" | "up"
+                        ) {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            this.toggle_base_picker(window, cx);
+                        }
+                    }))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, window, cx| {
+                    .on_click(cx.listener(|this, event, window, cx| {
+                        if matches!(event, gpui::ClickEvent::Keyboard(_)) {
+                            return;
+                        }
                         this.toggle_base_picker(window, cx);
                     }))
             })
@@ -525,13 +611,18 @@ impl ChatLauncher {
                     .flex_none()
                     .size(rems(11. / 16.))
                     .path("git-branch.svg")
-                    .text_color(theme::muted()),
+                    .text_color(if base_active {
+                        theme::accent()
+                    } else {
+                        theme::muted()
+                    }),
             )
             .child(
                 div()
                     .min_w(px(0.))
                     .truncate()
                     .text_size(rems(11. / 16.))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::text())
                     .child(wt.base_label()),
             )
@@ -540,7 +631,11 @@ impl ChatLauncher {
                     .flex_none()
                     .size(rems(10. / 16.))
                     .path("chevron-down.svg")
-                    .text_color(theme::muted()),
+                    .text_color(if base_active {
+                        theme::accent()
+                    } else {
+                        theme::muted()
+                    }),
             )
             .child(
                 canvas(
@@ -578,6 +673,7 @@ impl ChatLauncher {
                         .gap(rems(6. / 16.))
                         .child(
                             div()
+                                .debug_selector(|| "LAUNCHER_WORKTREE_BRANCH".into())
                                 .flex_1()
                                 .min_w(px(0.))
                                 .h(rems(28. / 16.))
@@ -589,6 +685,8 @@ impl ChatLauncher {
                                 .border_1()
                                 .border_color(if invalid {
                                     theme::danger()
+                                } else if branch_focused {
+                                    theme::accent()
                                 } else {
                                     theme::border()
                                 })
@@ -600,6 +698,8 @@ impl ChatLauncher {
                                         .path("git-branch.svg")
                                         .text_color(if invalid {
                                             theme::danger()
+                                        } else if branch_focused {
+                                            theme::accent()
                                         } else {
                                             theme::muted()
                                         }),
@@ -646,9 +746,8 @@ impl ChatLauncher {
         if self.pending.is_some() {
             return;
         }
-        if let Some(picker) = self.checkout_picker.take() {
-            picker.return_focus.focus(window, cx);
-            cx.notify();
+        if self.checkout_picker.is_some() {
+            self.close_checkout_picker(window, cx);
             return;
         }
         let Some(WorktreeCheckout::Git { top, .. }) = &self.checkout else {
@@ -758,6 +857,9 @@ impl ChatLauncher {
     fn close_checkout_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(picker) = self.checkout_picker.take() {
             picker.return_focus.focus(window, cx);
+            if let Some(stop) = self.current_focus_stop(window, cx) {
+                self.reveal_stop_in_column(stop);
+            }
             cx.notify();
         }
     }
@@ -803,6 +905,10 @@ impl ChatLauncher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.platform || modifiers.control || modifiers.alt || modifiers.function {
+            return false;
+        }
         let Some(picker) = &mut self.checkout_picker else {
             return false;
         };
@@ -860,6 +966,7 @@ impl ChatLauncher {
         self.refresh_checkout_state(cx);
         let _ = return_focus;
         self.focus(window, cx);
+        self.reveal_stop_in_column(super::LauncherStop::PrimaryField);
         cx.notify();
     }
 
@@ -874,6 +981,7 @@ impl ChatLauncher {
         self.error = None;
         if let Some(wt) = &self.new_worktree {
             wt.branch_field.read(cx).focus_handle().focus(window, cx);
+            self.reveal_stop_in_column(super::LauncherStop::Branch);
             cx.notify();
             return;
         }
@@ -927,9 +1035,11 @@ impl ChatLauncher {
             check_gen,
             check_pending: false,
             base_picker: None,
+            base_focus: cx.focus_handle().tab_stop(true),
             base_anchor: Rc::new(Cell::new(Bounds::default())),
             _observe_branch: observe_branch,
         });
+        self.reveal_stop_in_column(super::LauncherStop::Branch);
         let daemon = self.client.local_daemon().clone();
         let task = cx.background_spawn(async move { daemon.worktree_default_base(&repo_dir) });
         #[cfg(test)]
@@ -965,6 +1075,7 @@ impl ChatLauncher {
         self.new_worktree = None;
         self.error = None;
         self.focus(window, cx);
+        self.reveal_stop_in_column(super::LauncherStop::PrimaryField);
         cx.notify();
     }
 
@@ -977,6 +1088,7 @@ impl ChatLauncher {
         if event.keystroke.modifiers.platform
             || event.keystroke.modifiers.control
             || event.keystroke.modifiers.alt
+            || event.keystroke.modifiers.function
         {
             return false;
         }
@@ -1188,6 +1300,7 @@ impl ChatLauncher {
             && let Some(picker) = wt.base_picker.take()
         {
             picker.return_focus.focus(window, cx);
+            self.reveal_stop_in_column(super::LauncherStop::Branch);
             cx.notify();
         }
     }
@@ -1225,9 +1338,17 @@ impl ChatLauncher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.platform || modifiers.control || modifiers.alt || modifiers.function {
+            return false;
+        }
         let Some(wt) = &mut self.new_worktree else {
             return false;
         };
+        if wt.base_dimmed() {
+            self.close_base_picker(window, cx);
+            return true;
+        }
         let Some(picker) = &mut wt.base_picker else {
             return false;
         };
@@ -1264,10 +1385,19 @@ impl ChatLauncher {
         let Some(wt) = &mut self.new_worktree else {
             return;
         };
+        if wt.base_dimmed() {
+            if let Some(picker) = wt.base_picker.take() {
+                picker.return_focus.focus(window, cx);
+            }
+            self.reveal_stop_in_column(super::LauncherStop::Branch);
+            cx.notify();
+            return;
+        }
         wt.base = base_ref.map(|r| display_base_ref(&r).to_owned());
         if let Some(picker) = wt.base_picker.take() {
             picker.return_focus.focus(window, cx);
         }
+        self.reveal_stop_in_column(super::LauncherStop::Branch);
         self.run_worktree_check(cx);
     }
 
@@ -1370,6 +1500,9 @@ impl ChatLauncher {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let wt = self.new_worktree.as_ref()?;
+        if wt.base_dimmed() {
+            return None;
+        }
         let picker = wt.base_picker.as_ref()?;
         let visible = filter_base_picker_items(&picker.items, &picker.query);
         let entity = cx.entity();

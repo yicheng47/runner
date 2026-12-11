@@ -88,6 +88,45 @@ struct UpdateRetry {
     ready: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LauncherStop {
+    PrimaryField,
+    Project,
+    Checkout,
+    Change,
+    Branch,
+    Base,
+    SamplePrompt,
+}
+
+impl LauncherStop {
+    const ORDER: [Self; 7] = [
+        Self::PrimaryField,
+        Self::Project,
+        Self::Checkout,
+        Self::Change,
+        Self::Branch,
+        Self::Base,
+        Self::SamplePrompt,
+    ];
+
+    fn rank(self) -> usize {
+        Self::ORDER
+            .iter()
+            .position(|&stop| stop == self)
+            .unwrap_or(0)
+    }
+}
+
+pub(super) fn launcher_focus_wash() -> gpui::Hsla {
+    let alpha = if theme::active_variant().is_light() {
+        0.11
+    } else {
+        0.14
+    };
+    theme::with_alpha(theme::accent(), alpha)
+}
+
 pub(crate) struct ChatLauncher {
     update_retry: Option<UpdateRetry>,
     root: WeakEntity<NativeRoot>,
@@ -129,6 +168,8 @@ pub(crate) struct ChatLauncher {
     started: Option<(EntryKey, String)>,
     error: Option<String>,
     folder_picker: Option<Entity<FolderPicker>>,
+    checkout_focus: FocusHandle,
+    change_focus: FocusHandle,
     checkout: Option<WorktreeCheckout>,
     checkout_gen: u64,
     checkout_anchor: Rc<Cell<Bounds<Pixels>>>,
@@ -382,6 +423,275 @@ impl ChatLauncher {
     pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
         self.field().read(cx).focus_handle().focus(window, cx);
     }
+
+    fn has_checkout_stop(&self) -> bool {
+        !self.client.is_remote()
+            && self.default_page
+            && matches!(self.checkout, Some(WorktreeCheckout::Git { .. }))
+    }
+
+    fn any_picker_open(&self, cx: &App) -> bool {
+        self.project.select().read(cx).is_open()
+            || self.checkout_picker.is_some()
+            || self
+                .new_worktree
+                .as_ref()
+                .is_some_and(|wt| wt.base_picker.is_some())
+            || self
+                .folder_picker
+                .as_ref()
+                .is_some_and(|picker| picker.read(cx).open)
+    }
+
+    fn any_text_field_composing(&self, cx: &App) -> bool {
+        self.query.read(cx).is_composing()
+            || self.goal.read(cx).is_composing()
+            || self
+                .sample_prompt
+                .as_ref()
+                .is_some_and(|field| field.read(cx).is_composing())
+            || self.project.select().read(cx).is_search_composing(cx)
+            || self
+                .checkout_picker
+                .as_ref()
+                .is_some_and(|picker| picker.field.read(cx).is_composing())
+            || self.new_worktree.as_ref().is_some_and(|wt| {
+                wt.branch_field.read(cx).is_composing()
+                    || wt
+                        .base_picker
+                        .as_ref()
+                        .is_some_and(|picker| picker.field.read(cx).is_composing())
+            })
+    }
+
+    fn focus_stops(&self, cx: &App) -> Vec<LauncherStop> {
+        let mut stops = vec![LauncherStop::PrimaryField];
+        if !self.default_page {
+            return stops;
+        }
+        if !self.project.select().read(cx).is_disabled() {
+            stops.push(LauncherStop::Project);
+        }
+        if self.has_checkout_stop() {
+            stops.push(LauncherStop::Checkout);
+        }
+        stops.push(LauncherStop::Change);
+        if !self.client.is_remote()
+            && let Some(wt) = &self.new_worktree
+        {
+            stops.push(LauncherStop::Branch);
+            if !wt.base_dimmed() {
+                stops.push(LauncherStop::Base);
+            }
+        }
+        if self.step == Step::Start && self.sample_prompt.is_some() {
+            stops.push(LauncherStop::SamplePrompt);
+        }
+        stops
+    }
+
+    fn focus_handle_for_stop(&self, stop: LauncherStop, cx: &App) -> Option<FocusHandle> {
+        match stop {
+            LauncherStop::PrimaryField => Some(self.field().read(cx).focus_handle()),
+            LauncherStop::Project => Some(self.project.select().read(cx).focus_handle()),
+            LauncherStop::Checkout => Some(self.checkout_focus.clone()),
+            LauncherStop::Change => Some(self.change_focus.clone()),
+            LauncherStop::Branch => self
+                .new_worktree
+                .as_ref()
+                .map(|wt| wt.branch_field.read(cx).focus_handle()),
+            LauncherStop::Base => self.new_worktree.as_ref().map(|wt| wt.base_focus.clone()),
+            LauncherStop::SamplePrompt => self
+                .sample_prompt
+                .as_ref()
+                .map(|field| field.read(cx).focus_handle()),
+        }
+    }
+
+    pub(super) fn current_focus_stop(&self, window: &Window, cx: &App) -> Option<LauncherStop> {
+        if self.field().read(cx).focus_handle().is_focused(window) {
+            Some(LauncherStop::PrimaryField)
+        } else if self
+            .project
+            .select()
+            .read(cx)
+            .focus_handle()
+            .is_focused(window)
+        {
+            Some(LauncherStop::Project)
+        } else if self.checkout_focus.is_focused(window) {
+            Some(LauncherStop::Checkout)
+        } else if self.change_focus.is_focused(window) {
+            Some(LauncherStop::Change)
+        } else if self
+            .new_worktree
+            .as_ref()
+            .is_some_and(|wt| wt.branch_field.read(cx).focus_handle().is_focused(window))
+        {
+            Some(LauncherStop::Branch)
+        } else if self
+            .new_worktree
+            .as_ref()
+            .is_some_and(|wt| wt.base_focus.is_focused(window))
+        {
+            Some(LauncherStop::Base)
+        } else if self
+            .sample_prompt
+            .as_ref()
+            .is_some_and(|field| field.read(cx).focus_handle().is_focused(window))
+        {
+            Some(LauncherStop::SamplePrompt)
+        } else {
+            None
+        }
+    }
+
+    fn is_closed_returnable_stop_focused(&self, window: &Window, cx: &App) -> bool {
+        matches!(
+            self.current_focus_stop(window, cx),
+            Some(
+                LauncherStop::Project
+                    | LauncherStop::Checkout
+                    | LauncherStop::Change
+                    | LauncherStop::Base
+                    | LauncherStop::SamplePrompt
+            )
+        )
+    }
+
+    fn column_child_index(&self, stop: LauncherStop) -> Option<usize> {
+        if !self.default_page {
+            return matches!(stop, LauncherStop::PrimaryField).then_some(0);
+        }
+        let has_new_worktree = !self.client.is_remote() && self.new_worktree.is_some();
+        match stop {
+            LauncherStop::PrimaryField => Some(1),
+            LauncherStop::Project | LauncherStop::Checkout | LauncherStop::Change => Some(2),
+            LauncherStop::Branch | LauncherStop::Base => has_new_worktree.then_some(3),
+            LauncherStop::SamplePrompt => (self.step == Step::Start
+                && self.sample_prompt.is_some())
+            .then_some(if has_new_worktree { 4 } else { 3 }),
+        }
+    }
+
+    pub(super) fn reveal_stop_in_column(&self, stop: LauncherStop) {
+        self.reveal_selected_in_column.set(false);
+        if let Some(index) = self.column_child_index(stop) {
+            self.column_scroll.scroll_to_item(index);
+        }
+    }
+
+    fn advance_focus_from(
+        &mut self,
+        from: LauncherStop,
+        backwards: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let stops = self.focus_stops(cx);
+        let from_rank = from.rank();
+        let target = if backwards {
+            stops
+                .iter()
+                .rev()
+                .find(|stop| stop.rank() < from_rank)
+                .or_else(|| stops.last())
+                .copied()
+        } else {
+            stops
+                .iter()
+                .find(|stop| stop.rank() > from_rank)
+                .or_else(|| stops.first())
+                .copied()
+        }
+        .unwrap_or(LauncherStop::PrimaryField);
+        if let Some(handle) = self.focus_handle_for_stop(target, cx) {
+            handle.focus(window, cx);
+        }
+        self.reveal_stop_in_column(target);
+        self.project.select().update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    fn handle_tab_key(
+        &mut self,
+        backwards: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.project.select().read(cx).is_open() {
+            self.project
+                .select()
+                .update(cx, |select, cx| select.close(cx));
+            self.advance_focus_from(LauncherStop::Project, backwards, window, cx);
+            return true;
+        }
+        if self.checkout_picker.take().is_some() {
+            self.advance_focus_from(LauncherStop::Checkout, backwards, window, cx);
+            return true;
+        }
+        if let Some(wt) = &mut self.new_worktree
+            && wt.base_picker.take().is_some()
+        {
+            self.advance_focus_from(LauncherStop::Base, backwards, window, cx);
+            return true;
+        }
+        if let Some(picker) = self.folder_picker.clone()
+            && picker.read(cx).open
+        {
+            picker.update(cx, |picker, cx| picker.close(cx));
+            self.advance_focus_from(LauncherStop::Change, backwards, window, cx);
+            return true;
+        }
+        if let Some(current) = self.current_focus_stop(window, cx) {
+            self.advance_focus_from(current, backwards, window, cx);
+        } else {
+            self.focus(window, cx);
+            self.reveal_stop_in_column(LauncherStop::PrimaryField);
+            self.project.select().update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+        true
+    }
+
+    fn handle_capture_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.update_retry.is_some() {
+            return false;
+        }
+        let modifiers = event.keystroke.modifiers;
+        let plain_or_shift =
+            !(modifiers.platform || modifiers.control || modifiers.alt || modifiers.function);
+        let key = event.keystroke.key.as_str();
+
+        if key == "tab" && plain_or_shift && !self.any_text_field_composing(cx) {
+            return self.handle_tab_key(modifiers.shift, window, cx);
+        }
+
+        if key == "escape"
+            && plain_or_shift
+            && !modifiers.shift
+            && !self.any_text_field_composing(cx)
+            && !self.any_picker_open(cx)
+            && self.is_closed_returnable_stop_focused(window, cx)
+        {
+            self.focus(window, cx);
+            self.reveal_stop_in_column(LauncherStop::PrimaryField);
+            self.project.select().update(cx, |_, cx| cx.notify());
+            cx.notify();
+            return true;
+        }
+
+        if self.field().read(cx).focus_handle().is_focused(window) {
+            return self.on_key(event, window, cx);
+        }
+
+        false
+    }
     fn new(
         root: &NativeRoot,
         pane: Option<PaneKey>,
@@ -502,7 +812,11 @@ impl ChatLauncher {
             select.set_inline_trigger(true, cx);
             let owner = entity.downgrade();
             select.set_on_close(Rc::new(move |window, cx| {
-                let _ = owner.update(cx, |this, cx| this.focus(window, cx));
+                let _ = owner.update(cx, |this, cx| {
+                    this.focus(window, cx);
+                    this.reveal_stop_in_column(LauncherStop::PrimaryField);
+                    cx.notify();
+                });
             }));
         });
         let list_scroll = ScrollHandle::new();
@@ -558,6 +872,8 @@ impl ChatLauncher {
             started: None,
             error,
             folder_picker: None,
+            checkout_focus: cx.focus_handle().tab_stop(true),
+            change_focus: cx.focus_handle().tab_stop(true),
             checkout: None,
             checkout_gen: 0,
             checkout_anchor: Rc::new(Cell::new(Bounds::default())),
@@ -760,7 +1076,11 @@ impl ChatLauncher {
             self.project.select().update(cx, |select, cx| {
                 select.set_inline_trigger(true, cx);
                 select.set_on_close(Rc::new(move |window, cx| {
-                    let _ = owner.update(cx, |this, cx| this.focus(window, cx));
+                    let _ = owner.update(cx, |this, cx| {
+                        this.focus(window, cx);
+                        this.reveal_stop_in_column(LauncherStop::PrimaryField);
+                        cx.notify();
+                    });
                 }));
             });
             if self.page_project.is_some() && self.project.chosen().is_none() {
@@ -814,6 +1134,7 @@ impl ChatLauncher {
         if self.folder_picker.is_none() {
             if let Some(computer) = computer {
                 let input = self.cwd.clone();
+                let return_focus = self.field().read(cx).focus_handle();
                 let client = self.client.clone();
                 let popup_width = px(320. * self.store.read(cx).settings.app_zoom);
                 let picker = cx.new(|cx| {
@@ -825,6 +1146,7 @@ impl ChatLauncher {
                         crate::surfaces::front_page::folder_picker::choices(&catalog),
                         cx,
                     );
+                    picker.return_focus(Some(return_focus));
                     picker.set_popup_width(popup_width);
                     picker.set_align_right(true);
                     picker
@@ -981,6 +1303,7 @@ impl ChatLauncher {
             || event.keystroke.modifiers.platform
             || event.keystroke.modifiers.control
             || event.keystroke.modifiers.alt
+            || event.keystroke.modifiers.function
         {
             return false;
         }
@@ -1171,9 +1494,11 @@ impl ChatLauncher {
         if self.pending.is_some() {
             return;
         }
-        if let Some(picker) = &self.folder_picker {
+        if let Some(picker) = self.folder_picker.clone() {
+            let return_focus = self.field().read(cx).focus_handle();
             let popup_width = px(320. * self.store.read(cx).settings.app_zoom);
             picker.update(cx, |picker, cx| {
+                picker.return_focus(Some(return_focus));
                 picker.set_popup_width(popup_width);
                 picker.toggle(window, cx);
             });
@@ -1188,9 +1513,9 @@ impl ChatLauncher {
             multiple: false,
             prompt: Some(crate::i18n::text("ui.pick_a_working_directory").into()),
         });
-        cx.spawn(async move |weak, cx| {
+        cx.spawn_in(window, async move |weak, cx| {
             let result = task.await;
-            let _ = weak.update(cx, |this, cx| {
+            let _ = weak.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(Ok(Some(paths))) => {
                         if let Some(path) = paths.first() {
@@ -1207,6 +1532,16 @@ impl ChatLauncher {
                     }
                     Ok(Ok(None)) => {}
                     error => this.error = Some(format!("{error:?}")),
+                }
+                let should_focus = this.pending.is_none()
+                    && this.update_retry.is_none()
+                    && this
+                        .root
+                        .upgrade()
+                        .is_some_and(|root| claims_focus(root.read(cx), this.pane.as_ref()));
+                if should_focus {
+                    this.focus(window, cx);
+                    this.reveal_stop_in_column(LauncherStop::PrimaryField);
                 }
                 cx.notify();
             });
@@ -1377,9 +1712,32 @@ impl Render for ChatLauncher {
             return self.render_update_wait(cx);
         }
 
+        if let Some(wt) = &mut self.new_worktree
+            && wt.base_dimmed()
+        {
+            if let Some(picker) = wt.base_picker.take() {
+                picker.return_focus.focus(window, cx);
+            } else if wt.base_focus.is_focused(window) {
+                wt.branch_field.read(cx).focus_handle().focus(window, cx);
+            }
+        }
+        if !self.any_picker_open(cx)
+            && ((!self.has_checkout_stop() && self.checkout_focus.is_focused(window))
+                || (self.project.select().read(cx).is_disabled()
+                    && self
+                        .project
+                        .select()
+                        .read(cx)
+                        .focus_handle()
+                        .is_focused(window)))
+        {
+            self.focus(window, cx);
+        }
+
         // Opening a tab or closing a dialog parks focus on the window or tab, where the
         // launcher's keys never arrive.
         let reclaim = self.pending.is_none()
+            && !self.any_picker_open(cx)
             && self.root.upgrade().is_some_and(|root| {
                 let root = root.read(cx);
                 window
@@ -1398,6 +1756,19 @@ impl Render for ChatLauncher {
         let overrides = self.keymap_overrides.clone();
         let split = !self.default_page;
         let goal_step = matches!(self.step, Step::Goal(_));
+        let list_focused = !goal_step && self.query.read(cx).focus_handle().is_focused(window);
+        let selected_row_bg = if list_focused {
+            theme::surface_selected()
+        } else {
+            theme::with_alpha(
+                theme::surface_selected(),
+                if theme::active_variant().is_light() {
+                    0.52
+                } else {
+                    0.4
+                },
+            )
+        };
         let hide_card = goal_step || (split && rows.is_empty() && !self.loading && total > 0);
         let tight = split && self.height.is_some_and(model::search_is_tight);
         let mut card = div()
@@ -1591,7 +1962,7 @@ impl Render for ChatLauncher {
                 .items_center()
                 .gap(rems(8. / 16.))
                 .rounded(rems(6. / 16.))
-                .when(selected, |row| row.bg(theme::surface_selected()))
+                .when(selected, |row| row.bg(selected_row_bg))
                 .when(row.dimmed || !start_allowed, |row| row.opacity(0.45))
                 .when(start_allowed, |row| {
                     row.cursor_pointer()
@@ -1744,8 +2115,13 @@ impl Render for ChatLauncher {
                         theme::accent(),
                     ))
                 })
-                .when(selected && !pending, |row| {
-                    row.child(div().text_color(theme::muted()).child("↵"))
+                .when(selected && !pending && list_focused, |row| {
+                    row.child(
+                        div()
+                            .debug_selector(|| "LAUNCHER_SELECTED_ENTER_CUE".into())
+                            .text_color(theme::muted())
+                            .child("↵"),
+                    )
                 })
                 .when(selected && self.reveal_selected_in_column.get(), |row| {
                     let column_scroll = self.column_scroll.clone();
@@ -1891,30 +2267,80 @@ impl Render for ChatLauncher {
         }
         // A split pane's chat files with its tab and starts in its neighbour's folder.
         let location = (!split).then(|| {
+            let change_focused = self.change_focus.is_focused(window);
+            let folder_picker_open = self
+                .folder_picker
+                .as_ref()
+                .is_some_and(|picker| picker.read(cx).open);
+            let change_active = change_focused || folder_picker_open;
             let change = div()
                 .id("launcher-change")
                 .debug_selector(|| "LAUNCHER_CHANGE".into())
+                .track_focus(&self.change_focus)
+                .tab_index(0)
+                .tab_stop(true)
                 .relative()
+                .flex_none()
+                .h(rems(22. / 16.))
+                .px(rems(6. / 16.))
+                .flex()
+                .items_center()
+                .rounded(rems(6. / 16.))
+                .border_1()
+                .border_color(if change_active {
+                    theme::accent()
+                } else {
+                    gpui::transparent_black()
+                })
+                .when(change_active, |el| el.bg(launcher_focus_wash()))
                 .cursor_pointer()
+                .hover(move |el| {
+                    if change_active {
+                        el.bg(theme::with_alpha(theme::accent(), 0.2))
+                    } else {
+                        el
+                    }
+                })
                 .text_size(rems(12. / 16.))
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::accent())
                 .child(crate::i18n::text("launcher.change"))
-                .children(
-                    self.folder_picker
-                        .as_ref()
-                        .map(|picker| FolderPicker::anchor(picker.clone())),
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.change_directory(window, cx)));
-            let checkout = self.render_checkout_control(cx);
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    let modifiers = event.keystroke.modifiers;
+                    if modifiers.platform
+                        || modifiers.control
+                        || modifiers.alt
+                        || modifiers.function
+                    {
+                        return;
+                    }
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        this.change_directory(window, cx);
+                    }
+                }))
+                .on_click(cx.listener(|this, event, window, cx| {
+                    if matches!(event, gpui::ClickEvent::Keyboard(_)) {
+                        return;
+                    }
+                    this.change_directory(window, cx);
+                }));
+            let change = div().relative().flex_none().child(change).children(
+                self.folder_picker
+                    .as_ref()
+                    .map(|picker| FolderPicker::anchor(picker.clone())),
+            );
+            let checkout = self.render_checkout_control(window, cx);
             let (path_text, path_dimmed) = self.location_display_path(cx);
             div()
                 .debug_selector(|| "LAUNCHER_LOCATION".into())
-                .h(rems(20. / 16.))
+                .h(rems(22. / 16.))
                 .flex_none()
                 .min_w(px(0.))
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap(rems(6. / 16.))
                 .child(
                     svg()
                         .path("folder.svg")
@@ -1938,11 +2364,12 @@ impl Render for ChatLauncher {
                 .child(change)
         });
         let new_worktree_form = (!split)
-            .then(|| self.render_new_worktree_form(cx))
+            .then(|| self.render_new_worktree_form(window, cx))
             .flatten();
         let field = if goal_step {
             self.render_goal_field(window, cx)
         } else {
+            let search_focused = self.query.read(cx).focus_handle().is_focused(window);
             div()
                 .h(rems(model::COMPACT_SEARCH / 16.))
                 .debug_selector(|| "LAUNCHER_SEARCH".into())
@@ -1951,6 +2378,8 @@ impl Render for ChatLauncher {
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| {
                         this.focus(window, cx);
+                        this.project.select().update(cx, |_, cx| cx.notify());
+                        cx.notify();
                         cx.stop_propagation();
                     }),
                 )
@@ -1960,13 +2389,21 @@ impl Render for ChatLauncher {
                 .gap_2()
                 .rounded(rems(8. / 16.))
                 .border_1()
-                .border_color(theme::border())
+                .border_color(if search_focused {
+                    theme::accent()
+                } else {
+                    theme::border()
+                })
                 .bg(theme::panel())
                 .child(
                     svg()
                         .path("search.svg")
                         .size(rems(1.))
-                        .text_color(theme::muted()),
+                        .text_color(if search_focused {
+                            theme::text()
+                        } else {
+                            theme::muted()
+                        }),
                 )
                 .children((self.step == Step::Crews).then(|| self.render_mission_chip(cx)))
                 .child(div().flex_1().min_w(px(0.)).child(self.query.clone()))
@@ -1976,6 +2413,7 @@ impl Render for ChatLauncher {
             .then_some(self.sample_prompt.as_ref())
             .flatten()
             .map(|prompt_field| {
+                let sample_focused = prompt_field.read(cx).focus_handle().is_focused(window);
                 div()
                     .debug_selector(|| "LAUNCHER_SAMPLE_PROMPT".into())
                     .w_full()
@@ -1986,7 +2424,11 @@ impl Render for ChatLauncher {
                     .py(rems(8. / 16.))
                     .rounded(rems(8. / 16.))
                     .border_1()
-                    .border_color(theme::border())
+                    .border_color(if sample_focused {
+                        theme::accent()
+                    } else {
+                        theme::border()
+                    })
                     .bg(theme::panel())
                     .child(
                         div()
@@ -2087,9 +2529,7 @@ impl Render for ChatLauncher {
                 }
             })
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.field().read(cx).focus_handle().is_focused(window)
-                    && this.on_key(event, window, cx)
-                {
+                if this.handle_capture_key(event, window, cx) {
                     cx.stop_propagation();
                     window.prevent_default();
                 }

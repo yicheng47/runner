@@ -2269,5 +2269,5 @@
 "projects.no_default_directory" = "无默认目录"
 "projects.no_project_desc" = "列在「最近」下；使用默认目录"
 "projects.no_matches" = "没有匹配“{query}”的项目"
-"projects.picker_footer_keys" = "↑↓ 移动 · ↵ 选择 · Esc 关闭"
+"projects.picker_footer_keys" = "↑↓ 移动 · ↵ 选择 · Tab 切换 · Esc 关闭"
 "projects.picker_footer_scope" = "名称或路径"

@@ -551,3 +551,190 @@ fn remote_empty_workspace_open_new_tab_modal_refreshes_host_catalog_and_recovers
             .any(|row| row.choice == Choice::Chat(EntryKey::Agent("claude-code".into()))));
     });
 }
+
+#[test]
+fn remote_launcher_tab_ring_and_folder_picker_return_focus_and_tab_handoff() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+    crate::surfaces::remote_client::tests::enable_missions(&fake);
+
+    let host_catalog = serde_json::json!({
+        "roles": [
+            {
+                "id": "host-role",
+                "name": "Host coder",
+                "handle": "host-coder",
+                "runtime": "codex",
+                "model": null,
+                "effort": null,
+                "speed": null
+            }
+        ],
+        "runtimes": [
+            {
+                "name": "codex",
+                "label": "Codex",
+                "available": true,
+                "nativeFork": true,
+                "defaultModel": null,
+                "defaultEffort": null,
+                "models": [],
+                "efforts": [],
+                "speeds": []
+            }
+        ],
+        "accounts": [],
+        "activeAccount": "",
+        "crews": [
+            {
+                "id": "host-crew",
+                "name": "Host duo",
+                "slots": [
+                    {"handle": "coder", "role": "host-role", "lead": true}
+                ]
+            }
+        ],
+        "projects": [
+            {
+                "id": "host-project",
+                "name": "Host project",
+                "path": "/host/work"
+            }
+        ],
+        "recentFolders": ["/host/recent"]
+    });
+    fake.queue_result("catalog", Ok(host_catalog.clone()));
+    fake.queue_result("catalog", Ok(host_catalog));
+
+    let window = add_window(&mut cx, &store, temp.path(), "remote-tab-focus");
+    window.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+
+    let view = window
+        .update(&mut cx, |root, window, cx| {
+            root.open_launcher_page(ProjectScope::Root, Step::Start, false, window, cx);
+            root.render_launcher(None, true, window, cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.run_until_parked();
+
+    assert!(visual.debug_bounds("LAUNCHER_CHANGE").is_some());
+    assert!(visual.debug_bounds("LAUNCHER_CHECKOUT").is_none());
+
+    let assert_focus = |visual: &mut VisualTestContext, expected: &str| {
+        window
+            .update(visual, |_, window, cx| {
+                let launcher = view.read(cx);
+                assert!(
+                    !launcher.cwd.read(cx).focus_handle().is_focused(window),
+                    "focus must never drop onto hidden cwd field"
+                );
+                let actual = if launcher.query.read(cx).focus_handle().is_focused(window) {
+                    "search"
+                } else if launcher.goal.read(cx).focus_handle().is_focused(window) {
+                    "goal"
+                } else if launcher
+                    .project
+                    .select()
+                    .read(cx)
+                    .focus_handle()
+                    .is_focused(window)
+                {
+                    "project"
+                } else if launcher.change_focus.is_focused(window) {
+                    "change"
+                } else {
+                    "other"
+                };
+                assert_eq!(actual, expected);
+            })
+            .unwrap();
+    };
+
+    // 1. Remote Start page skips Checkout: Search -> Project -> Change -> Search.
+    assert_focus(&mut visual, "search");
+    for expected in ["project", "change", "search"] {
+        visual.simulate_keystrokes("tab");
+        visual.run_until_parked();
+        assert_focus(&mut visual, expected);
+    }
+    for expected in ["change", "project", "search"] {
+        visual.simulate_keystrokes("shift-tab");
+        visual.run_until_parked();
+        assert_focus(&mut visual, expected);
+    }
+
+    // 2. Enter on Change opens remote FolderPicker; Esc returns focus to Search (not hidden cwd).
+    visual.simulate_keystrokes("tab tab enter");
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("HOST_FOLDER_MENU").is_some());
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("HOST_FOLDER_MENU").is_none());
+    assert_focus(&mut visual, "search");
+
+    // 3. Space on Change opens FolderPicker; Enter picks a folder and returns focus to Search.
+    visual.simulate_keystrokes("tab tab space");
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("HOST_FOLDER_MENU").is_some());
+    visual.simulate_keystrokes("enter");
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("HOST_FOLDER_MENU").is_none());
+    assert_focus(&mut visual, "search");
+    view.read_with(&visual, |launcher, cx| {
+        assert_eq!(launcher.cwd.read(cx).text(), "/host/work");
+    });
+
+    // 4. Tab inside open FolderPicker closes it and wraps to Search; Shift+Tab moves to Project.
+    visual.simulate_keystrokes("tab tab enter");
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("HOST_FOLDER_MENU").is_some());
+    visual.simulate_keystrokes("tab");
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("HOST_FOLDER_MENU").is_none());
+    assert_focus(&mut visual, "search");
+
+    visual.simulate_keystrokes("tab tab enter");
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("HOST_FOLDER_MENU").is_some());
+    visual.simulate_keystrokes("shift-tab");
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("HOST_FOLDER_MENU").is_none());
+    assert_focus(&mut visual, "project");
+
+    // 5. On Step::Goal, FolderPicker Esc returns focus to Goal (not Search or hidden cwd).
+    window
+        .update(&mut visual, |_, window, cx| {
+            view.update(cx, |launcher, cx| {
+                launcher.open_step(Step::Goal(Some("host-crew".into())), window, cx);
+            });
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_focus(&mut visual, "goal");
+
+    visual.simulate_keystrokes("tab tab enter");
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("HOST_FOLDER_MENU").is_some());
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("HOST_FOLDER_MENU").is_none());
+    assert_focus(&mut visual, "goal");
+
+    visual.simulate_keystrokes("tab tab enter");
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("HOST_FOLDER_MENU").is_some());
+    visual.simulate_keystrokes("shift-tab");
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("HOST_FOLDER_MENU").is_none());
+    assert_focus(&mut visual, "project");
+
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert_focus(&mut visual, "goal");
+}
