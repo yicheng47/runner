@@ -11,7 +11,7 @@ The pairing link drawn in the `Pair a device` (`NeCv9`) and `Add computer` (`PmR
 
 ## Pull requests
 
-Phase 2a lands as four pull requests (Jason, 2026-12-11). Each is a mission of its own: every one has checks to run in the app, so each runs in the neon trio unless Jason picks another crew when he approves it. Each mission's brief points at its section below.
+Phase 2a lands as three pull requests, B–D, alongside A, a fix of #1041 that ships on its own (Jason, 2026-12-11). A is a bug in today's relay connection and needs nothing from B–D; D extends the close reason A adds, or adds it itself if A has not landed. Each is a mission of its own: every one has checks to run in the app, so each runs in the neon trio unless Jason picks another crew when he approves it. Each mission's brief points at its section below.
 
 | PR | Branch | Issue links | Labels | Depends on |
 | --- | --- | --- | --- | --- |
@@ -20,7 +20,7 @@ Phase 2a lands as four pull requests (Jason, 2026-12-11). Each is a mission of i
 | [C. Pairing without a PIN](#pr-c--pairing-without-a-pin) | `feat/1640-pairing-links` | `Refs #1640` | `risk-high`, `core-review` | B |
 | [D. Local network route](#pr-d--local-network-route) | `feat/1640-lan-route` | `Fixes #1640`, `Refs #954` | `risk-high`, `core-review` | C |
 
-Order: A can run at any time, in parallel with the others. B, C and D run in that order, each branched from `main` once the one before it has merged. D needs C, because its account-free check pairs by link. Phase 2b (Tailscale, #954) starts after D.
+Order: A can run at any time, in parallel with the others, and can ship in a `0.21.x` patch. B, C and D run in that order, each branched from `main` once the one before it has merged. D needs C, because its account-free check pairs by link. Phase 2b (Tailscale, #954) starts after D.
 
 Release: the desktop release that includes C ships together with the runner-ios build that pairs by link ([runner-ios#111](https://github.com/yicheng47/runner-ios/issues/111)), and the one that includes D with the iPhone's LAN route. The iPhone app is in private beta and its releases ship with the desktop's, so older iPhone builds need not keep pairing (Jason, 2026-12-11). The `remote_routes_*` heartbeat fields from D need their allowlist in `yicheng47/runner-web` (`validateMeta()` in `worker/heartbeat.ts`, no D1 migration) before the release that includes D.
 

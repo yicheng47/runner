@@ -1,6 +1,6 @@
 # Direct remote access over Local network (LAN) and Tailscale
 
-Tracking issues: [#954](https://github.com/yicheng47/runner/issues/954) (Tailscale) and [#1640](https://github.com/yicheng47/runner/issues/1640) (Local network / same Wi-Fi), step 2 of the [remote control program](../impls/remote-control/README.md) ([#1611](https://github.com/yicheng47/runner/issues/1611)). Absorbs [#1041](https://github.com/yicheng47/runner/issues/1041) (paused vs. offline vs. reconnecting host states). Companion iPhone issue: [runner-ios#111](https://github.com/yicheng47/runner-ios/issues/111). Prerequisite Step 1 (`terminalResume`, [#1263](https://github.com/yicheng47/runner/issues/1263)) and macOS interface-churn filtering ([#1593](https://github.com/yicheng47/runner/issues/1593)) are already on `main`.
+Tracking issues: [#954](https://github.com/yicheng47/runner/issues/954) (Tailscale) and [#1640](https://github.com/yicheng47/runner/issues/1640) (Local network / same Wi-Fi), step 2 of the [remote control program](../impls/remote-control/README.md) ([#1611](https://github.com/yicheng47/runner/issues/1611)). Builds on [#1041](https://github.com/yicheng47/runner/issues/1041) (paused vs. offline vs. reconnecting host states), a fix to today's relay connection that ships on its own. Companion iPhone issue: [runner-ios#111](https://github.com/yicheng47/runner-ios/issues/111). Prerequisite Step 1 (`terminalResume`, [#1263](https://github.com/yicheng47/runner/issues/1263)) and macOS interface-churn filtering ([#1593](https://github.com/yicheng47/runner/issues/1593)) are already on `main`.
 
 Signed-off designs in `YeelinksCo/yeelinks_design`:
 
@@ -30,7 +30,7 @@ Implementing in two sequential phases — **Phase 2a: Direct core + Local networ
 - **Visual restraint (2026-12-11):** Keep **Runner relay** in Runner's neutral monochrome palette (`$raised` / `$text-2`) rather than introducing extra chromatic accents; use emerald `$accent` for the primary/active direct route. Hide default port `41920` in address chips (`mac-studio.tail1a2b.ts.net`, `192.168.1.42`), surfacing `Default port: 41920 · Change` once in the technical strip (showing `:port` only when non-default).
 - **Anonymous route telemetry (2026-12-10):** Count LAN and Tailscale in `remote_enabled` and report allowlisted route-usage enums (`meta.remote_routes_enabled`, `meta.remote_routes_used_7d` over `["lan", "tailscale", "relay"]`) in the existing install heartbeat with zero PII.
 - **No re-pairing on upgrade (2026-12-11):** Computers and phones paired before Step 2 keep connecting with no pairing prompt. Both sides already store pairing keys by host fingerprint (`ClientKeys` on desktop, `computer.<fingerprint>` Keychain items on iPhone), so nothing is re-keyed; the host identity, `remote-trust.json` and the relay wire format stay compatible. The rules, fixtures and upgrade checks are in [No re-pairing on upgrade](../impls/remote-control/phase-2a-lan-direct.md#no-re-pairing-on-upgrade).
-- **Phase 2a as four pull requests (2026-12-11):** host states (`#1041`), fingerprint keying, pairing without a PIN, and the Local network route, in [Phase 2a's plan](../impls/remote-control/phase-2a-lan-direct.md#pull-requests).
+- **Four pull requests (2026-12-11):** the independent host-states fix (`#1041`), then Phase 2a's fingerprint keying, pairing without a PIN, and the Local network route, in [Phase 2a's plan](../impls/remote-control/phase-2a-lan-direct.md#pull-requests).
 - **iPhone ships with desktop (2026-12-11):** the iPhone app is in private beta, and its build that pairs by link ships with the desktop release that drops the PIN, so older iPhone builds need not keep pairing.
 
 ## Scope & Architecture
@@ -103,7 +103,7 @@ Implementing in two sequential phases — **Phase 2a: Direct core + Local networ
   - While connected on a lower-priority route, periodically probe higher-priority enabled routes with bounded backoff (30 s → 60 s → 120 s, plus immediately on network-change refresh). When a higher-priority route answers, switch cleanly using `#1263`'s `terminalResume` sequence: verify/open the new route, close the old channel cleanly, and immediately attach open terminals with `resume: <seq>` so panes keep their contents and scroll position with zero repaint.
   - **Direct-route mismatch safety:** An `unknownDevice` reply or host public-key mismatch on a direct LAN or Tailscale dial MUST ONLY mark that direct route unreachable/mismatched and fall through to the next route — it MUST NEVER trigger the "not recognized / Pair again" state or delete saved keys, because a learned LAN `192.168.x.x` IP (or tailnet IP) on another network can belong to a different machine.
 - **Host close reasons:** before closing channels deliberately, the host sends an additive `HostMessage::Closing { reason }` (older clients ignore it). `paused` means remote access is paused or every route is off. `routeDisabled` means the host turned off only the route this channel uses, while another stays on; the client moves to its next route at once and never shows the turned-off message.
-- **Absorbed `#1041` host-availability & recovery states:**
+- **`#1041` host-availability & recovery states (PR A, independent):**
   - Distinguish three states across desktop remote workspace banners and host switcher:
     - **Deliberately disabled / paused** (known only from a `paused` close reason; after a client restart the host shows as offline): `"Remote access was turned off on {computer}."` (`"{computer} 已关闭远程访问。"`).
     - **Unknown / unreachable:** `"{computer} is offline."` (`"{computer} 已离线。"`).
@@ -154,13 +154,13 @@ Desktop Step 2 defines the shared wire and UX contract consumed by [runner-ios#1
 
 ## Implementation Phases
 
-Step 2 ships in two phases, both targeting `0.22.0`: Phase 2a as four pull requests, then Phase 2b as one.
+Step 2 ships in two phases, both targeting `0.22.0`: Phase 2a as three pull requests (B–D), then Phase 2b as one. PR A, the `#1041` fix, is independent of both and can ship first, even in a `0.21.x` patch.
 
-### Phase 2a — Direct Core & Local Network (LAN / Same Wi-Fi) (four PRs, closing `#1041` and `#1640`)
+### Phase 2a — Direct Core & Local Network (LAN / Same Wi-Fi) (PRs B–D, closing `#1640`; PR A closes `#1041`)
 
 Detailed plan, per pull request: [docs/impls/remote-control/phase-2a-lan-direct.md](../impls/remote-control/phase-2a-lan-direct.md).
 
-1. **PR A, host states (`Fixes #1041`):** the `paused` close reason, `HostAvailability`, and the paused, offline and reconnecting banners in EN/`zh-CN`, with the unavailable view and the kept tab. Independent of B–D; can run at any time.
+1. **PR A, host states (`Fixes #1041`, independent):** the `paused` close reason, `HostAvailability`, and the paused, offline and reconnecting banners in EN/`zh-CN`, with the unavailable view and the kept tab. Independent of B–D; can run at any time.
 2. **PR B, fingerprint keying and local computer list (`Refs #1640`):** `RouteKind`, `DirectEndpoint` and `ComputerRoutePolicy`; `Computer.id` as `host_fingerprint` with `relay_host_id`; `remote_*` RPCs, `remote_sidebars`, `Subject::RemoteChat` and `Client::route` keyed by fingerprint; `remote-computers.json` merged with the relay list. No new route or UI.
 3. **PR C, pairing without a PIN (`Refs #1640`):** the `runner://pair` link and QR code, the in-memory 5-minute single-use pairing window over the relay, `remote_pair_open` / `remote_pair_close` / `remote_pair_link`, `runner remote pair` on both sides (removing `runner remote pin`), the **This computer** card and the `Pair a device` / `Add computer` modals. Ships with the iPhone build that pairs by link.
 4. **PR D, Local network route (`Fixes #1640`):** the shared `/runner/v1/channel` listener on LAN addresses with its pre-Noise checks and rebinding, `Welcome.lan`, the `routeDisabled` close reason, the account-free client, route order, fallback and switching back with `#1263`'s `terminalResume` order, the direct-route mismatch rule, `Nav A`, the Routes card, the **Route** column and `⋯ → Routes` popover, `NSLocalNetworkUsageDescription` in the macOS bundle, telemetry and the Privacy preview.
