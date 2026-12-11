@@ -153,6 +153,8 @@ Step 2 ships across two sequential, independently testable pull requests (both t
 
 ### Phase 2a — Direct Core & Local Network (LAN / Same Wi-Fi) (PR 1, closes `#1640` and `#1041`)
 
+Detailed file-by-file plan: [docs/impls/remote-control/phase-2a-lan-direct.md](../impls/remote-control/phase-2a-lan-direct.md).
+
 1. **Core identity & local directory:** Update `runner-core` remote/protocol/telemetry types (`RouteKind::{Lan, Tailscale, Relay}`, `ComputerRoutePolicy`, `HostAvailability`, `runner://pair` parser/encoder); migrate `remote_*` RPCs, `remote_sidebars`, `Subject::RemoteChat`, and `Client::route` to `host_fingerprint`; persist `remote-computers.json` and merge with hosted relay directory.
 2. **Direct WebSocket listener (LAN) & zero-PIN pairing:** Implement the shared `/runner/v1/channel` WebSocket listener with pre-Noise security gates (`Origin`, path, per-IP caps, 10 s timeout, closed-by-default pairing window), LAN NIC filtering + DHCP rebinding, in-memory 5-minute single-use CPace pairing window (retiring static PIN on all routes), `Welcome.lan` endpoint advertisement, and `runner remote pair` host/client CLI (removing `runner remote pin`).
 3. **Multi-route client engine, `#1041` states & telemetry:** Implement draggable global priority + per-computer Toggle-and-Order evaluation, fast LAN → Relay failover and return probing with `#1263` `terminalResume` switch ordering, direct-route mismatch fallback safety, `#1041` paused/offline/reconnecting banners in EN/`zh-CN`, and `meta.remote_routes_*` telemetry.
