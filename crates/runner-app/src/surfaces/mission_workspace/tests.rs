@@ -2667,10 +2667,269 @@ fn slot_restarted_feed_row_uses_payload_handle_and_describes_fresh_brief() {
 }
 #[test]
 fn stopped_slot_copy_agrees_with_live_sibling_count() {
-    assert!(stopped_slot_description("worker", 1)
-        .starts_with("@worker's PTY is closed; 1 other slot is still running."));
-    assert!(stopped_slot_description("worker", 2)
-        .starts_with("@worker's PTY is closed; 2 other slots are still running."));
+    use crate::surfaces::front_page::model::SlotResumability;
+    assert!(
+        stopped_slot_description("worker", 1, SlotResumability::Saved)
+            .starts_with("@worker's PTY is closed; 1 other slot is still running.")
+    );
+    assert!(
+        stopped_slot_description("worker", 1, SlotResumability::Saved)
+            .contains("Resume continues its conversation where it left off.")
+    );
+    assert!(
+        stopped_slot_description("worker", 2, SlotResumability::Saved)
+            .starts_with("@worker's PTY is closed; 2 other slots are still running.")
+    );
+
+    let fresh_one = stopped_slot_description("worker", 1, SlotResumability::Fresh);
+    assert!(fresh_one.starts_with("@worker's PTY is closed; 1 other slot is still running."));
+    assert!(
+        fresh_one.contains("no saved conversation")
+            && fresh_one.contains("fresh agent process")
+            && !fresh_one.contains("continues its conversation"),
+        "{fresh_one}"
+    );
+    let fresh_two = stopped_slot_description("worker", 2, SlotResumability::Fresh);
+    assert!(fresh_two.starts_with("@worker's PTY is closed; 2 other slots are still running."));
+
+    let unknown_one = stopped_slot_description("worker", 1, SlotResumability::Unknown);
+    assert!(unknown_one.starts_with("@worker's PTY is closed; 1 other slot is still running."));
+    assert!(
+        unknown_one.contains("saved conversation if available")
+            && unknown_one.contains("starting fresh")
+            && !unknown_one.contains("no saved conversation"),
+        "{unknown_one}"
+    );
+}
+
+#[test]
+fn mission_paused_and_stopped_slot_copy_honestly_reflect_resume_support_and_localization() {
+    use crate::i18n::{testing::with_locale, Locale};
+    use crate::surfaces::front_page::model::{
+        MissionMemberDisplay, MissionMemberSession, SlotResumability,
+    };
+    use runner_core::protocol::runtime::RuntimeCatalogEntry;
+
+    let member = |handle: &str, runtime: &str, key: Option<&str>| MissionMemberDisplay {
+        session: MissionMemberSession {
+            id: format!("s-{handle}"),
+            status: SessionStatus::Stopped,
+            cwd: None,
+        },
+        handle: handle.into(),
+        runtime: runtime.into(),
+        agent_model: None,
+        agent_effort: None,
+        live_title: None,
+        agent_session_key: key.map(str::to_owned),
+        resumability: if key.is_some() {
+            SlotResumability::Saved
+        } else {
+            SlotResumability::Fresh
+        },
+    };
+
+    let mut non_resumable_catalog =
+        RuntimeCatalogEntry::for_runtime(runner_core::runtime::Runtime::Cursor).unwrap();
+    non_resumable_catalog.capabilities.supports_resume = false;
+    let catalog = vec![non_resumable_catalog];
+
+    let saved_codex = member("coder", "codex", Some("key-1"));
+    let unsaved_codex = member("reviewer", "codex", None);
+    let unsupported_runtime = member("qa", "cursor", Some("key-ignored"));
+
+    assert_eq!(
+        slot_resumability(&saved_codex, &catalog),
+        SlotResumability::Saved
+    );
+    assert_eq!(
+        slot_resumability(&unsaved_codex, &catalog),
+        SlotResumability::Fresh
+    );
+    assert_eq!(
+        slot_resumability(&unsupported_runtime, &catalog),
+        SlotResumability::Fresh
+    );
+
+    // Remote Companion members: carry known resumability when the host sends it,
+    // render neutral copy when an older host omits `resumable`, and still treat
+    // catalog-level `!supports_resume` as Fresh.
+    let remote_members = |slots: &[(&str, &str, Option<bool>)]| {
+        let mut sessions = std::collections::BTreeMap::new();
+        let mut members = Vec::new();
+        for &(handle, runtime, resumable) in slots {
+            let sid = format!("remote-{handle}");
+            members.push(runner_core::companion::Member {
+                handle: handle.into(),
+                session: sid.clone(),
+                lead: false,
+            });
+            sessions.insert(
+                sid,
+                runner_core::companion::Session {
+                    kind: runner_core::companion::SessionKind::Agent,
+                    title: format!("Slot {handle}"),
+                    runtime: Some(runtime.into()),
+                    role_handle: None,
+                    model: None,
+                    effort: None,
+                    cwd: None,
+                    status: runner_core::companion::SessionStatus {
+                        status: runner_core::companion::Status::Stopped,
+                        reason: None,
+                        unread: false,
+                        startup_error: None,
+                        error_acknowledged: false,
+                        interrupted_since: None,
+                    },
+                    checkout: None,
+                    resumable,
+                },
+            );
+        }
+        let mission = runner_core::companion::Mission {
+            id: "m-remote".into(),
+            project: None,
+            title: "Remote mission".into(),
+            crew: "Trio".into(),
+            state: runner_core::companion::MissionState::Running,
+            cwd: None,
+            checkout: None,
+            pinned: false,
+            linked_chat: None,
+            phase: None,
+            removed_handles: Vec::new(),
+            members,
+            asks: Vec::new(),
+            shells: Vec::new(),
+        };
+        let overview = runner_core::companion::Overview {
+            projects: Vec::new(),
+            tabs: Vec::new(),
+            missions: Vec::new(),
+            sessions,
+            sidebar: None,
+            terminal_palette: None,
+        };
+        remote::members_from_overview(&mission, &overview)
+    };
+
+    let remote_saved = remote_members(&[("coder", "codex", Some(true))]);
+    let remote_unknown = remote_members(&[("coder", "codex", None)]);
+    let remote_non_resumable_unknown = remote_members(&[("qa", "cursor", None)]);
+    let remote_fresh = remote_members(&[("coder", "codex", Some(false))]);
+    assert_eq!(
+        slot_resumability(&remote_saved[0], &catalog),
+        SlotResumability::Saved
+    );
+    assert_eq!(
+        slot_resumability(&remote_unknown[0], &catalog),
+        SlotResumability::Unknown
+    );
+    assert_eq!(
+        slot_resumability(&remote_non_resumable_unknown[0], &catalog),
+        SlotResumability::Fresh
+    );
+    assert_eq!(
+        slot_resumability(&remote_fresh[0], &catalog),
+        SlotResumability::Fresh
+    );
+
+    with_locale(Locale::English, || {
+        let all_resumable =
+            mission_paused_description(std::slice::from_ref(&saved_codex), &catalog);
+        assert!(
+            all_resumable.contains("pick up the conversation"),
+            "{all_resumable}"
+        );
+
+        let remote_saved_copy = mission_paused_description(&remote_saved, &catalog);
+        assert!(
+            remote_saved_copy.contains("pick up the conversation"),
+            "{remote_saved_copy}"
+        );
+
+        let remote_unknown_copy = mission_paused_description(&remote_unknown, &catalog);
+        assert!(
+            remote_unknown_copy.contains("continuing saved conversations where available")
+                && !remote_unknown_copy.contains("no saved conversations"),
+            "{remote_unknown_copy}"
+        );
+
+        let none_resumable = mission_paused_description(
+            &[unsaved_codex.clone(), unsupported_runtime.clone()],
+            &catalog,
+        );
+        assert!(
+            none_resumable.contains("no saved conversations")
+                && none_resumable.contains("fresh agent processes")
+                && none_resumable.contains("event log is preserved"),
+            "{none_resumable}"
+        );
+
+        let mixed = mission_paused_description(
+            &[saved_codex.clone(), unsupported_runtime.clone()],
+            &catalog,
+        );
+        assert!(
+            mixed.contains("continues slots with saved conversations")
+                && mixed.contains("fresh agent processes")
+                && mixed.contains("event log is preserved"),
+            "{mixed}"
+        );
+
+        let direct_fresh =
+            crate::surfaces::chat_lifecycle::ended_subtitle(SessionStatus::Stopped, false, None);
+        assert!(
+            direct_fresh.contains("fresh agent process")
+                && direct_fresh.contains("no saved conversation"),
+            "{direct_fresh}"
+        );
+    });
+
+    with_locale(Locale::SimplifiedChinese, || {
+        let slot_fresh = stopped_slot_description("worker", 1, SlotResumability::Fresh);
+        assert!(
+            slot_fresh.contains("没有已保存的对话") && slot_fresh.contains("全新的智能体进程"),
+            "{slot_fresh}"
+        );
+
+        let slot_unknown = stopped_slot_description("worker", 1, SlotResumability::Unknown);
+        assert!(
+            slot_unknown.contains("若有已保存对话则继续")
+                && !slot_unknown.contains("没有已保存的对话"),
+            "{slot_unknown}"
+        );
+
+        let remote_unknown_copy = mission_paused_description(&remote_unknown, &catalog);
+        assert!(
+            remote_unknown_copy.contains("若有已保存对话则继续")
+                && !remote_unknown_copy.contains("没有已保存的对话"),
+            "{remote_unknown_copy}"
+        );
+
+        let none_resumable = mission_paused_description(
+            &[unsaved_codex.clone(), unsupported_runtime.clone()],
+            &catalog,
+        );
+        assert!(
+            none_resumable.contains("没有已保存的对话")
+                && none_resumable.contains("全新的智能体进程")
+                && none_resumable.contains("事件日志会保留"),
+            "{none_resumable}"
+        );
+
+        let mixed = mission_paused_description(
+            &[saved_codex.clone(), unsupported_runtime.clone()],
+            &catalog,
+        );
+        assert!(
+            mixed.contains("已有对话的槽位")
+                && mixed.contains("全新的智能体进程")
+                && mixed.contains("事件日志会保留"),
+            "{mixed}"
+        );
+    });
 }
 
 #[test]
@@ -8625,6 +8884,7 @@ fn mission_card_runtime_line_formats_values_and_omits_unknown_and_shell() {
             agent_effort: effort.map(str::to_owned),
             live_title: None,
             agent_session_key: None,
+            resumability: crate::surfaces::front_page::model::SlotResumability::Unknown,
         }
     };
     assert_eq!(

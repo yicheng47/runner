@@ -46,6 +46,10 @@
     "files": {}
   },
   {
+    "runtime": "omp",
+    "files": {}
+  },
+  {
     "runtime": "shell",
     "files": {}
   },

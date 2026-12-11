@@ -146,7 +146,7 @@ impl RuntimeAdapter for Pi {
     fn status_semantics(&self) -> StatusSemantics {
         StatusSemantics {
             program_status_authority: true,
-            program_status_root_app: Some("pi"),
+            program_status_root_filter: ProgramStatusRootFilter::Fixed("pi"),
             program_status_transcript_outcomes: true,
             program_status_cancel_interrupt: true,
             ..Default::default()
@@ -237,6 +237,7 @@ impl RuntimeAdapter for Pi {
         PromptChannels {
             system_prompt: true,
             resend_persona_on_fresh: true,
+            ..Default::default()
         }
     }
     fn system_prompt_args(&self, prompt: Option<&str>) -> Vec<String> {

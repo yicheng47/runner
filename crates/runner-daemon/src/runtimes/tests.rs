@@ -48,7 +48,9 @@ fn opencode_optional_extensions_keep_existing_agents_on_baseline() {
                         codex_speed: None,
                         codex_tui_workspace: false,
                         system_prompt: None,
+                        system_prompt_body: None,
                         first_turn: Some("fixture prompt"),
+                        windows_batch_shim: false,
                     })
                     .is_empty(),
                 "{runtime:?} resuming={resuming}"

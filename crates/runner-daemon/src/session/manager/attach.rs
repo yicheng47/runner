@@ -172,7 +172,7 @@ impl SessionManager {
     pub(super) fn install_handle_state(
         &self,
         session_id: &str,
-        handle: SessionHandle,
+        mut handle: SessionHandle,
         mission_status_sink: Option<ForwarderEmitCtx>,
         initial_size: Option<(u16, u16)>,
         initial_cell_size: Option<(u16, u16)>,
@@ -194,6 +194,9 @@ impl SessionManager {
             delivery.next_served = 0;
             delivery.cancelled_tickets.clear();
             gate.ready.notify_all();
+            if let Some(pending) = handle.pending_first_turn.as_mut() {
+                pending.start_revision = (delivery.generation, delivery.next_ticket);
+            }
             state_guard.pending_spawn = false;
             state_guard.delivery_runtime = handle
                 .startup
@@ -202,13 +205,13 @@ impl SessionManager {
                 .map(|startup| startup.runtime.clone())
                 .unwrap_or_default();
             if let Some(startup) = &handle.startup {
-                let semantics = crate::runtimes::for_key(&startup.runtime).status_semantics();
+                let semantics = self.runtime_adapter(&startup.runtime).status_semantics();
                 state_guard.model.set_program_status_authority(
                     semantics.program_status_authoritative(startup.status_hooks_enabled()),
                 );
                 state_guard
                     .model
-                    .set_program_status_root_app(semantics.program_status_root_app);
+                    .set_program_status_root_filter(semantics.program_status_root_filter);
                 state_guard.model.set_program_status_transcript_outcomes(
                     semantics.program_status_transcript_outcomes,
                 );

@@ -342,6 +342,10 @@
       "client": "OpenCode"
     },
     {
+      "runtime": "omp",
+      "client": null
+    },
+    {
       "runtime": "shell",
       "client": null
     }

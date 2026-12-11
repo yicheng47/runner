@@ -117,6 +117,8 @@ If Runner is useful to you, consider supporting its ongoing development and main
 
 **Community-supported:** Grok Build, GitHub Copilot CLI, Cursor, OpenCode v2 and TRAE CLI (opt-in). They run chats and missions on a best-effort basis, and Runner relies mainly on community [issues](https://github.com/yicheng47/runner/issues/new) and pull requests to catch regressions and keep their adapters up to date.
 
+**Baseline:** oh-my-pi. Backed by Runner's generic zero-hooks adapter for chats and missions, without usage, accounts, MCP editing, native fork, in-app updates or live model discovery.
+
 Features and platform support vary by agent.
 
 [Agent setup, capabilities and platform notes →](./docs/guide/reference/supported-agents.md)

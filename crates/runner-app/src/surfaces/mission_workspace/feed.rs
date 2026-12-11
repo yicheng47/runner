@@ -23,6 +23,18 @@ impl MissionWorkspace {
         if let Some(title) = self.presentation.remote_title_tooltip(session) {
             return title;
         }
+        let runtime = runner_core::protocol::model::Runtime::parse(&session.runtime);
+        let extract = |raw: &str| match runtime {
+            Some(runtime) => runner_core::protocol::session_title::provider_title_for_runtime(
+                raw,
+                runtime,
+                session.session.cwd.as_deref(),
+            ),
+            None => runner_core::protocol::session_title::provider_title(
+                raw,
+                session.session.cwd.as_deref(),
+            ),
+        };
         let title = self
             .attached
             .get(&session.session.id)
@@ -34,20 +46,8 @@ impl MissionWorkspace {
                     .session(&session.session.id)
                     .map(|terminal| terminal.title())
             })
-            .and_then(|title| {
-                runner_core::protocol::session_title::provider_title(
-                    &title,
-                    session.session.cwd.as_deref(),
-                )
-            })
-            .or_else(|| {
-                session.live_title.as_deref().and_then(|title| {
-                    runner_core::protocol::session_title::provider_title(
-                        title,
-                        session.session.cwd.as_deref(),
-                    )
-                })
-            });
+            .and_then(|title| extract(&title))
+            .or_else(|| session.live_title.as_deref().and_then(extract));
         match title {
             Some(title) => format!("@{} · {title}", session.handle),
             None => format!("@{}", session.handle),

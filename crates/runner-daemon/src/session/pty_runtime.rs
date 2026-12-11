@@ -77,6 +77,8 @@ pub struct PtyRuntime {
     hooks: Arc<super::hook_queue::HookRoutes>,
     sessions: Sessions,
     readers: Mutex<Vec<thread::JoinHandle<()>>>,
+    #[cfg(all(test, unix))]
+    test_generic_adapter: Option<&'static crate::runtimes::generic::GenericAdapter>,
 }
 
 impl PtyRuntime {
@@ -85,7 +87,32 @@ impl PtyRuntime {
             hooks: Arc::new(super::hook_queue::HookRoutes::default()),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             readers: Mutex::new(Vec::new()),
+            #[cfg(all(test, unix))]
+            test_generic_adapter: None,
         }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_test_generic_adapter(
+        adapter: &'static crate::runtimes::generic::GenericAdapter,
+    ) -> Self {
+        Self {
+            test_generic_adapter: Some(adapter),
+            ..Self::new()
+        }
+    }
+
+    fn runtime_adapter(
+        &self,
+        runtime: crate::model::Runtime,
+    ) -> &'static dyn crate::runtimes::RuntimeAdapter {
+        #[cfg(all(test, unix))]
+        if let Some(adapter) = self.test_generic_adapter {
+            if adapter.spec().runtime == runtime {
+                return adapter;
+            }
+        }
+        crate::runtimes::adapter(runtime)
     }
 }
 
@@ -314,7 +341,8 @@ impl PtyRuntime {
             Arc::new(Mutex::new(Some(child)));
 
         let terminal_adapter = spec.agent_runtime.and_then(|runtime| {
-            crate::runtimes::adapter(runtime).terminal_adapter(spec.pending_turn)
+            self.runtime_adapter(runtime)
+                .terminal_adapter(spec.pending_turn)
         });
         let mut idle_detector =
             IdleDetector::with_adapter_at(DEFAULT_IDLE_THRESHOLD, terminal_adapter, Instant::now());
@@ -322,7 +350,7 @@ impl PtyRuntime {
             idle_detector.read_shell_marks();
         }
         let program_status_primary = spec.agent_runtime.is_some_and(|runtime| {
-            crate::runtimes::adapter(runtime)
+            self.runtime_adapter(runtime)
                 .status_semantics()
                 .program_status_authority
         });

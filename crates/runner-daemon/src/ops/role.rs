@@ -416,14 +416,24 @@ pub(crate) fn ensure_delete_allowed(conn: &Connection, id: &str) -> Result<()> {
 // never reshapes a crew. The row takes its remaining sessions with it:
 // archived chats and archived missions.
 pub fn delete(conn: &mut Connection, id: &str) -> Result<()> {
+    let _ = delete_returning_captures(conn, id)?;
+    Ok(())
+}
+
+fn delete_returning_captures(
+    conn: &mut Connection,
+    id: &str,
+) -> Result<Vec<super::session::DeletedSessionCapture>> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     ensure_delete_allowed(&tx, id)?;
-    super::session::delete_rows(&tx, &repo::session::ids_for_role(&tx, id)?)?;
+    let session_ids = repo::session::ids_for_role(&tx, id)?;
+    let captures = super::session::collect_delete_captures(&tx, &session_ids)?;
+    super::session::delete_rows(&tx, &session_ids)?;
     if repo::role::delete(&tx, id)? != 1 {
         return Err(Error::msg(format!("role not found: {id}")));
     }
     tx.commit()?;
-    Ok(())
+    Ok(captures)
 }
 
 /// Activity stats for a role — how many sessions and missions it's
@@ -506,7 +516,9 @@ pub fn role_delete(state: &AppCore, id: &str) -> Result<()> {
     // threads until they are killed.
     state.sessions.kill_all_for_role(id)?;
     let mut conn = state.db.get()?;
-    delete(&mut conn, id)
+    let captures = delete_returning_captures(&mut conn, id)?;
+    super::session::remove_deleted_captures(state, &captures);
+    Ok(())
 }
 
 pub fn role_activity(state: &AppCore, id: &str) -> Result<RoleActivity> {

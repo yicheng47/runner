@@ -97,7 +97,6 @@ const RESIZE_SETTLE_MS: u64 = 175;
 
 struct SessionHandle {
     startup: Option<startup::StartupDelivery>,
-    #[cfg(windows)]
     pending_first_turn: Option<PendingFirstTurn>,
     id: String,
     /// `None` for direct-chat sessions (C8.5). `kill_all_for_mission`
@@ -144,29 +143,40 @@ impl Drop for SessionHandle {
     }
 }
 
-#[cfg(all(windows, test))]
-pub(super) struct WindowsFirstTurnWorkerGuard(Arc<SessionManager>);
+#[cfg(test)]
+pub(super) struct PendingFirstTurnWorkerGuard(Arc<SessionManager>);
 
-#[cfg(all(windows, test))]
-impl Drop for WindowsFirstTurnWorkerGuard {
+#[cfg(test)]
+impl Drop for PendingFirstTurnWorkerGuard {
     fn drop(&mut self) {
         self.0
-            .windows_first_turn_workers
+            .pending_first_turn_workers
             .fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-#[cfg(windows)]
 struct PendingFirstTurn {
     body: String,
     deadline: Instant,
     readiness: super::runtime::TuiReadiness,
+    uses_authoritative_turn_start: bool,
+    generic_paste: bool,
+    start_revision: (u64, u64),
+    in_flight: bool,
 }
 
-#[cfg(all(windows, not(test)))]
-const WINDOWS_FIRST_TURN_TIMEOUT: Duration = Duration::from_secs(10);
-#[cfg(all(windows, test))]
-const WINDOWS_FIRST_TURN_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) enum WindowsArgvTestMode {
+    NativeExe,
+    BatchShim,
+    UnwrappedNodeShim(super::launch::WindowsCmdShim),
+}
+
+#[cfg(not(test))]
+const PENDING_FIRST_TURN_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const PENDING_FIRST_TURN_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone)]
 struct RolloutCaptureContext {
@@ -382,6 +392,7 @@ impl SessionState {
             .startup
             .as_ref()
             .is_some_and(|startup| report || !startup.reports_only)
+            || handle.pending_first_turn.is_some()
         {
             return R::Starting;
         }
@@ -514,12 +525,18 @@ pub struct SessionManager {
     agy_summary_baseline_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     agy_capture_start_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
-    #[cfg(all(windows, test))]
-    windows_first_turn_timing: Mutex<(Duration, Duration, Duration)>,
-    #[cfg(all(windows, test))]
-    windows_first_turn_timeout_warnings: Mutex<Vec<String>>,
-    #[cfg(all(windows, test))]
-    windows_first_turn_workers: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pending_first_turn_timing: Mutex<(Duration, Duration, Duration)>,
+    #[cfg(test)]
+    pending_first_turn_readiness_timeout: Mutex<Duration>,
+    #[cfg(test)]
+    pending_first_turn_timeout_warnings: Mutex<Vec<String>>,
+    #[cfg(test)]
+    pending_first_turn_workers: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    test_generic_adapter: RwLock<Option<&'static crate::runtimes::generic::GenericAdapter>>,
+    #[cfg(test)]
+    windows_argv_test_mode: Mutex<Option<WindowsArgvTestMode>>,
 }
 
 struct KeyedLockSlot {
@@ -752,6 +769,8 @@ pub struct PendingMissionSpawn {
     size_source: &'static str,
     plan: router::runtime::ResumePlan,
     first_turn_delivered_via_argv: bool,
+    force_paste_first_turn: bool,
+    windows_batch_fallback: bool,
     first_turn: Option<String>,
     resolved_cwd: Option<String>,
     row_started_at: String,
@@ -843,17 +862,62 @@ impl SessionManager {
             agy_summary_baseline_hooks: Mutex::default(),
             #[cfg(test)]
             agy_capture_start_hooks: Mutex::default(),
-            #[cfg(all(windows, test))]
-            windows_first_turn_timing: Mutex::new((
+            #[cfg(test)]
+            pending_first_turn_timing: Mutex::new((
                 Duration::from_millis(300),
                 Duration::from_millis(1500),
                 Duration::from_secs(30),
             )),
-            #[cfg(all(windows, test))]
-            windows_first_turn_timeout_warnings: Mutex::default(),
-            #[cfg(all(windows, test))]
-            windows_first_turn_workers: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            pending_first_turn_readiness_timeout: Mutex::new(PENDING_FIRST_TURN_TIMEOUT),
+            #[cfg(test)]
+            pending_first_turn_timeout_warnings: Mutex::default(),
+            #[cfg(test)]
+            pending_first_turn_workers: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            test_generic_adapter: RwLock::new(None),
+            #[cfg(test)]
+            windows_argv_test_mode: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn runtime_adapter(
+        &self,
+        key: &str,
+    ) -> &'static dyn crate::runtimes::RuntimeAdapter {
+        #[cfg(test)]
+        if let Some(adapter) = *self.test_generic_adapter.read().unwrap() {
+            if adapter.spec().runtime.key() == key {
+                return adapter;
+            }
+        }
+        crate::runtimes::for_key(key)
+    }
+
+    pub(super) fn pending_first_turn_deadline(&self) -> Instant {
+        #[cfg(test)]
+        let timeout = *self.pending_first_turn_readiness_timeout.lock().unwrap();
+        #[cfg(not(test))]
+        let timeout = PENDING_FIRST_TURN_TIMEOUT;
+        Instant::now() + timeout
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_generic_adapter(
+        &self,
+        adapter: &'static crate::runtimes::generic::GenericAdapter,
+    ) {
+        *self.test_generic_adapter.write().unwrap() = Some(adapter);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_windows_argv_test_mode(&self, mode: Option<WindowsArgvTestMode>) {
+        *self.windows_argv_test_mode.lock().unwrap() = mode;
+    }
+
+    #[cfg(test)]
+    pub(super) fn windows_argv_test_mode(&self) -> Option<WindowsArgvTestMode> {
+        self.windows_argv_test_mode.lock().unwrap().clone()
     }
 
     #[cfg(test)]
@@ -1095,6 +1159,42 @@ impl SessionManager {
         guard.program_turn_confirmed
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_pending_first_turn_timing(
+        &self,
+        submit_delay: Duration,
+        retry_interval: Duration,
+        submit_timeout: Duration,
+    ) {
+        *self.pending_first_turn_timing.lock().unwrap() =
+            (submit_delay, retry_interval, submit_timeout);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pending_first_turn_readiness_timeout(&self, timeout: Duration) {
+        *self.pending_first_turn_readiness_timeout.lock().unwrap() = timeout;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_first_turn_timeout_warnings(&self) -> Vec<String> {
+        self.pending_first_turn_timeout_warnings
+            .lock()
+            .unwrap()
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_first_turn_worker_count(&self) -> usize {
+        self.pending_first_turn_workers.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn track_pending_first_turn_worker(self: &Arc<Self>) -> PendingFirstTurnWorkerGuard {
+        self.pending_first_turn_workers
+            .fetch_add(1, Ordering::AcqRel);
+        PendingFirstTurnWorkerGuard(Arc::clone(self))
+    }
+
     #[cfg(all(windows, test))]
     pub(crate) fn set_windows_first_turn_timing(
         &self,
@@ -1102,28 +1202,17 @@ impl SessionManager {
         retry_interval: Duration,
         submit_timeout: Duration,
     ) {
-        *self.windows_first_turn_timing.lock().unwrap() =
-            (submit_delay, retry_interval, submit_timeout);
+        self.set_pending_first_turn_timing(submit_delay, retry_interval, submit_timeout);
     }
 
     #[cfg(all(windows, test))]
     pub(crate) fn windows_first_turn_timeout_warnings(&self) -> Vec<String> {
-        self.windows_first_turn_timeout_warnings
-            .lock()
-            .unwrap()
-            .clone()
+        self.pending_first_turn_timeout_warnings()
     }
 
     #[cfg(all(windows, test))]
     pub(crate) fn windows_first_turn_worker_count(&self) -> usize {
-        self.windows_first_turn_workers.load(Ordering::Acquire)
-    }
-
-    #[cfg(all(windows, test))]
-    pub(super) fn track_windows_first_turn_worker(self: &Arc<Self>) -> WindowsFirstTurnWorkerGuard {
-        self.windows_first_turn_workers
-            .fetch_add(1, Ordering::AcqRel);
-        WindowsFirstTurnWorkerGuard(Arc::clone(self))
+        self.pending_first_turn_worker_count()
     }
 
     #[cfg(test)]

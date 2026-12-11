@@ -22,6 +22,7 @@ mod opencode;
 mod permissions;
 mod pi;
 mod program_status;
+mod pty_paste;
 mod replay;
 mod resume;
 mod runtime_direct;
@@ -746,7 +747,6 @@ fn install_test_session_handle(manager: &SessionManager, session_id: &str) {
         .unwrap()
         .handle = Some(SessionHandle {
         startup: None,
-        #[cfg(windows)]
         pending_first_turn: None,
         id: session_id.into(),
         mission_id: Some("mission-observed-input".into()),

@@ -599,6 +599,13 @@ impl From<&runner_core::protocol::model::Mission> for WorkspaceMission {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SlotResumability {
+    Saved,
+    Fresh,
+    Unknown,
+}
+
 #[derive(Clone)]
 pub(crate) struct MissionMemberDisplay {
     pub(crate) session: MissionMemberSession,
@@ -608,6 +615,7 @@ pub(crate) struct MissionMemberDisplay {
     pub(crate) agent_effort: Option<String>,
     pub(crate) live_title: Option<String>,
     pub(crate) agent_session_key: Option<String>,
+    pub(crate) resumability: SlotResumability,
 }
 
 #[derive(Clone)]
@@ -631,6 +639,11 @@ impl From<&runner_core::protocol::session::SessionRow> for MissionMemberDisplay 
             agent_effort: row.agent_effort.clone(),
             live_title: row.live_title.clone(),
             agent_session_key: row.agent_session_key.clone(),
+            resumability: if row.agent_session_key.is_some() {
+                SlotResumability::Saved
+            } else {
+                SlotResumability::Fresh
+            },
         }
     }
 }

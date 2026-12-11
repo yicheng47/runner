@@ -579,7 +579,10 @@ fn codex_terminal_excludes_osc7501_controls_from_activity_and_uses_program_statu
     let semantics = Codex.status_semantics();
     assert!(!semantics.native_attention);
     assert!(semantics.program_status_authority);
-    assert_eq!(semantics.program_status_root_app, Some("codex"));
+    assert_eq!(
+        semantics.program_status_root_filter,
+        ProgramStatusRootFilter::Fixed("codex")
+    );
     assert!(semantics.program_status_transcript_outcomes);
     assert!(semantics.program_status_authoritative(true));
     assert!(semantics.program_status_authoritative(false));

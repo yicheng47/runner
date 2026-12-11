@@ -57,7 +57,10 @@ fn apply_permission_mode_trae_auto_strips_the_legacy_invalid_flag() {
 fn trae_status_semantics_manifest_and_hookless_program_status_terminal() {
     let semantics = Trae.status_semantics();
     assert!(semantics.program_status_authority);
-    assert_eq!(semantics.program_status_root_app, Some("traecli"));
+    assert_eq!(
+        semantics.program_status_root_filter,
+        ProgramStatusRootFilter::Fixed("traecli")
+    );
     assert!(semantics.program_status_transcript_outcomes);
     assert!(!semantics.program_status_cancel_interrupt);
     assert!(!semantics.program_status_idle_completes);
@@ -96,7 +99,9 @@ fn trae_launch_args_and_mission_dir_args() {
         codex_speed: Some(crate::model::CodexSpeed::Fast),
         codex_tui_workspace: false,
         system_prompt: Some("ignored"),
+        system_prompt_body: None,
         first_turn: Some("hello"),
+        windows_batch_shim: false,
     };
     let fresh = Trae.launch_args(&ctx);
     assert_eq!(
@@ -369,6 +374,7 @@ fn trae_conversation_exists_checks_traecli_home_rollouts() {
     let ctx = ProbeContext {
         cwd: Some(temp.path().to_str().unwrap()),
         role_env: &role_env,
+        app_data_dir: None,
     };
     for key in [&plain, &compressed, &archived_key] {
         assert_eq!(Trae.conversation_exists(key, &ctx), Some(true), "{key}");
@@ -399,6 +405,7 @@ fn trae_conversation_exists_checks_traecli_home_rollouts() {
     let split_ctx = ProbeContext {
         cwd: Some(temp.path().to_str().unwrap()),
         role_env: &split_env,
+        app_data_dir: None,
     };
     assert_eq!(
         Trae.conversation_exists(&separate_key, &split_ctx),
@@ -416,6 +423,7 @@ fn trae_conversation_exists_checks_traecli_home_rollouts() {
     let empty_ctx = ProbeContext {
         cwd: Some(temp.path().to_str().unwrap()),
         role_env: &empty_env,
+        app_data_dir: None,
     };
     assert_eq!(Trae.conversation_exists(&plain, &empty_ctx), None);
 }
@@ -465,6 +473,7 @@ fn trae_injected_process_env_overrides_defaults_without_reading_ambient_env() {
     let ctx = ProbeContext {
         cwd: Some(project.to_str().unwrap()),
         role_env: &empty_role,
+        app_data_dir: None,
     };
 
     // Without with_config_env, test runs never observe the developer's ambient TRAE_* env vars.
@@ -567,6 +576,7 @@ fn trae_private_role_home_scopes_trust_broad_root_and_rollouts_while_preserving_
         let ctx = ProbeContext {
             cwd: Some(project.to_str().unwrap()),
             role_env: &role_env,
+            app_data_dir: None,
         };
         assert_eq!(Trae.conversation_exists(&private_key, &ctx), Some(true));
 
@@ -616,6 +626,7 @@ fn trae_private_role_home_scopes_trust_broad_root_and_rollouts_while_preserving_
         let combined_ctx = ProbeContext {
             cwd: Some(project.to_str().unwrap()),
             role_env: &combined_role_env,
+            app_data_dir: None,
         };
         assert_eq!(
             Trae.conversation_exists(&explicit_key, &combined_ctx),

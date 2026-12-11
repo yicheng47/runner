@@ -480,12 +480,15 @@ pub(crate) fn below_minimum(installed: Option<&str>, minimum: Option<&str>) -> b
 }
 
 /// The first semver-looking token in `--version` output: `2.1.266 (Claude
-/// Code)`, `codex-cli 0.153.4` and `GitHub Copilot CLI 1.0.83.` all yield
-/// one. Output without one yields nothing rather than an error.
+/// Code)`, `codex-cli 0.153.4`, `GitHub Copilot CLI 1.0.83.` and `omp/19.4.11`
+/// all yield one. Output without one yields nothing rather than an error.
 pub(crate) fn parse_version(output: &[u8]) -> Option<String> {
     String::from_utf8_lossy(output)
         .split_whitespace()
-        .map(|token| token.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
+        .map(|token| {
+            let token = token.strip_prefix("omp/").unwrap_or(token);
+            token.trim_matches(|c: char| !c.is_ascii_alphanumeric())
+        })
         .find(|token| parse_semver(token).is_some())
         .map(|token| token.strip_prefix('v').unwrap_or(token).to_owned())
 }
@@ -922,6 +925,12 @@ mod tests {
             ("1.2.9\n", "1.2.9"),
             // traecli --version
             ("traecli 0.217.0\ninstallation: public\n", "0.217.0"),
+            // omp --version
+            ("omp/19.4.11\n", "19.4.11"),
+            ("omp/v19.4.11\n", "19.4.11"),
+            ("omp/19.4.11-rc.1\n", "19.4.11-rc.1"),
+            ("/tmp/1.2.3 2.0.0\n", "2.0.0"),
+            ("/omp/1.2.3 2.0.0\n", "2.0.0"),
             ("codex-cli 0.156.0-alpha.2\n", "0.156.0-alpha.2"),
             ("tool v1.2.3\n", "1.2.3"),
         ] {
@@ -943,6 +952,10 @@ mod tests {
             "1.2.3.4",
             "01.a.3",
             "codex-cli",
+            "/tmp/1.2.3",
+            "/omp/1.2.3",
+            "/opt/tool/1.2.3",
+            "https://example.com/1.2.3",
             "\u{1b}[31merror\u{1b}[0m",
         ] {
             assert_eq!(parse_version(output.as_bytes()), None, "{output}");

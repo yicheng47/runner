@@ -83,6 +83,8 @@ pub(crate) fn trailing_runtime_args(
         codex_speed,
         codex_tui_workspace: false,
         system_prompt,
+        system_prompt_body: None,
         first_turn,
+        windows_batch_shim: false,
     })
 }

@@ -168,6 +168,7 @@ MIT License
 Copyright (c) 2026 Lovecast Inc. (Claude and OpenAI marks from Orca)
 Copyright (c) 2023 LobeHub (Trae and Copilot marks)
 Copyright (c) 2025 Mario Zechner (pi mark traced from pi.dev/logo.svg)
+Copyright (c) 2025 Mario Zechner, 2025-2026 Can Bölük, 2026 Stencil Labs, Inc. (oh-my-pi mark from can1357/oh-my-pi/site/public/favicon.svg)
 Copyright (c) 2025 thesvg.org (Antigravity vector)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -206,6 +207,9 @@ const CURSOR: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="-2 -2
 
 // Source: https://raw.githubusercontent.com/lobehub/lobe-icons/a94750e3f5f8fc33757b839d85030e742284e43a/packages/static-svg/icons/grok.svg
 const GROK: &[u8] = br#"<svg fill="currentColor" fill-rule="evenodd" viewBox="-2 -2 28 28" xmlns="http://www.w3.org/2000/svg"><path d="M9.27 15.29l7.978-5.897c.391-.29.95-.177 1.137.272.98 2.369.542 5.215-1.41 7.169-1.951 1.954-4.667 2.382-7.149 1.406l-2.711 1.257c3.889 2.661 8.611 2.003 11.562-.953 2.341-2.344 3.066-5.539 2.388-8.42l.006.007c-.983-4.232.242-5.924 2.75-9.383.06-.082.12-.164.179-.248l-3.301 3.305v-.01L9.267 15.292M7.623 16.723c-2.792-2.67-2.31-6.801.071-9.184 1.761-1.763 4.647-2.483 7.166-1.425l2.705-1.25a7.808 7.808 0 00-1.829-1A8.975 8.975 0 005.984 5.83c-2.533 2.536-3.33 6.436-1.962 9.764 1.022 2.487-.653 4.246-2.34 6.022-.599.63-1.199 1.259-1.682 1.925l7.62-6.815"/></svg>"#;
+
+// Source: https://github.com/can1357/oh-my-pi/blob/main/site/public/favicon.svg (brand path scaled to 0..24 without the favicon tile, MIT)
+const OMP: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="-2 -2 28 28" fill="currentColor"><path d="M0 .8h24v4.8h-4.8v17.6h-4.8V5.6H9.6v11.733H4.8V5.6H0z"/></svg>"#;
 
 const LIST_TREE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12h-8"/><path d="M21 6H8"/><path d="M21 18h-8"/><path d="M3 6v4c0 1.1.9 2 2 2h3"/><path d="M3 10v6c0 1.1.9 2 2 2h3"/></svg>"#;
 const FILES: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 7h-3a2 2 0 0 1-2-2V2"/><path d="M9 18a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h7l4 4v10a2 2 0 0 1-2 2Z"/><path d="M3 7.6v12.8A1.6 1.6 0 0 0 4.6 22h9.8"/></svg>"#;
@@ -347,6 +351,7 @@ const ASSETS: &[(&str, &[u8])] = &[
     ("pi.svg", PI),
     ("cursor.svg", CURSOR),
     ("grok.svg", GROK),
+    ("omp.svg", OMP),
     ("message-square-plus.svg", MESSAGE_SQUARE_PLUS),
     ("columns-2.svg", COLUMNS_2),
     ("maximize-2.svg", MAXIMIZE_2),
@@ -615,6 +620,7 @@ mod tests {
             "copilot.svg",
             "cursor.svg",
             "grok.svg",
+            "omp.svg",
         ] {
             let bytes = Assets.load(path).unwrap().expect("bundled provider mark");
             let svg = std::str::from_utf8(&bytes).unwrap();

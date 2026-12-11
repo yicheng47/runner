@@ -49,26 +49,29 @@ pub(crate) struct ReservedFlags {
 }
 
 impl ReservedFlags {
-    fn collect_args(&mut self, args: &[String]) {
+    fn collect_args(&mut self, args: &[String], bespoke_exceptions: bool) {
         let mut i = 0;
         while i < args.len() {
             let arg = &args[i];
-            if matches!(arg.as_str(), "-c" | "--config") {
+            if bespoke_exceptions && matches!(arg.as_str(), "-c" | "--config") {
                 if let Some(spec) = args.get(i + 1) {
                     self.config_keys.extend(extract_toml_key_paths(spec));
                     i += 2;
                     continue;
                 }
-            } else if let Some(spec) = arg
-                .strip_prefix("--config=")
-                .or_else(|| arg.strip_prefix("-c="))
-            {
-                self.config_keys.extend(extract_toml_key_paths(spec));
-                i += 1;
-                continue;
-            } else if arg.starts_with('-') {
+            } else if bespoke_exceptions {
+                if let Some(spec) = arg
+                    .strip_prefix("--config=")
+                    .or_else(|| arg.strip_prefix("-c="))
+                {
+                    self.config_keys.extend(extract_toml_key_paths(spec));
+                    i += 1;
+                    continue;
+                }
+            }
+            if arg.starts_with('-') {
                 let name = flag_name(arg);
-                if name != "--add-dir" {
+                if !bespoke_exceptions || name != "--add-dir" {
                     self.flags.insert(name.to_owned());
                 }
             }
@@ -149,12 +152,45 @@ fn catalog_launch_samples(catalog: &RuntimeCatalog) -> Vec<SampleLaunchContext> 
     samples
 }
 
-fn sample_launch_contexts(runtime: Runtime, scratch_dir: &Path) -> Vec<SampleLaunchContext> {
+fn sample_prior_key_for_spec(
+    runtime: Runtime,
+    declarative: Option<&runner_core::protocol::runtime_declarative::DeclarativeRuntimeSpec>,
+) -> String {
+    if let Some(spec) = declarative {
+        if let runner_core::protocol::runtime_declarative::ResumeStrategy::SessionFile {
+            extension,
+            ..
+        } = spec.resume
+        {
+            let ext = extension.trim_start_matches('.');
+            return format!("00000000-0000-0000-0000-000000000000.{ext}");
+        }
+    }
+    sample_prior_key(runtime).to_owned()
+}
+
+fn sample_launch_contexts_for(
+    runtime: Runtime,
+    adapter: &dyn crate::runtimes::RuntimeAdapter,
+    declarative: Option<&runner_core::protocol::runtime_declarative::DeclarativeRuntimeSpec>,
+    scratch_dir: &Path,
+) -> Vec<SampleLaunchContext> {
     let mut contexts = Vec::new();
-    if let Some(catalog) = crate::runtimes::adapter(runtime).catalog() {
+    if let Some(catalog) = adapter.catalog() {
         contexts.extend(catalog_launch_samples(&catalog));
     }
-    if runtime == Runtime::Grok {
+    if let Some(spec) = declarative {
+        if (spec.model_flag.is_some() || spec.effort_flag.is_some())
+            && (spec.static_models.is_empty() || spec.static_efforts.is_empty())
+        {
+            contexts.push(SampleLaunchContext {
+                model: Some("<model>".into()),
+                effort: Some("<effort>".into()),
+                env: BTreeMap::new(),
+            });
+        }
+    }
+    if declarative.is_none() && runtime == Runtime::Grok {
         let grok_home = scratch_dir.join("grok-reserved-sample");
         if std::fs::create_dir_all(&grok_home).is_ok()
             && std::fs::write(
@@ -176,12 +212,23 @@ fn sample_launch_contexts(runtime: Runtime, scratch_dir: &Path) -> Vec<SampleLau
 }
 
 pub(crate) fn reserved_flags(runtime: Runtime) -> ReservedFlags {
+    reserved_flags_for_adapter(
+        runtime,
+        crate::runtimes::adapter(runtime),
+        runner_core::protocol::runtime_declarative::declarative_spec(runtime),
+    )
+}
+
+pub(crate) fn reserved_flags_for_adapter(
+    runtime: Runtime,
+    adapter: &dyn crate::runtimes::RuntimeAdapter,
+    declarative: Option<&runner_core::protocol::runtime_declarative::DeclarativeRuntimeSpec>,
+) -> ReservedFlags {
     let mut reserved = ReservedFlags::default();
-    if runtime == Runtime::Shell {
+    if declarative.is_none() && runtime == Runtime::Shell {
         return reserved;
     }
 
-    let adapter = crate::runtimes::adapter(runtime);
     let scratch = tempfile::tempdir().ok();
     let app_data_dir = scratch
         .as_ref()
@@ -190,7 +237,8 @@ pub(crate) fn reserved_flags(runtime: Runtime) -> ReservedFlags {
         hooks.install(app_data_dir);
     }
 
-    let prior = sample_prior_key(runtime);
+    let bespoke_exceptions = declarative.is_none();
+    let prior = sample_prior_key_for_spec(runtime, declarative);
     for mission in [false, true] {
         for bypass in [false, true] {
             for status_hooks in [false, true] {
@@ -202,21 +250,23 @@ pub(crate) fn reserved_flags(runtime: Runtime) -> ReservedFlags {
                         tui_workspace: false,
                         custom_flags: String::new(),
                     };
-                    for prior_key in [None, Some(prior)] {
-                        let (args, _) = crate::session::manager::spawn_spec::compose_preview_args(
-                            runtime,
-                            mission,
-                            &options,
-                            app_data_dir,
-                            Default::default(),
-                            crate::session::manager::spawn_spec::PreviewArgsOverrides {
-                                prior_key,
-                                codex_speed: Some(CodexSpeed::Fast),
-                                system_prompt: Some("<system prompt>"),
-                                ..Default::default()
-                            },
-                        );
-                        reserved.collect_args(&args);
+                    for prior_key in [None, Some(prior.as_str())] {
+                        let (args, _) =
+                            crate::session::manager::spawn_spec::compose_preview_args_for_adapter(
+                                runtime,
+                                adapter,
+                                mission,
+                                &options,
+                                app_data_dir,
+                                Default::default(),
+                                crate::session::manager::spawn_spec::PreviewArgsOverrides {
+                                    prior_key,
+                                    codex_speed: Some(CodexSpeed::Fast),
+                                    system_prompt: Some("<system prompt>"),
+                                    ..Default::default()
+                                },
+                            );
+                        reserved.collect_args(&args, bespoke_exceptions);
                     }
                 }
             }
@@ -225,7 +275,7 @@ pub(crate) fn reserved_flags(runtime: Runtime) -> ReservedFlags {
 
     // Collect effort/config flags that only trigger for supported model+effort contexts
     // (for example Antigravity's ANTIGRAVITY_EFFORTS filter or Grok's cached model efforts).
-    for sample in sample_launch_contexts(runtime, app_data_dir) {
+    for sample in sample_launch_contexts_for(runtime, adapter, declarative, app_data_dir) {
         let options = RuntimeLaunchOptions {
             bypass: true,
             status_hooks: true,
@@ -234,22 +284,24 @@ pub(crate) fn reserved_flags(runtime: Runtime) -> ReservedFlags {
             custom_flags: String::new(),
         };
         for mission in [false, true] {
-            for prior_key in [None, Some(prior)] {
-                let (args, _) = crate::session::manager::spawn_spec::compose_preview_args(
-                    runtime,
-                    mission,
-                    &options,
-                    app_data_dir,
-                    sample.env.clone(),
-                    crate::session::manager::spawn_spec::PreviewArgsOverrides {
-                        model: sample.model.as_deref(),
-                        effort: sample.effort.as_deref(),
-                        prior_key,
-                        codex_speed: Some(CodexSpeed::Fast),
-                        system_prompt: Some("<system prompt>"),
-                    },
-                );
-                reserved.collect_args(&args);
+            for prior_key in [None, Some(prior.as_str())] {
+                let (args, _) =
+                    crate::session::manager::spawn_spec::compose_preview_args_for_adapter(
+                        runtime,
+                        adapter,
+                        mission,
+                        &options,
+                        app_data_dir,
+                        sample.env.clone(),
+                        crate::session::manager::spawn_spec::PreviewArgsOverrides {
+                            model: sample.model.as_deref(),
+                            effort: sample.effort.as_deref(),
+                            prior_key,
+                            codex_speed: Some(CodexSpeed::Fast),
+                            system_prompt: Some("<system prompt>"),
+                        },
+                    );
+                reserved.collect_args(&args, bespoke_exceptions);
             }
         }
     }
@@ -261,23 +313,32 @@ pub(crate) fn reserved_flags(runtime: Runtime) -> ReservedFlags {
         .copied()
         .chain([PermissionMode::Bypass])
     {
-        reserved.collect_args(&perms.mode_args(mode));
+        reserved.collect_args(&perms.mode_args(mode), bespoke_exceptions);
     }
-    reserved.collect_args(&perms.mission_args());
+    reserved.collect_args(&perms.mission_args(), bespoke_exceptions);
     for &(flag, _) in perms.strip_flags {
-        if flag != "--add-dir" {
+        if !bespoke_exceptions || flag != "--add-dir" {
             reserved.flags.insert(flag.to_owned());
         }
     }
     if let Some(variadic) = perms.variadic_flag {
-        if variadic != "--add-dir" {
+        if !bespoke_exceptions || variadic != "--add-dir" {
             reserved.flags.insert(variadic.to_owned());
         }
     }
 
-    reserved.collect_args(&adapter.resume_plan(Some(prior)).args);
-    if let Some(ForkPlan::Direct(plan)) = adapter.fork_plan(prior, "fork") {
-        reserved.collect_args(&plan.args);
+    reserved.collect_args(
+        &adapter
+            .resume_plan_in(&crate::runtimes::ResumeContext {
+                app_data_dir,
+                session_id: "<session id>",
+                prior_key: Some(prior.as_str()),
+            })
+            .args,
+        bespoke_exceptions,
+    );
+    if let Some(ForkPlan::Direct(plan)) = adapter.fork_plan(&prior, "fork") {
+        reserved.collect_args(&plan.args, bespoke_exceptions);
     }
 
     reserved
@@ -383,7 +444,38 @@ pub(crate) fn detect_prompt_conflict(
                 }
             })
         }
-        _ => None,
+        other => {
+            if let Some(flag) = runner_core::protocol::runtime_declarative::declarative_spec(other)
+                .and_then(|spec| {
+                    match spec.system_prompt {
+                    runner_core::protocol::runtime_declarative::SystemPromptDelivery::None => None,
+                    runner_core::protocol::runtime_declarative::SystemPromptDelivery::FileFlag(
+                        flag,
+                    )
+                    | runner_core::protocol::runtime_declarative::SystemPromptDelivery::InlineFlag(
+                        flag,
+                    ) => Some(flag),
+                }
+                })
+            {
+                let flags = [flag];
+                first_matching_flag(custom_flags, &flags)
+                    .map(|option| PromptConflict {
+                        option,
+                        source: PromptConflictSource::CustomFlags,
+                        detail: None,
+                    })
+                    .or_else(|| {
+                        first_matching_flag(role_args, &flags).map(|option| PromptConflict {
+                            option,
+                            source: PromptConflictSource::RoleArgs,
+                            detail: None,
+                        })
+                    })
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -1401,6 +1493,16 @@ mod tests {
                 "--append-system-prompt=/tmp/a.md",
                 "--append-system-prompt",
             ),
+            (
+                Runtime::Omp,
+                "--append-system-prompt /tmp/a.md",
+                "--append-system-prompt",
+            ),
+            (
+                Runtime::Omp,
+                "--append-system-prompt=/tmp/a.md",
+                "--append-system-prompt",
+            ),
         ] {
             let err = validate_save(runtime, raw, || None).unwrap_err();
             assert_eq!(err.code, "reserved_flag", "{runtime} {raw}");
@@ -1471,6 +1573,26 @@ mod tests {
             None
         );
 
+        // Baseline oh-my-pi detects its declarative native prompt flag in custom_flags and role_args.
+        let omp_c1 = detect_prompt_conflict(
+            Some(Runtime::Omp),
+            &["--append-system-prompt".into(), "x".into()],
+            &[],
+            &BTreeMap::new(),
+        )
+        .expect("omp custom_flags prompt conflict");
+        assert_eq!(omp_c1.option, "--append-system-prompt");
+        assert_eq!(omp_c1.source, PromptConflictSource::CustomFlags);
+        let omp_c2 = detect_prompt_conflict(
+            Some(Runtime::Omp),
+            &[],
+            &["--append-system-prompt=x".into()],
+            &BTreeMap::new(),
+        )
+        .expect("omp role_args prompt conflict");
+        assert_eq!(omp_c2.option, "--append-system-prompt");
+        assert_eq!(omp_c2.source, PromptConflictSource::RoleArgs);
+
         // OpenCode malformed JSON and non-array instructions report OpenCodeConfigEnv conflict;
         // valid JSON object with array instructions reports None.
         let bad = BTreeMap::from([("OPENCODE_CONFIG_CONTENT".into(), "{oops".into())]);
@@ -1484,6 +1606,118 @@ mod tests {
         assert_eq!(
             detect_prompt_conflict(Some(Runtime::OpenCode), &[], &[], &good),
             None
+        );
+    }
+
+    #[test]
+    fn declarative_spec_reserved_flags_synthesize_empty_model_and_effort_samples() {
+        use runner_core::protocol::runtime_declarative::{
+            DeclarativeRuntimeSpec, FirstTurnDelivery, Osc7501Policy, ResumeStrategy,
+            SystemPromptDelivery,
+        };
+        use runner_core::protocol::runtime_metadata::Permissions;
+
+        static PERMS: Permissions = Permissions::baseline(
+            &[("--permission-mode", true), ("--yolo", false)],
+            Some(&["--permission-mode", "auto"]),
+        );
+        static SESSION_ID_SPEC: DeclarativeRuntimeSpec = DeclarativeRuntimeSpec {
+            runtime: Runtime::Cursor,
+            display_name: "Demo ID",
+            command: "demo-id",
+            description: "Demo declarative ID CLI",
+            install_url: "https://example.com/demo-id",
+            default_enabled: false,
+            default_args: &["--process-model", "in-process", "-c", "profile=runner"],
+            default_env: &[],
+            strip_role_value_flags: &["--process-model"],
+            first_turn: FirstTurnDelivery::Flag("-i"),
+            system_prompt: SystemPromptDelivery::InlineFlag("--append-system-prompt"),
+            permissions: &PERMS,
+            mission_dir_flag: Some("--add-dir"),
+            model_flag: Some("--model"),
+            effort_flag: Some("--thinking"),
+            effort_lowercase: true,
+            effort_needs_launch_model: true,
+            static_models: &[],
+            static_efforts: &[],
+            resume: ResumeStrategy::SessionId {
+                create_flag: "--session-id",
+                resume_flag: "--resume",
+                prepend: false,
+            },
+            skills_dirs: &[".agents/skills"],
+            managed_skill_root: None,
+            osc_7501: Osc7501Policy {
+                root_app: None,
+                idle_completes: false,
+                cancel_interrupt: false,
+                suppress_child_tasks: false,
+            },
+            title_decorations: &[],
+            custom_flags_placeholder: "--verbose",
+            icon: "terminal.svg",
+            min_version: None,
+            update_args: &[],
+            npm_package: None,
+        };
+        static SESSION_FILE_SPEC: DeclarativeRuntimeSpec = DeclarativeRuntimeSpec {
+            resume: ResumeStrategy::SessionFile {
+                flag: "--session",
+                extension: "jsonl",
+                prepend: false,
+                reuse_missing_key: false,
+            },
+            ..SESSION_ID_SPEC
+        };
+
+        let reserved_id = reserved_flags_for_adapter(
+            SESSION_ID_SPEC.runtime,
+            &crate::runtimes::generic::GenericAdapter(&SESSION_ID_SPEC),
+            Some(&SESSION_ID_SPEC),
+        );
+        for flag in [
+            "--model",
+            "--thinking",
+            "--process-model",
+            "-c",
+            "--add-dir",
+            "--append-system-prompt",
+            "-i",
+            "--session-id",
+            "--resume",
+            "--permission-mode",
+            "--yolo",
+        ] {
+            assert!(
+                reserved_id.flags.contains(flag),
+                "expected {flag} to be reserved for declarative spec; got {:?}",
+                reserved_id.flags
+            );
+        }
+        assert!(
+            !reserved_id.supports_config_keys(),
+            "generic specs must reserve literal -c rather than inheriting Codex TOML rules"
+        );
+        assert_eq!(
+            first_reserved_conflict(&["--add-dir".into(), "/tmp".into()], &reserved_id).as_deref(),
+            Some("--add-dir")
+        );
+        assert_eq!(
+            first_reserved_conflict(&["-c".into(), "foo=bar".into()], &reserved_id).as_deref(),
+            Some("-c")
+        );
+        assert!(!reserved_id.flags.contains("--verbose"));
+
+        let reserved_file = reserved_flags_for_adapter(
+            SESSION_FILE_SPEC.runtime,
+            &crate::runtimes::generic::GenericAdapter(&SESSION_FILE_SPEC),
+            Some(&SESSION_FILE_SPEC),
+        );
+        assert!(
+            reserved_file.flags.contains("--session"),
+            "expected --session to be reserved for SessionFile spec; got {:?}",
+            reserved_file.flags
         );
     }
 }

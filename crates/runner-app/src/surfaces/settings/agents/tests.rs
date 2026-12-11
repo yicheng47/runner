@@ -2514,6 +2514,7 @@ fn hooks_section_renders_for_every_agent_in_order_installed_and_not_installed() 
         (Runtime::Antigravity, 0, StatusSource::Osc7501, None),
         (Runtime::Trae, 0, StatusSource::Osc7501, None),
         (Runtime::Cursor, 0, StatusSource::TerminalActivity, None),
+        (Runtime::Omp, 0, StatusSource::Osc7501, None),
     ];
     assert_eq!(expected.len(), Runtime::SETUP_ORDER.len());
 
@@ -3151,4 +3152,112 @@ fn hooks_caption_follows_rebound_and_unassigned_new_terminal_shortcut() {
         !unbound_caption.contains("()") && !unbound_caption.contains(expected_default),
         "{unbound_caption}"
     );
+}
+
+#[test]
+fn declarative_runtime_zero_hooks_and_fallback_ui_render_localized_en_and_zh_hans() {
+    use super::hooks::{hooks_spec_for_declarative, HooksContent, StatusSource};
+    use crate::i18n::{testing::with_locale, Locale};
+    use runner_core::protocol::runtime_declarative::{
+        DeclarativeRuntimeSpec, FirstTurnDelivery, Osc7501Policy, ResumeStrategy,
+        SystemPromptDelivery,
+    };
+    use runner_core::protocol::runtime_metadata::Permissions;
+
+    static DEMO_PERMS: Permissions = Permissions::baseline(&[], None);
+    static AUTO_SPEC: DeclarativeRuntimeSpec = DeclarativeRuntimeSpec {
+        runtime: Runtime::Cursor,
+        display_name: "Demo CLI",
+        command: "demo",
+        description: "Demo",
+        install_url: "https://example.com/demo",
+        default_enabled: false,
+        default_args: &[],
+        default_env: &[],
+        strip_role_value_flags: &[],
+        first_turn: FirstTurnDelivery::PtyPaste,
+        system_prompt: SystemPromptDelivery::None,
+        permissions: &DEMO_PERMS,
+        mission_dir_flag: None,
+        model_flag: Some("--model"),
+        effort_flag: None,
+        effort_lowercase: false,
+        effort_needs_launch_model: false,
+        static_models: &[],
+        static_efforts: &[],
+        resume: ResumeStrategy::None,
+        skills_dirs: &[".agents/skills"],
+        managed_skill_root: Some(".agents/skills"),
+        osc_7501: Osc7501Policy {
+            root_app: None,
+            idle_completes: false,
+            cancel_interrupt: false,
+            suppress_child_tasks: false,
+        },
+        title_decorations: &["demo"],
+        custom_flags_placeholder: "--verbose",
+        icon: "",
+        min_version: None,
+        update_args: &[],
+        npm_package: None,
+    };
+    static PINNED_SPEC: DeclarativeRuntimeSpec = DeclarativeRuntimeSpec {
+        osc_7501: Osc7501Policy {
+            root_app: Some("demo"),
+            ..AUTO_SPEC.osc_7501
+        },
+        icon: "demo.svg",
+        ..AUTO_SPEC
+    };
+
+    let auto_hooks = hooks_spec_for_declarative(&AUTO_SPEC);
+    assert_eq!(auto_hooks.count, 0);
+    assert_eq!(auto_hooks.status_source, StatusSource::Osc7501Auto);
+    assert!(auto_hooks.status_source.accent());
+    let HooksContent::Zero(auto_zero) = auto_hooks.content else {
+        panic!("declarative runtime must render a zero-hooks card");
+    };
+    assert_eq!(auto_zero.icon, "circle-check.svg");
+    assert!(auto_zero.accent_icon);
+    assert_eq!(auto_zero.title_key, "ui.hooks_none_title");
+    assert_eq!(auto_zero.body_key, "ui.hooks_declarative_none_body");
+
+    let pinned_hooks = hooks_spec_for_declarative(&PINNED_SPEC);
+    assert_eq!(pinned_hooks.count, 0);
+    assert_eq!(pinned_hooks.status_source, StatusSource::Osc7501);
+
+    with_locale(Locale::English, || {
+        assert_eq!(
+            crate::i18n::text(auto_hooks.status_source.label_key()),
+            "Status: Terminal (OSC 7501 / activity)"
+        );
+        assert_eq!(
+            crate::i18n::text(pinned_hooks.status_source.label_key()),
+            "Status: Terminal (OSC 7501)"
+        );
+        assert_eq!(crate::i18n::text(auto_zero.title_key), "No hooks injected");
+        let body = crate::i18n::text(auto_zero.body_key);
+        assert!(
+            body.contains("OSC 7501") && body.contains("terminal activity"),
+            "{body}"
+        );
+    });
+    with_locale(Locale::SimplifiedChinese, || {
+        let auto_label = crate::i18n::text(auto_hooks.status_source.label_key());
+        assert!(
+            auto_label.contains("OSC 7501") && auto_label.contains("活动"),
+            "{auto_label}"
+        );
+        assert_eq!(crate::i18n::text(auto_zero.title_key), "未注入钩子");
+        let body = crate::i18n::text(auto_zero.body_key);
+        assert!(
+            body.contains("OSC 7501") && body.contains("终端活动"),
+            "{body}"
+        );
+    });
+
+    let fallback_ui = crate::runtime_ui::runtime_ui_for_declarative(&AUTO_SPEC);
+    assert_eq!(fallback_ui.icon, "message-square.svg");
+    let custom_ui = crate::runtime_ui::runtime_ui_for_declarative(&PINNED_SPEC);
+    assert_eq!(custom_ui.icon, "demo.svg");
 }

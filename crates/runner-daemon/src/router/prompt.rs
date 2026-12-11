@@ -108,7 +108,7 @@ mod tests {
                 assert!(
                     matches!(
                         runtime,
-                        Runtime::ClaudeCode | Runtime::Pi | Runtime::OpenCode
+                        Runtime::ClaudeCode | Runtime::Pi | Runtime::OpenCode | Runtime::Omp
                     ),
                     "{runtime}"
                 );
@@ -264,7 +264,7 @@ mod tests {
             let channels = crate::runtimes::adapter(runtime).prompt_channels();
             let native = matches!(
                 runtime,
-                Runtime::ClaudeCode | Runtime::Pi | Runtime::OpenCode
+                Runtime::ClaudeCode | Runtime::Pi | Runtime::OpenCode | Runtime::Omp
             );
             assert_eq!(channels.system_prompt, native, "{runtime:?}");
             for role in cases {

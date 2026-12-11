@@ -179,7 +179,23 @@ fn mission_divider_label(event: &Event) -> String {
     }
 }
 
-fn stopped_slot_description(handle: &str, others: usize) -> String {
+fn slot_resumability(
+    member: &crate::surfaces::front_page::model::MissionMemberDisplay,
+    catalog: &[runner_core::protocol::runtime::RuntimeCatalogEntry],
+) -> crate::surfaces::front_page::model::SlotResumability {
+    use crate::surfaces::front_page::model::SlotResumability;
+    if !crate::runtime_ui::catalog_capabilities(catalog, &member.runtime).supports_resume {
+        return SlotResumability::Fresh;
+    }
+    member.resumability
+}
+
+fn stopped_slot_description(
+    handle: &str,
+    others: usize,
+    resumability: crate::surfaces::front_page::model::SlotResumability,
+) -> String {
+    use crate::surfaces::front_page::model::SlotResumability;
     let others = if others == 1 {
         crate::i18n::text("ui.1_other_slot_is").into()
     } else {
@@ -188,13 +204,56 @@ fn stopped_slot_description(handle: &str, others: usize) -> String {
             &[("others", (others).to_string())],
         )
     };
+    let key = match resumability {
+        SlotResumability::Saved => {
+            "format.s_pty_is_closed_still_running_resume_continues_its_conversation_where_it_left"
+        }
+        SlotResumability::Fresh => {
+            "format.s_pty_is_closed_still_running_resume_starts_fresh_with_brief"
+        }
+        SlotResumability::Unknown => {
+            "format.s_pty_is_closed_still_running_resume_continues_or_starts_fresh_with_brief"
+        }
+    };
     crate::i18n::tf(
-        "format.s_pty_is_closed_still_running_resume_continues_its_conversation_where_it_left",
+        key,
         &[
             ("handle", (handle).to_string()),
             ("others", (others).to_string()),
         ],
     )
+}
+
+fn mission_paused_description(
+    members: &[crate::surfaces::front_page::model::MissionMemberDisplay],
+    catalog: &[runner_core::protocol::runtime::RuntimeCatalogEntry],
+) -> &'static str {
+    use crate::surfaces::front_page::model::SlotResumability;
+    if members.is_empty() {
+        return crate::i18n::text(
+            "ui.all_slots_are_paused_resume_to_respawn_every_slot_and_pick_up_the_conversation_the_event_l",
+        );
+    }
+    let mut saved = 0usize;
+    let mut fresh = 0usize;
+    let mut unknown = 0usize;
+    for member in members {
+        match slot_resumability(member, catalog) {
+            SlotResumability::Saved => saved += 1,
+            SlotResumability::Fresh => fresh += 1,
+            SlotResumability::Unknown => unknown += 1,
+        }
+    }
+    let key = if unknown > 0 {
+        "ui.all_slots_are_paused_resume_respawns_every_slot_the_event_log_is_preserved"
+    } else if saved == members.len() {
+        "ui.all_slots_are_paused_resume_to_respawn_every_slot_and_pick_up_the_conversation_the_event_l"
+    } else if fresh == members.len() {
+        "ui.all_slots_are_paused_resume_starts_fresh_processes_with_briefs_the_event_log_is_preserved"
+    } else {
+        "ui.all_slots_are_paused_resume_continues_saved_slots_and_starts_fresh_for_the_rest"
+    };
+    crate::i18n::text(key)
 }
 
 fn slot_controls(status: SessionStatus) -> [SessionControlKind; 2] {

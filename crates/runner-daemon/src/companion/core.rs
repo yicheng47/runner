@@ -780,6 +780,12 @@ fn overview(core: &AppCore) -> crate::error::Result<Overview> {
             } else {
                 None
             };
+            let resumable = (!shell).then(|| {
+                row.agent_session_key.is_some()
+                    && runtime.as_deref().is_some_and(|key| {
+                        crate::runtimes::for_key(key).capabilities().supports_resume
+                    })
+            });
             pending_sessions.push((
                 id,
                 row.project_id,
@@ -793,6 +799,7 @@ fn overview(core: &AppCore) -> crate::error::Result<Overview> {
                     cwd: row.cwd,
                     status,
                     checkout: None,
+                    resumable,
                 },
             ));
         }

@@ -20,12 +20,20 @@ pub(super) fn conversation_exists(
     account_origin: Option<&Path>,
     cwd: Option<&str>,
     env: &HashMap<String, String>,
+    app_data_dir: Option<&Path>,
     key: &str,
 ) -> Option<bool> {
     if let (Some(accounts), Some(origin)) = (adapter.accounts(), account_origin) {
         return accounts.conversation_exists_in(origin, cwd, key);
     }
-    adapter.conversation_exists(key, &crate::runtimes::ProbeContext { cwd, role_env: env })
+    adapter.conversation_exists(
+        key,
+        &crate::runtimes::ProbeContext {
+            cwd,
+            role_env: env,
+            app_data_dir,
+        },
+    )
 }
 
 // `log::set_logger` is once per process and a remote test owns it.
@@ -165,7 +173,6 @@ impl SessionManager {
             let mut pending = None;
             let mut startup_tail = Vec::new();
             let mut turn_started = false;
-            #[cfg(windows)]
             let mut first_turn_pending = true;
             loop {
                 if stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -173,11 +180,9 @@ impl SessionManager {
                 }
                 manager_t.expire_submit_busy(&session_id, &stop, events.as_ref());
                 manager_t.release_settled_startup(&session_id, &stop, super::super::clock::now());
-                #[cfg(windows)]
                 // recv_timeout also drives the first-turn deadline when output is silent.
                 if first_turn_pending {
-                    first_turn_pending =
-                        manager_t.deliver_windows_batch_first_turn(&session_id, &[]);
+                    first_turn_pending = manager_t.deliver_pending_first_turn(&session_id, &[]);
                 }
                 let next = pending
                     .take()
@@ -231,10 +236,9 @@ impl SessionManager {
                             events.as_ref(),
                             Some(&stop),
                         );
-                        #[cfg(windows)]
                         if first_turn_pending {
                             first_turn_pending =
-                                manager_t.deliver_windows_batch_first_turn(&session_id, &bytes);
+                                manager_t.deliver_pending_first_turn(&session_id, &bytes);
                         }
                     }
                     Ok(RuntimeOutput::AgentEvent {
@@ -525,7 +529,7 @@ impl SessionManager {
                 && !turn_started
             {
                 let output = String::from_utf8_lossy(&startup_tail);
-                let adapter = crate::runtimes::for_key(&role.runtime);
+                let adapter = manager_t.runtime_adapter(&role.runtime);
                 if let Some(error) = adapter.classify_startup_error(&output) {
                     if adapter.catalog().is_some_and(|catalog| {
                         crate::runtime_status::withholds_below_minimum(&catalog)
@@ -568,34 +572,100 @@ impl SessionManager {
         })
     }
 
-    #[cfg(windows)]
-    fn deliver_windows_batch_first_turn(self: &Arc<Self>, session_id: &str, bytes: &[u8]) -> bool {
+    fn deliver_pending_first_turn(self: &Arc<Self>, session_id: &str, bytes: &[u8]) -> bool {
+        struct FirstTurnFlightGuard {
+            manager: Arc<SessionManager>,
+            session_id: String,
+            stop: Arc<AtomicBool>,
+        }
+
+        impl Drop for FirstTurnFlightGuard {
+            fn drop(&mut self) {
+                let cleared = self
+                    .manager
+                    .session_state(&self.session_id)
+                    .is_some_and(|session| {
+                        let mut state = session.lock().unwrap();
+                        let Some(handle) = state
+                            .handle
+                            .as_mut()
+                            .filter(|h| Arc::ptr_eq(&h.stop, &self.stop))
+                        else {
+                            return false;
+                        };
+                        handle.pending_first_turn.take().is_some()
+                    });
+                if cleared {
+                    self.manager.notify_delivery_event(
+                        &self.session_id,
+                        router::SessionDeliveryEvent::StartupReady,
+                    );
+                }
+            }
+        }
+
         let Some(state) = self.session_state(session_id) else {
             return false;
         };
-        let (pending, bracketed, timed_out, stop) = {
+        let gate = state.lock().unwrap().delivery_gate.clone();
+        let mut cancelled = false;
+        let launch = {
+            let delivery = gate.state.lock().unwrap();
             let mut state = state.lock().unwrap();
             if state.killed {
                 return false;
             }
+            let needs_you = state.model.status().observation.needs_you();
             let Some(handle) = state.handle.as_mut() else {
                 return false;
             };
             let Some(pending) = handle.pending_first_turn.as_mut() else {
                 return false;
             };
-            let seen = pending.readiness.observe(bytes);
-            let ready = seen.into_iter().any(|seen| seen);
-            let timed_out = Instant::now() >= pending.deadline;
-            if !ready && !timed_out {
-                return true;
+            if pending.in_flight {
+                return false;
             }
-            (
-                handle.pending_first_turn.take().unwrap(),
-                seen[0],
-                !ready && timed_out,
-                Arc::clone(&handle.stop),
-            )
+            if pending.generic_paste
+                && ((delivery.generation, delivery.next_ticket) != pending.start_revision
+                    || needs_you)
+            {
+                handle.pending_first_turn = None;
+                cancelled = true;
+                None
+            } else {
+                let seen = pending.readiness.observe(bytes);
+                let ready = seen.into_iter().any(|seen| seen);
+                let timed_out = Instant::now() >= pending.deadline;
+                if !ready && !timed_out {
+                    return true;
+                }
+                pending.in_flight = true;
+                Some((
+                    std::mem::take(&mut pending.body),
+                    pending.uses_authoritative_turn_start,
+                    pending.generic_paste,
+                    pending.start_revision,
+                    seen[0],
+                    !ready && timed_out,
+                    Arc::clone(&handle.stop),
+                ))
+            }
+        };
+        if cancelled {
+            self.notify_delivery_event(session_id, router::SessionDeliveryEvent::StartupReady);
+            return false;
+        }
+        let Some((
+            raw_body,
+            uses_authoritative_turn_start,
+            generic_paste,
+            start_revision,
+            bracketed,
+            timed_out,
+            stop,
+        )) = launch
+        else {
+            return false;
         };
         if timed_out {
             log::warn!(
@@ -603,31 +673,47 @@ impl SessionManager {
             );
         }
         let payload = if bracketed {
-            format!("\x1b[200~{}\x1b[201~", pending.body)
+            format!("\x1b[200~{raw_body}\x1b[201~")
         } else {
-            pending.body
+            raw_body.clone()
         };
         let (mgr, id) = (Arc::clone(self), session_id.to_owned());
+        let flight_guard = FirstTurnFlightGuard {
+            manager: Arc::clone(self),
+            session_id: session_id.to_owned(),
+            stop: Arc::clone(&stop),
+        };
         // The Enter delay and retry loop must not stall terminal output or hold the session lock.
         #[cfg(test)]
-        let worker_guard = self.track_windows_first_turn_worker();
+        let worker_guard = self.track_pending_first_turn_worker();
         thread::spawn(move || {
+            let _flight = flight_guard;
             #[cfg(test)]
             let _guard = worker_guard;
-            if let Err(err) =
-                mgr.deliver_windows_batch_first_turn_loop(&id, payload.as_bytes(), &stop)
-            {
+            if let Err(err) = mgr.deliver_pending_first_turn_loop(
+                &id,
+                payload.as_bytes(),
+                &raw_body,
+                uses_authoritative_turn_start,
+                generic_paste,
+                start_revision,
+                &stop,
+            ) {
                 log::warn!("first-turn delivery failed for {id}: {err}");
             }
         });
         false
     }
 
-    #[cfg(windows)]
-    fn deliver_windows_batch_first_turn_loop(
+    #[allow(clippy::too_many_arguments)]
+    fn deliver_pending_first_turn_loop(
         &self,
         session_id: &str,
         payload: &[u8],
+        raw_body: &str,
+        uses_authoritative_turn_start: bool,
+        generic_paste: bool,
+        start_revision: (u64, u64),
         stop: &Arc<AtomicBool>,
     ) -> Result<()> {
         let Some(session) = self.session_state(session_id) else {
@@ -643,20 +729,38 @@ impl SessionManager {
         };
         // Queue the initial paste under the same gate/state snapshot as `start_ticket` so
         // concurrent human input cannot interleave ahead of it, then wait outside both locks.
-        let (input, paste, start) = {
+        let (input, paste, start, mut probe) = {
             let d = gate.state.lock().unwrap();
             let s = session.lock().unwrap();
             let Some(h) = live(&s).then(|| s.handle.as_ref()).flatten() else {
                 return Ok(());
             };
+            if generic_paste
+                && ((d.generation, d.next_ticket) != start_revision
+                    || s.model.status().observation.needs_you())
+            {
+                return Ok(());
+            }
+            let before_rows = s
+                .terminal
+                .as_ref()
+                .map(|terminal| terminal.input_rows())
+                .unwrap_or_default();
+            let probe = (!before_rows.is_empty())
+                .then(|| runner_terminal::delivery_probe::InputProbe::new(before_rows, raw_body));
             let input = self.input_writer(h);
             let paste = input.push(payload)?;
-            (input, paste, (d.generation, d.next_ticket, s.turn_started))
+            (
+                input,
+                paste,
+                (d.generation, d.next_ticket, s.turn_started),
+                probe,
+            )
         };
         self.report_overdue(session_id, paste.wait()?);
 
         #[cfg(test)]
-        let (delay, retry, timeout) = *self.windows_first_turn_timing.lock().unwrap();
+        let (delay, retry, timeout) = *self.pending_first_turn_timing.lock().unwrap();
         #[cfg(not(test))]
         let (delay, retry, timeout) = (
             Duration::from_millis(300),
@@ -665,6 +769,7 @@ impl SessionManager {
         );
         let started = Instant::now();
         let (deadline, mut next_tick, mut armed_once) = (started + timeout, started + delay, false);
+        let mut enter_baseline_busy_seq: Option<u64> = None;
         loop {
             let mut d = gate.state.lock().unwrap();
             while !stop.load(Ordering::Relaxed)
@@ -680,10 +785,27 @@ impl SessionManager {
                 if (d.generation, d.next_ticket, s.turn_started) != start || !live(&s) {
                     return Ok(());
                 }
+                if generic_paste && s.model.status().observation.needs_you() {
+                    return Ok(());
+                }
+                let baseline_confirmed = armed_once
+                    && !uses_authoritative_turn_start
+                    && s.model.status().observation.program_status.is_none()
+                    && (enter_baseline_busy_seq
+                        .is_some_and(|seq| s.model.baseline_busy_seq() != seq)
+                        || probe.as_ref().is_some_and(|probe| {
+                            s.terminal.as_ref().is_some_and(|terminal| {
+                                probe.state(&terminal.input_rows())
+                                    == runner_terminal::delivery_probe::ProbeState::Cleared
+                            })
+                        }));
+                if baseline_confirmed {
+                    return Ok(());
+                }
                 if Instant::now() >= deadline {
                     drop((s, d));
                     #[cfg(test)]
-                    self.windows_first_turn_timeout_warnings
+                    self.pending_first_turn_timeout_warnings
                         .lock()
                         .unwrap()
                         .push(session_id.to_owned());
@@ -698,6 +820,12 @@ impl SessionManager {
                         );
                     }
                     return Ok(());
+                }
+                if !armed_once && !s.model.status().observation.needs_you() {
+                    if let (Some(probe), Some(terminal)) = (probe.as_mut(), s.terminal.as_ref()) {
+                        probe.locate(&terminal.input_rows());
+                    }
+                    enter_baseline_busy_seq = Some(s.model.baseline_busy_seq());
                 }
                 let write = (!s.model.status().observation.needs_you())
                     .then(|| input.push(b"\r"))

@@ -15,11 +15,12 @@ pub enum Runtime {
     Grok,
     #[serde(rename = "opencode")]
     OpenCode,
+    Omp,
     Shell,
 }
 
 impl Runtime {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Codex,
         Self::ClaudeCode,
         Self::Antigravity,
@@ -29,11 +30,12 @@ impl Runtime {
         Self::Cursor,
         Self::Grok,
         Self::OpenCode,
+        Self::Omp,
         Self::Shell,
     ];
 
     /// Priority order used in onboarding and starter-crew ranking.
-    pub const SETUP_ORDER: [Self; 9] = [
+    pub const SETUP_ORDER: [Self; 10] = [
         Self::ClaudeCode,
         Self::Codex,
         Self::Antigravity,
@@ -43,6 +45,7 @@ impl Runtime {
         Self::OpenCode,
         Self::Grok,
         Self::Trae,
+        Self::Omp,
     ];
 
     pub fn setup_rank(self) -> usize {
@@ -63,11 +66,15 @@ impl Runtime {
             Self::Cursor => "cursor",
             Self::Grok => "grok",
             Self::OpenCode => "opencode",
+            Self::Omp => "omp",
             Self::Shell => "shell",
         }
     }
 
     pub fn display_name(self) -> &'static str {
+        if let Some(spec) = crate::protocol::runtime_declarative::declarative_spec(self) {
+            return spec.display_name;
+        }
         match self {
             Self::Codex => "Codex",
             Self::ClaudeCode => "Claude Code",
@@ -79,9 +86,14 @@ impl Runtime {
             Self::Grok => "Grok",
             Self::OpenCode => "OpenCode v2",
             Self::Shell => "Shell",
+            #[allow(unreachable_patterns)]
+            _ => self.key(),
         }
     }
     pub fn command(self) -> Option<&'static str> {
+        if let Some(spec) = crate::protocol::runtime_declarative::declarative_spec(self) {
+            return Some(spec.command);
+        }
         match self {
             Self::Codex => Some("codex"),
             Self::ClaudeCode => Some("claude"),
@@ -92,10 +104,13 @@ impl Runtime {
             Self::Cursor => Some("cursor-agent"),
             Self::Grok => Some("grok"),
             Self::OpenCode => Some("opencode"),
-            Self::Shell => None,
+            _ => None,
         }
     }
     pub fn managed_skill_root(self) -> Option<&'static str> {
+        if let Some(spec) = crate::protocol::runtime_declarative::declarative_spec(self) {
+            return spec.managed_skill_root;
+        }
         match self {
             Self::ClaudeCode => Some(".claude/skills"),
             Self::Codex | Self::Pi | Self::Copilot | Self::Cursor | Self::Grok | Self::OpenCode => {
@@ -103,7 +118,7 @@ impl Runtime {
             }
             Self::Trae => Some(".trae/skills"),
             Self::Antigravity => Some(".gemini/antigravity-cli/skills"),
-            Self::Shell => None,
+            _ => None,
         }
     }
     pub fn is_shell(self) -> bool {
@@ -136,6 +151,7 @@ mod tests {
             (Runtime::Cursor, "cursor"),
             (Runtime::Grok, "grok"),
             (Runtime::OpenCode, "opencode"),
+            (Runtime::Omp, "omp"),
             (Runtime::Shell, "shell"),
         ] {
             let json = format!("\"{key}\"");

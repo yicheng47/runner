@@ -5,6 +5,7 @@ use runner_core::protocol::runtime::RuntimeLaunchOption;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum StatusSource {
     Osc7501,
+    Osc7501Auto,
     HooksPlugin,
     TerminalActivity,
 }
@@ -13,13 +14,14 @@ impl StatusSource {
     pub(super) const fn label_key(self) -> &'static str {
         match self {
             Self::Osc7501 => "ui.hooks_status_osc7501",
+            Self::Osc7501Auto => "ui.hooks_status_osc7501_auto",
             Self::HooksPlugin => "ui.hooks_status_plugin",
             Self::TerminalActivity => "ui.hooks_status_terminal_activity",
         }
     }
 
     pub(super) const fn accent(self) -> bool {
-        matches!(self, Self::Osc7501)
+        matches!(self, Self::Osc7501 | Self::Osc7501Auto)
     }
 }
 
@@ -221,7 +223,29 @@ pub(super) fn hooks_spec(runtime: Runtime) -> Option<HooksSpec> {
     hooks_spec_for_platform(runtime, cfg!(windows))
 }
 
+pub(super) fn hooks_spec_for_declarative(
+    spec: &runner_core::protocol::runtime_declarative::DeclarativeRuntimeSpec,
+) -> HooksSpec {
+    HooksSpec {
+        count: 0,
+        status_source: if spec.osc_7501.root_app.is_some() {
+            StatusSource::Osc7501
+        } else {
+            StatusSource::Osc7501Auto
+        },
+        content: HooksContent::Zero(ZeroHooksSpec {
+            icon: "circle-check.svg",
+            accent_icon: true,
+            title_key: "ui.hooks_none_title",
+            body_key: "ui.hooks_declarative_none_body",
+        }),
+    }
+}
+
 pub(super) fn hooks_spec_for_platform(runtime: Runtime, windows: bool) -> Option<HooksSpec> {
+    if let Some(spec) = runner_core::protocol::runtime_metadata::declarative_spec(runtime) {
+        return Some(hooks_spec_for_declarative(spec));
+    }
     match runtime {
         Runtime::Codex => Some(HooksSpec {
             count: 2,
@@ -329,7 +353,7 @@ pub(super) fn hooks_spec_for_platform(runtime: Runtime, windows: bool) -> Option
                 body_key: "ui.hooks_cursor_none_body",
             }),
         }),
-        Runtime::Shell => None,
+        _ => None,
     }
 }
 

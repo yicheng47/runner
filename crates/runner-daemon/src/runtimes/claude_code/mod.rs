@@ -250,7 +250,7 @@ impl RuntimeAdapter for ClaudeCode {
     fn status_semantics(&self) -> StatusSemantics {
         StatusSemantics {
             program_status_authority: true,
-            program_status_root_app: Some("claude-code"),
+            program_status_root_filter: ProgramStatusRootFilter::Fixed("claude-code"),
             program_status_transcript_outcomes: true,
             program_status_cancel_interrupt: true,
             ..Default::default()
@@ -379,6 +379,8 @@ impl RuntimeAdapter for ClaudeCode {
     fn prompt_channels(&self) -> PromptChannels {
         PromptChannels {
             system_prompt: true,
+            system_prompt_flag: Some("--append-system-prompt-file"),
+            system_prompt_inline: false,
             resend_persona_on_fresh: false,
         }
     }

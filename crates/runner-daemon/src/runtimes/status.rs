@@ -24,13 +24,35 @@ pub enum PermissionPromptPolicy {
     CorrelatedOnly,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProgramStatusRootFilter {
+    /// Existing unscoped behavior (used by passive shell tabs and Antigravity).
+    #[default]
+    Any,
+    /// Pin root status to one known `app` value (Codex, Claude Code, pi, Grok,
+    /// OpenCode, TRAE, or a declarative spec with explicit `osc_app`).
+    Fixed(&'static str),
+    /// Latch the first root (`id.is_empty()`) non-Clear report's `app` on this
+    /// spawn generation, then filter identically to `Fixed(&latched)`.
+    LatchFirst,
+}
+
+impl ProgramStatusRootFilter {
+    pub const fn fixed_app(self) -> Option<&'static str> {
+        match self {
+            Self::Fixed(app) => Some(app),
+            Self::Any | Self::LatchFirst => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct StatusSemantics {
     pub interaction_prefix: Option<&'static str>,
     pub startup_ready_batch: bool,
     pub native_attention: bool,
     pub program_status_authority: bool,
-    pub program_status_root_app: Option<&'static str>,
+    pub program_status_root_filter: ProgramStatusRootFilter,
     pub program_status_transcript_outcomes: bool,
     pub program_status_cancel_interrupt: bool,
     pub program_status_idle_completes: bool,

@@ -210,6 +210,7 @@ mod tests {
                 ("grok", "grok.svg", theme::text()),
                 ("opencode", "opencode-icon.png", theme::text()),
                 ("antigravity", "antigravity-icon.png", theme::text()),
+                ("omp", "omp.svg", theme::text()),
             ] {
                 let icon = ChatIcon::for_runtime(runtime);
                 assert_eq!(icon.asset_path(), path);

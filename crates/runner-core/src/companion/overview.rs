@@ -235,6 +235,9 @@ pub struct Session {
     /// Host-derived git worktree state and auto-detected base (#1213); older hosts send none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkout: Option<Checkout>,
+    /// Whether resuming this session can continue a saved conversation (#1527); older hosts send none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumable: Option<bool>,
 }
 
 wire_enum!(CheckoutKind, Main, {

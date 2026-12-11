@@ -57,6 +57,7 @@ fn exact_native_history_lookup_never_selects_newest_or_child() {
     let context = ProbeContext {
         cwd: Some("/same"),
         role_env: &env,
+        app_data_dir: None,
     };
     assert_eq!(
         OpenCode.conversation_exists("ses_first", &context),
@@ -132,7 +133,9 @@ fn model_variant_is_configured_only_for_fresh_explicit_selection() {
         codex_speed: None,
         codex_tui_workspace: false,
         system_prompt: None,
+        system_prompt_body: None,
         first_turn: Some("first turn"),
+        windows_batch_shim: false,
     };
     let document =
         config::parse(&OpenCode.launch_context_env(&ctx)["OPENCODE_CONFIG_CONTENT"]).unwrap();
@@ -360,7 +363,7 @@ fn inherited_inline_config_and_data_home_are_not_discarded() {
         let env=config::effective_env(&Default::default());
         assert_eq!(config::parse(&env["OPENCODE_CONFIG_CONTENT"]).unwrap()["permissions"][0]["effect"],"deny");
         let cli: Value=serde_json::from_str(&status::launch_config(root.path(),&Default::default()).unwrap()).unwrap();assert_eq!(cli["plugins"][0],"foreign");assert_eq!(cli["tabs"]["mode"],"off");
-        assert_eq!(OpenCode.conversation_exists("ses_owned",&ProbeContext { cwd:None,role_env:&Default::default() }),Some(true));
+        assert_eq!(OpenCode.conversation_exists("ses_owned",&ProbeContext { cwd:None,role_env:&Default::default(),app_data_dir:None }),Some(true));
         let override_env=BTreeMap::from([("OPENCODE_CONFIG_CONTENT".into(),"{\"model\":\"p/role\"}".into())]);
         assert_eq!(config::parse(&config::effective_env(&override_env)["OPENCODE_CONFIG_CONTENT"]).unwrap()["model"],"p/role");
     });
@@ -692,7 +695,9 @@ fn opencode_instructions_merge_preserves_config_deduplicates_and_handles_windows
         codex_speed: None,
         codex_tui_workspace: false,
         system_prompt: Some(prompt_a),
+        system_prompt_body: None,
         first_turn: None,
+        windows_batch_shim: false,
     };
 
     // Windows ASCII case-folding finds `OpenCode_Config_Content`, preserves keys, deduplicates path.

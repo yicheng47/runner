@@ -342,6 +342,7 @@ pub(crate) struct SessionModel {
     activity: Option<SessionActivityState>,
     status: AgentStatus,
     baseline_activity: Option<SessionActivityState>,
+    baseline_busy_seq: u64,
     activity_revision: u64,
     suppress_local_input_busy: bool,
     hook_status_armed: bool,
@@ -359,7 +360,8 @@ pub(crate) struct SessionModel {
     next_codex_attention: u64,
     native_attention: bool,
     program_status_authority: bool,
-    program_status_root_app: Option<&'static str>,
+    program_status_root_filter: crate::runtimes::ProgramStatusRootFilter,
+    program_status_latched_app: Option<String>,
     program_status_transcript_outcomes: bool,
     program_status_cancel_interrupt: bool,
     program_status_idle_completes: bool,
@@ -393,8 +395,19 @@ impl SessionModel {
     pub fn set_program_status_authority(&mut self, enabled: bool) {
         self.program_status_authority = enabled;
     }
-    pub fn set_program_status_root_app(&mut self, app: Option<&'static str>) {
-        self.program_status_root_app = app;
+    pub fn set_program_status_root_filter(
+        &mut self,
+        filter: crate::runtimes::ProgramStatusRootFilter,
+    ) {
+        self.program_status_root_filter = filter;
+        self.program_status_latched_app = None;
+    }
+    #[cfg(test)]
+    pub fn program_status_latched_app(&self) -> Option<&str> {
+        self.program_status_latched_app.as_deref()
+    }
+    pub fn baseline_busy_seq(&self) -> u64 {
+        self.baseline_busy_seq
     }
     pub fn set_program_status_transcript_outcomes(&mut self, enabled: bool) {
         self.program_status_transcript_outcomes = enabled;
@@ -658,9 +671,11 @@ impl SessionModel {
                 self.program_last_turn_idle_at = None;
                 self.program_status_children = 0;
                 self.program_status_seq = (0, 0);
+                self.program_status_latched_app = None;
                 self.program_status_wait = None;
                 self.program_wait_overlay = None;
                 self.baseline_activity = None;
+                self.baseline_busy_seq = 0;
                 self.hook_status_armed = false;
                 self.provisional_idle = false;
                 self.submit_busy = None;
@@ -686,11 +701,13 @@ impl SessionModel {
                 self.program_turn_started_at = None;
                 self.program_last_turn_idle_at = None;
                 self.program_status_children = 0;
+                self.program_status_latched_app = None;
                 self.program_status_wait = None;
                 self.program_wait_overlay = None;
                 self.status.observation.program_status = None;
                 self.status.observation.interactions.clear();
                 self.activity = None;
+                self.baseline_busy_seq = 0;
                 self.activity_revision = self.activity_revision.wrapping_add(1);
                 self.suppress_local_input_busy = false;
                 self.hook_status_armed = false;
@@ -1384,6 +1401,7 @@ impl SessionModel {
                 self.program_turn_started_at = None;
                 self.program_last_turn_idle_at = None;
                 self.program_status_children = 0;
+                self.program_status_latched_app = None;
                 self.program_status_wait = None;
                 self.program_wait_overlay = None;
                 self.status.observation.program_status = None;
@@ -1497,7 +1515,14 @@ impl SessionModel {
                 .map(|entry| entry.active)
                 .sum()
         };
-        let report = if let Some(app) = self.program_status_root_app {
+        let scoped_app: Option<String> = match self.program_status_root_filter {
+            crate::runtimes::ProgramStatusRootFilter::Any => None,
+            crate::runtimes::ProgramStatusRootFilter::Fixed(app) => Some(app.to_owned()),
+            crate::runtimes::ProgramStatusRootFilter::LatchFirst => {
+                self.program_status_latched_app.clone()
+            }
+        };
+        let report = if let Some(app) = scoped_app.as_deref() {
             match update.trigger {
                 Some(trigger) => {
                     if !trigger.id.is_empty() {
@@ -1562,6 +1587,40 @@ impl SessionModel {
                         }
                         return effects;
                     }
+                    _ => {
+                        self.program_status_children = 0;
+                        None
+                    }
+                },
+            }
+        } else if self.program_status_root_filter
+            == crate::runtimes::ProgramStatusRootFilter::LatchFirst
+        {
+            match update.trigger {
+                Some(trigger) => {
+                    if !trigger.id.is_empty() {
+                        return effects;
+                    }
+                    if trigger.state == State::Clear {
+                        self.program_status_children = 0;
+                        self.program_active_children.clear();
+                        None
+                    } else if let Some(app) = trigger
+                        .app
+                        .as_deref()
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_owned)
+                    {
+                        self.program_status_children = active_children(app.as_str());
+                        self.program_status_latched_app = Some(app);
+                        Some(trigger)
+                    } else {
+                        self.program_status_children = 0;
+                        Some(trigger)
+                    }
+                }
+                None => match update.root {
+                    Some(root) if root.app.is_none() => return effects,
                     _ => {
                         self.program_status_children = 0;
                         None
@@ -2021,6 +2080,9 @@ impl SessionModel {
     ) -> bool {
         if source == StatusSource::Forwarder {
             self.baseline_activity = Some(state);
+            if state == SessionActivityState::Busy {
+                self.baseline_busy_seq = self.baseline_busy_seq.wrapping_add(1);
+            }
         }
         // Native attention outlives byte activity and local cancellation; only
         // a subsequent Codex status report or process lifecycle can release it.

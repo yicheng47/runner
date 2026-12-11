@@ -1422,10 +1422,20 @@ pub async fn mission_unarchive(
 /// removal happens after commit and only logs on failure — the DB is
 /// the source of truth, and a leaked dir is better than a
 /// deleted-but-still-listed mission.
+#[cfg(test)]
 pub(crate) fn delete_archived(
     conn: &mut Connection,
     app_data_dir: &Path,
     id: &str,
+) -> Result<Mission> {
+    delete_archived_with_adapter(conn, app_data_dir, id, crate::runtimes::for_key)
+}
+
+fn delete_archived_with_adapter<'a>(
+    conn: &mut Connection,
+    app_data_dir: &Path,
+    id: &str,
+    adapter_for: impl Fn(&str) -> &'a dyn crate::runtimes::RuntimeAdapter,
 ) -> Result<Mission> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mission = repo::mission::get(&tx, id)?
@@ -1435,8 +1445,11 @@ pub(crate) fn delete_archived(
             "mission {id} is not archived; archive it before deleting"
         )));
     }
+    let session_ids = repo::session::ids_for_missions(&tx, &[id.to_owned()])?;
+    let captures = super::session::collect_delete_captures(&tx, &session_ids)?;
     delete_rows(&tx, &[id.to_owned()])?;
     tx.commit()?;
+    super::session::remove_deleted_captures_with(app_data_dir, &captures, adapter_for);
     let mission_dir = event_log::mission_dir(app_data_dir, mission.crew_id.as_deref(), id);
     let scratch_dir = app_data_dir.join("missions").join(id);
     for dir in [mission_dir, scratch_dir] {
@@ -1477,7 +1490,9 @@ fn abort_start(conn: &mut Connection, mission_id: &str) -> Result<()> {
 pub fn mission_delete(state: &AppCore, id: &str) -> Result<()> {
     close_mission_drawer_shells(state, id)?;
     let mut conn = state.db.get()?;
-    delete_archived(&mut conn, &state.app_data_dir, id)?;
+    delete_archived_with_adapter(&mut conn, &state.app_data_dir, id, |runtime| {
+        state.sessions.runtime_adapter(runtime)
+    })?;
     Ok(())
 }
 

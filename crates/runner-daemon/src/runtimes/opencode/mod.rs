@@ -16,7 +16,7 @@ impl RuntimeAdapter for OpenCode {
     fn status_semantics(&self) -> StatusSemantics {
         StatusSemantics {
             program_status_authority: true,
-            program_status_root_app: Some("opencode"),
+            program_status_root_filter: ProgramStatusRootFilter::Fixed("opencode"),
             program_status_transcript_outcomes: true,
             program_status_cancel_interrupt: true,
             program_status_idle_completes: true,
@@ -148,6 +148,7 @@ impl RuntimeAdapter for OpenCode {
         PromptChannels {
             system_prompt: true,
             resend_persona_on_fresh: true,
+            ..Default::default()
         }
     }
     fn resume_plan(&self, prior_key: Option<&str>) -> ResumePlan {

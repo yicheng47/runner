@@ -41,7 +41,6 @@ impl SessionManager {
             &session_id,
             SessionHandle {
                 startup: None,
-                #[cfg(windows)]
                 pending_first_turn: None,
                 id: session_id.clone(),
                 mission_id: None,

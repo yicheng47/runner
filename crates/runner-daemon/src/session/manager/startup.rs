@@ -10,7 +10,6 @@ pub(super) const FIRST_TURN_START_DEADLINE: Duration = Duration::from_secs(60);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StartupTimeoutReason {
     FirstTurnDeadline,
-    #[cfg(any(windows, test))]
     WindowsPaste(Duration),
 }
 
@@ -18,7 +17,6 @@ impl StartupTimeoutReason {
     fn as_str(self) -> &'static str {
         match self {
             Self::FirstTurnDeadline => "first_turn_deadline",
-            #[cfg(any(windows, test))]
             Self::WindowsPaste(_) => "windows_paste_timeout",
         }
     }
@@ -26,7 +24,6 @@ impl StartupTimeoutReason {
     fn warning_secs(self) -> u64 {
         match self {
             Self::FirstTurnDeadline => FIRST_TURN_START_DEADLINE.as_secs(),
-            #[cfg(any(windows, test))]
             Self::WindowsPaste(timeout) => timeout.as_secs().max(1),
         }
     }
@@ -65,8 +62,22 @@ pub(super) struct StartupDelivery {
 }
 
 impl StartupDelivery {
+    #[cfg(test)]
     pub(super) fn new(runtime: &str, pending_turn: bool, now: Instant) -> Self {
-        let adapter = crate::runtimes::for_key(runtime);
+        Self::new_with_adapter(
+            runtime,
+            crate::runtimes::for_key(runtime),
+            pending_turn,
+            now,
+        )
+    }
+
+    pub(super) fn new_with_adapter(
+        runtime: &str,
+        adapter: &dyn crate::runtimes::RuntimeAdapter,
+        pending_turn: bool,
+        now: Instant,
+    ) -> Self {
         let hooks = adapter.startup_delivery_uses_hooks(pending_turn);
         let waits_for_program_status =
             adapter.startup_delivery_waits_for_program_status(pending_turn);
@@ -95,11 +106,26 @@ impl StartupDelivery {
     /// A direct agent chat's gate after a spawn: a report waits until the agent is
     /// ready, as a slot's notice does, so it never lands before the agent reads its
     /// input or in a quiet startup screen such as a folder-trust prompt.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn for_reports(runtime: &str, pending_turn: bool, now: Instant) -> Self {
+        Self::for_reports_with_adapter(
+            runtime,
+            crate::runtimes::for_key(runtime),
+            pending_turn,
+            now,
+        )
+    }
+
+    pub(super) fn for_reports_with_adapter(
+        runtime: &str,
+        adapter: &dyn crate::runtimes::RuntimeAdapter,
+        pending_turn: bool,
+        now: Instant,
+    ) -> Self {
         Self {
             reports_only: true,
             trust_cleared: false,
-            ..Self::new(runtime, pending_turn, now)
+            ..Self::new_with_adapter(runtime, adapter, pending_turn, now)
         }
     }
 
@@ -110,8 +136,22 @@ impl StartupDelivery {
     /// first turn is pending); from the agent's first hook, the hooks decide, first
     /// turn included.
     pub(super) fn for_trusted_reports(runtime: &str, pending_turn: bool, now: Instant) -> Self {
-        let gate = Self::for_reports(runtime, pending_turn, now);
-        let reopen_signal = crate::runtimes::for_key(runtime).startup_hook_on_reopen();
+        Self::for_trusted_reports_with_adapter(
+            runtime,
+            crate::runtimes::for_key(runtime),
+            pending_turn,
+            now,
+        )
+    }
+
+    pub(super) fn for_trusted_reports_with_adapter(
+        runtime: &str,
+        adapter: &dyn crate::runtimes::RuntimeAdapter,
+        pending_turn: bool,
+        now: Instant,
+    ) -> Self {
+        let gate = Self::for_reports_with_adapter(runtime, adapter, pending_turn, now);
+        let reopen_signal = adapter.startup_hook_on_reopen();
         Self {
             trust_cleared: true,
             hooks: gate.hooks && (pending_turn || reopen_signal),
@@ -364,7 +404,6 @@ impl SessionManager {
         }
     }
 
-    #[cfg(any(windows, test))]
     pub(super) fn release_stalled_first_turn(
         &self,
         session_id: &str,

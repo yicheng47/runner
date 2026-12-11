@@ -1,12 +1,23 @@
 use super::*;
 
 impl SessionManager {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn capture_prompt_marker(
         runtime_key: &str,
         session_id: &str,
         first_turn: Option<String>,
     ) -> (Option<String>, Option<String>) {
         crate::runtimes::for_key(runtime_key).capture_prompt(session_id, first_turn)
+    }
+
+    pub(super) fn capture_prompt_marker_for(
+        &self,
+        runtime_key: &str,
+        session_id: &str,
+        first_turn: Option<String>,
+    ) -> (Option<String>, Option<String>) {
+        self.runtime_adapter(runtime_key)
+            .capture_prompt(session_id, first_turn)
     }
 
     pub(super) fn prepare_runtime_capture_baseline(
@@ -18,8 +29,8 @@ impl SessionManager {
         fresh: bool,
         pool: &DbPool,
     ) -> crate::runtimes::PreparedRuntimeCapture {
-        crate::runtimes::for_key(&role.runtime).prepare_capture_baseline(
-            crate::runtimes::PrepareCaptureContext {
+        self.runtime_adapter(&role.runtime)
+            .prepare_capture_baseline(crate::runtimes::PrepareCaptureContext {
                 #[cfg(test)]
                 manager: self,
                 session_id,
@@ -29,8 +40,7 @@ impl SessionManager {
                 initial_key,
                 fresh,
                 pool,
-            },
-        )
+            })
     }
 
     pub(super) fn bind_prepared_runtime_capture(
@@ -42,7 +52,7 @@ impl SessionManager {
         row_started_at: &str,
         initial_key: Option<String>,
     ) {
-        crate::runtimes::for_key(&role.runtime).bind_prepared_capture(
+        self.runtime_adapter(&role.runtime).bind_prepared_capture(
             prepared,
             self,
             session_id,
@@ -67,7 +77,7 @@ impl SessionManager {
         pool: &Arc<DbPool>,
         events: &Arc<dyn SessionEvents>,
     ) {
-        crate::runtimes::for_key(&role.runtime).start_prepared_capture(
+        self.runtime_adapter(&role.runtime).start_prepared_capture(
             prepared,
             crate::runtimes::CaptureContext {
                 manager: Arc::downgrade(self),
@@ -100,54 +110,62 @@ impl SessionManager {
         pool: &Arc<DbPool>,
         events: &Arc<dyn SessionEvents>,
     ) {
-        crate::runtimes::for_key(&role.runtime).start_capture(crate::runtimes::CaptureContext {
-            manager: Arc::downgrade(self),
-            session_id: session_id.to_owned(),
-            mission_id,
-            role_args: role.args.clone(),
-            role_env: role.env.clone(),
-            cwd,
-            initial_key,
-            app_data_dir: app_data_dir.to_path_buf(),
-            row_started_at: row_started_at.to_owned(),
-            stop,
-            pool: Arc::clone(pool),
-            events: Arc::clone(events),
-        });
+        self.runtime_adapter(&role.runtime)
+            .start_capture(crate::runtimes::CaptureContext {
+                manager: Arc::downgrade(self),
+                session_id: session_id.to_owned(),
+                mission_id,
+                role_args: role.args.clone(),
+                role_env: role.env.clone(),
+                cwd,
+                initial_key,
+                app_data_dir: app_data_dir.to_path_buf(),
+                row_started_at: row_started_at.to_owned(),
+                stop,
+                pool: Arc::clone(pool),
+                events: Arc::clone(events),
+            });
     }
 
-    #[cfg(windows)]
-    pub(super) fn queue_windows_batch_first_turn(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_pending_first_turn(
         &self,
-        session_id: &str,
         role: &Role,
         plan: &router::runtime::ResumePlan,
         first_turn: Option<&str>,
         first_turn_delivered_via_argv: bool,
+        force_paste: bool,
+        windows_batch_fallback: bool,
         deadline: Instant,
-    ) {
-        if !first_turn_delivered_via_argv
-            && Runtime::parse(role.runtime.as_str()).is_some_and(|runtime| !runtime.is_shell())
-            && !plan.resuming
-            && crate::session::launch::is_windows_batch(&role.command)
+    ) -> Option<PendingFirstTurn> {
+        let adapter = self.runtime_adapter(&role.runtime);
+        let generic_paste = force_paste
+            || adapter.delivers_first_turn_via_paste()
+            || adapter.capabilities().generic_baseline;
+        let should_paste = force_paste
+            || adapter.delivers_first_turn_via_paste()
+            || windows_batch_fallback
+            || (cfg!(windows) && crate::session::launch::is_windows_batch(&role.command));
+        if first_turn_delivered_via_argv
+            || !Runtime::parse(role.runtime.as_str()).is_some_and(|runtime| !runtime.is_shell())
+            || plan.resuming
+            || !should_paste
         {
-            if let Some(body) = first_turn.filter(|body| !body.trim().is_empty()) {
-                let body = crate::runtimes::for_key(&role.runtime).first_turn_text(body);
-                let state = self.session_state_or_insert(session_id);
-                let mut state = state.lock().unwrap();
-                if let Some(handle) = state.handle.as_mut() {
-                    handle.pending_first_turn = Some(PendingFirstTurn {
-                        body,
-                        deadline,
-                        readiness: Default::default(),
-                    });
-                } else {
-                    log::warn!(
-                        "cannot queue first turn for {session_id}: session handle is missing"
-                    );
-                }
-            }
+            return None;
         }
+        let body = first_turn.filter(|body| !body.trim().is_empty())?;
+        let body = adapter.first_turn_text(body);
+        let uses_authoritative_turn_start = adapter.status_hooks().is_some()
+            || adapter.startup_delivery_waits_for_program_status(true);
+        Some(PendingFirstTurn {
+            body,
+            deadline,
+            readiness: Default::default(),
+            uses_authoritative_turn_start,
+            generic_paste,
+            start_revision: (0, 0),
+            in_flight: false,
+        })
     }
 }
 
@@ -184,7 +202,7 @@ impl SessionManager {
         if !should_capture {
             return;
         }
-        crate::runtimes::for_key(&ctx.runtime).start_rollout_capture(
+        self.runtime_adapter(&ctx.runtime).start_rollout_capture(
             crate::runtimes::RolloutCaptureRequest {
                 manager: ctx.manager.clone(),
                 session_id: session_id.to_string(),

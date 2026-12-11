@@ -40,6 +40,7 @@ const ALLOWED_RUNTIMES: &[&str] = &[
     "opencode",
     "grok",
     "trae",
+    "omp",
 ];
 
 #[derive(Debug, Clone)]
@@ -908,7 +909,7 @@ pub(crate) fn compute_meta(conn: &Connection, now: DateTime<Utc>) -> HeartbeatMe
            LEFT JOIN roles r ON r.id = s.role_id
           WHERE COALESCE(s.agent_runtime, r.runtime) IN (
                   'claude-code', 'codex', 'antigravity', 'pi',
-                  'copilot', 'cursor', 'opencode', 'grok', 'trae'
+                  'copilot', 'cursor', 'opencode', 'grok', 'trae', 'omp'
                 )
             AND s.started_at IS NOT NULL
             AND (

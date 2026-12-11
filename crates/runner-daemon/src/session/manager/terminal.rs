@@ -716,7 +716,12 @@ pub(super) fn session_terminal_binding(
         .as_ref()
         .filter(|_| agent)
         .and_then(|row| row.live_title.as_deref())
-        .and_then(|title| crate::session::title::provider_title(title, cwd.as_deref()))
+        .and_then(|title| match runtime {
+            Some(runtime) => {
+                crate::session::title::provider_title_for_runtime(title, runtime, cwd.as_deref())
+            }
+            None => crate::session::title::provider_title(title, cwd.as_deref()),
+        })
         .unwrap_or_default();
     let initial_conversation_id = row.as_ref().and_then(|row| row.agent_session_key.clone());
     let started_at = row
@@ -830,7 +835,7 @@ impl SessionManager {
     ) -> Result<(Arc<TerminalModel>, TerminalStartedAt)> {
         let started_at = Arc::new(Mutex::new(binding.started_at.clone()));
         if let Some(runtime) = binding.runtime {
-            let semantics = crate::runtimes::adapter(runtime).status_semantics();
+            let semantics = self.runtime_adapter(runtime.key()).status_semantics();
             let state = self.session_state_or_insert(id);
             let mut state = state.lock().unwrap();
             let status_hooks_enabled = state
@@ -843,7 +848,7 @@ impl SessionManager {
             );
             state
                 .model
-                .set_program_status_root_app(semantics.program_status_root_app);
+                .set_program_status_root_filter(semantics.program_status_root_filter);
             state.model.set_program_status_transcript_outcomes(
                 semantics.program_status_transcript_outcomes,
             );

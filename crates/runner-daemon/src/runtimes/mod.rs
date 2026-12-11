@@ -5,6 +5,7 @@ pub(crate) mod codex;
 pub(crate) mod copilot;
 pub(crate) mod cursor_agent;
 pub(crate) mod custom_flags;
+pub(crate) mod generic;
 pub(crate) mod grok;
 mod helpers;
 pub(crate) mod opencode;
@@ -33,7 +34,10 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 pub use runner_core::protocol::runtime::RuntimeCatalog;
-pub use status::{CompactionPolicy, PermissionPromptPolicy, StatusSemantics, ToolEndPolicy};
+pub use status::{
+    CompactionPolicy, PermissionPromptPolicy, ProgramStatusRootFilter, StatusSemantics,
+    ToolEndPolicy,
+};
 
 pub fn catalogs() -> Vec<RuntimeCatalog> {
     Runtime::ALL
@@ -83,12 +87,22 @@ pub struct LaunchContext<'a> {
     pub codex_speed: Option<CodexSpeed>,
     pub codex_tui_workspace: bool,
     pub system_prompt: Option<&'a str>,
+    pub system_prompt_body: Option<&'a str>,
     pub first_turn: Option<&'a str>,
+    pub windows_batch_shim: bool,
+}
+
+pub struct ResumeContext<'a> {
+    pub app_data_dir: &'a Path,
+    pub session_id: &'a str,
+    pub prior_key: Option<&'a str>,
 }
 
 #[derive(Default)]
 pub struct PromptChannels {
     pub system_prompt: bool,
+    pub system_prompt_flag: Option<&'static str>,
+    pub system_prompt_inline: bool,
     pub resend_persona_on_fresh: bool,
 }
 
@@ -142,6 +156,7 @@ impl PromptChannels {
 pub struct ProbeContext<'a> {
     pub cwd: Option<&'a str>,
     pub role_env: &'a HashMap<String, String>,
+    pub app_data_dir: Option<&'a Path>,
 }
 
 #[derive(Default)]
@@ -608,8 +623,24 @@ pub trait RuntimeAdapter: Send + Sync {
     fn first_turn_text(&self, body: &str) -> String {
         body.to_owned()
     }
+    fn launch_role_args_for(&self, args: &[String], _ctx: &LaunchContext<'_>) -> Vec<String> {
+        self.launch_role_args(args)
+    }
     fn first_turn_argv(&self, body: Option<&str>) -> Vec<String>;
+    fn delivers_first_turn_via_paste(&self) -> bool {
+        false
+    }
+    fn inline_system_prompt_falls_back(
+        &self,
+        _body: Option<&str>,
+        _windows_batch_shim: bool,
+    ) -> bool {
+        false
+    }
     fn resume_plan(&self, prior_key: Option<&str>) -> ResumePlan;
+    fn resume_plan_in(&self, ctx: &ResumeContext<'_>) -> ResumePlan {
+        self.resume_plan(ctx.prior_key)
+    }
     fn model_effort_args(&self, _model: Option<&str>, _effort: Option<&str>) -> Vec<String> {
         Vec::new()
     }
@@ -670,6 +701,14 @@ pub trait RuntimeAdapter: Send + Sync {
     fn start_rollout_capture(&self, _request: RolloutCaptureRequest) {}
     fn cleanup_capture(&self, _app_data_dir: &Path, _pool: &crate::db::DbPool) {}
     fn remove_capture(&self, _app_data_dir: &Path, _session_id: &str) {}
+    fn remove_capture_for_key(
+        &self,
+        app_data_dir: &Path,
+        session_id: &str,
+        _agent_session_key: Option<&str>,
+    ) {
+        self.remove_capture(app_data_dir, session_id);
+    }
     fn probe_uses_shell_env(&self) -> bool {
         false
     }
@@ -776,7 +815,27 @@ impl RuntimeAdapter for NoAgent {
     }
 }
 
+const DECLARATIVE_COUNT: usize =
+    runner_core::protocol::runtime_declarative::DECLARATIVE_SPECS.len();
+
+static GENERIC_ADAPTERS: [Option<generic::GenericAdapter>; DECLARATIVE_COUNT] = {
+    let mut adapters = [None; DECLARATIVE_COUNT];
+    let mut index = 0;
+    while index < DECLARATIVE_COUNT {
+        adapters[index] = Some(generic::GenericAdapter(
+            &runner_core::protocol::runtime_declarative::DECLARATIVE_SPECS[index],
+        ));
+        index += 1;
+    }
+    adapters
+};
+
 pub fn adapter(runtime: Runtime) -> &'static dyn RuntimeAdapter {
+    for adapter in GENERIC_ADAPTERS.as_slice().iter().flatten() {
+        if adapter.spec().runtime == runtime {
+            return adapter;
+        }
+    }
     match runtime {
         Runtime::Codex => &codex::Codex,
         Runtime::ClaudeCode => &claude_code::ClaudeCode,
@@ -787,7 +846,7 @@ pub fn adapter(runtime: Runtime) -> &'static dyn RuntimeAdapter {
         Runtime::Cursor => &cursor_agent::CursorAgent,
         Runtime::Grok => &grok::Grok,
         Runtime::OpenCode => &opencode::OpenCode,
-        Runtime::Shell => &NoAgent,
+        _ => &NoAgent,
     }
 }
 

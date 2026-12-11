@@ -694,41 +694,53 @@ impl MissionPresentation {
         let Some(overview) = &remote.overview else {
             return Vec::new();
         };
-        mission
-            .members
-            .iter()
-            .map(|member| {
-                let session = overview.sessions.get(&member.session);
-                MissionMemberDisplay {
-                    session: MissionMemberSession {
-                        id: member.session.clone(),
-                        status: session
-                            .map(|session| match session.status.status.effective() {
-                                runner_core::companion::Status::Stopped => SessionStatus::Stopped,
-                                runner_core::companion::Status::Error => SessionStatus::Crashed,
-                                _ => SessionStatus::Running,
-                            })
-                            .unwrap_or(SessionStatus::Stopped),
-                        cwd: session.and_then(|session| session.cwd.clone()),
-                    },
-                    handle: member.handle.clone(),
-                    runtime: session
-                        .map(|session| {
-                            if session.kind == runner_core::companion::SessionKind::Shell {
-                                "shell".into()
-                            } else {
-                                session.runtime.clone().unwrap_or_default()
-                            }
-                        })
-                        .unwrap_or_default(),
-                    agent_model: session.and_then(|session| session.model.clone()),
-                    agent_effort: session.and_then(|session| session.effort.clone()),
-                    live_title: session.map(|session| session.title.clone()),
-                    agent_session_key: None,
-                }
-            })
-            .collect()
+        members_from_overview(mission, overview)
     }
+}
+
+pub(super) fn members_from_overview(
+    mission: &runner_core::companion::Mission,
+    overview: &runner_core::companion::Overview,
+) -> Vec<MissionMemberDisplay> {
+    mission
+        .members
+        .iter()
+        .map(|member| {
+            let session = overview.sessions.get(&member.session);
+            MissionMemberDisplay {
+                session: MissionMemberSession {
+                    id: member.session.clone(),
+                    status: session
+                        .map(|session| match session.status.status.effective() {
+                            runner_core::companion::Status::Stopped => SessionStatus::Stopped,
+                            runner_core::companion::Status::Error => SessionStatus::Crashed,
+                            _ => SessionStatus::Running,
+                        })
+                        .unwrap_or(SessionStatus::Stopped),
+                    cwd: session.and_then(|session| session.cwd.clone()),
+                },
+                handle: member.handle.clone(),
+                runtime: session
+                    .map(|session| {
+                        if session.kind == runner_core::companion::SessionKind::Shell {
+                            "shell".into()
+                        } else {
+                            session.runtime.clone().unwrap_or_default()
+                        }
+                    })
+                    .unwrap_or_default(),
+                agent_model: session.and_then(|session| session.model.clone()),
+                agent_effort: session.and_then(|session| session.effort.clone()),
+                live_title: session.map(|session| session.title.clone()),
+                agent_session_key: None,
+                resumability: match session.and_then(|session| session.resumable) {
+                    Some(true) => crate::surfaces::front_page::model::SlotResumability::Saved,
+                    Some(false) => crate::surfaces::front_page::model::SlotResumability::Fresh,
+                    None => crate::surfaces::front_page::model::SlotResumability::Unknown,
+                },
+            }
+        })
+        .collect()
 }
 
 impl MissionPresentation {
