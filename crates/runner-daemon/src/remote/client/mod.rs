@@ -732,6 +732,23 @@ impl Client {
                 self.wait_for_wake_release().await?;
                 let generation = self.0.http.generation();
                 let computers = service.list(&context).await;
+                if let Ok(list) = &computers {
+                    let offline_routes: Vec<_> = {
+                        let routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
+                        list.iter()
+                            .filter(|c| !c.online)
+                            .filter_map(|c| routes.get(&c.fingerprint))
+                            .filter(|r| {
+                                !r.cancel.is_cancelled()
+                                    && !r.ready.load(std::sync::atomic::Ordering::Acquire)
+                            })
+                            .cloned()
+                            .collect()
+                    };
+                    for route in offline_routes {
+                        route.mark_offline();
+                    }
+                }
                 let after_generation = self.0.http.generation();
                 let rate_limited = is_rate_limited(&computers);
                 let delay = if rate_limited { 60 } else { 5 };

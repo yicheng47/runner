@@ -3,6 +3,8 @@ mod render;
 mod sync;
 
 pub(crate) use layout::*;
+#[cfg(test)]
+pub(crate) use render::status_banner;
 
 use super::*;
 
@@ -380,6 +382,11 @@ impl RemoteClient {
                 remote.connection,
                 Connection::Unreachable | Connection::Revoked | Connection::Forgotten
             ) {
+                if matches!(remote.connection, Connection::Paused | Connection::Offline) {
+                    state(&self.app_store, cx)
+                        .read(cx)
+                        .send(Command::Retry(computer.id));
+                }
                 cx.notify();
                 return false;
             }

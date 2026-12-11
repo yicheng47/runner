@@ -5900,3 +5900,187 @@ async fn host_manual_retry_re_sleep_before_release_wait_returns_sleeping_error_i
     );
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn host_pause_sends_closing_paused_on_every_channel_before_relay_close_and_shutdown_does_not()
+{
+    use runner_core::companion::{
+        channel::{self, BrowserConnect, NoiseKeys, Records},
+        Closing, ClosingReason, HostMessage,
+    };
+    use std::collections::{HashMap, HashSet};
+
+    for is_pause in [true, false] {
+        let service = Service::new(vec![]).await;
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(store::MemoryStore::default());
+        let handle = spawn_with_store(
+            root.path().into(),
+            store.clone(),
+            crate::events::EventChannel::new(),
+        );
+        handle.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+        handle
+            .start(Some(service.origin.clone()), false)
+            .await
+            .unwrap();
+        until(&handle, |s| {
+            matches!(s.state, RemoteState::Connected { .. })
+        })
+        .await;
+        let identity = store::Identity::load(store.as_ref()).unwrap().unwrap();
+        let host_key = identity.host_key().unwrap();
+        handle
+            .set_pin(remote::Secret("012345".into()))
+            .await
+            .unwrap();
+        let device = remote::HostKey::generate().unwrap();
+        handle
+            .record_paired(device.public.to_vec(), "test".into())
+            .await
+            .unwrap();
+        let (host, peer) = tokio::io::duplex(1024 * 1024);
+        let host = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            Box::new(host) as Box<dyn transport::Connection>,
+            Role::Client,
+            None,
+        )
+        .await;
+        let mut peer =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
+        handle
+            .request(Command::TestSocket(transport::TestSocket(Box::new(host))))
+            .await
+            .unwrap();
+
+        let mut browsers: HashMap<u32, Records> = HashMap::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for id in 1..=2u32 {
+                peer.send(Message::Text(
+                    format!("{{\"type\":\"channelOpen\",\"channel\":{id}}}").into(),
+                ))
+                .await
+                .unwrap();
+                let (connect, first) = BrowserConnect::start(
+                    NoiseKeys {
+                        private: &device.private,
+                        fixed_ephemeral: None,
+                    },
+                    &host_key.public,
+                )
+                .unwrap();
+                peer.send(Message::Binary(channel::wrap(id, &first).into()))
+                    .await
+                    .unwrap();
+                let Message::Binary(accept) = peer.next().await.unwrap().unwrap() else {
+                    panic!("accept required");
+                };
+                let (channel, accept) = channel::unwrap(&accept).unwrap();
+                assert_eq!(channel, id);
+                let mut records = Records::new(connect.accept(accept).unwrap());
+                records
+                    .queue(
+                        br#"{"type":"hello","versions":[1],"client":"test","build":"test"}"#
+                            .to_vec(),
+                    )
+                    .unwrap();
+                peer.send(Message::Binary(
+                    channel::wrap(id, &records.next_frame().unwrap().unwrap()).into(),
+                ))
+                .await
+                .unwrap();
+                loop {
+                    let Message::Binary(bytes) = peer.next().await.unwrap().unwrap() else {
+                        panic!("welcome required");
+                    };
+                    let (channel, frame) = channel::unwrap(&bytes).unwrap();
+                    assert_eq!(channel, id);
+                    if let Some(bytes) = records.receive(frame).unwrap() {
+                        assert_eq!(
+                            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["type"],
+                            "welcome"
+                        );
+                        records.handled();
+                        break;
+                    }
+                }
+                browsers.insert(id, records);
+            }
+        })
+        .await
+        .unwrap();
+
+        let caller = handle.clone();
+        let action = tokio::spawn(async move {
+            if is_pause {
+                caller.pause(true).await.unwrap();
+            } else {
+                caller.shutdown().await;
+            }
+        });
+
+        let mut closing_channels = HashSet::new();
+        let mut closed_channels = HashSet::new();
+        let mut saw_relay_close = false;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(frame) = peer.next().await {
+                match frame.unwrap() {
+                    Message::Binary(bytes) => {
+                        let (id, payload) = channel::unwrap(&bytes).unwrap();
+                        if let Some(msg) = browsers.get_mut(&id).unwrap().receive(payload).unwrap()
+                        {
+                            let decoded: HostMessage = serde_json::from_slice(&msg).unwrap();
+                            browsers.get_mut(&id).unwrap().handled();
+                            if matches!(
+                                decoded,
+                                HostMessage::Closing(Closing {
+                                    reason: ClosingReason::Paused
+                                })
+                            ) {
+                                closing_channels.insert(id);
+                            }
+                        }
+                    }
+                    Message::Text(text) => {
+                        if let Ok(remote::Control::CloseChannel { channel }) =
+                            serde_json::from_str(&text)
+                        {
+                            closed_channels.insert(channel);
+                        }
+                    }
+                    Message::Close(frame) => {
+                        let code = frame.map(|f| u16::from(f.code));
+                        assert_eq!(code, Some(1001));
+                        saw_relay_close = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        action.await.unwrap();
+        assert!(saw_relay_close, "relay socket must close cleanly");
+        if is_pause {
+            assert_eq!(
+                closing_channels,
+                HashSet::from([1, 2]),
+                "pause must deliver Closing(Paused) to every authenticated channel before relay close"
+            );
+            assert_eq!(
+                closed_channels,
+                HashSet::from([1, 2]),
+                "pause must emit closeChannel for every channel before relay close"
+            );
+            assert!(matches!(handle.status().state, RemoteState::Paused));
+            handle.shutdown().await;
+        } else {
+            assert!(
+                closing_channels.is_empty(),
+                "shutdown must never send Closing(Paused)"
+            );
+        }
+    }
+}

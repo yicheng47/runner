@@ -15,6 +15,8 @@ const PING_TIMEOUT: Duration = Duration::from_secs(10);
 const LATENCY_SAMPLES: usize = 3;
 const ROUTE_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const RECONNECT_GRACE_ATTEMPTS: u32 = 3;
+const RECONNECT_GRACE_DURATION: Duration = Duration::from_secs(15);
 pub(super) const WRITER_CAPACITY: usize = 8;
 const ECHO_SAMPLES: usize = 5;
 
@@ -259,6 +261,8 @@ pub(super) struct Handle {
     pub tx: mpsc::Sender<QueuedCommand>,
     pub cancel: CancellationToken,
     pub ready: Arc<AtomicBool>,
+    directory_offline: Arc<AtomicBool>,
+    directory_offline_notify: Arc<tokio::sync::Notify>,
     pub features: Arc<std::sync::Mutex<Vec<String>>>,
     pub handoff: Arc<StdMutex<RouteHandoff>>,
     parked_tx: Arc<watch::Sender<u64>>,
@@ -406,6 +410,19 @@ impl Handle {
     pub fn next_id(&self) -> u64 {
         self.next.fetch_add(1, Ordering::Relaxed)
     }
+    pub(super) fn mark_offline(&self) {
+        self.directory_offline.store(true, Ordering::Release);
+        self.directory_offline_notify.notify_one();
+    }
+
+    fn take_directory_offline(&self) -> bool {
+        self.directory_offline.swap(false, Ordering::AcqRel)
+    }
+
+    fn clear_directory_offline(&self) {
+        self.directory_offline.store(false, Ordering::Release);
+    }
+
     pub async fn send(&self, command: Command) -> Result<()> {
         let is_local = matches!(command, Command::Follow(..) | Command::Detach(..));
         let initial_snap = *self.power_rx.borrow();
@@ -666,6 +683,8 @@ pub(super) fn spawn(
         tx,
         cancel: client.0.cancel.child_token(),
         ready: Arc::new(AtomicBool::new(false)),
+        directory_offline: Arc::new(AtomicBool::new(false)),
+        directory_offline_notify: Arc::new(tokio::sync::Notify::new()),
         features: Default::default(),
         handoff: Arc::new(StdMutex::new(RouteHandoff {
             close_handle: initial_close,
@@ -1391,8 +1410,148 @@ async fn wait_for_refresh(network: &mut watch::Receiver<u64>) {
 
 enum SessionOutcome {
     IdleExit,
+    Paused,
     Lost(RouteError),
     Power(liveness::PowerSnapshot),
+}
+
+enum BackoffOutcome {
+    Retry,
+    Exit,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wait_backoff(
+    computer_id: &str,
+    delay: Duration,
+    respect_retry_after: bool,
+    offline: &mut bool,
+    grace_deadline: Option<Instant>,
+    retry_after_until: &mut Option<(chrono::DateTime<chrono::Utc>, Duration)>,
+    attempt: &mut u32,
+    applied_sleep_gen: u64,
+    handle: &Handle,
+    context: &Context,
+    status: &mut watch::Receiver<RemoteStatus>,
+    power_rx: &mut watch::Receiver<liveness::PowerSnapshot>,
+    network: &mut watch::Receiver<u64>,
+    commands: &mut mpsc::Receiver<QueuedCommand>,
+    pending_wake_commands: &mut VecDeque<QueuedCommand>,
+    followers: &mut HashSet<u64>,
+    terminals: &mut terminal::Terminals,
+) -> BackoffOutcome {
+    let sleep = tokio::time::sleep(delay);
+    tokio::pin!(sleep);
+    loop {
+        if !*offline && handle.take_directory_offline() {
+            *offline = true;
+            handle.events.emit(
+                "remote/connection",
+                &serde_json::json!({"computer": computer_id, "state": "offline"}),
+            );
+        }
+        tokio::select! {
+            biased;
+            _ = handle.cancel.cancelled() => return BackoffOutcome::Exit,
+            changed = status.changed() => {
+                let current = status.borrow_and_update();
+                if changed.is_err()
+                    || !signed_in(&current)
+                    || current.origin != context.origin
+                    || current.host_id.as_ref() != Some(&context.host_id)
+                {
+                    return BackoffOutcome::Exit;
+                }
+            }
+            _ = wait_for_power_change(power_rx) => {
+                let cur = *power_rx.borrow_and_update();
+                if cur.sleeping || cur.last_sleep_gen > applied_sleep_gen {
+                    return BackoffOutcome::Retry;
+                }
+            }
+            _ = &mut sleep => {
+                if respect_retry_after {
+                    *retry_after_until = None;
+                }
+                return BackoffOutcome::Retry;
+            }
+            _ = handle.directory_offline_notify.notified(), if !*offline => {
+                if handle.take_directory_offline() {
+                    *offline = true;
+                    handle.events.emit(
+                        "remote/connection",
+                        &serde_json::json!({"computer": computer_id, "state": "offline"}),
+                    );
+                }
+            }
+            _ = async {
+                match grace_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            }, if !*offline && grace_deadline.is_some() => {
+                *offline = true;
+                handle.events.emit(
+                    "remote/connection",
+                    &serde_json::json!({"computer": computer_id, "state": "offline"}),
+                );
+            }
+            _ = wait_for_refresh(network), if !respect_retry_after => {
+                *attempt = 0;
+                log::info!(
+                    "remote route {}: network refresh waking reconnect backoff",
+                    sanitize_computer_id(computer_id)
+                );
+                return BackoffOutcome::Retry;
+            }
+            queued = commands.recv() => {
+                let Some(queued) = queued else {
+                    return BackoffOutcome::Exit;
+                };
+                match queued.command {
+                    Command::Follow(owner, follow) => {
+                        if follow {
+                            followers.insert(owner);
+                        } else {
+                            followers.remove(&owner);
+                            if followers.is_empty()
+                                && terminals.is_empty()
+                                && pending_wake_commands.is_empty()
+                            {
+                                return BackoffOutcome::Exit;
+                            }
+                        }
+                    }
+                    Command::Detach(target, subscriber) => {
+                        terminals.remove(&target, subscriber);
+                        if followers.is_empty()
+                            && terminals.is_empty()
+                            && pending_wake_commands.is_empty()
+                        {
+                            return BackoffOutcome::Exit;
+                        }
+                    }
+                    Command::Request(message, reply) if respect_retry_after => {
+                        terminals.viewport(&message);
+                        let _ = reply.send(Err(handle.failure().into()));
+                    }
+                    Command::Claim { reply, .. } if respect_retry_after => {
+                        let _ = reply.send(Err(handle.failure().into()));
+                    }
+                    Command::Attach(_, reply) if respect_retry_after => {
+                        let _ = reply.send(Err(handle.failure()));
+                    }
+                    other => {
+                        pending_wake_commands.push_front(QueuedCommand {
+                            command: other,
+                            admitted_sleep_gen: queued.admitted_sleep_gen,
+                        });
+                        return BackoffOutcome::Retry;
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn drain_commands_with_error(
@@ -1549,8 +1708,19 @@ async fn run(
     let mut pending_wake_commands = VecDeque::<QueuedCommand>::new();
     let mut attempt = 0u32;
     let mut reconnect_attempts = 0u32;
+    let mut ever_connected = initial.is_some();
+    let mut offline = false;
+    let mut recovery_failures = 0u32;
+    let mut disconnected_at: Option<Instant> = None;
     let mut resumed_from_sleep = false;
     let mut last_use = Instant::now();
+    let power_state = |offline: bool| {
+        if offline {
+            "offline"
+        } else {
+            "reconnecting"
+        }
+    };
     'outer: loop {
         let _ = network.borrow_and_update();
         let current = status.borrow().clone();
@@ -1634,6 +1804,10 @@ async fn run(
                     }
                     attempt = 0;
                     reconnect_attempts = 0;
+                    if !offline && ever_connected {
+                        recovery_failures = 0;
+                        disconnected_at = Some(Instant::now());
+                    }
                     resumed_from_sleep = true;
                     let _ = network.borrow_and_update();
                     exited_park = true;
@@ -1861,7 +2035,7 @@ async fn run(
                     if !followers.is_empty() || !terminals.is_empty() {
                         client.0.events.emit(
                             "remote/connection",
-                            &serde_json::json!({"computer": computer.id, "state": "reconnecting"}),
+                            &serde_json::json!({"computer": computer.id, "state": power_state(offline)}),
                         );
                     }
                     applied_sleep_gen = snap.last_sleep_gen;
@@ -1883,6 +2057,44 @@ async fn run(
                         format_connect_failure_log(&computer.id, &error.message, error.fatal)
                     );
                     *handle.failure.lock().unwrap() = Some(error.message.clone());
+                    if error.fatal {
+                        client.0.events.emit(
+                            "remote/connection",
+                            &serde_json::json!({"computer":computer.id,"state":"disconnected","error":error.message}),
+                        );
+                        drain_commands_with_error(
+                            &mut pending_wake_commands,
+                            &mut commands,
+                            &mut followers,
+                            &mut terminals,
+                            &error.message,
+                            &error.message,
+                        );
+                        break;
+                    }
+                    let directory_offline = handle.take_directory_offline();
+                    let delay = error.after.unwrap_or_else(|| reconnect_delay(attempt));
+                    recovery_failures = recovery_failures.saturating_add(1);
+                    let grace_exhausted = !ever_connected
+                        || offline
+                        || directory_offline
+                        || recovery_failures >= RECONNECT_GRACE_ATTEMPTS
+                        || disconnected_at.is_some_and(|at| {
+                            at.elapsed() >= RECONNECT_GRACE_DURATION
+                                || error.after.is_some_and(|after| {
+                                    at.elapsed().saturating_add(after) >= RECONNECT_GRACE_DURATION
+                                })
+                        });
+                    let state = if grace_exhausted {
+                        offline = true;
+                        "offline"
+                    } else {
+                        "reconnecting"
+                    };
+                    client.0.events.emit(
+                        "remote/connection",
+                        &serde_json::json!({"computer":computer.id,"state":state,"error":error.message}),
+                    );
                     drain_commands_with_error(
                         &mut pending_wake_commands,
                         &mut commands,
@@ -1891,10 +2103,6 @@ async fn run(
                         &error.message,
                         &error.message,
                     );
-                    client.0.events.emit("remote/connection", &serde_json::json!({"computer":computer.id,"state":"reconnecting","error":error.message}));
-                    if error.fatal {
-                        break;
-                    }
                     if followers.is_empty()
                         && terminals.is_empty()
                         && pending_wake_commands.is_empty()
@@ -1915,50 +2123,39 @@ async fn run(
                             .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
                         retry_after_until = Some((until, after));
                     }
-                    let delay = error.after.unwrap_or_else(|| reconnect_delay(attempt));
                     attempt = attempt.saturating_add(1);
                     reconnect_attempts = reconnect_attempts.saturating_add(1);
                     log::info!(
                         "{}",
                         format_reconnect_log(&computer.id, &error.message, attempt, delay)
                     );
-                    let sleep = tokio::time::sleep(delay);
-                    tokio::pin!(sleep);
-                    loop {
-                        tokio::select! {
-                            biased;
-                            _ = handle.cancel.cancelled() => break 'outer,
-                            changed = status.changed() => {
-                                let current = status.borrow_and_update();
-                                if changed.is_err()
-                                    || !signed_in(&current)
-                                    || current.origin != context.origin
-                                    || current.host_id.as_ref() != Some(&context.host_id)
-                                {
-                                    break 'outer;
-                                }
-                            }
-                            _ = wait_for_power_change(&mut power_rx) => {
-                                let cur = *power_rx.borrow_and_update();
-                                if cur.sleeping || cur.last_sleep_gen > applied_sleep_gen {
-                                    break;
-                                }
-                            }
-                            _ = &mut sleep => {
-                                if error.after.is_some() {
-                                    retry_after_until = None;
-                                }
-                                break;
-                            }
-                            _ = wait_for_refresh(&mut network), if error.after.is_none() => {
-                                attempt = 0;
-                                log::info!(
-                                    "remote route {}: network refresh waking reconnect backoff",
-                                    sanitize_computer_id(&computer.id)
-                                );
-                                break;
-                            }
-                        }
+                    let grace_deadline = (!offline && ever_connected)
+                        .then(|| disconnected_at.map(|at| at + RECONNECT_GRACE_DURATION))
+                        .flatten();
+                    if matches!(
+                        wait_backoff(
+                            &computer.id,
+                            delay,
+                            error.after.is_some(),
+                            &mut offline,
+                            grace_deadline,
+                            &mut retry_after_until,
+                            &mut attempt,
+                            applied_sleep_gen,
+                            &handle,
+                            &context,
+                            &mut status,
+                            &mut power_rx,
+                            &mut network,
+                            &mut commands,
+                            &mut pending_wake_commands,
+                            &mut followers,
+                            &mut terminals,
+                        )
+                        .await,
+                        BackoffOutcome::Exit
+                    ) {
+                        break 'outer;
                     }
                     continue;
                 }
@@ -2001,7 +2198,7 @@ async fn run(
             if !followers.is_empty() || !terminals.is_empty() {
                 client.0.events.emit(
                     "remote/connection",
-                    &serde_json::json!({"computer": computer.id, "state": "reconnecting"}),
+                    &serde_json::json!({"computer": computer.id, "state": power_state(offline)}),
                 );
             }
             applied_sleep_gen = snap.last_sleep_gen.max(sleep_gen);
@@ -2019,6 +2216,11 @@ async fn run(
             continue;
         }
         retry_after_until = None;
+        ever_connected = true;
+        offline = false;
+        recovery_failures = 0;
+        disconnected_at = None;
+        handle.clear_directory_offline();
         let answers_ping = welcome.features.iter().any(|feature| feature == "ping");
         let can_resume = welcome
             .features
@@ -2447,6 +2649,11 @@ async fn run(
                                 c::HostMessage::Pong(pong) => {
                                     if let Some(ms) = session.latency.pong(pong.id, Instant::now()) { session.ping_ms = Some(ms); latency(&client, &computer.id, Some(ms), session.echo.median()); }
                                 }
+                                c::HostMessage::Closing(closing) => {
+                                    if closing.reason.effective() == c::ClosingReason::Paused {
+                                        return SessionOutcome::Paused;
+                                    }
+                                }
                                 message => {
                                     if let c::HostMessage::Output(output) = &message {
                                         session.echo.output(&output.session, Instant::now());
@@ -2538,6 +2745,86 @@ async fn run(
                 handle.remember_viewports(&mut terminals);
                 break;
             }
+            SessionOutcome::Paused => {
+                let message = "Remote access was turned off on the host.";
+                offline = true;
+                recovery_failures = 0;
+                disconnected_at = None;
+                handle.clear_directory_offline();
+                terminals.disconnected(message);
+                *handle.failure.lock().unwrap() = Some(message.into());
+                for (_, pending) in session.pending.drain() {
+                    let _ = pending.reply.send(Err(message.into()));
+                }
+                drop(tx);
+                handle.clear_writer(None);
+                drop((session, incoming));
+                while inputs.try_recv().is_ok() {}
+                feeds.clear();
+                if handle.cancel.is_cancelled() || !signed_in(&status.borrow()) {
+                    drain_commands_with_error(
+                        &mut pending_wake_commands,
+                        &mut commands,
+                        &mut followers,
+                        &mut terminals,
+                        message,
+                        message,
+                    );
+                    handle.remember_viewports(&mut terminals);
+                    break;
+                }
+                client.0.events.emit(
+                    "remote/connection",
+                    &serde_json::json!({"computer":computer.id,"state":"paused"}),
+                );
+                drain_commands_with_error(
+                    &mut pending_wake_commands,
+                    &mut commands,
+                    &mut followers,
+                    &mut terminals,
+                    message,
+                    message,
+                );
+                handle.remember_viewports(&mut terminals);
+                if followers.is_empty() && terminals.is_empty() {
+                    break;
+                }
+                if connected_at.elapsed() >= Duration::from_secs(60) {
+                    attempt = 0;
+                }
+                let delay = reconnect_delay(attempt);
+                attempt = attempt.saturating_add(1);
+                reconnect_attempts = reconnect_attempts.saturating_add(1);
+                log::info!(
+                    "{}",
+                    format_reconnect_log(&computer.id, message, attempt, delay)
+                );
+                if matches!(
+                    wait_backoff(
+                        &computer.id,
+                        delay,
+                        false,
+                        &mut offline,
+                        None,
+                        &mut retry_after_until,
+                        &mut attempt,
+                        applied_sleep_gen,
+                        &handle,
+                        &context,
+                        &mut status,
+                        &mut power_rx,
+                        &mut network,
+                        &mut commands,
+                        &mut pending_wake_commands,
+                        &mut followers,
+                        &mut terminals,
+                    )
+                    .await,
+                    BackoffOutcome::Exit
+                ) {
+                    break 'outer;
+                }
+            }
             SessionOutcome::Lost(error) => {
                 terminals.disconnected(&error.message);
                 if !handle.cancel.is_cancelled() {
@@ -2557,6 +2844,29 @@ async fn run(
                 drop((session, incoming));
                 while inputs.try_recv().is_ok() {}
                 feeds.clear();
+                if handle.cancel.is_cancelled() || !signed_in(&status.borrow()) {
+                    drain_commands_with_error(
+                        &mut pending_wake_commands,
+                        &mut commands,
+                        &mut followers,
+                        &mut terminals,
+                        "Remote route dropped; request was not replayed.",
+                        "Remote route dropped; attach again.",
+                    );
+                    handle.remember_viewports(&mut terminals);
+                    break;
+                }
+                offline = false;
+                recovery_failures = 0;
+                disconnected_at = Some(Instant::now());
+                handle.clear_directory_offline();
+                if connected_at.elapsed() >= Duration::from_secs(60) {
+                    attempt = 0;
+                }
+                client.0.events.emit(
+                    "remote/connection",
+                    &serde_json::json!({"computer":computer.id,"state":"reconnecting","error":error.message}),
+                );
                 // Commands already queued against the old route must fail, particularly input.
                 drain_commands_with_error(
                     &mut pending_wake_commands,
@@ -2567,16 +2877,6 @@ async fn run(
                     "Remote route dropped; attach again.",
                 );
                 handle.remember_viewports(&mut terminals);
-                if handle.cancel.is_cancelled() || !signed_in(&status.borrow()) {
-                    break;
-                }
-                if connected_at.elapsed() >= Duration::from_secs(60) {
-                    attempt = 0;
-                }
-                client.0.events.emit(
-                    "remote/connection",
-                    &serde_json::json!({"computer":computer.id,"state":"reconnecting","error":error.message}),
-                );
                 if followers.is_empty() && terminals.is_empty() {
                     break;
                 }
@@ -2587,38 +2887,31 @@ async fn run(
                     "{}",
                     format_reconnect_log(&computer.id, &error.message, attempt, delay)
                 );
-                let sleep = tokio::time::sleep(delay);
-                tokio::pin!(sleep);
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = handle.cancel.cancelled() => break 'outer,
-                        changed = status.changed() => {
-                            let current = status.borrow_and_update();
-                            if changed.is_err()
-                                || !signed_in(&current)
-                                || current.origin != context.origin
-                                || current.host_id.as_ref() != Some(&context.host_id)
-                            {
-                                break 'outer;
-                            }
-                        }
-                        _ = wait_for_power_change(&mut power_rx) => {
-                            let cur = *power_rx.borrow_and_update();
-                            if cur.sleeping || cur.last_sleep_gen > applied_sleep_gen {
-                                break;
-                            }
-                        }
-                        _ = &mut sleep => break,
-                        _ = wait_for_refresh(&mut network) => {
-                            attempt = 0;
-                            log::info!(
-                                "remote route {}: network refresh waking reconnect backoff",
-                                sanitize_computer_id(&computer.id)
-                            );
-                            break;
-                        }
-                    }
+                let grace_deadline = disconnected_at.map(|at| at + RECONNECT_GRACE_DURATION);
+                if matches!(
+                    wait_backoff(
+                        &computer.id,
+                        delay,
+                        false,
+                        &mut offline,
+                        grace_deadline,
+                        &mut retry_after_until,
+                        &mut attempt,
+                        applied_sleep_gen,
+                        &handle,
+                        &context,
+                        &mut status,
+                        &mut power_rx,
+                        &mut network,
+                        &mut commands,
+                        &mut pending_wake_commands,
+                        &mut followers,
+                        &mut terminals,
+                    )
+                    .await,
+                    BackoffOutcome::Exit
+                ) {
+                    break 'outer;
                 }
             }
         }
@@ -2663,6 +2956,8 @@ mod tests {
             tx,
             cancel: CancellationToken::new(),
             ready: Arc::new(AtomicBool::new(true)),
+            directory_offline: Arc::new(AtomicBool::new(false)),
+            directory_offline_notify: Arc::new(tokio::sync::Notify::new()),
             features: Default::default(),
             handoff: Arc::new(StdMutex::new(RouteHandoff {
                 close_handle: Some(writer.close_handle()),

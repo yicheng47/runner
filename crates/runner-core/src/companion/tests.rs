@@ -119,6 +119,7 @@ const HOST_FIXTURES: &[&str] = &[
     "closed_stopped",
     "closed_archived",
     "closed_unknown",
+    "closing_paused",
     "pong",
     "unknown_status",
     "unknown_reason",
@@ -126,6 +127,7 @@ const HOST_FIXTURES: &[&str] = &[
     "unknown_push_string_id",
     "unknown_controller",
     "unknown_closed_reason",
+    "unknown_closing_reason",
     "unknown_error_code",
     "unknown_overview_enums",
     "unknown_pane",
@@ -592,6 +594,14 @@ fn unknown_push_and_each_enum_use_the_documented_fallback() {
         panic!()
     };
     assert_eq!(closed.reason.effective(), ClosedReason::Unknown);
+    let HostMessage::Closing(closing) = decode("unknown_closing_reason") else {
+        panic!()
+    };
+    assert_eq!(
+        closing.reason,
+        ClosingReason::Unrecognized("routeDisabled".into())
+    );
+    assert_eq!(closing.reason.effective(), ClosingReason::Unknown);
     let HostMessage::Error(error) = decode("unknown_error_code") else {
         panic!()
     };
@@ -1906,4 +1916,19 @@ fn attach_resume_field_is_optional_validated_and_round_trips() {
     };
     assert_eq!(resumed.id, 19);
     assert_eq!(resumed.result, json!({"resumed": true}));
+}
+
+#[test]
+fn closing_message_keeps_version_one_and_older_clients_decode_it_as_unknown_push() {
+    assert_eq!(VERSION, 1);
+    let HostMessage::Closing(paused) = decode("closing_paused") else {
+        panic!("closing expected");
+    };
+    assert_eq!(paused.reason, ClosingReason::Paused);
+    assert_eq!(paused.reason.effective(), ClosingReason::Paused);
+
+    // Older clients that do not recognize `"closing"` fall through to `HostMessage::Unknown(UnknownPush)`.
+    let older: UnknownPush = decode("closing_paused");
+    assert_eq!(older.push_type, "closing");
+    assert_eq!(older.extensions.get("reason"), Some(&json!("paused")));
 }

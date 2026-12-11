@@ -1,5 +1,32 @@
 use super::*;
 
+pub(crate) fn status_banner(
+    connection: Connection,
+    computer: &str,
+) -> Option<(&'static str, gpui::Hsla, gpui::Hsla, String)> {
+    match connection {
+        Connection::Reconnecting => Some((
+            "refresh-cw.svg",
+            theme::warning(),
+            theme::surface_border(theme::warning()),
+            crate::i18n::text("client.reconnecting_banner").into(),
+        )),
+        Connection::Paused => Some((
+            "cloud-off.svg",
+            theme::muted(),
+            theme::border(),
+            label("client.paused_banner", computer),
+        )),
+        Connection::Offline => Some((
+            "cloud-off.svg",
+            theme::muted(),
+            theme::border(),
+            label("client.offline_banner", computer),
+        )),
+        _ => None,
+    }
+}
+
 impl RemoteClient {
     pub(crate) fn mission_surface(&self, cx: &mut Context<NativeRoot>) -> Entity<MissionWorkspace> {
         let remote = self.workspace.as_ref().unwrap();
@@ -26,13 +53,28 @@ impl RemoteClient {
         cx: &mut Context<NativeRoot>,
     ) -> AnyElement {
         let remote = self.workspace.as_ref().unwrap();
+        let has_overview = state(&self.app_store, cx)
+            .read(cx)
+            .overviews
+            .contains_key(&remote.computer.id);
+        let banner = has_overview
+            .then(|| status_banner(remote.connection, &remote.computer.name))
+            .flatten();
+        let show_card = matches!(
+            remote.connection,
+            Connection::Unreachable | Connection::Revoked | Connection::Forgotten
+        ) || (!has_overview
+            && matches!(
+                remote.connection,
+                Connection::Reconnecting | Connection::Paused | Connection::Offline
+            ));
         div()
             .relative()
             .size_full()
             .flex()
             .flex_col()
             .child(body)
-            .children((remote.connection == Connection::Reconnecting).then(|| {
+            .children(banner.map(|(icon_path, icon_color, border_color, text)| {
                 let pill = div()
                     .min_w(px(0.))
                     .max_w(rems(600. / 16.))
@@ -44,7 +86,7 @@ impl RemoteClient {
                     .gap(rems(8. / 16.))
                     .rounded_full()
                     .border_1()
-                    .border_color(theme::surface_border(theme::warning()))
+                    .border_color(border_color)
                     .bg(theme::panel())
                     .shadow(vec![gpui::BoxShadow {
                         color: theme::scrim(),
@@ -56,9 +98,9 @@ impl RemoteClient {
                     .child(
                         gpui::svg()
                             .flex_none()
-                            .path("refresh-cw.svg")
+                            .path(icon_path)
                             .size(rems(14. / 16.))
-                            .text_color(theme::warning()),
+                            .text_color(icon_color),
                     )
                     .child(
                         div()
@@ -66,7 +108,7 @@ impl RemoteClient {
                             .truncate()
                             .text_size(theme::text_body())
                             .text_color(theme::text())
-                            .child(label("client.reconnecting_banner", &remote.computer.name)),
+                            .child(text),
                     );
                 #[cfg(test)]
                 let pill = crate::theme_snapshot::record_border(
@@ -83,13 +125,7 @@ impl RemoteClient {
                     .justify_center()
                     .child(pill)
             }))
-            .children(
-                matches!(
-                    remote.connection,
-                    Connection::Unreachable | Connection::Revoked | Connection::Forgotten
-                )
-                .then(|| self.remote_connection_card(cx)),
-            )
+            .children(show_card.then(|| self.remote_connection_card(cx)))
             .into_any_element()
     }
 
@@ -453,6 +489,7 @@ impl RemoteClient {
         let remote = self.workspace.as_ref().unwrap();
         let revoked = remote.connection == Connection::Revoked;
         let forgotten = remote.connection == Connection::Forgotten;
+        let paused = remote.connection == Connection::Paused;
         let pair = revoked || forgotten;
         let retry = cx.weak_entity();
         let close = cx.weak_entity();
@@ -517,6 +554,8 @@ impl RemoteClient {
                                     "client.forgotten_detail"
                                 } else if revoked {
                                     "client.revoked_detail"
+                                } else if paused {
+                                    "client.paused_banner"
                                 } else {
                                     "client.unreachable_detail"
                                 },

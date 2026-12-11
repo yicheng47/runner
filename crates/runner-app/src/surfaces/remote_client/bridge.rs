@@ -216,6 +216,14 @@ impl NativeRoot {
             .workspace
             .as_ref()
             .and_then(|remote| remote.active.clone());
+        let has_overview = self.remote_client.workspace.as_ref().is_some_and(|remote| {
+            self.app_store
+                .read(cx)
+                .remote_clients
+                .read(cx)
+                .overviews
+                .contains_key(&remote.computer.id)
+        });
         let body = match library {
             Some(RemoteItem::RoleDetail(role_id)) => {
                 self.render_remote_role_detail(&role_id, window, cx)
@@ -224,6 +232,7 @@ impl NativeRoot {
                 self.render_remote_crew_detail(&crew_id, window, cx)
             }
             _ if mission => self.remote_client.mission_surface(cx).into_any_element(),
+            None if !has_overview => div().flex_1().min_h(px(0.)).into_any_element(),
             _ => self.render_active_tab(window, cx),
         };
         self.remote_client.render_remote_workspace(body, cx)

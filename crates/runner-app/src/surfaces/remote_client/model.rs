@@ -67,12 +67,14 @@ pub(crate) fn this_computer(status: &RemoteStatus, show_host_name: bool) -> Comp
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Connection {
     #[default]
     Opening,
     Connected,
     Reconnecting,
+    Paused,
+    Offline,
     Unreachable,
     Revoked,
     Forgotten,
@@ -526,6 +528,15 @@ impl ClientState {
                             self.overviews.remove(&computer.id);
                             self.connections
                                 .insert(computer.id.clone(), Connection::Revoked);
+                        } else if !computer.online
+                            && self.connection(&computer.id) == Connection::Reconnecting
+                        {
+                            *self
+                                .connection_revisions
+                                .entry(computer.id.clone())
+                                .or_default() += 1;
+                            self.connections
+                                .insert(computer.id.clone(), Connection::Offline);
                         }
                     }
                     computers.sort_by_key(|computer| !computer.is_self);
@@ -569,13 +580,16 @@ impl ClientState {
                 if connection != Connection::Connected {
                     self.invalidate_capabilities(&computer);
                 }
-                if self.connection(&computer) != Connection::Forgotten
-                    && (connection != Connection::Connected
-                        || self.connection(&computer) != Connection::Revoked)
+                let current = self.connection(&computer);
+                if current != Connection::Forgotten
+                    && (connection != Connection::Connected || current != Connection::Revoked)
+                    && !(matches!(current, Connection::Paused | Connection::Offline)
+                        && matches!(
+                            connection,
+                            Connection::Unreachable | Connection::Reconnecting
+                        ))
                 {
-                    if connection == Connection::Connected
-                        && self.connection(&computer) != Connection::Connected
-                    {
+                    if connection == Connection::Connected && current != Connection::Connected {
                         if let Some(polling) = self.usage_polling.get_mut(&computer) {
                             polling.reconnected();
                         }
@@ -816,7 +830,10 @@ impl ClientState {
             }
             self.terminal_epoch = self.terminal_epoch.wrapping_add(1);
             for connection in self.connections.values_mut() {
-                if *connection != Connection::Forgotten {
+                if !matches!(
+                    *connection,
+                    Connection::Forgotten | Connection::Paused | Connection::Offline
+                ) {
                     *connection = Connection::Reconnecting;
                 }
             }
@@ -894,21 +911,36 @@ impl ClientState {
                     .connection_revisions
                     .entry(computer.clone())
                     .or_default() += 1;
+                let error = event.payload["error"].as_str().unwrap_or_default();
                 let state = match event.payload["state"].as_str() {
                     Some("connected") => Connection::Connected,
-                    Some("reconnecting")
-                        if Connection::failure(
-                            event.payload["error"].as_str().unwrap_or_default(),
-                        ) != Connection::Revoked =>
-                    {
+                    Some("reconnecting") if Connection::failure(error) != Connection::Revoked => {
                         Connection::Reconnecting
                     }
-                    _ => Connection::failure(event.payload["error"].as_str().unwrap_or_default()),
+                    Some("paused") if Connection::failure(error) != Connection::Revoked => {
+                        Connection::Paused
+                    }
+                    Some("offline") if Connection::failure(error) != Connection::Revoked => {
+                        Connection::Offline
+                    }
+                    _ => Connection::failure(error),
                 };
-                let state = if state == Connection::Unreachable
-                    && self.connection(&computer) == Connection::Revoked
+                let current = self.connection(&computer);
+                let state = if matches!(
+                    state,
+                    Connection::Unreachable | Connection::Offline | Connection::Paused
+                ) && current == Connection::Revoked
                 {
                     Connection::Revoked
+                } else if current == Connection::Paused
+                    && matches!(
+                        state,
+                        Connection::Reconnecting | Connection::Offline | Connection::Unreachable
+                    )
+                {
+                    Connection::Paused
+                } else if current == Connection::Offline && state == Connection::Reconnecting {
+                    Connection::Offline
                 } else {
                     state
                 };

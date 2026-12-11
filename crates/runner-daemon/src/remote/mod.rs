@@ -1884,6 +1884,7 @@ async fn run(
                 resolve_pending_start(&machine, &mut pending_start);
             }
         }
+        let is_pause = matches!(&input, Input::Command(Command::Pause(true)));
         let revoke = match &input {
             Input::Command(Command::RevokeDevice(fingerprint)) => Some(fingerprint.clone()),
             _ => None,
@@ -1918,6 +1919,23 @@ async fn run(
         }
         let only_ping = matches!(effects.as_slice(), [Effect::Ping]);
         let changed = (!quiet_frame && !only_ping) || (!effects.is_empty() && !only_ping);
+        if is_pause && matches!(machine.status.state, remote::RemoteState::Paused) {
+            linger.0.drop_all();
+            if let (Some(routes), Some(relay)) = (channels.as_mut(), socket.as_mut()) {
+                drain_pause_notices(
+                    routes,
+                    relay,
+                    &mut machine,
+                    &root,
+                    &clock,
+                    &events,
+                    &cancel,
+                    &mut power_rx,
+                    applied_sleep_gen,
+                )
+                .await;
+            }
+        }
         let frames = channels::transition(
             &mut channels,
             &linger.0,
@@ -1963,6 +1981,8 @@ async fn run(
             None
         };
         let completed = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
             result = perform(
                 &mut machine,
                 effects,
@@ -1982,7 +2002,6 @@ async fn run(
                 #[cfg(test)]
                 &inbox.hooks,
             ) => Some(result),
-            _ = cancel.cancelled() => None,
         };
         let outcome = match completed {
             Some(Ok(PerformOutcome::Done(outcome))) => outcome,
@@ -2893,6 +2912,7 @@ const CONTROL_HEADROOM: usize = channels::MAX_CHANNELS + 4;
 enum Write {
     Frame(Message),
     Flush,
+    FlushAck(oneshot::Sender<()>),
 }
 struct Relay {
     stream: futures_util::stream::SplitStream<transport::Socket>,
@@ -2951,6 +2971,7 @@ impl Relay {
                 };
                 let mut next = Some(first);
                 let mut closing = false;
+                let mut flush_acks = Vec::new();
                 for index in 0..WRITER_CAPACITY {
                     if let Ok(req) = close_rx.try_recv() {
                         finish_relay_close(req, &mut sink, &done).await;
@@ -2959,23 +2980,27 @@ impl Relay {
                     let Some(frame) = next.take() else {
                         break;
                     };
-                    if let Write::Frame(frame) = frame {
-                        closing = matches!(frame, Message::Close(_));
-                        let feed = sink.feed(frame);
-                        tokio::pin!(feed);
-                        let fed = tokio::select! {
-                            biased;
-                            req = &mut close_rx => {
-                                if let Ok(req) = req {
-                                    finish_relay_close(req, &mut sink, &done).await;
+                    match frame {
+                        Write::Frame(frame) => {
+                            closing = matches!(frame, Message::Close(_));
+                            let feed = sink.feed(frame);
+                            tokio::pin!(feed);
+                            let fed = tokio::select! {
+                                biased;
+                                req = &mut close_rx => {
+                                    if let Ok(req) = req {
+                                        finish_relay_close(req, &mut sink, &done).await;
+                                    }
+                                    return;
                                 }
+                                res = tokio::time::timeout(Duration::from_secs(10), &mut feed) => res,
+                            };
+                            if !matches!(fed, Ok(Ok(()))) {
                                 return;
                             }
-                            res = tokio::time::timeout(Duration::from_secs(10), &mut feed) => res,
-                        };
-                        if !matches!(fed, Ok(Ok(()))) {
-                            return;
                         }
+                        Write::Flush => {}
+                        Write::FlushAck(ack) => flush_acks.push(ack),
                     }
                     if closing || index + 1 == WRITER_CAPACITY {
                         break;
@@ -2998,7 +3023,13 @@ impl Relay {
                     }
                     res = tokio::time::timeout(Duration::from_secs(10), &mut flush) => res,
                 };
-                if !matches!(flushed, Ok(Ok(()))) || closing {
+                if !matches!(flushed, Ok(Ok(()))) {
+                    return;
+                }
+                for ack in flush_acks {
+                    let _ = ack.send(());
+                }
+                if closing {
                     return;
                 }
             }
@@ -3039,6 +3070,175 @@ fn send_frames(
             .map_err(|_| transport::Failure::network())?;
     }
     Ok(())
+}
+
+async fn send_pause_write(
+    relay: &Relay,
+    write: Write,
+    deadline: tokio::time::Instant,
+    cancel: &CancellationToken,
+    power_rx: &mut watch::Receiver<liveness::PowerSnapshot>,
+    applied_sleep_gen: u64,
+) -> bool {
+    let send = relay.tx.send(write);
+    tokio::pin!(send);
+    loop {
+        let snap = *power_rx.borrow();
+        if relay.close_handle.sleep_gen() > applied_sleep_gen
+            || snap.sleeping
+            || snap.last_sleep_gen > applied_sleep_gen
+        {
+            return false;
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return false,
+            changed = power_rx.changed() => {
+                if changed.is_err() {
+                    return false;
+                }
+            }
+            res = tokio::time::timeout_at(deadline, &mut send) => {
+                return matches!(res, Ok(Ok(())));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drain_pause_notices(
+    routes: &mut channels::Channels,
+    relay: &mut Relay,
+    machine: &mut Machine,
+    root: &std::path::Path,
+    clock: &Clock,
+    events: &crate::events::EventChannel,
+    cancel: &CancellationToken,
+    power_rx: &mut watch::Receiver<liveness::PowerSnapshot>,
+    applied_sleep_gen: u64,
+) {
+    let mut pending = routes.begin_closing(runner_core::companion::ClosingReason::Paused);
+    if pending.is_empty() {
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    let mut sent_any = false;
+    let power_interrupted =
+        |close_handle: &WriterCloseHandle, power_rx: &watch::Receiver<liveness::PowerSnapshot>| {
+            let snap = *power_rx.borrow();
+            close_handle.sleep_gen() > applied_sleep_gen
+                || snap.sleeping
+                || snap.last_sleep_gen > applied_sleep_gen
+        };
+    while !pending.is_empty() {
+        if power_interrupted(&relay.close_handle, power_rx) {
+            return;
+        }
+        enum PauseWake {
+            Event(channels::Event),
+            Frame(Option<Result<Message, tokio_tungstenite::tungstenite::Error>>),
+            Break,
+            Return,
+            Continue,
+        }
+        let wake = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => PauseWake::Return,
+            changed = power_rx.changed() => {
+                if changed.is_err() || power_interrupted(&relay.close_handle, power_rx) {
+                    PauseWake::Return
+                } else {
+                    PauseWake::Continue
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => PauseWake::Break,
+            event = routes.next() => PauseWake::Event(event),
+            frame = relay.stream.next() => PauseWake::Frame(frame),
+        };
+        match wake {
+            PauseWake::Return => return,
+            PauseWake::Break => break,
+            PauseWake::Continue => continue,
+            PauseWake::Frame(frame) => match frame {
+                Some(Ok(Message::Binary(bytes))) => {
+                    if let Some((id, payload)) = runner_core::companion::channel::unwrap(&bytes) {
+                        if !routes.feed(id, payload) {
+                            pending.remove(&id);
+                        }
+                    }
+                }
+                Some(Ok(Message::Text(text))) => {
+                    if text.len() <= remote::MAX_CONTROL_SIZE {
+                        if let Ok(remote::Control::ChannelClosed { channel }) =
+                            serde_json::from_str::<remote::Control>(&text)
+                        {
+                            routes.closed(channel);
+                            pending.remove(&channel);
+                        }
+                    }
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                _ => return,
+            },
+            PauseWake::Event(channels::Event::Handshake { reply, .. }) => {
+                let _ = reply.send(channels::Decision::Reject(
+                    runner_core::companion::channel::Reject::BadHandshake,
+                ));
+            }
+            PauseWake::Event(event) => {
+                if let channels::Event::Finished { channel, .. } = &event {
+                    pending.remove(channel);
+                }
+                if let Some(frame) = routes.handle(event, machine, root, clock, events) {
+                    if !send_pause_write(
+                        relay,
+                        Write::Frame(frame),
+                        deadline,
+                        cancel,
+                        power_rx,
+                        applied_sleep_gen,
+                    )
+                    .await
+                    {
+                        return;
+                    }
+                    sent_any = true;
+                }
+            }
+        }
+    }
+    if !sent_any || power_interrupted(&relay.close_handle, power_rx) {
+        return;
+    }
+    let (ack_tx, ack_rx) = oneshot::channel();
+    if !send_pause_write(
+        relay,
+        Write::FlushAck(ack_tx),
+        deadline,
+        cancel,
+        power_rx,
+        applied_sleep_gen,
+    )
+    .await
+    {
+        return;
+    }
+    tokio::pin!(ack_rx);
+    loop {
+        if power_interrupted(&relay.close_handle, power_rx) {
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            changed = power_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
+            _ = tokio::time::timeout_at(deadline, &mut ack_rx) => break,
+        }
+    }
 }
 async fn close_relay(
     socket: &mut Option<Relay>,

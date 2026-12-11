@@ -162,7 +162,10 @@ impl RemoteClient {
             .filter(|remote| {
                 matches!(
                     remote.connection,
-                    Connection::Reconnecting | Connection::Unreachable
+                    Connection::Reconnecting
+                        | Connection::Paused
+                        | Connection::Offline
+                        | Connection::Unreachable
                 )
             })
             .map(|remote| remote.computer.name.clone())
@@ -175,7 +178,10 @@ impl RemoteClient {
             .filter(|remote| {
                 matches!(
                     remote.connection,
-                    Connection::Reconnecting | Connection::Unreachable
+                    Connection::Reconnecting
+                        | Connection::Paused
+                        | Connection::Offline
+                        | Connection::Unreachable
                 )
             })
             .map(|remote| remote.computer.id.clone())
@@ -184,9 +190,14 @@ impl RemoteClient {
         };
         let clients = state(&self.app_store, cx);
         clients.update(cx, |clients, cx| {
-            clients
-                .connections
-                .insert(computer_id.clone(), Connection::Opening);
+            if !matches!(
+                clients.connection(&computer_id),
+                Connection::Paused | Connection::Offline
+            ) {
+                clients
+                    .connections
+                    .insert(computer_id.clone(), Connection::Opening);
+            }
             clients.send(Command::Retry(computer_id));
             cx.notify();
         });
@@ -633,7 +644,8 @@ pub(super) fn host_tone(connection: Connection, quality: LinkQuality) -> Hsla {
         },
         Connection::Opening => theme::accent(),
         Connection::Reconnecting => theme::warning(),
-        Connection::Unreachable | Connection::Revoked => theme::danger(),
+        Connection::Paused => theme::muted(),
+        Connection::Offline | Connection::Unreachable | Connection::Revoked => theme::danger(),
         Connection::Forgotten => theme::muted(),
     }
 }
@@ -671,7 +683,8 @@ pub(super) fn connection_status(
         (Connection::Connected, None) if lacks_ping => LinkMark::None,
         (Connection::Connected | Connection::Opening, _) => LinkMark::Icon("loader-circle.svg"),
         (Connection::Reconnecting, _) => LinkMark::Icon("refresh-cw.svg"),
-        (Connection::Unreachable, _) => LinkMark::Icon("unplug.svg"),
+        (Connection::Paused, _) => LinkMark::Icon("cloud-off.svg"),
+        (Connection::Offline | Connection::Unreachable, _) => LinkMark::Icon("unplug.svg"),
         _ => LinkMark::None,
     };
     let mark_color = match connection {
@@ -745,6 +758,8 @@ pub(super) fn connection_subtitle(
         }
         Connection::Opening => ("client.connection_opening", theme::faint()),
         Connection::Reconnecting => ("client.connection_reconnecting", theme::warning()),
+        Connection::Paused => ("client.paused_banner", theme::muted()),
+        Connection::Offline => ("client.offline_banner", theme::danger()),
         Connection::Unreachable => ("client.connection_unreachable", theme::danger()),
         Connection::Revoked => ("client.connection_revoked", theme::danger()),
         Connection::Forgotten => ("client.connection_forgotten", theme::muted()),

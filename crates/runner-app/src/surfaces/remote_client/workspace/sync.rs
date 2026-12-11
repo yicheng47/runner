@@ -717,7 +717,10 @@ impl RemoteClient {
             .unwrap_or_default();
         let mut retained = if matches!(
             remote.connection,
-            Connection::Connected | Connection::Reconnecting
+            Connection::Connected
+                | Connection::Reconnecting
+                | Connection::Paused
+                | Connection::Offline
         ) {
             open.clone()
         } else {

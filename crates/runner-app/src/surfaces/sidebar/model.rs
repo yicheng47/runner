@@ -128,6 +128,20 @@ impl Sidebar {
         }
     }
 
+    pub(super) fn has_remote_overview(&self, cx: &App) -> bool {
+        let crate::surfaces::front_page::FrontPageTarget::Remote { computer, .. } =
+            &self.front_page.target
+        else {
+            return false;
+        };
+        self.app_store
+            .read(cx)
+            .remote_clients
+            .read(cx)
+            .overviews
+            .contains_key(computer)
+    }
+
     pub(super) fn remote_overview(&self, cx: &App) -> Option<runner_core::companion::Overview> {
         let crate::surfaces::front_page::FrontPageTarget::Remote { computer, .. } =
             &self.front_page.target
