@@ -4,40 +4,40 @@ The big picture of remote control's next steps, in one place. [plan.md](plan.md)
 
 ## Goal
 
-Remote control works from anywhere and feels fast. Today its only route is Runner's invite-only hosted relay, run for mainland China, and typing lags on a slow network such as a phone hotspot.
+Remote control works from anywhere and feels fast — over same-Wi-Fi LAN with zero setup, peer-to-peer over Tailscale across networks, and through Runner's hosted relay as a fallback, without lag on slow mobile links.
 
 ## The steps, in order
 
-| Step | What the user gets | Issue | State (2026-12-09) |
+| Step | What the user gets | Issue | State (2026-12-11) |
 | --- | --- | --- | --- |
-| 1. Smooth reconnects | A dropped connection, or a switch between Tailscale and the relay, keeps each terminal's contents and scroll position | [#1263](https://github.com/yicheng47/runner/issues/1263) (terminal resume); iPhone: [runner-ios#66](https://github.com/yicheng47/runner-ios/issues/66) | Specced in [1263](../../features/1263-remote-route-hardening.md); ready to build |
-| 2. Direct over Tailscale | Two computers connect straight to each other over Tailscale, with no relay and no account; ships as **0.22.0** | [#954](https://github.com/yicheng47/runner/issues/954), with [#1593](https://github.com/yicheng47/runner/issues/1593); iPhone: [runner-ios#111](https://github.com/yicheng47/runner-ios/issues/111) | Needs design and spec |
+| 1. Smooth reconnects | A dropped connection, or a switch between direct routes and the relay, keeps each terminal's contents and scroll position | [#1263](https://github.com/yicheng47/runner/issues/1263) (terminal resume); iPhone: [runner-ios#66](https://github.com/yicheng47/runner-ios/issues/66) | Desktop shipped on `main`; iPhone `#66` open |
+| 2a. Direct core + Local network (LAN) | Two devices on the same Wi-Fi connect directly with no account, no VPN, and zero PINs (works alongside iOS proxy apps); ships in **0.22.0** | [#1640](https://github.com/yicheng47/runner/issues/1640), [#1041](https://github.com/yicheng47/runner/issues/1041); iPhone: [runner-ios#111](https://github.com/yicheng47/runner-ios/issues/111) | Designed & specced in [954](../../features/954-tailscale-remote-access.md) |
+| 2b. Direct over Tailscale | Devices connect straight over OS Tailscale across networks, coexisting with LAN and Runner relay under one 3-route priority order; ships in **0.22.0** | [#954](https://github.com/yicheng47/runner/issues/954); iPhone: [runner-ios#111](https://github.com/yicheng47/runner-ios/issues/111) | Designed & specced in [954](../../features/954-tailscale-remote-access.md) |
 | 3. Instant typing | What you type shows at once on a slow network, and is corrected if the remote side disagrees | [#1639](https://github.com/yicheng47/runner/issues/1639) | Needs design |
 | 4. Remote polish | One take-control screen, worktrees on a remote computer, remote missions from the CLI, phone notifications | [#1563](https://github.com/yicheng47/runner/issues/1563), [#1414](https://github.com/yicheng47/runner/issues/1414), [#1537](https://github.com/yicheng47/runner/issues/1537), [#1245](https://github.com/yicheng47/runner/issues/1245); small: [#1265](https://github.com/yicheng47/runner/issues/1265), [#1575](https://github.com/yicheng47/runner/issues/1575) | 0.22.x |
 | 5. SSH hosts | Sessions on other machines inside local chats and missions | [#808](https://github.com/yicheng47/runner/issues/808), after [#795](https://github.com/yicheng47/runner/issues/795) and [#818](https://github.com/yicheng47/runner/issues/818) | Last; does not hold 0.22.0 |
 
-Later, in the backlog: same Wi-Fi for direct connections ([#1640](https://github.com/yicheng47/runner/issues/1640)), the lean data path ([#1641](https://github.com/yicheng47/runner/issues/1641)), and measuring slow keystrokes ([#1638](https://github.com/yicheng47/runner/issues/1638)), a diagnostic for the rare multi-second typing stalls.
+Later, in the backlog: the lean data path ([#1641](https://github.com/yicheng47/runner/issues/1641)) and measuring slow keystrokes ([#1638](https://github.com/yicheng47/runner/issues/1638)), a diagnostic for rare multi-second typing stalls. ([#1593](https://github.com/yicheng47/runner/issues/1593) closed as fixed by `#1594` in `0.21.2`.)
 
 ## Decided
 
 - **The client is Runner** on another computer or the iPhone, never a browser (Jason, 2026-10-21).
 - **Tailscale is not embedded.** People run Tailscale on the OS and `runnerd` listens on its address, so official Tailscale, Headscale, custom DERP relays and phone proxy apps all work (Jason, 2026-11-28).
-- **One identity per computer.** A computer has one key, one PIN and one list of paired devices whichever route reaches it: pair once, and it appears once (2026-12-08).
-- **Tailscale only in the first stage.** An "Also allow same Wi-Fi" option comes later on the same listener ([#1640](https://github.com/yicheng47/runner/issues/1640)); it helps only people without Tailscale, since Tailscale already connects two computers on one Wi-Fi directly (Jason, 2026-12-09).
-- **Only terminal resume goes before Tailscale.** The faster first connect (`earlyHello`) is dropped: it saved about 30 ms per connect for the riskiest handshake change. The two bandwidth changes, `quietInput` and `rawTerminal`, moved to [#1641](https://github.com/yicheng47/runner/issues/1641), and `quietInput` waits for instant typing's design (Jason, 2026-12-09).
+- **One identity per computer, coexisting routes.** Local network (LAN), Tailscale, and Runner relay share one host X25519 key, one fingerprint, and one `remote-trust.json`: pair once, valid on every route, one entry per computer (2026-12-08, 2026-12-09).
+- **LAN + Tailscale together in Step 2, built LAN-first (2a → 2b).** With zero-PIN 128-bit CPace pairing and closed-by-default listener gates, LAN has no PIN-guessing exposure and directly solves iOS's single-VPN conflict with mainland China proxy apps (Surge/Shadowrocket/Stash) on same Wi-Fi. Building LAN + direct core first (2a) also makes live QA immediately runnable with zero VPN/account, followed cleanly by Tailscale binding and MagicDNS (2b) on the exact same listener (Jason, 2026-12-11).
+- **Zero static PIN on all routes.** New pairings use a 5-minute single-use host pairing window (**Pair a device** in Settings or `runner remote pair` over SSH) emitting a QR code and `runner://pair?v=1&...` link carrying all enabled routes and a 128-bit one-time CPace secret. Existing paired devices keep authenticating over Noise `IK` without re-pairing and auto-learn direct endpoints from authenticated `Welcome` (Jason, 2026-12-11).
+- **3-route Priority chain + Toggle-and-Order per-computer routing.** Global default order `1 Local network → 2 Tailscale → 3 Runner relay` is reordered by dragging chips; per-computer overrides on desktop (`⋯ → Routes`) and iOS (`Computer Detail → ROUTES`) use `Use default order` plus draggable chips and per-route ON/OFF toggles, with automatic failover and return probing using `#1263` `terminalResume` (Jason, 2026-12-11).
+- **Desktop Settings navigation (`Nav A`) & telemetry.** Separate **Remote access** into a **`Remote`** sidebar group (future home of `SSH hosts`) and move **Account** under **`System`**; report allowlisted `meta.remote_routes_enabled` and `meta.remote_routes_used_7d` in the anonymous install heartbeat (Jason, 2026-12-10, 2026-12-11).
+- **Only terminal resume went before Step 2.** `earlyHello` is dropped, and `quietInput` / `rawTerminal` moved to [#1641](https://github.com/yicheng47/runner/issues/1641) (Jason, 2026-12-09).
 - **The relay outside mainland China** is not revisited in 0.22: no region detection, and the relay stays as it is today (Jason, 2026-12-09).
-- **Measuring slow keystrokes is not a step** (Jason, 2026-12-09). Instant typing turns on from the echo reading the app already receives, and the measurement could not show its effect anyway; it stays in the backlog as a diagnostic ([#1638](https://github.com/yicheng47/runner/issues/1638)).
+- **Measuring slow keystrokes is not a step** (Jason, 2026-12-09); it stays in the backlog as a diagnostic ([#1638](https://github.com/yicheng47/runner/issues/1638)).
 
 ## Open
 
-Each has a recommendation. The first two are settled before step 2's design.
-
-- **Pairing link.** Recommended: the QR code and `runner://pair` link carry the address, the computer's fingerprint and a one-time code that works only while pairing is open on the host; typing an address by hand uses the PIN.
-- **Switching routes.** Recommended: fully automatic, with a small badge showing the route in use and an address that can be entered by hand; no list of routes to reorder.
 - **SSH as a remote-control route.** Recommended: no. SSH stays step 5, and `ssh -L` with an address entered by hand already reaches a server.
 - **Phone notifications without an account.** Recommended: none in 0.22, since notifications go through Runner's server; Settings says so.
 
 ## Next
 
-- Step 1 with its crew, confirmed at the mission's start.
-- Step 2's design and spec, in their own session: Pencil frames in `runner/desktop/specs/954-<slug>.pen` in the design repo, and `docs/features/954-<slug>.md` on the feature's branch.
+- Confirm the crew (default `neon trio`) and start **Step 2a (Direct core + LAN)** from [docs/features/954-tailscale-remote-access.md](../../features/954-tailscale-remote-access.md) and draft PR [#1671](https://github.com/yicheng47/runner/pull/1671).
+- Follow immediately with **Step 2b (Tailscale route)** on desktop and companion [runner-ios#111](https://github.com/yicheng47/runner-ios/issues/111) (plus [runner-ios#66](https://github.com/yicheng47/runner-ios/issues/66)) on iPhone.
