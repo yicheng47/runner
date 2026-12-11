@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::model::{CodexSpeed, Slot};
+use crate::wsl_paths::ExecutionTarget;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MissionRoster {
@@ -33,6 +34,8 @@ pub struct RosterSlot {
     pub model_override: Option<String>,
     pub effort_override: Option<String>,
     pub codex_speed_override: Option<CodexSpeed>,
+    #[serde(default, skip_serializing_if = "ExecutionTarget::is_native")]
+    pub execution_target: ExecutionTarget,
 }
 
 impl From<&Slot> for RosterSlot {
@@ -47,6 +50,7 @@ impl From<&Slot> for RosterSlot {
             model_override: slot.model_override.clone(),
             effort_override: slot.effort_override.clone(),
             codex_speed_override: slot.codex_speed_override,
+            execution_target: ExecutionTarget::Native,
         }
     }
 }

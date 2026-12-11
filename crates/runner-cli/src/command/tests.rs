@@ -3598,3 +3598,101 @@ async fn wait_mission_unresponsive_daemon_returns_exit_one() {
     assert_eq!(error.code, 1);
     assert!(error.message.contains("timed out"));
 }
+
+#[tokio::test]
+async fn target_flag_wires_execution_target_and_guards_non_windows() {
+    let client = RecordingClient::default();
+    let chat_cli = Cli::try_parse_from([
+        "runner",
+        "chat",
+        "start",
+        "--runtime",
+        "codex",
+        "--target",
+        "native",
+    ])
+    .unwrap();
+    validate_remote(&chat_cli, &BusContext::OffBus).unwrap();
+    run_connected(&client, &chat_cli, &BusContext::OffBus, None)
+        .await
+        .unwrap();
+    {
+        let calls = client.calls.lock().unwrap();
+        let (name, args) = calls.last().unwrap();
+        assert_eq!(name, "session_start_direct");
+        assert_eq!(args["execution_target"], json!("native"));
+    }
+
+    let add_cli = Cli::try_parse_from([
+        "runner",
+        "mission",
+        "add-role",
+        "01M00000000000000000000000",
+        "coder",
+        "--target",
+        "native",
+    ])
+    .unwrap();
+    validate_remote(&add_cli, &BusContext::OffBus).unwrap();
+    run_connected(&client, &add_cli, &BusContext::OffBus, None)
+        .await
+        .unwrap();
+    let calls = client.calls.lock().unwrap();
+    let (name, args) = calls.last().unwrap();
+    assert_eq!(name, "mission_add_role");
+    assert_eq!(args["execution_target"], json!("native"));
+
+    #[cfg(not(windows))]
+    {
+        for argv in [
+            vec![
+                "runner",
+                "chat",
+                "start",
+                "--runtime",
+                "codex",
+                "--target",
+                "wsl",
+            ],
+            vec![
+                "runner",
+                "mission",
+                "add-role",
+                "01M00000000000000000000000",
+                "coder",
+                "--target",
+                "wsl",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(argv).unwrap();
+            let err = validate_remote(&cli, &BusContext::OffBus).unwrap_err();
+            assert_eq!(err.code, 2);
+            assert!(
+                err.message.contains("Windows"),
+                "expected Windows-only message, got: {}",
+                err.message
+            );
+        }
+    }
+}
+
+#[test]
+fn wsl_path_like_arg_preserves_branch_names_and_translates_linux_paths() {
+    let ctx = Some(("Ubuntu".to_owned(), "/home/alice/repo".to_owned()));
+    assert_eq!(
+        translate_wsl_path_like_arg_with_context("feat/branch", false, ctx.clone()).unwrap(),
+        "feat/branch"
+    );
+    assert_eq!(
+        translate_wsl_path_like_arg_with_context("./worktree", false, ctx.clone()).unwrap(),
+        r"\\wsl.localhost\Ubuntu\home\alice\repo\worktree"
+    );
+    assert_eq!(
+        translate_wsl_path_like_arg_with_context("/mnt/c/Work/App", false, ctx.clone()).unwrap(),
+        r"C:\Work\App"
+    );
+    assert_eq!(
+        translate_wsl_path_like_arg_with_context("sub/dir", true, ctx).unwrap(),
+        r"\\wsl.localhost\Ubuntu\home\alice\repo\sub\dir"
+    );
+}

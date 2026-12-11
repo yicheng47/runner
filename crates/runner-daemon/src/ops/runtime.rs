@@ -28,11 +28,20 @@ use runner_core::protocol::runtime::{RuntimeRowState, RuntimeSignInStatus};
 use runner_core::protocol::usage::UnavailableReason;
 
 pub(crate) fn runtime_status_list_base(state: &AppCore) -> Result<RuntimeStatusResponse> {
-    let status = crate::runtime_status::status_list_with_events(
+    let wsl = state.wsl.status_snapshot(&state.db, false);
+    runtime_status_list_with_wsl_snapshot(state, wsl)
+}
+
+fn runtime_status_list_with_wsl_snapshot(
+    state: &AppCore,
+    wsl: Option<runner_core::protocol::runtime::WslStatusSnapshot>,
+) -> Result<RuntimeStatusResponse> {
+    let status = crate::runtime_status::status_list_with_wsl(
         &state.db,
         &state.runtime_shell_env,
         &state.runtime_discovery,
         Some(&state.events),
+        wsl,
     )?;
     for runtime in &status.runtimes {
         if runtime.installed_version.is_some() && !runtime.below_minimum {
@@ -191,6 +200,32 @@ pub fn runtime_set_launch_option(
     crate::db::set_runtime_launch_option(&state.db, runtime, option, enabled)?;
     state.events.emit("runtime/changed", &());
     runtime_status_list(state)
+}
+
+/// Persists a runtime's host-local Windows execution preference (`Native` | `Wsl2`, #988).
+pub fn runtime_set_execution_preference(
+    state: &AppCore,
+    runtime: Runtime,
+    preference: runner_core::wsl_paths::ExecutionPreference,
+) -> Result<RuntimeStatusResponse> {
+    if !preference.is_native() && !runner_core::wsl_paths::wsl_v1_supported(runtime) {
+        return Err(Error::msg(format!(
+            "{runtime} does not support WSL2 execution yet."
+        )));
+    }
+    crate::db::set_runtime_execution_preference(&state.db, runtime, preference)?;
+    state.events.emit("runtime/changed", &());
+    runtime_status_list(state)
+}
+
+/// Explicitly wakes the default WSL2 distribution (if stopped) and refreshes
+/// cached WSL2 runtime discovery for **Settings → Agents** (`Wake & refresh`, #988).
+pub fn runtime_wsl_wake_refresh(state: &AppCore) -> Result<RuntimeStatusResponse> {
+    let wsl = state.wsl.status_snapshot(&state.db, true);
+    state.events.emit("runtime/changed", &());
+    let mut response = runtime_status_list_with_wsl_snapshot(state, wsl)?;
+    populate_sign_in_statuses(state, &mut response);
+    Ok(response)
 }
 
 pub fn runtime_command_preview(
@@ -633,6 +668,7 @@ pub fn model_discovery_runtimes() -> Vec<Runtime> {
 
 pub fn runtime_catalog(state: &AppCore) -> Result<Vec<RuntimeCatalogEntry>> {
     let statuses = runtime_status_list(state)?;
+    let wsl_snapshot = statuses.wsl.clone();
     let statuses: HashMap<_, _> = statuses
         .runtimes
         .into_iter()
@@ -650,6 +686,64 @@ pub fn runtime_catalog(state: &AppCore) -> Result<Vec<RuntimeCatalogEntry>> {
         .into_iter()
         .map(|mut runtime| {
             if let Some(status) = statuses.get(&runtime.name) {
+                if status.execution_preference == runner_core::wsl_paths::ExecutionPreference::Wsl2
+                {
+                    let wsl_host_ready = wsl_snapshot.as_ref().is_some_and(|w| {
+                        w.available
+                            && matches!(
+                                w.state,
+                                runner_core::protocol::runtime::WslDistroState::Running
+                                    | runner_core::protocol::runtime::WslDistroState::Stopped
+                            )
+                    });
+                    let wsl_stopped = wsl_snapshot.as_ref().is_some_and(|w| {
+                        w.state == runner_core::protocol::runtime::WslDistroState::Stopped
+                    });
+                    runtime.wsl_distro = wsl_snapshot.as_ref().and_then(|w| w.distro.clone());
+                    if let Some(probe) = &status.wsl {
+                        if probe.detected_path.is_some() {
+                            runtime.available = !probe.below_minimum;
+                            runtime
+                                .installed_version
+                                .clone_from(&probe.installed_version);
+                            runtime.available_version = None;
+                            runtime.min_version = probe
+                                .min_version
+                                .clone()
+                                .or_else(|| status.min_version.clone());
+                            runtime.below_minimum = probe.below_minimum;
+                            runtime.default_model = probe
+                                .default_model
+                                .clone()
+                                .or_else(|| status.default_model.clone());
+                            runtime.default_effort = probe
+                                .default_effort
+                                .clone()
+                                .or_else(|| status.default_effort.clone());
+                        } else {
+                            // When the default WSL2 distro is stopped and has no cached probe
+                            // failure yet, keep the runtime selectable so launch can cold-boot
+                            // and run pre-flight validation on demand.
+                            runtime.available =
+                                wsl_host_ready && wsl_stopped && probe.error.is_none();
+                            runtime.installed_version = None;
+                            runtime.available_version = None;
+                            runtime.min_version.clone_from(&status.min_version);
+                            runtime.below_minimum = false;
+                            runtime.default_model.clone_from(&status.default_model);
+                            runtime.default_effort.clone_from(&status.default_effort);
+                        }
+                    } else {
+                        runtime.available = wsl_host_ready && wsl_stopped;
+                        runtime.installed_version = None;
+                        runtime.available_version = None;
+                        runtime.min_version.clone_from(&status.min_version);
+                        runtime.below_minimum = false;
+                        runtime.default_model.clone_from(&status.default_model);
+                        runtime.default_effort.clone_from(&status.default_effort);
+                    }
+                    return runtime;
+                }
                 runtime.available = matches!(
                     status.effective_source,
                     Some(RuntimeCommandSource::Detected | RuntimeCommandSource::Override)

@@ -235,6 +235,12 @@ pub struct Session {
     /// Host-derived git worktree state and auto-detected base (#1213); older hosts send none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkout: Option<Checkout>,
+    /// Execution target (`Native` omitted on wire; `Wsl2` on WSL2 sessions, #988).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::wsl_paths::ExecutionTarget::is_native"
+    )]
+    pub execution_target: crate::wsl_paths::ExecutionTarget,
 }
 
 wire_enum!(CheckoutKind, Main, {

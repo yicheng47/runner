@@ -14,6 +14,8 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_rusqlite::{from_row, to_params_named};
 
+use runner_core::wsl_paths::ExecutionTarget;
+
 use crate::model::{
     CodexSpeed, LaunchDefinition, PromptDelivery, Session, SessionStatus, Timestamp,
 };
@@ -36,12 +38,19 @@ struct LaunchDefinitionRow {
     prompt_delivery: PromptDelivery,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     native_member_instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    execution_target: Option<ExecutionTarget>,
 }
 
 impl From<&LaunchDefinition> for LaunchDefinitionRow {
     fn from(definition: &LaunchDefinition) -> Self {
+        let (version, execution_target) = if definition.execution_target.is_native() {
+            (1, None)
+        } else {
+            (2, Some(definition.execution_target.clone()))
+        };
         Self {
-            version: 1,
+            version,
             claude_account: definition.claude_account.clone(),
             command: definition.command.clone(),
             args: definition.args.clone(),
@@ -54,6 +63,7 @@ impl From<&LaunchDefinition> for LaunchDefinitionRow {
             system_prompt: definition.system_prompt.clone(),
             prompt_delivery: definition.prompt_delivery,
             native_member_instructions: definition.native_member_instructions.clone(),
+            execution_target,
         }
     }
 }
@@ -62,12 +72,33 @@ impl TryFrom<LaunchDefinitionRow> for LaunchDefinition {
     type Error = String;
 
     fn try_from(row: LaunchDefinitionRow) -> Result<Self, Self::Error> {
-        if row.version != 1 {
-            return Err(format!(
-                "unsupported launch definition version: {}",
-                row.version
-            ));
-        }
+        let execution_target = match row.version {
+            1 => match row.execution_target {
+                None | Some(ExecutionTarget::Native) => ExecutionTarget::Native,
+                Some(ExecutionTarget::Wsl2 { .. }) => {
+                    return Err(
+                        "launch definition version 1 cannot specify a non-native execution_target"
+                            .to_owned(),
+                    );
+                }
+            },
+            2 => match row.execution_target {
+                Some(ExecutionTarget::Wsl2 { distro, user })
+                    if !distro.trim().is_empty() && !user.trim().is_empty() =>
+                {
+                    ExecutionTarget::Wsl2 { distro, user }
+                }
+                _ => {
+                    return Err(
+                        "launch definition version 2 requires a valid wsl2 execution_target"
+                            .to_owned(),
+                    );
+                }
+            },
+            other => {
+                return Err(format!("unsupported launch definition version: {other}"));
+            }
+        };
         let codex_speed: Option<CodexSpeed> = serde_json::from_value(
             row.runtime_options
                 .get("codex")
@@ -87,6 +118,7 @@ impl TryFrom<LaunchDefinitionRow> for LaunchDefinition {
             system_prompt: row.system_prompt,
             prompt_delivery: row.prompt_delivery,
             native_member_instructions: row.native_member_instructions,
+            execution_target,
         })
     }
 }
@@ -112,6 +144,11 @@ mod launch_definition_json {
     ) -> Result<Option<LaunchDefinition>, D::Error> {
         let json = Option::<String>::deserialize(deserializer)?;
         json.map(|json| {
+            if let Some(version) = super::unknown_launch_definition_version(Some(&json)) {
+                return Err(de::Error::custom(format!(
+                    "unsupported launch definition version: {version}"
+                )));
+            }
             let row: LaunchDefinitionRow =
                 serde_json::from_str(&json).map_err(de::Error::custom)?;
             LaunchDefinition::try_from(row).map_err(de::Error::custom)
@@ -168,6 +205,10 @@ pub struct SessionRowDb {
     pub agent_command: Option<String>,
     #[serde(rename = "launch_definition_json", with = "launch_definition_json")]
     pub launch_definition: Option<LaunchDefinition>,
+    /// Populated by tolerant list queries when `launch_definition_json` carries
+    /// a future schema version (`> 2`) so listing never breaks on downgrade.
+    #[serde(skip)]
+    pub unsupported_launch_definition_version: Option<u32>,
     pub last_cols: Option<u16>,
     pub last_rows: Option<u16>,
     /// Nonzero for both pending and in-flight launch-resume work.
@@ -197,9 +238,101 @@ impl SessionRowDb {
             agent_runtime: None,
             agent_command: None,
             launch_definition: None,
+            unsupported_launch_definition_version: None,
             last_cols: None,
             last_rows: None,
             resume_on_launch: false,
+        }
+    }
+
+    pub fn execution_target(&self) -> ExecutionTarget {
+        self.launch_definition
+            .as_ref()
+            .map(|definition| definition.execution_target.clone())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Deserialize)]
+struct SessionRowWithoutLaunch {
+    id: String,
+    mission_id: Option<String>,
+    project_id: Option<String>,
+    role_id: Option<String>,
+    slot_id: Option<String>,
+    cwd: Option<String>,
+    status: SessionStatus,
+    pid: Option<i64>,
+    #[serde(with = "crate::repo::serde::rfc3339_opt")]
+    started_at: Option<Timestamp>,
+    #[serde(with = "crate::repo::serde::rfc3339_opt")]
+    stopped_at: Option<Timestamp>,
+    agent_session_key: Option<String>,
+    #[serde(with = "crate::repo::serde::rfc3339_opt")]
+    archived_at: Option<Timestamp>,
+    title: Option<String>,
+    live_title: Option<String>,
+    #[serde(with = "crate::repo::serde::rfc3339_opt")]
+    pinned_at: Option<Timestamp>,
+    agent_runtime: Option<String>,
+    agent_command: Option<String>,
+    last_cols: Option<u16>,
+    last_rows: Option<u16>,
+    resume_on_launch: bool,
+}
+
+fn unknown_launch_definition_version(raw: Option<&str>) -> Option<u32> {
+    let raw = raw?;
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let version = value.get("version")?.as_u64()?;
+    if version != 1 && version != 2 {
+        u32::try_from(version).ok()
+    } else {
+        None
+    }
+}
+
+/// Decodes a `SessionRowDb` for list / overview queries while tolerating rows
+/// persisted by a newer Runner version (`launch_definition_json.version > 2`).
+fn decode_session_row_tolerant(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRowDb> {
+    match from_row::<SessionRowDb>(row) {
+        Ok(db_row) => Ok(db_row),
+        Err(strict_err) => {
+            let raw_launch: Option<String> = row.get("launch_definition_json").ok().flatten();
+            if let Some(version) = unknown_launch_definition_version(raw_launch.as_deref()) {
+                let base = from_row::<SessionRowWithoutLaunch>(row).map_err(de_err)?;
+                log::warn!(
+                    "sessions row {} carries unsupported launch_definition_json version {}; displaying read-only",
+                    base.id,
+                    version
+                );
+                Ok(SessionRowDb {
+                    id: base.id,
+                    mission_id: base.mission_id,
+                    project_id: base.project_id,
+                    role_id: base.role_id,
+                    slot_id: base.slot_id,
+                    cwd: base.cwd,
+                    status: base.status,
+                    pid: base.pid,
+                    started_at: base.started_at,
+                    stopped_at: base.stopped_at,
+                    agent_session_key: base.agent_session_key,
+                    archived_at: base.archived_at,
+                    title: base.title,
+                    live_title: base.live_title,
+                    pinned_at: base.pinned_at,
+                    agent_runtime: base.agent_runtime,
+                    agent_command: base.agent_command,
+                    launch_definition: None,
+                    unsupported_launch_definition_version: Some(version),
+                    last_cols: base.last_cols,
+                    last_rows: base.last_rows,
+                    resume_on_launch: base.resume_on_launch,
+                })
+            } else {
+                Err(de_err(strict_err))
+            }
         }
     }
 }
@@ -982,6 +1115,7 @@ pub struct MissionSessionRow {
     pub agent_model: Option<String>,
     pub agent_effort: Option<String>,
     pub lead: bool,
+    pub execution_target: ExecutionTarget,
 }
 
 fn session_from_row_db(row: SessionRowDb) -> rusqlite::Result<Session> {
@@ -1037,12 +1171,13 @@ pub fn list_for_mission(
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params![mission_id], |row| {
-        let db_row = from_row::<SessionRowDb>(row).map_err(de_err)?;
+        let db_row = decode_session_row_tolerant(row)?;
         let handle: String = row.get("handle")?;
         let runtime: String = row.get("role_runtime")?;
         let lead: bool = row.get("lead")?;
         let agent_session_key = db_row.agent_session_key.clone();
         let live_title = db_row.live_title.clone();
+        let execution_target = db_row.execution_target();
         let agent_model = known_launch_setting(
             db_row
                 .launch_definition
@@ -1064,6 +1199,7 @@ pub fn list_for_mission(
             agent_model,
             agent_effort,
             lead,
+            execution_target,
         })
     })?;
     rows.collect()
@@ -1078,9 +1214,7 @@ pub fn roster_rows_for_mission(
         "SELECT {} FROM sessions WHERE mission_id = ?1 ORDER BY rowid",
         select_list(COLUMNS)
     ))?;
-    let rows = stmt.query_map([mission_id], |row| {
-        from_row::<SessionRowDb>(row).map_err(de_err)
-    })?;
+    let rows = stmt.query_map([mission_id], decode_session_row_tolerant)?;
     rows.collect()
 }
 
@@ -1101,7 +1235,7 @@ const DIRECT_EXTRAS: &str = "r.handle    AS role_handle,
 
 fn direct_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DirectSessionRow> {
     Ok(DirectSessionRow {
-        row: from_row::<SessionRowDb>(row).map_err(de_err)?,
+        row: decode_session_row_tolerant(row)?,
         role_handle: row.get("role_handle")?,
         role_display_name: row.get("role_display_name")?,
     })
@@ -1373,7 +1507,9 @@ mod tests {
                 system_prompt: Some("Persona".into()),
                 prompt_delivery: PromptDelivery::Legacy,
                 native_member_instructions: None,
+                execution_target: ExecutionTarget::Native,
             }),
+            unsupported_launch_definition_version: None,
             last_cols: Some(132),
             last_rows: Some(41),
             resume_on_launch: true,
@@ -2171,6 +2307,7 @@ mod launch_definition_tests {
             system_prompt: None,
             prompt_delivery: PromptDelivery::Legacy,
             native_member_instructions: None,
+            execution_target: ExecutionTarget::Native,
             claude_account: Some(runner_core::protocol::ClaudeSessionAccount {
                 account_id: Some("work".into()),
                 folder: work.clone(),
@@ -2255,6 +2392,7 @@ mod launch_definition_tests {
             system_prompt: None,
             prompt_delivery: PromptDelivery::Legacy,
             native_member_instructions: None,
+            execution_target: ExecutionTarget::Native,
         };
         set_launch(&conn, &row.id, "codex", &definition).unwrap();
         let stored = get_row(&conn, &row.id).unwrap().unwrap();
@@ -2394,5 +2532,114 @@ mod launch_definition_tests {
             .launch_definition
             .unwrap();
         assert_eq!(round_trip, fallback);
+    }
+
+    #[test]
+    fn wsl2_launch_definition_writes_v2_and_round_trips_while_native_stays_v1() {
+        let pool = crate::db::open_in_memory().unwrap();
+        let conn = pool.get().unwrap();
+        let row = SessionRowDb::new_running("wsl-def".into());
+        insert(&conn, &row).unwrap();
+
+        let native = LaunchDefinition {
+            claude_account: None,
+            command: "codex".into(),
+            args: vec![],
+            env: BTreeMap::new(),
+            model: None,
+            effort: None,
+            codex_speed: None,
+            system_prompt: None,
+            prompt_delivery: PromptDelivery::Legacy,
+            native_member_instructions: None,
+            execution_target: ExecutionTarget::Native,
+        };
+        set_launch(&conn, &row.id, "codex", &native).unwrap();
+        let raw_v1: String = conn
+            .query_row(
+                "SELECT launch_definition_json FROM sessions WHERE id = 'wsl-def'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let val_v1: serde_json::Value = serde_json::from_str(&raw_v1).unwrap();
+        assert_eq!(val_v1["version"], 1);
+        assert!(val_v1.get("execution_target").is_none());
+
+        let mut wsl = native;
+        wsl.execution_target = ExecutionTarget::Wsl2 {
+            distro: "Ubuntu".into(),
+            user: "alice".into(),
+        };
+        set_launch(&conn, &row.id, "codex", &wsl).unwrap();
+        let raw_v2: String = conn
+            .query_row(
+                "SELECT launch_definition_json FROM sessions WHERE id = 'wsl-def'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let val_v2: serde_json::Value = serde_json::from_str(&raw_v2).unwrap();
+        assert_eq!(val_v2["version"], 2);
+        assert_eq!(val_v2["execution_target"]["type"], "wsl2");
+        assert_eq!(val_v2["execution_target"]["distro"], "Ubuntu");
+        assert_eq!(val_v2["execution_target"]["user"], "alice");
+
+        let decoded = get_row(&conn, &row.id).unwrap().unwrap();
+        assert_eq!(decoded.launch_definition.as_ref(), Some(&wsl));
+        assert_eq!(decoded.execution_target(), wsl.execution_target);
+
+        // Malformed v2 (missing execution_target) is rejected even on strict decode.
+        conn.execute(
+            "UPDATE sessions SET launch_definition_json = ?1 WHERE id = 'wsl-def'",
+            [r#"{"version":2,"command":"codex","args":[],"env":{},"model":null,"effort":null,"runtime_options":{},"system_prompt":null}"#],
+        )
+        .unwrap();
+        let err = get_row(&conn, &row.id).unwrap_err().to_string();
+        assert!(
+            err.contains("version 2 requires a valid wsl2 execution_target"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn list_queries_tolerate_future_launch_definition_version_without_breaking_other_rows() {
+        let pool = crate::db::open_in_memory().unwrap();
+        let conn = pool.get().unwrap();
+
+        let mut healthy = SessionRowDb::new_running("healthy-chat".into());
+        healthy.agent_runtime = Some("codex".into());
+        healthy.started_at = Some(chrono::Utc::now());
+        healthy.launch_definition = Some(crate::test_support::session_definition("codex", "codex"));
+        insert(&conn, &healthy).unwrap();
+
+        let mut future = SessionRowDb::new_running("future-chat".into());
+        future.agent_runtime = Some("codex".into());
+        future.started_at = Some(chrono::Utc::now());
+        insert(&conn, &future).unwrap();
+        conn.execute(
+            "UPDATE sessions SET launch_definition_json = ?1 WHERE id = 'future-chat'",
+            [r#"{"version":99,"future_only_field":true}"#],
+        )
+        .unwrap();
+
+        let listed = list_recent_direct(&conn).unwrap();
+        assert_eq!(listed.len(), 2);
+        let future_row = listed.iter().find(|r| r.row.id == "future-chat").unwrap();
+        assert!(future_row.row.launch_definition.is_none());
+        assert_eq!(
+            future_row.row.unsupported_launch_definition_version,
+            Some(99)
+        );
+
+        let direct = get_direct(&conn, "future-chat").unwrap().unwrap();
+        assert_eq!(direct.row.unsupported_launch_definition_version, Some(99));
+
+        // Strict single-row lookup still rejects unknown version.
+        let err = get_row(&conn, "future-chat").unwrap_err().to_string();
+        assert!(
+            err.contains("unsupported launch definition version: 99"),
+            "{err}"
+        );
     }
 }

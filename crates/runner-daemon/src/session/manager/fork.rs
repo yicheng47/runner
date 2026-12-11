@@ -1,5 +1,5 @@
 use super::*;
-use runner_core::protocol::socket::FORK_MATERIALIZE_TIMEOUT;
+use runner_core::protocol::socket::{FORK_MATERIALIZE_TIMEOUT, FORK_REQUEST_TIMEOUT};
 
 pub(super) fn run_headless_fork(
     spec: &SpawnSpec,
@@ -105,15 +105,27 @@ impl SessionManager {
             Some(role) => role,
             None => runtime_direct_role(effective_runtime, Some(&definition.command), None, None)?,
         };
+        let execution_target = source.execution_target();
+        let wsl_env = self.wsl().preflight_for_target(&pool, &execution_target)?;
         let role =
             crate::session::launch_definition::to_role(definition, effective_runtime, identity);
-        let mut role = self.resolve_role_executable(&role, &pool)?;
+        let mut role = self.resolve_role_executable_for_target(
+            &role,
+            &pool,
+            &execution_target,
+            wsl_env.as_ref(),
+        )?;
 
         role.args = crate::runtimes::for_key(&role.runtime)
             .permissions()
             .strip(&role.args);
 
-        let resolved_cwd = resolve_spawn_cwd(source.cwd.as_deref(), role.working_dir.as_deref());
+        let resolved_cwd = spawn_spec::resolve_spawn_cwd_for_target(
+            &execution_target,
+            source.cwd.as_deref(),
+            role.working_dir.as_deref(),
+            wsl_env.as_ref().map(|e| e.linux_home.as_str()),
+        );
         let Some(chat_cwd) = resolved_cwd.as_deref() else {
             return Err(Error::msg(
                 "home directory is unavailable; select a working directory before forking a chat",
@@ -139,6 +151,7 @@ impl SessionManager {
             });
         let adapter = crate::runtimes::for_key(&role.runtime);
         let mut fork_definition = definition.clone();
+        fork_definition.execution_target = execution_target.clone();
         let mut plan = adapter
             .fork_plan(source_key, &source_label)
             .ok_or_else(|| {
@@ -147,20 +160,22 @@ impl SessionManager {
                     role.runtime
                 ))
             })?;
-        if let Some(accounts) = adapter.accounts() {
-            let shell_env = self.shell_env.read().unwrap().vars.clone();
-            accounts.prepare_fork(
-                &crate::runtimes::AccountForkContext {
-                    pool: &pool,
-                    shell_env: &shell_env,
-                    source: definition,
-                    source_key,
-                    cwd: resolved_cwd.as_deref(),
-                },
-                &mut role,
-                &mut fork_definition,
-                &mut plan,
-            )?;
+        if !execution_target.is_wsl() {
+            if let Some(accounts) = adapter.accounts() {
+                let shell_env = self.shell_env.read().unwrap().vars.clone();
+                accounts.prepare_fork(
+                    &crate::runtimes::AccountForkContext {
+                        pool: &pool,
+                        shell_env: &shell_env,
+                        source: definition,
+                        source_key,
+                        cwd: resolved_cwd.as_deref(),
+                    },
+                    &mut role,
+                    &mut fork_definition,
+                    &mut plan,
+                )?;
+            }
         }
         let mut direct_env = BTreeMap::new();
         if !Runtime::parse(&role.runtime).is_some_and(Runtime::is_shell) {
@@ -184,6 +199,14 @@ impl SessionManager {
             initial_size,
             direct_env,
         );
+        let wsl_target = self.build_wsl_target_context(
+            &execution_target,
+            wsl_env.as_ref(),
+            Some((app_data_dir, &session_id)),
+            Some(Path::new(chat_cwd)),
+        )?;
+        spec.execution_target = execution_target.clone();
+        spec.wsl_target = wsl_target.clone();
 
         let launch_options = crate::db::runtime_launch_options(&pool)?
             .get(&role.runtime)
@@ -284,49 +307,86 @@ impl SessionManager {
 
         match plan {
             router::runtime::ForkPlan::Direct(plan) => {
-                let prompt_file = match direct_system_prompt
-                    .as_deref()
-                    .map(|body| {
-                        crate::session::system_prompt::write(app_data_dir, &session_id, body)
-                    })
-                    .transpose()
-                {
-                    Ok(file) => file,
-                    Err(error) => {
-                        let _ = delete_failed_fork(&pool, &session_id);
-                        events.updated(&SessionUpdatedEvent {
-                            session_id: session_id.clone(),
-                            mission_id: None,
-                        });
-                        return Err(error);
+                let mut wsl_private_files: Vec<String> = Vec::new();
+                let (prompt_file, wsl_prompt_path) = if let Some(wsl_env) = wsl_env.as_ref() {
+                    let linux_path = match direct_system_prompt
+                        .as_deref()
+                        .map(|body| {
+                            Self::stage_wsl_system_prompt(
+                                &execution_target,
+                                wsl_env,
+                                app_data_dir,
+                                &session_id,
+                                body,
+                            )
+                        })
+                        .transpose()
+                    {
+                        Ok(path) => path,
+                        Err(error) => {
+                            let _ = delete_failed_fork(&pool, &session_id);
+                            events.updated(&SessionUpdatedEvent {
+                                session_id: session_id.clone(),
+                                mission_id: None,
+                            });
+                            return Err(error);
+                        }
+                    };
+                    if let Some(ref p) = linux_path {
+                        wsl_private_files.push(p.clone());
                     }
+                    (None, linux_path.map(PathBuf::from))
+                } else {
+                    let file = match direct_system_prompt
+                        .as_deref()
+                        .map(|body| {
+                            crate::session::system_prompt::write(app_data_dir, &session_id, body)
+                        })
+                        .transpose()
+                    {
+                        Ok(file) => file,
+                        Err(error) => {
+                            let _ = delete_failed_fork(&pool, &session_id);
+                            events.updated(&SessionUpdatedEvent {
+                                session_id: session_id.clone(),
+                                mission_id: None,
+                            });
+                            return Err(error);
+                        }
+                    };
+                    (file, None)
                 };
+                let prompt_arg_path = wsl_prompt_path.as_deref().or_else(|| {
+                    prompt_file
+                        .as_ref()
+                        .and_then(crate::session::system_prompt::PromptFile::path)
+                });
                 let _ = self.apply_runtime_args_with_options(
                     &mut spec,
                     &role,
                     &plan,
                     app_data_dir,
-                    prompt_file
-                        .as_ref()
-                        .and_then(crate::session::system_prompt::PromptFile::path),
+                    prompt_arg_path,
                     None,
                     None,
                     Some(&pool),
                     &launch_options,
                 );
-                if let Some(accounts) = adapter.accounts() {
-                    if let Err(error) =
-                        accounts.apply_spawn_spec(&pool, &fork_definition, &role, &mut spec)
-                    {
-                        let _ = delete_failed_fork(&pool, &session_id);
-                        events.updated(&SessionUpdatedEvent {
-                            session_id: session_id.clone(),
-                            mission_id: None,
-                        });
-                        return Err(error);
+                if !execution_target.is_wsl() {
+                    if let Some(accounts) = adapter.accounts() {
+                        if let Err(error) =
+                            accounts.apply_spawn_spec(&pool, &fork_definition, &role, &mut spec)
+                        {
+                            let _ = delete_failed_fork(&pool, &session_id);
+                            events.updated(&SessionUpdatedEvent {
+                                session_id: session_id.clone(),
+                                mission_id: None,
+                            });
+                            return Err(error);
+                        }
                     }
                 }
-                if let Err(error) = self.seed_runtime_project_trust(
+                if let Err(error) = self.seed_runtime_project_trust_for_target(
                     &session_id,
                     &role.runtime,
                     spec.cwd.as_deref(),
@@ -334,6 +394,7 @@ impl SessionManager {
                     crate::runtimes::claude_code::spawned_config_dir(&spec.env),
                     None,
                     &spec.env,
+                    spec.wsl_target.as_ref(),
                 ) {
                     let _ = delete_failed_fork(&pool, &session_id);
                     events.updated(&SessionUpdatedEvent {
@@ -355,6 +416,25 @@ impl SessionManager {
                 }
                 let status_hooks_enabled = crate::runtimes::status_hooks_enabled(&spec.env);
                 let initial_cell_size = spec.initial_cell_size;
+                if let Some(wsl_env) = wsl_env.as_ref() {
+                    if let Err(error) = self.prepare_wsl_spawn_spec(
+                        &mut spec,
+                        &execution_target,
+                        wsl_env,
+                        app_data_dir,
+                        chat_cwd,
+                        &role.env,
+                        wsl_private_files,
+                    ) {
+                        drop(spawning);
+                        let _ = delete_failed_fork(&pool, &session_id);
+                        events.updated(&SessionUpdatedEvent {
+                            session_id: session_id.clone(),
+                            mission_id: None,
+                        });
+                        return Err(error);
+                    }
+                }
                 let (rt_session, output) = match self.spawn_runtime(spec) {
                     Ok(spawned) => spawned,
                     Err(error) => {
@@ -449,18 +529,24 @@ impl SessionManager {
                     .filter(|_| plan.resuming)
                     .map(|key| {
                         let runtime = role.runtime.clone();
-                        let account_origin = adapter
-                            .accounts()
-                            .and_then(|accounts| accounts.conversation_origin(&fork_definition));
+                        let account_origin = if execution_target.is_wsl() {
+                            None
+                        } else {
+                            adapter
+                                .accounts()
+                                .and_then(|accounts| accounts.conversation_origin(&fork_definition))
+                        };
                         let cwd = resolved_cwd.clone();
                         let env = self.probe_env(crate::runtimes::for_key(&runtime), &role.env);
+                        let wsl_target = wsl_target.clone();
                         Box::new(move || {
-                            super::output::conversation_exists(
+                            super::output::conversation_exists_for_target(
                                 crate::runtimes::for_key(&runtime),
                                 account_origin.as_deref(),
                                 cwd.as_deref(),
                                 &env,
                                 &key,
+                                wsl_target.as_ref(),
                             )
                         }) as super::output::ConversationCheck
                     });
@@ -497,7 +583,7 @@ impl SessionManager {
                 })
             }
             headless @ router::runtime::ForkPlan::Headless { .. } => {
-                if let Err(error) = self.seed_runtime_project_trust(
+                if let Err(error) = self.seed_runtime_project_trust_for_target(
                     &session_id,
                     &role.runtime,
                     spec.cwd.as_deref(),
@@ -505,6 +591,7 @@ impl SessionManager {
                     crate::runtimes::claude_code::spawned_config_dir(&spec.env),
                     None,
                     &spec.env,
+                    spec.wsl_target.as_ref(),
                 ) {
                     let _ = delete_failed_fork(&pool, &session_id);
                     events.updated(&SessionUpdatedEvent {
@@ -514,7 +601,15 @@ impl SessionManager {
                     return Err(error);
                 }
                 let materialize_started_at = Instant::now();
-                let fork_key = match run_headless_fork(&spec, &headless, FORK_MATERIALIZE_TIMEOUT) {
+                // Keep WSL2 pre-flight boot + headless fork materialization
+                // inside `FORK_REQUEST_TIMEOUT` (150 s) with a safe minimum.
+                let materialize_timeout = if wsl_env.is_some() {
+                    let remaining = FORK_REQUEST_TIMEOUT.saturating_sub(fork_started_at.elapsed());
+                    FORK_MATERIALIZE_TIMEOUT.min(remaining.max(Duration::from_secs(15)))
+                } else {
+                    FORK_MATERIALIZE_TIMEOUT
+                };
+                let fork_key = match run_headless_fork(&spec, &headless, materialize_timeout) {
                     Ok(key) => key,
                     Err(error) => {
                         log::info!(

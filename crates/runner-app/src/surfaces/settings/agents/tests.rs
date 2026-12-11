@@ -82,6 +82,9 @@ fn runtime(state: RuntimeRowState) -> RuntimeExecutableStatus {
         min_version: Some("0.149.0".into()),
         below_minimum: false,
         sign_in: Default::default(),
+        execution_preference: Default::default(),
+        wsl_supported: true,
+        wsl: None,
     }
 }
 
@@ -97,6 +100,7 @@ fn status(runtime: RuntimeExecutableStatus, checking: bool) -> RuntimeStatusResp
         },
         npm_available: true,
         runtimes: vec![runtime],
+        wsl: None,
     }
 }
 
@@ -571,6 +575,7 @@ fn test_catalog() -> Vec<RuntimeCatalogEntry> {
             default_effort: None,
             models: Vec::new(),
             efforts: Vec::new(),
+            wsl_distro: None,
         })
         .collect()
 }
@@ -1147,6 +1152,7 @@ fn unavailable_default_waits_for_discovery_then_clears() {
         default_effort: None,
         models: Vec::new(),
         efforts: Vec::new(),
+        wsl_distro: None,
     }];
     let mut settings = AppSettings {
         default_runtime: "codex".into(),

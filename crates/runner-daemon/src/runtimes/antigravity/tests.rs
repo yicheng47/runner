@@ -109,6 +109,7 @@ fn antigravity_settings_inject_title_hook_across_launches_and_respect_role_setti
             codex_tui_workspace: false,
             system_prompt: None,
             first_turn,
+            target: None,
         });
         let settings_str = args
             .windows(2)
@@ -198,6 +199,7 @@ fn antigravity_settings_inject_title_hook_across_launches_and_respect_role_setti
             codex_tui_workspace: false,
             system_prompt: None,
             first_turn: Some("first turn"),
+            target: None,
         });
         assert!(
             !args.iter().any(|arg| arg.contains("settings")),

@@ -675,7 +675,7 @@ fn resolve_checkout(core: &AppCore, root: &Path) -> Result<(Git, RepoPaths)> {
     fs::check_root(root)?;
     let git = core
         .files
-        .git()
+        .git_for(root)
         .ok_or_else(|| Error::msg("git is not on PATH"))?;
     let repo = git
         .try_rev_parse(root)?

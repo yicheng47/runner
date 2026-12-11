@@ -795,6 +795,19 @@ impl NativeRoot {
                             )
                             .label(crate::i18n::text("ui.starting_terminal"))
                             .into_any_element()
+                        } else if let runner_core::wsl_paths::ExecutionTarget::Wsl2 {
+                            distro, ..
+                        } = &entry.execution_target
+                        {
+                            SessionOverlay::transition(
+                                format!("resuming-{session_id}"),
+                                SessionOverlayKind::Resuming,
+                            )
+                            .label(crate::i18n::tf(
+                                "wsl.starting_distro",
+                                &[("distro", distro.clone())],
+                            ))
+                            .into_any_element()
                         } else {
                             SessionOverlay::transition(
                                 format!("resuming-{session_id}"),
@@ -809,12 +822,24 @@ impl NativeRoot {
                             SessionOverlayKind::Starting,
                         );
                         Some(
-                            match starting_overlay_label(
-                                &entry.identity.runtime,
-                                fork_materializing,
-                            ) {
-                                Some(label) => overlay.label(label).into_any_element(),
-                                None => overlay.into_any_element(),
+                            if let runner_core::wsl_paths::ExecutionTarget::Wsl2 {
+                                distro, ..
+                            } = &entry.execution_target
+                            {
+                                overlay
+                                    .label(crate::i18n::tf(
+                                        "wsl.starting_distro",
+                                        &[("distro", distro.clone())],
+                                    ))
+                                    .into_any_element()
+                            } else {
+                                match starting_overlay_label(
+                                    &entry.identity.runtime,
+                                    fork_materializing,
+                                ) {
+                                    Some(label) => overlay.label(label).into_any_element(),
+                                    None => overlay.into_any_element(),
+                                }
                             },
                         )
                     }
@@ -844,32 +869,47 @@ impl NativeRoot {
                                     let archive_tab = layout.id.clone();
                                     let archive_pane = pane_id.clone();
                                     let resume_pane = pane_id.clone();
+                                    let wsl_interrupted = match &entry.execution_target {
+                                        runner_core::wsl_paths::ExecutionTarget::Wsl2 {
+                                            distro,
+                                            ..
+                                        } if status == SessionStatus::Crashed => {
+                                            Some(distro.clone())
+                                        }
+                                        _ => None,
+                                    };
+                                    let subtitle = if let Some(distro) = &wsl_interrupted {
+                                        crate::i18n::tf(
+                                            "wsl.interrupted_body",
+                                            &[("distro", distro.clone())],
+                                        )
+                                    } else {
+                                        entry
+                                            .local
+                                            .as_ref()
+                                            .and_then(|entry| self.claude_paused_text(entry, cx))
+                                            .map_or_else(
+                                                || ended_subtitle(status, resumable, exit_code),
+                                                |account| {
+                                                    if !resumable
+                                                        || status == SessionStatus::Crashed
+                                                    {
+                                                        format!(
+                                                            "{} {account}",
+                                                            ended_subtitle(
+                                                                status, resumable, exit_code
+                                                            )
+                                                        )
+                                                    } else {
+                                                        account
+                                                    }
+                                                },
+                                            )
+                                    };
                                     Some(
                                         SessionOverlay::ended(
                                             format!("ended-{session_id}"),
-                                            entry
-                                                .local
-                                                .as_ref()
-                                                .and_then(|entry| {
-                                                    self.claude_paused_text(entry, cx)
-                                                })
-                                                .map_or_else(
-                                                    || ended_subtitle(status, resumable, exit_code),
-                                                    |account| {
-                                                        if !resumable
-                                                            || status == SessionStatus::Crashed
-                                                        {
-                                                            format!(
-                                                                "{} {account}",
-                                                                ended_subtitle(
-                                                                    status, resumable, exit_code
-                                                                )
-                                                            )
-                                                        } else {
-                                                            account
-                                                        }
-                                                    },
-                                                ),
+                                            subtitle,
                                             move |window, cx| {
                                                 resume_root.update(cx, |this, cx| {
                                                     this.resume_chat(
@@ -892,6 +932,10 @@ impl NativeRoot {
                                                 });
                                             },
                                         )
+                                        .when(wsl_interrupted.is_some(), |overlay| {
+                                            overlay
+                                                .title(crate::i18n::text("wsl.interrupted_title"))
+                                        })
                                         .when_some(
                                             start_action_shortcut(
                                                 "resume-session",

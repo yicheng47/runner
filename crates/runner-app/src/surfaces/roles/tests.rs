@@ -28,6 +28,7 @@ fn runtime_with_defaults(
         default_effort: default_effort.map(str::to_owned),
         models: Vec::new(),
         efforts: Vec::new(),
+        wsl_distro: None,
     }
 }
 
@@ -464,6 +465,7 @@ fn chat_launch_definition(role: &Role) -> runner_daemon::model::LaunchDefinition
         system_prompt: role.system_prompt.clone(),
         prompt_delivery: runner_daemon::model::PromptDelivery::Legacy,
         native_member_instructions: None,
+        execution_target: Default::default(),
     }
 }
 

@@ -1168,19 +1168,48 @@ Usage: runner mission add-role [OPTIONS] <MISSION> <ROLE>
 
 Arguments:
   <MISSION>
+
+
   <ROLE>
+
 
 Options:
       --handle <HANDLE>
-      --json                   Print the tool result as exact JSON
-  -q                           Print only result IDs
+
+
+      --json
+          Print the tool result as exact JSON
+
+  -q
+          Print only result IDs
+
       --runtime <RUNTIME>
+
+
       --model <MODEL>
+
+
       --effort <EFFORT>
-      --speed <SPEED>          [possible values: inherit, standard, fast]
+
+
+      --speed <SPEED>
+          [possible values: inherit, standard, fast]
+
       --task <TASK>
+
+
       --task-file <TASK_FILE>
-  -h, --help                   Print help
+
+
+      --target <TARGET>
+          Execution environment override on Windows: native or wsl
+
+          Possible values:
+          - native: Run natively on the host OS
+          - wsl:    Run inside the default WSL2 distribution (Windows only)
+
+  -h, --help
+          Print help (see a summary with '-h')
 ```
 
 ## runner mission remove-role
@@ -1451,18 +1480,49 @@ Usage: runner chat start [OPTIONS] [ROLE]
 Arguments:
   [ROLE]
 
+
 Options:
-      --json                 Print the tool result as exact JSON
-      --runtime <RUNTIME>    Start a role-free chat with this runtime
-      --model <MODEL>        Model override
-  -q                         Print only result IDs
-      --effort <EFFORT>      Reasoning effort override
-      --speed <SPEED>        Codex Speed override: inherit, standard, or fast [possible values: inherit, standard, fast]
-      --project <PROJECT>    Project ID or exact name whose directory the chat uses
-      --cwd <CWD>            Chat directory; defaults to the current directory
-      --worktree <WORKTREE>  Create or reuse a linked git worktree for the chat
-      --base <BASE>          Base ref for a new worktree branch; requires --worktree
-  -h, --help                 Print help
+      --json
+          Print the tool result as exact JSON
+
+      --runtime <RUNTIME>
+          Start a role-free chat with this runtime
+
+      --model <MODEL>
+          Model override
+
+  -q
+          Print only result IDs
+
+      --effort <EFFORT>
+          Reasoning effort override
+
+      --speed <SPEED>
+          Codex Speed override: inherit, standard, or fast
+
+          [possible values: inherit, standard, fast]
+
+      --project <PROJECT>
+          Project ID or exact name whose directory the chat uses
+
+      --cwd <CWD>
+          Chat directory; defaults to the current directory
+
+      --worktree <WORKTREE>
+          Create or reuse a linked git worktree for the chat
+
+      --base <BASE>
+          Base ref for a new worktree branch; requires --worktree
+
+      --target <TARGET>
+          Execution environment override on Windows: native or wsl
+
+          Possible values:
+          - native: Run natively on the host OS
+          - wsl:    Run inside the default WSL2 distribution (Windows only)
+
+  -h, --help
+          Print help (see a summary with '-h')
 ```
 
 ## runner session

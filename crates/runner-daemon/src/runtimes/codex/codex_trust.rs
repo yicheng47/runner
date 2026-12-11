@@ -1,7 +1,8 @@
 use crate::runtimes::helpers::{
-    is_broad_trust_root, resolve_config_write_path, resolve_project_trust_root,
-    write_config_atomically,
+    is_broad_trust_root, is_broad_wsl_trust_root, resolve_config_write_path,
+    resolve_project_trust_root, resolve_project_trust_root_with_wsl, write_config_atomically,
 };
+use crate::runtimes::RuntimeTargetContext;
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
@@ -54,7 +55,7 @@ pub(crate) fn seed_hook_server() -> Result<()> {
     Ok(())
 }
 
-fn seed_hook_server_at(config_path: &Path) -> Result<()> {
+pub(crate) fn seed_hook_server_at(config_path: &Path) -> Result<()> {
     let _guard = CONFIG_LOCK
         .lock()
         .map_err(|_| Error::msg("codex trust config lock poisoned"))?;
@@ -149,6 +150,116 @@ pub(crate) fn seed_project_trust_at_with_home(
 
     write_config_atomically(&write_path, doc.to_string().as_bytes())?;
     Ok(())
+}
+
+pub(crate) fn seed_project_trust_for_wsl(
+    host_cwd: &Path,
+    config_path: &Path,
+    wsl: &RuntimeTargetContext,
+) -> Result<()> {
+    let wsl_pair = wsl
+        .wsl_distro()
+        .map(|distro| (distro, wsl.automount_root.as_str()));
+    let host_root = resolve_project_trust_root_with_wsl(host_cwd, wsl_pair)?;
+    let Some(linux_root) = wsl
+        .translate_host_path_to_target(&host_root)
+        .or_else(|| wsl.target_cwd.clone())
+    else {
+        return Ok(());
+    };
+    if is_broad_wsl_trust_root(&linux_root, wsl.target_home.as_deref()) {
+        log::debug!(
+            "skipping broad WSL2 codex project trust root: cwd={} root={linux_root}",
+            host_cwd.display()
+        );
+        return Ok(());
+    }
+    seed_project_trust_key_at(&linux_root, config_path)
+}
+
+pub(crate) fn seed_project_trust_key_at(project_key: &str, config_path: &Path) -> Result<()> {
+    let _guard = CONFIG_LOCK
+        .lock()
+        .map_err(|_| Error::msg("codex trust config lock poisoned"))?;
+    let write_path = resolve_config_write_path(config_path)?;
+    let raw = if write_path.exists() {
+        fs::read_to_string(&write_path)
+            .map_err(|e| Error::msg(format!("read {}: {e}", write_path.display())))?
+    } else {
+        String::new()
+    };
+    let mut doc: toml_edit::DocumentMut = raw
+        .parse()
+        .map_err(|e| Error::msg(format!("parse {}: {e}", write_path.display())))?;
+
+    if doc.get("projects").is_none() {
+        let mut projects = toml_edit::Table::new();
+        projects.set_implicit(true);
+        doc["projects"] = toml_edit::Item::Table(projects);
+    }
+    let projects = doc["projects"]
+        .as_table_mut()
+        .ok_or_else(|| Error::msg("projects is not a table"))?;
+
+    if let Some(project) = projects.get_mut(project_key) {
+        let table = project
+            .as_table_mut()
+            .ok_or_else(|| Error::msg(format!("projects.{project_key} is not a table")))?;
+        if table.contains_key("trust_level") {
+            return Ok(());
+        }
+        table["trust_level"] = toml_edit::value("trusted");
+    } else {
+        let mut project = toml_edit::Table::new();
+        project["trust_level"] = toml_edit::value("trusted");
+        projects.insert(project_key, toml_edit::Item::Table(project));
+    }
+
+    write_config_atomically(&write_path, doc.to_string().as_bytes())?;
+    Ok(())
+}
+
+/// Case-sensitive WSL2/Linux variant of [`trust_decided`] (#988). Never folds
+/// case even when `runnerd` is compiled for Windows.
+pub(crate) fn trust_decided_for_wsl(
+    host_cwd: &Path,
+    config_path: &Path,
+    wsl: &RuntimeTargetContext,
+) -> bool {
+    let wsl_pair = wsl
+        .wsl_distro()
+        .map(|distro| (distro, wsl.automount_root.as_str()));
+    let linux_cwd = wsl
+        .target_cwd
+        .clone()
+        .or_else(|| wsl.translate_host_path_to_target(host_cwd));
+    let linux_root = resolve_project_trust_root_with_wsl(host_cwd, wsl_pair)
+        .ok()
+        .and_then(|root| wsl.translate_host_path_to_target(&root));
+    trust_decided_linux_keys(linux_cwd.as_deref(), linux_root.as_deref(), config_path)
+}
+
+pub(crate) fn trust_decided_linux_keys(
+    linux_cwd: Option<&str>,
+    linux_root: Option<&str>,
+    config_path: &Path,
+) -> bool {
+    let Ok(raw) = fs::read_to_string(config_path) else {
+        return false;
+    };
+    let Ok(doc) = raw.parse::<toml_edit::DocumentMut>() else {
+        return false;
+    };
+    let Some(projects) = doc.get("projects").and_then(|item| item.as_table_like()) else {
+        return false;
+    };
+    let entry = |key: &str| projects.get(key);
+    linux_cwd
+        .and_then(entry)
+        .or_else(|| linux_root.and_then(entry))
+        .and_then(|project| project.get("trust_level"))
+        .and_then(|level| level.as_str())
+        .is_some_and(|level| matches!(level, "trusted" | "untrusted"))
 }
 
 /// Whether `config_path` holds a trust decision for a Codex started in `cwd`, so Codex

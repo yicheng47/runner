@@ -197,6 +197,7 @@ fn typed_remote_requests_keep_computer_scope_dimensions_defaults_and_host_paths(
                 effort: Some("high".into()),
                 speed: Some(runner_core::protocol::model::CodexSpeed::Fast),
                 task: Some("Review changes".into()),
+                execution_target: None,
             },
             Some((120, 40)),
         )
@@ -295,6 +296,7 @@ fn remote_mission_role_actions_require_advertised_capabilities() {
         effort: None,
         speed: None,
         task: None,
+        execution_target: None,
     };
     assert!(client
         .mission_add_role(input.clone(), Some((80, 24)))
@@ -623,6 +625,7 @@ fn local_workspace_mutations_keep_daemon_requests_arguments_and_errors() {
                 cols: Some(101),
                 rows: Some(37),
                 initial_prompt: Some("Check workspace".into()),
+                execution_target: None,
             },
         }
     );
@@ -648,6 +651,7 @@ fn local_workspace_mutations_keep_daemon_requests_arguments_and_errors() {
                 cols: Some(101),
                 rows: Some(37),
                 initial_prompt: Some("Check workspace".into()),
+                execution_target: None,
             },
         }
     );
@@ -780,6 +784,7 @@ fn local_workspace_mutations_keep_daemon_requests_arguments_and_errors() {
         effort: Some("high".into()),
         speed: Some(CodexSpeed::Fast),
         task: Some("Review".into()),
+        execution_target: None,
     };
     dispatch!(
         client.mission_add_role(add_role_input.clone(), Some((90, 30))),
@@ -1019,6 +1024,7 @@ fn local_mission_resume_preserves_concurrent_refresh_partial_failure_and_dimensi
         agent_effort: None,
         lead: false,
         agent_session_key: None,
+        execution_target: Default::default(),
     };
     let list = || Request::session_list {
         mission_id: "mission".into(),

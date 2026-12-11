@@ -69,6 +69,218 @@ pub(crate) fn apply_launch_options(
     role
 }
 
+/// OS environment of the spawned agent process (as opposed to the host OS
+/// running `runnerd`, #988).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TargetOs {
+    #[default]
+    Host,
+    Linux,
+}
+
+impl TargetOs {
+    pub const fn is_windows(self) -> bool {
+        match self {
+            Self::Host => cfg!(windows),
+            Self::Linux => false,
+        }
+    }
+
+    pub const fn is_linux(self) -> bool {
+        match self {
+            Self::Host => cfg!(target_os = "linux"),
+            Self::Linux => true,
+        }
+    }
+}
+
+/// Unified host-vs-target context passed into runtime adapters so Windows
+/// `runnerd` can drive Linux agents inside WSL2 without sprinkling `cfg!(windows)`
+/// or per-runtime WSL branches across adapters (#988).
+#[derive(Debug, Clone)]
+pub struct RuntimeTargetContext {
+    pub target_os: TargetOs,
+    pub execution_target: runner_core::wsl_paths::ExecutionTarget,
+    /// Linux `$HOME` when targeting WSL2.
+    pub target_home: Option<String>,
+    /// Linux working directory (e.g. `/home/alice/repo`) when targeting WSL2.
+    pub target_cwd: Option<String>,
+    /// Host-accessible path to the agent's home (`\\wsl.localhost\<distro>\<linux_home>`).
+    pub host_home: Option<PathBuf>,
+    /// Host-accessible path to the working directory.
+    pub host_cwd: Option<PathBuf>,
+    /// Per-session Linux staging dir (`<wsl_home>/.cache/runner[-dev]/sessions/<id>`).
+    pub target_session_dir: Option<String>,
+    /// Host UNC path to the per-session staging dir.
+    pub host_session_dir: Option<PathBuf>,
+    /// Target-side `runner` executable (`<linux_session_dir>/bin/runner`).
+    pub target_runner_exe: Option<String>,
+    /// Distro automount root (e.g. `"/mnt"`).
+    pub automount_root: String,
+    /// Captured Linux login-shell env (for headless fork bootstrap & env overrides).
+    pub captured_env: std::collections::BTreeMap<String, String>,
+}
+
+impl Default for RuntimeTargetContext {
+    fn default() -> Self {
+        Self::host()
+    }
+}
+
+impl RuntimeTargetContext {
+    pub fn host() -> Self {
+        Self {
+            target_os: TargetOs::Host,
+            execution_target: runner_core::wsl_paths::ExecutionTarget::Native,
+            target_home: None,
+            target_cwd: None,
+            host_home: None,
+            host_cwd: None,
+            target_session_dir: None,
+            host_session_dir: None,
+            target_runner_exe: None,
+            automount_root: runner_core::wsl_paths::DEFAULT_AUTOMOUNT_ROOT.to_owned(),
+            captured_env: std::collections::BTreeMap::new(),
+        }
+    }
+
+    pub fn for_wsl(
+        execution_target: &runner_core::wsl_paths::ExecutionTarget,
+        wsl_env: &crate::wsl::WslSessionEnv,
+        session_staging: Option<(&Path, &str)>,
+        host_cwd: Option<&Path>,
+        target_cwd: Option<String>,
+    ) -> Option<Self> {
+        let runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, .. } = execution_target else {
+            return None;
+        };
+        let host_home = PathBuf::from(runner_core::wsl_paths::linux_to_wsl_unc(
+            distro,
+            &wsl_env.linux_home,
+        ));
+        let (target_session_dir, host_session_dir, target_runner_exe) =
+            if let Some((app_data_dir, session_id)) = session_staging {
+                let linux_dir =
+                    crate::wsl::session_dir_linux(&wsl_env.linux_home, app_data_dir, session_id);
+                let unc_dir = crate::wsl::session_dir_unc(
+                    distro,
+                    &wsl_env.linux_home,
+                    app_data_dir,
+                    session_id,
+                );
+                let runner_exe = format!("{linux_dir}/bin/runner");
+                (Some(linux_dir), Some(unc_dir), Some(runner_exe))
+            } else {
+                (None, None, None)
+            };
+        let target_cwd = target_cwd.or_else(|| {
+            host_cwd.and_then(|cwd| {
+                runner_core::wsl_paths::host_to_linux_path(
+                    distro,
+                    &cwd.to_string_lossy(),
+                    &wsl_env.automount_root,
+                )
+                .ok()
+            })
+        });
+        Some(Self {
+            target_os: TargetOs::Linux,
+            execution_target: execution_target.clone(),
+            target_home: Some(wsl_env.linux_home.clone()),
+            target_cwd,
+            host_home: Some(host_home),
+            host_cwd: host_cwd.map(Path::to_path_buf),
+            target_session_dir,
+            host_session_dir,
+            target_runner_exe,
+            automount_root: wsl_env.automount_root.clone(),
+            captured_env: wsl_env.env.clone(),
+        })
+    }
+
+    pub fn is_wsl(&self) -> bool {
+        self.execution_target.is_wsl()
+    }
+
+    pub fn wsl_distro(&self) -> Option<&str> {
+        self.execution_target.wsl_distro()
+    }
+
+    pub fn translate_host_path_to_target(&self, host_path: &Path) -> Option<String> {
+        let distro = self.wsl_distro()?;
+        runner_core::wsl_paths::host_to_linux_path(
+            distro,
+            &host_path.to_string_lossy(),
+            &self.automount_root,
+        )
+        .ok()
+    }
+
+    pub fn translate_target_path_to_host(&self, target_path: &str) -> PathBuf {
+        translate_target_transcript_path(
+            &self.execution_target,
+            &self.automount_root,
+            PathBuf::from(target_path),
+        )
+    }
+
+    /// Resolves a Linux path-valued env override (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`,
+    /// `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR`) into its host-accessible
+    /// path (`\\wsl.localhost\<distro>\…` or Windows drive path).
+    pub fn resolve_target_env_dir_on_host(
+        &self,
+        raw: &str,
+        base_target_cwd: Option<&str>,
+    ) -> Option<PathBuf> {
+        let distro = self.wsl_distro()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let expanded = if trimmed == "~" {
+            self.target_home.clone()?
+        } else if let Some(rest) = trimmed.strip_prefix("~/") {
+            let home = self.target_home.as_deref()?.trim_end_matches('/');
+            format!("{home}/{rest}")
+        } else if trimmed.starts_with('/') {
+            trimmed.to_owned()
+        } else {
+            let base = base_target_cwd
+                .or(self.target_cwd.as_deref())
+                .or(self.target_home.as_deref())?
+                .trim_end_matches('/');
+            format!("{base}/{trimmed}")
+        };
+        Some(PathBuf::from(runner_core::wsl_paths::linux_to_host_path(
+            distro,
+            &expanded,
+            &self.automount_root,
+        )))
+    }
+}
+
+/// Shared hook transcript-path mapper used by `ClaudeStatusWatcher`,
+/// `CodexStatusWatcher`, and `PiStatusWatcher` (#988).
+pub(crate) fn translate_target_transcript_path(
+    target: &runner_core::wsl_paths::ExecutionTarget,
+    automount_root: &str,
+    raw: PathBuf,
+) -> PathBuf {
+    let runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, .. } = target else {
+        return raw;
+    };
+    let text = raw.to_string_lossy();
+    if text.starts_with('/') {
+        PathBuf::from(runner_core::wsl_paths::linux_to_host_path(
+            distro,
+            &text,
+            automount_root,
+        ))
+    } else {
+        raw
+    }
+}
+
 pub struct LaunchContext<'a> {
     pub default_model: Option<&'a str>,
     pub env: &'a std::collections::BTreeMap<String, String>,
@@ -84,6 +296,17 @@ pub struct LaunchContext<'a> {
     pub codex_tui_workspace: bool,
     pub system_prompt: Option<&'a str>,
     pub first_turn: Option<&'a str>,
+    pub target: Option<&'a RuntimeTargetContext>,
+}
+
+impl LaunchContext<'_> {
+    pub fn target_os(&self) -> TargetOs {
+        self.target.map_or(TargetOs::Host, |t| t.target_os)
+    }
+
+    pub fn wsl_target(&self) -> Option<&RuntimeTargetContext> {
+        self.target.filter(|t| t.is_wsl())
+    }
 }
 
 #[derive(Default)]
@@ -142,6 +365,13 @@ impl PromptChannels {
 pub struct ProbeContext<'a> {
     pub cwd: Option<&'a str>,
     pub role_env: &'a HashMap<String, String>,
+    pub target: Option<&'a RuntimeTargetContext>,
+}
+
+impl ProbeContext<'_> {
+    pub fn wsl_target(&self) -> Option<&RuntimeTargetContext> {
+        self.target.filter(|t| t.is_wsl())
+    }
 }
 
 #[derive(Default)]
@@ -172,6 +402,7 @@ pub struct CaptureContext {
     pub stop: Arc<AtomicBool>,
     pub pool: Arc<crate::db::DbPool>,
     pub events: Arc<dyn crate::session::manager::SessionEvents>,
+    pub target: Option<RuntimeTargetContext>,
 }
 
 pub struct PrepareCaptureContext<'a> {
@@ -184,6 +415,7 @@ pub struct PrepareCaptureContext<'a> {
     pub(crate) initial_key: Option<&'a str>,
     pub(crate) fresh: bool,
     pub(crate) pool: &'a crate::db::DbPool,
+    pub(crate) target: Option<&'a RuntimeTargetContext>,
 }
 
 #[derive(Default)]
@@ -642,6 +874,17 @@ pub trait RuntimeAdapter: Send + Sync {
     ) -> crate::error::Result<()> {
         Ok(())
     }
+    fn seed_trust_for_target(
+        &self,
+        session_id: &str,
+        cwd: Option<&Path>,
+        copilot_home: Option<&str>,
+        claude_config_dir: Option<&str>,
+        env: &std::collections::BTreeMap<String, String>,
+        _target: Option<&RuntimeTargetContext>,
+    ) -> crate::error::Result<()> {
+        self.seed_trust(session_id, cwd, copilot_home, claude_config_dir, env)
+    }
     fn capture_prompt(
         &self,
         _session_id: &str,
@@ -711,8 +954,24 @@ pub trait RuntimeAdapter: Send + Sync {
     ) -> bool {
         false
     }
+    fn starts_trusted_for_target(
+        &self,
+        cwd: Option<&Path>,
+        args: &[String],
+        env: &std::collections::BTreeMap<String, String>,
+        _target: Option<&RuntimeTargetContext>,
+    ) -> bool {
+        self.starts_trusted(cwd, args, env)
+    }
     fn mission_dir_args(&self, _dir: Option<&Path>) -> Vec<String> {
         Vec::new()
+    }
+    fn mission_dir_args_for_target(
+        &self,
+        dir: Option<&Path>,
+        _target: Option<&RuntimeTargetContext>,
+    ) -> Vec<String> {
+        self.mission_dir_args(dir)
     }
     fn fork_plan(&self, _source_key: &str, _source_label: &str) -> Option<ForkPlan> {
         None

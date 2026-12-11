@@ -282,7 +282,7 @@ pub(crate) fn consume_resume_on_launch_with_config(
     if consumer.is_stopped() {
         return Ok(AutoResumeReport::default());
     }
-    let drawer_session_ids = {
+    let drawer_session_ids: HashSet<String> = {
         let conn = core.db.get().map_err(|error| {
             crate::error::Error::msg(format!("get launch-resume connection: {error}"))
         })?;
@@ -295,6 +295,47 @@ pub(crate) fn consume_resume_on_launch_with_config(
             .flat_map(|row| repo::node::drawer_session_ids(&row))
             .collect()
     };
+    if enabled && !consumer.is_stopped() {
+        // Pre-boot distinct queued WSL2 distributions once under WSL_BOOT_TIMEOUT
+        // (30 s) outside each worker's 10 s LAUNCH_RESUME_STALL_TIMEOUT (#988).
+        let wsl_distros: Vec<String> = {
+            let conn = core.db.get().map_err(|error| {
+                crate::error::Error::msg(format!("get launch-resume connection: {error}"))
+            })?;
+            let ids = repo::session::resume_on_launch_ids(&conn).unwrap_or_default();
+            let mut seen = HashSet::new();
+            let mut distros = Vec::new();
+            for id in ids {
+                if drawer_session_ids.contains(&id) {
+                    continue;
+                }
+                if let Ok(Some(row)) = repo::session::get_row(&conn, &id) {
+                    if let Some(distro) = row.execution_target().wsl_distro() {
+                        if seen.insert(distro.to_ascii_lowercase()) {
+                            distros.push(distro.to_owned());
+                        }
+                    } else if let Some(unc) = row
+                        .cwd
+                        .as_deref()
+                        .and_then(runner_core::wsl_paths::parse_wsl_unc)
+                    {
+                        if seen.insert(unc.distro.to_ascii_lowercase()) {
+                            distros.push(unc.distro);
+                        }
+                    }
+                }
+            }
+            distros
+        };
+        for distro in wsl_distros {
+            if consumer.is_stopped() {
+                break;
+            }
+            if let Err(error) = core.wsl.ensure_distro_ready(&distro, None, Some(&core.db)) {
+                log::warn!("launch-resume WSL2 pre-boot failed for `{distro}`: {error}");
+            }
+        }
+    }
     let resume_core = core.clone();
     let settle_core = core.clone();
     consume_launch_claims_concurrent_until(

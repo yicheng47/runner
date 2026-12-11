@@ -3744,6 +3744,9 @@ fn test_runtime_status(
         min_version: None,
         below_minimum: false,
         sign_in: Default::default(),
+        execution_preference: Default::default(),
+        wsl_supported: runner_core::wsl_paths::wsl_v1_supported(name),
+        wsl: None,
     }
 }
 
@@ -3970,6 +3973,7 @@ fn settings_find_shortcut_focuses_visible_search_selects_query_and_resets_pane_s
                         RuntimeRowState::NotFound,
                     ),
                 ],
+                wsl: None,
             },
             cx,
         );

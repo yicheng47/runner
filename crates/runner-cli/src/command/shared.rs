@@ -435,6 +435,8 @@ pub(super) fn parse_runtime_mappings(
 
 pub(super) fn write_file_atomic(path: &Path, content: &str) -> Result<String, CliError> {
     use std::io::Write as _;
+    let resolved = resolve_host_path(path)?;
+    let path = resolved.as_path();
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -521,16 +523,17 @@ pub(super) fn read_template_file(path: &Path) -> Result<String, CliError> {
             }
         })
     } else {
-        let file = std::fs::File::open(path).map_err(|error| {
+        let resolved = resolve_host_path(path)?;
+        let file = std::fs::File::open(&resolved).map_err(|error| {
             CliError::usage(format!(
                 "failed to read template file {}: {error}",
-                path.display()
+                resolved.display()
             ))
         })?;
         if file.metadata().is_ok_and(|meta| meta.is_dir()) {
             return Err(CliError::usage(format!(
                 "template path {} is a directory",
-                path.display()
+                resolved.display()
             )));
         }
         runner_core::template::read_template_bounded(file).map_err(|error| CliError {
@@ -548,16 +551,93 @@ pub(super) fn read_file(path: &Path, label: &str) -> Result<String, CliError> {
         })?;
         Ok(text)
     } else {
-        std::fs::read_to_string(path).map_err(|error| {
+        let resolved = resolve_host_path(path)?;
+        std::fs::read_to_string(&resolved).map_err(|error| {
             CliError::usage(format!(
                 "failed to read {label} file {}: {error}",
-                path.display()
+                resolved.display()
             ))
         })
     }
 }
 
+/// Returns `(distro, wsl_pwd)` when invoked via the WSL2 Linux `bin/runner`
+/// wrapper (`RUNNER_WSL_DISTRO` forwarded over `WSLENV`, #988).
+pub(super) fn wsl_context() -> Option<(String, String)> {
+    let distro = std::env::var(runner_core::wsl_paths::RUNNER_WSL_DISTRO_ENV)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())?;
+    let pwd = std::env::var(runner_core::wsl_paths::RUNNER_WSL_PWD_ENV)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/".to_owned());
+    Some((distro, pwd))
+}
+
+/// Translates a CLI path argument from WSL2 Linux semantics into the host
+/// Windows path (`\\wsl.localhost\<distro>\…` or `C:\…`) when `RUNNER_WSL_DISTRO`
+/// is set; leaves host paths unchanged otherwise.
+pub(super) fn resolve_host_path(path: &Path) -> Result<PathBuf, CliError> {
+    let Some((distro, pwd)) = wsl_context() else {
+        return Ok(path.to_path_buf());
+    };
+    let raw = path.to_string_lossy();
+    runner_core::wsl_paths::resolve_wsl_cli_path(
+        &distro,
+        &pwd,
+        &raw,
+        runner_core::wsl_paths::DEFAULT_AUTOMOUNT_ROOT,
+    )
+    .map(PathBuf::from)
+    .map_err(CliError::usage)
+}
+
+/// Translates a `String`-typed argument that may be either a branch name or a
+/// filesystem path (e.g. `worktree remove <target>`, `role --cwd`) when running
+/// from inside WSL2.
+pub(super) fn translate_wsl_path_like_arg(raw: &str, force_path: bool) -> Result<String, CliError> {
+    translate_wsl_path_like_arg_with_context(raw, force_path, wsl_context())
+}
+
+pub(super) fn translate_wsl_path_like_arg_with_context(
+    raw: &str,
+    force_path: bool,
+    wsl_ctx: Option<(String, String)>,
+) -> Result<String, CliError> {
+    let Some((distro, pwd)) = wsl_ctx else {
+        return Ok(raw.to_owned());
+    };
+    let looks_like_path = force_path
+        || raw == "."
+        || raw == ".."
+        || raw.starts_with('/')
+        || raw.starts_with("./")
+        || raw.starts_with("../")
+        || raw.starts_with("~/");
+    if !looks_like_path {
+        return Ok(raw.to_owned());
+    }
+    runner_core::wsl_paths::resolve_wsl_cli_path(
+        &distro,
+        &pwd,
+        raw,
+        runner_core::wsl_paths::DEFAULT_AUTOMOUNT_ROOT,
+    )
+    .map_err(CliError::usage)
+}
+
 pub(super) fn absolute_path(path: &Path) -> Result<String, CliError> {
+    if let Some((distro, pwd)) = wsl_context() {
+        return runner_core::wsl_paths::resolve_wsl_cli_path(
+            &distro,
+            &pwd,
+            &path.to_string_lossy(),
+            runner_core::wsl_paths::DEFAULT_AUTOMOUNT_ROOT,
+        )
+        .map_err(CliError::usage);
+    }
     let path = if path.is_absolute() {
         path.to_owned()
     } else {
@@ -628,6 +708,23 @@ pub(super) fn insert_speed(target: &mut Value, key: &str, speed: Option<SpeedArg
     if let Some(speed) = speed {
         insert_value(target, key, speed.value());
     }
+}
+
+pub(super) fn validate_target(target: Option<TargetArg>) -> Result<(), CliError> {
+    if target == Some(TargetArg::Wsl) && !cfg!(windows) {
+        return Err(CliError::usage(
+            "WSL2 execution (--target wsl) is only supported on Windows.",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn insert_target(args: &mut Value, target: Option<TargetArg>) -> Result<(), CliError> {
+    validate_target(target)?;
+    if let Some(target) = target {
+        insert_value(args, "execution_target", json!(target.protocol_value()));
+    }
+    Ok(())
 }
 
 pub(super) fn insert_clearable(target: &mut Value, key: &str, value: Option<&str>, clear: bool) {

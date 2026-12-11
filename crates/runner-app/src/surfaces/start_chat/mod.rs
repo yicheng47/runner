@@ -684,6 +684,7 @@ pub(super) mod tests {
                     supported_efforts: None,
                 })
                 .collect(),
+            wsl_distro: None,
         }
     }
 

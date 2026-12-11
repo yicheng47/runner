@@ -8,7 +8,7 @@ Runner 将智能体分为两级支持。**一级支持**的智能体是 Claude C
 
 **设置 → 智能体** 将智能体分为已安装与未安装列表。每行打开对应智能体页面；使用 **智能体（Agents）** 面包屑返回，或点击页眉中的 **打开引导（Open setup）** 在当前窗口重新打开首次引导页。已安装行显示版本、可执行文件、默认标记、启用开关以及可用时的更新按钮；当 `PATH` 中存在 `npm` 时，基于 npm 打包的未安装智能体（Claude Code、Codex、Copilot CLI、pi）行会显示 **安装（Install）**。Tab 与 Shift-Tab 在行和控件间移动；Enter 或 Space 打开焦点行。
 
-智能体页面提供启用开关、 **设为默认（Set as default）** 、检测和更新状态、带浏览及重置的 **可执行文件（Executable）** 字段，以及模型与推理强度的只读 **默认设置（Defaults）** 。Executable 保留 Auto 时自动发现。所选路径应用于使用该智能体默认命令的新会话；自定义命令的角色不变。未安装智能体页面提供安装说明与浏览。
+智能体页面提供启用开关、 **设为默认（Set as default）** 、检测和更新状态、带浏览及重置的 **可执行文件（Executable）** 字段，以及模型与推理强度的只读 **默认设置（Defaults）** 。Executable 保留 Auto 时自动发现。所选路径应用于使用该智能体默认命令的新会话；自定义命令的角色不变。未安装智能体页面提供安装说明与浏览。在 Windows 上，**智能体** 列表的 **已安装** 下方还会显示不主动唤醒发行版的 **WSL2** 卡片，展示默认发行版、缓存状态、各智能体就绪状态以及独立的 **唤醒并刷新（Wake & refresh）** 按钮（确保页面 **刷新** 不会冷启动已停止的发行版）；四个一级智能体（**Codex**、**Claude Code**、**Antigravity CLI** 与 **pi**）的常规页面提供 **运行环境（Environment）** 切换（**Windows** 或 **WSL2**），选择 WSL2 后会从发行版的登录 `PATH` 解析 Linux 可执行文件并应用于新会话。
 
 ### 启动选项
 
@@ -108,7 +108,7 @@ Codex、Claude Code、Grok Build（macOS 和 Linux）、pi 与 OpenCode v2 的�
 ## 平台与恢复说明
 
 - Runner 提供 macOS（Apple Silicon 与 Intel）与 Windows x64 构建。上文 Linux 引用描述的是运行时适配器行为，不表示 Runner 的 Linux 构建能力；Linux 测试版安装与验证范围见[安装 Runner](../getting-started/install.md)。
-- Windows 智能体原生运行，无需 WSL。Claude Code 和 pi 的 bash 工具需要 Git for Windows。npm 安装的智能体需要 Node.js；Copilot 的 npm 安装需要 Node.js 22。PowerShell 7 可选。
+- Windows 智能体默认原生运行，无需 WSL。Claude Code 和 pi 的 bash 工具需要 Git for Windows。npm 安装的智能体需要 Node.js；Copilot 的 npm 安装需要 Node.js 22。PowerShell 7 可选。在 Windows 上，**Codex**、**Claude Code**、**Antigravity CLI** 与 **pi** 还可在 **设置 → 智能体** 中按智能体切换至默认 **WSL2** 发行版（或在 CLI 中使用 `runner chat start --target <native|wsl>`、`runner mission add-role --target <native|wsl>` 按次覆盖）。WSL2 会话使用 Linux 发行版的登录 `PATH`、凭据、钩子与 OSC 7501 状态，并对 `\\wsl.localhost\<distro>\…` 项目在发行版内执行 Git；处于 WSL2 模式时，Windows 本地路径覆盖与自动更新不适用。
 - Antigravity CLI 与 pi 有 Windows 实现路径，但没有完成原生 Windows 冒烟检查。Cursor、Grok、OpenCode v2 和 TRAE CLI 2.0 也存在 Windows 验证缺口。
 - Grok 聊天、任务与停止/恢复已在 macOS 检查；完整应用重启持久化仍未验证。在已加载 Grok 仪表盘切换对话，会在下次提示时更新恢复标识，而非空闲时切换就更新。
 - 恢复标识用于识别运行时对话，运行时仍须保有该历史。工作中/空闲与需要输入标记依赖运行时报告，不能证明任务完成。

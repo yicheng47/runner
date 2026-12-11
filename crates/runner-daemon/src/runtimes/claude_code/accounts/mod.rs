@@ -1884,6 +1884,7 @@ esac
                 system_prompt: None,
                 prompt_delivery: crate::model::PromptDelivery::Legacy,
                 native_member_instructions: None,
+                execution_target: runner_core::wsl_paths::ExecutionTarget::Native,
             });
             crate::test_support::insert_session_row(&conn, &row).unwrap();
             if live {

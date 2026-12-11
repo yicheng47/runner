@@ -74,7 +74,14 @@ pub(super) enum Body {
     Loading,
     Remote,
     Choose,
-    Missing { path: PathBuf },
+    Missing {
+        path: PathBuf,
+    },
+    WslStopped {
+        path: PathBuf,
+        distro: String,
+        waking: bool,
+    },
     NotInGit,
     Root(Box<RootChanges>),
     Failed(SharedString),
@@ -289,7 +296,11 @@ impl ChangesView {
         match &self.body {
             Body::Loading => None,
             Body::Remote | Body::Root(_) => Some(true),
-            Body::NotInGit | Body::Choose | Body::Missing { .. } | Body::Failed(_) => Some(false),
+            Body::NotInGit
+            | Body::Choose
+            | Body::Missing { .. }
+            | Body::WslStopped { .. }
+            | Body::Failed(_) => Some(false),
         }
     }
 
@@ -354,7 +365,11 @@ impl ChangesView {
         match &self.body {
             Body::Root(state) if state.commits.is_some() => Some(state.uncommitted_count > 0),
             Body::Root(_) | Body::Loading | Body::Failed(_) => None,
-            Body::Remote | Body::Choose | Body::Missing { .. } | Body::NotInGit => Some(false),
+            Body::Remote
+            | Body::Choose
+            | Body::Missing { .. }
+            | Body::WslStopped { .. }
+            | Body::NotInGit => Some(false),
         }
     }
 
@@ -431,6 +446,7 @@ impl ChangesView {
     fn watched_git_root(&self) -> Option<&Path> {
         match &self.body {
             Body::Root(state) => Some(&state.root.path),
+            Body::WslStopped { path, .. } => Some(path.as_path()),
             _ => None,
         }
     }

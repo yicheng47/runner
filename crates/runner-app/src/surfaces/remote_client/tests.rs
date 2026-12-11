@@ -1791,6 +1791,7 @@ fn remote_panel_defaults_closed_isolates_from_open_archive_and_snaps_across_remo
         title: Some("Archived Local".into()),
         live_title: None,
         cwd: Some(folder.to_string_lossy().into_owned()),
+        execution_target: Default::default(),
         started_at: None,
         stopped_at: None,
         resumable: false,

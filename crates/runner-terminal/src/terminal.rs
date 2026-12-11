@@ -18,20 +18,19 @@ use runner_core::protocol::{ClientError, ClientEvent, DaemonClient};
 pub mod find;
 mod links;
 mod model;
-pub use links::{FileLinkContext, LinkTarget, TerminalLink};
+pub use links::{FileLinkContext, LinkTarget, TerminalLink, WslLinkContext};
 pub use model::{ClipboardTarget, ModelOptions, TerminalHost, TerminalModel, MAX_CLIPBOARD_BYTES};
 
 #[cfg(any(test, windows))]
 use links::strip_drive_slash;
 #[cfg(test)]
 use links::{
-    candidate_paths, file_target_from_editor_uri_with_platform, file_target_from_uri_with_platform,
-    scan_plain_file_candidates, stripped_prefix_candidates, terminal_link_at_with_prober,
+    candidate_paths, candidate_paths_with_wsl, file_target_from_editor_uri_with_platform,
+    file_target_from_uri_with_platform, scan_plain_file_candidates, stripped_prefix_candidates,
+    terminal_link_at, terminal_link_at_with_prober, terminal_link_at_with_prober_and_wsl,
     MAX_LINK_PATH_PROBES,
 };
-use links::{
-    percent_decode, percent_decode_bytes, strip_file_scheme, terminal_link_at, MAX_WRAP_JOIN_ROWS,
-};
+use links::{percent_decode, percent_decode_bytes, strip_file_scheme, MAX_WRAP_JOIN_ROWS};
 
 use crate::kitty::{
     relay::inspect_mirror_handoff, CellSize, ScanItem, ScanOutput, Scanner,
@@ -5591,7 +5590,20 @@ impl TerminalMirror {
             .unwrap()
             .current
             .live_cwd
-            .clone();
+            .clone()
+            .map(|cwd| {
+                if let Some(wsl) = &context.wsl {
+                    let raw = cwd.to_string_lossy();
+                    if raw.starts_with('/') {
+                        return PathBuf::from(runner_core::wsl_paths::linux_to_host_path(
+                            &wsl.distro,
+                            &raw,
+                            &wsl.automount_root,
+                        ));
+                    }
+                }
+                cwd
+            });
         let spawn = self.link_cwd.get_or_init(|| {
             self.shared
                 .client
@@ -5716,7 +5728,12 @@ impl TerminalMirror {
 
         let cwds = self.resolve_link_cwds(context);
         let cwd_refs: Vec<&Path> = cwds.iter().map(PathBuf::as_path).collect();
-        LinkLookup::Ready(terminal_link_at(&view, point, &cwd_refs))
+        LinkLookup::Ready(links::terminal_link_at_with_wsl(
+            &view,
+            point,
+            &cwd_refs,
+            context.wsl.as_ref(),
+        ))
     }
 
     /// Relative paths try the shell's live cwd, then the spawn cwd, then any
@@ -5742,7 +5759,7 @@ impl TerminalMirror {
         } else {
             snap.view().data().clone()
         };
-        terminal_link_at(&data.view(), point, &cwd_refs)
+        links::terminal_link_at_with_wsl(&data.view(), point, &cwd_refs, context.wsl.as_ref())
     }
 
     /// Anchor the top-left visible viewport cell via `TrackedGridRef` so find

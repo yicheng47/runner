@@ -22,17 +22,19 @@ use runner_app::ui::button::spinner;
 
 use runner_app::ui::{
     Badge, BrowseField, Button, ButtonSize, ButtonVariant, CopyValueButton, FieldValidation,
-    PaneHeader, SettingsCard, TextField, Toggle, Tone, Tooltip,
+    InlineAlert, PaneHeader, SegmentOption, SegmentedControl, SettingsCard, SettingsRow, TextField,
+    Toggle, Tone, Tooltip,
 };
 
 use runner_core::protocol::discovery::DiscoveryOutcome;
 
-use runner_core::protocol::runtime::RuntimeCatalogEntry;
-
 use runner_core::protocol::runtime::{
-    CustomFlagsValidationError, OverrideValidationError, RuntimeCommandSource,
+    CustomFlagsValidationError, OverrideValidationError, RuntimeCatalogEntry, RuntimeCommandSource,
     RuntimeExecutableStatus, RuntimeRowState, RuntimeStatusResponse, ShellDiscoveryStatus,
+    WslDistroState, WslStatusSnapshot,
 };
+
+use runner_core::wsl_paths::ExecutionPreference;
 
 use crate::app_settings::AppSettings;
 
@@ -109,6 +111,8 @@ pub(crate) struct AgentsPane {
     loading: bool,
     refresh_generation: u64,
     refreshing: bool,
+    wsl_waking: bool,
+    saving_execution_preference: HashSet<Runtime>,
     overrides: HashMap<Runtime, Entity<TextField>>,
     validation: HashMap<Runtime, String>,
     validation_drafts: HashMap<Runtime, String>,
@@ -275,6 +279,8 @@ impl AgentsPane {
             loading: false,
             refresh_generation: 0,
             refreshing: false,
+            wsl_waking: false,
+            saving_execution_preference: HashSet::new(),
             overrides,
             validation: HashMap::new(),
             validation_drafts: HashMap::new(),
@@ -450,6 +456,103 @@ impl AgentsPane {
                             this.refresh_launch_previews(runtime, cx);
                         }
                         this.error = None;
+                    }
+                    Err(error) => this.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn wake_refresh_wsl(&mut self, cx: &mut Context<Self>) {
+        if self.wsl_waking {
+            return;
+        }
+        self.wsl_waking = true;
+        let core = self.app_store.read(cx).client.clone();
+        let task = cx.background_spawn(async move {
+            let status = core
+                .runtime_wsl_wake_refresh()
+                .map_err(|error| error.to_string())?;
+            let catalog = core.runtime_catalog().map_err(|error| error.to_string())?;
+            Ok::<_, String>((status, catalog))
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.wsl_waking = false;
+                match result {
+                    Ok((status, catalog)) => {
+                        this.catalog = catalog;
+                        this.apply_status(status, cx);
+                        if let Some(runtime) = this.selected_runtime {
+                            this.refresh_launch_previews(runtime, cx);
+                        }
+                        this.error = None;
+                        let shell = this.shell.clone();
+                        cx.defer(move |cx| {
+                            if let Some(shell) = shell.upgrade() {
+                                shell.update(cx, |shell, shell_cx| {
+                                    shell.refresh_start_chat_runtimes(shell_cx);
+                                    shell.refresh_role_form_runtimes(shell_cx);
+                                });
+                            }
+                        });
+                    }
+                    Err(error) => this.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn set_execution_preference(
+        &mut self,
+        runtime: Runtime,
+        preference: ExecutionPreference,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self
+            .status
+            .as_ref()
+            .and_then(|status| status.runtimes.iter().find(|row| row.name == runtime))
+            .map(|row| row.execution_preference);
+        if current == Some(preference) || !self.saving_execution_preference.insert(runtime) {
+            return;
+        }
+        let core = self.app_store.read(cx).client.clone();
+        let task = cx.background_spawn(async move {
+            let status = core
+                .runtime_set_execution_preference(runtime, preference)
+                .map_err(|error| error.to_string())?;
+            let catalog = core.runtime_catalog().map_err(|error| error.to_string())?;
+            Ok::<_, String>((status, catalog))
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.saving_execution_preference.remove(&runtime);
+                match result {
+                    Ok((status, catalog)) => {
+                        this.catalog = catalog;
+                        this.apply_status(status, cx);
+                        if this.selected_runtime == Some(runtime) {
+                            this.refresh_launch_previews(runtime, cx);
+                        }
+                        this.error = None;
+                        let shell = this.shell.clone();
+                        cx.defer(move |cx| {
+                            if let Some(shell) = shell.upgrade() {
+                                shell.update(cx, |shell, shell_cx| {
+                                    shell.refresh_start_chat_runtimes(shell_cx);
+                                    shell.refresh_role_form_runtimes(shell_cx);
+                                });
+                            }
+                        });
                     }
                     Err(error) => this.error = Some(error),
                 }

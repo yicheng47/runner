@@ -1,7 +1,8 @@
 use gpui::{App, ClipboardItem, Keystroke};
 use runner_app::terminal_ime::{self, TerminalKeyRoute};
-use runner_app::terminal_paste::{image_paste_shortcut, TerminalPaste};
+use runner_app::terminal_paste::{image_paste_shortcut_for_target, TerminalPaste};
 use runner_core::protocol::ClientError;
+use runner_core::wsl_paths::ExecutionTarget;
 use runner_core::Runtime;
 use runner_terminal::terminal::TerminalMirror;
 
@@ -55,8 +56,20 @@ pub(crate) fn paste(
     paste: &TerminalPaste,
     runtime: Option<Runtime>,
 ) -> Result<(), ClientError> {
+    paste_for_target(terminal, paste, runtime, &ExecutionTarget::Native)
+}
+
+pub(crate) fn paste_for_target(
+    terminal: &TerminalMirror,
+    paste: &TerminalPaste,
+    runtime: Option<Runtime>,
+    execution_target: &ExecutionTarget,
+) -> Result<(), ClientError> {
+    let target_windows = cfg!(windows) && execution_target.is_native();
     match paste {
-        TerminalPaste::Image => terminal.write_user_bytes(image_paste_shortcut(runtime)),
+        TerminalPaste::Image => {
+            terminal.write_user_bytes(image_paste_shortcut_for_target(runtime, target_windows))
+        }
         TerminalPaste::Text(text) => terminal.paste(text),
     }
 }
@@ -75,6 +88,7 @@ pub(crate) fn paste_text_from_clipboard(
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+    use runner_app::terminal_paste::image_paste_shortcut;
     use runner_core::protocol::terminal::{
         TerminalAttachment, TerminalController, TerminalFrame, TerminalMetadata, TerminalSnapshot,
         TerminalSubscription,

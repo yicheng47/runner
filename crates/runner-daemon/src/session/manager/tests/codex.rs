@@ -29,6 +29,7 @@ fn codex_speed_follows_role_args_for_direct_and_mission_spawns() {
                     shell_path: None,
                     initial_size: None,
                     initial_cell_size: None,
+                    ..Default::default()
                 };
                 mgr_with_fake(None, fake_runtime()).apply_runtime_args(
                     &mut spec,
@@ -92,6 +93,7 @@ fn codex_spawn_composes_hooks_without_changing_user_home_and_respects_overrides(
                 shell_path: None,
                 initial_size: None,
                 initial_cell_size: None,
+                ..Default::default()
             };
             mgr_with_fake(None, fake_runtime()).apply_runtime_args(
                 &mut spec,

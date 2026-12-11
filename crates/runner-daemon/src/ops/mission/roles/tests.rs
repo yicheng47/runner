@@ -62,6 +62,7 @@ impl Fixture {
                 effort: Some("high".into()),
                 speed: None,
                 task: Some("tiny task".into()),
+                execution_target: None,
             },
         )
     }
@@ -265,6 +266,7 @@ fn refuse_pending_spawns_and_bad_handles_without_changes() {
                 effort: None,
                 speed: None,
                 task: None,
+                execution_target: None,
             }
         )
         .is_err());
@@ -356,6 +358,7 @@ fn cancellation_after_checks_keeps_newcomer_stopped_and_visible() {
             effort: None,
             speed: None,
             task: None,
+            execution_target: None,
         },
         None,
         cancel,
@@ -392,6 +395,7 @@ fn handles_are_scoped_to_a_mission_and_serialized_adds_stay_unique() {
             effort: None,
             speed: None,
             task: None,
+            execution_target: None,
         },
     )
     .unwrap();

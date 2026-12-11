@@ -11,7 +11,8 @@ use std::sync::Mutex;
 use serde_json::Value;
 
 use crate::error::{Error, Result};
-use crate::runtimes::helpers::is_broad_trust_root;
+use crate::runtimes::helpers::{is_broad_trust_root, is_broad_wsl_trust_root};
+use crate::runtimes::RuntimeTargetContext;
 
 static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 const TRUSTED_WORKSPACES: &str = "trustedWorkspaces";
@@ -34,6 +35,50 @@ pub(crate) fn seed_project_trust(cwd: &Path) -> Result<()> {
         Some(home) => seed_project_trust_at(cwd, &settings_path(&home), None),
         None => Ok(()),
     }
+}
+
+pub(crate) fn seed_project_trust_for_wsl(
+    host_cwd: &Path,
+    wsl: &RuntimeTargetContext,
+) -> Result<()> {
+    let Some(host_home) = wsl.host_home.as_deref() else {
+        return Err(Error::msg("WSL2 home directory is not available"));
+    };
+    let Some(linux_cwd) = wsl
+        .target_cwd
+        .clone()
+        .or_else(|| wsl.translate_host_path_to_target(host_cwd))
+    else {
+        return Ok(());
+    };
+    if is_broad_wsl_trust_root(&linux_cwd, wsl.target_home.as_deref()) {
+        log::debug!(
+            "skipping broad WSL2 Antigravity trust root: cwd={} linux_cwd={linux_cwd}",
+            host_cwd.display()
+        );
+        return Ok(());
+    }
+    let settings = settings_path(host_home);
+    let _guard = SETTINGS_LOCK
+        .lock()
+        .map_err(|_| Error::msg("Antigravity trust settings lock poisoned"))?;
+    let write_path = crate::runtimes::helpers::resolve_config_write_path(&settings)?;
+    let raw = match std::fs::read_to_string(&write_path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(Error::msg(format!(
+                "read {}: {error}",
+                write_path.display()
+            )))
+        }
+    };
+    let Some(contents) = with_trusted_workspaces(&raw, &[linux_cwd.as_str()])
+        .map_err(|error| Error::msg(format!("{}: {error}", write_path.display())))?
+    else {
+        return Ok(());
+    };
+    crate::runtimes::helpers::write_config_atomically(&write_path, contents.as_bytes())
 }
 
 pub(crate) fn seed_project_trust_at(

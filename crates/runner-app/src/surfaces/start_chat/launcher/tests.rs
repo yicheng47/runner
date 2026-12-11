@@ -19,6 +19,7 @@ fn agent() -> RuntimeChoice {
         efforts: Vec::new(),
         speed: true,
         effort_needs_launch_model: false,
+        wsl_distro: None,
     }
 }
 fn role() -> RoleChoice {
@@ -5230,6 +5231,7 @@ fn locked_plus_on_unbound_project_seeds_cwd_from_most_recent_tab_then_default_di
                 title: None,
                 live_title: None,
                 cwd: Some(cwd.to_owned()),
+                execution_target: Default::default(),
                 started_at: chrono::DateTime::parse_from_rfc3339(started_at)
                     .ok()
                     .map(|dt| dt.with_timezone(&chrono::Utc)),
@@ -5434,6 +5436,7 @@ fn locked_plus_on_unbound_project_launches_role_in_seeded_tab_cwd_over_role_defa
                     title: None,
                     live_title: None,
                     cwd: Some(tab_path.clone()),
+                    execution_target: Default::default(),
                     started_at: None,
                     stopped_at: None,
                     resumable: false,

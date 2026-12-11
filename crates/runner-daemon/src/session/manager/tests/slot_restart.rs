@@ -427,6 +427,7 @@ fn restart_notification_failure_warns_without_failing_the_completed_restart() {
         sessions: mgr.clone(),
         runtime_shell_env: mgr.shell_env.clone(),
         runtime_discovery: mgr.discovery_state.clone(),
+        wsl: Arc::new(crate::wsl::WslService::new()),
         usage: Arc::new(crate::usage::UsageService::default()),
         telemetry: Arc::new(crate::telemetry::TelemetryService::without_network()),
         claude_accounts: Arc::new(

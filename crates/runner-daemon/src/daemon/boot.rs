@@ -93,8 +93,12 @@ fn boot_inner(
         Arc::clone(&runtime_shell_env),
         event_channel.clone(),
     ));
+    let wsl = Arc::new(crate::wsl::WslService::new());
+    files.set_wsl(Arc::clone(&wsl));
+    files.set_app_data_dir(paths.app_data_dir.clone());
     sessions.set_runtime_events(event_channel.clone());
     sessions.set_path_lookup(files.path_lookup());
+    sessions.set_wsl(Arc::clone(&wsl));
 
     let core = AppCore {
         remote: Default::default(),
@@ -103,6 +107,7 @@ fn boot_inner(
         sessions,
         runtime_shell_env: Arc::clone(&runtime_shell_env),
         runtime_discovery: Arc::clone(&runtime_discovery),
+        wsl,
         usage: Arc::new(crate::usage::UsageService::default()),
         telemetry: Arc::new(crate::telemetry::TelemetryService::default()),
         claude_accounts: Default::default(),

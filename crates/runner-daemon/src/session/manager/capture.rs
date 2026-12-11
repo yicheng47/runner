@@ -9,6 +9,7 @@ impl SessionManager {
         crate::runtimes::for_key(runtime_key).capture_prompt(session_id, first_turn)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_runtime_capture_baseline(
         &self,
         role: &Role,
@@ -17,6 +18,7 @@ impl SessionManager {
         initial_key: Option<&str>,
         fresh: bool,
         pool: &DbPool,
+        target: Option<&crate::runtimes::RuntimeTargetContext>,
     ) -> crate::runtimes::PreparedRuntimeCapture {
         crate::runtimes::for_key(&role.runtime).prepare_capture_baseline(
             crate::runtimes::PrepareCaptureContext {
@@ -29,6 +31,7 @@ impl SessionManager {
                 initial_key,
                 fresh,
                 pool,
+                target,
             },
         )
     }
@@ -66,6 +69,7 @@ impl SessionManager {
         stop: Arc<AtomicBool>,
         pool: &Arc<DbPool>,
         events: &Arc<dyn SessionEvents>,
+        target: Option<crate::runtimes::RuntimeTargetContext>,
     ) {
         crate::runtimes::for_key(&role.runtime).start_prepared_capture(
             prepared,
@@ -82,6 +86,7 @@ impl SessionManager {
                 stop,
                 pool: Arc::clone(pool),
                 events: Arc::clone(events),
+                target,
             },
         );
     }
@@ -99,6 +104,7 @@ impl SessionManager {
         stop: Arc<AtomicBool>,
         pool: &Arc<DbPool>,
         events: &Arc<dyn SessionEvents>,
+        target: Option<crate::runtimes::RuntimeTargetContext>,
     ) {
         crate::runtimes::for_key(&role.runtime).start_capture(crate::runtimes::CaptureContext {
             manager: Arc::downgrade(self),
@@ -113,6 +119,7 @@ impl SessionManager {
             stop,
             pool: Arc::clone(pool),
             events: Arc::clone(events),
+            target,
         });
     }
 
@@ -190,7 +197,8 @@ impl SessionManager {
                 session_id: session_id.to_string(),
                 mission_id: ctx.mission_id.clone(),
                 sessions_root: ctx.sessions_root.clone(),
-                spawn_cwd: ctx.spawn_cwd.clone(),
+                row_cwd: ctx.row_cwd.clone(),
+                rollout_cwd: ctx.rollout_cwd.clone(),
                 started_at: ctx.started_at,
                 expected_row_started_at: ctx.row_started_at.clone(),
                 spawn_pid: ctx.spawn_pid,

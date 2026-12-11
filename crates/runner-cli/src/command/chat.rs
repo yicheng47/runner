@@ -14,6 +14,7 @@ pub(super) async fn run_chat(
         cwd,
         worktree,
         base,
+        target,
     } = command;
     let role_id = match role {
         Some(role) => Some(resolve_role(client, role).await?.id),
@@ -44,5 +45,6 @@ pub(super) async fn run_chat(
         });
     }
     insert_speed(&mut args, "speed", *speed);
+    insert_target(&mut args, *target)?;
     call(client, "session_start_direct", args).await
 }

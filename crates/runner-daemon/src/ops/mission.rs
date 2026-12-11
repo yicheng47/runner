@@ -751,6 +751,12 @@ pub async fn mission_start_impl_with_size(
             let conn = state.db.get()?;
             prepare_mission_inputs(&conn, &input)?
         };
+        state
+            .wsl
+            .preflight_for_cwd(&state.db, input.cwd.as_deref())?;
+        state
+            .wsl
+            .preflight_for_cwd(&state.db, prepared.explicit_project_cwd.as_deref())?;
         let (project_id, cwd) = prepare_mission_fs(&state.files, &mut input, &prepared)?;
         let mut conn = state.db.get()?;
         register_mission_in_db(
@@ -780,7 +786,7 @@ pub async fn mission_start_impl_with_size(
     // while the crew still has half a live mission that blocks future
     // starts via the one-live-mission-per-crew invariant.
     //
-    let loaded = {
+    let mut loaded = {
         let conn = state.db.get()?;
         roster::load(&conn, &state.app_data_dir, &out.mission)?
     };
@@ -799,9 +805,38 @@ pub async fn mission_start_impl_with_size(
     let log_arc = crate::router::open_log_for_mission(&mission_dir)?;
     let mission_goal = crate::router::LaunchInputs::latest_mission_goal_text(&log_arc);
     let mut prompt_plans = Vec::with_capacity(roster.len());
-    // Resolve effective runtime, conflicts, and composed-body argv ceiling
-    // before registering any session or writing any prompt file.
+    let mut roster_targets_updated = false;
+    // Resolve effective runtime, execution target, conflicts, and composed-body
+    // argv ceiling before registering any session or writing any prompt file.
     for member in &roster {
+        let effective_runtime = member
+            .slot
+            .runtime_override
+            .as_deref()
+            .unwrap_or(&member.role.runtime);
+        let slot_target = match crate::model::Runtime::parse(effective_runtime) {
+            Some(rt) => match state.wsl.resolve_launch_target(&state.db, rt, None) {
+                Ok((target, _)) => target,
+                Err(e) => {
+                    if let Ok(conn) = state.db.get() {
+                        let _ = repo::mission::abort(&conn, &out.mission.id, Utc::now());
+                    }
+                    return Err(e);
+                }
+            },
+            None => runner_core::wsl_paths::ExecutionTarget::Native,
+        };
+        if slot_target.is_wsl() {
+            if let Some(slot_entry) = loaded
+                .file
+                .slots
+                .iter_mut()
+                .find(|slot| slot.id == member.slot.id)
+            {
+                slot_entry.execution_target = slot_target.clone();
+                roster_targets_updated = true;
+            }
+        }
         match state.sessions.plan_fresh_member_prompt(
             &state.db,
             &member.role,
@@ -809,13 +844,24 @@ pub async fn mission_start_impl_with_size(
             loaded.file.crew_addendum.as_deref(),
             Some(&mission_goal),
         ) {
-            Ok(plan) => prompt_plans.push(plan),
+            Ok(mut plan) => {
+                plan.execution_target = slot_target;
+                prompt_plans.push(plan);
+            }
             Err(e) => {
                 if let Ok(conn) = state.db.get() {
                     let _ = repo::mission::abort(&conn, &out.mission.id, Utc::now());
                 }
                 return Err(e);
             }
+        }
+    }
+    if roster_targets_updated {
+        if let Err(e) = roster::write(&mission_dir, &loaded.file) {
+            if let Ok(conn) = state.db.get() {
+                let _ = repo::mission::abort(&conn, &out.mission.id, Utc::now());
+            }
+            return Err(e);
         }
     }
 
@@ -1170,6 +1216,16 @@ pub fn mission_resume_with_size(
             repo::mission::get(&conn, id)?
         } {
             if mission.archived_at.is_none() {
+                state
+                    .wsl
+                    .preflight_for_cwd(&state.db, mission.cwd.as_deref())?;
+                for candidate in &candidates {
+                    if !matches!(candidate.session.status, SessionStatus::Running) {
+                        state
+                            .wsl
+                            .preflight_for_target(&state.db, &candidate.execution_target)?;
+                    }
+                }
                 crate::ops::session::restore_missing_worktree_for_cwd(
                     state,
                     mission.cwd.as_deref(),

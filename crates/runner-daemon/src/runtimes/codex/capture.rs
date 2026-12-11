@@ -103,7 +103,12 @@ pub struct CaptureRequest {
     pub session_id: String,
     pub mission_id: Option<String>,
     pub sessions_root: PathBuf,
-    pub spawn_cwd: String,
+    /// Persisted `sessions.cwd` row value used to disambiguate SQLite siblings
+    /// (`fallback_row_is_unambiguous` and `count_capture_siblings`).
+    pub row_cwd: String,
+    /// Cwd string written into Codex rollout `session_meta.payload.cwd`
+    /// (`<linux_cwd>` on WSL2; identical to `row_cwd` on native hosts, #988).
+    pub rollout_cwd: String,
     pub started_at: DateTime<Utc>,
     pub expected_row_started_at: String,
     pub spawn_pid: Option<i32>,
@@ -141,7 +146,7 @@ fn run(request: CaptureRequest) {
                 open_rollout_paths_for_pid(pid, &request.sessions_root),
                 &request.sessions_root,
                 &candidates,
-                &request.spawn_cwd,
+                &request.rollout_cwd,
                 request.started_at,
                 request.prompt_marker.as_deref(),
                 &mut done,
@@ -150,7 +155,7 @@ fn run(request: CaptureRequest) {
             scan_fallback_with_marker(
                 &request.sessions_root,
                 &candidates,
-                &request.spawn_cwd,
+                &request.rollout_cwd,
                 request.started_at,
                 request.prompt_marker.as_deref(),
                 &mut done,
@@ -172,7 +177,7 @@ fn run(request: CaptureRequest) {
                         &request.pool,
                         &request.session_id,
                         &request.expected_row_started_at,
-                        &request.spawn_cwd,
+                        &request.row_cwd,
                     );
                 if row_ok {
                     // Race guard: another watcher may have already

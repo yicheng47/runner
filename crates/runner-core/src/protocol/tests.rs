@@ -219,6 +219,36 @@ record!(CrewMembership {
     position,
     added_at
 });
+variant!(ExecutionTarget => Self::Wsl2 {
+    distro: "Ubuntu".into(),
+    user: "alice".into(),
+});
+variant!(ExecutionPreference => Self::Wsl2);
+variant!(TargetOverride => Self::Wsl2);
+variant!(WslDistroState => Self::Running);
+record!(WslRuntimeProbe {
+    runtime,
+    detected_path,
+    installed_version,
+    min_version,
+    below_minimum,
+    default_model,
+    default_effort,
+    error
+});
+record!(WslStatusSnapshot {
+    available,
+    distro,
+    user,
+    linux_home,
+    shell,
+    automount_root,
+    state,
+    cached,
+    captured_at,
+    error,
+    runtimes
+});
 record!(DirectSessionEntry {
     claude_account,
     session_id,
@@ -234,6 +264,7 @@ record!(DirectSessionEntry {
     title,
     live_title,
     cwd,
+    execution_target,
     started_at,
     stopped_at,
     resumable,
@@ -542,13 +573,17 @@ record!(RuntimeExecutableStatus {
     available_version,
     min_version,
     below_minimum,
-    sign_in
+    sign_in,
+    execution_preference,
+    wsl_supported,
+    wsl
 });
 variant!(RuntimeRowState => Self::Detected);
 record!(RuntimeStatusResponse {
     shell,
     runtimes,
-    npm_available
+    npm_available,
+    wsl
 });
 record!(RuntimeUsage { value, error });
 record!(Session {
@@ -572,7 +607,8 @@ record!(SessionRow {
     agent_model,
     agent_effort,
     lead,
-    agent_session_key
+    agent_session_key,
+    execution_target
 });
 variant!(SessionStatus => Self::Running);
 record!(ShellDiscoveryStatus {
@@ -646,7 +682,8 @@ record!(StartDirectSessionArgs {
     scope,
     cols,
     rows,
-    initial_prompt
+    initial_prompt,
+    execution_target
 });
 record!(OnboardingStatus {
     completed,
@@ -847,6 +884,7 @@ impl Sample for MissionAddRoleInput {
             effort: Some("high".into()),
             speed: Some(CodexSpeed::Fast),
             task: Some("tiny task".into()),
+            execution_target: Some(TargetOverride::Wsl2),
         }
     }
 }

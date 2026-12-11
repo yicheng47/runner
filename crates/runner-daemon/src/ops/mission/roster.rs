@@ -158,8 +158,11 @@ pub fn convert_all(conn: &Connection, app_data_dir: &Path) -> Result<()> {
             if !seen.insert(id.to_owned()) {
                 continue;
             }
+            let execution_target = session.execution_target();
             let entry = if let Some(slot) = repo::slot::get(conn, id)? {
-                RosterSlot::from(&slot)
+                let mut entry = RosterSlot::from(&slot);
+                entry.execution_target = execution_target;
+                entry
             } else {
                 let Some(role_id) = session.role_id else {
                     continue;
@@ -183,6 +186,7 @@ pub fn convert_all(conn: &Connection, app_data_dir: &Path) -> Result<()> {
                         .launch_definition
                         .as_ref()
                         .and_then(|definition| definition.codex_speed),
+                    execution_target,
                 }
             };
             candidates.push(entry);

@@ -780,6 +780,7 @@ fn overview(core: &AppCore) -> crate::error::Result<Overview> {
             } else {
                 None
             };
+            let execution_target = row.execution_target();
             pending_sessions.push((
                 id,
                 row.project_id,
@@ -793,6 +794,7 @@ fn overview(core: &AppCore) -> crate::error::Result<Overview> {
                     cwd: row.cwd,
                     status,
                     checkout: None,
+                    execution_target,
                 },
             ));
         }

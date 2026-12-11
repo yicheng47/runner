@@ -10,7 +10,7 @@ Working and idle indicators help you find active agents. Supported runtimes repo
 
 Stopped and crashed sessions have no running agent to receive input. Read the terminal and any error before choosing the next action.
 
-Click a chat pane’s **Title ▾**—or press **⌘I** / **Ctrl+Shift+I**—to inspect the session’s metadata without giving up workspace width: role or runtime, model and effort, its **worktree** (branch, `from <base>` and path copy) or **cwd**, any non-default launch command, config, `session_key` with copy, and a collapsible scrollable **System prompt** for role chats.
+Click a chat pane’s **Title ▾**—or press **⌘I** / **Ctrl+Shift+I**—to inspect the session’s metadata without giving up workspace width: role or runtime, model and effort, its **worktree** (branch, `from <base>` and path copy) or **cwd**, any non-default launch command, config, `session_key` with copy, and a collapsible scrollable **System prompt** for role chats. On Windows WSL2 sessions, the Info popover also displays **environment** (`WSL2 · <distro> (<user>)`), **host path**, and **linux cwd** (including over Remote Access).
 
 ## Open terminal links
 
@@ -50,4 +50,4 @@ If the processes were stopped for shutdown or an update, **Resume running agents
 
 If an agent exits while it resumes, Runner keeps its conversation and Resume tries it again. Runner starts a fresh conversation only when the runtime's saved conversation is gone. For Codex, if the recorded conversation is gone but the chat's original conversation is still on disk, Runner resumes the original instead.
 
-If the daemon crashes, Runner reconnects and offers recovery for affected chats; shells without a planned launch-resume claim close their panes. Use **Settings → About → Open log folder** (**Reveal logs in Finder** on macOS) when a failure repeats. See [Troubleshooting](../guides/troubleshooting.md) for a missing conversation or a failed launch.
+If the daemon crashes, Runner reconnects and offers recovery for affected chats; shells without a planned launch-resume claim close their panes. On Windows, each WSL2 session pins its `(distro, user)` at creation so later changes to your default WSL distribution or **Settings → Agents** never affect existing sessions. Starting or resuming a WSL2 session when the distribution is stopped boots WSL2 on demand (`Starting WSL2 (<distro>)…`). If WSL2 is stopped externally (`wsl --shutdown` or `wsl --terminate`), Runner marks the session interrupted without replaying your last prompt so you can click **Resume** explicitly. Use **Settings → About → Open log folder** (**Reveal logs in Finder** on macOS) when a failure repeats. See [Troubleshooting](../guides/troubleshooting.md) for a missing conversation or a failed launch.

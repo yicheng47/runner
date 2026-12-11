@@ -29,9 +29,22 @@ pub const GIT_COMMAND_DEADLINE: Duration = Duration::from_secs(8);
 const MAX_STATUS_READ_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
+enum GitBackend {
+    Host {
+        exe: PathBuf,
+        path_env: String,
+    },
+    Wsl {
+        distro: String,
+        /// Host UNC directory (`\\wsl.localhost\<distro>\<wsl_home>\.cache\runner[-dev]\diff-tmp`)
+        /// used by `changes/working.rs` to stage `--no-index` diff files locally inside ext4.
+        diff_tmp_unc: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub struct Git {
-    exe: PathBuf,
-    path_env: String,
+    backend: GitBackend,
     timeout: Duration,
     /// Set once this git has refused `git worktree list -z`, as gits before
     /// 2.36 do; shared by every `Git` a [`super::FilesService`] hands out.
@@ -78,11 +91,64 @@ impl Git {
     pub fn find(path_env: String) -> Option<Self> {
         let exe = runner_core::protocol::runtime_paths::find_executable("git", &path_env)?;
         Some(Self {
-            exe,
-            path_env,
+            backend: GitBackend::Host { exe, path_env },
             timeout: GIT_COMMAND_DEADLINE,
             worktree_list_without_z: Default::default(),
         })
+    }
+
+    pub(crate) fn for_wsl(
+        distro: String,
+        diff_tmp_unc: Option<PathBuf>,
+        worktree_list_without_z: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            backend: GitBackend::Wsl {
+                distro,
+                diff_tmp_unc,
+            },
+            timeout: GIT_COMMAND_DEADLINE,
+            worktree_list_without_z,
+        }
+    }
+
+    pub(crate) fn wsl_distro(&self) -> Option<&str> {
+        match &self.backend {
+            GitBackend::Wsl { distro, .. } => Some(distro.as_str()),
+            GitBackend::Host { .. } => None,
+        }
+    }
+
+    pub(crate) fn wsl_diff_tmp_unc(&self) -> Option<&Path> {
+        match &self.backend {
+            GitBackend::Wsl { diff_tmp_unc, .. } => diff_tmp_unc.as_deref(),
+            GitBackend::Host { .. } => None,
+        }
+    }
+
+    /// Translates a host UNC path (`\\wsl.localhost\<distro>\…`) into its
+    /// Linux path when running `git` inside WSL2; leaves host paths unchanged.
+    pub(crate) fn path_arg_for_git(&self, path: &Path) -> String {
+        if let GitBackend::Wsl { distro, .. } = &self.backend {
+            let text = path.to_string_lossy();
+            if let Some(unc) = runner_core::wsl_paths::parse_wsl_unc(&text) {
+                if unc.distro.eq_ignore_ascii_case(distro) {
+                    return unc.linux_path;
+                }
+            }
+        }
+        path.to_string_lossy().into_owned()
+    }
+
+    /// Translates a leading-`/` Linux path emitted by in-distro `git` back
+    /// into a canonical `\\wsl.localhost\<distro>\…` UNC path.
+    pub(crate) fn translate_git_output_path(&self, raw: &str) -> PathBuf {
+        if let GitBackend::Wsl { distro, .. } = &self.backend {
+            if raw.starts_with('/') {
+                return PathBuf::from(runner_core::wsl_paths::linux_to_wsl_unc(distro, raw));
+            }
+        }
+        PathBuf::from(raw)
     }
 
     pub(crate) fn with_timeout(&self, timeout: Duration) -> Self {
@@ -100,14 +166,37 @@ impl Git {
     }
 
     pub(super) fn command(&self, dir: &Path) -> Command {
-        let mut command = Command::new(&self.exe);
+        let mut command = match &self.backend {
+            GitBackend::Host { exe, path_env } => {
+                let mut command = Command::new(exe);
+                command
+                    .current_dir(dir)
+                    .env("PATH", path_env)
+                    // This setting names a program for every status to run. It is the
+                    // only one turned off: a repository's own clean filters still run,
+                    // as they do for any git command the user runs there.
+                    .args(["-c", "core.fsmonitor=false"]);
+                command
+            }
+            GitBackend::Wsl { distro, .. } => {
+                let linux_cwd = runner_core::wsl_paths::parse_wsl_unc(&dir.to_string_lossy())
+                    .map(|unc| unc.linux_path)
+                    .unwrap_or_else(|| "/".to_owned());
+                let mut command = Command::new("wsl.exe");
+                command.args([
+                    "-d",
+                    distro.as_str(),
+                    "--cd",
+                    &linux_cwd,
+                    "--",
+                    "git",
+                    "-c",
+                    "core.fsmonitor=false",
+                ]);
+                command
+            }
+        };
         command
-            .current_dir(dir)
-            .env("PATH", &self.path_env)
-            // This setting names a program for every status to run. It is the
-            // only one turned off: a repository's own clean filters still run,
-            // as they do for any git command the user runs there.
-            .args(["-c", "core.fsmonitor=false"])
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
@@ -170,24 +259,7 @@ impl Git {
             Err(_) => return Ok(None),
         };
         let stdout = String::from_utf8_lossy(&stdout);
-        let mut lines = stdout.split('\n');
-        let (Some(top), Some(git_dir)) = (
-            lines.next().filter(|l| !l.is_empty()),
-            lines.next().filter(|l| !l.is_empty()),
-        ) else {
-            return Ok(None);
-        };
-        let prefix = lines.next().unwrap_or_default();
-        // Relative to `dir` unless it is elsewhere, as in a linked worktree.
-        let Some(common_dir) = lines.next().filter(|l| !l.is_empty()) else {
-            return Ok(None);
-        };
-        Ok(Some(RepoPaths {
-            top: runner_core::app_paths::normalize_checkout_path(Path::new(top)),
-            git_dir: PathBuf::from(git_dir),
-            common_dir: dir.join(common_dir),
-            prefix: prefix.to_owned(),
-        }))
+        Ok(parse_rev_parse_output(dir, &stdout, self.wsl_distro()))
     }
 
     /// `None` outside a git checkout.
@@ -305,7 +377,8 @@ impl Git {
     pub fn worktrees(&self, dir: &Path) -> Result<Vec<WorktreeEntry>> {
         let normalize = |mut entries: Vec<WorktreeEntry>| {
             for entry in &mut entries {
-                entry.path = runner_core::app_paths::normalize_checkout_path(&entry.path);
+                let mapped = self.translate_git_output_path(&entry.path.to_string_lossy());
+                entry.path = runner_core::app_paths::normalize_checkout_path(&mapped);
             }
             entries
         };
@@ -387,6 +460,64 @@ impl Git {
             entries[idx].uncommitted = count.into_inner().unwrap();
         }
     }
+}
+
+/// Parses the 4 lines emitted by `git rev-parse --show-toplevel
+/// --absolute-git-dir --show-prefix --git-common-dir`. When `wsl_distro` is
+/// `Some`, leading-`/` Linux paths (including `--git-common-dir` for linked
+/// worktrees) are mapped to `\\wsl.localhost\<distro>\…` **before** joining
+/// relative paths against `dir` (#988).
+pub(crate) fn parse_rev_parse_output(
+    dir: &Path,
+    stdout: &str,
+    wsl_distro: Option<&str>,
+) -> Option<RepoPaths> {
+    let mut lines = stdout.split('\n');
+    let (Some(top), Some(git_dir)) = (
+        lines
+            .next()
+            .map(|l| l.trim_end_matches('\r'))
+            .filter(|l| !l.is_empty()),
+        lines
+            .next()
+            .map(|l| l.trim_end_matches('\r'))
+            .filter(|l| !l.is_empty()),
+    ) else {
+        return None;
+    };
+    let prefix = lines
+        .next()
+        .map(|l| l.trim_end_matches('\r'))
+        .unwrap_or_default();
+    let common_dir = lines
+        .next()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.is_empty())?;
+    let map_output = |raw: &str| -> PathBuf {
+        if let Some(distro) = wsl_distro {
+            if raw.starts_with('/') {
+                return PathBuf::from(runner_core::wsl_paths::linux_to_wsl_unc(distro, raw));
+            }
+        }
+        PathBuf::from(raw)
+    };
+    let top_path = map_output(top);
+    let git_dir_path = map_output(git_dir);
+    let common_dir_path = if let Some(distro) = wsl_distro {
+        if common_dir.starts_with('/') {
+            PathBuf::from(runner_core::wsl_paths::linux_to_wsl_unc(distro, common_dir))
+        } else {
+            dir.join(common_dir)
+        }
+    } else {
+        dir.join(common_dir)
+    };
+    Some(RepoPaths {
+        top: runner_core::app_paths::normalize_checkout_path(&top_path),
+        git_dir: git_dir_path,
+        common_dir: common_dir_path,
+        prefix: prefix.to_owned(),
+    })
 }
 
 /// A record of `git ls-files` as a path, if it names a file that is there.

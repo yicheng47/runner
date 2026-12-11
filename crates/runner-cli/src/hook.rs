@@ -19,7 +19,11 @@ pub enum Command {
         #[arg(long)]
         bridge_unavailable: bool,
     },
-    Serve,
+    Serve {
+        /// Line-delimited JSONL hook bridge for WSL2 extensions (e.g. `pi`, #988).
+        #[arg(long)]
+        jsonl: bool,
+    },
     Title,
 }
 
@@ -67,14 +71,18 @@ pub fn run(command: &Command) -> i32 {
                 return 1;
             }
         }
-        Command::Serve => {
+        Command::Serve { jsonl } => {
             if let Ok(runtime) = runtime {
-                let _ = serve(
-                    &runtime,
-                    route.as_ref(),
-                    io::stdin().lock(),
-                    io::stdout().lock(),
-                );
+                if *jsonl {
+                    let _ = serve_jsonl(&runtime, route.as_ref(), io::stdin().lock());
+                } else {
+                    let _ = serve(
+                        &runtime,
+                        route.as_ref(),
+                        io::stdin().lock(),
+                        io::stdout().lock(),
+                    );
+                }
             }
         }
         Command::Title => {}
@@ -238,6 +246,74 @@ async fn read_frame(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Frame> 
     let mut payload = vec![0; len - 1];
     stream.read_exact(&mut payload).await?;
     Ok(Frame { kind, payload })
+}
+
+fn serve_jsonl(
+    runtime: &tokio::runtime::Runtime,
+    route: Option<&Route>,
+    input: impl BufRead,
+) -> io::Result<()> {
+    serve_jsonl_with(input, |provider, event, payload| {
+        if let Some(route) = route {
+            let report = route.envelope(provider, event, payload, None);
+            let _ = runtime.block_on(deliver(&route.endpoint, report));
+        }
+    })
+}
+
+/// Reads newline-delimited JSON objects of the form
+/// `{"runtime":"pi","event":"...","payload":{...}}` and dispatches each valid
+/// entry to `on_report`. Malformed or oversized lines are skipped cleanly so a
+/// persistent WSL2 stdio bridge never dies on transient bad input (#988).
+fn serve_jsonl_with(
+    mut input: impl BufRead,
+    mut on_report: impl FnMut(Runtime, String, Value),
+) -> io::Result<()> {
+    let limit = (MAX_ENVELOPE_BYTES + 1) as u64;
+    loop {
+        let mut line = Vec::new();
+        let n = std::io::Read::take(&mut input, limit).read_until(b'\n', &mut line)?;
+        if n == 0 {
+            return Ok(());
+        }
+        if line.len() > MAX_ENVELOPE_BYTES && line.last() != Some(&b'\n') {
+            // Drain remainder of oversized line.
+            while !input.fill_buf()?.is_empty() {
+                let buffer = input.fill_buf()?;
+                let end = buffer.iter().position(|byte| *byte == b'\n');
+                let count = end.map_or(buffer.len(), |index| index + 1);
+                input.consume(count);
+                if end.is_some() {
+                    break;
+                }
+            }
+            continue;
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        let Some(provider) = entry
+            .get("runtime")
+            .and_then(Value::as_str)
+            .and_then(Runtime::parse)
+        else {
+            continue;
+        };
+        let Some(event) = entry
+            .get("event")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let payload = entry.get("payload").cloned().unwrap_or_else(|| json!({}));
+        on_report(provider, event, payload);
+    }
 }
 
 fn serve(
@@ -742,5 +818,38 @@ mod tests {
         let mut output = Vec::new();
         write_conversation_title(reader, &mut output).unwrap();
         assert!(output.is_empty());
+    }
+
+    #[test]
+    fn serve_jsonl_dispatches_valid_lines_skips_malformed_and_exits_on_eof() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(
+            br#"{"runtime":"pi","event":"agent_start","payload":{"session":"s1"}}"#,
+        );
+        raw.push(b'\n');
+        raw.extend_from_slice(b"not-json\n");
+        raw.extend_from_slice(br#"{"runtime":"unknown","event":"x","payload":{}}"#);
+        raw.push(b'\n');
+        // Oversized line must be drained without breaking subsequent valid lines.
+        raw.extend_from_slice(br#"{"runtime":"pi","event":"big","payload":{"pad":""#);
+        raw.resize(raw.len() + MAX_ENVELOPE_BYTES + 32, b'a');
+        raw.extend_from_slice(br#""}}"#);
+        raw.push(b'\n');
+        raw.extend_from_slice(br#"{"runtime":"pi","event":"agent_end","payload":{"turn":"done"}}"#);
+        raw.push(b'\n');
+
+        let mut received = Vec::new();
+        serve_jsonl_with(io::Cursor::new(raw), |rt, event, payload| {
+            received.push((rt, event, payload));
+        })
+        .unwrap();
+
+        assert_eq!(received.len(), 2);
+        assert_eq!(received[0].0, Runtime::Pi);
+        assert_eq!(received[0].1, "agent_start");
+        assert_eq!(received[0].2["session"], "s1");
+        assert_eq!(received[1].0, Runtime::Pi);
+        assert_eq!(received[1].1, "agent_end");
+        assert_eq!(received[1].2["turn"], "done");
     }
 }

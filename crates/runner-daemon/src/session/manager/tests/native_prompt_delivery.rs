@@ -632,6 +632,7 @@ async fn native_mission_member_split_resume_restart_and_empty_goal_kickoff() {
             effort: None,
             speed: None,
             task: Some("Audit docs/README.md".into()),
+            execution_target: None,
         },
     )
     .unwrap();

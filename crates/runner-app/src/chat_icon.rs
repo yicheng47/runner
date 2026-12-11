@@ -273,6 +273,7 @@ mod tests {
             title: None,
             live_title: None,
             cwd: None,
+            execution_target: Default::default(),
             started_at: None,
             stopped_at: None,
             resumable: false,

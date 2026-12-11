@@ -182,6 +182,7 @@ impl Fixture {
             system_prompt: Some("Fixture prompt".into()),
             prompt_delivery: runner_daemon::model::PromptDelivery::Legacy,
             native_member_instructions: None,
+            execution_target: runner_core::wsl_paths::ExecutionTarget::Native,
         };
         for id in [SESSION, "session-mission"] {
             runner_daemon::repo::session::set_launch(&conn, id, "codex", &definition).unwrap();

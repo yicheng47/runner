@@ -367,6 +367,9 @@ pub struct MissionAddRoleInput {
     pub effort: Option<String>,
     pub speed: Option<CodexSpeed>,
     pub task: Option<String>,
+    /// Optional explicit execution target override (`--target native|wsl`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_target: Option<TargetOverride>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

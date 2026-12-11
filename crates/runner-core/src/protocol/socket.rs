@@ -14,18 +14,31 @@ pub const FORK_MATERIALIZE_TIMEOUT: Duration = Duration::from_secs(120);
 pub const FORK_REQUEST_TIMEOUT: Duration =
     Duration::from_secs(FORK_MATERIALIZE_TIMEOUT.as_secs() + 30);
 
+/// Maximum wait for cold-booting a stopped WSL2 distribution (#988).
+pub const WSL_BOOT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Client RPC deadline for WSL2-capable launches, resumes, restarts, and explicit
+/// wake-probes: `WSL_BOOT_TIMEOUT` plus a 15 s spawn margin so `runnerd` always
+/// fails cleanly before the client disconnects (#988).
+pub const WSL_LAUNCH_REQUEST_TIMEOUT: Duration =
+    Duration::from_secs(WSL_BOOT_TIMEOUT.as_secs() + 15);
+
 pub const REMOTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
 // Logout and its auth-status refresh each have a 15-second budget.
 const CLAUDE_SIGN_OUT_REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
 
 pub fn companion_request_timeout(request: &crate::companion::ClientMessage) -> Duration {
-    if matches!(
-        request,
-        crate::companion::ClientMessage::Action(action) if matches!(action.as_ref(), crate::companion::ActionRequest::Fork { .. })
-    ) {
-        FORK_REQUEST_TIMEOUT
-    } else {
-        Duration::from_secs(30)
+    match request {
+        crate::companion::ClientMessage::Action(action) => match action.as_ref() {
+            crate::companion::ActionRequest::Fork { .. } => FORK_REQUEST_TIMEOUT,
+            crate::companion::ActionRequest::StartChat { .. }
+            | crate::companion::ActionRequest::Resume { .. }
+            | crate::companion::ActionRequest::Restart { .. }
+            | crate::companion::ActionRequest::StartMission { .. }
+            | crate::companion::ActionRequest::ResumeMission { .. }
+            | crate::companion::ActionRequest::AddMissionRole { .. } => WSL_LAUNCH_REQUEST_TIMEOUT,
+            _ => Duration::from_secs(30),
+        },
+        _ => Duration::from_secs(30),
     }
 }
 
@@ -57,6 +70,17 @@ pub fn request_timeout(request: &Request, timeout: Duration) -> Option<Duration>
         Request::claude_account_action {
             action: ClaudeAccountAction::SignOut { .. },
         } => Some(timeout.max(CLAUDE_SIGN_OUT_REQUEST_TIMEOUT)),
+        Request::session_start_chat { .. }
+        | Request::session_start_direct { .. }
+        | Request::session_start_direct_with_speed { .. }
+        | Request::session_start_runtime_with_speed { .. }
+        | Request::session_resume { .. }
+        | Request::session_restart { .. }
+        | Request::mission_start_impl_with_size { .. }
+        | Request::mission_resume { .. }
+        | Request::mission_add_role { .. }
+        | Request::runtime_wsl_wake_refresh {}
+        | Request::files_root_wake { .. } => Some(timeout.max(WSL_LAUNCH_REQUEST_TIMEOUT)),
         _ => Some(timeout),
     }
 }
@@ -2217,6 +2241,101 @@ mod remote_deadline_tests {
         assert_eq!(
             request_timeout(&request, REQUEST_TIMEOUT),
             Some(FORK_REQUEST_TIMEOUT + Duration::from_secs(10))
+        );
+
+        // #988: WSL2 launch/resume/restart RPCs and companion actions get WSL_LAUNCH_REQUEST_TIMEOUT (45s).
+        assert!(WSL_LAUNCH_REQUEST_TIMEOUT > WSL_BOOT_TIMEOUT);
+        for request in [
+            Request::session_start_chat {
+                args: StartDirectSessionArgs::default(),
+            },
+            Request::session_start_direct {
+                role_id: "r".into(),
+                runtime: None,
+                model: None,
+                effort: None,
+                scope: ProjectScope::Infer,
+                cwd: None,
+                cols: None,
+                rows: None,
+            },
+            Request::session_start_direct_with_speed {
+                role_id: "r".into(),
+                runtime: None,
+                model: None,
+                effort: None,
+                speed: None,
+                scope: ProjectScope::Infer,
+                cwd: None,
+                cols: None,
+                rows: None,
+            },
+            Request::session_start_runtime_with_speed {
+                runtime: "codex".into(),
+                scope: ProjectScope::Infer,
+                cwd: None,
+                cols: None,
+                rows: None,
+                model: None,
+                effort: None,
+                speed: None,
+            },
+            Request::session_resume {
+                session_id: "s".into(),
+                cols: None,
+                rows: None,
+                restore_in_main: None,
+            },
+            Request::session_restart {
+                session_id: "s".into(),
+                cols: None,
+                rows: None,
+            },
+            Request::mission_start_impl_with_size {
+                input: MissionStart {
+                    crew_id: None,
+                    scope: ProjectScope::Infer,
+                    title: "t".into(),
+                    goal_override: None,
+                    cwd: None,
+                    worktree: None,
+                    started_by_session_id: None,
+                    no_report: false,
+                },
+                initial_size: None,
+            },
+            Request::mission_resume { id: "m".into() },
+            Request::mission_add_role {
+                input: MissionAddRoleInput {
+                    mission_id: "m".into(),
+                    role_id: "r".into(),
+                    handle: None,
+                    runtime: None,
+                    model: None,
+                    effort: None,
+                    speed: None,
+                    task: None,
+                    execution_target: None,
+                },
+            },
+            Request::runtime_wsl_wake_refresh {},
+            Request::files_root_wake {
+                subject: files::FilesSubject::Session("s".into()),
+            },
+        ] {
+            assert_eq!(
+                request_timeout(&request, REQUEST_TIMEOUT),
+                Some(WSL_LAUNCH_REQUEST_TIMEOUT)
+            );
+        }
+
+        let remote_resume = crate::companion::ClientMessage::decode(
+            br#"{"type":"resume","id":2,"session":"s","cols":80,"rows":24}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            companion_request_timeout(&remote_resume),
+            WSL_LAUNCH_REQUEST_TIMEOUT
         );
     }
 }

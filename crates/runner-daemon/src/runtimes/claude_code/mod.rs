@@ -49,13 +49,18 @@ pub(crate) fn claude_settings_args(
     app_data_dir: &Path,
     _runner_session_id: &str,
 ) -> Vec<String> {
-    claude_launch_settings(role_args, app_data_dir)
+    claude_launch_settings(role_args, app_data_dir, None)
 }
 
-fn claude_launch_settings(role_args: &[String], app_data_dir: &Path) -> Vec<String> {
+fn claude_launch_settings(
+    role_args: &[String],
+    app_data_dir: &Path,
+    target: Option<&RuntimeTargetContext>,
+) -> Vec<String> {
     if !inject_claude_settings(role_args) {
         return Vec::new();
     }
+    let target_windows = target.map_or(cfg!(windows), |t| t.target_os.is_windows());
     // Runner's terminal answers the background-colour query with the
     // live palette, so `auto` is the one theme value that never fights
     // the app: Claude Code paints light on Runner Light and dark on
@@ -68,14 +73,14 @@ fn claude_launch_settings(role_args: &[String], app_data_dir: &Path) -> Vec<Stri
     for &event in claude_status::EVENTS {
         if !ClaudeCode
             .status_hooks()
-            .is_some_and(|hooks| hooks.supported(cfg!(windows)))
+            .is_some_and(|hooks| hooks.supported(target_windows))
         {
             continue;
         }
         let entry = serde_json::json!({
             "hooks": [{
                 "type": "command",
-                "command": hook_report_command(app_data_dir, Runtime::ClaudeCode, event, false),
+                "command": hook_report_command_for_target(app_data_dir, Runtime::ClaudeCode, event, target),
                 "timeout": HOOK_TIMEOUT_SECS,
             }],
         });
@@ -132,15 +137,13 @@ pub(crate) fn claude_code_project_dir(cwd: &str) -> String {
 
 const CONFIG_DIR_VAR: &str = "CLAUDE_CONFIG_DIR";
 
-/// The `CLAUDE_CONFIG_DIR` in a spawn environment, given its entries lowest
-/// layer first. On Windows `CommandBuilder` folds the case of names and
-/// `spec.env` applies in name order, so among spellings the greatest name wins.
-pub(crate) fn spawned_config_dir<'a>(
+pub(crate) fn spawned_config_dir_for_os<'a>(
     env: impl IntoIterator<Item = (&'a String, &'a String)>,
+    fold_case: bool,
 ) -> Option<&'a str> {
     env.into_iter()
         .filter(|(name, _)| {
-            if cfg!(windows) {
+            if fold_case {
                 name.eq_ignore_ascii_case(CONFIG_DIR_VAR)
             } else {
                 *name == CONFIG_DIR_VAR
@@ -148,6 +151,15 @@ pub(crate) fn spawned_config_dir<'a>(
         })
         .max_by_key(|(name, _)| *name)
         .map(|(_, value)| value.as_str())
+}
+
+/// The `CLAUDE_CONFIG_DIR` in a spawn environment, given its entries lowest
+/// layer first. On Windows `CommandBuilder` folds the case of names and
+/// `spec.env` applies in name order, so among spellings the greatest name wins.
+pub(crate) fn spawned_config_dir<'a>(
+    env: impl IntoIterator<Item = (&'a String, &'a String)>,
+) -> Option<&'a str> {
+    spawned_config_dir_for_os(env, cfg!(windows))
 }
 
 /// The `CLAUDE_CONFIG_DIR` the agent process will see. `spawned` is the value
@@ -175,6 +187,15 @@ fn inherited_config_dir() -> Option<OsString> {
 
 /// The folder Claude keeps this chat's transcripts in.
 fn conversation_folder(ctx: &ProbeContext<'_>) -> Option<PathBuf> {
+    if let Some(wsl) = ctx.wsl_target() {
+        let explicit = spawned_config_dir_for_os(ctx.role_env, false)
+            .or_else(|| wsl.captured_env.get(CONFIG_DIR_VAR).map(String::as_str))
+            .filter(|dir| !dir.trim().is_empty());
+        if let Some(dir) = explicit {
+            return wsl.resolve_target_env_dir_on_host(dir, wsl.target_cwd.as_deref());
+        }
+        return wsl.host_home.as_ref().map(|home| home.join(".claude"));
+    }
     match agent_config_dir(spawned_config_dir(ctx.role_env)) {
         Some(dir) => Some(match ctx.cwd {
             Some(cwd) => Path::new(cwd).join(dir),
@@ -189,6 +210,17 @@ fn conversation_folder(ctx: &ProbeContext<'_>) -> Option<PathBuf> {
 /// `SessionManager::resume` to skip `--resume <uuid>` when the agent never
 /// persisted a turn.
 pub fn claude_code_conversation_exists(ctx: &ProbeContext<'_>, uuid: &str) -> bool {
+    if let Some(wsl) = ctx.wsl_target() {
+        let (Some(folder), Some(linux_cwd)) = (conversation_folder(ctx), wsl.target_cwd.as_deref())
+        else {
+            return true;
+        };
+        return folder
+            .join("projects")
+            .join(claude_code_project_dir(linux_cwd))
+            .join(format!("{uuid}.jsonl"))
+            .exists();
+    }
     conversation_file_exists(
         conversation_folder(ctx).as_deref(),
         ctx.cwd,
@@ -324,6 +356,20 @@ impl RuntimeAdapter for ClaudeCode {
     ) -> bool {
         cwd.is_some_and(|cwd| trust::has_project_trust(cwd, spawned_config_dir(env)))
     }
+    fn starts_trusted_for_target(
+        &self,
+        cwd: Option<&Path>,
+        _args: &[String],
+        env: &std::collections::BTreeMap<String, String>,
+        target: Option<&RuntimeTargetContext>,
+    ) -> bool {
+        if let Some(wsl) = target.filter(|t| t.is_wsl()) {
+            let config_dir = spawned_config_dir_for_os(env, false)
+                .or_else(|| wsl.captured_env.get(CONFIG_DIR_VAR).map(String::as_str));
+            return cwd.is_some_and(|cwd| trust::has_project_trust_for_wsl(cwd, config_dir, wsl));
+        }
+        self.starts_trusted(cwd, _args, env)
+    }
     fn startup_delivery_waits_for_program_status(&self, _pending_turn: bool) -> bool {
         true
     }
@@ -351,6 +397,26 @@ impl RuntimeAdapter for ClaudeCode {
             trust::seed_project_trust(cwd, claude_config_dir)?;
         }
         Ok(())
+    }
+    fn seed_trust_for_target(
+        &self,
+        session_id: &str,
+        cwd: Option<&Path>,
+        copilot_home: Option<&str>,
+        claude_config_dir: Option<&str>,
+        env: &std::collections::BTreeMap<String, String>,
+        target: Option<&RuntimeTargetContext>,
+    ) -> crate::error::Result<()> {
+        if let Some(wsl) = target.filter(|t| t.is_wsl()) {
+            if let Some(cwd) = trust_cwd(session_id, Runtime::ClaudeCode, cwd) {
+                let config_dir = spawned_config_dir_for_os(env, false)
+                    .or_else(|| wsl.captured_env.get(CONFIG_DIR_VAR).map(String::as_str))
+                    .or(claude_config_dir);
+                trust::seed_project_trust_for_wsl(cwd, config_dir, wsl)?;
+            }
+            return Ok(());
+        }
+        self.seed_trust(session_id, cwd, copilot_home, claude_config_dir, env)
     }
     fn key_capture(&self) -> KeyCapture {
         KeyCapture::Hook
@@ -458,7 +524,11 @@ impl RuntimeAdapter for ClaudeCode {
     fn launch_args(&self, ctx: &LaunchContext<'_>) -> Vec<String> {
         let mut out = Vec::new();
         out.extend(self.model_effort_args(ctx.model, ctx.effort));
-        out.extend(claude_launch_settings(ctx.role_args, ctx.app_data_dir));
+        out.extend(claude_launch_settings(
+            ctx.role_args,
+            ctx.app_data_dir,
+            ctx.target,
+        ));
         out.extend(self.system_prompt_args(ctx.system_prompt));
         out.extend(self.first_turn_argv(if ctx.resuming { None } else { ctx.first_turn }));
         out
@@ -469,12 +539,21 @@ struct Hooks;
 impl StatusHooks for Hooks {
     fn start_receiver(
         &self,
-        _spec: &SpawnSpec,
+        spec: &SpawnSpec,
         receiver: crate::session::hook_queue::HookReceiver,
     ) -> Option<Box<dyn HookWatcher>> {
-        Some(Box::new(claude_status::ClaudeStatusWatcher::from_receiver(
-            receiver,
-        )))
+        let automount = spec
+            .wsl_target
+            .as_ref()
+            .map(|t| t.automount_root.as_str())
+            .unwrap_or(runner_core::wsl_paths::DEFAULT_AUTOMOUNT_ROOT);
+        Some(Box::new(
+            claude_status::ClaudeStatusWatcher::from_receiver_for_target(
+                receiver,
+                spec.execution_target.clone(),
+                automount.to_owned(),
+            ),
+        ))
     }
     fn supported(&self, _windows: bool) -> bool {
         true
