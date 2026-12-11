@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use gpui::{div, prelude::FluentBuilder, px, Div, ParentElement, Styled, Window};
+use gpui::{div, prelude::FluentBuilder, px, Div, ParentElement, Styled, Window, WindowAppearance};
 
 pub(crate) use super::desktop::*;
 
@@ -41,8 +41,13 @@ pub(crate) fn system_reduce_motion() -> bool {
 }
 
 // The native side borders blend with the desktop behind the window, not with the caption bar,
-// so the line is an opaque gray sampled from them rather than a tint of the theme.
+// so the line is an opaque gray sampled from them rather than a tint of the theme. They are dark
+// when GPUI asks DWM for a dark frame, which follows Windows' mode as `appearance()` reports it.
 pub(super) fn top_frame_border(titlebar: Div, window: &Window) -> Div {
+    let color = match window.appearance() {
+        WindowAppearance::Dark | WindowAppearance::VibrantDark => 0x202122,
+        WindowAppearance::Light | WindowAppearance::VibrantLight => 0x6c6c6d,
+    };
     titlebar.when(
         *WINDOWS_10 && !window.is_maximized() && !window.is_fullscreen(),
         |titlebar| {
@@ -53,7 +58,7 @@ pub(super) fn top_frame_border(titlebar: Div, window: &Window) -> Div {
                     .left_0()
                     .w_full()
                     .h(px(1. / window.scale_factor()))
-                    .bg(gpui::rgb(0x6c6c6d)),
+                    .bg(gpui::rgb(color)),
             )
         },
     )
