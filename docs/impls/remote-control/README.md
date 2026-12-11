@@ -39,5 +39,5 @@ Later, in the backlog: the lean data path ([#1641](https://github.com/yicheng47/
 
 ## Next
 
-- Confirm the crew (default `neon trio`) and start **Step 2a (Direct core + LAN)** from [docs/features/954-tailscale-remote-access.md](../../features/954-tailscale-remote-access.md) and draft PR [#1671](https://github.com/yicheng47/runner/pull/1671).
+- **Step 2a (Direct core + LAN)** runs on the umbrella branch `feat/1611-remote-control` as PRs B–D, per [phase-2a-lan-direct.md](phase-2a-lan-direct.md#umbrella-branch); the independent `#1041` fix merged as [#1676](https://github.com/yicheng47/runner/pull/1676). Next is PR B, fingerprint keying, with the crew confirmed when it starts.
 - Follow immediately with **Step 2b (Tailscale route)** on desktop and companion [runner-ios#111](https://github.com/yicheng47/runner-ios/issues/111) (plus [runner-ios#66](https://github.com/yicheng47/runner-ios/issues/66)) on iPhone.

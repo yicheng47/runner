@@ -11,18 +11,29 @@ The pairing link drawn in the `Pair a device` (`NeCv9`) and `Add computer` (`PmR
 
 ## Pull requests
 
-Phase 2a lands as three pull requests, B–D, alongside A, a fix of #1041 that ships on its own (Jason, 2026-12-11). A is a bug in today's relay connection and needs nothing from B–D; D extends the close reason A adds, or adds it itself if A has not landed. Each is a mission of its own: every one has checks to run in the app, so each runs in the neon trio unless Jason picks another crew when he approves it. Each mission's brief points at its section below.
+Phase 2a lands as three pull requests, B–D, alongside A, a fix of #1041 that ships on its own (Jason, 2026-12-11). A merged into `main` as [#1676](https://github.com/yicheng47/runner/pull/1676); D extends the close reason it added. B–D target the [umbrella branch](#umbrella-branch), not `main`. Each is a mission of its own: every one has checks to run in the app, so each runs in the neon trio unless Jason picks another crew when he approves it. Each mission's brief points at its section below.
 
 | PR | Branch | Issue links | Labels | Depends on |
 | --- | --- | --- | --- | --- |
 | [A. Host states](#pr-a--host-states-1041) | `fix/1041-remote-host-states` | `Fixes #1041` | `risk-medium` | — |
-| [B. Fingerprint keying and local computer list](#pr-b--fingerprint-keying-and-local-computer-list) | `feat/1640-fingerprint-keying` | `Refs #1640`, `Refs #954` | `risk-high`, `core-review` | — |
+| [B. Fingerprint keying and local computer list](#pr-b--fingerprint-keying-and-local-computer-list) | `feat/1640-fingerprint-keying` | `Refs #1640`, `Refs #954` | `risk-medium`, `core-review` | — |
 | [C. Pairing without a PIN](#pr-c--pairing-without-a-pin) | `feat/1640-pairing-links` | `Refs #1640` | `risk-high`, `core-review` | B |
-| [D. Local network route](#pr-d--local-network-route) | `feat/1640-lan-route` | `Fixes #1640`, `Refs #954` | `risk-high`, `core-review` | C |
+| [D. Local network route](#pr-d--local-network-route) | `feat/1640-lan-route` | `Refs #1640`, `Refs #954` | `risk-high`, `core-review` | C |
 
-Order: A can run at any time, in parallel with the others, and can ship in a `0.21.x` patch. B, C and D run in that order, each branched from `main` once the one before it has merged. D needs C, because its account-free check pairs by link. Phase 2b (Tailscale, #954) starts after D.
+B is `risk-medium` (Jason, 2026-12-11): it re-keys every remote path, but changes nothing between machines, touches no pairing keys and no database, and its only migration is of settings that rebuild themselves.
 
-Release: the desktop release that includes C ships together with the runner-ios build that pairs by link ([runner-ios#111](https://github.com/yicheng47/runner-ios/issues/111)), and the one that includes D with the iPhone's LAN route. The iPhone app is in private beta and its releases ship with the desktop's, so older iPhone builds need not keep pairing (Jason, 2026-12-11). The `remote_routes_*` heartbeat fields from D need their allowlist in `yicheng47/runner-web` (`validateMeta()` in `worker/heartbeat.ts`, no D1 migration) before the release that includes D.
+Order: B, C and D run in that order, each branched from the umbrella once the one before it has merged into it. D needs C, because its account-free check pairs by link. Phase 2b (Tailscale, #954) follows on the same umbrella.
+
+Release: the umbrella reaches users when it lands on `main`, so the desktop release that includes it ships together with the runner-ios builds that pair by link and use the LAN route ([runner-ios#111](https://github.com/yicheng47/runner-ios/issues/111)). The iPhone app is in private beta and its releases ship with the desktop's, so older iPhone builds need not keep pairing (Jason, 2026-12-11). The `remote_routes_*` heartbeat fields from D need their allowlist in `yicheng47/runner-web` (`validateMeta()` in `worker/heartbeat.ts`, no D1 migration) before that release.
+
+## Umbrella branch
+
+The rest of the 0.22 remote control program lands on `feat/1611-remote-control` and reaches `main` as one pull request (Jason, 2026-12-11), so nightly users do not get it piece by piece and the program can soak in preview builds first.
+
+- **Branch:** created from `main` after [#1677](https://github.com/yicheng47/runner/pull/1677), which runs CI on pull requests into it. It follows `main` by merging `main` in, never by rebasing, and requires the `Rust / macOS` and `Rust / Windows` checks. Each mission's worktree branches from it, and its pull request targets it.
+- **Preview builds:** after each pull request merges into the umbrella, the operator merges `origin/main` and the umbrella into `preview` with `git merge --no-ff` and pushes once, which cuts a preview nightly. Jason gave a standing OK for these merges (2026-12-11).
+- **Combined CI:** once B has merged into the umbrella, a draft pull request from the umbrella to `main` runs CI on the combined branch.
+- **Landing:** that pull request, marked ready once the preview builds have soaked, lands as a merge commit. Pull requests merged into the umbrella do not close issues, so its description carries `Fixes #1640` and, after Phase 2b, `Fixes #954`. It also removes the umbrella's entry from `ci.yaml`.
 
 ## No re-pairing on upgrade
 
@@ -32,17 +43,17 @@ Computers and phones that are already paired keep connecting after an upgrade th
 | --- | --- | --- |
 | The host gets a new identity: its fingerprint changes and every paired device fails the pinned-key check | The stored identity keeps its shape, `Identity { v: 1, key, pin }`. C stops using `pin` but keeps the field and leaves any stored value alone, and nothing bumps `v`: `Identity::load` rejects any `v` other than 1. Creating an identity without a Runner account happens only when `Identity::load` returns `Ok(None)`; a load error is surfaced and never replaced by a new identity. | C, D |
 | The host sets `remote-trust.json` aside as invalid (`.bad`), so every device becomes unknown | `remote-trust.json` stays `version: 1` with `failed_pins` and `pin_locked`, and whatever is written still passes today's check (`failed_pins <= 5 && (failed_pins == 5) == pin_locked`). | C |
-| Sidebars or restored remote windows are dropped while their keys move from `host_id` to fingerprint | A `host_id` key is resolved through the relay's computer list. It is dropped only after a successful list that does not contain it; a start without the list (offline or signed out) keeps it pending. | B |
+| Remote sidebars or palette recent places are dropped while their keys move from `host_id` to fingerprint | A `host_id` key is resolved through the relay's computer list. It is dropped only after a successful list that does not contain it; a start without the list (offline or signed out) keeps it pending. | B |
 | Two computers upgrade on different days and the older one can no longer talk to the newer | The `IK` handshake, companion protocol v1 and relay framing stay unchanged; new message fields and types are additive, and older peers ignore them (`HostMessage::Unknown`, `#[serde(default)]`). The `ChannelSink` refactor keeps the relay's 4-byte channel prefix byte-for-byte. | A, B, C, D |
 
 `ClientKeys` keeps its format in every PR.
 
-**Automated checks** (B adds them, C and D extend them): load files written by `0.21.x` and assert the outcome. The fixtures are a `host-identity` secret that still carries a `pin`, a `remote-trust.json` with `failed_pins` set, a `client-keys` secret, and `remote_sidebars` keyed by numeric `host_id`. The fingerprint must not change, the same devices must stay paired, and the sidebars must migrate.
+**Automated checks** (B adds them, C and D extend them): load files written by `0.21.x` and assert the outcome. The fixtures are a `host-identity` secret that still carries a `pin`, a `remote-trust.json` with `failed_pins` set, a `client-keys` secret, and `remote_sidebars` and `palette_recent_remote_places` keyed by numeric `host_id`. The fingerprint must not change, the same devices must stay paired, and the sidebars and recent places must migrate.
 
 **Live checks** on the [same-Mac two-host fixture](../../tests/full-smoke-test.md#same-mac-two-host-relay-fixture-macos), named in each PR below:
 
-- **Upgrade:** pair the two instances on a debug build of the PR's `main` base, then relaunch both on the candidate with the same private `HOME`s. They connect with no pairing prompt, and sidebars and restored remote windows are intact.
-- **Mixed versions:** connect over the relay with one instance on the `main` debug build and the other on the candidate, then swap the roles.
+- **Upgrade:** pair the two instances on a debug build of `origin/main`, which is what users run, then relaunch both on the candidate with the same private `HOME`s. They connect with no pairing prompt, and remote sidebars and palette recent places are intact.
+- **Mixed versions:** connect over the relay with one instance on the `origin/main` debug build and the other on the candidate, then swap the roles. Only C and D run it: B changes nothing that crosses between machines.
 
 qa builds the `main` debug build in a throwaway worktree and removes it afterwards; it never uses or copies `/Applications/Runner.app`, whose release build reads the production Keychain.
 
@@ -103,12 +114,16 @@ B defines all three so the local list's file format is settled from its first ve
 - **Client daemon (`crates/runner-daemon/src/remote/client/mod.rs`, `route.rs`):** `Client::route` and the routes map are keyed by fingerprint.
 - **Local computer list (`crates/runner-daemon/src/remote/client/directory.rs`, new):** `remote-computers.json` in the daemon's data directory, `0600`, written atomically like `trust.rs` (tempfile, `sync_all`, Windows retry). It holds `version: 1` and a `BTreeMap<String, LocalComputer>` keyed by fingerprint, where `LocalComputer` has `name`, `info`, `paired_at`, `last_seen_at`, `relay: Option<RelayRef { host_id, origin }>`, `lan: Option<LearnedEndpoint>`, `tailscale: Option<LearnedEndpoint>` and `route_override: Option<ComputerRoutePolicy>`, and `LearnedEndpoint` is `{ endpoint: DirectEndpoint, auto_learned: bool }`. Each successful relay list upserts the paired computers it contains, filling in `relay`.
 - **Merge:** `remote_computers` merges the relay list with the local list by fingerprint, one `Computer` per host.
-- **Migration (`crates/runner-app/src/app_settings.rs`, `surfaces/windowing/mod.rs`):** `remote_sidebars` keys and restored `Subject::RemoteChat { computer, .. }` move from `host_id` to fingerprint, following the rule in [No re-pairing on upgrade](#no-re-pairing-on-upgrade).
+- **Migration (`crates/runner-app/src/app_settings.rs`):** the `remote_sidebars` and `palette_recent_remote_places` keys in `ui-settings.json` move from `host_id` to fingerprint, following the rule in [No re-pairing on upgrade](#no-re-pairing-on-upgrade). No SQLite table names a remote computer, so there is no database migration.
+- **Window registry (`crates/runner-app/src/surfaces/windowing/mod.rs`):** `Subject::RemoteChat { computer, .. }` takes the fingerprint. The registry lives only in `runnerd`'s memory and `window-layout.json` holds no remote computer, so nothing saved needs converting.
 - **Docs:** [docs/arch/arch.md](../../arch/arch.md) describes fingerprint keying and the local computer list.
 
-**Automated checks:** the `0.21.x` fixtures from [No re-pairing on upgrade](#no-re-pairing-on-upgrade); `remote_sidebars` keep pending entries through an offline start and drop an entry only after a successful list without it; one merged `Computer` per fingerprint; a legacy `host_id` is accepted by the protocol; `remote-computers.json` round-trips and rejects a bad file without touching `ClientKeys`.
+**Automated checks:** the `0.21.x` fixtures from [No re-pairing on upgrade](#no-re-pairing-on-upgrade); `remote_sidebars` and `palette_recent_remote_places` keep pending entries through an offline start and drop an entry only after a successful list without it; one merged `Computer` per fingerprint; a legacy `host_id` is accepted by the protocol; `remote-computers.json` round-trips and rejects a bad file without touching `ClientKeys`.
 
-**Live checks (qa):** the upgrade and mixed-version checks, plus opening a remote terminal, typing and resizing on the candidate, to confirm the re-keyed routes work.
+**Live checks (qa):**
+
+1. **Upgrade:** the check from [No re-pairing on upgrade](#no-re-pairing-on-upgrade): no pairing prompt, and remote sidebars and palette recent places are intact.
+2. **Remote terminal:** open one on the candidate, type and resize, to confirm the re-keyed routes work.
 
 ## PR C — Pairing without a PIN
 
@@ -221,7 +236,7 @@ Two computers on the same Wi-Fi connect directly, with or without a Runner accou
 | Scenario | Required behavior | PR |
 | --- | --- | --- |
 | A `0.21.x` user with paired desktops and iPhones upgrades | Identity, `remote-trust.json` and `ClientKeys` load untouched; paired devices connect with no pairing prompt and learn the host's LAN address from `Welcome`. | B, C, D |
-| `remote_sidebars` or a restored window still names a numeric `host_id` | Resolved through the relay list; kept pending while the list is unavailable; dropped only when a successful list lacks it. | B |
+| `remote_sidebars` or `palette_recent_remote_places` still names a numeric `host_id` | Resolved through the relay list; kept pending while the list is unavailable; dropped only when a successful list lacks it. | B |
 | A `0.21.x` client tries to pair with a host on C or later | The host has no PIN window, so the client gets `noPin` and shows its existing message. Already-paired `0.21.x` clients keep connecting. | C |
 | A browser or port scanner reaches `ws://<lan-ip>:41920/`, or sends `Origin` | Closed before Noise or CPace, with no banner or body. | D |
 | An unpaired device sends `pair` while no window is open | `noPin` before CPace; paired devices still connect over `IK`. | C, D |
