@@ -917,3 +917,146 @@ fn crew_step_with_six_or_fewer_crews_renders_no_scrollbar_or_fades() {
         assert!(!shown(&mut harness, "LAUNCHER_FADE_BOTTOM"));
     }
 }
+
+#[test]
+fn crews_and_goal_steps_support_tab_ring_trigger_activation_and_escape_return() {
+    let tmp = tempfile::Builder::new()
+        .prefix("1670-mission-tab-")
+        .tempdir()
+        .unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    crate::surfaces::start_chat::launcher::tests::init_launcher_git_repo(&repo);
+    let repo_str = repo.to_string_lossy().into_owned();
+
+    let mut harness = harness();
+    let mut crew_id = String::new();
+    let mut project_id = String::new();
+    harness.act(|root, _, cx| {
+        crew_id = crew(root, "Neon trio", &["coder", "reviewer"], cx);
+        project_id = root
+            .core(cx)
+            .project_create_checked("Mission Repo".into(), Some(repo_str.clone()))
+            .unwrap()
+            .id;
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|root, cx| {
+                let store = root.app_store.read(cx);
+                store.projects.iter().any(|p| p.id == project_id)
+                    && store.crews.iter().any(|c| c.crew.id == crew_id)
+            })
+        },
+        "mission crew and project synced",
+    );
+    harness.act(|root, window, cx| {
+        root.open_launcher_page(
+            ProjectScope::Project(project_id.clone()),
+            Step::Crews,
+            false,
+            window,
+            cx,
+        );
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|root, cx| active_launcher(root, cx).read(cx).has_checkout())
+                && h.bounds("LAUNCHER_CHECKOUT").is_some()
+        },
+        "checkout ready on Crews step",
+    );
+
+    let focused_stop = |harness: &mut ModalHarness| -> &'static str {
+        let mut stop = "other";
+        harness.act(|root, window, cx| {
+            let launcher = active_launcher(root, cx);
+            let view = launcher.read(cx);
+            stop = if view.field().read(cx).focus_handle().is_focused(window) {
+                "primary"
+            } else if view
+                .project
+                .select()
+                .read(cx)
+                .focus_handle()
+                .is_focused(window)
+            {
+                "project"
+            } else if view.checkout_focus.is_focused(window) {
+                "checkout"
+            } else if view.change_focus.is_focused(window) {
+                "change"
+            } else {
+                "other"
+            };
+        });
+        stop
+    };
+
+    // 1. Crews step: full Tab / Shift+Tab cycle, ↵ cue suppression, and Esc return.
+    assert_eq!(focused_stop(&mut harness), "primary");
+    assert!(shown(&mut harness, "LAUNCHER_SELECTED_ENTER_CUE"));
+    for expected in ["project", "checkout", "change", "primary"] {
+        harness.visual.simulate_keystrokes("tab");
+        harness.visual.run_until_parked();
+        assert_eq!(focused_stop(&mut harness), expected);
+        assert_eq!(
+            shown(&mut harness, "LAUNCHER_SELECTED_ENTER_CUE"),
+            expected == "primary"
+        );
+    }
+    for expected in ["change", "checkout", "project", "primary"] {
+        harness.visual.simulate_keystrokes("shift-tab");
+        harness.visual.run_until_parked();
+        assert_eq!(focused_stop(&mut harness), expected);
+    }
+
+    // Esc on closed Checkout returns to Search without leaving Crews; second Esc leaves Crews.
+    harness.visual.simulate_keystrokes("tab tab escape");
+    harness.visual.run_until_parked();
+    assert_eq!(focused_stop(&mut harness), "primary");
+    harness.act(|root, _, cx| assert_eq!(step(root, cx), Step::Crews));
+    harness.visual.simulate_keystrokes("escape");
+    harness.visual.run_until_parked();
+    harness.act(|root, _, cx| assert_eq!(step(root, cx), Step::Start));
+
+    // 2. Goal step: Tab cycles from Goal textarea, Enter on focused Project opens picker instead of starting mission.
+    harness.act(|root, window, cx| {
+        active_launcher(root, cx).update(cx, |launcher, cx| {
+            launcher.open_step(Step::Goal(Some(crew_id.clone())), window, cx);
+        });
+    });
+    harness.visual.run_until_parked();
+    assert_eq!(focused_stop(&mut harness), "primary");
+    for expected in ["project", "checkout", "change", "primary"] {
+        harness.visual.simulate_keystrokes("tab");
+        harness.visual.run_until_parked();
+        assert_eq!(focused_stop(&mut harness), expected);
+    }
+    for expected in ["change", "checkout", "project", "primary"] {
+        harness.visual.simulate_keystrokes("shift-tab");
+        harness.visual.run_until_parked();
+        assert_eq!(focused_stop(&mut harness), expected);
+    }
+
+    // Enter on focused Project opens picker rather than starting mission; Tab inside open picker moves to Checkout.
+    harness.visual.simulate_keystrokes("tab enter");
+    harness.visual.run_until_parked();
+    assert!(shown(&mut harness, "STYLED_SELECT_MENU"));
+    harness.act(|root, _, cx| {
+        assert!(active_launcher(root, cx).read(cx).pending.is_none());
+    });
+    harness.visual.simulate_keystrokes("tab");
+    harness.visual.run_until_parked();
+    assert!(!shown(&mut harness, "STYLED_SELECT_MENU"));
+    assert_eq!(focused_stop(&mut harness), "checkout");
+
+    // Esc on closed Checkout returns to Goal without stepping back to Crews; second Esc returns to Crews.
+    harness.visual.simulate_keystrokes("escape");
+    harness.visual.run_until_parked();
+    assert_eq!(focused_stop(&mut harness), "primary");
+    harness.act(|root, _, cx| assert_eq!(step(root, cx), Step::Goal(Some(crew_id.clone()))));
+    harness.visual.simulate_keystrokes("escape");
+    harness.visual.run_until_parked();
+    harness.act(|root, _, cx| assert_eq!(step(root, cx), Step::Crews));
+}

@@ -2633,8 +2633,8 @@ fn project_trigger_is_inline_with_one_location_icon_and_keeps_its_menu() {
             .visual
             .debug_bounds("LAUNCHER_LOCATION_FOLDER")
             .unwrap();
-        assert!((line.size.height - px(20. * zoom)).abs() < px(0.1));
-        assert!((trigger.size.height - px(20. * zoom)).abs() < px(0.1));
+        assert!((line.size.height - px(22. * zoom)).abs() < px(0.1));
+        assert!((trigger.size.height - px(22. * zoom)).abs() < px(0.1));
         assert!((trigger.center().y - line.center().y).abs() < px(0.1));
         assert!(
             (icon.size.height - px(16. * zoom)).abs() <= px(1.),
@@ -3192,7 +3192,7 @@ fn failed_and_version_gated_starts_preserve_sample_prompt_until_spawn_succeeds()
     }
 }
 
-fn init_launcher_git_repo(dir: &std::path::Path) {
+pub(super) fn init_launcher_git_repo(dir: &std::path::Path) {
     let git = |args: &[&str]| {
         let out = std::process::Command::new("git")
             .current_dir(dir)
@@ -5582,4 +5582,1381 @@ fn locked_plus_on_unbound_project_launches_role_in_seeded_tab_cwd_over_role_defa
         Some((ProjectScope::Root, Some(role_path))),
         "ordinary Recents launch must keep the role's configured working_dir"
     );
+}
+
+#[test]
+fn launcher_tab_ring_traverses_start_worktree_locked_non_git_sample_prompt_and_split_pane() {
+    use runner_core::protocol::worktree::WorktreeNameCheck;
+
+    let tmp = tempfile::Builder::new()
+        .prefix("1670-tab-ring-")
+        .tempdir()
+        .unwrap();
+    let repo = tmp.path().join("repo");
+    let plain = tmp.path().join("plain");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&plain).unwrap();
+    init_launcher_git_repo(&repo);
+    let checkout_branch = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args(["checkout", "-q", "-b", "feature/launcher"])
+        .output()
+        .unwrap();
+    assert!(checkout_branch.status.success());
+    let repo_str = repo.to_string_lossy().into_owned();
+    let plain_str = plain.to_string_lossy().into_owned();
+
+    let mut harness = modal_harness(1200., 900., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let mut git_project_id = String::new();
+    let mut page = None;
+    harness.act(|root, _, cx| {
+        root.start_chat_modal = None;
+        git_project_id = root
+            .core(cx)
+            .project_create_checked("Runner Repo".into(), Some(repo_str.clone()))
+            .unwrap()
+            .id;
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|root, cx| {
+                root.app_store
+                    .read(cx)
+                    .projects
+                    .iter()
+                    .any(|project| project.id == git_project_id)
+            })
+        },
+        "git project synced",
+    );
+    harness.act(|root, window, cx| {
+        root.open_launcher_page(
+            ProjectScope::Project(git_project_id.clone()),
+            Step::Start,
+            false,
+            window,
+            cx,
+        );
+        let launcher = root.render_launcher(None, true, window, cx);
+        launcher.update(cx, |view, cx| {
+            view.runtimes = vec![agent()];
+            view.roles = vec![role()];
+            cx.notify();
+        });
+        page = Some(launcher);
+    });
+    let launcher = page.unwrap();
+    harness.wait(
+        |h| {
+            h.read_root(|_, cx| launcher.read(cx).has_checkout())
+                && h.bounds("LAUNCHER_CHECKOUT").is_some()
+                && h.bounds("LAUNCHER_CHANGE").is_some()
+        },
+        "checkout and change controls rendered on git repo",
+    );
+
+    let assert_focused = |harness: &mut ModalHarness, expected: &str| {
+        harness.act(|_, window, cx| {
+            let view = launcher.read(cx);
+            let actual = if view.query.read(cx).focus_handle().is_focused(window) {
+                "search"
+            } else if view
+                .project
+                .select()
+                .read(cx)
+                .focus_handle()
+                .is_focused(window)
+            {
+                "project"
+            } else if view.checkout_focus.is_focused(window) {
+                "checkout"
+            } else if view.change_focus.is_focused(window) {
+                "change"
+            } else if view
+                .new_worktree
+                .as_ref()
+                .is_some_and(|wt| wt.branch_field.read(cx).focus_handle().is_focused(window))
+            {
+                "branch"
+            } else if view
+                .new_worktree
+                .as_ref()
+                .is_some_and(|wt| wt.base_focus.is_focused(window))
+            {
+                "base"
+            } else if view
+                .sample_prompt
+                .as_ref()
+                .is_some_and(|f| f.read(cx).focus_handle().is_focused(window))
+            {
+                "sample_prompt"
+            } else {
+                "other"
+            };
+            assert_eq!(actual, expected, "unexpected focused launcher stop");
+        });
+    };
+
+    // 1. Dark & Runner Light: full Tab / Shift+Tab cycle with zero horizontal shift and Row 1 ↵ suppression.
+    for variant in [
+        runner_app::theme::ThemeVariant::Carbon,
+        runner_app::theme::ThemeVariant::RunnerLight,
+    ] {
+        runner_app::theme::set_active_variant(variant);
+        harness.act(|_, _, cx| {
+            launcher.update(cx, |_, cx| cx.notify());
+        });
+        harness.visual.run_until_parked();
+
+        assert_focused(&mut harness, "search");
+        assert!(
+            harness.bounds("LAUNCHER_SELECTED_ENTER_CUE").is_some(),
+            "{variant:?}: search focus shows trailing ↵"
+        );
+        let project_rest = harness.bounds("STYLED_SELECT_launcher-project").unwrap();
+        let checkout_rest = harness.bounds("LAUNCHER_CHECKOUT").unwrap();
+        let change_rest = harness.bounds("LAUNCHER_CHANGE").unwrap();
+
+        for (step_name, expect_enter_cue) in [
+            ("project", false),
+            ("checkout", false),
+            ("change", false),
+            ("search", true),
+        ] {
+            harness.visual.simulate_keystrokes("tab");
+            harness.visual.run_until_parked();
+            assert_focused(&mut harness, step_name);
+            assert_eq!(
+                harness.bounds("LAUNCHER_SELECTED_ENTER_CUE").is_some(),
+                expect_enter_cue,
+                "{variant:?} on {step_name}: selected row ↵ visibility"
+            );
+            let project_now = harness.bounds("STYLED_SELECT_launcher-project").unwrap();
+            let checkout_now = harness.bounds("LAUNCHER_CHECKOUT").unwrap();
+            let change_now = harness.bounds("LAUNCHER_CHANGE").unwrap();
+            assert!(
+                (project_now.left() - project_rest.left()).abs() < px(0.5)
+                    && (project_now.right() - project_rest.right()).abs() < px(0.5),
+                "{variant:?} on {step_name}: project shifted horizontally: rest={project_rest:?}, now={project_now:?}"
+            );
+            assert!(
+                (checkout_now.left() - checkout_rest.left()).abs() < px(0.5)
+                    && (checkout_now.right() - checkout_rest.right()).abs() < px(0.5),
+                "{variant:?} on {step_name}: checkout shifted horizontally: rest={checkout_rest:?}, now={checkout_now:?}"
+            );
+            assert!(
+                (change_now.left() - change_rest.left()).abs() < px(0.5)
+                    && (change_now.right() - change_rest.right()).abs() < px(0.5),
+                "{variant:?} on {step_name}: change shifted horizontally: rest={change_rest:?}, now={change_now:?}"
+            );
+        }
+
+        // Shift+Tab walks the ring in reverse.
+        for expected in ["change", "checkout", "project", "search"] {
+            harness.visual.simulate_keystrokes("shift-tab");
+            harness.visual.run_until_parked();
+            assert_focused(&mut harness, expected);
+        }
+    }
+    runner_app::theme::set_active_variant(runner_app::theme::ThemeVariant::Carbon);
+
+    // 2. New worktree open (enabled Base) + onboarding Sample prompt.
+    harness.act(|_, window, cx| {
+        launcher.update(cx, |view, cx| {
+            view.enable_sample_prompt(window, cx);
+            view.enter_new_worktree(window, cx);
+        });
+    });
+    harness.wait(
+        |h| {
+            h.bounds("LAUNCHER_NEW_WORKTREE").is_some()
+                && h.bounds("LAUNCHER_WORKTREE_BASE").is_some()
+                && h.bounds("LAUNCHER_SAMPLE_PROMPT").is_some()
+                && h.read_root(|_, cx| {
+                    launcher.read(cx).new_worktree_default_base_for_test()
+                        == Some("feature/launcher")
+                })
+        },
+        "new worktree form, default base, and sample prompt visible",
+    );
+    assert_focused(&mut harness, "branch");
+    assert!(harness.bounds("LAUNCHER_SELECTED_ENTER_CUE").is_none());
+    let base_rest = harness.bounds("LAUNCHER_WORKTREE_BASE").unwrap();
+
+    for expected in [
+        "base",
+        "sample_prompt",
+        "search",
+        "project",
+        "checkout",
+        "change",
+        "branch",
+    ] {
+        harness.visual.simulate_keystrokes("tab");
+        harness.visual.run_until_parked();
+        assert_focused(&mut harness, expected);
+        assert_eq!(
+            harness.bounds("LAUNCHER_SELECTED_ENTER_CUE").is_some(),
+            expected == "search"
+        );
+        let base_now = harness.bounds("LAUNCHER_WORKTREE_BASE").unwrap();
+        assert!(
+            (base_now.left() - base_rest.left()).abs() < px(0.5)
+                && (base_now.right() - base_rest.right()).abs() < px(0.5),
+            "on {expected}: base pill shifted horizontally: rest={base_rest:?}, now={base_now:?}"
+        );
+    }
+    for expected in [
+        "change",
+        "checkout",
+        "project",
+        "search",
+        "sample_prompt",
+        "base",
+        "branch",
+    ] {
+        harness.visual.simulate_keystrokes("shift-tab");
+        harness.visual.run_until_parked();
+        assert_focused(&mut harness, expected);
+    }
+
+    // 3. Dimmed Base (already checked-out `feature/launcher`) is skipped by Tab and Shift+Tab.
+    harness.act(|_, _, cx| {
+        launcher.update(cx, |view, cx| {
+            view.set_new_worktree_branch_for_test("feature/launcher", cx);
+        });
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|_, cx| {
+                matches!(
+                    launcher.read(cx).new_worktree_check_state(),
+                    Some(WorktreeNameCheck::AlreadyCheckedOut { .. })
+                )
+            })
+        },
+        "existing checked-out branch dims base selector",
+    );
+    assert_focused(&mut harness, "branch");
+    harness.visual.simulate_keystrokes("tab");
+    harness.visual.run_until_parked();
+    assert_focused(&mut harness, "sample_prompt");
+    harness.visual.simulate_keystrokes("shift-tab");
+    harness.visual.run_until_parked();
+    assert_focused(&mut harness, "branch");
+
+    // 4. Non-Git folder skips Checkout.
+    harness.act(|_, window, cx| {
+        launcher.update(cx, |view, cx| {
+            view.sample_prompt = None;
+            view.set_cwd_for_test(&plain_str, cx);
+            view.focus(window, cx);
+        });
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|_, cx| !launcher.read(cx).has_checkout())
+                && h.bounds("LAUNCHER_CHECKOUT").is_none()
+        },
+        "checkout hidden on non-git folder",
+    );
+    for expected in ["project", "change", "search"] {
+        harness.visual.simulate_keystrokes("tab");
+        harness.visual.run_until_parked();
+        assert_focused(&mut harness, expected);
+    }
+    for expected in ["change", "project", "search"] {
+        harness.visual.simulate_keystrokes("shift-tab");
+        harness.visual.run_until_parked();
+        assert_focused(&mut harness, expected);
+    }
+
+    // 5. Locked project `+` skips disabled Project selector.
+    harness.act(|root, window, cx| {
+        root.open_sidebar_chat_modal(ProjectScope::Project(git_project_id.clone()), window, cx);
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|_, cx| {
+                let view = launcher.read(cx);
+                view.project.select().read(cx).is_disabled() && view.has_checkout()
+            }) && h.bounds("LAUNCHER_CHECKOUT").is_some()
+        },
+        "locked project page with checkout ready",
+    );
+    assert_focused(&mut harness, "search");
+    for expected in ["checkout", "change", "search"] {
+        harness.visual.simulate_keystrokes("tab");
+        harness.visual.run_until_parked();
+        assert_focused(&mut harness, expected);
+    }
+    for expected in ["change", "checkout", "search"] {
+        harness.visual.simulate_keystrokes("shift-tab");
+        harness.visual.run_until_parked();
+        assert_focused(&mut harness, expected);
+    }
+
+    // 6. Split pane keeps plain Tab and Shift+Tab contained on search.
+    let mut split_launcher = None;
+    harness.act(|root, window, cx| {
+        root.test_open_empty_tab(window, cx);
+        let pane = root.front_page_layout().unwrap().focused_pane_id.clone();
+        root.split_pane(&pane, SplitOrientation::Row, window, cx);
+        let layout = root.front_page_layout().unwrap().clone();
+        let view = root.render_launcher(
+            Some(PaneKey::new(&layout.id, &layout.focused_pane_id)),
+            false,
+            window,
+            cx,
+        );
+        view.update(cx, |launcher, cx| launcher.focus(window, cx));
+        split_launcher = Some(view);
+    });
+    let split_launcher = split_launcher.unwrap();
+    harness.visual.run_until_parked();
+    for key in ["tab", "tab", "shift-tab"] {
+        harness.visual.simulate_keystrokes(key);
+        harness.visual.run_until_parked();
+        harness.act(|_, window, cx| {
+            assert!(
+                split_launcher
+                    .read(cx)
+                    .query
+                    .read(cx)
+                    .focus_handle()
+                    .is_focused(window),
+                "split pane must keep {key} contained on search"
+            );
+        });
+    }
+}
+
+#[test]
+fn launcher_tab_and_escape_respect_modifiers_ime_composition_and_update_retry() {
+    use gpui::EntityInputHandler as _;
+
+    let tmp = tempfile::Builder::new()
+        .prefix("1670-guards-")
+        .tempdir()
+        .unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_launcher_git_repo(&repo);
+    let repo_str = repo.to_string_lossy().into_owned();
+
+    let mut harness = modal_harness(1200., 900., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let mut page = None;
+    harness.act(|root, window, cx| {
+        root.start_chat_modal = None;
+        root.open_launcher_page(ProjectScope::Root, Step::Start, false, window, cx);
+        let launcher = root.render_launcher(None, true, window, cx);
+        launcher.update(cx, |view, cx| {
+            view.set_cwd_for_test(&repo_str, cx);
+            view.enable_sample_prompt(window, cx);
+        });
+        page = Some(launcher);
+    });
+    let launcher = page.unwrap();
+    harness.wait(
+        |h| {
+            h.read_root(|_, cx| launcher.read(cx).has_checkout())
+                && h.bounds("LAUNCHER_CHECKOUT").is_some()
+        },
+        "checkout visible for guard tests",
+    );
+
+    // 1. Modified Tab chords (Cmd/Ctrl/Alt/Fn) are never hijacked.
+    for modifiers in [
+        gpui::Modifiers {
+            platform: true,
+            ..Default::default()
+        },
+        gpui::Modifiers {
+            control: true,
+            ..Default::default()
+        },
+        gpui::Modifiers {
+            alt: true,
+            ..Default::default()
+        },
+        gpui::Modifiers {
+            function: true,
+            ..Default::default()
+        },
+    ] {
+        harness.visual.simulate_event(gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers,
+                key: "tab".into(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        });
+        harness.visual.run_until_parked();
+        harness.act(|_, window, cx| {
+            assert!(
+                launcher
+                    .read(cx)
+                    .query
+                    .read(cx)
+                    .focus_handle()
+                    .is_focused(window),
+                "modified tab ({modifiers:?}) must not leave search"
+            );
+        });
+    }
+
+    // 2. IME composition in Search prevents Tab interception.
+    harness.act(|_, window, cx| {
+        let query = launcher.read(cx).query.clone();
+        query.update(cx, |input, cx| {
+            input.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+        });
+    });
+    harness.visual.simulate_keystrokes("tab");
+    harness.visual.run_until_parked();
+    harness.act(|_, window, cx| {
+        let query = launcher.read(cx).query.clone();
+        assert!(
+            query.read(cx).focus_handle().is_focused(window),
+            "IME composing in search must not intercept Tab"
+        );
+        query.update(cx, |input, cx| {
+            input.unmark_text(window, cx);
+            input.reset("", cx);
+        });
+    });
+
+    // 3. IME composition in open Project picker search input prevents Tab handoff.
+    harness.visual.simulate_keystrokes("tab enter");
+    harness.visual.run_until_parked();
+    harness.act(|_, window, cx| {
+        let search = launcher
+            .read(cx)
+            .project
+            .select()
+            .read(cx)
+            .search_input()
+            .unwrap();
+        assert!(search.read(cx).focus_handle().is_focused(window));
+        search.update(cx, |input, cx| {
+            input.replace_and_mark_text_in_range(None, "xi", Some(2..2), window, cx);
+        });
+    });
+    harness.visual.simulate_keystrokes("tab");
+    harness.visual.run_until_parked();
+    harness.act(|_, window, cx| {
+        let select = launcher.read(cx).project.select();
+        assert!(
+            select.read(cx).is_open(),
+            "IME composing in Project picker must not close picker on Tab"
+        );
+        let search = select.read(cx).search_input().unwrap();
+        assert!(search.read(cx).focus_handle().is_focused(window));
+        search.update(cx, |input, cx| input.unmark_text(window, cx));
+    });
+    harness.visual.simulate_keystrokes("tab");
+    harness.visual.run_until_parked();
+    harness.act(|_, window, cx| {
+        assert!(!launcher.read(cx).project.select().read(cx).is_open());
+        assert!(launcher.read(cx).checkout_focus.is_focused(window));
+    });
+
+    // 4. IME composition in Branch and Sample prompt blocks Tab / Esc return.
+    harness.act(|_, window, cx| {
+        launcher.update(cx, |view, cx| view.enter_new_worktree(window, cx));
+    });
+    harness.visual.run_until_parked();
+    harness.act(|_, window, cx| {
+        let branch = launcher
+            .read(cx)
+            .new_worktree
+            .as_ref()
+            .unwrap()
+            .branch_field
+            .clone();
+        branch.update(cx, |input, cx| {
+            input.replace_and_mark_text_in_range(None, "fe", Some(2..2), window, cx);
+        });
+    });
+    harness.visual.simulate_keystrokes("tab");
+    harness.visual.run_until_parked();
+    harness.act(|_, window, cx| {
+        let branch = launcher
+            .read(cx)
+            .new_worktree
+            .as_ref()
+            .unwrap()
+            .branch_field
+            .clone();
+        assert!(branch.read(cx).focus_handle().is_focused(window));
+        branch.update(cx, |input, cx| {
+            input.unmark_text(window, cx);
+            input.reset("", cx);
+        });
+    });
+
+    // Move to Sample prompt and compose: neither Tab nor Esc leaves it.
+    harness.visual.simulate_keystrokes("tab tab");
+    harness.visual.run_until_parked();
+    harness.act(|_, window, cx| {
+        let prompt = launcher.read(cx).sample_prompt.clone().unwrap();
+        assert!(prompt.read(cx).focus_handle().is_focused(window));
+        prompt.update(cx, |input, cx| {
+            input.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+        });
+    });
+    harness.visual.simulate_keystrokes("tab");
+    harness.visual.run_until_parked();
+    harness.act(|_, window, cx| {
+        let prompt = launcher.read(cx).sample_prompt.clone().unwrap();
+        assert!(
+            prompt.read(cx).focus_handle().is_focused(window),
+            "IME composing in Sample prompt must not intercept Tab"
+        );
+        if !prompt.read(cx).is_composing() {
+            prompt.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+            });
+        }
+    });
+    harness.visual.simulate_keystrokes("escape");
+    harness.visual.run_until_parked();
+    harness.act(|_, window, cx| {
+        let prompt = launcher.read(cx).sample_prompt.clone().unwrap();
+        assert!(
+            prompt.read(cx).focus_handle().is_focused(window),
+            "IME composing in Sample prompt must not intercept Esc"
+        );
+        prompt.update(cx, |input, cx| input.unmark_text(window, cx));
+    });
+    harness.visual.simulate_keystrokes("escape");
+    harness.visual.run_until_parked();
+    harness.act(|_, window, cx| {
+        assert!(launcher
+            .read(cx)
+            .query
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+    });
+
+    // 5. `update_retry` overlay suppresses launcher Tab ring.
+    harness.act(|_, _, cx| {
+        launcher.update(cx, |view, cx| {
+            view.set_update_retry_for_test(Runtime::Codex, cx);
+        });
+    });
+    harness.visual.run_until_parked();
+    assert!(harness.bounds("LAUNCHER_LOCATION").is_none());
+    harness.visual.simulate_keystrokes("tab");
+    harness.visual.run_until_parked();
+    harness.act(|_, window, cx| {
+        let view = launcher.read(cx);
+        assert!(!view
+            .project
+            .select()
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+        assert!(!view.checkout_focus.is_focused(window));
+        assert!(!view.change_focus.is_focused(window));
+    });
+}
+
+#[test]
+fn launcher_trigger_activation_open_picker_tab_handoff_escape_and_local_dialog_return() {
+    let tmp = tempfile::Builder::new()
+        .prefix("1670-triggers-")
+        .tempdir()
+        .unwrap();
+    let repo = tmp.path().join("repo");
+    let chosen_dir = tmp.path().join("chosen");
+    let wt_other = tmp.path().join("wt-other");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&chosen_dir).unwrap();
+    init_launcher_git_repo(&repo);
+    let add = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args([
+            "worktree",
+            "add",
+            "-b",
+            "feat/other",
+            wt_other.to_str().unwrap(),
+            "main",
+        ])
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .unwrap();
+    assert!(add.status.success());
+
+    let repo_str = repo.to_string_lossy().into_owned();
+    let chosen_str = chosen_dir.to_string_lossy().into_owned();
+
+    let mut harness = modal_harness(1200., 900., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let mut alpha_id = String::new();
+    let mut page = None;
+    harness.act(|root, window, cx| {
+        root.start_chat_modal = None;
+        alpha_id = root
+            .core(cx)
+            .project_create_checked("Alpha Repo".into(), Some(repo_str.clone()))
+            .unwrap()
+            .id;
+        root.core(cx)
+            .project_create_checked("Beta Folder".into(), Some(chosen_str.clone()))
+            .unwrap();
+        root.test_open_empty_tab(window, cx);
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|root, cx| {
+                root.app_store
+                    .read(cx)
+                    .projects
+                    .iter()
+                    .any(|project| project.id == alpha_id)
+            })
+        },
+        "projects synced",
+    );
+    harness.act(|root, window, cx| {
+        root.open_launcher_page(
+            ProjectScope::Project(alpha_id.clone()),
+            Step::Start,
+            false,
+            window,
+            cx,
+        );
+        page = Some(root.render_launcher(None, true, window, cx));
+    });
+    let launcher = page.unwrap();
+    harness.wait(
+        |h| {
+            h.read_root(|_, cx| launcher.read(cx).has_checkout())
+                && h.bounds("LAUNCHER_CHECKOUT").is_some()
+        },
+        "checkout ready on alpha repo",
+    );
+
+    // 1. Project trigger opens on Enter, Space, Down, Up; Tab hands off to Checkout; Shift+Tab hands off to Search.
+    for key in ["enter", "space", "down", "up"] {
+        harness.visual.simulate_keystrokes("tab");
+        harness.visual.run_until_parked();
+        harness.act(|_, window, cx| {
+            assert!(launcher
+                .read(cx)
+                .project
+                .select()
+                .read(cx)
+                .focus_handle()
+                .is_focused(window));
+        });
+        harness.visual.simulate_keystrokes(key);
+        harness.visual.run_until_parked();
+        assert!(
+            harness.bounds("STYLED_SELECT_MENU").is_some(),
+            "Project picker must open on {key}"
+        );
+        harness.act(|_, window, cx| {
+            let search = launcher
+                .read(cx)
+                .project
+                .select()
+                .read(cx)
+                .search_input()
+                .unwrap();
+            assert!(
+                search.read(cx).focus_handle().is_focused(window),
+                "opening Project picker on {key} focuses filter input"
+            );
+        });
+        harness.visual.simulate_keystrokes("escape");
+        harness.visual.run_until_parked();
+        assert!(harness.bounds("STYLED_SELECT_MENU").is_none());
+        harness.act(|_, window, cx| {
+            assert!(launcher
+                .read(cx)
+                .query
+                .read(cx)
+                .focus_handle()
+                .is_focused(window));
+        });
+    }
+
+    harness.visual.simulate_keystrokes("tab enter");
+    harness.visual.run_until_parked();
+    assert!(harness.bounds("STYLED_SELECT_MENU").is_some());
+    harness.visual.simulate_keystrokes("tab");
+    harness.visual.run_until_parked();
+    assert!(harness.bounds("STYLED_SELECT_MENU").is_none());
+    harness.act(|_, window, cx| {
+        assert!(
+            launcher.read(cx).checkout_focus.is_focused(window),
+            "Tab inside open Project picker closes it and focuses Checkout"
+        );
+    });
+
+    harness.visual.simulate_keystrokes("shift-tab space");
+    harness.visual.run_until_parked();
+    assert!(harness.bounds("STYLED_SELECT_MENU").is_some());
+    harness.visual.simulate_keystrokes("shift-tab");
+    harness.visual.run_until_parked();
+    assert!(harness.bounds("STYLED_SELECT_MENU").is_none());
+    harness.act(|_, window, cx| {
+        assert!(
+            launcher
+                .read(cx)
+                .query
+                .read(cx)
+                .focus_handle()
+                .is_focused(window),
+            "Shift+Tab inside open Project picker closes it and focuses Search"
+        );
+    });
+
+    // 2. Checkout trigger opens on Enter, Space, Down, Up; Tab -> Change, Shift+Tab -> Project.
+    for key in ["enter", "space", "down", "up"] {
+        harness.visual.simulate_keystrokes("tab tab");
+        harness.visual.run_until_parked();
+        harness.act(|_, window, cx| {
+            assert!(launcher.read(cx).checkout_focus.is_focused(window));
+        });
+        harness.visual.simulate_keystrokes(key);
+        harness.visual.run_until_parked();
+        assert!(
+            harness.bounds("LAUNCHER_CHECKOUT_PICKER").is_some(),
+            "Checkout picker must open on {key}"
+        );
+        harness.act(|_, window, cx| {
+            let field = launcher
+                .read(cx)
+                .checkout_picker
+                .as_ref()
+                .unwrap()
+                .field
+                .clone();
+            assert!(field.read(cx).focus_handle().is_focused(window));
+        });
+        harness.visual.simulate_keystrokes("escape");
+        harness.visual.run_until_parked();
+        assert!(harness.bounds("LAUNCHER_CHECKOUT_PICKER").is_none());
+        harness.act(|_, window, cx| {
+            assert!(launcher
+                .read(cx)
+                .query
+                .read(cx)
+                .focus_handle()
+                .is_focused(window));
+        });
+    }
+
+    harness.visual.simulate_keystrokes("tab tab enter");
+    harness.visual.run_until_parked();
+    assert!(harness.bounds("LAUNCHER_CHECKOUT_PICKER").is_some());
+    harness.visual.simulate_keystrokes("tab");
+    harness.visual.run_until_parked();
+    assert!(harness.bounds("LAUNCHER_CHECKOUT_PICKER").is_none());
+    harness.act(|_, window, cx| {
+        assert!(
+            launcher.read(cx).change_focus.is_focused(window),
+            "Tab inside open Checkout picker closes it and focuses Change"
+        );
+    });
+
+    harness.visual.simulate_keystrokes("shift-tab down");
+    harness.visual.run_until_parked();
+    assert!(harness.bounds("LAUNCHER_CHECKOUT_PICKER").is_some());
+    harness.visual.simulate_keystrokes("shift-tab");
+    harness.visual.run_until_parked();
+    assert!(harness.bounds("LAUNCHER_CHECKOUT_PICKER").is_none());
+    harness.act(|_, window, cx| {
+        assert!(
+            launcher
+                .read(cx)
+                .project
+                .select()
+                .read(cx)
+                .focus_handle()
+                .is_focused(window),
+            "Shift+Tab inside open Checkout picker closes it and focuses Project"
+        );
+    });
+
+    // 3. Mouse-free entry into New worktree… via Checkout picker -> Base activation & Tab handoff.
+    harness.visual.simulate_keystrokes("tab enter");
+    harness.wait(
+        |h| {
+            h.bounds("LAUNCHER_CHECKOUT_NEW_WORKTREE").is_some()
+                && h.bounds("LAUNCHER_CHECKOUT_PICKER_ITEM 1 feat/other")
+                    .is_some()
+        },
+        "checkout picker populated",
+    );
+    // Highlight starts at 0 (main), 1 (feat/other), 2 (New worktree…).
+    harness.visual.simulate_keystrokes("down down enter");
+    harness.wait(
+        |h| {
+            h.read_root(|_, cx| launcher.read(cx).new_worktree_is_open())
+                && h.bounds("LAUNCHER_WORKTREE_BASE").is_some()
+        },
+        "new worktree form opened via keyboard",
+    );
+    harness.act(|_, window, cx| {
+        let wt = launcher.read(cx).new_worktree.as_ref().unwrap();
+        assert!(wt.branch_field.read(cx).focus_handle().is_focused(window));
+    });
+
+    for key in ["enter", "space", "down", "up"] {
+        harness.visual.simulate_keystrokes("tab");
+        harness.visual.run_until_parked();
+        harness.act(|_, window, cx| {
+            let wt = launcher.read(cx).new_worktree.as_ref().unwrap();
+            assert!(wt.base_focus.is_focused(window));
+        });
+        harness.visual.simulate_keystrokes(key);
+        harness.visual.run_until_parked();
+        assert!(
+            harness.bounds("LAUNCHER_BASE_PICKER").is_some(),
+            "Base picker must open on {key}"
+        );
+        harness.act(|_, window, cx| {
+            let field = launcher
+                .read(cx)
+                .new_worktree
+                .as_ref()
+                .unwrap()
+                .base_picker
+                .as_ref()
+                .unwrap()
+                .field
+                .clone();
+            assert!(field.read(cx).focus_handle().is_focused(window));
+        });
+        harness.visual.simulate_keystrokes("escape");
+        harness.visual.run_until_parked();
+        assert!(harness.bounds("LAUNCHER_BASE_PICKER").is_none());
+        harness.act(|_, window, cx| {
+            let wt = launcher.read(cx).new_worktree.as_ref().unwrap();
+            assert!(
+                wt.branch_field.read(cx).focus_handle().is_focused(window),
+                "Esc in Base picker returns to Branch"
+            );
+        });
+    }
+
+    // Tab inside open Base picker closes it and wraps directly to Search.
+    harness.visual.simulate_keystrokes("tab space");
+    harness.visual.run_until_parked();
+    assert!(harness.bounds("LAUNCHER_BASE_PICKER").is_some());
+    harness.visual.simulate_keystrokes("tab");
+    harness.visual.run_until_parked();
+    assert!(harness.bounds("LAUNCHER_BASE_PICKER").is_none());
+    harness.act(|_, window, cx| {
+        assert!(launcher
+            .read(cx)
+            .query
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+    });
+
+    // Shift+Tab inside open Base picker closes it and focuses Branch.
+    harness.visual.simulate_keystrokes("shift-tab enter");
+    harness.visual.run_until_parked();
+    assert!(harness.bounds("LAUNCHER_BASE_PICKER").is_some());
+    harness.visual.simulate_keystrokes("shift-tab");
+    harness.visual.run_until_parked();
+    assert!(harness.bounds("LAUNCHER_BASE_PICKER").is_none());
+    harness.act(|_, window, cx| {
+        let wt = launcher.read(cx).new_worktree.as_ref().unwrap();
+        assert!(wt.branch_field.read(cx).focus_handle().is_focused(window));
+    });
+
+    // 4. Esc on closed Base returns to Search (keeping New worktree open); Esc in Branch exits New worktree.
+    harness.visual.simulate_keystrokes("tab escape");
+    harness.visual.run_until_parked();
+    harness.act(|root, window, cx| {
+        assert_eq!(root.route, AppRoute::Launcher);
+        assert!(launcher.read(cx).new_worktree_is_open());
+        assert!(launcher
+            .read(cx)
+            .query
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+    });
+    harness
+        .visual
+        .simulate_keystrokes("shift-tab shift-tab escape");
+    harness.visual.run_until_parked();
+    harness.act(|root, window, cx| {
+        assert_eq!(root.route, AppRoute::Launcher);
+        assert!(!launcher.read(cx).new_worktree_is_open());
+        assert!(launcher
+            .read(cx)
+            .query
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+    });
+
+    // 5. Esc on closed Project / Checkout / Change returns to Search without closing launcher; second Esc leaves page.
+    for tabs in ["tab", "tab tab", "tab tab tab"] {
+        harness.visual.simulate_keystrokes(tabs);
+        harness.visual.run_until_parked();
+        harness.visual.simulate_keystrokes("escape");
+        harness.visual.run_until_parked();
+        harness.act(|root, window, cx| {
+            assert_eq!(root.route, AppRoute::Launcher);
+            assert!(
+                launcher
+                    .read(cx)
+                    .query
+                    .read(cx)
+                    .focus_handle()
+                    .is_focused(window),
+                "Esc after `{tabs}` must return to Search"
+            );
+        });
+    }
+    harness.visual.simulate_keystrokes("escape");
+    harness.visual.run_until_parked();
+    harness.act(|root, _, _| {
+        assert_eq!(
+            root.route,
+            AppRoute::Chat,
+            "second Esc from Search leaves the launcher page"
+        );
+    });
+
+    // 6. Focused Change opens OS folder dialog on Enter (cancel) and Space (pick) and returns focus to Search.
+    let mut reopened = None;
+    harness.act(|root, window, cx| {
+        root.open_launcher_page(
+            ProjectScope::Project(alpha_id.clone()),
+            Step::Start,
+            false,
+            window,
+            cx,
+        );
+        reopened = Some(root.render_launcher(None, true, window, cx));
+    });
+    let launcher = reopened.unwrap();
+    harness.wait(
+        |h| {
+            h.read_root(|_, cx| launcher.read(cx).has_checkout())
+                && h.bounds("LAUNCHER_CHECKOUT").is_some()
+        },
+        "reopened launcher checkout ready",
+    );
+
+    // Cancel path prompt via Enter on Change.
+    harness.visual.simulate_keystrokes("tab tab tab");
+    harness.visual.run_until_parked();
+    harness.act(|_, window, cx| {
+        assert!(launcher.read(cx).change_focus.is_focused(window));
+    });
+    harness.visual.simulate_keystrokes("enter");
+    harness.visual.run_until_parked();
+    assert!(harness.visual.did_prompt_for_paths());
+    harness.visual.simulate_path_prompt_response(|_| None);
+    harness.visual.run_until_parked();
+    harness.act(|_, window, cx| {
+        assert!(
+            launcher
+                .read(cx)
+                .query
+                .read(cx)
+                .focus_handle()
+                .is_focused(window),
+            "cancelling local OS directory dialog returns focus to Search"
+        );
+    });
+
+    // Pick folder via Space on Change.
+    harness.visual.simulate_keystrokes("tab tab tab space");
+    harness.visual.run_until_parked();
+    assert!(harness.visual.did_prompt_for_paths());
+    harness
+        .visual
+        .simulate_path_prompt_response(|_| Some(vec![chosen_dir.clone()]));
+    harness.visual.run_until_parked();
+    harness.act(|_, window, cx| {
+        let view = launcher.read(cx);
+        assert_eq!(view.cwd.read(cx).text(), chosen_str);
+        assert!(
+            view.query.read(cx).focus_handle().is_focused(window),
+            "completing local OS directory dialog returns focus to Search"
+        );
+    });
+}
+
+#[test]
+fn constrained_default_page_tab_focus_reveals_clipped_stops_and_preserves_wheel_scroll() {
+    let mut harness = modal_harness(1200., 320., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let mut view = None;
+    harness.act(|root, window, cx| {
+        root.start_chat_modal = None;
+        root.app_store.update(cx, |store, cx| {
+            store.replace_roles(
+                (1..=9)
+                    .map(|n| {
+                        crate::surfaces::start_chat::tests::test_role(&format!("{n:02}"), "codex")
+                    })
+                    .collect(),
+                cx,
+            );
+        });
+        root.set_route(AppRoute::Chat, cx);
+        let launcher = root.render_launcher(None, true, window, cx);
+        launcher.update(cx, |launcher, cx| {
+            launcher.runtimes = vec![agent()];
+            launcher.default_runtime = "codex".into();
+            launcher.enable_sample_prompt(window, cx);
+            launcher.focus(window, cx);
+        });
+        view = Some(launcher);
+    });
+    harness.visual.run_until_parked();
+    let launcher = view.unwrap();
+
+    let assert_in_column = |harness: &mut ModalHarness, selector: &'static str, label: &str| {
+        let column = harness.visual.debug_bounds("START_SURFACE_COLUMN").unwrap();
+        let target = harness.visual.debug_bounds(selector).unwrap();
+        assert!(
+            target.top() >= column.top() - px(0.5) && target.bottom() <= column.bottom() + px(0.5),
+            "{label} ({target:?}) must be visible in START_SURFACE_COLUMN ({column:?})"
+        );
+    };
+
+    // Arrow down to the bottom pinned row so the upper controls clip above the outer viewport.
+    for _ in 0..11 {
+        harness.visual.simulate_keystrokes("down");
+        harness.visual.run_until_parked();
+    }
+    let column_scrolled = harness.visual.debug_bounds("START_SURFACE_COLUMN").unwrap();
+    let project_clipped = harness
+        .visual
+        .debug_bounds("STYLED_SELECT_launcher-project")
+        .unwrap();
+    assert!(
+        project_clipped.top() < column_scrolled.top(),
+        "project selector must be clipped above viewport after arrowing to bottom pinned row (project={project_clipped:?}, column={column_scrolled:?})"
+    );
+
+    // Tab moves focus to Project and scrolls it back into view.
+    harness.visual.simulate_keystrokes("tab");
+    harness.visual.run_until_parked();
+    harness.act(|_, window, cx| {
+        assert!(launcher
+            .read(cx)
+            .project
+            .select()
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+    });
+    assert_in_column(
+        &mut harness,
+        "STYLED_SELECT_launcher-project",
+        "focused Project",
+    );
+
+    // Open Project picker, wheel down, then Tab handoff closes it and keeps Change visible.
+    harness.visual.simulate_keystrokes("enter");
+    harness.visual.run_until_parked();
+    assert!(harness.bounds("STYLED_SELECT_MENU").is_some());
+    harness.visual.simulate_keystrokes("tab");
+    harness.visual.run_until_parked();
+    assert!(harness.bounds("STYLED_SELECT_MENU").is_none());
+    harness.act(|_, window, cx| {
+        assert!(launcher.read(cx).change_focus.is_focused(window));
+    });
+    assert_in_column(&mut harness, "LAUNCHER_CHANGE", "focused Change");
+
+    // Tab to Sample prompt reveals it inside the constrained column.
+    harness.visual.simulate_keystrokes("tab");
+    harness.visual.run_until_parked();
+    harness.act(|_, window, cx| {
+        assert!(launcher
+            .read(cx)
+            .sample_prompt
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+    });
+    assert_in_column(
+        &mut harness,
+        "LAUNCHER_SAMPLE_PROMPT",
+        "focused Sample prompt",
+    );
+
+    // Scroll all the way to the bottom so Search is clipped above, then Esc on Sample prompt
+    // returns focus to Search and reveals it in the column.
+    harness.act(|_, _, cx| {
+        launcher.update(cx, |launcher, cx| {
+            let max_y = launcher.column_scroll.max_offset().y;
+            launcher
+                .column_scroll
+                .set_offset(gpui::point(px(0.), -max_y));
+            cx.notify();
+        });
+    });
+    harness.visual.run_until_parked();
+    let column_bottom = harness.visual.debug_bounds("START_SURFACE_COLUMN").unwrap();
+    let search_clipped = harness.visual.debug_bounds("LAUNCHER_SEARCH").unwrap();
+    assert!(
+        search_clipped.top() < column_bottom.top(),
+        "Search must be clipped above viewport at max scroll (search={search_clipped:?}, column={column_bottom:?})"
+    );
+    harness.visual.simulate_keystrokes("escape");
+    harness.visual.run_until_parked();
+    harness.act(|_, window, cx| {
+        assert!(launcher
+            .read(cx)
+            .query
+            .read(cx)
+            .focus_handle()
+            .is_focused(window));
+    });
+    assert_in_column(&mut harness, "LAUNCHER_SEARCH", "Search after Esc return");
+
+    // Wheel-scrolling the outer column after Tab/Esc focus still moves independently without snapping back.
+    let before_wheel = harness.read_root(|_, cx| launcher.read(cx).column_scroll.offset().y);
+    let column = harness.visual.debug_bounds("START_SURFACE_COLUMN").unwrap();
+    harness.visual.simulate_event(gpui::ScrollEvent {
+        position: gpui::point(column.center().x, column.top() + px(8.)),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-60.))),
+        ..Default::default()
+    });
+    harness.visual.run_until_parked();
+    let after_wheel = harness.read_root(|_, cx| launcher.read(cx).column_scroll.offset().y);
+    assert!(
+        after_wheel < before_wheel,
+        "wheel scrolling must move column independently after Tab/Esc reveal (before={before_wheel:?}, after={after_wheel:?})"
+    );
+}
+
+#[test]
+fn dimmed_base_resolution_closes_open_base_picker_and_recovers_focus() {
+    use runner_core::protocol::worktree::WorktreeNameCheck;
+
+    let tmp = tempfile::Builder::new()
+        .prefix("1670-dimmed-base-")
+        .tempdir()
+        .unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_launcher_git_repo(&repo);
+    let branch_out = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args(["branch", "feat/existing-local"])
+        .output()
+        .unwrap();
+    assert!(branch_out.status.success());
+    let repo_str = repo.to_string_lossy().into_owned();
+
+    let mut harness = modal_harness(1200., 900., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let mut page = None;
+    harness.act(|root, window, cx| {
+        root.start_chat_modal = None;
+        root.open_launcher_page(ProjectScope::Root, Step::Start, false, window, cx);
+        let launcher = root.render_launcher(None, true, window, cx);
+        launcher.update(cx, |view, cx| view.set_cwd_for_test(&repo_str, cx));
+        page = Some(launcher);
+    });
+    let launcher = page.unwrap();
+    harness.wait(
+        |h| {
+            h.read_root(|_, cx| launcher.read(cx).has_checkout())
+                && h.bounds("LAUNCHER_CHECKOUT").is_some()
+        },
+        "checkout ready on git repo",
+    );
+
+    harness.act(|_, window, cx| {
+        launcher.update(cx, |view, cx| view.enter_new_worktree(window, cx));
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|_, cx| {
+                launcher.read(cx).new_worktree_default_base_for_test() == Some("main")
+            }) && h.bounds("LAUNCHER_WORKTREE_BASE").is_some()
+        },
+        "new worktree form ready on main",
+    );
+
+    for (branch_name, expect_already_checked_out) in
+        [("main", true), ("feat/existing-local", false)]
+    {
+        // A. Open Base picker while worktree_check is still pending, then let check resolve to dimmed.
+        let mut gate = None;
+        harness.act(|_, window, cx| {
+            launcher.update(cx, |view, cx| {
+                gate = Some(view.stage_worktree_check_gate_for_test());
+                view.set_new_worktree_branch_for_test(branch_name, cx);
+                if let Some(wt) = &view.new_worktree {
+                    wt.branch_field.read(cx).focus_handle().focus(window, cx);
+                }
+            });
+        });
+        let gate = gate.unwrap();
+        harness.wait(
+            |_| gate.is_entered(),
+            "worktree_check parked before applying dimmed state",
+        );
+
+        harness.visual.simulate_keystrokes("tab space");
+        harness.visual.run_until_parked();
+        assert!(
+            harness.bounds("LAUNCHER_BASE_PICKER").is_some(),
+            "{branch_name}: Base picker opens while check is still pending"
+        );
+        harness.act(|_, window, cx| {
+            let picker_field = launcher
+                .read(cx)
+                .new_worktree
+                .as_ref()
+                .unwrap()
+                .base_picker
+                .as_ref()
+                .unwrap()
+                .field
+                .clone();
+            assert!(picker_field.read(cx).focus_handle().is_focused(window));
+        });
+
+        let applied = gate.release();
+        harness.wait(
+            |h| {
+                applied.is_applied()
+                    && h.bounds("LAUNCHER_BASE_PICKER").is_none()
+                    && h.read_root(|_, cx| {
+                        launcher
+                            .read(cx)
+                            .new_worktree
+                            .as_ref()
+                            .is_some_and(|wt| wt.base_dimmed() && wt.base_picker.is_none())
+                    })
+            },
+            "dimmed resolution closes open Base picker",
+        );
+
+        harness.act(|_, window, cx| {
+            let wt = launcher.read(cx).new_worktree.as_ref().unwrap();
+            if expect_already_checked_out {
+                assert!(matches!(
+                    wt.check,
+                    Some(WorktreeNameCheck::AlreadyCheckedOut { .. })
+                ));
+            } else {
+                assert!(matches!(
+                    wt.check,
+                    Some(WorktreeNameCheck::ExistingBranch { .. })
+                ));
+            }
+            assert!(wt.base_picker.is_none());
+            assert!(wt.base.is_none(), "{branch_name}: no base committed");
+            assert!(
+                wt.branch_field.read(cx).focus_handle().is_focused(window),
+                "{branch_name}: closing dimmed Base picker returns focus to Branch"
+            );
+        });
+
+        // Reset branch so Base becomes enabled again before testing closed base_focus recovery.
+        harness.act(|_, window, cx| {
+            launcher.update(cx, |view, cx| {
+                view.set_new_worktree_branch_for_test("", cx);
+                if let Some(wt) = &view.new_worktree {
+                    wt.branch_field.read(cx).focus_handle().focus(window, cx);
+                }
+            });
+        });
+        harness.wait(
+            |h| {
+                h.read_root(|_, cx| {
+                    launcher
+                        .read(cx)
+                        .new_worktree
+                        .as_ref()
+                        .is_some_and(|wt| !wt.base_dimmed())
+                })
+            },
+            "base re-enabled after clearing branch",
+        );
+
+        // B. Closed Base pill focused while worktree_check is pending -> resolves dimmed -> recovers to Branch.
+        let mut gate = None;
+        harness.act(|_, _, cx| {
+            launcher.update(cx, |view, cx| {
+                gate = Some(view.stage_worktree_check_gate_for_test());
+                view.set_new_worktree_branch_for_test(branch_name, cx);
+            });
+        });
+        let gate = gate.unwrap();
+        harness.wait(
+            |_| gate.is_entered(),
+            "worktree_check parked with closed Base focused",
+        );
+        harness.visual.simulate_keystrokes("tab");
+        harness.visual.run_until_parked();
+        harness.act(|_, window, cx| {
+            let wt = launcher.read(cx).new_worktree.as_ref().unwrap();
+            assert!(wt.base_focus.is_focused(window));
+        });
+
+        let applied = gate.release();
+        harness.wait(
+            |h| {
+                applied.is_applied()
+                    && h.read_root(|_, cx| {
+                        launcher
+                            .read(cx)
+                            .new_worktree
+                            .as_ref()
+                            .is_some_and(|wt| wt.base_dimmed())
+                    })
+            },
+            "dimmed resolution updates state while closed Base focused",
+        );
+        harness.visual.run_until_parked();
+        harness.act(|_, window, cx| {
+            let wt = launcher.read(cx).new_worktree.as_ref().unwrap();
+            assert!(!wt.base_focus.is_focused(window));
+            assert!(
+                wt.branch_field.read(cx).focus_handle().is_focused(window),
+                "{branch_name}: dimming focused Base pill returns focus to Branch"
+            );
+        });
+
+        // Reset before next case.
+        harness.act(|_, window, cx| {
+            launcher.update(cx, |view, cx| {
+                view.set_new_worktree_branch_for_test("", cx);
+                if let Some(wt) = &view.new_worktree {
+                    wt.branch_field.read(cx).focus_handle().focus(window, cx);
+                }
+            });
+        });
+        harness.wait(
+            |h| {
+                h.read_root(|_, cx| {
+                    launcher
+                        .read(cx)
+                        .new_worktree
+                        .as_ref()
+                        .is_some_and(|wt| !wt.base_dimmed())
+                })
+            },
+            "base reset between cases",
+        );
+    }
 }

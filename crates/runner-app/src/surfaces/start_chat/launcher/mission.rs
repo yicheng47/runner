@@ -451,14 +451,18 @@ impl ChatLauncher {
             .rounded(rems(8. / 16.))
             .border_1()
             .border_color(if focused {
-                theme::with_alpha(theme::text(), 0.2)
+                theme::accent()
             } else {
                 theme::border()
             })
             .bg(theme::panel())
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.focus(window, cx)),
+                cx.listener(|this, _, window, cx| {
+                    this.focus(window, cx);
+                    this.project.select().update(cx, |_, cx| cx.notify());
+                    cx.notify();
+                }),
             )
             .child(
                 div()

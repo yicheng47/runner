@@ -2278,5 +2278,5 @@
 "projects.no_default_directory" = "No default directory"
 "projects.no_project_desc" = "Listed under Recents; uses default directory"
 "projects.no_matches" = "No projects match \"{query}\""
-"projects.picker_footer_keys" = "↑↓ move · ↵ select · Esc close"
+"projects.picker_footer_keys" = "↑↓ move · ↵ select · Tab next · Esc close"
 "projects.picker_footer_scope" = "Name or path"

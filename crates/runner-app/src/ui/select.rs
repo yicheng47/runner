@@ -441,6 +441,12 @@ impl StyledSelect {
         self
     }
 
+    pub fn is_search_composing(&self, cx: &App) -> bool {
+        self.search
+            .as_ref()
+            .is_some_and(|search| search.input.read(cx).is_composing())
+    }
+
     #[cfg(test)]
     pub fn search_input(&self) -> Option<Entity<TextField>> {
         self.search.as_ref().map(|search| search.input.clone())
@@ -966,11 +972,21 @@ impl Render for StyledSelect {
         let picker = self.picker && !inline;
         let trigger_compact = self.compact || inline;
         let open = self.state.is_open();
+        let inline_active =
+            inline && !self.disabled && (self.focus_handle.is_focused(window) || open);
+        let inline_focus_wash = theme::with_alpha(
+            theme::accent(),
+            if theme::active_variant().is_light() {
+                0.11
+            } else {
+                0.14
+            },
+        );
         let entity = cx.entity();
         let click_entity = entity.clone();
         let click_focus = self.focus_handle.clone();
         let height = if inline {
-            20.
+            22.
         } else if trigger_compact {
             24.
         } else if picker {
@@ -1007,9 +1023,7 @@ impl Render for StyledSelect {
                     .tab_stop(!self.disabled)
                     .when(!trigger_compact, |trigger| trigger.w_full())
                     .h(rems(height / 16.))
-                    .px(rems(if inline {
-                        0.
-                    } else if trigger_compact {
+                    .px(rems(if trigger_compact {
                         6. / 16.
                     } else if stacked {
                         12. / 16.
@@ -1034,7 +1048,19 @@ impl Render for StyledSelect {
                         trigger
                             .group("inline-select-trigger")
                             .line_height(rems(20. / 16.))
-                            .text_color(theme::muted())
+                            .rounded(rems(6. / 16.))
+                            .border_1()
+                            .border_color(if inline_active {
+                                theme::accent()
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .when(inline_active, |trigger| trigger.bg(inline_focus_wash))
+                            .text_color(if inline_active {
+                                theme::text()
+                            } else {
+                                theme::muted()
+                            })
                     })
                     .when(trigger_compact && !inline, |trigger| {
                         trigger
@@ -1063,7 +1089,11 @@ impl Render for StyledSelect {
                             .cursor_pointer()
                             .hover(move |trigger| {
                                 if inline {
-                                    trigger.text_color(theme::text())
+                                    if inline_active {
+                                        trigger.bg(theme::with_alpha(theme::accent(), 0.2))
+                                    } else {
+                                        trigger.text_color(theme::text())
+                                    }
                                 } else if picker || trigger_compact {
                                     trigger.bg(theme::raised())
                                 } else {
@@ -1079,14 +1109,14 @@ impl Render for StyledSelect {
                                 click_entity.update(cx, |select, cx| select.toggle(window, cx));
                             })
                     })
-                    .focus_visible(move |style| {
-                        if inline {
-                            style.text_color(theme::text()).underline()
-                        } else if picker || trigger_compact {
-                            style.bg(theme::raised())
-                        } else {
-                            style.border_color(theme::faint())
-                        }
+                    .when(!inline, |trigger| {
+                        trigger.focus_visible(move |style| {
+                            if picker || trigger_compact {
+                                style.bg(theme::raised())
+                            } else {
+                                style.border_color(theme::faint())
+                            }
+                        })
                     })
                     .children(swatch.map(|color| {
                         div()
@@ -1187,8 +1217,12 @@ impl Render for StyledSelect {
                                 14. / 16.
                             }))
                             .flex_none()
-                            .text_color(theme::faint())
-                            .when(inline, |chevron| {
+                            .text_color(if inline_active {
+                                theme::accent()
+                            } else {
+                                theme::faint()
+                            })
+                            .when(inline && !inline_active, |chevron| {
                                 chevron.group_hover("inline-select-trigger", |chevron| {
                                     chevron.text_color(theme::text())
                                 })
