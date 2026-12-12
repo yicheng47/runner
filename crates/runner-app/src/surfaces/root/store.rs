@@ -9,9 +9,7 @@ impl NativeRoot {
         let previous = self.store_revisions;
         self.store_revisions = revisions;
         let reactions = revisions.reactions_since(previous);
-        if revisions.remote_enrollment != previous.remote_enrollment {
-            self.remote_finish_sign_in(cx);
-        }
+        self.sync_pair_device_with_store(cx);
         if revisions.remote_notice != previous.remote_notice {
             let status = self.app_store.read(cx).remote_warning.clone();
             if let Some(status) = status {
@@ -20,12 +18,6 @@ impl NativeRoot {
                         self.show_toast(
                             surfaces::settings::remote::stopped_text(&status),
                             toast::ToastTone::Warning,
-                            cx,
-                        );
-                    }
-                    app_store::RemoteWarning::PinLocked => {
-                        self.show_pin_lock_warning_toast(
-                            i18n::message("remote.pin_locked_toast"),
                             cx,
                         );
                     }

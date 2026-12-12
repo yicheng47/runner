@@ -1,6 +1,25 @@
-use super::{StopReason, DEFAULT_ORIGIN};
+use super::{RouteKind, Secret, StopReason, DEFAULT_ORIGIN};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PairingWindowStatus {
+    #[default]
+    Closed,
+    Open {
+        expires_at: DateTime<Utc>,
+        routes: Vec<RouteKind>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PairingWindowOpen {
+    pub link: Secret,
+    pub fingerprint: String,
+    pub expires_at: DateTime<Utc>,
+    pub routes: Vec<RouteKind>,
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RemoteAccount {
@@ -54,6 +73,8 @@ pub struct RemoteStatus {
     pub host_id: Option<String>,
     pub fingerprint: Option<String>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub pairing_window: PairingWindowStatus,
 }
 impl Default for RemoteStatus {
     fn default() -> Self {
@@ -65,6 +86,7 @@ impl Default for RemoteStatus {
             host_id: None,
             fingerprint: None,
             last_error: None,
+            pairing_window: PairingWindowStatus::Closed,
         }
     }
 }
@@ -78,8 +100,6 @@ pub enum RemoteLogout {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RemoteTrust {
     pub fingerprint: Option<String>,
-    pub pin_set: bool,
-    pub pin_locked: bool,
     pub devices: Vec<PairedDevice>,
 }
 

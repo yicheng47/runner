@@ -771,8 +771,9 @@ mod remote_tests {
             "remote_retry",
             "remote_logout",
             "remote_trust",
-            "remote_set_pin",
-            "remote_unlock_pin",
+            "remote_pair_open",
+            "remote_pair_close",
+            "remote_pair_link",
             "remote_revoke_device",
             "remote_reset_identity",
         ]

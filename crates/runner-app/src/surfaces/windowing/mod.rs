@@ -437,6 +437,7 @@ impl NativeRoot {
         self.command_palette.update(cx, |palette, palette_cx| {
             palette.dismiss_without_focus(palette_cx)
         });
+        self.dismiss_remote_dialog(cx);
         self.remote_client.disconnect();
         self.side_panel.files.release(cx);
         self.mission_workspace

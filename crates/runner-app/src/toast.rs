@@ -311,16 +311,6 @@ impl ToastHost {
         }
     }
 
-    pub fn pin_lock_warning(&mut self) {
-        if let Some(toast) = &mut self.active {
-            toast.icon = Some("lock.svg");
-            toast.duration_ms = None;
-            self.remaining_ms = None;
-            self.timer_started_at = None;
-            self.timer_generation += 1;
-        }
-    }
-
     pub fn dismiss(&mut self) -> Option<Toast> {
         self.hovered = false;
         self.remaining_ms = None;
@@ -427,15 +417,8 @@ mod tests {
     }
 
     #[test]
-    fn pin_lock_warning_is_persistent_and_remote_pairing_carries_6s_action() {
+    fn remote_pairing_toast_carries_6s_action() {
         let mut host = ToastHost::default();
-        host.show("PIN locked", ToastTone::Warning);
-        host.pin_lock_warning();
-        let toast = host.active().unwrap();
-        assert_eq!(toast.icon, Some("lock.svg"));
-        assert_eq!(toast.duration_ms, None);
-        assert!(host.arm_timer(Instant::now()).is_none());
-
         host.show_with_action("Paired", ToastTone::Success, ToastAction::open_remote());
         host.set_icon("monitor.svg");
         let toast = host.active().unwrap();
