@@ -16,7 +16,11 @@ fn runtime_exec(
     sign_in: RuntimeSignInStatus,
     installed_version: Option<&str>,
 ) -> RuntimeExecutableStatus {
+    let installer = runtime_metadata::catalog_for(name).and_then(|catalog| catalog.installer);
     RuntimeExecutableStatus {
+        install_command: installer.map(|installer| installer.command(false)),
+        can_install: installer.is_some(),
+        install_missing_tool: None,
         launch_options: Default::default(),
         name,
         display_name: display_name.into(),
@@ -60,19 +64,13 @@ fn test_catalog() -> Vec<RuntimeCatalogEntry> {
     runtime_metadata::runtime_list()
         .into_iter()
         .map(|meta| {
-            let capabilities = RuntimeCatalogEntry::for_runtime(meta.name)
-                .map(|entry| entry.capabilities)
-                .unwrap_or_default();
+            let entry = RuntimeCatalogEntry::for_runtime(meta.name).unwrap();
             RuntimeCatalogEntry {
                 name: meta.name,
                 display_name: meta.display_name,
                 command: meta.command,
                 description: String::new(),
-                install_url: if meta.name == Runtime::Trae {
-                    String::new()
-                } else {
-                    format!("https://example.com/{}/install", meta.name)
-                },
+                install_url: entry.install_url,
                 default_enabled: true,
                 available: false,
                 native_fork: meta.native_fork,
@@ -84,7 +82,7 @@ fn test_catalog() -> Vec<RuntimeCatalogEntry> {
                 below_minimum: false,
                 models: Vec::new(),
                 efforts: Vec::new(),
-                capabilities,
+                capabilities: entry.capabilities,
             }
         })
         .collect()
@@ -92,6 +90,7 @@ fn test_catalog() -> Vec<RuntimeCatalogEntry> {
 
 fn install_task(runtime: Runtime, state: RuntimeUpdateState) -> RuntimeUpdateTask {
     RuntimeUpdateTask {
+        install_command: None,
         id: format!("install-{runtime}"),
         runtime,
         kind: RuntimeTaskKind::Install,
@@ -484,14 +483,13 @@ fn setup_renders_agent_states_overflow_and_install_actions() {
     assert!(visual.debug_bounds("SETUP_COPY_pi").is_some());
     assert!(visual.debug_bounds("SETUP_AGENT_ROW_cursor").is_none());
 
-    // Copy npm command writes expected install command to clipboard.
+    assert!(visual.debug_bounds("SETUP_GUIDE_pi").is_some());
     click_selector(&mut visual, "SETUP_COPY_pi");
     assert_eq!(
         visual.read_from_clipboard().and_then(|item| item.text()),
-        runner_core::protocol::npm_install_command(Runtime::Pi)
+        Some("curl -fsSL https://pi.dev/install.sh | sh".into())
     );
 
-    // Reveal overflow row for non-npm agent (Cursor) and verify Copy writes its script.
     click_selector(&mut visual, "SETUP_MORE_AGENTS");
     assert!(visual.debug_bounds("SETUP_AGENT_ROW_cursor").is_some());
     assert!(visual.debug_bounds("SETUP_COPY_cursor").is_some());
@@ -505,7 +503,6 @@ fn setup_renders_agent_states_overflow_and_install_actions() {
         Some("curl https://cursor.com/install -fsS | bash")
     );
 
-    // Running, MayNeedInput, and Failed install task states render Stop / Answer / Retry.
     handle
         .update(&mut visual, |root, _, cx| {
             root.agent_tasks
@@ -515,6 +512,8 @@ fn setup_renders_agent_states_overflow_and_install_actions() {
         .unwrap();
     visual.run_until_parked();
     assert!(visual.debug_bounds("SETUP_INSTALL_STOP_pi").is_some());
+    assert!(visual.debug_bounds("SETUP_INSTALL_OUTPUT_pi").is_some());
+    assert!(visual.debug_bounds("SETUP_INSTALL_ANSWER_pi").is_none());
 
     assert_eq!(
         setup_install_task_badge_key(RuntimeUpdateState::MayNeedInput),
@@ -536,6 +535,8 @@ fn setup_renders_agent_states_overflow_and_install_actions() {
         .unwrap();
     visual.run_until_parked();
     assert!(visual.debug_bounds("SETUP_INSTALL_ANSWER_pi").is_some());
+    assert!(visual.debug_bounds("SETUP_INSTALL_OUTPUT_pi").is_none());
+    assert!(visual.debug_bounds("SETUP_INSTALL_STOP_pi").is_some());
 
     handle
         .update(&mut visual, |root, _, cx| {
@@ -546,6 +547,8 @@ fn setup_renders_agent_states_overflow_and_install_actions() {
         .unwrap();
     visual.run_until_parked();
     assert!(visual.debug_bounds("SETUP_INSTALL_RETRY_pi").is_some());
+    assert!(visual.debug_bounds("SETUP_COPY_pi").is_some());
+    assert!(visual.debug_bounds("SETUP_GUIDE_pi").is_some());
 
     // Even once the executable appears on PATH (e.g. npm symlink mid-install or leftover after
     // failure), active/input-needed/failed Install tasks win until Succeeded.
@@ -603,16 +606,55 @@ fn setup_renders_agent_states_overflow_and_install_actions() {
     visual.run_until_parked();
     assert!(visual.debug_bounds("SETUP_OPEN_TERMINAL_pi").is_some());
 
-    // Without npm, npm-packaged Not installed agents offer a Node.js download link.
     let temp_no_npm = tempfile::tempdir().unwrap();
     let mut cx_no_npm = TestAppContext::single();
     let (_store, _handle, mut visual_no_npm) =
         open_test_root(&temp_no_npm, &mut cx_no_npm, |root, _| {
-            root.setup.status = Some(runtime_status(false, make_runtimes()));
+            let mut rows = make_runtimes();
+            let pi = rows.iter_mut().find(|row| row.name == Runtime::Pi).unwrap();
+            pi.can_install = false;
+            pi.install_missing_tool = Some("curl".into());
+            assert_eq!(agent_install::needs_tool(pi).as_deref(), Some("Needs curl"));
+            rows.retain(|row| row.name == Runtime::Pi);
+            for name in [Runtime::Trae, Runtime::Omp] {
+                rows.push(runtime_exec(
+                    name,
+                    name.display_name(),
+                    RuntimeRowState::NotFound,
+                    RuntimeSignInStatus::Unknown,
+                    None,
+                ));
+            }
+            root.setup.status = Some(runtime_status(false, rows));
             root.setup.proposal = Some(two_slot_proposal());
         });
-    assert!(visual_no_npm.debug_bounds("SETUP_NODEJS_pi").is_some());
+    assert!(visual_no_npm.debug_bounds("SETUP_COPY_pi").is_some());
+    assert!(visual_no_npm.debug_bounds("SETUP_GUIDE_pi").is_some());
     assert!(visual_no_npm.debug_bounds("SETUP_INSTALL_pi").is_none());
+    for (name, copy, guide, install) in [
+        (
+            Runtime::Trae,
+            "SETUP_COPY_trae",
+            "SETUP_GUIDE_trae",
+            "SETUP_INSTALL_trae",
+        ),
+        (
+            Runtime::Omp,
+            "SETUP_COPY_omp",
+            "SETUP_GUIDE_omp",
+            "SETUP_INSTALL_omp",
+        ),
+    ] {
+        assert!(visual_no_npm.debug_bounds(guide).is_some());
+        assert!(visual_no_npm.debug_bounds(install).is_none());
+        click_selector(&mut visual_no_npm, copy);
+        assert_eq!(
+            visual_no_npm
+                .read_from_clipboard()
+                .and_then(|item| item.text()),
+            Some(RuntimeCatalogEntry::for_runtime(name).unwrap().install_url)
+        );
+    }
 }
 
 #[test]

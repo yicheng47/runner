@@ -3725,6 +3725,9 @@ fn test_runtime_status(
     state: runner_core::protocol::runtime::RuntimeRowState,
 ) -> runner_core::protocol::runtime::RuntimeExecutableStatus {
     runner_core::protocol::runtime::RuntimeExecutableStatus {
+        install_command: None,
+        can_install: false,
+        install_missing_tool: None,
         launch_options: Default::default(),
         name,
         display_name: display_name.into(),
@@ -4269,6 +4272,7 @@ fn settings_find_shortcut_yields_to_recording_popups_and_overlays() {
         root.enter_settings_pane(SettingsPane::General, window, cx);
         root.agent_tasks
             .apply(vec![runner_core::protocol::RuntimeUpdateTask {
+                install_command: None,
                 id: "codex".into(),
                 runtime: runner_core::Runtime::Codex,
                 kind: runner_core::protocol::RuntimeTaskKind::Update,

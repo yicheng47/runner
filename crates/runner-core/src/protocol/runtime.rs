@@ -146,6 +146,12 @@ pub struct ShellDiscoveryStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeExecutableStatus {
+    #[serde(default)]
+    pub install_command: Option<String>,
+    #[serde(default)]
+    pub can_install: bool,
+    #[serde(default)]
+    pub install_missing_tool: Option<String>,
     pub name: Runtime,
     #[serde(default)]
     pub launch_options: RuntimeLaunchOptions,
@@ -340,8 +346,36 @@ impl<'de> Deserialize<'de> for RuntimeCatalogEntry {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct RuntimeInstaller {
+    pub unix_command: &'static str,
+    pub unix_tools: &'static [&'static str],
+    pub windows: WindowsInstaller,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum WindowsInstaller {
+    PowerShell(&'static str),
+    WinGet(&'static str),
+    Npm(&'static str),
+}
+
+impl RuntimeInstaller {
+    pub fn command(self, windows: bool) -> String {
+        if !windows {
+            return self.unix_command.into();
+        }
+        match self.windows {
+            WindowsInstaller::PowerShell(script) => script.into(),
+            WindowsInstaller::WinGet(id) => format!("winget install {id}"),
+            WindowsInstaller::Npm(package) => format!("npm install -g {package}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RuntimeCatalog {
+    pub installer: Option<RuntimeInstaller>,
     pub name: Runtime,
     pub display_name: &'static str,
     pub command: &'static str,
@@ -478,16 +512,10 @@ pub enum RuntimeTaskKind {
     Install,
 }
 
-pub const NODEJS_DOWNLOAD_URL: &str = "https://nodejs.org";
-
-pub fn npm_install_command(runtime: Runtime) -> Option<String> {
-    super::runtime_metadata::catalog_for(runtime)
-        .and_then(|catalog| catalog.npm_package)
-        .map(|package| format!("npm install -g {package}"))
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeUpdateTask {
+    #[serde(default)]
+    pub install_command: Option<String>,
     pub id: String,
     pub runtime: Runtime,
     #[serde(default)]

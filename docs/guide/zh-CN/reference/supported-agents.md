@@ -6,7 +6,7 @@ Runner 将智能体分为三级支持。**一级支持**的智能体是 Claude C
 
 ## 智能体设置
 
-**设置 → 智能体** 将智能体分为已安装与未安装列表。每行打开对应智能体页面；使用 **智能体（Agents）** 面包屑返回，或点击页眉中的 **打开引导（Open setup）** 在当前窗口重新打开首次引导页。已安装行显示版本、可执行文件、默认标记、启用开关以及可用时的更新按钮；当 `PATH` 中存在 `npm` 时，基于 npm 打包的未安装智能体（Claude Code、Codex、Copilot CLI、pi）行会显示 **安装（Install）**。Tab 与 Shift-Tab 在行和控件间移动；Enter 或 Space 打开焦点行。
+**设置 → 智能体** 将智能体分为已安装与未安装两组。点击某行打开详情页，点击 **智能体** 面包屑返回。Tab 与 Shift-Tab 在行和控件间移动，Enter 或 Space 打开焦点行。点击 **打开引导** 可在当前窗口重新打开引导页。已安装行显示版本、可执行文件、默认标记、启用开关与可用更新。
 
 智能体页面提供启用开关、 **设为默认（Set as default）** 、检测和更新状态、带浏览及重置的 **可执行文件（Executable）** 字段，以及模型与推理强度的只读 **默认设置（Defaults）** 。Executable 保留 Auto 时自动发现。所选路径应用于使用该智能体默认命令的新会话；自定义命令的角色不变。未安装智能体页面提供安装说明与浏览。
 
@@ -129,4 +129,6 @@ Codex 需要 **0.164.0 或更新版本**、Claude Code 需要 **2.1.295 或更�
 
 受支持的智能体有新版本时（npm 打包的 CLI 来自 npm，`agy` 与 `traecli` 来自官方 HTTPS 发布清单），只有智能体行显示已安装版本、可用版本与 **更新（Update）**，角色行保持原样。你仍可使用受支持的已安装版本启动聊天。左侧边栏设置齿轮上的圆点打开 **设置 → 智能体**，覆盖所有已启用且提供更新命令的智能体，包括没有用量仪表的智能体。在 Windows 上，即使 Runner 在会话和探测期间禁用了 `agy` 的后台自动更新，**更新（Update）** 仍会显式运行 `agy update`。
 
-手动安装和更新作为[后台任务](../guides/chats-and-windows.md#后台任务)运行。当 `PATH` 中存在 `npm` 时，Claude Code、Codex、GitHub Copilot CLI 与 pi 可在引导页面或 **设置 → 智能体** 中通过 `npm install -g` 安装；未提供 npm 包的运行时保留手动复制命令与指南链接。再次启动同一任务会加入现有任务。运行中的聊天继续使用原版本，直到重新启动。这些控件用于安装或更新智能体 CLI；Runner 自身的更新仍位于 **设置 → 更新**。智能体自动更新属于另一项功能。
+可从引导页、智能体列表或未安装智能体详情页中 **可执行文件** 上方的 **安装** 区域开始安装。macOS 和 Linux 使用 curl 和 Bash 运行提供商的脚本。Windows 上，Claude Code、Codex、Antigravity CLI、pi、Cursor 和 Grok Build 使用 PowerShell，GitHub Copilot CLI 使用 WinGet，OpenCode v2 使用 `npm install -g @opencode/cli`。pi 可以询问你是否安装 Node.js 和 npm。TRAE CLI 2.0 和 oh-my-pi 需要手动安装。缺少工具或后台服务不支持安装时，仍可使用 **复制** 和 **指南**。
+
+点击 **安装** 或 **重试** 会打开安装终端。请在终端中回答问题。Runner 会跳过 pi 和 Codex 最后的启动步骤，并在确认版本后显示安装成功。若找不到命令，请查看输出，点击 **重试** 或手动安装。**更新** 在后台启动。你可以从[后台任务](../guides/chats-and-windows.md#后台任务)返回同一终端。运行中的聊天继续使用当前版本，直到重新启动。Runner 自身的更新位于 **设置 → 更新**。

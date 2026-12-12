@@ -65,6 +65,9 @@ fn windows_registry_error_description_does_not_claim_a_shell_failure() {
 
 fn runtime(state: RuntimeRowState) -> RuntimeExecutableStatus {
     RuntimeExecutableStatus {
+        install_command: None,
+        can_install: false,
+        install_missing_tool: None,
         launch_options: Default::default(),
         name: Runtime::Codex,
         display_name: "Codex".into(),
@@ -111,7 +114,7 @@ fn partitions_all_six_states_in_catalog_order() {
         RuntimeRowState::ProbeTimedOut,
     ]
     .map(runtime);
-    let (installed, not_installed) = partition_runtimes(&rows);
+    let (installed, not_installed) = partition_runtimes(&rows, &[]);
     assert_eq!(
         installed.iter().map(|row| row.state).collect::<Vec<_>>(),
         [
@@ -145,7 +148,7 @@ fn partition_tracks_probe_and_override_transitions_without_stored_state() {
         (RuntimeRowState::NotFound, 0),
     ] {
         rows[0].state = state;
-        let (installed, not_installed) = partition_runtimes(&rows);
+        let (installed, not_installed) = partition_runtimes(&rows, &[]);
         assert_eq!(installed.len(), installed_count, "{state:?}");
         assert_eq!(not_installed.len(), 1 - installed_count, "{state:?}");
         assert_eq!(
@@ -393,6 +396,7 @@ fn update_task_row_shows_only_caption_unless_failed_and_omits_output_buttons() {
     let mut stale = versioned(RuntimeRowState::Detected, Some("0.153.4"), Some("0.155.0"));
     stale.effective_source = Some(RuntimeCommandSource::Detected);
     let make_task = |state: RuntimeUpdateState| RuntimeUpdateTask {
+        install_command: None,
         id: "task-codex-1".into(),
         runtime: Runtime::Codex,
         kind: RuntimeTaskKind::Update,
@@ -679,7 +683,7 @@ fn none_installed_invites_installation_above_all_missing_cards() {
 }
 
 #[test]
-fn install_link_shares_the_description_line_and_both_are_omitted_when_empty() {
+fn install_box_follows_the_description_before_executable_and_omits_empty_guides() {
     let mut cx = gpui::TestAppContext::single();
     let rows = runner_core::protocol::runtime_metadata::runtime_list()
         .into_iter()
@@ -697,8 +701,11 @@ fn install_link_shares_the_description_line_and_both_are_omitted_when_empty() {
     open_test_page(pane, Runtime::Codex, &mut window);
     let description = window.debug_bounds("AGENT_DESCRIPTION_codex").unwrap();
     let install = window.debug_bounds("AGENT_INSTALL_codex").unwrap();
-    assert!(install.left() > description.right());
-    assert!(install.top() < description.bottom() && install.bottom() > description.top());
+    assert!(install.top() >= description.bottom());
+    assert!(install.bottom() <= window.debug_bounds("AGENT_EXECUTABLE_codex").unwrap().top());
+    assert!(window.debug_bounds("AGENT_GUIDE_codex").is_some());
+    assert!(window.debug_bounds("AGENT_COPY_codex").is_some());
+    assert!(window.debug_bounds("AGENT_ROW_INSTALL_codex").is_none());
     pane.update(&mut window, |pane, _, cx| {
         pane.open_runtime(Runtime::Trae, cx);
     })
@@ -2211,11 +2218,16 @@ fn not_found_opencode_below_minimum_shows_detected_v1_in_presentation_and_not_in
 fn settings_agents_renders_open_setup_and_not_installed_install_states() {
     use runner_core::protocol::{RuntimeTaskKind, RuntimeUpdateState, RuntimeUpdateTask};
 
-    let codex_missing = runtime(RuntimeRowState::NotFound);
+    let mut codex_missing = runtime(RuntimeRowState::NotFound);
+    codex_missing.can_install = true;
+    codex_missing.install_command = Some("irm https://chatgpt.com/codex/install.ps1 | iex".into());
     let mut agy_missing = runtime(RuntimeRowState::NotFound);
     agy_missing.name = Runtime::Antigravity;
     agy_missing.display_name = "Antigravity CLI".into();
     agy_missing.command = "agy".into();
+    agy_missing.install_command =
+        Some("irm https://antigravity.google/cli/install.ps1 | iex".into());
+    agy_missing.can_install = true;
     agy_missing.min_version = Some("1.5.8".into());
     let mut trae_missing = runtime(RuntimeRowState::NotFound);
     trae_missing.name = Runtime::Trae;
@@ -2238,28 +2250,41 @@ fn settings_agents_renders_open_setup_and_not_installed_install_states() {
     assert!(window.debug_bounds("AGENT_INSTALL_ROW_codex").is_some());
     assert!(window.debug_bounds("AGENT_ROW_INSTALL_codex").is_some());
     assert!(window
-        .debug_bounds("AGENT_INSTALL_ROW_antigravity")
-        .is_none());
-    assert!(window
         .debug_bounds("AGENT_ROW_INSTALL_antigravity")
-        .is_none());
-    assert!(window.debug_bounds("AGENT_INSTALL_ROW_trae").is_none());
+        .is_some());
+    assert!(window.debug_bounds("AGENT_COPY_trae").is_some());
+    assert!(window.debug_bounds("AGENT_GUIDE_trae").is_some());
     assert!(window.debug_bounds("AGENT_ROW_INSTALL_trae").is_none());
+    let copy = window.debug_bounds("AGENT_COPY_codex").unwrap();
+    window.simulate_click(copy.center(), Default::default());
+    window.run_until_parked();
+    assert_eq!(
+        window.read_from_clipboard().and_then(|item| item.text()),
+        codex_missing.install_command
+    );
+    assert!(window.debug_bounds("AGENT_PAGE_codex").is_none());
+    open_test_page(pane, Runtime::Codex, &mut window);
+    assert!(window.debug_bounds("AGENT_ROW_INSTALL_codex").is_some());
+    assert!(window.debug_bounds("AGENT_COPY_codex").is_some());
+    assert!(window.debug_bounds("AGENT_GUIDE_codex").is_some());
 
     let mut cx = gpui::TestAppContext::single();
     let (_temp, pane) = test_pane(vec![codex_missing.clone()], false, &mut cx);
     pane.update(&mut cx, |pane, _, cx| {
         let mut snap = status(codex_missing.clone(), false);
-        snap.npm_available = false;
+        snap.runtimes[0].can_install = false;
+        snap.runtimes[0].install_missing_tool = Some("PowerShell".into());
         pane.apply_status(snap, cx);
     })
     .unwrap();
     cx.run_until_parked();
     let mut window = gpui::VisualTestContext::from_window(pane.into(), &cx);
-    assert!(window.debug_bounds("AGENT_INSTALL_ROW_codex").is_none());
+    assert!(window.debug_bounds("AGENT_COPY_codex").is_some());
+    assert!(window.debug_bounds("AGENT_GUIDE_codex").is_some());
     assert!(window.debug_bounds("AGENT_ROW_INSTALL_codex").is_none());
 
     let make_install = |state: RuntimeUpdateState| RuntimeUpdateTask {
+        install_command: None,
         id: "install-codex-1".into(),
         runtime: Runtime::Codex,
         kind: RuntimeTaskKind::Install,
@@ -2286,6 +2311,11 @@ fn settings_agents_renders_open_setup_and_not_installed_install_states() {
     assert!(window.debug_bounds("AGENT_TASK_CAPTION_codex").is_some());
     assert!(window.debug_bounds("AGENT_ROW_INSTALL_codex").is_none());
     assert!(window.debug_bounds("AGENT_INSTALL_ANSWER_codex").is_none());
+    assert!(window.debug_bounds("AGENT_INSTALL_OUTPUT_codex").is_some());
+    assert!(window.debug_bounds("AGENT_INSTALL_STOP_codex").is_some());
+    open_test_page(pane, Runtime::Codex, &mut window);
+    assert!(window.debug_bounds("AGENT_INSTALL_OUTPUT_codex").is_some());
+    assert!(window.debug_bounds("AGENT_INSTALL_STOP_codex").is_some());
     assert!(window.debug_bounds("AGENT_TASK_RETRY_codex").is_none());
 
     let mut cx = gpui::TestAppContext::single();
@@ -2300,9 +2330,16 @@ fn settings_agents_renders_open_setup_and_not_installed_install_states() {
     assert!(window.debug_bounds("AGENT_INSTALL_ROW_codex").is_some());
     assert!(window.debug_bounds("AGENT_TASK_CAPTION_codex").is_some());
     assert!(window.debug_bounds("AGENT_INSTALL_ANSWER_codex").is_some());
+    assert!(window.debug_bounds("AGENT_INSTALL_OUTPUT_codex").is_none());
+    assert!(window.debug_bounds("AGENT_INSTALL_STOP_codex").is_some());
+    open_test_page(pane, Runtime::Codex, &mut window);
+    assert!(window.debug_bounds("AGENT_INSTALL_ANSWER_codex").is_some());
+    assert!(window.debug_bounds("AGENT_INSTALL_OUTPUT_codex").is_none());
 
     let mut cx = gpui::TestAppContext::single();
-    let (_temp, pane) = test_pane(vec![codex_missing], false, &mut cx);
+    let mut partial = codex_missing;
+    partial.state = RuntimeRowState::Detected;
+    let (_temp, pane) = test_pane(vec![partial], false, &mut cx);
     pane.update(&mut cx, |pane, _, cx| {
         pane.tasks = vec![make_install(RuntimeUpdateState::Failed)];
         cx.notify();
@@ -2312,7 +2349,10 @@ fn settings_agents_renders_open_setup_and_not_installed_install_states() {
     let mut window = gpui::VisualTestContext::from_window(pane.into(), &cx);
     assert!(window.debug_bounds("AGENT_INSTALL_ROW_codex").is_some());
     assert!(window.debug_bounds("AGENT_TASK_CAPTION_codex").is_some());
+    assert!(window.debug_bounds("AGENTS_INSTALLED_EMPTY").is_some());
     assert!(window.debug_bounds("AGENT_TASK_RETRY_codex").is_some());
+    assert!(window.debug_bounds("AGENT_COPY_codex").is_some());
+    assert!(window.debug_bounds("AGENT_GUIDE_codex").is_some());
 }
 
 #[test]
@@ -3199,6 +3239,7 @@ fn declarative_runtime_zero_hooks_and_fallback_ui_render_localized_en_and_zh_han
         icon: "",
         min_version: None,
         update_args: &[],
+        installer: None,
         npm_package: None,
     };
     static PINNED_SPEC: DeclarativeRuntimeSpec = DeclarativeRuntimeSpec {
