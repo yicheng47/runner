@@ -1257,6 +1257,8 @@
 
 "terminal.blink_cursor" = "Blink cursor"
 "terminal.blink_cursor_description" = "Programs that set their own cursor still can."
+"terminal.chinese_fallback_font" = "Chinese fallback font"
+"terminal.chinese_fallback_font_description" = "Used only for Chinese characters the code font above does not contain."
 "terminal.copy_on_select" = "Copy on select"
 "terminal.copy_on_select_description" = "Copy text to the clipboard as soon as you finish selecting it."
 "terminal.find_alternate_screen" = "Alternate screen: only the visible screen is searched"

@@ -831,6 +831,86 @@ fn terminal_fonts_use_bundled_icons_and_platform_fallbacks() {
 }
 
 #[test]
+fn terminal_chinese_fallback_follows_the_code_font() {
+    let family = TerminalFontFamily::new("SF Mono");
+    let font = family
+        .resolved_terminal_cjk_font(Some("Songti SC"), true)
+        .unwrap();
+    assert_eq!(font.family.as_ref(), "SF Mono");
+    let expected = std::iter::once("Songti SC")
+        .chain(std::iter::once(crate::terminal::fonts::BUNDLED_FONT))
+        .chain(
+            runner_app::platform_fonts::TERMINAL_FONT_FALLBACKS
+                .iter()
+                .copied(),
+        )
+        .collect::<Vec<_>>();
+    assert_eq!(font.fallbacks.unwrap().fallback_list(), expected);
+
+    let missing = family
+        .resolved_terminal_cjk_font(Some("Songti SC"), false)
+        .unwrap();
+    assert_eq!(
+        missing.family.as_ref(),
+        crate::terminal::fonts::BUNDLED_FONT
+    );
+    assert_eq!(missing.fallbacks.unwrap().fallback_list(), expected);
+}
+
+#[test]
+fn terminal_chinese_fallback_ignores_empty_same_and_bundled_choices() {
+    let family = TerminalFontFamily::new("SF Mono");
+    for cjk in ["", "   ", "SF Mono", crate::terminal::fonts::BUNDLED_FONT] {
+        assert!(
+            family.resolved_terminal_cjk_font(Some(cjk), true).is_none(),
+            "{cjk}"
+        );
+    }
+    assert!(family.resolved_terminal_cjk_font(None, true).is_none());
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn pingfang_is_not_used_as_an_explicit_cascade_family() {
+    assert!(!cjk_fallback_is_supported("PingFang SC"));
+    assert!(!cjk_fallback_is_supported("PingFang HK"));
+    assert!(cjk_fallback_is_supported("Songti SC"));
+    let family = TerminalFontFamily::new("SF Mono");
+    assert!(family
+        .resolved_terminal_cjk_font(Some("PingFang SC"), true)
+        .is_none());
+}
+
+#[test]
+fn terminal_chinese_fallback_persists_and_clears_blank_names() {
+    let mut settings = AppSettings {
+        terminal_cjk_font_family: Some("Songti SC".to_owned()),
+        ..Default::default()
+    };
+    let saved = serde_json::to_value(&settings).unwrap();
+    assert_eq!(saved["terminalCjkFontFamily"], "Songti SC");
+    let loaded: AppSettings = serde_json::from_value(saved).unwrap();
+    assert_eq!(
+        loaded.terminal_cjk_font_family.as_deref(),
+        Some("Songti SC")
+    );
+
+    // The CJK picker stores the raw family name: the primary font's legacy
+    // migrations must not rewrite a selectable family to the bundled face.
+    let legacy: AppSettings =
+        serde_json::from_value(serde_json::json!({ "terminalCjkFontFamily": "JetBrains Mono" }))
+            .unwrap();
+    assert_eq!(
+        legacy.terminal_cjk_font_family.as_deref(),
+        Some("JetBrains Mono")
+    );
+
+    settings.terminal_cjk_font_family = Some("  ".to_owned());
+    settings.normalize();
+    assert_eq!(settings.terminal_cjk_font_family, None);
+}
+
+#[test]
 fn agent_enablement_preserves_shipped_defaults_and_explicit_overrides() {
     let default_enabled = runner_core::protocol::runtime_metadata::runtime_default_enabled;
     let mut settings = AppSettings::default();

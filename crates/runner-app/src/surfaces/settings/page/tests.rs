@@ -2049,6 +2049,63 @@ fn appearance_theme_galleries_update_app_and_terminal_together_and_fit_six_cards
         font.top() >= pane.top() && font.bottom() <= pane.bottom(),
         "{pane:?} {font:?}"
     );
+    let cjk = window.debug_bounds("SETTINGS_TERMINAL_CJK_FONT").unwrap();
+    assert!(
+        cjk.top() >= font.bottom(),
+        "the Chinese fallback sits below the code font: {font:?} {cjk:?}"
+    );
+}
+
+#[test]
+fn terminal_chinese_fallback_select_applies_and_clears() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = gpui::TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let host = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "terminal-cjk-font".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1440.), px(900.)));
+    host.update(&mut visual, |root, window, cx| {
+        root.enter_settings_pane(SettingsPane::Terminal, window, cx);
+        root.apply_settings_selection(SettingsSelection::TerminalCjkFont, "Songti SC", window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+
+    let read = |host: &gpui::WindowHandle<NativeRoot>, visual: &gpui::VisualTestContext| {
+        host.read_with(visual, |root, cx| {
+            (
+                root.settings(cx).terminal_cjk_font_family.clone(),
+                root.settings_page
+                    .terminal_cjk_font
+                    .read(cx)
+                    .value()
+                    .to_owned(),
+            )
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        read(&host, &visual),
+        (Some("Songti SC".to_owned()), "Songti SC".to_owned())
+    );
+    assert!(visual.debug_bounds("SETTINGS_TERMINAL_CJK_FONT").is_some());
+
+    host.update(&mut visual, |root, window, cx| {
+        root.apply_settings_selection(SettingsSelection::TerminalCjkFont, "", window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert_eq!(read(&host, &visual), (None, String::new()));
 }
 
 #[test]

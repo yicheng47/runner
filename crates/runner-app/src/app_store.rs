@@ -187,6 +187,7 @@ struct TerminalSettingsSnapshot {
     dark_theme: DarkTheme,
     is_light: bool,
     font_family: TerminalFontFamily,
+    cjk_font_family: Option<String>,
     font_size: u16,
     line_height_tenths: u16,
     cursor_style: TerminalCursorStyle,
@@ -208,6 +209,7 @@ impl TerminalSettingsSnapshot {
             dark_theme: settings.dark_app_theme,
             is_light: variant.is_light(),
             font_family: settings.terminal_font_family.clone(),
+            cjk_font_family: settings.terminal_cjk_font_family.clone(),
             font_size: settings.terminal_font_size,
             line_height_tenths: (settings.terminal_line_height * 10.).round() as u16,
             cursor_style: settings.terminal_cursor_style,
@@ -252,6 +254,7 @@ impl From<&AppSettings> for ShellSettingsSnapshot {
         std::mem::discriminant(&settings.dark_app_theme).hash(&mut hasher);
         settings.app_zoom.to_bits().hash(&mut hasher);
         settings.terminal_font_family.hash(&mut hasher);
+        settings.terminal_cjk_font_family.hash(&mut hasher);
         settings.terminal_font_size.hash(&mut hasher);
         std::mem::discriminant(&settings.terminal_cursor_style).hash(&mut hasher);
         settings.sidebar_width.to_bits().hash(&mut hasher);
