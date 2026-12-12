@@ -264,23 +264,12 @@ impl NativeRoot {
         );
     }
 
-    pub(crate) fn show_pin_lock_warning_toast(
-        &mut self,
-        message: impl Into<runner_app::i18n::Text>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.show_toast_inner(message, ToastTone::Warning, None, None, None, cx) {
-            self.toasts.pin_lock_warning();
-            self.toast_timer = None;
-            cx.notify();
-        }
-    }
-
     pub(crate) fn show_remote_pairing_toast(
         &mut self,
         message: impl Into<runner_app::i18n::Text>,
         cx: &mut Context<Self>,
     ) {
+        self.note_remote_device_paired_for_dialog();
         let duration = ToastTone::Success
             .default_duration_ms()
             .max(crate::toast::ERROR_TOAST_DURATION_MS);

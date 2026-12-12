@@ -2,6 +2,7 @@ mod channels;
 mod client;
 mod liveness;
 mod machine;
+mod pairing_window;
 mod persistence;
 pub mod store;
 mod transport;
@@ -494,6 +495,7 @@ struct Inbox {
     commands: Mutex<mpsc::Receiver<Envelope>>,
     watcher: Mutex<liveness::Watcher>,
     trust_writes: std::sync::OnceLock<Arc<channels::TrustWrites>>,
+    pairing_window: pairing_window::PairingWindow,
     companion: Arc<std::sync::OnceLock<Arc<dyn crate::companion::core::Core>>>,
     signal: Arc<liveness::Signal>,
     host_gate: Arc<HostSleepGate>,
@@ -505,11 +507,13 @@ pub enum Reply {
     Status(Box<RemoteStatus>),
     Logout(RemoteLogout),
     Trust(RemoteTrust),
+    PairingWindowOpen(remote::PairingWindowOpen),
 }
 #[derive(Clone)]
 pub struct RemoteHandle {
     client: Option<client::Client>,
     companion: Arc<std::sync::OnceLock<Arc<dyn crate::companion::core::Core>>>,
+    pairing_window: pairing_window::PairingWindow,
     tx: mpsc::Sender<Envelope>,
     status: watch::Receiver<RemoteStatus>,
     trust: watch::Receiver<RemoteTrust>,
@@ -536,6 +540,7 @@ impl Default for RemoteHandle {
         Self {
             client: None,
             companion: Default::default(),
+            pairing_window: pairing_window::PairingWindow::new(),
             tx,
             status,
             trust: watch::channel(RemoteTrust::default()).1,
@@ -565,8 +570,8 @@ impl RemoteHandle {
     pub async fn computers(&self) -> Result<Vec<remote::Computer>, String> {
         self.client()?.computers().await
     }
-    pub async fn pair(&self, computer: String, pin: remote::Secret) -> Result<(), String> {
-        self.client()?.pair(computer, pin).await
+    pub async fn pair_link(&self, link: remote::Secret) -> Result<remote::Computer, String> {
+        self.client()?.pair_link(link).await
     }
     pub async fn forget(&self, computer: String) -> Result<(), String> {
         self.client()?.forget(computer).await
@@ -653,18 +658,17 @@ impl RemoteHandle {
     pub fn trust(&self) -> RemoteTrust {
         self.trust.borrow().clone()
     }
-    pub async fn set_pin(&self, pin: remote::Secret) -> Result<RemoteTrust, String> {
-        trust::validate_pin(&pin.0)?;
-        self.trust_command(Command::SetPin(pin)).await
+    pub async fn open_pairing_window(&self) -> Result<remote::PairingWindowOpen, String> {
+        match self.request(Command::OpenPairingWindow).await? {
+            Reply::PairingWindowOpen(opened) => Ok(opened),
+            _ => Err("Invalid remote reply".into()),
+        }
     }
-    pub async fn unlock_pin(&self) -> Result<RemoteTrust, String> {
-        self.trust_command(Command::UnlockPin).await
+    pub async fn close_pairing_window(&self) -> Result<RemoteStatus, String> {
+        self.status_command(Command::ClosePairingWindow).await
     }
     pub async fn revoke_device(&self, fingerprint: String) -> Result<RemoteTrust, String> {
         self.trust_command(Command::RevokeDevice(fingerprint)).await
-    }
-    pub async fn record_failed_pin(&self) -> Result<RemoteTrust, String> {
-        self.trust_command(Command::RecordFailedPin).await
     }
     pub async fn record_paired(
         &self,
@@ -724,6 +728,7 @@ impl RemoteHandle {
         self.trust_command(Command::ResetIdentity(identity)).await
     }
     pub async fn shutdown(&self) {
+        self.pairing_window.close();
         self.cancel.cancel();
         let mut stopped = self.stopped.clone();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
@@ -855,6 +860,7 @@ fn spawn_with_signal(
             host_id: Some(saved.host_id),
             fingerprint: Some(saved.fingerprint),
             last_error: None,
+            pairing_window: remote::PairingWindowStatus::Closed,
         })
         .unwrap_or_default();
     let (status_tx, status) = watch::channel(initial_status);
@@ -864,12 +870,16 @@ fn spawn_with_signal(
         trust: trust_tx,
     };
     let companion = Arc::new(std::sync::OnceLock::new());
+    let window_clock = clock.clone();
+    let pairing_window =
+        pairing_window::PairingWindow::with_now(Arc::new(move || window_clock.now()));
     let host_gate = HostSleepGate::new();
     let rx = Arc::new(Inbox {
         companion: companion.clone(),
         commands: Mutex::new(rx),
         watcher: Mutex::new(watcher),
         trust_writes: std::sync::OnceLock::new(),
+        pairing_window: pairing_window.clone(),
         signal: signal.clone(),
         host_gate: host_gate.clone(),
         wake_released_rx: wake_released_rx.clone(),
@@ -953,6 +963,7 @@ fn spawn_with_signal(
             }
             let mut status = status_tx.status.borrow().clone();
             status.last_error = Some(error.clone());
+            status.pairing_window = remote::PairingWindowStatus::Closed;
             status_tx.status.send_replace(status.clone());
             events.emit("remote/status", &status);
             #[cfg(test)]
@@ -983,6 +994,7 @@ fn spawn_with_signal(
     RemoteHandle {
         client: Some(client),
         companion,
+        pairing_window,
         tx,
         status,
         trust,
@@ -1285,10 +1297,19 @@ async fn run(
             self.0.drop_all();
         }
     }
+    struct PairingWindowGuard(pairing_window::PairingWindow);
+    impl Drop for PairingWindowGuard {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
     let linger = LingerGuard(crate::companion::LingerStore::new());
+    let _pairing_window_guard = PairingWindowGuard(inbox.pairing_window.clone());
+    let mut pairing_changed = inbox.pairing_window.subscribe();
     let mut pending_start: Option<oneshot::Sender<Result<Reply, String>>> = None;
     let mut channels: Option<channels::Channels> = None;
     let mut last_clock: Option<(chrono::DateTime<Utc>, tokio::time::Instant)> = None;
+    machine.status.pairing_window = inbox.pairing_window.status();
     publish(&machine, &events, &status_tx);
     loop {
         if !reconcile_power(
@@ -1317,6 +1338,12 @@ async fn run(
         {
             return Ok(());
         }
+        inbox.pairing_window.recheck_expiry();
+        let current_window = inbox.pairing_window.status();
+        if machine.status.pairing_window != current_window {
+            machine.status.pairing_window = current_window;
+            publish(&machine, &events, &status_tx);
+        }
         resolve_pending_start(&machine, &mut pending_start);
         let watch_clock = !machine.sleeping
             && !power_rx.borrow().sleeping
@@ -1329,6 +1356,7 @@ async fn run(
         if watch_clock {
             if let Some((prev_wall, prev_mono)) = last_clock {
                 if liveness::wall_gap_jumped(prev_wall, wait_wall, prev_mono, wait_mono, true) {
+                    inbox.pairing_window.recheck_expiry();
                     watcher.fire();
                 }
             }
@@ -1372,8 +1400,9 @@ async fn run(
             Step(Input, Option<oneshot::Sender<Result<Reply, String>>>),
             SocketLost(transport::Failure),
             PowerChanged,
+            PairingWindowChanged,
             Probe,
-            Trust(channels::Completion),
+            Trust(Box<channels::Completion>),
             Channel(channels::Event),
             Continue,
             Closed,
@@ -1385,6 +1414,14 @@ async fn run(
                     Wake::Closed
                 } else {
                     Wake::PowerChanged
+                }
+            }
+            changed = pairing_changed.changed() => {
+                if changed.is_ok() {
+                    let _ = *pairing_changed.borrow_and_update();
+                    Wake::PairingWindowChanged
+                } else {
+                    Wake::Continue
                 }
             }
             envelope = rx.recv() => match envelope {
@@ -1408,7 +1445,7 @@ async fn run(
             _ = async { match &writer { Some(tx) => { let _ = tx.reserve_many(CONTROL_HEADROOM + 1).await; }, None => std::future::pending().await } }, if !writer_ready => Wake::Continue,
             completion = async {
                 match trust_writes.get() { Some(writes) => writes.next().await, None => std::future::pending().await }
-            } => Wake::Trust(completion),
+            } => Wake::Trust(Box::new(completion)),
             event = async {
                 match &mut channels { Some(routes) => routes.next().await, None => std::future::pending().await }
             }, if writer_ready => Wake::Channel(event),
@@ -1520,7 +1557,15 @@ async fn run(
                 .await;
                 return Ok(());
             }
-            Wake::Continue | Wake::PowerChanged => continue,
+            Wake::Continue | Wake::PowerChanged => {
+                inbox.pairing_window.recheck_expiry();
+                continue;
+            }
+            Wake::PairingWindowChanged => {
+                machine.status.pairing_window = inbox.pairing_window.status();
+                publish(&machine, &events, &status_tx);
+                continue;
+            }
             Wake::SocketLost(failure) => {
                 invalidate_socket(&client, &socket);
                 (Input::Failure(failure), None)
@@ -1534,28 +1579,35 @@ async fn run(
                 (Input::Probe, None)
             }
             Wake::Trust(completion) => {
+                let completion = *completion;
                 trust_writes.get().unwrap().complete(
                     completion,
                     channels.as_mut(),
                     &mut machine,
+                    &inbox.pairing_window,
                     &root,
                     &events,
                 );
                 if let Some(routes) = &channels {
                     routes.sync(&mut machine);
                 }
+                machine.status.pairing_window = inbox.pairing_window.status();
                 publish(&machine, &events, &status_tx);
                 continue;
             }
             Wake::Channel(event) => {
                 let changed = !matches!(event, channels::Event::Send { .. });
-                let output =
-                    channels
-                        .as_mut()
-                        .unwrap()
-                        .handle(event, &mut machine, &root, &clock, &events);
+                let output = channels.as_mut().unwrap().handle(
+                    event,
+                    &mut machine,
+                    &inbox.pairing_window,
+                    &root,
+                    &clock,
+                    &events,
+                );
                 if changed {
                     channels.as_ref().unwrap().sync(&mut machine);
+                    machine.status.pairing_window = inbox.pairing_window.status();
                     publish(&machine, &events, &status_tx);
                 }
                 match output.map(|frame| send_frames(&socket, [frame])) {
@@ -1818,16 +1870,21 @@ async fn run(
         let trust_command = matches!(
             &input,
             Input::Command(
-                Command::SetPin(_)
-                    | Command::UnlockPin
-                    | Command::RevokeDevice(_)
-                    | Command::ResetIdentity(_)
-                    | Command::RecordFailedPin
-                    | Command::RecordPaired { .. }
+                Command::RevokeDevice(_) | Command::ResetIdentity(_) | Command::RecordPaired { .. }
             )
         );
-        let needs_identity =
-            (starting && !machine.sleeping) || matches!(&input, Input::Command(Command::SetPin(_)));
+        let opening_pairing = matches!(&input, Input::Command(Command::OpenPairingWindow));
+        let closing_pairing = matches!(
+            &input,
+            Input::Command(
+                Command::ClosePairingWindow
+                    | Command::ResetIdentity(_)
+                    | Command::Logout
+                    | Command::Pause(true)
+                    | Command::Shutdown
+            )
+        );
+        let needs_identity = starting && !machine.sleeping;
         if needs_identity && machine.identity.is_none() {
             #[cfg(test)]
             if let Some(gate) = TestHooks::take(&inbox.hooks.identity_save_gate) {
@@ -1905,6 +1962,76 @@ async fn run(
                 return Err(error.into());
             }
         };
+        if closing_pairing {
+            inbox.pairing_window.close();
+        }
+        let mut opened_pairing: Option<remote::PairingWindowOpen> = None;
+        if opening_pairing {
+            let fingerprint = match machine.trust().fingerprint {
+                Some(fingerprint) => fingerprint,
+                None => {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err("Host identity is unavailable".into()));
+                    }
+                    continue;
+                }
+            };
+            let host_id = match machine.status.host_id.clone() {
+                Some(host_id) => host_id,
+                None => {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err("This computer is not connected.".into()));
+                    }
+                    continue;
+                }
+            };
+            let name = machine
+                .status
+                .host_name
+                .clone()
+                .filter(|name| !name.trim().is_empty())
+                .or_else(|| {
+                    (!machine.host.hostname.trim().is_empty())
+                        .then(|| machine.host.hostname.clone())
+                });
+            let origin = if machine.status.origin.is_empty() {
+                remote::DEFAULT_ORIGIN.to_owned()
+            } else {
+                machine.status.origin.clone()
+            };
+            let opened = inbox
+                .pairing_window
+                .open(clock.now(), vec![remote::RouteKind::Relay]);
+            let pairing_link = remote::PairingLink {
+                fingerprint: fingerprint.clone(),
+                secret: opened.secret,
+                name,
+                lan: None,
+                tailscale: None,
+                port: remote::DEFAULT_DIRECT_PORT,
+                relay_host_id: Some(host_id),
+                origin,
+            };
+            match pairing_link.encode() {
+                Ok(link) => {
+                    opened_pairing = Some(remote::PairingWindowOpen {
+                        link,
+                        fingerprint,
+                        expires_at: opened.expires_at,
+                        routes: opened.routes,
+                    });
+                }
+                Err(error) => {
+                    inbox.pairing_window.close();
+                    machine.status.pairing_window = inbox.pairing_window.status();
+                    publish(&machine, &events, &status_tx);
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(error.to_string()));
+                    }
+                    continue;
+                }
+            }
+        }
         let has_signout_effect = effects.iter().any(|e| matches!(e, Effect::SignOut { .. }));
         if retrying {
             client.refresh();
@@ -1926,6 +2053,7 @@ async fn run(
                     routes,
                     relay,
                     &mut machine,
+                    &inbox.pairing_window,
                     &root,
                     &clock,
                     &events,
@@ -2064,6 +2192,17 @@ async fn run(
                 device.connected = false;
             }
         }
+        if machine.shutting_down
+            || matches!(
+                machine.status.state,
+                remote::RemoteState::Off
+                    | remote::RemoteState::Paused
+                    | remote::RemoteState::Stopped { .. }
+            )
+        {
+            inbox.pairing_window.close();
+        }
+        machine.status.pairing_window = inbox.pairing_window.status();
         let changed = changed
             || (only_ping
                 && !matches!(machine.status.state, remote::RemoteState::Connected { .. }));
@@ -2113,7 +2252,9 @@ async fn run(
         } else {
             resolve_pending_start(&machine, &mut pending_start);
             if let Some(reply) = reply {
-                let _ = reply.send(Ok(if logout {
+                let _ = reply.send(Ok(if let Some(opened) = opened_pairing {
+                    Reply::PairingWindowOpen(opened)
+                } else if logout {
                     Reply::Logout(outcome)
                 } else if trust_command {
                     Reply::Trust(machine.trust())
@@ -3110,6 +3251,7 @@ async fn drain_pause_notices(
     routes: &mut channels::Channels,
     relay: &mut Relay,
     machine: &mut Machine,
+    pairing_window: &pairing_window::PairingWindow,
     root: &std::path::Path,
     clock: &Clock,
     events: &crate::events::EventChannel,
@@ -3189,7 +3331,9 @@ async fn drain_pause_notices(
                 if let channels::Event::Finished { channel, .. } = &event {
                     pending.remove(channel);
                 }
-                if let Some(frame) = routes.handle(event, machine, root, clock, events) {
+                if let Some(frame) =
+                    routes.handle(event, machine, pairing_window, root, clock, events)
+                {
                     if !send_pause_write(
                         relay,
                         Write::Frame(frame),

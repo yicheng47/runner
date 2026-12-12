@@ -245,7 +245,7 @@ impl NativeRoot {
             .map(|picker| deferred(picker).with_priority(80));
         let command_palette = (self.route != AppRoute::Settings)
             .then(|| deferred(self.command_palette.clone()).with_priority(50));
-        let toast_priority = if self.route == AppRoute::Settings && self.remote_pin_dialog_open() {
+        let toast_priority = if self.route == AppRoute::Settings && self.remote_pair_device_open() {
             101
         } else {
             3

@@ -3190,7 +3190,7 @@ mod remote_isolation_tests {
         visual.simulate_keystrokes("enter");
         visual.run_until_parked();
         assert!(visual.debug_bounds("COMPUTER_PAIR_DIALOG").is_some());
-        assert!(visual.debug_bounds("COMPUTER_PAIR_PIN").is_some());
+        assert!(visual.debug_bounds("COMPUTER_PAIR_LINK_INPUT").is_some());
 
         for (label, keystroke) in [
             ("Unpaired Offline", "enter"),
@@ -3222,8 +3222,8 @@ mod remote_isolation_tests {
                 "{label} ({keystroke}) should open the offline dialog"
             );
             assert!(
-                visual.debug_bounds("COMPUTER_PAIR_PIN").is_none(),
-                "{label} ({keystroke}) offline dialog should have no PIN input"
+                visual.debug_bounds("COMPUTER_PAIR_LINK_INPUT").is_none(),
+                "{label} ({keystroke}) offline dialog should have no pairing link input"
             );
             assert_eq!(
                 visual.windows().len(),

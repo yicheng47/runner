@@ -172,6 +172,7 @@ struct Fixture {
     wall: Arc<StdMutex<chrono::DateTime<chrono::Utc>>>,
     core: Arc<TestCore>,
     linger: Arc<crate::companion::LingerStore>,
+    pairing_window: super::super::pairing_window::PairingWindow,
     root: tempfile::TempDir,
     cancel: CancellationToken,
     store: Arc<dyn SecretStore>,
@@ -206,8 +207,7 @@ impl Fixture {
     }
     async fn with_host(store: Arc<dyn SecretStore>, features: &[&'static str]) -> Self {
         let root = tempfile::tempdir().unwrap();
-        let mut identity = Identity::generate().unwrap();
-        identity.pin = Some(Secret("012345".into()));
+        let identity = Identity::generate().unwrap();
         let fingerprint = remote::fingerprint(&identity.host_key().unwrap().public);
         let saved = Saved {
             version: 1,
@@ -305,6 +305,8 @@ impl Fixture {
         let writes = Arc::new(TrustWrites::default());
         let linger = crate::companion::LingerStore::new();
         let fixture_linger = linger.clone();
+        let pairing_window = super::super::pairing_window::PairingWindow::new();
+        let fixture_pairing_window = pairing_window.clone();
         let mut channels = Channels::new(writes.clone(), companion, linger.clone());
         channels.features = features.to_vec();
         let path = root.path().to_path_buf();
@@ -347,7 +349,18 @@ impl Fixture {
                             RelayCommand::Host(command, reply) => {
                                 let revoke = if let HostCommand::RevokeDevice(f) = &command { Some(f.clone()) } else { None };
                                 let paused_cmd = matches!(command, HostCommand::Pause(true));
+                                let close_window = matches!(
+                                    command,
+                                    HostCommand::ClosePairingWindow
+                                        | HostCommand::Pause(true)
+                                        | HostCommand::Logout
+                                        | HostCommand::ResetIdentity(_)
+                                        | HostCommand::Shutdown
+                                );
                                 let (effects, _) = machine.step(Input::Command(command), chrono::Utc::now(), &mut || 0).unwrap();
+                                if close_window {
+                                    pairing_window.close();
+                                }
                                 if machine.shutting_down
                                     || matches!(
                                         machine.status.state,
@@ -370,7 +383,7 @@ impl Fixture {
                                         {
                                             closing.remove(channel);
                                         }
-                                        if let Some(frame) = channels.handle(event, &mut machine, &path, &Clock::default(), &events) {
+                                        if let Some(frame) = channels.handle(event, &mut machine, &pairing_window, &path, &Clock::default(), &events) {
                                             deliver(frame, &mut sockets).await;
                                         }
                                     }
@@ -402,7 +415,7 @@ impl Fixture {
                                     {
                                         closing.remove(channel);
                                     }
-                                    if let Some(frame) = channels.handle(event, &mut machine, &path, &Clock::default(), &events) {
+                                    if let Some(frame) = channels.handle(event, &mut machine, &pairing_window, &path, &Clock::default(), &events) {
                                         deliver(frame, &mut sockets).await;
                                     }
                                 }
@@ -413,8 +426,8 @@ impl Fixture {
                         }
                         None
                     }
-                    event = channels.next() => channels.handle(event, &mut machine, &path, &Clock::default(), &events),
-                    completion = writes.next() => { writes.complete(completion, Some(&mut channels), &mut machine, &path, &events); None }
+                    event = channels.next() => channels.handle(event, &mut machine, &pairing_window, &path, &Clock::default(), &events),
+                    completion = writes.next() => { writes.complete(completion, Some(&mut channels), &mut machine, &pairing_window, &path, &events); None }
                 };
                 if let Some(frame) = output {
                     deliver(frame, &mut sockets).await;
@@ -430,6 +443,7 @@ impl Fixture {
             wall,
             core,
             linger: fixture_linger,
+            pairing_window: fixture_pairing_window,
             root,
             cancel,
             store,
@@ -443,11 +457,29 @@ impl Fixture {
         hosts[0].id = fingerprint.clone();
         hosts[0].fingerprint = fingerprint;
     }
+    fn make_pairing_link(&self, secret: Secret) -> Secret {
+        remote::PairingLink {
+            fingerprint: self.fingerprint(),
+            secret,
+            name: Some("host".into()),
+            lan: None,
+            tailscale: None,
+            port: remote::DEFAULT_DIRECT_PORT,
+            relay_host_id: Some("2".into()),
+            origin: "https://relay.invalid".into(),
+        }
+        .encode()
+        .unwrap()
+    }
+    fn open_pairing_link(&self) -> Secret {
+        let opened = self
+            .pairing_window
+            .open(chrono::Utc::now(), vec![remote::RouteKind::Relay]);
+        self.make_pairing_link(opened.secret)
+    }
     async fn pair(&self) {
-        self.client
-            .pair("2".into(), Secret("012345".into()))
-            .await
-            .unwrap();
+        let link = self.open_pairing_link();
+        self.client.pair_link(link).await.unwrap();
     }
     async fn host(&self, command: HostCommand) {
         let (tx, rx) = oneshot::channel();
@@ -758,17 +790,18 @@ async fn lists_pairs_uses_overview_while_paused_and_keeps_keys_on_signout() {
 }
 
 #[tokio::test]
-async fn wrong_pin_is_one_attempt_and_forget_removes_only_the_target() {
+async fn wrong_secret_is_one_attempt_and_forget_removes_only_the_target() {
     let fixture = Fixture::new().await;
-    let error = fixture
-        .client
-        .pair("2".into(), Secret("999999".into()))
-        .await
-        .unwrap_err();
-    assert_eq!(error, "Remote channel: wrongPin.");
+    let _open = fixture.open_pairing_link();
+    let wrong = fixture.make_pairing_link(Secret("AAAAAAAAAAAAAAAAAAAAAA".into()));
+    let error = fixture.client.pair_link(wrong).await.unwrap_err();
+    assert_eq!(error, "This pairing link has expired or was replaced.");
     assert_eq!(fixture.relay.opens.load(Ordering::Relaxed), 1);
     assert!(fixture.client.keys().await.unwrap().0.is_empty());
     fixture.pair().await;
+    // Successful pairing saves ClientKey and remote-computers.json together.
+    let saved_dir = directory::LocalDirectory::load(fixture.root.path()).unwrap();
+    assert_eq!(saved_dir.relay_id(&fixture.fingerprint()), Some("2"));
     fixture.client.forget("2".into()).await.unwrap();
     assert!(fixture.client.keys().await.unwrap().0.is_empty());
     assert!(fixture
@@ -776,6 +809,76 @@ async fn wrong_pin_is_one_attempt_and_forget_removes_only_the_target() {
         .get("https://relay.invalid")
         .unwrap()
         .is_some());
+}
+
+#[tokio::test]
+async fn fingerprint_mismatch_aborts_before_pair_finish_preserving_host_trust_and_window() {
+    let fixture = Fixture::new().await;
+    let opened = fixture
+        .pairing_window
+        .open(chrono::Utc::now(), vec![remote::RouteKind::Relay]);
+    let wrong_fp = "0000 1111 2222 3333 4444";
+    assert_ne!(wrong_fp, fixture.fingerprint());
+    let wrong_link = remote::PairingLink {
+        fingerprint: wrong_fp.into(),
+        secret: opened.secret.clone(),
+        name: Some("host".into()),
+        lan: None,
+        tailscale: None,
+        port: remote::DEFAULT_DIRECT_PORT,
+        relay_host_id: Some("2".into()),
+        origin: "https://relay.invalid".into(),
+    }
+    .encode()
+    .unwrap();
+
+    let error = fixture.client.pair_link(wrong_link).await.unwrap_err();
+    assert_eq!(
+        error,
+        "The computer's identity does not match the pairing link."
+    );
+    // Client saved nothing locally.
+    assert!(fixture.client.keys().await.unwrap().0.is_empty());
+    // Host never received pairFinish: trust stays empty and the pairing window stays open and usable.
+    let host_trust = super::super::trust::Trust::load(fixture.root.path()).unwrap();
+    assert!(host_trust.devices.is_empty());
+    assert!(matches!(
+        fixture.pairing_window.status(),
+        remote::PairingWindowStatus::Open { .. }
+    ));
+
+    // The same open window still works with the real fingerprint.
+    let valid_link = fixture.make_pairing_link(opened.secret);
+    let paired = fixture.client.pair_link(valid_link).await.unwrap();
+    assert_eq!(paired.fingerprint, fixture.fingerprint());
+    assert_eq!(
+        fixture.pairing_window.status(),
+        remote::PairingWindowStatus::Closed
+    );
+}
+
+#[tokio::test]
+async fn local_directory_save_failure_rolls_back_client_key_and_fails_pairing() {
+    let fixture = Fixture::new().await;
+    fixture
+        .client
+        .0
+        .hooks
+        .fail_directory_save
+        .store(true, Ordering::Release);
+    let link = fixture.open_pairing_link();
+    let err = fixture.client.pair_link(link).await.unwrap_err();
+    assert_eq!(err, "Could not replace remote-computers.json");
+    // ClientKey must have been rolled back so ClientKeys and remote-computers.json never diverge.
+    assert!(ClientKeys::load(fixture.store.as_ref())
+        .unwrap()
+        .0
+        .is_empty());
+    assert!(fixture.client.keys().await.unwrap().0.is_empty());
+    assert!(
+        !fixture.root.path().join("remote-computers.json").exists(),
+        "failed local directory save must not leave a paired entry behind"
+    );
 }
 
 #[tokio::test]
@@ -1395,44 +1498,40 @@ async fn reconnects_with_saved_key_and_keeps_it_after_host_revoke_until_explicit
 }
 
 #[tokio::test]
-async fn no_pin_locked_pin_and_bad_handshake_are_clear_and_never_retried() {
+async fn closed_window_replaced_link_and_bad_handshake_are_clear_and_never_retried() {
     let fixture = Fixture::new().await;
-    for _ in 0..5 {
-        fixture.host(HostCommand::RecordFailedPin).await;
-    }
+    // No window open -> noPin translated to user message.
+    let closed_link = fixture.make_pairing_link(Secret("AAAAAAAAAAAAAAAAAAAAAA".into()));
     assert_eq!(
-        fixture
-            .client
-            .pair("2".into(), Secret("012345".into()))
-            .await
-            .unwrap_err(),
-        "Remote channel: pinLocked."
+        fixture.client.pair_link(closed_link).await.unwrap_err(),
+        "Pairing isn't open on host. Choose Pair a device there."
     );
-    fixture.host(HostCommand::UnlockPin).await;
+    // Replaced link -> wrongPin translated to user message.
+    let stale_link = fixture.open_pairing_link();
+    let _fresh_link = fixture.open_pairing_link();
+    assert_eq!(
+        fixture.client.pair_link(stale_link).await.unwrap_err(),
+        "This pairing link has expired or was replaced."
+    );
+    // Empty host name -> badHandshake.
+    let link = fixture.open_pairing_link();
     let mut saved = Saved::load(fixture.root.path()).unwrap().unwrap();
     saved.host_name = String::new();
     saved.save(fixture.root.path()).unwrap();
     fixture.client.0.cached.lock().await.context = None;
     assert_eq!(
-        fixture
-            .client
-            .pair("2".into(), Secret("012345".into()))
-            .await
-            .unwrap_err(),
+        fixture.client.pair_link(link.clone()).await.unwrap_err(),
         "Remote channel: badHandshake."
     );
+    // Reset identity closes the window -> noPin.
     fixture
         .host(HostCommand::ResetIdentity(Identity::generate().unwrap()))
         .await;
     assert_eq!(
-        fixture
-            .client
-            .pair("2".into(), Secret("012345".into()))
-            .await
-            .unwrap_err(),
-        "Remote channel: noPin."
+        fixture.client.pair_link(link).await.unwrap_err(),
+        "Pairing isn't open on host. Choose Pair a device there."
     );
-    assert_eq!(fixture.relay.opens.load(Ordering::Relaxed), 3);
+    assert_eq!(fixture.relay.opens.load(Ordering::Relaxed), 4);
 }
 
 #[tokio::test]
@@ -1441,9 +1540,18 @@ async fn a_client_without_credit_does_not_stall_a_second_client() {
     let context = fixture.client.context().await.unwrap();
     let (mut socket, _) = fixture.relay.open(&context, "2").await.unwrap();
     let key = remote::HostKey::generate().unwrap();
-    let (mut records, _, _) = route::pair(&mut socket, &key, &Secret("012345".into()), "stalled")
-        .await
-        .unwrap();
+    let opened = fixture
+        .pairing_window
+        .open(chrono::Utc::now(), vec![remote::RouteKind::Relay]);
+    let (mut records, _, _) = route::pair(
+        &mut socket,
+        &key,
+        &opened.secret,
+        Some(fixture.fingerprint().as_str()),
+        "stalled",
+    )
+    .await
+    .unwrap();
     *fixture.core.fake.bytes.lock().unwrap() = vec![b'x'; 2 * 1024 * 1024];
     records
         .queue(
@@ -1547,12 +1655,9 @@ async fn host_channel_limit_surfaces_busy_without_retrying_pairing() {
     for _ in 0..16 {
         sockets.push(fixture.relay.open(&context, "2").await.unwrap());
     }
+    let link = fixture.open_pairing_link();
     assert_eq!(
-        fixture
-            .client
-            .pair("2".into(), Secret("012345".into()))
-            .await
-            .unwrap_err(),
+        fixture.client.pair_link(link).await.unwrap_err(),
         "Remote channel: busy."
     );
     assert_eq!(fixture.relay.opens.load(Ordering::Relaxed), 17);
@@ -2257,11 +2362,10 @@ async fn saved_computer_is_offline_after_restarting_without_a_relay_row_and_can_
 async fn remote_protocol_accepts_the_fingerprint_and_legacy_id_on_one_route() {
     let fixture = Fixture::new().await;
     let fingerprint = fixture.fingerprint();
-    fixture
-        .client
-        .pair(fingerprint.clone(), Secret("012345".into()))
-        .await
-        .unwrap();
+    let link = fixture.open_pairing_link();
+    let paired = fixture.client.pair_link(link).await.unwrap();
+    assert_eq!(paired.id, fingerprint);
+    assert_eq!(paired.relay_host_id.as_deref(), Some("2"));
     let (_root, _server, ipc) = ipc_fixture(&fixture).await;
     tokio::task::spawn_blocking(move || {
         let computers = ipc.remote_computers().unwrap();
@@ -3001,10 +3105,8 @@ async fn client_post_upgrade_socket_loss_recovers_without_os_signal_and_old_rout
         }
     }
 
-    client
-        .pair("2".into(), Secret("012345".into()))
-        .await
-        .unwrap();
+    let link = fixture.open_pairing_link();
+    client.pair_link(link).await.unwrap();
     client.follow("2".into(), 1, true).await.unwrap();
     wait_state(&mut events, "connected").await;
     let g1 = http.generation();
@@ -3412,8 +3514,8 @@ async fn client_sleep_sends_close_away_before_wait_parked_including_full_queue_a
             .block_reads
             .store(true, Ordering::Release);
         let client = fixture.client.clone();
-        let pair_task =
-            tokio::spawn(async move { client.pair("2".into(), Secret("012345".into())).await });
+        let link = fixture.open_pairing_link();
+        let pair_task = tokio::spawn(async move { client.pair_link(link).await });
         tokio::time::timeout(
             Duration::from_secs(5),
             fixture.relay.writer.read_entered.notified(),
@@ -3580,8 +3682,8 @@ async fn client_pair_handoff_race_during_blocked_update_key_and_second_sleep() {
     *fixture.client.0.hooks.update_key_gate.lock().unwrap() = Some(update_key_gate.clone());
 
     let client = fixture.client.clone();
-    let pair_task =
-        tokio::spawn(async move { client.pair("2".into(), Secret("012345".into())).await });
+    let link = fixture.open_pairing_link();
+    let pair_task = tokio::spawn(async move { client.pair_link(link).await });
     tokio::time::timeout(Duration::from_secs(5), before_install.entered())
         .await
         .expect("pair must reach handoff point right before close_handle install");
@@ -3656,8 +3758,8 @@ async fn client_pair_stalled_flush_with_blocked_update_key_distinguishes_ack_and
     *fixture.client.0.hooks.update_key_gate.lock().unwrap() = Some(update_key_gate.clone());
 
     let client = fixture.client.clone();
-    let pair_task =
-        tokio::spawn(async move { client.pair("2".into(), Secret("012345".into())).await });
+    let link = fixture.open_pairing_link();
+    let pair_task = tokio::spawn(async move { client.pair_link(link).await });
     tokio::time::timeout(Duration::from_secs(5), before_install.entered())
         .await
         .expect("pair must pause before close_handle install");
@@ -4237,8 +4339,8 @@ async fn client_deferred_network_fences_block_list_pair_and_connect_until_wake_r
         *fixture.client.0.hooks.before_pair_open_gate.lock().unwrap() = Some(gate.clone());
         let opens_before = fixture.relay.opens.load(Ordering::Relaxed);
         let client = fixture.client.clone();
-        let pair_task =
-            tokio::spawn(async move { client.pair("2".into(), Secret("012345".into())).await });
+        let link = fixture.open_pairing_link();
+        let pair_task = tokio::spawn(async move { client.pair_link(link).await });
         tokio::time::timeout(Duration::from_secs(5), gate.entered())
             .await
             .expect("pair() must reach before_pair_open_gate");
@@ -4463,8 +4565,8 @@ async fn client_pair_duplicate_park_publication_and_wait_parked_never_deadlock()
             .block_reads
             .store(true, Ordering::Release);
         let client = fixture.client.clone();
-        let pair_task =
-            tokio::spawn(async move { client.pair("2".into(), Secret("012345".into())).await });
+        let link = fixture.open_pairing_link();
+        let pair_task = tokio::spawn(async move { client.pair_link(link).await });
         tokio::time::timeout(
             Duration::from_secs(5),
             fixture.relay.writer.read_entered.notified(),
@@ -4542,8 +4644,8 @@ async fn client_pair_duplicate_park_publication_and_wait_parked_never_deadlock()
         let update_key_gate = TestGate::new();
         *fixture.client.0.hooks.update_key_gate.lock().unwrap() = Some(update_key_gate.clone());
         let client = fixture.client.clone();
-        let pair_task =
-            tokio::spawn(async move { client.pair("2".into(), Secret("012345".into())).await });
+        let link = fixture.open_pairing_link();
+        let pair_task = tokio::spawn(async move { client.pair_link(link).await });
         tokio::time::timeout(Duration::from_secs(5), update_key_gate.entered())
             .await
             .expect("pair must reach blocked update_key");

@@ -817,7 +817,6 @@ offline_goldens! {
     remote_status => vec!["remote", "status", "--help"],
     remote_login => vec!["remote", "login", "--help"],
     remote_logout => vec!["remote", "logout", "--help"],
-    remote_pin => vec!["remote", "pin", "--help"],
     remote_devices => vec!["remote", "devices", "--help"],
     remote_revoke => vec!["remote", "revoke", "--help"],
     remote_reset_identity => vec!["remote", "reset-identity", "--help"],
