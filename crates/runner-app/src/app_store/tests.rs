@@ -592,6 +592,12 @@ fn font_family_names_invalidate_terminal_and_shell_settings() {
     settings.terminal_font_family = TerminalFontFamily::new("Fira Code");
     assert_ne!(terminal, TerminalSettingsSnapshot::from(&settings));
     assert_ne!(shell, ShellSettingsSnapshot::from(&settings));
+
+    let terminal = TerminalSettingsSnapshot::from(&settings);
+    let shell = ShellSettingsSnapshot::from(&settings);
+    settings.terminal_cjk_font_family = Some("Songti SC".to_owned());
+    assert_ne!(terminal, TerminalSettingsSnapshot::from(&settings));
+    assert_ne!(shell, ShellSettingsSnapshot::from(&settings));
 }
 
 #[test]

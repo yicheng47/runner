@@ -1257,6 +1257,8 @@
 
 "terminal.blink_cursor" = "光标闪烁"
 "terminal.blink_cursor_description" = "自行设置光标的程序仍可覆盖此项。"
+"terminal.chinese_fallback_font" = "中文回退字体"
+"terminal.chinese_fallback_font_description" = "仅当上方代码字体缺少对应中文字形时使用。"
 "terminal.copy_on_select" = "选中即复制"
 "terminal.copy_on_select_description" = "选择完成后立即将文本复制到剪贴板。"
 "terminal.find_alternate_screen" = "备用屏幕：仅搜索可见屏幕"

@@ -345,6 +345,16 @@ impl NativeRoot {
                 ))
                 .into_any_element(),
                 SettingsRow::new(
+                    crate::i18n::text("terminal.chinese_fallback_font"),
+                    div()
+                        .debug_selector(|| "SETTINGS_TERMINAL_CJK_FONT".into())
+                        .child(self.settings_page.terminal_cjk_font.clone()),
+                )
+                .subtitle(crate::i18n::text(
+                    "terminal.chinese_fallback_font_description",
+                ))
+                .into_any_element(),
+                SettingsRow::new(
                     crate::i18n::text("ui.font_size"),
                     ranged_stepper(
                         format!("{TERMINAL_FONT_SIZE_MIN}–{TERMINAL_FONT_SIZE_MAX}"),

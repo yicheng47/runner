@@ -1156,6 +1156,63 @@ fn cell_text(c: char, zerowidth: Option<&[char]>) -> Option<String> {
     Some(text)
 }
 
+/// Han ideographs, Han radicals, and Chinese punctuation. Fullwidth Latin,
+/// kana, Hangul, and the Japanese-only marks in the same blocks stay out so a
+/// selected Chinese font never draws them.
+fn is_chinese_glyph(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x2E80..=0x2EFF
+            | 0x2F00..=0x2FDF
+            | 0x2FF0..=0x2FFF
+            | 0x3000..=0x3003
+            | 0x3005
+            | 0x3007
+            | 0x3008..=0x3011
+            | 0x3014..=0x301B
+            | 0x301D..=0x301F
+            | 0x3021..=0x3029
+            | 0x302A..=0x302D
+            | 0x3038..=0x303B
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE4F
+            | 0xFF01..=0xFF20
+            | 0xFF3B..=0xFF40
+            | 0xFF5B..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x2FA1F
+            | 0x30000..=0x323AF
+            | 0x323B0..=0x33479
+    )
+}
+
+fn cell_is_chinese(c: char, zerowidth: Option<&[char]>) -> bool {
+    is_chinese_glyph(c) && !zerowidth.is_some_and(|zerowidth| zerowidth.contains(&'\u{fe0f}'))
+}
+
+fn cell_font_for<'a>(
+    c: char,
+    wide: bool,
+    zerowidth: Option<&[char]>,
+    base_font: &'a Font,
+    symbol_font: &'a Font,
+    cjk_font: Option<&'a Font>,
+) -> &'a Font {
+    if cell_is_chinese(c, zerowidth) {
+        if let Some(cjk_font) = cjk_font {
+            return cjk_font;
+        }
+    }
+    if wants_text_presentation(c, wide, zerowidth) {
+        symbol_font
+    } else {
+        base_font
+    }
+}
+
 fn text_presentation_font(base: &Font) -> Font {
     let symbols = runner_app::platform_fonts::TERMINAL_SYMBOL_FALLBACKS;
     if symbols.is_empty() {
@@ -1199,6 +1256,7 @@ pub struct TerminalStyle {
     pub font_size: f32,
     pub app_zoom: f32,
     pub line_height_factor: f32,
+    pub cjk_font: Option<Font>,
     pub copy_on_select: bool,
 }
 
@@ -1699,6 +1757,7 @@ impl Element for TerminalElement {
         let text_system = window.text_system();
         let base_font = self.style.font.clone();
         let symbol_font = text_presentation_font(&base_font);
+        let cjk_font = self.style.cjk_font.as_ref().map(text_presentation_font);
         let font_size = px(self.style.font_size);
         let font_id = text_system.resolve_font(&base_font);
         let cell_width = text_system
@@ -2156,11 +2215,15 @@ impl Element for TerminalElement {
                 continue;
             }
 
-            let mut cell_font: Font = if wants_text_presentation(cell_c, wide, cell_zerowidth) {
-                symbol_font.clone()
-            } else {
-                base_font.clone()
-            };
+            let mut cell_font = cell_font_for(
+                cell_c,
+                wide,
+                cell_zerowidth,
+                &base_font,
+                &symbol_font,
+                cjk_font.as_ref(),
+            )
+            .clone();
             if flags.contains(Flags::BOLD) || in_current {
                 cell_font = cell_font.bold();
             }
@@ -2739,11 +2802,11 @@ mod tests {
         measure_pane_grid, measure_terminal_grid, round_half_toward_zero, DeviceGrid,
     };
     use super::{
-        accumulate_scroll, ascii_span_glyph_positions, autoscroll_amount, cell_text,
-        coalesce_resolved_decorations, link_modifier, point_for_viewport, push_match_cell,
-        push_pending_decoration_cell, text_presentation_font, viewport_cell,
-        wants_text_presentation, AsciiSpan, DecorationMetricSource, DecorationRun, GridPrepaint,
-        PendingDecorationRun, TerminalElement, TerminalGeometry, TerminalInput,
+        accumulate_scroll, ascii_span_glyph_positions, autoscroll_amount, cell_font_for,
+        cell_is_chinese, cell_text, coalesce_resolved_decorations, is_chinese_glyph, link_modifier,
+        point_for_viewport, push_match_cell, push_pending_decoration_cell, text_presentation_font,
+        viewport_cell, wants_text_presentation, AsciiSpan, DecorationMetricSource, DecorationRun,
+        GridPrepaint, PendingDecorationRun, TerminalElement, TerminalGeometry, TerminalInput,
         TerminalInteraction, TerminalStyle,
     };
     use runner_terminal::mappings::encode_scroll;
@@ -3001,6 +3064,7 @@ mod tests {
                 font_size: self.font_size,
                 app_zoom: 1.,
                 line_height_factor: self.line_height_factor,
+                cjk_font: None,
                 copy_on_select: self.copy_on_select,
             };
             div()
@@ -3649,6 +3713,47 @@ mod tests {
         ));
         assert!(!wants_text_presentation('\u{1f680}', true, None));
         assert!(!wants_text_presentation('a', false, None));
+    }
+
+    #[test]
+    fn chinese_cells_use_the_cjk_chain_and_other_scripts_keep_the_original_chain() {
+        for c in ['中', '𠀀', '\u{323b0}', '，', '\u{3000}', '！', '〇'] {
+            assert!(is_chinese_glyph(c), "{c:?}");
+        }
+        for c in ['Ａ', '〱', 'あ', 'ｱ', '가', '🚀', 'A', '〰'] {
+            assert!(!is_chinese_glyph(c), "{c:?}");
+        }
+        assert!(cell_is_chinese('中', None));
+        assert!(cell_is_chinese('中', Some(&['\u{e0100}'])));
+        assert!(!cell_is_chinese('〰', Some(&['\u{fe0f}'])));
+        assert!(!cell_is_chinese('〰', None));
+
+        let base = text_presentation_font(&gpui::font("Base Mono"));
+        let symbol = text_presentation_font(&base);
+        let cjk = text_presentation_font(&gpui::font("Songti SC"));
+        let cjk_cell = |c: char, wide, zerowidth| {
+            cell_font_for(c, wide, zerowidth, &base, &symbol, Some(&cjk))
+        };
+
+        assert_eq!(cjk_cell('中', true, None), &cjk);
+        assert_eq!(cjk_cell('中', true, Some(&['\u{e0100}'])), &cjk);
+        assert_eq!(cjk_cell('𠀀', true, None), &cjk);
+        assert_eq!(cjk_cell('\u{323b0}', true, None), &cjk);
+
+        // Kana, Hangul, emoji, fullwidth Latin, and Latin keep the font chain
+        // they had before the Chinese fallback existed, even when the selected
+        // font covers them.
+        assert_eq!(cjk_cell('あ', true, None), &base);
+        assert_eq!(cjk_cell('ｱ', false, None), &symbol);
+        assert_eq!(cjk_cell('가', true, Some(&['\u{302e}'])), &base);
+        assert_eq!(cjk_cell('🚀', true, None), &base);
+        assert_eq!(cjk_cell('Ａ', true, None), &base);
+        assert_eq!(cjk_cell('〰', true, Some(&['\u{fe0f}'])), &base);
+        assert_eq!(cjk_cell('a', false, None), &base);
+
+        // Without a selected fallback a Chinese cell still uses the original
+        // chain instead of silently dropping its text-presentation font.
+        assert_eq!(cell_font_for('中', true, None, &base, &symbol, None), &base);
     }
 
     #[test]
@@ -4388,6 +4493,7 @@ mod tests {
                     font_size: 14.,
                     app_zoom: 1.,
                     line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
+                    cjk_font: None,
                     copy_on_select: false,
                 };
                 div().w(px(300.)).h(px(200.)).child(
@@ -4754,6 +4860,7 @@ mod tests {
                     font_size: 14.,
                     app_zoom: 1.,
                     line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
+                    cjk_font: None,
                     copy_on_select: false,
                 };
                 div().w(px(300.)).h(px(200.)).child(TerminalElement::new(
@@ -5203,6 +5310,7 @@ mod tests {
                     font_size: 14.,
                     app_zoom: 1.,
                     line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
+                    cjk_font: None,
                     copy_on_select: false,
                 };
                 div().w(px(300.)).h(px(200.)).child(TerminalElement::new(
@@ -5638,6 +5746,7 @@ mod tests {
                     font_size: 14.,
                     app_zoom: 1.,
                     line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
+                    cjk_font: None,
                     copy_on_select: false,
                 };
                 div().w(px(300.)).h(px(200.)).child(TerminalElement::new(
@@ -6298,6 +6407,7 @@ mod tests {
                     font_size: 14.,
                     app_zoom: 1.,
                     line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
+                    cjk_font: None,
                     copy_on_select: false,
                 };
                 div()
@@ -6832,6 +6942,7 @@ mod tests {
                     font_size: 14.,
                     app_zoom: 1.,
                     line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
+                    cjk_font: None,
                     copy_on_select: false,
                 };
                 div()
@@ -7507,6 +7618,7 @@ mod tests {
                 font_size: self.font_size,
                 app_zoom: 1.,
                 line_height_factor: self.line_height_factor,
+                cjk_font: None,
                 copy_on_select: false,
             };
             let mut el = TerminalElement::new(
@@ -8465,6 +8577,7 @@ mod tests {
                 font_size: 13. * 1.25,
                 app_zoom: 1.25,
                 line_height_factor: 1.4,
+                cjk_font: None,
                 copy_on_select: false,
             };
             let pane_grid = measure_pane_grid(gpui::size(px(513.), px(277.)), &style, window)
@@ -8866,6 +8979,7 @@ mod tests {
                     font_size: 14.,
                     app_zoom: 1.,
                     line_height_factor: 1.4,
+                    cjk_font: None,
                     copy_on_select: false,
                 };
                 div().size_full().child(
@@ -9416,6 +9530,7 @@ mod tests {
                     font_size: 13.,
                     app_zoom: 1.,
                     line_height_factor: 1.2,
+                    cjk_font: None,
                     copy_on_select: false,
                 };
                 let el = TerminalElement::new(
@@ -9674,6 +9789,7 @@ mod tests {
                 font_size: 14.,
                 app_zoom: 1.,
                 line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
+                cjk_font: None,
                 copy_on_select: false,
             };
             let started = Instant::now();
