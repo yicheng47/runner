@@ -257,7 +257,8 @@ pub(super) struct QueuedCommand {
 #[derive(Clone)]
 pub(super) struct Handle {
     pub fingerprint: String,
-    pub computer: String,
+    pub relay_host_id: Option<String>,
+    pub relay_host_aliases: Vec<String>,
     pub tx: mpsc::Sender<QueuedCommand>,
     pub cancel: CancellationToken,
     pub ready: Arc<AtomicBool>,
@@ -519,7 +520,7 @@ impl Handle {
                 bytes,
                 queued: Instant::now(),
                 delivered: false,
-                computer: self.computer.clone(),
+                computer: self.fingerprint.clone(),
                 events: self.events.clone(),
                 _permit: permit,
             })
@@ -679,7 +680,8 @@ pub(super) fn spawn(
     }
     let handle = Handle {
         fingerprint: computer.fingerprint.clone(),
-        computer: computer.id.clone(),
+        relay_host_id: computer.relay_host_id.clone(),
+        relay_host_aliases: computer.relay_host_aliases.clone(),
         tx,
         cancel: client.0.cancel.child_token(),
         ready: Arc::new(AtomicBool::new(false)),
@@ -989,7 +991,10 @@ async fn connect(
     }
     let pre_http_gen = client.0.http.generation();
     let opened = {
-        let open_fut = service.open(context, &computer.id);
+        let Some(host_id) = computer.relay_host_id.as_deref() else {
+            return ConnectOutcome::Failed("This computer is offline.".into());
+        };
+        let open_fut = service.open(context, host_id);
         tokio::pin!(open_fut);
         loop {
             let snap = *power_rx.borrow_and_update();
@@ -1500,7 +1505,7 @@ async fn wait_backoff(
                 *attempt = 0;
                 log::info!(
                     "remote route {}: network refresh waking reconnect backoff",
-                    sanitize_computer_id(computer_id)
+                    sanitize_computer_id(handle.relay_host_id.as_deref().unwrap_or_default())
                 );
                 return BackoffOutcome::Retry;
             }
@@ -1694,6 +1699,7 @@ async fn run(
             gate.wait().await;
         }
     }
+    let relay_id = computer.relay_host_id.as_deref().unwrap_or_default();
     let mut feeds = HashSet::new();
     let mut terminals = terminal::Terminals::default();
     let mut status = client.0.status.clone();
@@ -1753,7 +1759,7 @@ async fn run(
             }
             log::info!(
                 "{}",
-                format_sleep_suspended_log(&computer.id, snap.last_sleep_gen, close_outcome)
+                format_sleep_suspended_log(relay_id, snap.last_sleep_gen, close_outcome)
             );
             reconnect_attempts = 0;
             resumed_from_sleep = true;
@@ -2013,11 +2019,7 @@ async fn run(
                 ConnectOutcome::Power(snap, close_outcome) => {
                     log::info!(
                         "{}",
-                        format_sleep_suspended_log(
-                            &computer.id,
-                            snap.last_sleep_gen,
-                            close_outcome
-                        )
+                        format_sleep_suspended_log(relay_id, snap.last_sleep_gen, close_outcome)
                     );
                     reconnect_attempts = 0;
                     resumed_from_sleep = true;
@@ -2054,7 +2056,7 @@ async fn run(
                 ConnectOutcome::Failed(error) => {
                     log::warn!(
                         "{}",
-                        format_connect_failure_log(&computer.id, &error.message, error.fatal)
+                        format_connect_failure_log(relay_id, &error.message, error.fatal)
                     );
                     *handle.failure.lock().unwrap() = Some(error.message.clone());
                     if error.fatal {
@@ -2127,7 +2129,7 @@ async fn run(
                     reconnect_attempts = reconnect_attempts.saturating_add(1);
                     log::info!(
                         "{}",
-                        format_reconnect_log(&computer.id, &error.message, attempt, delay)
+                        format_reconnect_log(relay_id, &error.message, attempt, delay)
                     );
                     let grace_deadline = (!offline && ever_connected)
                         .then(|| disconnected_at.map(|at| at + RECONNECT_GRACE_DURATION))
@@ -2178,7 +2180,7 @@ async fn run(
             let close_outcome = writer.close(CloseCode::Away, deadline).await;
             log::info!(
                 "{}",
-                format_sleep_suspended_log(&computer.id, sleep_gen, Some(close_outcome))
+                format_sleep_suspended_log(relay_id, sleep_gen, Some(close_outcome))
             );
             reconnect_attempts = 0;
             resumed_from_sleep = true;
@@ -2252,7 +2254,7 @@ async fn run(
         if let Err(error) = terminals.reattach(&mut session, &handle, can_resume) {
             log::warn!(
                 "{}",
-                format_drop_log(&computer.id, &RouteError::protocol(error))
+                format_drop_log(relay_id, &RouteError::protocol(error))
             );
             drop(tx);
             handle.clear_writer(None);
@@ -2260,11 +2262,11 @@ async fn run(
             break;
         }
         if reconnect_attempts > 0 {
-            log::info!("{}", format_recovered_log(&computer.id, reconnect_attempts));
+            log::info!("{}", format_recovered_log(relay_id, reconnect_attempts));
             reconnect_attempts = 0;
             resumed_from_sleep = false;
         } else if resumed_from_sleep {
-            log::info!("{}", format_wake_recovered_log(&computer.id));
+            log::info!("{}", format_wake_recovered_log(relay_id));
             resumed_from_sleep = false;
         }
         if !followers.is_empty() {
@@ -2398,7 +2400,7 @@ async fn run(
                         handle.refreshes_handled_tx.send_modify(|n| *n = n.saturating_add(1));
                         log::info!(
                             "remote route {}: probing after network refresh",
-                            sanitize_computer_id(&computer.id)
+                            sanitize_computer_id(relay_id)
                         );
                     }
                     Some((target, sent)) = session.writer.sent.recv() => session.echo.input(&target, sent),
@@ -2683,11 +2685,7 @@ async fn run(
                 handle.clear_writer(Some(snap.last_sleep_gen));
                 log::info!(
                     "{}",
-                    format_sleep_suspended_log(
-                        &computer.id,
-                        snap.last_sleep_gen,
-                        Some(close_outcome)
-                    )
+                    format_sleep_suspended_log(relay_id, snap.last_sleep_gen, Some(close_outcome))
                 );
                 reconnect_attempts = 0;
                 resumed_from_sleep = true;
@@ -2797,7 +2795,7 @@ async fn run(
                 reconnect_attempts = reconnect_attempts.saturating_add(1);
                 log::info!(
                     "{}",
-                    format_reconnect_log(&computer.id, message, attempt, delay)
+                    format_reconnect_log(relay_id, message, attempt, delay)
                 );
                 if matches!(
                     wait_backoff(
@@ -2828,7 +2826,7 @@ async fn run(
             SessionOutcome::Lost(error) => {
                 terminals.disconnected(&error.message);
                 if !handle.cancel.is_cancelled() {
-                    log::warn!("{}", format_drop_log(&computer.id, &error));
+                    log::warn!("{}", format_drop_log(relay_id, &error));
                 }
                 if error.transport {
                     if let Some(generation) = http_generation {
@@ -2885,7 +2883,7 @@ async fn run(
                 reconnect_attempts = reconnect_attempts.saturating_add(1);
                 log::info!(
                     "{}",
-                    format_reconnect_log(&computer.id, &error.message, attempt, delay)
+                    format_reconnect_log(relay_id, &error.message, attempt, delay)
                 );
                 let grace_deadline = disconnected_at.map(|at| at + RECONNECT_GRACE_DURATION);
                 if matches!(
@@ -2952,7 +2950,8 @@ mod tests {
         let (_, wake_released_rx) = watch::channel(0u64);
         let handle = Handle {
             fingerprint: "host".into(),
-            computer: "2".into(),
+            relay_host_id: Some("2".into()),
+            relay_host_aliases: Vec::new(),
             tx,
             cancel: CancellationToken::new(),
             ready: Arc::new(AtomicBool::new(true)),
@@ -4113,7 +4112,8 @@ mod tests {
             let fp = remote::fingerprint(&self.host_key.public);
             Box::pin(async move {
                 Ok(vec![Computer {
-                    id: "2".into(),
+                    id: fp.clone(),
+                    relay_host_id: Some("2".into()),
                     name: "host".into(),
                     fingerprint: fp,
                     online: true,

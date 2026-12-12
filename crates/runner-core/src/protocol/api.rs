@@ -23,6 +23,7 @@ macro_rules! daemon_api {
         remote_unlock_pin() -> $crate::remote::RemoteTrust [false] => |core: &crate::AppCore| { crate::daemon::block_on(core.remote.unlock_pin()).map_err(crate::error::Error::msg) };
         remote_revoke_device(fingerprint: String => String = { fingerprint }) -> $crate::remote::RemoteTrust [false] => |core: &crate::AppCore, fingerprint: String| { crate::daemon::block_on(core.remote.revoke_device(fingerprint)).map_err(crate::error::Error::msg) };
         remote_reset_identity() -> $crate::remote::RemoteTrust [false] => |core: &crate::AppCore| { crate::daemon::block_on(core.remote.reset_identity()).map_err(crate::error::Error::msg) };
+        // `computer` identifies a host by fingerprint. Older clients may still send a numeric relay host ID.
         remote_computers() -> Vec<$crate::remote::Computer> [false] => |core: &crate::AppCore| { crate::daemon::block_on(core.remote.computers()).map_err(crate::error::Error::msg) };
         remote_pair(computer: String => String = { computer }, pin: $crate::remote::Secret => $crate::remote::Secret = { pin }) -> () [false] => |core: &crate::AppCore, computer: String, pin: runner_core::remote::Secret| { crate::daemon::block_on(core.remote.pair(computer, pin)).map_err(crate::error::Error::msg) };
         remote_forget(computer: String => String = { computer }) -> () [false] => |core: &crate::AppCore, computer: String| { crate::daemon::block_on(core.remote.forget(computer)).map_err(crate::error::Error::msg) };

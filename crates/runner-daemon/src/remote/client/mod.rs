@@ -1,3 +1,4 @@
+mod directory;
 mod route;
 mod terminal;
 
@@ -44,7 +45,7 @@ trait Service: Send + Sync {
     fn open<'a>(
         &'a self,
         context: &'a Context,
-        computer: &'a str,
+        host_id: &'a str,
     ) -> BoxFuture<'a, std::result::Result<(transport::Socket, Option<u64>), transport::Failure>>;
 }
 struct HttpService(transport::HttpClient);
@@ -67,12 +68,12 @@ impl Service for HttpService {
     fn open<'a>(
         &'a self,
         context: &'a Context,
-        computer: &'a str,
+        host_id: &'a str,
     ) -> BoxFuture<'a, std::result::Result<(transport::Socket, Option<u64>), transport::Failure>>
     {
         Box::pin(async move {
             let (socket, generation) =
-                transport::connect_client(&self.0, &context.origin, computer, &context.credential)
+                transport::connect_client(&self.0, &context.origin, host_id, &context.credential)
                     .await?;
             Ok((socket, Some(generation)))
         })
@@ -90,6 +91,7 @@ struct Cached {
     identity: (String, Option<String>, bool),
     context: Option<Context>,
     keys: Option<ClientKeys>,
+    local: directory::LocalDirectory,
 }
 impl Cached {
     fn synchronize(&mut self, status: &RemoteStatus) -> bool {
@@ -642,22 +644,58 @@ impl Client {
     }
     async fn keys(&self) -> Result<ClientKeys> {
         let mut cached = self.cached().await;
+        self.load_keys(&mut cached).await
+    }
+    async fn load_keys(&self, cached: &mut Cached) -> Result<ClientKeys> {
         if let Some(keys) = &cached.keys {
             return Ok(keys.clone());
         }
         let store = self.0.store.clone();
         let writes = self.0.writes.clone();
-        let keys = tokio::task::spawn_blocking(move || {
+        let root = self.0.root.clone();
+        let (keys, local) = tokio::task::spawn_blocking(move || {
             let _guard = writes.lock().map_err(|_| "Client keys lock failed")?;
-            ClientKeys::load(store.as_ref())
+            Ok::<_, &'static str>((
+                ClientKeys::load(store.as_ref())?,
+                directory::LocalDirectory::load(&root)?,
+            ))
         })
         .await
         .map_err(|_| "Client keys worker failed")?
         .map_err(String::from)?;
+        cached.local = local;
         cached.keys = Some(keys.clone());
         Ok(keys)
     }
-    async fn update_key(&self, fingerprint: String, key: Option<ClientKey>) -> Result<()> {
+    async fn sync_directory(&self, cached: &mut Cached, hosts: &[Computer]) {
+        if let Some(keys) = &cached.keys {
+            if cached.local.update(&cached.identity.0, hosts, keys) {
+                self.save_directory(cached).await;
+            }
+        }
+    }
+    async fn save_directory(&self, cached: &mut Cached) {
+        let root = self.0.root.clone();
+        let writes = self.0.writes.clone();
+        let directory = cached.local.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let _guard = writes.lock().map_err(|_| "Client keys lock failed")?;
+            directory.save(&root)
+        })
+        .await
+        .unwrap_or(Err("Remote directory worker failed"));
+        if let Err(error) = result {
+            log::warn!("remote: {error}");
+            // Reload both on the next list so a failed metadata write can be retried.
+            cached.keys = None;
+        }
+    }
+    async fn update_key(
+        &self,
+        fingerprint: String,
+        key: Option<ClientKey>,
+        hosts: &[Computer],
+    ) -> Result<()> {
         #[cfg(test)]
         {
             let gate = self
@@ -674,21 +712,30 @@ impl Client {
         let mut cached = self.cached().await;
         let store = self.0.store.clone();
         let writes = self.0.writes.clone();
-        let keys = tokio::task::spawn_blocking(move || {
+        let root = cached.keys.is_none().then(|| self.0.root.clone());
+        let (keys, local) = tokio::task::spawn_blocking(move || {
             let _guard = writes.lock().map_err(|_| "Client keys lock failed")?;
             let mut keys = ClientKeys::load(store.as_ref())?;
+            let local = root
+                .as_deref()
+                .map(directory::LocalDirectory::load)
+                .transpose()?;
             if let Some(key) = key {
                 keys.0.insert(fingerprint, key);
             } else {
                 keys.0.remove(&fingerprint);
             }
             keys.save(store.as_ref())?;
-            Ok::<_, &'static str>(keys)
+            Ok::<_, &'static str>((keys, local))
         })
         .await
         .map_err(|_| "Client keys worker failed")?
         .map_err(String::from)?;
+        if let Some(local) = local {
+            cached.local = local;
+        }
         cached.keys = Some(keys);
+        self.sync_directory(&mut cached, hosts).await;
         Ok(())
     }
     #[cfg(test)]
@@ -731,22 +778,29 @@ impl Client {
                 let service = self.service().await?;
                 self.wait_for_wake_release().await?;
                 let generation = self.0.http.generation();
-                let computers = service.list(&context).await;
+                let computers = service
+                    .list(&context)
+                    .await
+                    .map(directory::select_relay_hosts);
                 if let Ok(list) = &computers {
-                    let offline_routes: Vec<_> = {
-                        let routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
-                        list.iter()
-                            .filter(|c| !c.online)
-                            .filter_map(|c| routes.get(&c.fingerprint))
-                            .filter(|r| {
-                                !r.cancel.is_cancelled()
-                                    && !r.ready.load(std::sync::atomic::Ordering::Acquire)
-                            })
-                            .cloned()
-                            .collect()
-                    };
-                    for route in offline_routes {
-                        route.mark_offline();
+                    let mut routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
+                    for computer in list {
+                        let Some(route) = routes.get_mut(&computer.id) else {
+                            continue;
+                        };
+                        if route.relay_host_id != computer.relay_host_id {
+                            route.cancel.cancel();
+                            continue;
+                        }
+                        route
+                            .relay_host_aliases
+                            .clone_from(&computer.relay_host_aliases);
+                        if !computer.online
+                            && !route.cancel.is_cancelled()
+                            && !route.ready.load(Ordering::Acquire)
+                        {
+                            route.mark_offline();
+                        }
                     }
                 }
                 let after_generation = self.0.http.generation();
@@ -766,33 +820,52 @@ impl Client {
                 computers?
             }
         };
-        let keys = self.keys().await?;
-        for computer in &mut computers {
-            computer.paired = keys.0.contains_key(&computer.fingerprint);
+        let mut cached = self.cached().await;
+        if cached.identity.0 != context.origin
+            || cached.identity.1.as_ref() != Some(&context.host_id)
+            || !cached.identity.2
+        {
+            return Err("The signed-in computer changed; try again.".into());
         }
+        let keys = self.load_keys(&mut cached).await?;
+        self.sync_directory(&mut cached, &computers).await;
+        cached.local.merge(&context.origin, &mut computers, &keys);
         Ok(computers)
     }
     async fn computer(&self, id: &str) -> Result<Computer> {
-        self.computers()
-            .await?
+        let computers = self.computers().await?;
+        let cached = self.cached().await;
+        computers
             .into_iter()
-            .find(|c| c.id == id && !c.is_self)
+            .find(|c| {
+                matches_computer(c, id)
+                    || (c.relay_host_id.is_none() && cached.local.relay_id(&c.id) == Some(id))
+            })
             .ok_or_else(|| "No other computer has that id on this account.".into())
     }
     pub async fn forget(&self, id: String) -> Result<()> {
         let _pairing = self.0.pairing.lock().await;
         drop(self.cached().await);
-        let fingerprint = self
-            .0
-            .routes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .find(|route| route.computer == id && !route.cancel.is_cancelled())
-            .map(|route| route.fingerprint.clone());
-        let fingerprint = match fingerprint {
-            Some(fingerprint) => fingerprint,
-            None => self.computer(&id).await?.fingerprint,
+        let fingerprint = if let Some(route) = self.active_route(&id) {
+            route.fingerprint
+        } else {
+            self.wait_for_wake_release().await?;
+            let context = self.context().await?;
+            if remote::valid_fingerprint(&id) && self.keys().await?.0.contains_key(&id) {
+                id
+            } else {
+                let computer = self.computer(&id).await?;
+                let cached = self.cached().await;
+                // Pair again names the replacement identity, while the saved key belongs to its predecessor.
+                match (&computer.relay_host_id, computer.paired) {
+                    (Some(host_id), false) => cached
+                        .local
+                        .fingerprint_for_relay(&context.origin, host_id)
+                        .unwrap_or(&computer.id)
+                        .to_owned(),
+                    _ => computer.id,
+                }
+            }
         };
         if let Some(route) = self
             .0
@@ -803,7 +876,7 @@ impl Client {
         {
             route.cancel.cancel();
         }
-        self.update_key(fingerprint, None).await
+        self.update_key(fingerprint, None, &[]).await
     }
     pub async fn reset(&self) -> Result<()> {
         let _pairing = self.0.pairing.lock().await;
@@ -828,6 +901,8 @@ impl Client {
         .map_err(|_| "Client keys worker failed")?
         .map_err(String::from)?;
         cached.keys = Some(ClientKeys::default());
+        cached.local = directory::LocalDirectory::default();
+        self.save_directory(&mut cached).await;
         Ok(())
     }
     pub async fn pair(&self, id: String, pin: Secret) -> Result<()> {
@@ -836,6 +911,10 @@ impl Client {
             return Err(SLEEPING_ERROR.into());
         }
         let computer = self.computer(&id).await?;
+        let host_id = computer
+            .relay_host_id
+            .as_deref()
+            .ok_or("This computer is offline.")?;
         let _pairing = self.0.pairing.lock().await;
         if self.keys().await?.0.contains_key(&computer.fingerprint) {
             return Err("This computer is already paired; Forget it before pairing again.".into());
@@ -941,7 +1020,7 @@ impl Client {
             Failed(String),
         }
         let open_res = {
-            let open_fut = service.open(&context, &id);
+            let open_fut = service.open(&context, host_id);
             tokio::pin!(open_fut);
             loop {
                 let snap = *power_rx.borrow_and_update();
@@ -1120,6 +1199,7 @@ impl Client {
                 name: computer.name.clone(),
                 paired_at: chrono::Utc::now(),
             }),
+            std::slice::from_ref(&computer),
         )
         .await?;
 
@@ -1190,18 +1270,26 @@ impl Client {
         advance_parked(&entry.parked_tx, latest);
         Ok(())
     }
+    fn active_route(&self, id: &str) -> Option<route::Handle> {
+        let routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
+        if id.parse::<u64>().is_ok() {
+            routes
+                .values()
+                .find(|r| {
+                    !r.cancel.is_cancelled()
+                        && (r.relay_host_id.as_deref() == Some(id)
+                            || r.relay_host_aliases.iter().any(|alias| alias == id))
+                })
+                .cloned()
+        } else {
+            routes.get(id).filter(|r| !r.cancel.is_cancelled()).cloned()
+        }
+    }
     async fn route(&self, id: &str) -> Result<route::Handle> {
         drop(self.cached().await);
         if signed_in(&self.0.status.borrow()) {
-            if let Some(route) = self
-                .0
-                .routes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .values()
-                .find(|r| r.computer == id && !r.cancel.is_cancelled())
-            {
-                return Ok(route.clone());
+            if let Some(route) = self.active_route(id) {
+                return Ok(route);
             }
         }
         if self.is_sleeping() {
@@ -1213,7 +1301,7 @@ impl Client {
             let mut routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(route) = routes
                 .get(&computer.fingerprint)
-                .filter(|r| !r.cancel.is_cancelled() && r.computer == computer.id)
+                .filter(|r| !r.cancel.is_cancelled() && r.relay_host_id == computer.relay_host_id)
             {
                 return Ok(route.clone());
             }
@@ -1222,6 +1310,9 @@ impl Client {
             }
             if !computer.paired {
                 return Err("Pair with this computer first.".into());
+            }
+            if computer.relay_host_id.is_none() {
+                return Err("This computer is offline.".into());
             }
             if self.is_fenced() {
                 return Err(SLEEPING_ERROR.into());
@@ -1282,28 +1373,14 @@ impl Client {
     }
     pub async fn follow(&self, id: String, owner: u64, follow: bool) -> Result<()> {
         if !follow {
-            let route = {
-                let routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
-                routes
-                    .values()
-                    .find(|r| r.computer == id && !r.cancel.is_cancelled())
-                    .cloned()
-            };
-            let Some(route) = route else {
+            let Some(route) = self.active_route(&id) else {
                 return Ok(());
             };
             return route.send(route::Command::Follow(owner, false)).await;
         }
         drop(self.cached().await);
         if signed_in(&self.0.status.borrow()) {
-            let existing = {
-                let routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
-                routes
-                    .values()
-                    .find(|r| r.computer == id && !r.cancel.is_cancelled())
-                    .cloned()
-            };
-            if let Some(route) = existing {
+            if let Some(route) = self.active_route(&id) {
                 return route.send(route::Command::Follow(owner, true)).await;
             }
         }
@@ -1315,7 +1392,7 @@ impl Client {
                     .as_ref()
                     .filter(|entry| entry.origin == context.origin && entry.host == context.host_id)
                     .and_then(|entry| entry.computers.as_ref().ok())
-                    .and_then(|list| list.iter().find(|c| c.id == id && !c.is_self).cloned())
+                    .and_then(|list| list.iter().find(|c| matches_computer(c, &id)).cloned())
             }
             .ok_or_else(|| SLEEPING_ERROR.to_owned())?;
             let keys = self.keys().await?;
@@ -1325,10 +1402,9 @@ impl Client {
             computer.paired = true;
             let existing = {
                 let mut routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(route) = routes
-                    .get(&computer.fingerprint)
-                    .filter(|r| !r.cancel.is_cancelled() && r.computer == computer.id)
-                {
+                if let Some(route) = routes.get(&computer.fingerprint).filter(|r| {
+                    !r.cancel.is_cancelled() && r.relay_host_id == computer.relay_host_id
+                }) {
                     Some(route.clone())
                 } else {
                     if let Some(old) = routes.remove(&computer.fingerprint) {
@@ -1379,12 +1455,9 @@ impl Client {
     pub async fn input(&self, computer: String, session: String, bytes: Vec<u8>) -> Result<()> {
         // Input uses an existing ready route only. Opening or reconnecting must never queue keystrokes.
         let (route, generation) = {
-            let routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
-            let route = routes
-                .values()
-                .find(|r| r.computer == computer)
-                .ok_or("Remote computer is disconnected; input was discarded.")?
-                .clone();
+            let route = self
+                .active_route(&computer)
+                .ok_or("Remote computer is disconnected; input was discarded.")?;
             let generation = route.generation();
             if !route.ready.load(std::sync::atomic::Ordering::Acquire) {
                 return Err("Remote computer is reconnecting; input was discarded.".into());
@@ -1404,10 +1477,9 @@ impl Client {
         cell_width: u16,
         cell_height: u16,
     ) -> Result<()> {
-        let routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
-        let route = routes
-            .values()
-            .find(|r| r.computer == computer && r.ready.load(std::sync::atomic::Ordering::Acquire))
+        let route = self
+            .active_route(&computer)
+            .filter(|r| r.ready.load(std::sync::atomic::Ordering::Acquire))
             .ok_or("Remote computer is reconnecting; viewport was discarded.")?;
         route.viewport(target, cols, rows, cell_width, cell_height);
         Ok(())
@@ -1477,6 +1549,9 @@ impl Client {
             .map(|_| ())
             .map_err(|error| error.message)
     }
+}
+fn matches_computer(computer: &Computer, id: &str) -> bool {
+    !computer.is_self && (computer.id == id || computer.matches_relay_id(id))
 }
 fn is_rate_limited(result: &Result<Vec<Computer>>) -> bool {
     result

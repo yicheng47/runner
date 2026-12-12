@@ -608,12 +608,15 @@ fn synthesized_computer_preserves_identity_and_only_shows_the_host_name_when_req
     for locale in [Locale::English, Locale::SimplifiedChinese] {
         with_locale(locale, || {
             let status = RemoteStatus {
-                host_id: Some("local-host".into()),
+                host_id: Some("1".into()),
+                fingerprint: Some("300c 9c96 03b9 2a4b 39ed".into()),
                 host_name: Some("Local host".into()),
                 ..Default::default()
             };
             let named = model::this_computer(&status, true);
-            assert_eq!(named.id, "local-host");
+            assert_eq!(named.id, "300c 9c96 03b9 2a4b 39ed");
+            assert_eq!(named.id, named.fingerprint);
+            assert_eq!(named.relay_host_id, status.host_id);
             assert_eq!(named.name, "Local host");
             assert!(named.is_self);
             let generic = model::this_computer(&status, false);
@@ -718,7 +721,7 @@ pub(crate) fn fixture(
         on_mark_viewed: Mutex::new(None),
         model_session_removal: AtomicBool::new(false),
     });
-    let clients = cx.new(|cx| model::ClientState::new(fake.client(), cx));
+    let clients = cx.new(|cx| model::ClientState::new(fake.client(), store.downgrade(), cx));
     store.update(cx, |store, _| {
         store.client = fake.client();
         store.remote_clients = clients.clone();
@@ -3912,6 +3915,105 @@ fn settings_computers_refresh_retries_failures_and_disables_while_loading() {
 }
 
 #[test]
+fn legacy_remote_settings_wait_for_a_successful_directory_and_persist_fingerprints() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    let path = temp.path().join("settings.json");
+    std::fs::write(
+        &path,
+        r#"{
+        "remoteSidebars": {
+            "2": {"current":{"view":"active"},"lastView":"active","collapsedActiveGroups":["p"]},
+            "99": {"projectsOpen":false}
+        },
+        "paletteRecentRemotePlaces": {
+            "42":["chat:s","mission:m"],
+            "99":["chat:missing"],
+            "1111 2222 3333 4444 5555":["chat:other"]
+        }
+    }"#,
+    )
+    .unwrap();
+    let pending = crate::app_settings::AppSettings::load(&path).unwrap();
+    store.update(&mut cx, |store, _| store.settings = pending.clone());
+    for state in [RemoteState::Off, RemoteState::Paused] {
+        fake.status.lock().unwrap().state = state;
+        fake.fail_directory.store(true, Ordering::SeqCst);
+        clients.update(&mut cx, |clients, cx| clients.refresh(cx));
+        cx.run_until_parked();
+        store.read_with(&cx, |store, _| {
+            assert_eq!(store.settings.remote_sidebars, pending.remote_sidebars);
+            assert_eq!(
+                store.settings.palette_recent_remote_places,
+                pending.palette_recent_remote_places
+            );
+            store.save_settings();
+        });
+        let reloaded = crate::app_settings::AppSettings::load(&path).unwrap();
+        assert_eq!(reloaded.remote_sidebars, pending.remote_sidebars);
+        assert_eq!(
+            reloaded.palette_recent_remote_places,
+            pending.palette_recent_remote_places
+        );
+    }
+    let fingerprint = "300c 9c96 03b9 2a4b 39ed";
+    let host = Computer {
+        id: fingerprint.into(),
+        fingerprint: fingerprint.into(),
+        relay_host_id: Some("42".into()),
+        relay_host_aliases: vec!["2".into()],
+        ..computers()[1].clone()
+    };
+    *fake.computers.lock().unwrap() = vec![host.clone()];
+    fake.fail_directory.store(false, Ordering::SeqCst);
+    clients.update(&mut cx, |clients, cx| clients.refresh(cx));
+    cx.run_until_parked();
+    let migrated = crate::app_settings::AppSettings::load(&path).unwrap();
+    assert_eq!(migrated.remote_sidebars.len(), 1);
+    assert_eq!(
+        migrated.remote_sidebars[fingerprint],
+        pending.remote_sidebars["2"]
+    );
+    assert_eq!(migrated.palette_recent_remote_places.len(), 2);
+    assert_eq!(
+        migrated.palette_recent_places_for(Some(fingerprint)),
+        ["chat:s", "mission:m"]
+    );
+    assert_eq!(
+        migrated.palette_recent_places_for(Some("1111 2222 3333 4444 5555")),
+        ["chat:other"]
+    );
+    enable_front_page(&fake);
+    let window = add_window(&mut cx, &store, temp.path(), "migrated-remote-sidebar");
+    window
+        .update(&mut cx, |root, window, cx| {
+            root.choose_computer(host, false, window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .read_with(&cx, |root, cx| {
+            let sidebar = root.remote_client.workspace().unwrap().sidebar.read(cx);
+            assert_eq!(
+                crate::app_settings::RemoteSidebarSettings::from_settings(
+                    sidebar.remote_settings.as_ref().unwrap()
+                ),
+                migrated.remote_sidebars[fingerprint]
+            );
+            assert_eq!(
+                root.current_subjects(),
+                vec![runner_core::protocol::window::Subject::RemoteChat {
+                    computer: fingerprint.into(),
+                    session: "s".into(),
+                }]
+            );
+        })
+        .unwrap();
+}
+
+#[test]
 fn account_sign_in_resumes_directory_refresh_and_signed_in_failures_remain_errors() {
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     let temp = tempfile::tempdir().unwrap();
@@ -4396,15 +4498,25 @@ fn pair_again_uses_current_directory_identity_and_replaces_pin_entry_when_it_cha
     let temp = tempfile::tempdir().unwrap();
     let mut cx = TestAppContext::single();
     let (store, fake, clients) = fixture(&mut cx, temp.path());
+    let original = Computer {
+        id: "identity-A".into(),
+        fingerprint: "identity-A".into(),
+        relay_host_id: Some("2".into()),
+        ..computers()[1].clone()
+    };
+    fake.computers.lock().unwrap()[1] = original.clone();
+    clients.update(&mut cx, |clients, cx| clients.refresh(cx));
+    cx.run_until_parked();
     let window = add_window(&mut cx, &store, temp.path(), "identity-change");
     window
         .update(&mut cx, |root, window, cx| {
-            root.choose_computer(computers()[1].clone(), false, window, cx)
+            root.choose_computer(original.clone(), false, window, cx)
         })
         .unwrap();
     cx.run_until_parked();
     {
         let mut rows = fake.computers.lock().unwrap();
+        rows[1].id = "identity-B".into();
         rows[1].fingerprint = "identity-B".into();
         rows[1].paired = false;
     }
@@ -4414,23 +4526,32 @@ fn pair_again_uses_current_directory_identity_and_replaces_pin_entry_when_it_cha
         .update(&mut cx, |root, window, cx| {
             assert_eq!(
                 root.remote_client.workspace().unwrap().computer.fingerprint,
-                "identity-B"
+                "identity-A"
             );
+            let (_, entries) = root.remote_client.switch_computer_entries(cx);
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[1].computer.id, "identity-B");
+            assert!(entries[1].unpaired);
             root.remote_client.open_computer_pair(
-                computers()[1].clone(),
+                original,
                 pairing::Purpose::Open { new_window: false },
                 window,
                 cx,
             );
             let dialog = root.remote_client.ui.pair.as_ref().unwrap();
             assert_eq!(dialog.computer.fingerprint, "identity-B");
+            assert!(dialog.again);
             let field = dialog.field.clone();
             field.update(cx, |field, cx| {
                 field.replace_text_in_range(None, "001234", window, cx)
             });
         })
         .unwrap();
-    fake.computers.lock().unwrap()[1].fingerprint = "identity-C".into();
+    {
+        let mut rows = fake.computers.lock().unwrap();
+        rows[1].id = "identity-C".into();
+        rows[1].fingerprint = "identity-C".into();
+    }
     clients.update(&mut cx, |clients, cx| clients.refresh(cx));
     cx.run_until_parked();
     window
@@ -4446,7 +4567,11 @@ fn pair_again_uses_current_directory_identity_and_replaces_pin_entry_when_it_cha
             root.remote_client.submit_computer_pin(window, cx);
         })
         .unwrap();
-    fake.computers.lock().unwrap()[1].fingerprint = "identity-D".into();
+    {
+        let mut rows = fake.computers.lock().unwrap();
+        rows[1].id = "identity-D".into();
+        rows[1].fingerprint = "identity-D".into();
+    }
     cx.run_until_parked();
     assert_eq!(fake.pairs.load(Ordering::SeqCst), 0);
     window

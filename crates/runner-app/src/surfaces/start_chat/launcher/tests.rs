@@ -841,9 +841,10 @@ fn requests_have_no_form_overrides_and_directory_change_wins_over_role_directory
 fn recency_identity_ignores_connection_generation_but_separates_computers() {
     let remote = |computer: &str, generation| FrontPageTarget::Remote {
         computer: computer.into(),
-        fingerprint: "fingerprint".into(),
+        fingerprint: computer.into(),
         generation,
     };
+    assert_eq!(computer_key(&remote("a", 1)), "remote:a");
     assert_eq!(computer_key(&remote("a", 1)), computer_key(&remote("a", 2)));
     assert_ne!(computer_key(&remote("a", 1)), computer_key(&remote("b", 1)));
     assert_ne!(
