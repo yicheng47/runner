@@ -96,13 +96,7 @@ impl RemoteClient {
         cx: &mut Context<NativeRoot>,
     ) {
         let clients = state(&self.app_store, cx);
-        let Some(computer) = clients
-            .read(cx)
-            .computers
-            .iter()
-            .find(|row| row.id == computer.id)
-            .cloned()
-        else {
+        let Some(computer) = clients.read(cx).pairing_target(&computer).cloned() else {
             self.refresh_computers(cx);
             return;
         };
@@ -142,13 +136,7 @@ impl RemoteClient {
             return false;
         };
         let clients = state(&self.app_store, cx);
-        let Some(computer) = clients
-            .read(cx)
-            .computers
-            .iter()
-            .find(|row| row.id == dialog.computer.id)
-            .cloned()
-        else {
+        let Some(computer) = clients.read(cx).pairing_target(&dialog.computer).cloned() else {
             self.ui.pair = None;
             self.ui.pair_generation += 1;
             return true;

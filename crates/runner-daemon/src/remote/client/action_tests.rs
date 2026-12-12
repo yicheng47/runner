@@ -514,7 +514,7 @@ async fn missions_feed_pages_follows_answers_and_posts_cross_the_real_host_adapt
         .events
         .emit("event/appended", &json!({"mission_id":mission}));
     let append = remote_event(&mut events, "remote/feed").await;
-    assert_eq!(append["computer"], "2");
+    assert_eq!(append["computer"], host.fixture.fingerprint());
     assert_eq!(append["feed"]["entries"][0]["id"], question.id);
     host.ok(json!({"type":"post","mission":mission,"to":["coder"],"text":"private-body-canary"}))
         .await;
