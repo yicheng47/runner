@@ -683,6 +683,25 @@ impl RemoteClient {
                     )
                     .child(div().flex_1())
                     .child(
+                        Button::new("add-computer", crate::i18n::text("client.add_computer"))
+                            .debug_selector("REMOTE_ADD_COMPUTER")
+                            .variant(ButtonVariant::Secondary)
+                            .size(ButtonSize::Sm)
+                            .icon("plus.svg")
+                            .on_press({
+                                let root = cx.weak_entity();
+                                move |window, cx| {
+                                    let _ = root.update(cx, |root, cx| {
+                                        root.remote_client.open_add_computer(
+                                            pairing::Purpose::PairOnly,
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                }
+                            }),
+                    )
+                    .child(
                         Button::new("refresh-computers", crate::i18n::text("ui.refresh"))
                             .debug_selector("REMOTE_COMPUTERS_REFRESH")
                             .variant(ButtonVariant::Ghost)

@@ -1049,7 +1049,7 @@ impl NativeRoot {
         }
 
         if self.settings_page.pane != pane {
-            self.dismiss_remote_dialog();
+            self.dismiss_remote_dialog(cx);
         }
         if pane != SettingsPane::Shortcuts && self.settings_page.shortcut_recording.is_some() {
             self.finish_shortcut_recording(window, cx);

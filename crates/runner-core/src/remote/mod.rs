@@ -7,51 +7,17 @@ mod client;
 pub use client::*;
 pub mod identity;
 pub use identity::HostInfo;
+pub mod pairing_uri;
+pub use pairing_uri::{
+    qr_matrix, PairingLink, PairingUriError, QrMatrix, DEFAULT_DIRECT_PORT,
+    PAIRING_SECRET_MAX_BYTES, PAIRING_SECRET_MIN_BYTES, PAIRING_URI_VERSION,
+};
 
 pub const DEFAULT_ORIGIN: &str = "https://runner.yeelinks.com.cn";
 pub const SUBPROTOCOL: &str = "runner-relay.v1";
 pub const RPC_PATH: &str = "/api/runner_server.v1.HostEnrollmentService/";
 pub const MAX_CONTROL_SIZE: usize = 64 * 1024;
 pub const MAX_RELAY_SIZE: usize = crate::companion::channel::MAX_FRAME + 4;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PinError {
-    Format,
-}
-
-impl PinError {
-    pub fn message(self) -> &'static str {
-        match self {
-            Self::Format => "The PIN must be exactly six digits.",
-        }
-    }
-}
-
-pub fn validate_pin_format(pin: &str) -> Result<(), PinError> {
-    if pin.len() != 6 || !pin.bytes().all(|digit| digit.is_ascii_digit()) {
-        return Err(PinError::Format);
-    }
-    Ok(())
-}
-
-pub fn is_weak_pin(pin: &str) -> bool {
-    if validate_pin_format(pin).is_err() {
-        return false;
-    }
-    let digits = pin.as_bytes();
-    digits.iter().all(|digit| *digit == digits[0])
-        || digits
-            .windows(2)
-            .all(|pair| pair[1] == b'0' + (pair[0] - b'0' + 1) % 10)
-        || digits
-            .windows(2)
-            .all(|pair| pair[1] == b'0' + (pair[0] - b'0' + 9) % 10)
-        || [
-            "121212", "123123", "112233", "123321", "111222", "000111", "159753", "147258",
-            "789456", "696969", "101010", "112358",
-        ]
-        .contains(&pin)
-}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -255,7 +221,70 @@ pub fn redact(value: &str) -> String {
         remaining = &token[end..];
     }
     out.push_str(remaining);
+    redact_pairing_secrets(&out)
+}
+
+fn redact_pairing_secrets(value: &str) -> String {
+    let mut out = String::new();
+    let mut remaining = value;
+    while let Some(uri_start) = find_pairing_uri_start(remaining) {
+        out.push_str(&remaining[..uri_start]);
+        let rest = &remaining[uri_start..];
+        let uri_end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>'))
+            .unwrap_or(rest.len());
+        let uri = &rest[..uri_end];
+        let (prefix, query_and_frag) = uri.split_at("runner://pair?".len());
+        out.push_str(prefix);
+        let (query, frag) = match query_and_frag.find('#') {
+            Some(pos) => (&query_and_frag[..pos], &query_and_frag[pos..]),
+            None => (query_and_frag, ""),
+        };
+        for (idx, segment) in query.split('&').enumerate() {
+            if idx > 0 {
+                out.push('&');
+            }
+            if let Some((raw_key, _)) = segment.split_once('=') {
+                if param_key_is_k(raw_key) {
+                    out.push_str(raw_key);
+                    out.push_str("=[redacted]");
+                    continue;
+                }
+            }
+            out.push_str(segment);
+        }
+        out.push_str(frag);
+        remaining = &rest[uri_end..];
+    }
+    out.push_str(remaining);
     out
+}
+
+fn find_pairing_uri_start(s: &str) -> Option<usize> {
+    let needle = b"runner://pair?";
+    s.as_bytes()
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn param_key_is_k(raw_key: &str) -> bool {
+    let bytes = raw_key.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                decoded.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    decoded == b"k"
 }
 
 #[cfg(test)]
@@ -324,25 +353,21 @@ mod tests {
             redact("Bearer rhc_abc-123 and rhc_xyz!"),
             "Bearer [redacted] and [redacted]!"
         );
-    }
-    #[test]
-    fn weak_pin_patterns_are_detected_without_rejecting_six_digit_pins() {
-        for pin in [
-            "000000", "111111", "222222", "333333", "444444", "555555", "666666", "777777",
-            "888888", "999999", "012345", "123456", "456789", "890123", "654321", "987654",
-            "210987", "121212", "123123", "112233", "123321", "111222", "000111", "159753",
-            "147258", "789456", "696969", "101010", "112358",
+        assert_eq!(
+            redact(
+                "failed: runner://pair?v=1&fp=300c9c9603b92a4b39ed&k=super-secret_123&r=42 done"
+            ),
+            "failed: runner://pair?v=1&fp=300c9c9603b92a4b39ed&k=[redacted]&r=42 done"
+        );
+        for encoded in [
+            "runner://pair?v=1&fp=300c9c9603b92a4b39ed&%6b=secret-canary-lower&r=42",
+            "runner://pair?v=1&fp=300c9c9603b92a4b39ed&%6B=secret-canary-upper&r=42",
+            "RUNNER://PAIR?v=1&fp=300c9c9603b92a4b39ed&%6b=secret-canary-caps&r=42",
         ] {
-            assert!(is_weak_pin(pin));
-            assert!(validate_pin_format(pin).is_ok());
-        }
-        for pin in ["001234", "019438", "903617"] {
-            assert!(!is_weak_pin(pin));
-            assert!(validate_pin_format(pin).is_ok());
-        }
-        for pin in ["", "12345", "1234567", "１２３４５６", "12345a", " 123456"] {
-            assert!(!is_weak_pin(pin));
-            assert_eq!(validate_pin_format(pin), Err(PinError::Format));
+            let scrubbed = redact(encoded);
+            assert!(!scrubbed.contains("secret-canary"), "{scrubbed}");
+            assert!(scrubbed.contains("=[redacted]"), "{scrubbed}");
+            assert!(scrubbed.contains("r=42"), "{scrubbed}");
         }
     }
 
@@ -363,7 +388,8 @@ mod origin;
 mod status;
 pub use origin::{canonical_origin, same_origin, valid_relay_url};
 pub use status::{
-    DeviceKind, PairedDevice, RemoteAccount, RemoteLogout, RemoteState, RemoteStatus, RemoteTrust,
+    DeviceKind, PairedDevice, PairingWindowOpen, PairingWindowStatus, RemoteAccount, RemoteLogout,
+    RemoteState, RemoteStatus, RemoteTrust,
 };
 
 pub fn valid_credential(value: &str) -> bool {

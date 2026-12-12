@@ -870,23 +870,32 @@ async fn welcome(
 pub(super) async fn pair(
     socket: &mut transport::Socket,
     key: &remote::HostKey,
-    pin: &Secret,
+    secret: &Secret,
+    expected_fingerprint: Option<&str>,
     name: &str,
 ) -> std::result::Result<(Records, Vec<u8>, c::Welcome), RouteError> {
     tokio::time::timeout(Duration::from_secs(20), async {
-        let (pair, first) = BrowserPair::start(keys(key), &pin.0, rand::random(), rand::random())
-            .map_err(bad_handshake)?;
+        let (pair, first) =
+            BrowserPair::start(keys(key), &secret.0, rand::random(), rand::random())
+                .map_err(bad_handshake)?;
         send(socket, first).await?;
         let (transport, finish, public) = pair
             .finish(&read(socket).await?, name)
             .map_err(bad_handshake)?;
+        if let Some(expected) = expected_fingerprint {
+            if remote::fingerprint(&public) != expected {
+                return Err(RouteError::protocol(
+                    "The computer's identity does not match the pairing link.",
+                ));
+            }
+        }
         send(socket, finish).await?;
         let mut records = Records::new(transport);
         let welcome = welcome(socket, &mut records).await?;
         Ok((records, public, welcome))
     })
     .await
-    .map_err(|_| RouteError::transport("Pairing timed out; enter the PIN again to retry."))?
+    .map_err(|_| RouteError::transport("Pairing timed out. Try again."))?
 }
 struct ConnectFailure {
     message: String,

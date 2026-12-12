@@ -930,6 +930,19 @@ impl Sample for TemplateImportResult {
     }
 }
 
+impl Sample for crate::remote::PairingWindowOpen {
+    fn sample() -> Self {
+        Self {
+            link: crate::remote::Secret(
+                "runner://pair?v=1&fp=300c9c9603b92a4b39ed&k=QkJCQkJCQkJCQkJCQkJCQg&r=42".into(),
+            ),
+            fingerprint: "300c 9c96 03b9 2a4b 39ed".into(),
+            expires_at: chrono::DateTime::from_timestamp(1_800_000_300, 0).unwrap(),
+            routes: vec![crate::remote::RouteKind::Relay],
+        }
+    }
+}
+
 macro_rules! round_trip_api {
     ($( $name:ident($( $arg:ident: $client_ty:ty => $wire_ty:ty = $convert:block ),*) -> $out:ty [$fast:literal] => $handler:expr_2021; )*) => {
         #[test]
@@ -1001,21 +1014,35 @@ impl Sample for TerminalPalette {
 }
 
 #[test]
-fn remote_pin_request_redacts_debug_and_trust_contains_no_pin() {
-    let pin = "001234567890";
-    let request = Request::remote_set_pin {
-        pin: crate::remote::Secret(pin.into()),
+fn remote_pairing_requests_redact_debug_and_status_contains_no_secret() {
+    let secret = "QkJCQkJCQkJCQkJCQkJCQg";
+    let uri = format!("runner://pair?v=1&fp=300c9c9603b92a4b39ed&k={secret}&r=42");
+    let request = Request::remote_pair_link {
+        link: crate::remote::Secret(uri.clone()),
     };
-    assert!(!format!("{request:?}").contains(pin));
+    assert!(!format!("{request:?}").contains(secret));
     assert!(format!("{request:?}").contains("[redacted]"));
-    let trust = crate::remote::RemoteTrust {
-        pin_set: true,
+    let opened = crate::remote::PairingWindowOpen {
+        link: crate::remote::Secret(uri),
+        fingerprint: "300c 9c96 03b9 2a4b 39ed".into(),
+        expires_at: chrono::Utc::now() + chrono::Duration::seconds(300),
+        routes: vec![crate::remote::RouteKind::Relay],
+    };
+    let open_response = Response::remote_pair_open(Ok(opened.clone()));
+    assert!(!format!("{open_response:?}").contains(secret));
+    assert!(format!("{open_response:?}").contains("[redacted]"));
+    let status = crate::remote::RemoteStatus {
+        pairing_window: crate::remote::PairingWindowStatus::Open {
+            expires_at: opened.expires_at,
+            routes: opened.routes,
+        },
         ..Default::default()
     };
-    let response = Response::remote_set_pin(Ok(trust));
-    assert!(!serde_json::to_string(&response).unwrap().contains(pin));
+    assert!(!serde_json::to_string(&status).unwrap().contains(secret));
     assert!(Request::remote_trust {}.is_fast());
     assert!(!request.is_fast());
+    assert!(!Request::remote_pair_open {}.is_fast());
+    assert!(!Request::remote_pair_close {}.is_fast());
 }
 
 #[test]

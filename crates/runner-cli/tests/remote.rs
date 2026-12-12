@@ -4,9 +4,12 @@ use std::process::{Command, Stdio};
 fn enrollment_refused_before_daemon_without_terminals_or_inside_agents() {
     for args in [
         vec!["login"],
-        vec!["pin"],
+        vec!["pair"],
+        vec![
+            "pair",
+            "runner://pair?v=1&fp=300c9c9603b92a4b39ed&k=AAAAAAAAAAAAAAAAAAAAAA&r=2",
+        ],
         vec!["reset-identity"],
-        vec!["pair", "2"],
     ] {
         for agent in [false, true] {
             let mut command = Command::new(env!("CARGO_BIN_EXE_runner-agent-cli"));
@@ -48,9 +51,16 @@ fn remote_has_clap_help_but_is_absent_from_the_agent_guide() {
 
 #[cfg(unix)]
 #[test]
-fn pin_and_reset_refuse_an_agent_even_with_a_terminal() {
+fn pair_and_reset_refuse_an_agent_even_with_a_terminal() {
     use std::os::fd::FromRawFd;
-    for args in [vec!["pin"], vec!["reset-identity"], vec!["pair", "2"]] {
+    for args in [
+        vec!["pair"],
+        vec![
+            "pair",
+            "runner://pair?v=1&fp=300c9c9603b92a4b39ed&k=AAAAAAAAAAAAAAAAAAAAAA&r=2",
+        ],
+        vec!["reset-identity"],
+    ] {
         let (mut master, mut slave) = (-1, -1);
         assert_eq!(
             unsafe {

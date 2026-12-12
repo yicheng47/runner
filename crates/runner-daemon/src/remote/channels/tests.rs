@@ -5,12 +5,12 @@ use super::super::{
 };
 use super::*;
 use channel::{BrowserConnect, BrowserPair};
-use runner_core::remote::Secret;
 use serde_json::Value;
 
 struct Relay {
     routes: Option<Channels>,
     writes: Arc<TrustWrites>,
+    pairing_window: PairingWindow,
     companion: Arc<std::sync::OnceLock<Arc<dyn crate::companion::core::Core>>>,
     linger: Arc<crate::companion::LingerStore>,
     machine: Machine,
@@ -18,11 +18,28 @@ struct Relay {
     events: crate::events::EventChannel,
 }
 impl Relay {
+    fn open_window(&self) -> String {
+        self.pairing_window
+            .open(chrono::Utc::now(), vec![remote::RouteKind::Relay])
+            .secret
+            .0
+            .clone()
+    }
+
     async fn command_persisted(
         &mut self,
         command: Command,
         store: Arc<dyn SecretStore>,
     ) -> Result<(), String> {
+        let opening = matches!(&command, Command::OpenPairingWindow);
+        let closing = matches!(
+            &command,
+            Command::ClosePairingWindow
+                | Command::Pause(true)
+                | Command::Logout
+                | Command::ResetIdentity(_)
+                | Command::Shutdown
+        );
         let writes = std::sync::OnceLock::from(self.writes.clone());
         let clock = Clock::default();
         let effects = super::super::apply_input(
@@ -37,6 +54,11 @@ impl Relay {
             super::super::ApplyError::Command(error) => error,
             super::super::ApplyError::Persistence(error) => error.into(),
         })?;
+        if closing {
+            self.pairing_window.close();
+        } else if opening {
+            self.open_window();
+        }
         transition(
             &mut self.routes,
             &self.linger,
@@ -77,7 +99,8 @@ impl Relay {
     }
 
     async fn saved_pending_pair(&mut self, id: u32) -> Completion {
-        let browser = self.pair_start(id, "012345").await;
+        let secret = self.open_window();
+        let browser = self.pair_start(id, &secret).await;
         let response = self.frame(id).await;
         let (_, finish, _) = browser.finish(&response, "pending browser").unwrap();
         let instance = self.routes.as_ref().unwrap().entries[&id].instance;
@@ -90,6 +113,7 @@ impl Relay {
                 reply,
             },
             &mut self.machine,
+            &self.pairing_window,
             self.root.path(),
             &Clock::default(),
             &self.events,
@@ -105,17 +129,18 @@ impl Relay {
     fn with_core(core: Arc<dyn crate::companion::core::Core>) -> Self {
         let companion = Arc::new(std::sync::OnceLock::new());
         assert!(companion.set(core).is_ok());
-        let mut identity = Identity::generate().unwrap();
-        identity.pin = Some(Secret("012345".into()));
+        let identity = Identity::generate().unwrap();
         let mut machine = Machine::default();
-        machine.identity = Some(identity);
+        machine.set_identity(Some(identity));
         machine.status.state = remote::RemoteState::Connected {
             since: chrono::Utc::now(),
         };
+        machine.status.host_id = Some("7383920468475904".into());
+        machine.status.host_name = Some("test-host".into());
         machine.saved = Some(super::super::persistence::Saved {
             version: 1,
             origin: "https://relay.invalid".into(),
-            host_id: "test".into(),
+            host_id: "7383920468475904".into(),
             relay_url: "wss://relay.invalid/relay/host".into(),
             account: remote::RemoteAccount::default(),
             host_name: "test-host".into(),
@@ -135,6 +160,7 @@ impl Relay {
                 linger.clone(),
             )),
             writes,
+            pairing_window: PairingWindow::new(),
             companion,
             linger,
             machine,
@@ -157,9 +183,9 @@ impl Relay {
             let writes = self.writes.clone();
             let routes = self.routes.as_mut().unwrap();
             let out = tokio::select! {
-                event = routes.next() => routes.handle(event, &mut self.machine, self.root.path(), &Clock::default(), &self.events),
+                event = routes.next() => routes.handle(event, &mut self.machine, &self.pairing_window, self.root.path(), &Clock::default(), &self.events),
                 completion = writes.next() => {
-                    writes.complete(completion, Some(routes), &mut self.machine, self.root.path(), &self.events);
+                    writes.complete(completion, Some(routes), &mut self.machine, &self.pairing_window, self.root.path(), &self.events);
                     None
                 }
             };
@@ -194,8 +220,12 @@ impl Relay {
         self.feed(id, &pair);
         browser
     }
-    async fn pair_finish(&mut self, id: u32, pin: &str) -> (Records, Vec<u8>) {
-        let browser = self.pair_start(id, pin).await;
+    async fn pair_finish(&mut self, id: u32, _ignored: &str) -> (Records, Vec<u8>) {
+        let secret = self.open_window();
+        self.pair_finish_with(id, &secret).await
+    }
+    async fn pair_finish_with(&mut self, id: u32, secret: &str) -> (Records, Vec<u8>) {
+        let browser = self.pair_start(id, secret).await;
         let reply = self.frame(id).await;
         let (transport, finish, host) = browser.finish(&reply, "test browser").unwrap();
         self.feed(id, &finish);
@@ -258,6 +288,15 @@ impl Relay {
         }
     }
     fn command(&mut self, command: Command) -> Vec<Message> {
+        let opening = matches!(&command, Command::OpenPairingWindow);
+        let closing = matches!(
+            &command,
+            Command::ClosePairingWindow
+                | Command::Pause(true)
+                | Command::Logout
+                | Command::ResetIdentity(_)
+                | Command::Shutdown
+        );
         let revoke = if let Command::RevokeDevice(f) = &command {
             Some(f.clone())
         } else {
@@ -267,6 +306,11 @@ impl Relay {
             .machine
             .step(Input::Command(command), chrono::Utc::now(), &mut || 0)
             .unwrap();
+        if closing {
+            self.pairing_window.close();
+        } else if opening {
+            self.open_window();
+        }
         transition(
             &mut self.routes,
             &self.linger,
@@ -279,7 +323,7 @@ impl Relay {
 
 #[tokio::test]
 async fn invalidating_commands_remove_pending_trust_before_a_fresh_daemon_load() {
-    for action in ["pin", "pause", "logout", "reset"] {
+    for action in ["regenerate", "close", "pause", "logout", "reset"] {
         let mut relay = Relay::new();
         let store = Arc::new(MemoryStore::default());
         relay
@@ -289,11 +333,12 @@ async fn invalidating_commands_remove_pending_trust_before_a_fresh_daemon_load()
             .unwrap()
             .save(store.as_ref())
             .unwrap();
-        let (mut confirmed, _) = relay.pair_finish(1, "012345").await;
+        let (mut confirmed, _) = relay.pair_finish(1, "").await;
         relay.hello(1, &mut confirmed).await;
         let _completion = relay.saved_pending_pair(2).await;
         let command = match action {
-            "pin" => Command::SetPin(Secret("019438".into())),
+            "regenerate" => Command::OpenPairingWindow,
+            "close" => Command::ClosePairingWindow,
             "pause" => Command::Pause(true),
             "logout" => Command::Logout,
             _ => Command::ResetIdentity(Identity::generate().unwrap()),
@@ -319,6 +364,7 @@ fn assert_fresh_load_refuses_pending_pair(
     machine.identity = Identity::load(store).unwrap();
     machine.trust = Trust::load(relay.root.path()).unwrap();
     let writes = Arc::new(TrustWrites::default());
+    let pairing_window = PairingWindow::new();
     let mut channels = Channels::new(
         writes.clone(),
         relay.companion.clone(),
@@ -340,8 +386,10 @@ fn assert_fresh_load_refuses_pending_pair(
             channels.entries.get_mut(&id).unwrap(),
             &connect,
             &mut machine,
+            &pairing_window,
             &Clock::default(),
             &mut false,
+            &mut None,
             &writes.unconfirmed.lock().unwrap(),
         );
         if allowed {
@@ -354,7 +402,7 @@ fn assert_fresh_load_refuses_pending_pair(
 }
 
 #[tokio::test]
-async fn pin_change_waits_for_pending_trust_removal_before_saving_the_pin() {
+async fn window_reopen_waits_for_pending_trust_removal_before_succeeding() {
     use std::future::Future;
     let mut relay = Relay::new();
     let store = Arc::new(MemoryStore::default());
@@ -365,35 +413,25 @@ async fn pin_change_waits_for_pending_trust_removal_before_saving_the_pin() {
         .unwrap()
         .save(store.as_ref())
         .unwrap();
-    let (mut confirmed, _) = relay.pair_finish(1, "012345").await;
+    let (mut confirmed, _) = relay.pair_finish(1, "").await;
     relay.hello(1, &mut confirmed).await;
     let _completion = relay.saved_pending_pair(2).await;
     let writes = relay.writes.clone();
     let issued = writes.issued.load(Ordering::Relaxed);
-    let mut command =
-        Box::pin(relay.command_persisted(Command::SetPin(Secret("019438".into())), store.clone()));
+    let mut command = Box::pin(relay.command_persisted(Command::OpenPairingWindow, store.clone()));
     {
         let _held = writes.saved.lock().unwrap();
         let waker = futures_util::task::noop_waker();
         let mut cx = std::task::Context::from_waker(&waker);
         assert!(command.as_mut().poll(&mut cx).is_pending());
         assert!(writes.issued.load(Ordering::Relaxed) > issued);
-        assert!(
-            Identity::load(store.as_ref())
-                .unwrap()
-                .unwrap()
-                .pin
-                .unwrap()
-                .0
-                == "012345"
-        );
     }
     command.await.unwrap();
     assert_fresh_load_refuses_pending_pair(&relay, store.as_ref(), true);
 }
 
 #[tokio::test]
-async fn failed_pending_trust_removal_does_not_report_pin_change_success() {
+async fn failed_pending_trust_removal_does_not_report_window_reopen_success() {
     let mut relay = Relay::new();
     let store = Arc::new(MemoryStore::default());
     relay
@@ -403,7 +441,7 @@ async fn failed_pending_trust_removal_does_not_report_pin_change_success() {
         .unwrap()
         .save(store.as_ref())
         .unwrap();
-    let (mut confirmed, _) = relay.pair_finish(1, "012345").await;
+    let (mut confirmed, _) = relay.pair_finish(1, "").await;
     relay.hello(1, &mut confirmed).await;
     let completion = relay.saved_pending_pair(2).await;
     let path = relay.root.path().join("remote-trust.json");
@@ -411,22 +449,13 @@ async fn failed_pending_trust_removal_does_not_report_pin_change_success() {
     std::fs::rename(&path, &held).unwrap();
     std::fs::create_dir(&path).unwrap();
     let result = relay
-        .command_persisted(Command::SetPin(Secret("019438".into())), store.clone())
+        .command_persisted(Command::OpenPairingWindow, store.clone())
         .await;
     assert!(result.is_err());
-    assert!(
-        Identity::load(store.as_ref())
-            .unwrap()
-            .unwrap()
-            .pin
-            .unwrap()
-            .0
-            == "012345"
-    );
     std::fs::remove_dir(&path).unwrap();
     std::fs::rename(&held, &path).unwrap();
     relay
-        .command_persisted(Command::SetPin(Secret("019438".into())), store.clone())
+        .command_persisted(Command::OpenPairingWindow, store.clone())
         .await
         .unwrap();
     assert_fresh_load_refuses_pending_pair(&relay, store.as_ref(), true);
@@ -434,6 +463,7 @@ async fn failed_pending_trust_removal_does_not_report_pin_change_success() {
         completion,
         relay.routes.as_mut(),
         &mut relay.machine,
+        &relay.pairing_window,
         relay.root.path(),
         &relay.events,
     );
@@ -441,14 +471,21 @@ async fn failed_pending_trust_removal_does_not_report_pin_change_success() {
 }
 
 #[tokio::test]
-async fn pending_pairing_cannot_finish_after_pin_change_pause_or_identity_reset() {
-    for action in ["pin", "pause", "reset"] {
+async fn pending_pairing_cannot_finish_after_regenerate_close_pause_or_identity_reset() {
+    for (action, expected) in [
+        ("regenerate", Reject::WrongPin),
+        ("close", Reject::NoPin),
+        ("pause", Reject::NoPin),
+        ("reset", Reject::NoPin),
+    ] {
         let mut relay = Relay::new();
-        let browser = relay.pair_start(1, "012345").await;
+        let secret = relay.open_window();
+        let browser = relay.pair_start(1, &secret).await;
         let response = relay.frame(1).await;
         let (_, finish, _) = browser.finish(&response, "pending browser").unwrap();
         let command = match action {
-            "pin" => Command::SetPin(Secret("019438".into())),
+            "regenerate" => Command::OpenPairingWindow,
+            "close" => Command::ClosePairingWindow,
             "pause" => Command::Pause(true),
             _ => Command::ResetIdentity(Identity::generate().unwrap()),
         };
@@ -456,17 +493,28 @@ async fn pending_pairing_cannot_finish_after_pin_change_pause_or_identity_reset(
             .machine
             .step(Input::Command(command), chrono::Utc::now(), &mut || 0)
             .unwrap();
+        if action == "regenerate" {
+            relay.open_window();
+        } else {
+            relay.pairing_window.close();
+        }
         let entry = relay.routes.as_mut().unwrap().entries.get_mut(&1).unwrap();
         let mut paired = false;
+        let mut win_gen = None;
         let result = authorize(
             entry,
             &finish,
             &mut relay.machine,
+            &relay.pairing_window,
             &Clock::default(),
             &mut paired,
+            &mut win_gen,
             &HashMap::new(),
         );
-        assert!(matches!(result, Err(Reject::BadHandshake)));
+        assert!(
+            matches!(result, Err(reason) if reason == expected),
+            "action {action}: expected {expected:?}, got {result:?}"
+        );
         assert!(!paired);
         assert!(relay.machine.trust.devices.is_empty());
         assert_eq!(relay.machine.trust.failed_pins, 0);
@@ -474,11 +522,12 @@ async fn pending_pairing_cannot_finish_after_pin_change_pause_or_identity_reset(
 }
 
 #[tokio::test]
-async fn pending_pairing_save_cannot_grant_access_after_pin_change_pause_or_identity_reset() {
-    for action in ["pin", "pause", "reset", "restart"] {
+async fn pending_pairing_save_cannot_grant_access_after_regenerate_pause_or_identity_reset() {
+    for action in ["regenerate", "pause", "reset", "restart"] {
         let mut relay = Relay::new();
         let mut events = relay.events.subscribe();
-        let browser = relay.pair_start(1, "012345").await;
+        let secret = relay.open_window();
+        let browser = relay.pair_start(1, &secret).await;
         let response = relay.frame(1).await;
         let (_, finish, _) = browser.finish(&response, "pending browser").unwrap();
         let instance = relay.routes.as_ref().unwrap().entries[&1].instance;
@@ -491,13 +540,14 @@ async fn pending_pairing_save_cannot_grant_access_after_pin_change_pause_or_iden
                 reply,
             },
             &mut relay.machine,
+            &relay.pairing_window,
             relay.root.path(),
             &Clock::default(),
             &relay.events,
         );
         let completion = relay.writes.next().await;
         let command = match action {
-            "pin" | "restart" => Command::SetPin(Secret("019438".into())),
+            "regenerate" | "restart" => Command::OpenPairingWindow,
             "pause" => Command::Pause(true),
             _ => Command::ResetIdentity(Identity::generate().unwrap()),
         };
@@ -514,10 +564,11 @@ async fn pending_pairing_save_cannot_grant_access_after_pin_change_pause_or_iden
             completion,
             relay.routes.as_mut(),
             &mut relay.machine,
+            &relay.pairing_window,
             relay.root.path(),
             &relay.events,
         );
-        if action == "pin" {
+        if action == "regenerate" {
             assert!(matches!(
                 decision.await.unwrap(),
                 Decision::Reject(Reject::BadHandshake)
@@ -535,14 +586,15 @@ async fn pending_pairing_save_cannot_grant_access_after_pin_change_pause_or_iden
 }
 
 #[tokio::test]
-async fn pin_change_preserves_authenticated_channels_and_new_pin_pairs_successfully() {
+async fn regenerate_preserves_authenticated_channels_and_invalidates_previous_secret() {
     let mut relay = Relay::new();
-    let (mut first, _) = relay.pair_finish(1, "012345").await;
+    let (mut first, _) = relay.pair_finish(1, "").await;
     assert_eq!(relay.hello(1, &mut first).await["type"], "welcome");
     let before = relay.machine.trust.devices.clone();
-    assert!(relay
-        .command(Command::SetPin(Secret("019438".into())))
-        .is_empty());
+    let stale_secret = relay.open_window();
+    assert!(relay.command(Command::OpenPairingWindow).is_empty());
+    let fresh_secret = relay.pairing_window.secret_if_open().unwrap().0 .0.clone();
+    assert_ne!(stale_secret, fresh_secret);
     assert!(relay.machine.trust.devices == before);
     assert!(relay.routes.as_ref().unwrap().entries[&1].ready);
     first
@@ -550,9 +602,20 @@ async fn pin_change_preserves_authenticated_channels_and_new_pin_pairs_successfu
         .unwrap();
     relay.flush(1, &mut first);
     assert_eq!(relay.message(1, &mut first).await["type"], "result");
-    let (mut second, _) = relay.pair_finish(2, "019438").await;
-    assert_eq!(relay.hello(2, &mut second).await["type"], "welcome");
+
+    // A client using the stale secret fails with WrongPin.
+    let stale_browser = relay.pair_start(2, &stale_secret).await;
+    let reply = relay.frame(2).await;
+    let (_, finish, _) = stale_browser.finish(&reply, "stale").unwrap();
+    relay.feed(2, &finish);
+    assert_eq!(relay.frame(2).await, Reject::WrongPin.frame());
+    assert!(matches!(relay.output().await, Message::Text(_)));
+
+    // The regenerated secret pairs cleanly and closes the single-use window.
+    let (mut second, _) = relay.pair_finish_with(3, &fresh_secret).await;
+    assert_eq!(relay.hello(3, &mut second).await["type"], "welcome");
     assert_eq!(relay.machine.trust.devices.len(), 2);
+    assert!(relay.pairing_window.secret_if_open().is_none());
 }
 
 #[tokio::test]
@@ -677,11 +740,12 @@ async fn an_ik_connect_without_a_hello_records_no_kind() {
 }
 
 #[tokio::test]
-async fn parallel_confirmations_lock_at_five_and_unlock_allows_pairing() {
+async fn parallel_confirmations_burn_window_at_five_without_sending_pin_locked_or_touching_trust() {
     let mut relay = Relay::new();
+    let _secret = relay.open_window();
     let mut finishes = Vec::new();
     for id in 1..=6 {
-        let browser = relay.pair_start(id, "999999").await;
+        let browser = relay.pair_start(id, "wrong-secret-0000000000").await;
         let reply = relay.frame(id).await;
         let (_, finish, _) = browser.finish(&reply, "wrong").unwrap();
         finishes.push((id, finish));
@@ -690,49 +754,86 @@ async fn parallel_confirmations_lock_at_five_and_unlock_allows_pairing() {
         relay.feed(id, &finish);
     }
     let mut wrong = 0;
-    let mut locked = 0;
+    let mut no_pin = 0;
     let mut closed = 0;
-    while wrong + locked < 6 || closed < 6 {
+    while wrong + no_pin < 6 || closed < 6 {
         match relay.output().await {
             Message::Binary(bytes) => {
                 let (_, frame) = channel::unwrap(&bytes).unwrap();
                 if frame == Reject::WrongPin.frame() {
                     wrong += 1;
                 } else {
-                    assert_eq!(frame, Reject::PinLocked.frame());
-                    locked += 1;
+                    assert_eq!(frame, Reject::NoPin.frame());
+                    no_pin += 1;
                 }
             }
             Message::Text(_) => closed += 1,
             _ => panic!("unexpected relay output"),
         }
     }
-    assert_eq!((wrong, locked), (4, 2));
-    assert_eq!(relay.machine.trust.failed_pins, 5);
-    assert!(relay.machine.trust.pin_locked);
-    assert_eq!(Trust::load(relay.root.path()).unwrap().failed_pins, 5);
-    relay.command(Command::UnlockPin);
-    let (mut browser, _) = relay.pair_finish(7, "012345").await;
-    assert_eq!(relay.hello(7, &mut browser).await["type"], "welcome");
+    assert_eq!((wrong, no_pin), (5, 1));
+    assert!(relay.pairing_window.secret_if_open().is_none());
     assert_eq!(relay.machine.trust.failed_pins, 0);
+    assert!(!relay.machine.trust.pin_locked);
+
+    // Opening a fresh window allows pairing again.
+    let (mut browser, _) = relay.pair_finish(7, "").await;
+    assert_eq!(relay.hello(7, &mut browser).await["type"], "welcome");
+    assert_eq!(relay.machine.trust.devices.len(), 1);
+}
+
+#[tokio::test]
+async fn pair_frame_outside_window_rejects_with_no_pin_before_cpace_while_ik_still_works() {
+    let mut relay = Relay::new();
+    // Pair one device first, which closes the single-use window.
+    let (mut browser, host) = relay.pair_finish(1, "").await;
+    assert_eq!(relay.hello(1, &mut browser).await["type"], "welcome");
+    assert!(relay.pairing_window.secret_if_open().is_none());
+    relay.routes.as_mut().unwrap().closed(1);
+
+    // Even a truncated/malformed `pair` frame (0x03) gets `noPin` before CPace parses it.
+    relay.open(2);
+    relay.feed(2, &[3, 0, 0]);
+    assert_eq!(relay.frame(2).await, Reject::NoPin.frame());
+    assert!(matches!(relay.output().await, Message::Text(_)));
+
+    // A full `pair` frame while closed also gets `noPin`.
+    let _browser = relay.pair_start(3, "unused-secret-12345678").await;
+    assert_eq!(relay.frame(3).await, Reject::NoPin.frame());
+    assert!(matches!(relay.output().await, Message::Text(_)));
+
+    // Existing paired device still connects over IK untouched.
+    relay.reconnect_as(4, &host, "runner").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_window_rejects_pair_with_no_pin_while_ik_remains_unaffected() {
+    let mut relay = Relay::new();
+    let (mut browser, host) = relay.pair_finish(1, "").await;
+    assert_eq!(relay.hello(1, &mut browser).await["type"], "welcome");
+    relay.routes.as_mut().unwrap().closed(1);
+
+    let secret = relay.open_window();
+    tokio::time::advance(Duration::from_secs(300)).await;
+    tokio::task::yield_now().await;
+
+    let _browser = relay.pair_start(2, &secret).await;
+    assert_eq!(relay.frame(2).await, Reject::NoPin.frame());
+    assert!(matches!(relay.output().await, Message::Text(_)));
+    relay.reconnect_as(3, &host, "runner").await;
 }
 
 #[tokio::test]
 async fn reject_reasons_malformed_frames_and_tampering() {
-    for reason in [
-        Reject::NoPin,
-        Reject::PinLocked,
-        Reject::BadHandshake,
-        Reject::WrongPin,
-    ] {
+    for reason in [Reject::NoPin, Reject::BadHandshake, Reject::WrongPin] {
         let mut relay = Relay::new();
-        match reason {
-            Reject::NoPin => relay.machine.identity.as_mut().unwrap().pin = None,
-            Reject::PinLocked => relay.machine.trust.pin_locked = true,
-            _ => {}
-        }
-        let b = relay.pair_start(1, "012345").await;
-        if matches!(reason, Reject::NoPin | Reject::PinLocked) {
+        let secret = if reason == Reject::NoPin {
+            "closed-window-secret-1234".to_owned()
+        } else {
+            relay.open_window()
+        };
+        let b = relay.pair_start(1, &secret).await;
+        if reason == Reject::NoPin {
             assert_eq!(relay.frame(1).await, reason.frame());
             continue;
         }
@@ -745,10 +846,7 @@ async fn reject_reasons_malformed_frames_and_tampering() {
         }
         relay.feed(1, &finish);
         assert_eq!(relay.frame(1).await, reason.frame());
-        assert_eq!(
-            relay.machine.trust.failed_pins,
-            u8::from(reason == Reject::WrongPin)
-        );
+        assert_eq!(relay.machine.trust.failed_pins, 0);
     }
     let mut relay = Relay::new();
     for id in 1..=16 {
@@ -830,7 +928,8 @@ async fn invalid_records_and_failed_persistence_end_only_their_channel() {
     let mut relay = Relay::new();
     let mut events = relay.events.subscribe();
     std::fs::create_dir(relay.root.path().join("remote-trust.json")).unwrap();
-    let browser = relay.pair_start(1, "012345").await;
+    let secret = relay.open_window();
+    let browser = relay.pair_start(1, &secret).await;
     let reply = relay.frame(1).await;
     let (_, finish, _) = browser.finish(&reply, "test").unwrap();
     relay.feed(1, &finish);
@@ -847,13 +946,14 @@ async fn failed_pairing_persistence_survives_route_loss_and_blocks_provisional_i
     let mut relay = Relay::new();
     let mut events = relay.events.subscribe();
     std::fs::create_dir(relay.root.path().join("remote-trust.json")).unwrap();
-    let (_, host) = relay.pair_finish(1, "012345").await;
+    let (_, host) = relay.pair_finish(1, "").await;
     let routes = relay.routes.as_mut().unwrap();
     let event = routes.next().await;
     assert!(matches!(event, Event::Handshake { .. }));
     routes.handle(
         event,
         &mut relay.machine,
+        &relay.pairing_window,
         relay.root.path(),
         &Clock::default(),
         &relay.events,
@@ -889,6 +989,7 @@ async fn failed_pairing_persistence_survives_route_loss_and_blocks_provisional_i
         completion,
         relay.routes.as_mut(),
         &mut relay.machine,
+        &relay.pairing_window,
         relay.root.path(),
         &relay.events,
     );
@@ -914,7 +1015,7 @@ async fn saturated_trust_writer_rejects_pairing_without_a_success_event() {
         .acquire_many_owned(16)
         .await
         .unwrap();
-    relay.pair_finish(1, "012345").await;
+    relay.pair_finish(1, "").await;
     assert_eq!(relay.frame(1).await, Reject::BadHandshake.frame());
     assert!(relay.machine.trust.devices.is_empty());
     assert!(events.try_recv().is_err());
@@ -930,12 +1031,13 @@ async fn saturated_trust_writer_rejects_pairing_without_a_success_event() {
 async fn persisted_pairing_after_route_loss_cannot_open_a_reused_channel_number() {
     let mut relay = Relay::new();
     let mut events = relay.events.subscribe();
-    relay.pair_finish(1, "012345").await;
+    relay.pair_finish(1, "").await;
     let routes = relay.routes.as_mut().unwrap();
     let event = routes.next().await;
     routes.handle(
         event,
         &mut relay.machine,
+        &relay.pairing_window,
         relay.root.path(),
         &Clock::default(),
         &relay.events,
@@ -960,6 +1062,7 @@ async fn persisted_pairing_after_route_loss_cannot_open_a_reused_channel_number(
         completion,
         relay.routes.as_mut(),
         &mut relay.machine,
+        &relay.pairing_window,
         relay.root.path(),
         &relay.events,
     );
@@ -983,6 +1086,7 @@ async fn persisted_pairing_after_route_loss_cannot_open_a_reused_channel_number(
             .handle(
                 event,
                 &mut relay.machine,
+                &relay.pairing_window,
                 relay.root.path(),
                 &Clock::default(),
                 &relay.events
@@ -998,12 +1102,13 @@ async fn overlapping_pairings_of_one_device_preserve_the_successful_save_in_eith
         let mut relay = Relay::new();
         let mut events = relay.events.subscribe();
         std::fs::create_dir(relay.root.path().join("remote-trust.json")).unwrap();
-        relay.pair_finish(1, "012345").await;
+        relay.pair_finish(1, "").await;
         let routes = relay.routes.as_mut().unwrap();
         let event = routes.next().await;
         routes.handle(
             event,
             &mut relay.machine,
+            &relay.pairing_window,
             relay.root.path(),
             &Clock::default(),
             &relay.events,
@@ -1011,13 +1116,14 @@ async fn overlapping_pairings_of_one_device_preserve_the_successful_save_in_eith
         let failed = relay.writes.next().await;
         assert!(!failed.saved);
         std::fs::remove_dir(relay.root.path().join("remote-trust.json")).unwrap();
+        let second_secret = relay.open_window();
         relay.open(2);
         let (browser, pair) = BrowserPair::start(
             NoiseKeys {
                 private: &[1; 32],
                 fixed_ephemeral: None,
             },
-            "012345",
+            &second_secret,
             [2; 16],
             [9; 32],
         )
@@ -1031,6 +1137,7 @@ async fn overlapping_pairings_of_one_device_preserve_the_successful_save_in_eith
         routes.handle(
             event,
             &mut relay.machine,
+            &relay.pairing_window,
             relay.root.path(),
             &Clock::default(),
             &relay.events,
@@ -1047,6 +1154,7 @@ async fn overlapping_pairings_of_one_device_preserve_the_successful_save_in_eith
                 completion,
                 relay.routes.as_mut(),
                 &mut relay.machine,
+                &relay.pairing_window,
                 relay.root.path(),
                 &relay.events,
             );
@@ -1138,13 +1246,42 @@ async fn socket_loop_pairs_over_an_in_process_websocket_and_answers_heartbeats()
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
     let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let identity = Identity::generate().unwrap();
+    let fp = remote::fingerprint(&identity.host_key().unwrap().public);
+    identity.save(store.as_ref()).unwrap();
+    store
+        .put(
+            "https://relay.invalid",
+            &serde_json::to_vec(&super::super::store::Secrets {
+                v: 2,
+                key: None,
+                credential: remote::Secret(format!("rhc_{}", "a".repeat(43))),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    super::super::persistence::Saved {
+        version: 1,
+        origin: "https://relay.invalid".into(),
+        host_id: "7383920468475904".into(),
+        relay_url: "wss://relay.invalid/relay/host".into(),
+        account: remote::RemoteAccount::default(),
+        host_name: "test-host".into(),
+        fingerprint: fp,
+        activated: true,
+        claim_expires_at: chrono::Utc::now(),
+        paused: true,
+        stopped: None,
+    }
+    .save(root.path())
+    .unwrap();
     let handle = spawn_with_store(
         root.path().into(),
-        Arc::new(MemoryStore::default()),
+        store,
         crate::events::EventChannel::new(),
     );
     handle.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
-    handle.set_pin(Secret("019438".into())).await.unwrap();
     let (host_io, peer_io) = tokio::io::duplex(remote::MAX_RELAY_SIZE * 2);
     let mut peer = WebSocketStream::from_raw_socket(peer_io, Role::Server, None).await;
     let host = transport::socket(
@@ -1160,6 +1297,8 @@ async fn socket_loop_pairs_over_an_in_process_websocket_and_answers_heartbeats()
         .request(Command::TestSocket(transport::TestSocket(Box::new(host))))
         .await
         .unwrap();
+    let opened = handle.open_pairing_window().await.unwrap();
+    let parsed_link = remote::PairingLink::parse(&opened.link.0).unwrap();
     peer.send(Message::Text(
         r#"{"type":"channelOpen","channel":17}"#.into(),
     ))
@@ -1170,7 +1309,7 @@ async fn socket_loop_pairs_over_an_in_process_websocket_and_answers_heartbeats()
             private: &[1; 32],
             fixed_ephemeral: None,
         },
-        "019438",
+        &parsed_link.secret.0,
         [2; 16],
         [3; 32],
     )
@@ -1244,7 +1383,8 @@ async fn raw_record(relay: &mut Relay, id: u32, browser: &mut Transport) -> Vec<
 #[tokio::test]
 async fn a_browser_without_credit_does_not_block_other_channels() {
     let mut relay = Relay::new();
-    let browser = relay.pair_start(1, "012345").await;
+    let secret = relay.open_window();
+    let browser = relay.pair_start(1, &secret).await;
     let reply = relay.frame(1).await;
     let (mut browser, finish, _) = browser.finish(&reply, "slow").unwrap();
     relay.feed(1, &finish);
@@ -2466,13 +2606,14 @@ async fn revoke_reset_identity_and_remote_access_off_drop_lingering_streams_at_o
     assert_eq!(relay.message(4, &mut dev_b_again).await["type"], "resized");
 
     // Even if Device A re-pairs with the exact same static key, its pre-revoke lingering stream is gone.
+    let re_pair_secret = relay.open_window();
     relay.open(5);
     let (browser_pair, pair_msg) = BrowserPair::start(
         NoiseKeys {
             private: &[1; 32],
             fixed_ephemeral: None,
         },
-        "012345",
+        &re_pair_secret,
         [5; 16],
         [9; 32],
     )

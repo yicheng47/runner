@@ -2981,7 +2981,6 @@ fn switcher_keyboard_selection_and_cycling_preserve_visible_focus() {
 fn feedback_toast_unified_bottom_right_geometry_themes_and_zooms() {
     use crate::theme_snapshot::{assert_border, assert_fill_color, assert_text, ThemeGuard};
     use gpui::{size, TestAppContext, VisualTestContext};
-    use std::time::Duration;
 
     let _theme = ThemeGuard::new();
     let temp = tempfile::tempdir().unwrap();
@@ -3044,14 +3043,10 @@ fn feedback_toast_unified_bottom_right_geometry_themes_and_zooms() {
             visual.run_until_parked();
             let viewport = visual.update(|window, _| window.viewport_size());
 
-            for kind in ["info", "error", "pin", "pairing"] {
+            for kind in ["info", "error", "pairing"] {
                 host.update(&mut visual, |root, _, cx| match kind {
                     "info" => root.show_toast("Copied to clipboard", ToastTone::Info, cx),
                     "error" => root.show_chat_error("Too small to split", cx),
-                    "pin" => root.show_pin_lock_warning_toast(
-                        crate::i18n::message("remote.pin_locked_toast"),
-                        cx,
-                    ),
                     "pairing" => root.show_remote_pairing_toast("Pair request from MacBook", cx),
                     _ => unreachable!(),
                 })
@@ -3080,15 +3075,6 @@ fn feedback_toast_unified_bottom_right_geometry_themes_and_zooms() {
                 assert_fill_color(&mut visual, "GLOBAL_TOAST", Some(theme::panel()));
                 assert_border(&mut visual, "GLOBAL_TOAST", theme::border_strong());
                 assert_text(&mut visual, "GLOBAL_TOAST_CLOSE_ICON", theme::faint());
-
-                if kind == "pin" {
-                    visual.executor().advance_clock(Duration::from_secs(12));
-                    visual.run_until_parked();
-                    assert!(
-                        visual.debug_bounds("GLOBAL_TOAST").is_some(),
-                        "{variant:?} {zoom}: pin lock warning toast must remain persistent"
-                    );
-                }
             }
         }
     }
@@ -3279,15 +3265,15 @@ fn feedback_toast_click_dismiss_inline_action_isolation_and_pin_z_priority() {
     })
     .unwrap();
 
-    // 4. Over the PIN modal, pin_lock_warning stays clickable above the backdrop at bottom-right
-    //    and dismissing it leaves REMOTE_PIN_DIALOG open.
-    host.update(&mut visual, |root, _, cx| {
-        root.remote_open_pin(cx);
-        root.show_pin_lock_warning_toast(crate::i18n::message("remote.pin_locked_toast"), cx);
+    // 4. Over the Pair a device modal, a toast stays clickable above the backdrop at bottom-right
+    //    and dismissing it leaves REMOTE_PAIR_DEVICE_DIALOG open.
+    host.update(&mut visual, |root, window, cx| {
+        root.remote_open_pair_device(window, cx);
+        root.show_remote_pairing_toast("MacBook paired", cx);
     })
     .unwrap();
     visual.run_until_parked();
-    assert!(visual.debug_bounds("REMOTE_PIN_DIALOG").is_some());
+    assert!(visual.debug_bounds("REMOTE_PAIR_DEVICE_DIALOG").is_some());
     let toast = visual.debug_bounds("GLOBAL_TOAST").unwrap();
     let viewport = visual.update(|window, _| window.viewport_size());
     assert!((viewport.width - toast.right() - px(20.)).abs() <= px(1.5));
@@ -3296,7 +3282,7 @@ fn feedback_toast_click_dismiss_inline_action_isolation_and_pin_z_priority() {
     visual.simulate_click(close.center(), Modifiers::default());
     visual.run_until_parked();
     assert!(visual.debug_bounds("GLOBAL_TOAST").is_none());
-    assert!(visual.debug_bounds("REMOTE_PIN_DIALOG").is_some());
+    assert!(visual.debug_bounds("REMOTE_PAIR_DEVICE_DIALOG").is_some());
 
     host.update(&mut visual, |_, window, _| window.remove_window())
         .unwrap();
