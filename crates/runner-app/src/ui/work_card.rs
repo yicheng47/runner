@@ -3,9 +3,6 @@ use gpui::{div, px, rems, Div, Hsla, Pixels, Window};
 
 use crate::theme;
 
-/// The corner radius of outer workspace islands, before zoom.
-pub const ISLAND_CORNER_RADIUS: f32 = 10.;
-
 /// The gap between islands, before zoom: an expanded sidebar and the island area, split
 /// panes, and a chat or mission and its docked side panel.
 pub const ISLAND_GAP: f32 = 5.;
@@ -29,14 +26,22 @@ pub fn island_hairline(window: &Window) -> Pixels {
 
 /// Concentric inner radius for opaque child surfaces that touch an island's
 /// bottom or top rim, since GPUI's `overflow_hidden` clips to a rectangle.
-pub fn island_inner_corner_radius_for(rem_size: Pixels, scale_factor: f32) -> Pixels {
-    (rems(ISLAND_CORNER_RADIUS / 16.).to_pixels(rem_size) - island_hairline_for_scale(scale_factor))
+pub fn island_inner_corner_radius_for(
+    panel_radius: f32,
+    rem_size: Pixels,
+    scale_factor: f32,
+) -> Pixels {
+    (rems(panel_radius / 16.).to_pixels(rem_size) - island_hairline_for_scale(scale_factor))
         .max(px(0.))
 }
 
 /// Concentric inner corner radius on `window`.
 pub fn island_inner_corner_radius(window: &Window) -> Pixels {
-    island_inner_corner_radius_for(window.rem_size(), window.scale_factor())
+    island_inner_corner_radius_for(
+        theme::panel_corner_radius(),
+        window.rem_size(),
+        window.scale_factor(),
+    )
 }
 
 /// Subtle translucent outer rim for workspace islands, brighter on the focused pane.
@@ -62,7 +67,7 @@ pub fn work_card(collapsed_sidebar: bool, window: &Window) -> Div {
         .when(collapsed_sidebar, |card| card.ml(rems(ISLAND_MARGIN / 16.)))
         .flex()
         .flex_col()
-        .rounded(rems(ISLAND_CORNER_RADIUS / 16.))
+        .rounded(rems(theme::panel_corner_radius() / 16.))
         .border(island_hairline(window))
         .border_color(island_border_color(false))
         .bg(theme::bg())
@@ -100,9 +105,10 @@ mod tests {
 
     #[test]
     fn island_inner_corner_radius_stays_concentric_across_scales_and_zooms() {
-        assert_eq!(island_inner_corner_radius_for(px(16.), 2.0), px(9.5));
-        assert_eq!(island_inner_corner_radius_for(px(16.), 1.0), px(9.0));
-        assert_eq!(island_inner_corner_radius_for(px(24.), 2.0), px(14.5));
+        assert_eq!(island_inner_corner_radius_for(10., px(16.), 2.0), px(9.5));
+        assert_eq!(island_inner_corner_radius_for(10., px(16.), 1.0), px(9.0));
+        assert_eq!(island_inner_corner_radius_for(10., px(24.), 2.0), px(14.5));
+        assert_eq!(island_inner_corner_radius_for(0., px(16.), 1.0), px(0.));
     }
 
     #[test]

@@ -1958,6 +1958,8 @@
 "appearance.caption" = "选择模式，再为每种模式选择主题。主题会同时设置应用和终端配色。"
 "appearance.mode" = "模式"
 "appearance.mode_description" = "跟随系统，或始终使用浅色或深色。"
+"appearance.panel_corner_radius" = "面板圆角"
+"appearance.panel_corner_radius_description" = "会话、设置与侧边栏面板的圆角半径，0 为直角。"
 "appearance.light_mode_theme" = "浅色模式主题"
 "appearance.dark_mode_theme" = "深色模式主题"
 "appearance.used_while_light" = "Runner 为浅色时使用"

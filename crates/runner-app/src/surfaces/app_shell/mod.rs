@@ -125,6 +125,7 @@ impl NativeRoot {
             }
         }
         runner_app::appearance::configure(self.settings(cx).window_material, cx);
+        theme::set_panel_corner_radius(self.settings(cx).panel_corner_radius);
         #[cfg(target_os = "linux")]
         let background = platform_ui::window_background(window.window_decorations());
         #[cfg(not(target_os = "linux"))]

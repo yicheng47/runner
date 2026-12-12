@@ -300,9 +300,7 @@ impl NativeRoot {
                                     .h(gpui::relative(scale))
                                     .min_w(px(0.))
                                     .min_h(px(0.))
-                                    .rounded(rems(
-                                        runner_app::ui::work_card::ISLAND_CORNER_RADIUS / 16.,
-                                    ))
+                                    .rounded(rems(runner_app::theme::panel_corner_radius() / 16.))
                                     .opacity(opacity)
                                     .when(shadow_alpha > 0.01, |card| {
                                         card.shadow(vec![gpui::BoxShadow {
@@ -499,7 +497,7 @@ impl NativeRoot {
                     .h(gpui::relative(ghost_scale))
                     .min_w(px(0.))
                     .min_h(px(0.))
-                    .rounded(rems(runner_app::ui::work_card::ISLAND_CORNER_RADIUS / 16.))
+                    .rounded(rems(runner_app::theme::panel_corner_radius() / 16.))
                     .opacity(ghost_opacity)
                     .when(shadow_alpha > 0.01, |card| {
                         card.shadow(vec![gpui::BoxShadow {
@@ -598,7 +596,7 @@ impl NativeRoot {
             .items_center()
             .justify_center()
             .overflow_hidden()
-            .rounded(rems(runner_app::ui::work_card::ISLAND_CORNER_RADIUS / 16.))
+            .rounded(rems(runner_app::theme::panel_corner_radius() / 16.))
             .border(runner_app::ui::work_card::island_hairline(window))
             .border_color(runner_app::ui::work_card::island_border_color(false))
             .bg(ghost.shell_bg)

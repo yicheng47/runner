@@ -785,7 +785,7 @@ impl MissionWorkspace {
             .when(!maximized, |r| r.w(rems(visible_width / 16.)).flex_none())
             .h_full()
             .overflow_hidden()
-            .rounded(rems(runner_app::ui::work_card::ISLAND_CORNER_RADIUS / 16.))
+            .rounded(rems(runner_app::theme::panel_corner_radius() / 16.))
             .border(hairline)
             .border_color(runner_app::ui::work_card::island_border_color(false))
             .bg(theme::bg())
