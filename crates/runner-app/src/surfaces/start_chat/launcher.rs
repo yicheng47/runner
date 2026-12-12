@@ -291,16 +291,19 @@ impl Drop for TabStart {
 fn computer_key(target: &FrontPageTarget) -> String {
     match target {
         FrontPageTarget::Local => "local".into(),
-        FrontPageTarget::Remote {
-            computer,
-            fingerprint,
-            ..
-        } => format!("remote:{computer}:{fingerprint}"),
+        FrontPageTarget::Remote { computer, .. } => format!("remote:{computer}"),
     }
 }
 
 static RECENT_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RECENT_WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn load_recents(directory: &Path) -> (u64, RecentStore) {
+    // Loading legacy history can rewrite it alongside a background launch.
+    let _writer = RECENT_WRITER.lock().unwrap();
+    let revision = RECENT_REVISION.load(std::sync::atomic::Ordering::Acquire);
+    (revision, RecentStore::load(directory))
+}
 
 pub(crate) fn record_launcher_use(directory: &Path, target: &FrontPageTarget, key: EntryKey) {
     let _writer = RECENT_WRITER.lock().unwrap();
@@ -320,8 +323,7 @@ impl ChatLauncher {
     }
 
     fn reload_recents(&mut self, cx: &mut Context<Self>) {
-        self.recent_revision = RECENT_REVISION.load(std::sync::atomic::Ordering::Acquire);
-        self.recents = RecentStore::load(&self.app_data_dir);
+        (self.recent_revision, self.recents) = load_recents(&self.app_data_dir);
         cx.notify();
     }
 
@@ -832,8 +834,7 @@ impl ChatLauncher {
             query.read(cx).focus_handle().focus(window, cx);
         }
         let app_data_dir = root.app_store.read(cx).app_data_dir.clone();
-        let recent_revision = RECENT_REVISION.load(std::sync::atomic::Ordering::Acquire);
-        let recents = RecentStore::load(&app_data_dir);
+        let (recent_revision, recents) = load_recents(&app_data_dir);
         let revisions = root.app_store.read(cx).revisions;
         let mut this = Self {
             update_retry: None,
