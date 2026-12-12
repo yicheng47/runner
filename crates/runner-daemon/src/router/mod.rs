@@ -79,6 +79,10 @@ pub trait StdinInjector: Send + Sync + 'static {
     fn reserve_report(&self, session_id: &str) -> Result<Option<u64>>;
 
     fn synthesize_report_busy(&self, session_id: &str);
+
+    /// Read after a line is written, so time the write or the tick spent before it does not
+    /// shorten the Enter delay (#1651).
+    fn now(&self) -> std::time::Instant;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -163,6 +167,10 @@ impl StdinInjector for SessionManager {
     fn synthesize_report_busy(&self, session_id: &str) {
         SessionManager::synthesize_report_busy(self, session_id)
     }
+
+    fn now(&self) -> std::time::Instant {
+        crate::session::clock::now()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,9 +237,9 @@ pub(crate) struct RosterRow {
     handle: String,
 }
 
-// Windows Codex suppresses Enter after rapid input. Let its paste-burst
-// suppression window expire before submitting (#753).
-const SUBMIT_DELAY: Duration = Duration::from_millis(if cfg!(windows) { 300 } else { 80 });
+// Codex reads Enter within 120 ms of rapid input as a pasted newline, on every platform
+// since 0.174. Let its paste-burst window expire before submitting (#753, #1651).
+const SUBMIT_DELAY: Duration = Duration::from_millis(300);
 #[derive(Default)]
 struct RouterState {
     session_by_handle: HashMap<String, String>,

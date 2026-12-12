@@ -1,14 +1,15 @@
 use super::*;
 
-pub(super) fn partition_runtimes(
-    runtimes: &[RuntimeExecutableStatus],
-) -> (Vec<&RuntimeExecutableStatus>, Vec<&RuntimeExecutableStatus>) {
-    runtimes.iter().partition(|runtime| match runtime.state {
-        RuntimeRowState::Detected
-        | RuntimeRowState::Override
-        | RuntimeRowState::Checking
-        | RuntimeRowState::ProbeTimedOut => true,
-        RuntimeRowState::NotFound | RuntimeRowState::InvalidOverride => false,
+pub(super) fn partition_runtimes<'a>(
+    runtimes: &'a [RuntimeExecutableStatus],
+    tasks: &[runner_core::protocol::RuntimeUpdateTask],
+) -> (
+    Vec<&'a RuntimeExecutableStatus>,
+    Vec<&'a RuntimeExecutableStatus>,
+) {
+    runtimes.iter().partition(|runtime| {
+        runtime_defaults_visible(runtime)
+            && crate::surfaces::agent_install::pending_install(tasks, runtime.name).is_none()
     })
 }
 

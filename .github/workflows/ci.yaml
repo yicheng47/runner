@@ -4,6 +4,8 @@ on:
   pull_request:
     branches:
       - main
+      # The 0.22 remote control umbrella (#1611); remove when it lands on main.
+      - feat/1611-remote-control
   push:
     branches:
       - main

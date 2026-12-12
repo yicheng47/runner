@@ -1,4 +1,5 @@
 use super::*;
+use crate::surfaces::agent_install::{self, Surface};
 
 impl AgentsPane {
     pub(super) fn render_refresh(&self, cx: &mut Context<Self>) -> Button {
@@ -31,7 +32,8 @@ impl AgentsPane {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pane = cx.entity();
-        let installed = runtime_defaults_visible(runtime);
+        let installed = runtime_defaults_visible(runtime)
+            && agent_install::pending_install(&self.tasks, runtime.name).is_none();
         div()
             .debug_selector(|| format!("AGENT_PAGE_{}", runtime.name))
             .flex()
@@ -102,6 +104,8 @@ impl AgentsPane {
             self.saving.contains(&name),
         );
         let catalog = self.catalog.iter().find(|entry| entry.name == name);
+        let task = agent_install::pending_install(&self.tasks, name);
+        let failed = task.filter(|task| !task.state.active());
         let detail = if installed {
             let mut parts = Vec::new();
             if let Some(version) = &runtime.installed_version {
@@ -143,23 +147,17 @@ impl AgentsPane {
             reason.clone()
         } else if let Some(unsupported) = unsupported_detected_version(runtime) {
             unsupported
+        } else if let Some(task) = failed {
+            agent_install::failure_message(task).unwrap_or_else(|| task.step.clone())
         } else {
-            catalog
-                .map(|entry| {
-                    let mut parts = Vec::new();
-                    if !entry.description.is_empty() {
-                        parts.push(
-                            runner_app::ui::select::runtime_description(name, &entry.description)
-                                .resolve()
-                                .to_string(),
-                        );
-                    }
-                    if !entry.install_url.is_empty() {
-                        parts.push(entry.install_url.clone());
-                    }
-                    parts.join(" · ")
-                })
-                .unwrap_or_default()
+            agent_install::command(runtime, catalog).unwrap_or_default()
+        };
+        let hint = if failed.is_some() {
+            Some(crate::i18n::text("agent_updates.settings_install_failed").to_owned())
+        } else if !installed && task.is_none() {
+            agent_install::needs_tool(runtime)
+        } else {
+            None
         };
         div()
             .id(SharedString::from(format!("agent-row-{name}")))
@@ -209,6 +207,18 @@ impl AgentsPane {
                                     .then(|| self.render_default_action(name, false, false, cx))
                                     .flatten(),
                             )
+                            .children(hint.map(|hint| {
+                                div()
+                                    .debug_selector(move || format!("AGENT_TASK_CAPTION_{name}"))
+                                    .flex_none()
+                                    .text_size(theme::text_meta())
+                                    .text_color(if failed.is_some() {
+                                        theme::danger()
+                                    } else {
+                                        theme::muted()
+                                    })
+                                    .child(hint)
+                            }))
                             .when(
                                 installed
                                     && !matches!(
@@ -222,7 +232,11 @@ impl AgentsPane {
                         div()
                             .truncate()
                             .text_size(theme::text_meta())
-                            .text_color(theme::faint())
+                            .text_color(theme::muted())
+                            .when(
+                                !installed && !runtime.below_minimum && failed.is_none(),
+                                |line| line.font_family(theme::UI_MONOSPACE_FONT),
+                            )
                             .child(detail),
                     ),
             )
@@ -240,16 +254,20 @@ impl AgentsPane {
                 )
             })
             .when(!installed, |row| {
-                row.children(self.render_install_action(runtime, cx).map(|action| {
+                row.child(
                     div()
                         .id(SharedString::from(format!("agent-row-install-{name}")))
+                        .debug_selector(move || format!("AGENT_INSTALL_ROW_{name}"))
                         .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap_2()
                         .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(action)
-                }))
+                        .child(agent_install::actions(
+                            Surface::List,
+                            runtime,
+                            catalog,
+                            task,
+                            self.shell.clone(),
+                        )),
+                )
             })
             .child(
                 svg()
@@ -259,136 +277,6 @@ impl AgentsPane {
                     .text_color(theme::faint()),
             )
             .into_any_element()
-    }
-
-    pub(super) fn render_install_action(
-        &self,
-        runtime: &RuntimeExecutableStatus,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        use runner_core::protocol::RuntimeUpdateState as State;
-
-        let name = runtime.name;
-        if let Some(task) = self.tasks.iter().find(|task| task.runtime == name) {
-            if task.state == State::MayNeedInput {
-                let shell = self.shell.clone();
-                let task_for_dialog = task.clone();
-                return Some(
-                    div()
-                        .debug_selector(|| format!("AGENT_INSTALL_ROW_{name}"))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .debug_selector(|| format!("AGENT_TASK_CAPTION_{name}"))
-                                .text_size(theme::text_meta())
-                                .text_color(theme::warning())
-                                .child(super::super::super::background_tasks::label(task)),
-                        )
-                        .child(
-                            Button::new(
-                                SharedString::from(format!("agent-install-answer-{name}")),
-                                crate::i18n::text("agent_updates.answer"),
-                            )
-                            .debug_selector(format!("AGENT_INSTALL_ANSWER_{name}"))
-                            .size(ButtonSize::Sm)
-                            .variant(ButtonVariant::Secondary)
-                            .on_press(move |window, cx| {
-                                let task_for_dialog = task_for_dialog.clone();
-                                let _ = shell.update(cx, |root, cx| {
-                                    root.show_target_task(task_for_dialog, None, window, cx);
-                                });
-                            }),
-                        )
-                        .into_any_element(),
-                );
-            }
-            if matches!(task.state, State::Failed | State::BrokenAfterStop) {
-                let shell = self.shell.clone();
-                let install = task.kind == runner_core::protocol::RuntimeTaskKind::Install;
-                return Some(
-                    div()
-                        .debug_selector(|| format!("AGENT_INSTALL_ROW_{name}"))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .debug_selector(|| format!("AGENT_TASK_CAPTION_{name}"))
-                                .text_size(theme::text_meta())
-                                .text_color(theme::danger())
-                                .child(crate::i18n::text("agent_updates.settings_install_failed")),
-                        )
-                        .child(
-                            Button::new(
-                                SharedString::from(format!("agent-task-retry-{name}")),
-                                crate::i18n::text("ui.retry"),
-                            )
-                            .debug_selector(format!("AGENT_TASK_RETRY_{name}"))
-                            .size(ButtonSize::Sm)
-                            .variant(ButtonVariant::Secondary)
-                            .on_press(move |_, cx| {
-                                let _ = shell.update(cx, |root, cx| {
-                                    root.start_agent_task(name, install, cx);
-                                });
-                            }),
-                        )
-                        .into_any_element(),
-                );
-            }
-            if task.state.active() {
-                return Some(
-                    div()
-                        .debug_selector(|| format!("AGENT_INSTALL_ROW_{name}"))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(spinner(
-                            SharedString::from(format!("agent-install-spinner-{name}")),
-                            12.,
-                            theme::muted(),
-                        ))
-                        .child(
-                            div()
-                                .debug_selector(|| format!("AGENT_TASK_CAPTION_{name}"))
-                                .text_size(theme::text_meta())
-                                .text_color(theme::muted())
-                                .child(crate::i18n::text("agent_updates.settings_installing")),
-                        )
-                        .into_any_element(),
-                );
-            }
-        }
-        let can_install = self
-            .status
-            .as_ref()
-            .is_some_and(|status| status.npm_available)
-            && runner_core::protocol::runtime_metadata::catalog_for(name)
-                .is_some_and(|entry| entry.npm_package.is_some());
-        if !can_install {
-            return None;
-        }
-        let pane = cx.entity();
-        let status = runtime.clone();
-        Some(
-            div()
-                .debug_selector(|| format!("AGENT_INSTALL_ROW_{name}"))
-                .child(
-                    Button::new(
-                        SharedString::from(format!("agent-row-install-{name}")),
-                        crate::i18n::text("onboarding.install"),
-                    )
-                    .debug_selector(format!("AGENT_ROW_INSTALL_{name}"))
-                    .icon("download.svg")
-                    .size(ButtonSize::Sm)
-                    .variant(ButtonVariant::Secondary)
-                    .on_press(move |window, cx| {
-                        pane.update(cx, |this, cx| this.open_install(&status, window, cx));
-                    }),
-                )
-                .into_any_element(),
-        )
     }
 
     pub(super) fn render_update_button(
@@ -471,9 +359,9 @@ impl AgentsPane {
                             .debug_selector(format!("AGENT_TASK_RETRY_{name}"))
                             .size(ButtonSize::Sm)
                             .variant(ButtonVariant::Secondary)
-                            .on_press(move |_, cx| {
+                            .on_press(move |window, cx| {
                                 let _ = shell.update(cx, |root, cx| {
-                                    root.start_agent_task(name, install, cx);
+                                    root.start_agent_task(name, install, window, cx);
                                 });
                             }),
                         )
@@ -658,50 +546,71 @@ impl AgentsPane {
                 page.child(self.mcp.clone())
             })
             .when(self.tab == AgentTab::General, |page| {
+                let task = agent_install::pending_install(&self.tasks, name);
                 page.children(
                     catalog
-                        .filter(|entry| {
-                            !entry.description.is_empty() || !entry.install_url.is_empty()
-                        })
+                        .filter(|entry| !entry.description.is_empty())
                         .map(|entry| {
-                            let description = (!entry.description.is_empty()).then(|| {
-                                runtime_section_caption(
-                                    runner_app::ui::select::runtime_description(
-                                        entry.name,
-                                        &entry.description,
-                                    )
-                                    .resolve(),
+                            runtime_section_caption(
+                                runner_app::ui::select::runtime_description(
+                                    entry.name,
+                                    &entry.description,
                                 )
-                                .debug_selector(|| format!("AGENT_DESCRIPTION_{}", runtime.name))
-                            });
-                            let install = (!entry.install_url.is_empty()).then(|| {
-                                let url = entry.install_url.clone();
-                                div()
-                                    .debug_selector(|| format!("AGENT_INSTALL_{}", runtime.name))
-                                    .child(
-                                        Button::new(
-                                            SharedString::from(format!(
-                                                "agent-install-{}",
-                                                runtime.name
-                                            )),
-                                            crate::i18n::text("ui.install_instructions"),
-                                        )
-                                        .icon("external-link.svg")
-                                        .size(ButtonSize::Sm)
-                                        .variant(ButtonVariant::Ghost)
-                                        .tooltip(entry.install_url.clone())
-                                        .on_press(move |_, cx| cx.open_url(&url)),
-                                    )
-                            });
-                            div()
-                                .flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap_2()
-                                .children(description)
-                                .children(install)
+                                .resolve(),
+                            )
+                            .debug_selector(|| format!("AGENT_DESCRIPTION_{name}"))
                         }),
                 )
+                .children(agent_install::command(runtime, catalog).map(|command| {
+                    let failure = task
+                        .filter(|task| !task.state.active())
+                        .and_then(agent_install::failure_message);
+                    let caption = agent_install::needs_tool(runtime).or_else(|| {
+                        runtime
+                            .can_install
+                            .then(|| crate::i18n::text("onboarding.install_caption").to_owned())
+                    });
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(runtime_section_header(
+                            crate::i18n::text("onboarding.install"),
+                            None,
+                        ))
+                        .child(
+                            div()
+                                .debug_selector(|| format!("AGENT_INSTALL_{name}"))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .bg(theme::bg())
+                                .border_1()
+                                .border_color(theme::border())
+                                .rounded(rems(8. / 16.))
+                                .px_3()
+                                .py_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(theme::UI_MONOSPACE_FONT)
+                                        .text_size(theme::text_ui())
+                                        .text_color(theme::text())
+                                        .child(command),
+                                )
+                                .child(agent_install::actions(
+                                    Surface::Detail,
+                                    runtime,
+                                    catalog,
+                                    task,
+                                    self.shell.clone(),
+                                )),
+                        )
+                        .children(failure.map(|message| runtime_caption(message, true)))
+                        .children(caption.map(runtime_section_caption))
+                }))
                 .child(runtime_section_header(
                     crate::i18n::text("ui.executable"),
                     None,
@@ -1074,7 +983,7 @@ impl Render for AgentsPane {
             self.render_agent_page(runtime, cx)
         } else {
             let lists = if let Some(status) = &self.status {
-                let (installed, not_installed) = partition_runtimes(&status.runtimes);
+                let (installed, not_installed) = partition_runtimes(&status.runtimes, &self.tasks);
                 div()
                     .flex()
                     .flex_col()

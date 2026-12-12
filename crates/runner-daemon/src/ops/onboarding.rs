@@ -286,6 +286,9 @@ mod tests {
     ) -> RuntimeExecutableStatus {
         let command = runtime.command().unwrap_or(runtime.key());
         RuntimeExecutableStatus {
+            install_command: None,
+            can_install: false,
+            install_missing_tool: None,
             name: runtime,
             launch_options: RuntimeLaunchOptions::default(),
             display_name: runtime.display_name().to_string(),

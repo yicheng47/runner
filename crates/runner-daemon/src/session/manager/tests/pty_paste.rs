@@ -45,6 +45,7 @@ static PASTE_SPEC: DeclarativeRuntimeSpec = DeclarativeRuntimeSpec {
     icon: "terminal.svg",
     min_version: None,
     update_args: &[],
+    installer: None,
     npm_package: None,
 };
 static PASTE_ADAPTER: GenericAdapter = GenericAdapter(&PASTE_SPEC);

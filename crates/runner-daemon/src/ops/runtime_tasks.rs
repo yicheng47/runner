@@ -99,6 +99,9 @@ fn start_task(
         core.sessions.discard_unlisted_terminal(&id);
     }
     let task = RuntimeUpdateTask {
+        install_command: (kind == RuntimeTaskKind::Install)
+            .then_some(status.install_command)
+            .flatten(),
         id: id.clone(),
         runtime,
         kind,
@@ -176,7 +179,9 @@ fn start_task(
                     .find(|row| !row.trim().is_empty())
                     .map(|row| row.trim().to_owned())
                     .unwrap_or_default();
-                let waiting = may_need_input(last_output.elapsed(), column);
+                let waiting = may_need_input(last_output.elapsed(), column, || {
+                    core.sessions.terminal_input_hint(&id)
+                });
                 let mut updates = core.sessions.runtime_updates.lock().unwrap();
                 let Some(task) = updates.tasks.iter_mut().find(|task| task.id == id) else {
                     return;
@@ -278,19 +283,41 @@ fn finish(core: &AppCore, id: &str, code: Option<i32>, error: Option<String>) {
         .iter()
         .find(|task| task.id == id)
         .is_some_and(|task| task.state == RuntimeUpdateState::Stopping);
-    let (installed, works) = if stopping_now && kind == RuntimeTaskKind::Install {
-        (None, true)
+    let install = kind == RuntimeTaskKind::Install;
+    let clean_exit = code == Some(0) && error.is_none();
+    let installed = if install && (stopping_now || !clean_exit) {
+        None
     } else {
-        let installed = super::runtime::runtime_probe_version(core, runtime);
-        let works = installed.is_some()
-            || crate::runtime_status::versions::starts_now(
-                runtime,
-                &core.db,
-                &core.runtime_shell_env,
-                &core.runtime_discovery,
-            );
-        (installed, works)
+        super::runtime::runtime_probe_version(core, runtime)
     };
+    let works = !stopping_now
+        || install
+        || installed.is_some()
+        || crate::runtime_status::versions::starts_now(
+            runtime,
+            &core.db,
+            &core.runtime_shell_env,
+            &core.runtime_discovery,
+        );
+    let mut error = error;
+    if install && !stopping_now && clean_exit {
+        let definition = crate::runtimes::adapter(runtime).catalog().unwrap();
+        if let Some(version) = &installed {
+            if let Some(minimum) = definition.min_version.filter(|min| {
+                runner_core::protocol::runtime_metadata::version_below(Some(version), Some(min))
+            }) {
+                error = Some(format!(
+                    "{} {version} is too old. Runner needs {minimum} or newer.",
+                    definition.display_name
+                ));
+            }
+        } else {
+            error = Some(format!(
+                "The installer finished, but {} was not found.",
+                definition.command
+            ));
+        }
+    }
     let running = super::session::live_session_counts(core)
         .ok()
         .and_then(|counts| counts.get(&runtime).copied())
@@ -304,13 +331,13 @@ fn finish(core: &AppCore, id: &str, code: Option<i32>, error: Option<String>) {
     }
     let stopping = task.state == RuntimeUpdateState::Stopping;
     let emit_runtime_changed = !stopping && code == Some(0) && error.is_none();
-    if stopping && (works || kind == RuntimeTaskKind::Install) {
+    if stopping && works {
         updates.tasks.retain(|task| task.id != id);
         core.sessions.discard_unlisted_terminal(id);
     } else {
         task.state = if stopping {
             RuntimeUpdateState::BrokenAfterStop
-        } else if code == Some(0) && error.is_none() {
+        } else if emit_runtime_changed {
             RuntimeUpdateState::Succeeded
         } else {
             RuntimeUpdateState::Failed
@@ -343,14 +370,26 @@ fn finish(core: &AppCore, id: &str, code: Option<i32>, error: Option<String>) {
     drop(updates);
     if emit_runtime_changed {
         core.events.emit("runtime/changed", &());
-        crate::runtime_status::models::request(
-            &core.db,
-            &core.runtime_shell_env,
-            &core.runtime_discovery,
-            &core.events,
-            &[runtime],
-            true,
-        );
+        if install {
+            if let Err(error) = crate::runtime_status::refresh_background_discovery(
+                core.events.clone(),
+                core.db.clone(),
+                core.runtime_shell_env.clone(),
+                core.runtime_discovery.clone(),
+                vec![runtime],
+            ) {
+                log::warn!("post-install discovery failed: {error}");
+            }
+        } else {
+            crate::runtime_status::models::request(
+                &core.db,
+                &core.runtime_shell_env,
+                &core.runtime_discovery,
+                &core.events,
+                &[runtime],
+                true,
+            );
+        }
         if runtime == Runtime::ClaudeCode {
             crate::runtimes::claude_code::accounts::refresh(core);
         }
@@ -387,8 +426,8 @@ fn schedule_clear(core: &AppCore) {
     });
 }
 
-fn may_need_input(quiet: Duration, cursor_column: usize) -> bool {
-    quiet >= Duration::from_secs(2) && cursor_column > 0
+fn may_need_input(quiet: Duration, cursor_column: usize, mode_hint: impl FnOnce() -> bool) -> bool {
+    quiet >= Duration::from_secs(2) && (cursor_column > 0 || mode_hint())
 }
 
 #[cfg(test)]
@@ -397,6 +436,7 @@ mod tests {
 
     fn task(state: RuntimeUpdateState) -> RuntimeUpdateTask {
         RuntimeUpdateTask {
+            install_command: None,
             id: "update".into(),
             runtime: Runtime::Codex,
             kind: RuntimeTaskKind::Update,
@@ -439,10 +479,12 @@ mod tests {
     }
 
     #[test]
-    fn input_guess_requires_two_seconds_and_a_midline_cursor() {
-        assert!(!may_need_input(Duration::from_millis(1999), 10));
-        assert!(!may_need_input(Duration::from_secs(2), 0));
-        assert!(may_need_input(Duration::from_secs(2), 10));
+    fn input_guess_requires_quiet_even_in_raw_mode() {
+        assert!(!may_need_input(Duration::from_millis(1999), 10, || true));
+        assert!(!may_need_input(Duration::from_millis(100), 0, || true));
+        assert!(!may_need_input(Duration::from_secs(2), 0, || false));
+        assert!(may_need_input(Duration::from_secs(2), 10, || false));
+        assert!(may_need_input(Duration::from_secs(2), 0, || true));
     }
 
     #[cfg(unix)]
@@ -638,12 +680,15 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn install_fixture(npm_script: &str) -> (tempfile::TempDir, AppCore) {
+    fn install_fixture(curl_script: &str) -> (tempfile::TempDir, AppCore) {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let npm = dir.path().join("npm");
-        std::fs::write(&npm, npm_script).unwrap();
-        std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let curl = dir.path().join("curl");
+        std::fs::write(&curl, curl_script).unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for cmd in ["bash", "sh", "cat", "chmod", "stty", "dd", "sleep"] {
+            std::os::unix::fs::symlink(format!("/bin/{cmd}"), dir.path().join(cmd)).unwrap();
+        }
         let mut core = crate::test_support::test_core_in(dir.path().into());
         core.sessions = crate::session::SessionManager::new(
             core.runtime_shell_env.clone(),
@@ -657,27 +702,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn install_task_reprobes_and_emits_runtime_changed_on_success() {
-        let dir = tempfile::tempdir().unwrap();
-        let bin_dir = dir.path().display().to_string();
-        let npm_script = format!(
-            "#!/bin/sh\ncat <<'EOF' > {bin_dir}/pi\n#!/bin/sh\necho '9.9.9'\nEOF\nchmod 755 {bin_dir}/pi\necho 'installed @earendil-works/pi-coding-agent'\n"
+        let (_dir, core) = install_fixture(
+            r#"#!/bin/sh
+echo "bin='${0%/*}'"
+cat <<'SCRIPT'
+[ ! -t 1 ] || exit 16
+[ "$PATH" = "$bin" ] || exit 17
+[ -z "$RUNNER_INSTALL_PATH" ] || exit 18
+printf '#!/bin/sh\necho 9.9.9\n' > "$bin/pi"
+chmod 755 "$bin/pi"
+SCRIPT
+"#,
         );
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(dir.path().join("npm"), npm_script).unwrap();
-        std::fs::set_permissions(
-            dir.path().join("npm"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
-
-        let mut core = crate::test_support::test_core_in(dir.path().into());
-        core.sessions = crate::session::SessionManager::new(
-            core.runtime_shell_env.clone(),
-            core.runtime_discovery.clone(),
-            Arc::new(crate::session::pty_runtime::PtyRuntime::new()),
-        );
-        crate::test_support::isolate_runtime_path(&core, Some(dir.path()));
-
+        core.runtime_discovery.write().unwrap().checking = true;
         let mut events = core.events.subscribe();
         let started = start_install(&core, Runtime::Pi).unwrap();
         assert_eq!(started.kind, RuntimeTaskKind::Install);
@@ -698,6 +735,8 @@ mod tests {
             "successful install must emit runtime/changed"
         );
 
+        assert!(core.runtime_discovery.read().unwrap().checking);
+        core.runtime_discovery.write().unwrap().checking = false;
         let status = crate::ops::runtime::runtime_status_list(&core).unwrap();
         let pi = status
             .runtimes
@@ -715,15 +754,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn install_task_failure_retries_and_stopped_install_clears_without_broken_state() {
-        let (dir, core) = install_fixture("#!/bin/sh\necho 'permission denied'\nexit 1\n");
+        let (dir, core) = install_fixture("#!/bin/sh\necho 'permission denied' >&2\nexit 1\n");
         let failed_start = start_install(&core, Runtime::Pi).unwrap();
         let failed = await_task(&core, RuntimeUpdateState::Failed);
         assert_eq!(failed.id, failed_start.id);
         assert_eq!(failed.kind, RuntimeTaskKind::Install);
 
-        // Retry with a slow npm and stop it mid-flight: stopped installs must clear
-        // instead of transitioning into BrokenAfterStop ("Reinstall").
-        std::fs::write(dir.path().join("npm"), "#!/bin/sh\nsleep 30\n").unwrap();
+        assert_eq!(failed.exit_code, Some(1));
+        std::fs::write(dir.path().join("curl"), "#!/bin/sh\nexec sleep 30\n").unwrap();
         let retried = start_install(&core, Runtime::Pi).unwrap();
         assert_ne!(retried.id, failed.id);
         stop(&core, &retried.id).unwrap();
@@ -744,24 +782,121 @@ mod tests {
     }
 
     #[test]
-    fn install_task_rejects_missing_npm_or_non_npm_runtime() {
+    fn install_task_rejects_missing_tools_and_manual_agents() {
         let empty_dir = tempfile::tempdir().unwrap();
         let core = crate::test_support::test_core();
         crate::test_support::isolate_runtime_path(&core, Some(empty_dir.path()));
+        for runtime in [Runtime::Trae, Runtime::Omp] {
+            let error = start_install(&core, runtime).unwrap_err();
+            assert!(error.to_string().contains("manual"));
+        }
+        let (runtime, tool) = if cfg!(windows) {
+            (Runtime::OpenCode, "npm")
+        } else {
+            (Runtime::ClaudeCode, "curl")
+        };
+        let row = super::super::runtime::runtime_status_list(&core)
+            .unwrap()
+            .runtimes
+            .into_iter()
+            .find(|r| r.name == runtime)
+            .unwrap();
+        assert!(row.install_command.is_some());
+        assert!(!row.can_install);
+        assert_eq!(row.install_missing_tool.as_deref(), Some(tool));
+        let error = start_install(&core, runtime).unwrap_err();
+        assert!(error.to_string().contains(tool), "{error}");
+    }
 
-        assert!(start_install(&core, Runtime::Antigravity).is_err());
-        let missing_npm = start_install(&core, Runtime::ClaudeCode).unwrap_err();
-        assert!(missing_npm.to_string().contains("npm"), "{missing_npm}");
+    #[cfg(unix)]
+    #[test]
+    fn install_task_propagates_all_pipeline_failures_and_rejects_missing_binary() {
+        for (script, code) in [
+            ("exit 22", 22),
+            ("echo 'exit 42'", 42),
+            ("echo 'exit 0'", 0),
+        ] {
+            let (_dir, core) = install_fixture(&format!("#!/bin/sh\n{script}\n"));
+            let task = start_install(&core, Runtime::Pi).unwrap();
+            assert_eq!(
+                task.install_command.as_deref(),
+                Some("curl -fsSL https://pi.dev/install.sh | sh")
+            );
+            let failed = await_task(&core, RuntimeUpdateState::Failed);
+            assert_eq!(failed.exit_code, Some(code));
+            if code == 0 {
+                assert_eq!(
+                    failed.message.as_deref(),
+                    Some("The installer finished, but pi was not found.")
+                );
+            }
+            core.sessions.drain_terminal_workers();
+        }
+        let (dir, core) = install_fixture("#!/bin/sh\nexit 0\n");
+        std::fs::remove_file(dir.path().join("cat")).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/false", dir.path().join("cat")).unwrap();
+        start_install(&core, Runtime::Pi).unwrap();
+        let failed = await_task(&core, RuntimeUpdateState::Failed);
+        assert_ne!(failed.exit_code, Some(0));
+        core.sessions.drain_terminal_workers();
+    }
 
-        // Even when npm is on PATH, Antigravity still rejects npm install -g.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let npm = empty_dir.path().join("npm");
-            std::fs::write(&npm, "#!/bin/sh\nexit 0\n").unwrap();
-            std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let err = start_install(&core, Runtime::Antigravity).unwrap_err();
-            assert!(err.to_string().contains("npm"), "{err}");
+    #[cfg(unix)]
+    #[test]
+    fn install_task_requires_a_supported_version_and_clean_exit() {
+        use std::os::unix::fs::PermissionsExt;
+        for (exit, probe, version) in [(22, 0, "9.9.9"), (0, 1, "9.9.9"), (0, 0, "1.2.3")] {
+            let (dir, core) = install_fixture(&format!("#!/bin/sh\nexit {exit}\n"));
+            std::os::unix::fs::symlink("/usr/bin/tar", dir.path().join("tar")).unwrap();
+            let binary = dir.path().join("opencode");
+            std::fs::write(
+                &binary,
+                format!("#!/bin/sh\necho {version}\nexit {probe}\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            start_install(&core, Runtime::OpenCode).unwrap();
+            let failed = await_task(&core, RuntimeUpdateState::Failed);
+            assert_eq!(failed.exit_code, Some(exit));
+            if version == "1.2.3" {
+                assert!(failed.message.as_deref().unwrap().contains("2.1.0"));
+            }
+            core.sessions.drain_terminal_workers();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_task_recognizes_single_key_menu_and_password_at_column_zero() {
+        for mode in ["-icanon", "-echo"] {
+            let (_dir, core) = install_fixture(&format!(
+                r#"#!/bin/sh
+cat <<'SCRIPT'
+stty {mode} < /dev/tty || exit 4
+echo Question
+dd bs=1 count=1 </dev/tty >/dev/null 2>&1
+exit 31
+SCRIPT
+"#
+            ));
+            let task = start_install(&core, Runtime::Pi).unwrap();
+            let waiting = await_task(&core, RuntimeUpdateState::MayNeedInput);
+            assert_eq!(waiting.step, "Question");
+            assert_eq!(
+                core.sessions
+                    .terminal_model(&task.id)
+                    .unwrap()
+                    .cursor_point()
+                    .column
+                    .0,
+                0
+            );
+            core.sessions.desktop_input(&task.id, b"n\r").unwrap();
+            assert_eq!(
+                await_task(&core, RuntimeUpdateState::Failed).exit_code,
+                Some(31)
+            );
+            core.sessions.drain_terminal_workers();
         }
     }
 

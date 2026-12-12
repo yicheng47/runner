@@ -97,7 +97,14 @@ pub(crate) fn status_list_with_events(
     let overrides = db::runtime_overrides(pool)?;
     let launch_options = db::runtime_launch_options(pool)?;
     let path = direct_chat_path(&shell_env);
-    let npm_available = find_executable("npm", &path).is_some();
+    let mut tools = std::collections::HashMap::new();
+    let mut find_tool = |tool: &'static str| {
+        tools
+            .entry(tool)
+            .or_insert_with(|| installer_tool(tool, &path))
+            .clone()
+    };
+    let npm_available = find_tool("npm").is_some();
     let home = runner_core::app_paths::home_dir();
     let result = discovery.result.as_ref();
     let failed = result.is_some_and(|result| !result.outcome.is_success());
@@ -210,7 +217,17 @@ pub(crate) fn status_list_with_events(
                 })
                 .flatten()
                 .map(str::to_owned);
+            let install_missing_tool = runtime.installer.and_then(|installer| {
+                installer_program(installer, cfg!(windows), &mut find_tool)
+                    .err()
+                    .map(str::to_owned)
+            });
             RuntimeExecutableStatus {
+                install_command: runtime
+                    .installer
+                    .map(|installer| installer.command(cfg!(windows))),
+                can_install: runtime.installer.is_some() && install_missing_tool.is_none(),
+                install_missing_tool,
                 launch_options: launch_options
                     .get(runtime.name.key())
                     .cloned()
@@ -439,6 +456,37 @@ pub(crate) fn is_path_isolated(shell_env: &SharedShellEnv) -> bool {
             .get(TEST_ISOLATE_PATH_ENV)
             .is_some_and(|value| value == "1")
     })
+}
+
+pub(crate) fn installer_program(
+    installer: runner_core::protocol::RuntimeInstaller,
+    windows: bool,
+    mut find: impl FnMut(&'static str) -> Option<std::path::PathBuf>,
+) -> std::result::Result<std::path::PathBuf, &'static str> {
+    use runner_core::protocol::WindowsInstaller;
+    if windows {
+        return match installer.windows {
+            WindowsInstaller::PowerShell(_) => find("pwsh.exe")
+                .or_else(|| find("powershell.exe"))
+                .ok_or("PowerShell"),
+            WindowsInstaller::WinGet(_) => find("winget").ok_or("winget"),
+            WindowsInstaller::Npm(_) => find("npm").ok_or("npm"),
+        };
+    }
+    for &tool in installer.unix_tools {
+        find(tool).ok_or(tool)?;
+    }
+    find("bash").ok_or("bash")
+}
+
+pub(crate) fn installer_tool(tool: &str, path: &str) -> Option<std::path::PathBuf> {
+    let resolved = find_executable(tool, path);
+    if tool == "powershell.exe" && resolved.is_none() {
+        let fallback = std::path::PathBuf::from(std::env::var_os("SystemRoot")?)
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        return (fallback.is_absolute() && fallback.is_file()).then_some(fallback);
+    }
+    resolved
 }
 
 pub fn direct_chat_path(shell_env: &LoginShellEnv) -> String {

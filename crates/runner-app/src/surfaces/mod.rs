@@ -1,5 +1,6 @@
 //! App surfaces and the pure helpers each product area owns.
 
+pub(crate) mod agent_install;
 pub(crate) mod agent_recovery;
 pub(crate) mod agent_update;
 pub(crate) mod app_shell;

@@ -2385,6 +2385,7 @@ mod launch_preview_tests {
             icon: "terminal.svg",
             min_version: None,
             update_args: &[],
+            installer: None,
             npm_package: None,
         };
 

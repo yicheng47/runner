@@ -585,7 +585,7 @@ impl Dispatcher {
                                     subscriber.mid_turn = readiness == DeliveryReadiness::Working;
                                     subscriber.attempt = Some(Attempt {
                                         token,
-                                        deadline: now + SUBMIT_DELAY,
+                                        deadline: router.injector.now() + SUBMIT_DELAY,
                                         probe: InputProbe::new(
                                             snapshot
                                                 .as_ref()

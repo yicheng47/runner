@@ -148,7 +148,7 @@ impl NativeRoot {
         cx: &mut Context<Self>,
     ) {
         if !client.is_remote() {
-            self.start_agent_update(runtime, cx);
+            self.start_agent_update(runtime, window, cx);
             return;
         }
         let target = client.target.clone();
@@ -240,18 +240,20 @@ impl NativeRoot {
         .detach();
     }
 
-    pub(crate) fn start_agent_update(&mut self, runtime: Runtime, cx: &mut Context<Self>) {
-        self.start_agent_task(runtime, false, cx);
-    }
-
-    pub(crate) fn start_agent_install(&mut self, runtime: Runtime, cx: &mut Context<Self>) {
-        self.start_agent_task(runtime, true, cx);
+    pub(crate) fn start_agent_update(
+        &mut self,
+        runtime: Runtime,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_agent_task(runtime, false, window, cx);
     }
 
     pub(crate) fn start_agent_task(
         &mut self,
         runtime: Runtime,
         install: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let client = self.core(cx).clone();
@@ -262,11 +264,25 @@ impl NativeRoot {
                 client.runtime_task_start(runtime)
             }
         });
-        cx.spawn(async move |root, cx| {
+        cx.spawn_in(window, async move |root, cx| {
             let result = work.await;
-            let _ = root.update(cx, |root, cx| {
-                if let Err(error) = result {
-                    root.error = Some(error.to_string().into());
+            let _ = root.update_in(cx, |root, window, cx| {
+                match result {
+                    Ok(task)
+                        if install
+                            && task.kind == runner_core::protocol::RuntimeTaskKind::Install =>
+                    {
+                        root.agent_tasks.hidden = false;
+                        let current = root
+                            .agent_tasks
+                            .task(runtime)
+                            .filter(|row| row.id == task.id)
+                            .cloned()
+                            .unwrap_or(task);
+                        root.show_agent_task(current, window, cx);
+                    }
+                    Ok(_) => {}
+                    Err(error) => root.error = Some(error.to_string().into()),
                 }
                 cx.notify();
             });
@@ -274,7 +290,7 @@ impl NativeRoot {
         .detach();
     }
 
-    fn stop_or_dismiss_task(&mut self, task: RuntimeUpdateTask, cx: &mut Context<Self>) {
+    pub(super) fn stop_or_dismiss_task(&mut self, task: RuntimeUpdateTask, cx: &mut Context<Self>) {
         let client = self.core(cx).clone();
         let work = cx.background_spawn(async move {
             if task.state.active() {
@@ -304,7 +320,8 @@ impl NativeRoot {
         let completed = tasks
             .iter()
             .filter(|task| {
-                task.state == State::Succeeded
+                task.kind == runner_core::protocol::RuntimeTaskKind::Update
+                    && task.state == State::Succeeded
                     && !self
                         .agent_tasks
                         .tasks
@@ -415,6 +432,7 @@ impl NativeRoot {
             .child(
                 Button::new("background-task-hide", "×")
                     .debug_selector("BACKGROUND_TASK_HIDE")
+                    .tooltip(text("agent_updates.hide"))
                     .size(ButtonSize::Sm)
                     .variant(ButtonVariant::Ghost)
                     .on_press(move |_, cx| {
@@ -489,6 +507,11 @@ impl NativeRoot {
                                 )
                                 .size(ButtonSize::Sm)
                                 .variant(ButtonVariant::Ghost)
+                                .tooltip(text(if task.state.active() {
+                                    "ui.stop"
+                                } else {
+                                    "ui.dismiss"
+                                }))
                                 .on_press(move |_, cx| {
                                     let _ = closing.update(cx, |root, cx| {
                                         root.stop_or_dismiss_task(close_task.clone(), cx)
@@ -542,7 +565,8 @@ impl NativeRoot {
                                     ],
                                 ),
                                 State::Succeeded => text("agent_updates.finished").into(),
-                                _ => task.message.clone().unwrap_or_else(|| task.step.clone()),
+                                _ => super::agent_install::failure_message(&task)
+                                    .unwrap_or_else(|| task.step.clone()),
                             }),
                     );
                 if matches!(task.state, State::Running | State::Verifying) {
@@ -562,9 +586,10 @@ impl NativeRoot {
                         )
                         .size(ButtonSize::Sm)
                         .variant(ButtonVariant::Secondary)
-                        .on_press(move |_, cx| {
-                            let _ = retry
-                                .update(cx, |root, cx| root.start_agent_task(runtime, install, cx));
+                        .on_press(move |window, cx| {
+                            let _ = retry.update(cx, |root, cx| {
+                                root.start_agent_task(runtime, install, window, cx)
+                            });
                         }),
                     );
                 }
@@ -608,6 +633,7 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.agent_tasks.open = false;
         let remote_terminal = client.and_then(|client| client.task_terminal(&task.id));
         let request = super::agent_update::AgentUpdateRequest {
             task_id: remote_terminal
@@ -618,7 +644,10 @@ impl NativeRoot {
             runtime: task.runtime,
             kind: task.kind,
             display_name: task.runtime.display_name().into(),
-            command: task.runtime.command().unwrap_or_default().into(),
+            command: task
+                .install_command
+                .clone()
+                .unwrap_or_else(|| task.runtime.command().unwrap_or_default().into()),
             installed: task
                 .from_version
                 .clone()
@@ -644,6 +673,7 @@ mod tests {
 
     fn task(runtime: Runtime, state: State) -> RuntimeUpdateTask {
         RuntimeUpdateTask {
+            install_command: None,
             id: runtime.key().into(),
             runtime,
             kind: runner_core::protocol::RuntimeTaskKind::Update,
@@ -696,6 +726,157 @@ mod tests {
         tasks.apply(Vec::new());
         assert!(!tasks.open);
         assert!(!tasks.hidden);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_opens_terminal_then_hidden_input_rejoins_the_same_task() {
+        use crate::surfaces::start_chat::{tests::modal_harness, ChatMode};
+        use std::os::unix::fs::PermissionsExt;
+        let bin = tempfile::tempdir().unwrap();
+        let bash = bin.path().join("bash");
+        std::fs::write(&bash, "#!/bin/sh\nprintf 'Continue? '\nread answer\n[ \"$answer\" = y ] && exit 37\nexit 38\n").unwrap();
+        std::fs::set_permissions(&bash, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&bash, bin.path().join("curl")).unwrap();
+        let mut h = modal_harness(1200., 900., Vec::new(), Vec::new(), ChatMode::Runtime);
+        let runtime = Runtime::ClaudeCode;
+        h.act(|root, window, cx| {
+            root.start_chat_modal = None;
+            let core = root.app_store.read(cx).test_core.clone();
+            core.runtime_shell_env.write().unwrap().path = Some(bin.path().display().to_string());
+            core.runtime_discovery.write().unwrap().checking = false;
+            root.root_focus.focus(window, cx);
+            cx.notify();
+        });
+        let mut previous = None;
+        h.act(|root, window, cx| {
+            previous = window.focused(cx);
+            assert!(previous.is_some());
+            root.start_agent_task(runtime, true, window, cx);
+        });
+        h.wait(
+            |h| h.bounds("AGENT_UPDATE_TERMINAL").is_some(),
+            "focused installer",
+        );
+        let id = h.read_root(|root, cx| {
+            root.agent_update
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .task_id()
+                .to_owned()
+        });
+        h.act(|_, window, cx| assert_ne!(window.focused(cx), previous));
+        h.visual.simulate_keystrokes("escape");
+        h.wait(
+            |h| h.read_root(|root, _| root.agent_update.is_none()),
+            "Escape to hide the installer",
+        );
+        h.wait(
+            |h| {
+                h.read_root(|root, _| {
+                    root.agent_tasks
+                        .task(runtime)
+                        .is_some_and(|task| task.state == State::MayNeedInput)
+                })
+            },
+            "hidden prompt",
+        );
+        h.act(|root, window, cx| {
+            assert!(root.agent_update.is_none());
+            assert_eq!(window.focused(cx), previous);
+            let task = root.agent_tasks.task(runtime).unwrap().clone();
+            assert_eq!(task.id, id);
+            root.show_agent_task(task, window, cx);
+        });
+        h.wait(
+            |h| h.bounds("AGENT_UPDATE_TERMINAL").is_some(),
+            "reattached terminal",
+        );
+        h.visual.simulate_keystrokes("y enter");
+        h.wait(
+            |h| {
+                h.read_root(|root, _| {
+                    root.agent_tasks
+                        .task(runtime)
+                        .is_some_and(|task| task.exit_code == Some(37))
+                })
+            },
+            "answer reaches the original installer",
+        );
+        h.act(|root, window, cx| {
+            root.close_agent_update(window, cx);
+            root.app_store
+                .read(cx)
+                .test_core
+                .sessions
+                .drain_terminal_workers();
+        });
+    }
+
+    #[test]
+    fn escape_hides_installer_over_agent_detail_even_if_settings_regains_focus() {
+        use crate::surfaces::start_chat::{tests::modal_harness, ChatMode};
+        let mut h = modal_harness(1200., 900., Vec::new(), Vec::new(), ChatMode::Runtime);
+        let mut install = task(Runtime::Antigravity, State::Running);
+        install.kind = runner_core::protocol::RuntimeTaskKind::Install;
+        let core = h.read_root(|root, cx| root.app_store.read(cx).test_core.clone());
+        let events: std::sync::Arc<dyn runner_daemon::session::manager::SessionEvents> =
+            std::sync::Arc::new(core.session_events());
+        core.sessions
+            .prepare_unlisted_terminal(&install.id, (80, 24), &core.db, &events)
+            .unwrap();
+        h.act(|root, window, cx| {
+            root.start_chat_modal = None;
+            root.enter_settings_route(Some("agents"), window, cx);
+            root.apply_agent_tasks(vec![install.clone()], window, cx);
+        });
+        h.wait(
+            |h| h.bounds("AGENT_CARD_antigravity").is_some(),
+            "Agents list",
+        );
+        h.act(|root, _, cx| {
+            root.agents_pane_for_test()
+                .unwrap()
+                .update(cx, |pane, cx| pane.open_runtime(install.runtime, cx));
+        });
+        h.wait(
+            |h| h.bounds("AGENT_PAGE_antigravity").is_some(),
+            "agent detail",
+        );
+        for refocus_settings in [false, true] {
+            let mut previous = None;
+            h.act(|root, window, cx| {
+                previous = window.focused(cx);
+                root.show_agent_task(install.clone(), window, cx);
+            });
+            h.wait(
+                |h| h.bounds("AGENT_UPDATE_TERMINAL").is_some(),
+                "installer terminal",
+            );
+            h.act(|root, window, cx| {
+                assert_ne!(window.focused(cx), previous);
+                if refocus_settings {
+                    root.focus_settings_page(window, cx);
+                }
+            });
+            h.visual.simulate_keystrokes("escape");
+            h.wait(
+                |h| h.read_root(|root, _| root.agent_update.is_none()),
+                if refocus_settings {
+                    "installer hidden after Settings regained focus"
+                } else {
+                    "installer hidden from the focused terminal"
+                },
+            );
+            h.act(|root, window, cx| {
+                assert_eq!(root.route, crate::AppRoute::Settings);
+                assert_eq!(window.focused(cx), previous);
+                assert_eq!(root.agent_tasks.task(install.runtime), Some(&install));
+            });
+            assert!(h.bounds("AGENT_PAGE_antigravity").is_some());
+        }
+        core.sessions.drain_terminal_workers();
     }
 
     #[test]

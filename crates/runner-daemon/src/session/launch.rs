@@ -471,9 +471,12 @@ fn windows_batch_command_line<'a>(
 /// common locations users install agent CLIs into. `~/`-prefixed
 /// entries are expanded against the caller-provided HOME at compose
 /// time.
+#[cfg(unix)]
 const FALLBACK_CLI_DIRS: &[&str] = &[
     "~/.local/bin",
     "~/.opencode/bin",
+    "~/.pi/agent/bin",
+    "~/.grok/bin",
     "~/.cargo/bin",
     "~/.npm-global/bin",
     "~/.local/share/mise/shims",
@@ -485,6 +488,7 @@ const FALLBACK_CLI_DIRS: &[&str] = &[
     "~/.local/share/fnm/aliases/default/bin",
 ];
 
+#[cfg(unix)]
 const FALLBACK_SYSTEM_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin"];
 
 /// Compose the launched agent's PATH. Order:
@@ -547,6 +551,45 @@ pub fn compose_path(
         .into_owned()
 }
 
+#[cfg(windows)]
+fn fallback_cli_dirs(home: Option<&Path>) -> Vec<String> {
+    windows_cli_dirs(
+        home,
+        std::env::var_os("LOCALAPPDATA").as_deref().map(Path::new),
+        std::env::var_os("APPDATA").as_deref().map(Path::new),
+    )
+}
+
+#[cfg(any(windows, test))]
+fn windows_cli_dirs(
+    home: Option<&Path>,
+    local: Option<&Path>,
+    roaming: Option<&Path>,
+) -> Vec<String> {
+    let mut dirs = Vec::new();
+    let mut add = |base: Option<&Path>, paths: &[&str]| {
+        if let Some(base) = base.filter(|base| base.is_absolute()) {
+            dirs.extend(paths.iter().map(|dir| base.join(dir).display().to_string()));
+        }
+    };
+    add(
+        home,
+        &[r".local\bin", r".pi\agent\bin", r".grok\bin", r".cargo\bin"],
+    );
+    add(
+        local,
+        &[
+            r"Programs\OpenAI\Codex\bin",
+            r"agy\bin",
+            r"Microsoft\WinGet\Links",
+            "cursor-agent",
+        ],
+    );
+    add(roaming, &["npm"]);
+    dirs
+}
+
+#[cfg(unix)]
 fn fallback_cli_dirs(home: Option<&Path>) -> Vec<String> {
     let mut dirs = FALLBACK_CLI_DIRS
         .iter()
@@ -557,6 +600,7 @@ fn fallback_cli_dirs(home: Option<&Path>) -> Vec<String> {
     dirs
 }
 
+#[cfg(unix)]
 fn nvm_node_bin_dirs(home: Option<&Path>) -> Vec<String> {
     let Some(versions_dir) = home.map(|home| home.join(".nvm/versions/node")) else {
         return Vec::new();
@@ -580,6 +624,7 @@ fn nvm_node_bin_dirs(home: Option<&Path>) -> Vec<String> {
     versions.into_iter().map(|(_, path)| path).collect()
 }
 
+#[cfg(unix)]
 fn node_version_key(version: &str) -> Vec<u64> {
     version
         .trim_start_matches('v')
@@ -592,6 +637,7 @@ fn node_version_key(version: &str) -> Vec<u64> {
 /// pass through unchanged. We intentionally don't shell out for
 /// expansion — keeping it pure makes the function trivially
 /// testable.
+#[cfg(unix)]
 fn expand_home(path: &str, home: Option<&Path>) -> String {
     if let Some(rest) = path.strip_prefix("~/") {
         if let Some(h) = home {
@@ -804,6 +850,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn compose_path_includes_fallback_cli_dirs() {
         // Even with shell_path = None (resolver failed), the
@@ -811,6 +858,8 @@ mod tests {
         let path = compose_path(None, None, None, Some(Path::new("/h")), Some("/usr/bin"));
         for d in [
             "/h/.local/bin",
+            "/h/.pi/agent/bin",
+            "/h/.grok/bin",
             "/h/.cargo/bin",
             "/h/.npm-global/bin",
             "/h/.local/share/mise/shims",
@@ -823,28 +872,40 @@ mod tests {
             "/opt/homebrew/bin",
             "/usr/local/bin",
         ] {
-            #[cfg(unix)]
             assert!(path.contains(d), "fallback {d} missing from {path}");
-            #[cfg(windows)]
-            assert!(
-                std::env::split_paths(&path).any(|entry| entry == Path::new(d)),
-                "fallback {d} missing from {path}"
-            );
         }
     }
 
     #[test]
+    fn windows_fallbacks_use_native_installer_locations() {
+        let home = std::env::temp_dir();
+        let local = home.join("Local");
+        let roaming = home.join("Roaming");
+        let dirs = windows_cli_dirs(Some(&home), Some(&local), Some(&roaming));
+        for path in [
+            home.join(r".local\bin"),
+            home.join(r".pi\agent\bin"),
+            home.join(r".grok\bin"),
+            local.join(r"Programs\OpenAI\Codex\bin"),
+            local.join(r"agy\bin"),
+            local.join(r"Microsoft\WinGet\Links"),
+            local.join("cursor-agent"),
+            roaming.join("npm"),
+        ] {
+            assert!(dirs.contains(&path.display().to_string()), "{path:?}");
+        }
+        assert!(dirs.iter().all(|dir| !dir.contains("Library")
+            && !dir.contains("homebrew")
+            && !dir.contains("/usr/local")));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn expand_home_handles_tilde_and_passthrough() {
         let h = Path::new("/Users/jason");
-        #[cfg(unix)]
         assert_eq!(
             expand_home("~/.cargo/bin", Some(h)),
             "/Users/jason/.cargo/bin"
-        );
-        #[cfg(windows)]
-        assert_eq!(
-            expand_home("~/.cargo/bin", Some(h)),
-            h.join(".cargo/bin").to_string_lossy()
         );
         assert_eq!(expand_home("~", Some(h)), "/Users/jason");
         assert_eq!(expand_home("/abs/path", Some(h)), "/abs/path");
@@ -853,6 +914,7 @@ mod tests {
         assert_eq!(expand_home("~/.cargo/bin", None), "~/.cargo/bin");
     }
 
+    #[cfg(unix)]
     #[test]
     fn compose_path_keeps_shell_entries_before_seed_and_orders_nvm_newest_first() {
         let home = tempfile::tempdir().unwrap();

@@ -528,6 +528,9 @@ variant!(RuntimeCommandSource => Self::Override);
 variant!(RuntimeSignInStatus => Self::SignedIn);
 variant!(RuntimeTaskKind => Self::Install);
 record!(RuntimeExecutableStatus {
+    can_install,
+    install_command,
+    install_missing_tool,
     launch_options,
     name,
     display_name,
@@ -1507,6 +1510,7 @@ fn optional_catalog_account_preserves_older_requests() {
 }
 variant!(RuntimeUpdateState => Self::Running);
 record!(RuntimeUpdateTask {
+    install_command,
     id,
     runtime,
     kind,
@@ -1557,6 +1561,10 @@ fn onboarding_and_install_protocol_fields_default_on_older_payloads() {
     }))
     .unwrap();
     assert!(!legacy_status.npm_available);
+    assert!(!legacy_status.runtimes[0].can_install);
+    assert!(legacy_status.runtimes[0].install_command.is_none());
+    assert!(legacy_status.runtimes[0].install_missing_tool.is_none());
+    assert!(legacy_task.install_command.is_none());
     assert_eq!(
         legacy_status.runtimes[0].sign_in,
         RuntimeSignInStatus::Unknown

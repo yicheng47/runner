@@ -1143,6 +1143,10 @@ impl SessionManager {
             None => Ok(false),
         }
     }
+    pub(crate) fn terminal_input_hint(&self, id: &str) -> bool {
+        self.runtime.terminal_input_hint(id)
+    }
+
     pub(crate) fn terminal_output_sequence(&self, id: &str) -> u64 {
         self.session_state(id)
             .map(|state| state.lock().unwrap().output_seq)

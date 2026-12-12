@@ -129,14 +129,14 @@ An attempt proceeds as follows:
 
 1. Reserve the delivery gate and reread the published unread count. If it is now zero, release the reservation without typing.
 2. Capture the terminal input rows, delivery generation, input revision and turn-start counter. Write the notice using `inject_reserved`.
-3. After the platform submit delay, locate the notice in the changed input rows and send Enter through the same reservation. Release the gate immediately after this submission stage.
+3. After the submit delay, counted from when the write returns, locate the notice in the changed input rows and send Enter through the same reservation. Release the gate immediately after this submission stage.
 4. At the confirmation deadline, compare the current snapshot with the captured one. The dispatcher continues servicing other members while this window runs.
 
 The timing constants are defined in [`router/mod.rs`](../../crates/runner-daemon/src/router/mod.rs) and [`router/dispatch.rs`](../../crates/runner-daemon/src/router/dispatch.rs):
 
 | Timer | Current value | Purpose |
 | --- | --- | --- |
-| `SUBMIT_DELAY` | 80 ms on Unix; 300 ms on Windows | Separate notice text from Enter, including Windows Codex paste-burst suppression. |
+| `SUBMIT_DELAY` | 300 ms | Separate notice text from Enter, past Codex's 120 ms paste-burst window that turns an early Enter into a newline (#753, #1651). |
 | `CONFIRM_WINDOW` | 1.5 s | Wait for evidence that the notice was submitted. |
 | `INPUT_CLEAR_GRACE` | 500 ms | Recheck readiness after input-clear or readiness-change events. |
 | `REDELIVERY_INTERVAL` | 30 s | Reconcile unread backlogs. |

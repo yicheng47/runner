@@ -1,24 +1,23 @@
-use std::time::Duration;
+use crate::surfaces::agent_install::{self, Surface};
 
 use futures::channel::oneshot;
 
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, px, rems, svg, AnyElement, App, ClipboardItem, Context, CursorStyle, Entity,
-    FontWeight, KeyDownEvent, SharedString, Task, WeakEntity, Window,
+    canvas, div, px, rems, svg, AnyElement, App, Context, CursorStyle, Entity, FontWeight,
+    KeyDownEvent, SharedString, Task, WeakEntity, Window,
 };
 use runner_app::ui::button::spinner;
 use runner_app::ui::{
-    app_scrollbar_gutter, Button, ButtonSize, ButtonVariant, IconButton, IconButtonSize,
-    RoleAvatar, Scrollbar,
+    app_scrollbar_gutter, Button, ButtonSize, ButtonVariant, RoleAvatar, Scrollbar,
 };
 use runner_core::protocol::onboarding::{
     CreateStarterCrewArgs, OnboardingStatus, StarterCrewProposal,
 };
 use runner_core::protocol::project::ProjectScope;
 use runner_core::protocol::runtime::{
-    npm_install_command, RuntimeCatalogEntry, RuntimeExecutableStatus, RuntimeRowState,
-    RuntimeSignInStatus, RuntimeStatusResponse, NODEJS_DOWNLOAD_URL,
+    RuntimeCatalogEntry, RuntimeExecutableStatus, RuntimeRowState, RuntimeSignInStatus,
+    RuntimeStatusResponse,
 };
 use runner_core::protocol::{
     runtime_metadata, Runtime, RuntimeTaskKind, RuntimeUpdateState, RuntimeUpdateTask,
@@ -48,11 +47,9 @@ pub(crate) struct SetupState {
     pub(crate) status: Option<RuntimeStatusResponse>,
     pub(crate) catalog: Vec<RuntimeCatalogEntry>,
     pub(crate) proposal: Option<StarterCrewProposal>,
-    pub(crate) copied_runtime: Option<Runtime>,
     pub(crate) scroll: gpui::ScrollHandle,
     pub(crate) agents_scroll: gpui::ScrollHandle,
     agents_scrollbar: Option<Entity<Scrollbar>>,
-    copied_generation: u64,
     telemetry_loading: bool,
     telemetry_loaded_once: bool,
     telemetry_rev: u64,
@@ -146,55 +143,6 @@ fn status_dot(color: gpui::Hsla) -> AnyElement {
         .flex_none()
         .rounded_full()
         .bg(color)
-        .into_any_element()
-}
-
-fn manual_install_detail(name: Runtime, catalog: Option<&RuntimeCatalogEntry>) -> Option<String> {
-    match name {
-        Runtime::Cursor => Some("curl https://cursor.com/install -fsS | bash".to_owned()),
-        _ => catalog
-            .map(|entry| entry.install_url.trim().to_owned())
-            .filter(|url| !url.is_empty()),
-    }
-}
-
-fn copy_text_for(
-    runtime: &RuntimeExecutableStatus,
-    catalog: Option<&RuntimeCatalogEntry>,
-    npm_available: bool,
-) -> Option<String> {
-    if let Some(cmd) = npm_install_command(runtime.name) {
-        return npm_available.then_some(cmd);
-    }
-    manual_install_detail(runtime.name, catalog)
-}
-
-fn setup_copy_button(
-    name: Runtime,
-    cmd: String,
-    copied: bool,
-    root_weak: WeakEntity<NativeRoot>,
-) -> AnyElement {
-    div()
-        .debug_selector(move || format!("SETUP_COPY_{name}"))
-        .child(
-            IconButton::new(
-                SharedString::from(format!("setup-copy-{name}")),
-                if copied { "check.svg" } else { "copy.svg" },
-            )
-            .size(IconButtonSize::Sm)
-            .tooltip(if copied {
-                crate::i18n::text("onboarding.copied")
-            } else {
-                crate::i18n::text("onboarding.copy")
-            })
-            .on_press(move |_, cx| {
-                let cmd = cmd.clone();
-                let _ = root_weak.update(cx, |root, cx| {
-                    root.setup.copy_command(name, cmd, cx);
-                });
-            }),
-        )
         .into_any_element()
 }
 
@@ -618,31 +566,6 @@ impl SetupState {
         cx.notify();
     }
 
-    pub(crate) fn copy_command(
-        &mut self,
-        runtime: Runtime,
-        command: String,
-        cx: &mut Context<NativeRoot>,
-    ) {
-        cx.write_to_clipboard(ClipboardItem::new_string(command));
-        self.copied_runtime = Some(runtime);
-        self.copied_generation += 1;
-        let generation = self.copied_generation;
-        cx.spawn(async move |weak, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(1500))
-                .await;
-            let _ = weak.update(cx, |root, cx| {
-                if root.setup.copied_generation == generation {
-                    root.setup.copied_runtime = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
     pub(crate) fn begin_finish(
         &mut self,
         start_first_chat: bool,
@@ -771,14 +694,16 @@ impl SetupState {
             )
         };
         let status = self.status.as_ref();
-        let npm_available = status.is_some_and(|s| s.npm_available);
         let checking = self.rechecking
             || status.is_some_and(|s| s.shell.checking)
             || (self.loading && status.is_none());
         let runtimes = status.map(|s| s.runtimes.as_slice()).unwrap_or(&[]);
         let installed_count = runtimes
             .iter()
-            .filter(|runtime| setup_row_installed(runtime))
+            .filter(|runtime| {
+                setup_row_installed(runtime)
+                    && agent_install::pending_install(tasks, runtime.name).is_none()
+            })
             .count();
         let count_label = if installed_count > 0 {
             crate::i18n::tf(
@@ -793,7 +718,6 @@ impl SetupState {
             &primary,
             &overflow,
             runtimes.is_empty(),
-            npm_available,
             checking,
             tasks,
             cx,
@@ -1010,7 +934,6 @@ impl SetupState {
         primary: &[RuntimeExecutableStatus],
         overflow: &[RuntimeExecutableStatus],
         runtimes_empty: bool,
-        npm_available: bool,
         checking: bool,
         tasks: &[RuntimeUpdateTask],
         cx: &mut Context<NativeRoot>,
@@ -1050,7 +973,7 @@ impl SetupState {
                 .chain(overflow.iter())
                 .map(|runtime| {
                     let task = tasks.iter().find(|task| task.runtime == runtime.name);
-                    self.render_agent_row(runtime, npm_available, task, root_weak.clone())
+                    self.render_agent_row(runtime, task, root_weak.clone())
                 })
                 .collect();
             let total_rows = primary.len() + overflow_count;
@@ -1092,7 +1015,7 @@ impl SetupState {
                                 .track_scroll(&self.agents_scroll)
                                 .flex()
                                 .flex_col()
-                                .p(rems(4. / 16.))
+                                .px(rems(4. / 16.))
                                 .when(agents_scrolls, |el| el.pr(app_scrollbar_gutter()))
                                 .children(rows),
                         )
@@ -1177,7 +1100,7 @@ impl SetupState {
             .p(rems(4. / 16.))
             .children(primary.iter().map(|runtime| {
                 let task = tasks.iter().find(|task| task.runtime == runtime.name);
-                self.render_agent_row(runtime, npm_available, task, root_weak.clone())
+                self.render_agent_row(runtime, task, root_weak.clone())
             }));
         if overflow_count > 0 {
             let overflow_names = overflow
@@ -1234,17 +1157,12 @@ impl SetupState {
     fn render_agent_row(
         &self,
         runtime: &RuntimeExecutableStatus,
-        npm_available: bool,
         task: Option<&RuntimeUpdateTask>,
         root_weak: WeakEntity<NativeRoot>,
     ) -> AnyElement {
         let name = runtime.name;
         let installed = setup_row_installed(runtime);
         let catalog = self.catalog.iter().find(|entry| entry.name == name);
-        let npm_cmd = npm_install_command(name);
-        let copy_cmd = copy_text_for(runtime, catalog, npm_available);
-        let copied = self.copied_runtime == Some(name);
-
         let install_task = active_setup_install_task(task, installed);
         let (dot_color, badge_text, badge_color, detail_text, detail_mono, right_actions): (
             Option<gpui::Hsla>,
@@ -1254,123 +1172,44 @@ impl SetupState {
             bool,
             Vec<AnyElement>,
         ) = if let Some(task) = install_task {
-            let badge_key = setup_install_task_badge_key(task.state);
-            match task.state {
-                RuntimeUpdateState::Running
-                | RuntimeUpdateState::Verifying
-                | RuntimeUpdateState::Stopping => {
-                    let task_id = task.id.clone();
-                    let root_stop = root_weak.clone();
-                    let step = (!task.step.is_empty()).then(|| task.step.clone());
-                    (
-                        None,
-                        Some(crate::i18n::text(badge_key).into()),
-                        theme::muted(),
-                        step,
-                        true,
-                        vec![
-                            spinner(
-                                SharedString::from(format!("setup-install-spinner-{name}")),
-                                12.,
-                                theme::muted(),
-                            )
-                            .into_any_element(),
-                            div()
-                                .debug_selector(move || format!("SETUP_INSTALL_STOP_{name}"))
-                                .child(
-                                    IconButton::new(
-                                        SharedString::from(format!("setup-install-stop-{name}")),
-                                        "close.svg",
-                                    )
-                                    .size(IconButtonSize::Sm)
-                                    .tooltip(crate::i18n::text("ui.stop"))
-                                    .on_press(move |_, cx| {
-                                        let task_id = task_id.clone();
-                                        let _ = root_stop.update(cx, |root, cx| {
-                                            let core = root.core(cx).clone();
-                                            cx.background_spawn(async move {
-                                                let _ = core.runtime_task_stop(&task_id);
-                                            })
-                                            .detach();
-                                        });
-                                    }),
-                                )
-                                .into_any_element(),
-                        ],
-                    )
-                }
-                RuntimeUpdateState::MayNeedInput => {
-                    let task_dialog = task.clone();
-                    let root_answer = root_weak.clone();
-                    let step = (!task.step.is_empty()).then(|| task.step.clone());
-                    (
-                        Some(theme::warning()),
-                        Some(crate::i18n::text(badge_key).into()),
-                        theme::warning(),
-                        step,
-                        false,
-                        vec![Button::new(
-                            SharedString::from(format!("setup-install-answer-{name}")),
-                            crate::i18n::text("onboarding.answer"),
-                        )
-                        .debug_selector(format!("SETUP_INSTALL_ANSWER_{name}"))
-                        .icon("corner-down-left.svg")
-                        .size(ButtonSize::Sm)
-                        .variant(ButtonVariant::Secondary)
-                        .on_press(move |window, cx| {
-                            let task_dialog = task_dialog.clone();
-                            let _ = root_answer.update(cx, |root, cx| {
-                                root.show_target_task(task_dialog, None, window, cx);
-                            });
-                        })
-                        .into_any_element()],
-                    )
-                }
-                RuntimeUpdateState::Failed | RuntimeUpdateState::BrokenAfterStop => {
-                    let root_retry = root_weak.clone();
-                    let detail = match (task.exit_code, task.message.as_deref()) {
-                        (Some(code), Some(reason)) => Some(crate::i18n::tf(
-                            "onboarding.install_failed_exit",
-                            &[("code", code.to_string()), ("reason", reason.to_owned())],
-                        )),
-                        (_, Some(reason)) => Some(reason.to_owned()),
-                        (Some(code), None) => Some(crate::i18n::tf(
-                            "format.exited_with_code",
-                            &[("code", code.to_string())],
-                        )),
-                        (None, None) => None,
-                    };
-                    (
-                        Some(theme::danger()),
-                        Some(crate::i18n::text(badge_key).into()),
-                        theme::danger(),
-                        detail,
-                        false,
-                        vec![Button::new(
-                            SharedString::from(format!("setup-install-retry-{name}")),
-                            crate::i18n::text("onboarding.retry"),
-                        )
-                        .debug_selector(format!("SETUP_INSTALL_RETRY_{name}"))
-                        .icon("rotate-cw.svg")
-                        .size(ButtonSize::Sm)
-                        .variant(ButtonVariant::Secondary)
-                        .on_press(move |_, cx| {
-                            let _ = root_retry.update(cx, |root, cx| {
-                                root.start_agent_install(name, cx);
-                            });
-                        })
-                        .into_any_element()],
-                    )
-                }
-                RuntimeUpdateState::Succeeded => (
-                    Some(theme::accent()),
-                    Some(crate::i18n::text(badge_key).into()),
-                    theme::accent(),
-                    None,
-                    false,
-                    Vec::new(),
-                ),
-            }
+            let failed = matches!(
+                task.state,
+                RuntimeUpdateState::Failed | RuntimeUpdateState::BrokenAfterStop
+            );
+            let color = match task.state {
+                RuntimeUpdateState::Failed | RuntimeUpdateState::BrokenAfterStop => theme::danger(),
+                RuntimeUpdateState::MayNeedInput => theme::warning(),
+                RuntimeUpdateState::Succeeded => theme::accent(),
+                _ => theme::muted(),
+            };
+            let detail = if failed {
+                agent_install::failure_message(task).or_else(|| {
+                    task.exit_code.map(|code| {
+                        crate::i18n::tf("format.exited_with_code", &[("code", code.to_string())])
+                    })
+                })
+            } else {
+                (!task.step.is_empty() && task.state.active()).then(|| task.step.clone())
+            };
+            (
+                (failed
+                    || matches!(
+                        task.state,
+                        RuntimeUpdateState::MayNeedInput | RuntimeUpdateState::Succeeded
+                    ))
+                .then_some(color),
+                Some(crate::i18n::text(setup_install_task_badge_key(task.state)).into()),
+                color,
+                detail,
+                !failed,
+                vec![agent_install::actions(
+                    Surface::Setup,
+                    runtime,
+                    catalog,
+                    Some(task),
+                    root_weak,
+                )],
+            )
         } else if installed {
             match runtime.sign_in {
                 RuntimeSignInStatus::SignedIn => (
@@ -1420,91 +1259,25 @@ impl SetupState {
                     Vec::new(),
                 ),
             }
-        } else if let Some(cmd) = npm_cmd {
-            if npm_available {
-                let mut actions = Vec::new();
-                if let Some(copy) = copy_cmd {
-                    actions.push(setup_copy_button(name, copy, copied, root_weak.clone()));
-                }
-                let root_install = root_weak.clone();
-                actions.push(
-                    Button::new(
-                        SharedString::from(format!("setup-install-{name}")),
-                        crate::i18n::text("onboarding.install"),
-                    )
-                    .debug_selector(format!("SETUP_INSTALL_{name}"))
-                    .icon("download.svg")
-                    .size(ButtonSize::Sm)
-                    .variant(ButtonVariant::Secondary)
-                    .on_press(move |_, cx| {
-                        let _ = root_install.update(cx, |root, cx| {
-                            root.start_agent_install(name, cx);
-                        });
-                    })
-                    .into_any_element(),
-                );
-                (
-                    Some(theme::faint()),
-                    Some(crate::i18n::text("onboarding.not_installed").into()),
-                    theme::muted(),
-                    Some(cmd),
-                    true,
-                    actions,
-                )
-            } else {
-                (
-                    Some(theme::faint()),
-                    Some(crate::i18n::text("onboarding.not_installed").into()),
-                    theme::muted(),
-                    Some(crate::i18n::text("onboarding.no_npm_detail").into()),
-                    false,
-                    vec![Button::new(
-                        SharedString::from(format!("setup-nodejs-{name}")),
-                        crate::i18n::text("onboarding.nodejs"),
-                    )
-                    .debug_selector(format!("SETUP_NODEJS_{name}"))
-                    .icon("arrow-up-right.svg")
-                    .size(ButtonSize::Sm)
-                    .variant(ButtonVariant::Secondary)
-                    .on_press(|_, cx| cx.open_url(NODEJS_DOWNLOAD_URL))
-                    .into_any_element()],
-                )
-            }
         } else {
-            let mut actions = Vec::new();
-            if let Some(cmd) = copy_cmd {
-                actions.push(setup_copy_button(name, cmd, copied, root_weak.clone()));
+            let mut badge = crate::i18n::text("onboarding.not_installed").to_owned();
+            if let Some(needs) = agent_install::needs_tool(runtime) {
+                badge.push_str(" · ");
+                badge.push_str(&needs);
             }
-            if let Some(url) = catalog
-                .map(|entry| entry.install_url.clone())
-                .filter(|url| !url.is_empty())
-                .or_else(|| {
-                    runtime_metadata::catalog_for(name)
-                        .map(|entry| entry.install_url.to_owned())
-                        .filter(|url| !url.is_empty())
-                })
-            {
-                actions.push(
-                    Button::new(
-                        SharedString::from(format!("setup-guide-{name}")),
-                        crate::i18n::text("onboarding.guide"),
-                    )
-                    .debug_selector(format!("SETUP_GUIDE_{name}"))
-                    .icon("arrow-up-right.svg")
-                    .size(ButtonSize::Sm)
-                    .variant(ButtonVariant::Secondary)
-                    .on_press(move |_, cx| cx.open_url(&url))
-                    .into_any_element(),
-                );
-            }
-            let detail = manual_install_detail(name, catalog);
             (
                 Some(theme::faint()),
-                Some(crate::i18n::text("onboarding.not_installed").into()),
+                Some(badge),
                 theme::muted(),
-                detail,
+                agent_install::command(runtime, catalog),
                 true,
-                actions,
+                vec![agent_install::actions(
+                    Surface::Setup,
+                    runtime,
+                    catalog,
+                    None,
+                    root_weak,
+                )],
             )
         };
 
@@ -1515,7 +1288,7 @@ impl SetupState {
         div()
             .debug_selector(move || format!("SETUP_AGENT_ROW_{name}"))
             .w_full()
-            .min_h(rems(44. / 16.))
+            .min_h(rems(46. / 16.))
             .px(rems(10. / 16.))
             .py(rems(6. / 16.))
             .flex()

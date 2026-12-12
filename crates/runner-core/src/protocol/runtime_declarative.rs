@@ -1,5 +1,5 @@
 use super::model::Runtime;
-use super::runtime::{RuntimeCapabilities, RuntimeCatalog};
+use super::runtime::{RuntimeCapabilities, RuntimeCatalog, RuntimeInstaller};
 use super::runtime_metadata::Permissions;
 use super::runtime_options::{default_effort, default_model_option, plain_option};
 
@@ -90,6 +90,7 @@ pub struct DeclarativeRuntimeSpec {
     pub icon: &'static str,
     pub min_version: Option<&'static str>,
     pub update_args: &'static [&'static str],
+    pub installer: Option<RuntimeInstaller>,
     pub npm_package: Option<&'static str>,
 }
 
@@ -113,6 +114,7 @@ impl DeclarativeRuntimeSpec {
             skills_dirs: self.skills_dirs,
             update_args: self.update_args,
             min_version: self.min_version,
+            installer: self.installer,
             npm_package: self.npm_package,
             description: self.description,
             install_url: self.install_url,
@@ -185,6 +187,7 @@ pub const DECLARATIVE_SPECS: &[DeclarativeRuntimeSpec] = &[DeclarativeRuntimeSpe
     icon: "omp.svg",
     min_version: Some("19.4.11"),
     update_args: &[],
+    installer: None,
     npm_package: None,
 }];
 
@@ -238,6 +241,7 @@ mod tests {
         icon: "demo.svg",
         min_version: Some("1.0.0"),
         update_args: &["update"],
+        installer: None,
         npm_package: Some("@demo/cli"),
     };
 
