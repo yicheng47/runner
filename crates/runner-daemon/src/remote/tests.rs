@@ -433,7 +433,7 @@ impl Service {
                         listings.fetch_add(1, Ordering::SeqCst);
                         status = list_code.load(Ordering::SeqCst);
                         if status == 200 {
-                            serde_json::json!({"hosts":[{"id":"2","name":"Remote Peer","fingerprint":"peer-fp","online":true}]})
+                            serde_json::json!({"hosts":[{"id":"2","name":"Remote Peer","fingerprint":"630d cd29 66c4 3366 9112","online":true}]})
                         } else {
                             serde_json::json!({"code":"unavailable"})
                         }
@@ -2789,7 +2789,8 @@ async fn host_and_client_recover_when_proxy_shuts_down_or_switches_port_without_
     .await;
     let computers = handle.computers().await.unwrap();
     assert_eq!(computers.len(), 1);
-    assert_eq!(computers[0].id, "2");
+    assert_eq!(computers[0].id, "630d cd29 66c4 3366 9112");
+    assert_eq!(computers[0].relay_host_id.as_deref(), Some("2"));
     let credential =
         serde_json::from_slice::<store::Secrets>(&store.get(&service.origin).unwrap().unwrap())
             .unwrap()

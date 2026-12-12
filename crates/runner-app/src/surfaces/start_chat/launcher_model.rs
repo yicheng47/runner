@@ -29,10 +29,38 @@ pub(crate) struct RecentStore {
 
 const FILE: &str = "launcher-recent.json";
 
+fn migrate_remote_keys<T>(entries: &mut BTreeMap<String, T>) -> bool {
+    let legacy: Vec<_> = entries
+        .extract_if(.., |key, _| {
+            key.strip_prefix("remote:")
+                .and_then(|key| key.split_once(':'))
+                .is_some_and(|(id, fp)| {
+                    id.parse::<u64>().is_ok() && runner_core::remote::valid_fingerprint(fp)
+                })
+        })
+        .collect();
+    if legacy.is_empty() {
+        return false;
+    }
+    for (key, value) in legacy {
+        let (_, fingerprint) = key.rsplit_once(':').unwrap();
+        entries
+            .entry(format!("remote:{fingerprint}"))
+            .or_insert(value);
+    }
+    true
+}
+
 impl RecentStore {
     pub(crate) fn load(directory: &Path) -> Self {
         if let Ok(text) = fs::read_to_string(directory.join(FILE)) {
-            return serde_json::from_str(&text).unwrap_or_default();
+            let mut store: Self = serde_json::from_str(&text).unwrap_or_default();
+            let computers = migrate_remote_keys(&mut store.computers);
+            let crews = migrate_remote_keys(&mut store.crews);
+            if computers || crews {
+                let _ = store.save(directory);
+            }
+            return store;
         }
         let mut store = Self::default();
         if let Ok(text) = fs::read_to_string(directory.join("start-chat-recent-runtimes")) {
@@ -377,6 +405,42 @@ mod tests {
             ["Coder", "Codex", "Team codex", "Decode"]
         );
     }
+    #[test]
+    fn v021_remote_launcher_history_uses_the_embedded_fingerprint_without_a_relay_list() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(FILE);
+        fs::write(
+            &path,
+            r#"{
+            "computers": {
+                "local":[{"key":{"Agent":"codex"},"used_at":1}],
+                "remote:2:300c 9c96 03b9 2a4b 39ed":[{"key":{"Role":"reviewer"},"used_at":2}]
+            },
+            "crews": {
+                "remote:2:300c 9c96 03b9 2a4b 39ed":[{"id":"duo","used_at":3}],
+                "remote:4:1111 2222 3333 4444 5555":[{"id":"old","used_at":4}],
+                "remote:1111 2222 3333 4444 5555":[{"id":"new","used_at":5}]
+            }
+        }"#,
+        )
+        .unwrap();
+        let store = RecentStore::load(directory.path());
+        let host = "remote:300c 9c96 03b9 2a4b 39ed";
+        assert_eq!(
+            store.entries(host)[0].key,
+            EntryKey::Role("reviewer".into())
+        );
+        assert_eq!(store.entries(host)[0].used_at, Some(2));
+        assert_eq!(store.crews(host)[0].id, "duo");
+        assert_eq!(store.crews("remote:1111 2222 3333 4444 5555")[0].id, "new");
+        assert_eq!(store.entries("local")[0].used_at, Some(1));
+        let saved: RecentStore = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved.computers.len(), 2);
+        assert_eq!(saved.crews.len(), 2);
+        assert_eq!(saved.entries(host)[0].used_at, Some(2));
+        assert_eq!(saved.crews(host)[0].used_at, 3);
+    }
+
     #[test]
     fn migration_preserves_order_and_computers_are_isolated() {
         let directory = tempfile::tempdir().unwrap();

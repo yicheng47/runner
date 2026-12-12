@@ -596,8 +596,9 @@ impl AppStore {
             // background OS thread when tests apply themes or open `NativeRoot`.
             bridge.set_sync_palette(true);
         }
+        let store = cx.weak_entity();
         let remote_clients = cx.new(|cx| {
-            crate::surfaces::remote_client::model::ClientState::new(host.client.clone(), cx)
+            crate::surfaces::remote_client::model::ClientState::new(host.client.clone(), store, cx)
         });
         let terminal_updates = cx.new(|_| TerminalUpdates);
         bridge.set_graphics_observer(crate::terminal::graphics::TerminalTextureCache::observer(
