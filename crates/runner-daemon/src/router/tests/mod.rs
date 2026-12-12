@@ -29,6 +29,8 @@ struct FakeState {
     confirmed: usize,
     rechecks: usize,
     recheck_releases: bool,
+    clock: Option<Instant>,
+    write_delay: Duration,
 }
 #[derive(Default)]
 struct Fake(Mutex<FakeState>);
@@ -80,6 +82,10 @@ impl StdinInjector for Fake {
             }
         } else {
             state.input = String::from_utf8_lossy(bytes).into_owned();
+            let delay = state.write_delay;
+            if let Some(clock) = state.clock.as_mut() {
+                *clock += delay;
+            }
         }
         Ok(true)
     }
@@ -161,6 +167,9 @@ impl StdinInjector for Fake {
     fn synthesize_report_busy(&self, _: &str) {
         self.0.lock().unwrap().busy += 1;
     }
+    fn now(&self) -> Instant {
+        self.0.lock().unwrap().clock.unwrap_or_else(Instant::now)
+    }
 }
 impl RouterUiNotifier for Fake {
     fn delivery_blocked(&self, event: &DeliveryBlockedEvent) {
@@ -196,6 +205,7 @@ impl Fixture {
         )
         .unwrap();
         router.register_sessions(&[("lead".into(), "L".into()), ("worker".into(), "W".into())]);
+        port.0.lock().unwrap().clock = Some(now);
         Self {
             router,
             port,
@@ -237,6 +247,7 @@ impl Fixture {
     }
     fn after(&mut self, duration: Duration) {
         self.now += duration;
+        self.port.0.lock().unwrap().clock = Some(self.now);
         self.tick(None);
     }
     fn readiness(&self, readiness: DeliveryReadiness) {
@@ -359,6 +370,19 @@ fn attempts_use_current_backlog_and_submit_at_the_deadline() {
     f.after(dispatch::CONFIRM_WINDOW);
     f.after(SUBMIT_DELAY);
     assert!(f.writes()[2].contains("3 new messages"));
+}
+
+#[test]
+fn the_enter_delay_starts_when_the_notice_write_returns() {
+    let mut f = Fixture::new();
+    let write = Duration::from_millis(250);
+    f.port.0.lock().unwrap().write_delay = write;
+    f.backlog(1);
+    assert_eq!(f.writes().len(), 1);
+    f.after(write + SUBMIT_DELAY - Duration::from_millis(1));
+    assert_eq!(f.writes().len(), 1);
+    f.after(Duration::from_millis(1));
+    assert_eq!(f.writes()[1], "\r");
 }
 
 #[test]
@@ -2123,11 +2147,14 @@ mod report {
     }
     impl Reports {
         fn new() -> Self {
+            let now = Instant::now();
+            let port = Fake::default();
+            port.0.lock().unwrap().clock = Some(now);
             Self {
-                port: Fake::default(),
+                port,
                 lines: Lines::default(),
                 dispatcher: ReportDispatcher::default(),
-                now: Instant::now(),
+                now,
             }
         }
         fn tick(&mut self) -> Option<Instant> {
@@ -2135,6 +2162,7 @@ mod report {
         }
         fn wait(&mut self, by: Duration) -> Option<Instant> {
             self.now += by;
+            self.port.0.lock().unwrap().clock = Some(self.now);
             self.tick()
         }
         /// Type, press Enter and confirm one report.
@@ -2192,6 +2220,20 @@ mod report {
         assert!(r.dispatcher.pending("C").is_empty());
         r.wait(Duration::from_secs(60));
         assert_eq!(r.typed().len(), 1);
+    }
+
+    #[test]
+    fn a_reports_enter_delay_starts_when_its_write_returns() {
+        let mut r = Reports::new();
+        let write = Duration::from_millis(250);
+        r.port.0.lock().unwrap().write_delay = write;
+        r.dispatcher.queue("C", "m1", ReportKind::State);
+
+        assert_eq!(r.tick(), Some(r.now + write + SUBMIT_DELAY));
+        r.wait(write + SUBMIT_DELAY - Duration::from_millis(1));
+        assert_eq!(r.enters(), 0);
+        r.wait(Duration::from_millis(1));
+        assert_eq!(r.enters(), 1);
     }
 
     #[test]

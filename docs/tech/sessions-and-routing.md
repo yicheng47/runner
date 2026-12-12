@@ -400,7 +400,7 @@ An initial notification can be attempted while the agent is busy if the other ga
 ### Submit, confirm, and retry
 
 1. Reserve the session's delivery generation, recheck that unread messages remain, and capture terminal rows, input revision and turn-start counter.
-2. Write the notice. Keep the reservation until the scheduled Enter: 80 ms on Unix, 300 ms on Windows in this revision.
+2. Write the notice. Keep the reservation until the scheduled Enter, 300 ms later in this revision.
 3. Send Enter through the same reservation and release the gate. Wait a 1.5-second confirmation window without holding up user input or other members.
 4. Compare the terminal probe and runtime evidence. An unchanged generation/input revision plus a new turn-start counter or a cleared notice is `Confirmed`. The manager can publish a synthetic busy transition for that wake.
 5. If the notice is positively still in the input, attempt one more Enter only under the unchanged-input guards. If it remains, mark `Unsubmitted`, pause, and wait for the input to clear. Unknown evidence or intervening local input is `Unverified` and does not justify another Enter.

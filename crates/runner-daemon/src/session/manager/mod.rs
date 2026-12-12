@@ -84,7 +84,7 @@ const RECENT_LOCAL_INPUT_WINDOW: Duration = Duration::from_secs(2);
 #[cfg(test)]
 mod tests;
 
-// Router delivery normally holds the gate for its 80 ms submit delay. Five
+// Router delivery normally holds the gate for its 300 ms submit delay. Five
 // seconds also clears the 500 ms input-flush grace comfortably under load.
 const DIRECT_INPUT_GATE_TIMEOUT: Duration = Duration::from_secs(5);
 const RUNNER_STATUS_APPEND_MAX_ATTEMPTS: usize = 8;

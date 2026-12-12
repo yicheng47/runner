@@ -444,7 +444,7 @@ impl ReportDispatcher {
                         seq,
                         mission,
                         token,
-                        deadline: now + SUBMIT_DELAY,
+                        deadline: port.now() + SUBMIT_DELAY,
                         probe: InputProbe::new(
                             snapshot
                                 .as_ref()
