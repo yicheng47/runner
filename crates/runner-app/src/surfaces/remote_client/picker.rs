@@ -230,7 +230,7 @@ impl RemoteClient {
             computers.insert(0, this);
         }
         if let Some(remote) = &self.workspace {
-            if !computers.iter().any(|c| c.id == remote.computer.id) {
+            if !signed_in || clients.read(cx).pairing_target(&remote.computer).is_none() {
                 computers.push(remote.computer.clone());
             }
         }

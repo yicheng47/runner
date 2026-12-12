@@ -34,6 +34,7 @@ struct Relay {
     directory_error: AtomicBool,
     directory_unavailable: AtomicBool,
     host_offline: AtomicBool,
+    expected_host_id: AtomicU64,
     opens: AtomicU32,
     writer: Arc<WriteGate>,
     closes: Arc<StdMutex<Vec<u16>>>,
@@ -116,10 +117,14 @@ impl Service for Relay {
     fn open<'a>(
         &'a self,
         _: &'a Context,
-        _: &'a str,
+        host_id: &'a str,
     ) -> BoxFuture<'a, std::result::Result<(transport::Socket, Option<u64>), transport::Failure>>
     {
         Box::pin(async move {
+            assert_eq!(
+                host_id,
+                self.expected_host_id.load(Ordering::Relaxed).to_string()
+            );
             self.opens.fetch_add(1, Ordering::Relaxed);
             if let Some(failure) = self.next_open_failure.lock().unwrap().take() {
                 return Err(failure);
@@ -261,7 +266,8 @@ impl Fixture {
         let relay = Arc::new(Relay {
             tx: tx.clone(),
             hosts: StdMutex::new(vec![Computer {
-                id: "2".into(),
+                id: fingerprint.clone(),
+                relay_host_id: Some("2".into()),
                 name: "host".into(),
                 fingerprint,
                 online: true,
@@ -271,6 +277,7 @@ impl Fixture {
             directory_error: AtomicBool::new(false),
             directory_unavailable: AtomicBool::new(false),
             host_offline: AtomicBool::new(false),
+            expected_host_id: AtomicU64::new(2),
             opens: AtomicU32::new(0),
             writer: Default::default(),
             closes: closes.clone(),
@@ -427,6 +434,14 @@ impl Fixture {
             cancel,
             store,
         }
+    }
+    fn fingerprint(&self) -> String {
+        self.relay.hosts.lock().unwrap()[0].fingerprint.clone()
+    }
+    fn replace_host_key(&self, fingerprint: String) {
+        let mut hosts = self.relay.hosts.lock().unwrap();
+        hosts[0].id = fingerprint.clone();
+        hosts[0].fingerprint = fingerprint;
     }
     async fn pair(&self) {
         self.client
@@ -1252,7 +1267,7 @@ async fn reset_deletes_every_private_key_shard_and_keeps_identity_and_enrollment
 async fn changed_listing_is_not_paired_and_reset_deletes_client_keys() {
     let fixture = Fixture::new().await;
     fixture.pair().await;
-    fixture.relay.hosts.lock().unwrap()[0].fingerprint = "changed".into();
+    fixture.replace_host_key(remote::fingerprint(&[9; 32]));
     *fixture.client.0.directory.lock().await = None;
     assert!(!fixture.client.computers().await.unwrap()[0].paired);
     fixture.client.overview("2".into()).await.unwrap();
@@ -1741,13 +1756,134 @@ async fn initial_route_refusal_reaches_the_request_and_old_generation_input_is_d
 }
 
 #[tokio::test]
+async fn key_update_with_an_empty_cache_preserves_other_computers_on_disk() {
+    let fixture = Fixture::new().await;
+    fixture.pair().await;
+    let first = fixture.fingerprint();
+    let mut key = fixture.client.keys().await.unwrap().0[&first].clone();
+    key.public = remote::HostKey::generate().unwrap().public;
+    let second = remote::fingerprint(&key.public);
+    let host = Computer {
+        id: second.clone(),
+        fingerprint: second.clone(),
+        relay_host_id: Some("3".into()),
+        ..Default::default()
+    };
+    {
+        let mut cached = fixture.client.cached().await;
+        cached.keys = None;
+        cached.local = Default::default();
+    }
+    fixture
+        .client
+        .update_key(second.clone(), Some(key), &[host])
+        .await
+        .unwrap();
+    let saved = directory::LocalDirectory::load(fixture.root.path()).unwrap();
+    assert_eq!(saved.relay_id(&first), Some("2"));
+    assert_eq!(saved.relay_id(&second), Some("3"));
+    fixture.client.cached().await.keys = None;
+    fixture.client.forget(first.clone()).await.unwrap();
+    let saved = directory::LocalDirectory::load(fixture.root.path()).unwrap();
+    assert_eq!(saved.relay_id(&first), None);
+    assert_eq!(saved.relay_id(&second), Some("3"));
+}
+
+#[tokio::test]
+async fn forget_after_identity_reset_removes_the_previous_pairing_and_route() {
+    for target in ["old", "replacement", "numeric"] {
+        let fixture = Fixture::new().await;
+        fixture.pair().await;
+        let old = fixture.fingerprint();
+        let route = fixture.client.route(&old).await.unwrap();
+        let replacement = remote::fingerprint(&[9; 32]);
+        fixture.replace_host_key(replacement.clone());
+        fixture.client.clear_directory().await;
+        let list = fixture.client.computers().await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, replacement);
+        assert!(!list[0].paired);
+        assert!(fixture.client.keys().await.unwrap().0.contains_key(&old));
+        if target != "replacement" {
+            route.cancel.cancel();
+        }
+        let id = match target {
+            "old" => old.clone(),
+            "replacement" => replacement,
+            _ => "2".into(),
+        };
+        fixture.client.forget(id).await.unwrap();
+        assert!(route.cancel.is_cancelled());
+        assert!(!fixture.client.0.routes.lock().unwrap().contains_key(&old));
+        assert!(ClientKeys::load(fixture.store.as_ref())
+            .unwrap()
+            .0
+            .is_empty());
+        assert_eq!(
+            directory::LocalDirectory::load(fixture.root.path())
+                .unwrap()
+                .relay_id(&old),
+            None
+        );
+        fixture.relay.hosts.lock().unwrap().clear();
+        fixture.client.clear_directory().await;
+        assert!(fixture.client.computers().await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn reenrollment_replaces_the_route_and_dials_the_online_relay_id() {
+    let fixture = Fixture::new().await;
+    fixture.pair().await;
+    let fingerprint = fixture.fingerprint();
+    let old = fixture.client.route(&fingerprint).await.unwrap();
+    assert_eq!(old.relay_host_id.as_deref(), Some("2"));
+    {
+        let mut hosts = fixture.relay.hosts.lock().unwrap();
+        let mut live = hosts[0].clone();
+        live.relay_host_id = Some("42".into());
+        hosts[0].online = false;
+        hosts.push(live);
+    }
+    fixture.client.clear_directory().await;
+    let list = fixture.client.computers().await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert!(list[0].online && list[0].paired);
+    assert_eq!(list[0].relay_host_id.as_deref(), Some("42"));
+    assert_eq!(list[0].relay_host_aliases, ["2"]);
+    assert!(old.cancel.is_cancelled());
+    assert_eq!(
+        directory::LocalDirectory::load(fixture.root.path())
+            .unwrap()
+            .relay_id(&fingerprint),
+        Some("42")
+    );
+    fixture.relay.expected_host_id.store(42, Ordering::Relaxed);
+    let attachment = fixture
+        .client
+        .attach(RemoteTerminal {
+            computer: fingerprint.clone(),
+            ..terminal_config()
+        })
+        .await
+        .unwrap();
+    assert_eq!(attachment.snapshot.bytes, b"screen");
+    assert_eq!(
+        fixture.client.active_route("2").unwrap().fingerprint,
+        fingerprint
+    );
+    fixture.client.overview("2".into()).await.unwrap();
+    assert_eq!(fixture.relay.opens.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
 async fn host_identity_reset_leaves_the_new_listing_unpaired() {
     let fixture = Fixture::new().await;
     fixture.pair().await;
     let identity = Identity::generate().unwrap();
     let fingerprint = remote::fingerprint(&identity.host_key().unwrap().public);
     fixture.host(HostCommand::ResetIdentity(identity)).await;
-    fixture.relay.hosts.lock().unwrap()[0].fingerprint = fingerprint;
+    fixture.replace_host_key(fingerprint);
     *fixture.client.0.directory.lock().await = None;
     assert!(!fixture.client.computers().await.unwrap()[0].paired);
     assert!(fixture
@@ -1799,7 +1935,7 @@ async fn host_clipboard_writes_reach_the_viewer_whole_under_the_remote_address()
         .unwrap();
         assert_eq!(
             event.payload["session_id"],
-            remote::terminal_address("2", "session")
+            remote::terminal_address(&fixture.fingerprint(), "session")
         );
         assert_eq!(event.payload["target"], "selection");
         assert!(event.payload["text"] == text.as_str());
@@ -2081,6 +2217,67 @@ async fn ipc_fixture(
 }
 
 #[tokio::test]
+async fn saved_computer_is_offline_after_restarting_without_a_relay_row_and_can_be_forgotten() {
+    let fixture = Fixture::new().await;
+    fixture.pair().await;
+    let fingerprint = fixture.fingerprint();
+    let restarted = Client::new(
+        fixture.root.path().into(),
+        fixture.store.clone(),
+        fixture.status.subscribe(),
+        Default::default(),
+        fixture.cancel.child_token(),
+        transport::HttpClient::new(),
+        watch::channel(liveness::PowerSnapshot::awake()).1,
+        watch::channel(0u64).1,
+        Clock::default(),
+    );
+    fixture.relay.hosts.lock().unwrap().clear();
+    assert!(restarted.0.service.set(fixture.relay.clone()).is_ok());
+    let list = restarted.computers().await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, fingerprint);
+    assert!(list[0].paired && !list[0].online);
+    assert!(list[0].relay_host_id.is_none());
+    assert!(restarted
+        .overview(fingerprint)
+        .await
+        .unwrap_err()
+        .contains("offline"));
+    assert_eq!(fixture.relay.opens.load(Ordering::Relaxed), 1);
+    restarted.forget("2".into()).await.unwrap();
+    assert!(restarted.computers().await.unwrap().is_empty());
+    assert_eq!(
+        directory::LocalDirectory::load(fixture.root.path()).unwrap(),
+        directory::LocalDirectory::default()
+    );
+}
+
+#[tokio::test]
+async fn remote_protocol_accepts_the_fingerprint_and_legacy_id_on_one_route() {
+    let fixture = Fixture::new().await;
+    let fingerprint = fixture.fingerprint();
+    fixture
+        .client
+        .pair(fingerprint.clone(), Secret("012345".into()))
+        .await
+        .unwrap();
+    let (_root, _server, ipc) = ipc_fixture(&fixture).await;
+    tokio::task::spawn_blocking(move || {
+        let computers = ipc.remote_computers().unwrap();
+        assert_eq!(computers.len(), 1);
+        assert_eq!(computers[0].id, fingerprint);
+        assert_eq!(computers[0].relay_host_id.as_deref(), Some("2"));
+        assert!(computers[0].paired);
+        ipc.remote_overview("2".into()).unwrap();
+        ipc.remote_overview(fingerprint).unwrap();
+    })
+    .await
+    .unwrap();
+    assert_eq!(fixture.relay.opens.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
 async fn queued_input_rejections_and_teardown_reach_the_scoped_ipc_error_event() {
     for failure in ["bytes", "teardown"] {
         let fixture = Fixture::without_ping().await;
@@ -2092,7 +2289,7 @@ async fn queued_input_rejections_and_teardown_reach_the_scoped_ipc_error_event()
             "bytes" => {
                 fixture.relay.writer.blocked.store(true, Ordering::Release);
                 ipc.input(
-                    &remote::terminal_address("2", "session"),
+                    &remote::terminal_address(&fixture.fingerprint(), "session"),
                     &vec![b'x'; c::MAX_MESSAGE_SIZE + 64 * 1024],
                 )
                 .unwrap();
@@ -2129,7 +2326,7 @@ async fn queued_input_rejections_and_teardown_reach_the_scoped_ipc_error_event()
         .expect(failure);
         assert_eq!(
             event.payload["session_id"],
-            remote::terminal_address("2", "session")
+            remote::terminal_address(&fixture.fingerprint(), "session")
         );
         assert!(event.payload["message"]
             .as_str()
@@ -2444,7 +2641,7 @@ async fn an_open_route_reports_the_round_trip_of_its_pings_and_stays_connected()
     loop {
         let event = events.recv().await.unwrap();
         if event.name == "remote/latency" {
-            assert_eq!(event.payload["computer"], "2");
+            assert_eq!(event.payload["computer"], fixture.fingerprint());
             assert!(event.payload["ms"].as_u64().unwrap() < 10_000);
             break;
         }
@@ -3919,8 +4116,8 @@ async fn client_atomic_initial_follow_while_sleeping_and_idle_route_exit() {
             .routes
             .lock()
             .unwrap()
-            .values()
-            .any(|r| r.computer == "2" && !r.cancel.is_cancelled()),
+            .get(&fixture.fingerprint())
+            .is_some_and(|r| !r.cancel.is_cancelled()),
         "atomic initial_follower must keep newly spawned parked route alive during sleep"
     );
     assert_eq!(fixture.relay.opens.load(Ordering::Relaxed), opens_before);

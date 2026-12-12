@@ -74,7 +74,8 @@ fn suspended_mission_test() -> (
         viewed: Default::default(),
     });
     let client = runner_core::protocol::DaemonClient::new(fake.clone());
-    let clients = cx.new(|cx| remote_client::model::ClientState::new(client.clone(), cx));
+    let clients =
+        cx.new(|cx| remote_client::model::ClientState::new(client.clone(), store.downgrade(), cx));
     store.update(&mut cx, |store, _| {
         store.client = client;
         store.remote_clients = clients;

@@ -276,7 +276,7 @@ async fn buffered_input_at_the_cap_is_discarded_on_reconnect_with_scoped_errors(
         if event.name == "session/input-error" {
             assert_eq!(
                 event.payload["session_id"],
-                remote::terminal_address("2", "session")
+                remote::terminal_address(&fixture.fingerprint(), "session")
             );
             break;
         }
@@ -342,7 +342,7 @@ async fn forget_ignores_a_cancelled_old_identity_beside_the_live_route() {
     key.public = old_key.public;
     fixture
         .client
-        .update_key(old_fingerprint.clone(), Some(key))
+        .update_key(old_fingerprint.clone(), Some(key), &[])
         .await
         .unwrap();
     let mut stale = live.clone();

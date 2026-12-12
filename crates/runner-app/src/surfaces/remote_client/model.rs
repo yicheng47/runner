@@ -55,7 +55,9 @@ pub(crate) fn agent_status(status: &SessionStatus) -> runner_core::protocol::Age
 
 pub(crate) fn this_computer(status: &RemoteStatus, show_host_name: bool) -> Computer {
     Computer {
-        id: status.host_id.clone().unwrap_or_default(),
+        id: status.fingerprint.clone().unwrap_or_default(),
+        fingerprint: status.fingerprint.clone().unwrap_or_default(),
+        relay_host_id: status.host_id.clone(),
         name: status
             .host_name
             .as_ref()
@@ -307,7 +309,11 @@ pub(crate) struct ClientState {
 }
 
 impl ClientState {
-    pub(crate) fn new(client: DaemonClient, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        client: DaemonClient,
+        store: gpui::WeakEntity<crate::AppStore>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (commands, requests) = mpsc::unbounded();
         let (updates, mut responses) = mpsc::unbounded();
         let event_updates = updates.clone();
@@ -357,15 +363,28 @@ impl ClientState {
         let response_task = cx.spawn(async move |weak, cx| {
             while let Some(update) = responses.next().await {
                 if weak
-                    .update(cx, |state, cx| match state.apply(update) {
-                        ApplyOutcome::StateChanged => {
-                            state.poll_usage(cx);
-                            cx.notify();
+                    .update(cx, |state, cx| {
+                        if let Update::Computers(Ok(computers)) = &update {
+                            if state.signed_in == Some(true) {
+                                let _ = store.update(cx, |store, cx| {
+                                    store.update_settings(
+                                        |settings| settings.migrate_remote_computers(computers),
+                                        true,
+                                        cx,
+                                    );
+                                });
+                            }
                         }
-                        ApplyOutcome::LatencyChanged(update) => {
-                            cx.emit(update);
+                        match state.apply(update) {
+                            ApplyOutcome::StateChanged => {
+                                state.poll_usage(cx);
+                                cx.notify();
+                            }
+                            ApplyOutcome::LatencyChanged(update) => {
+                                cx.emit(update);
+                            }
+                            ApplyOutcome::Unchanged => {}
                         }
-                        ApplyOutcome::Unchanged => {}
                     })
                     .is_err()
                 {
@@ -411,6 +430,18 @@ impl ClientState {
             commands,
             _tasks: vec![event_task, command_task, response_task, usage_task],
         }
+    }
+
+    pub(super) fn pairing_target(&self, computer: &Computer) -> Option<&Computer> {
+        self.computers
+            .iter()
+            .find(|row| row.id == computer.id)
+            .or_else(|| {
+                let relay_id = computer.relay_host_id.as_ref()?;
+                self.computers
+                    .iter()
+                    .find(|row| row.relay_host_id.as_ref() == Some(relay_id))
+            })
     }
 
     pub(crate) fn invalidate_capabilities(&mut self, computer: &str) {
@@ -503,7 +534,12 @@ impl ClientState {
             Update::UsageWatch(computer, popover, acquire) => {
                 self.update_usage_watch(computer, popover, acquire)
             }
-            Update::Access(enabled) => self.signed_in = Some(enabled),
+            Update::Access(enabled) => {
+                self.signed_in = Some(enabled);
+                if !enabled {
+                    self.loading = false;
+                }
+            }
             Update::Computers(result) => {
                 self.loading = false;
                 if self.signed_in == Some(false) {
@@ -515,19 +551,22 @@ impl ClientState {
                         if self.connection(&computer.id) == Connection::Forgotten {
                             computer.paired = false;
                         }
-                        if self.connection(&computer.id) != Connection::Forgotten
-                            && self.computers.iter().any(|old| {
-                                old.id == computer.id && old.fingerprint != computer.fingerprint
-                            })
+                        let previous = self
+                            .pairing_target(computer)
+                            .filter(|old| old.fingerprint != computer.fingerprint)
+                            .map(|old| old.id.clone());
+                        if let Some(previous) = previous
+                            .filter(|_| self.connection(&computer.id) != Connection::Forgotten)
                         {
-                            if let Some(access) = self.capabilities.remove(&computer.id) {
-                                access.invalidate();
+                            self.invalidate_capabilities(&previous);
+                            self.loads.remove(&previous);
+                            self.overviews.remove(&previous);
+                            self.connections.insert(previous, Connection::Revoked);
+                            if !computer.paired {
+                                self.changed_identities.insert(computer.id.clone());
+                                self.connections
+                                    .insert(computer.id.clone(), Connection::Revoked);
                             }
-                            self.changed_identities.insert(computer.id.clone());
-                            self.loads.remove(&computer.id);
-                            self.overviews.remove(&computer.id);
-                            self.connections
-                                .insert(computer.id.clone(), Connection::Revoked);
                         } else if !computer.online
                             && self.connection(&computer.id) == Connection::Reconnecting
                         {
@@ -1090,11 +1129,10 @@ pub(super) async fn run_commands(
                         let enabled =
                             crate::surfaces::settings::remote::account::signed_in(&status);
                         let _ = directory_updates.unbounded_send(Update::Access(enabled));
-                        if enabled {
-                            directory_client.remote_computers().map_err(|_| ())
-                        } else {
-                            Ok(Vec::new())
+                        if !enabled {
+                            continue;
                         }
+                        directory_client.remote_computers().map_err(|_| ())
                     }
                     Err(_) => Err(()),
                 };
