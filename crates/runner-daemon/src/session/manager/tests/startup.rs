@@ -185,10 +185,11 @@ impl StartupFixture {
     }
 
     fn drive(&self) {
-        self.router.dispatch_at(
-            &mut self.dispatcher.lock().unwrap(),
-            *self.now.lock().unwrap(),
-        );
+        let now = *self.now.lock().unwrap();
+        crate::session::clock::at(now, crate::session::clock::timestamp_millis(), || {
+            self.router
+                .dispatch_at(&mut self.dispatcher.lock().unwrap(), now)
+        });
     }
 
     fn held(&self) {
