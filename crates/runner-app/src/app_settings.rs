@@ -95,6 +95,13 @@ impl<'de> Deserialize<'de> for TerminalFontFamily {
     }
 }
 
+/// An explicit PingFang family in a cascade resolves to the reserved
+/// PingFangUI face while CoreText's own cascade uses PingFang.ttc; both share
+/// PostScript names, so GPUI can paint glyphs from the wrong file (#730).
+pub(crate) fn cjk_fallback_is_supported(family: &str) -> bool {
+    !cfg!(target_os = "macos") || !family.starts_with("PingFang")
+}
+
 impl TerminalFontFamily {
     pub fn new(family: impl Into<String>) -> Self {
         Self(family.into())
@@ -108,6 +115,47 @@ impl TerminalFontFamily {
         let available = crate::terminal::fonts::FontFamilyCache::loaded(cx)
             .is_some_and(|families| families.all.contains(&self.0));
         self.resolved_font(available)
+    }
+
+    /// The terminal's code font chain with `fallback`, a separately chosen
+    /// Chinese font, ahead of the platform's fallbacks. The terminal uses this
+    /// chain only for cells holding Chinese glyphs; every other cell keeps
+    /// [`Self::font`]. Shaping still serves each glyph the code font contains
+    /// from the code font itself, so the fallback only draws characters it
+    /// lacks. A fallback that is not installed is left out instead of naming a
+    /// family the platform cannot resolve.
+    pub fn terminal_cjk_font(&self, fallback: Option<&str>, cx: &gpui::App) -> Option<Font> {
+        let families = crate::terminal::fonts::FontFamilyCache::loaded(cx);
+        let available = families.is_some_and(|families| families.all.contains(&self.0));
+        let fallback = fallback.filter(|family| {
+            families.is_none_or(|families| families.all.iter().any(|name| name == family))
+        });
+        self.resolved_terminal_cjk_font(fallback, available)
+    }
+
+    fn resolved_terminal_cjk_font(&self, fallback: Option<&str>, available: bool) -> Option<Font> {
+        let fallback = fallback.filter(|family| {
+            !family.trim().is_empty()
+                && *family != self.0
+                && *family != crate::terminal::fonts::BUNDLED_FONT
+                && cjk_fallback_is_supported(family)
+        })?;
+        let mut fallbacks = vec![
+            fallback.to_owned(),
+            crate::terminal::fonts::BUNDLED_FONT.to_owned(),
+        ];
+        fallbacks.extend(
+            runner_app::platform_fonts::TERMINAL_FONT_FALLBACKS
+                .iter()
+                .map(|family| (*family).to_owned()),
+        );
+        let mut font = font(if available {
+            self.0.clone()
+        } else {
+            crate::terminal::fonts::BUNDLED_FONT.to_owned()
+        });
+        font.fallbacks = Some(FontFallbacks::from_fonts(fallbacks));
+        Some(font)
     }
 
     fn resolved_font(&self, available: bool) -> Font {
@@ -861,6 +909,10 @@ pub struct AppSettings {
     pub dark_app_theme: DarkTheme,
     pub app_zoom: f32,
     pub terminal_font_family: TerminalFontFamily,
+    /// A Chinese font the terminal draws with only where the code font has no
+    /// glyph; `None` keeps the platform's fallbacks alone. Stored as the plain
+    /// family name so the code font's legacy-name migration cannot rewrite it.
+    pub terminal_cjk_font_family: Option<String>,
     pub terminal_font_size: u16,
     pub terminal_line_height: f32,
     pub terminal_cursor_style: TerminalCursorStyle,
@@ -944,6 +996,7 @@ impl Default for AppSettings {
             dark_app_theme: DarkTheme::Runner,
             app_zoom: 1.,
             terminal_font_family: TerminalFontFamily::default(),
+            terminal_cjk_font_family: None,
             terminal_font_size: TERMINAL_FONT_SIZE_DEFAULT,
             terminal_line_height: TERMINAL_LINE_HEIGHT_DEFAULT,
             terminal_cursor_style: TerminalCursorStyle::Block,
@@ -1062,6 +1115,10 @@ impl AppSettings {
         self.mission_rail_width = normalize_mission_rail_width(self.mission_rail_width);
         self.file_viewer_width = normalize_file_viewer_width(self.file_viewer_width);
         self.file_tree_width = normalize_file_tree_width(self.file_tree_width);
+        self.terminal_cjk_font_family = self
+            .terminal_cjk_font_family
+            .take()
+            .filter(|family| !family.trim().is_empty());
         self.files_font_family = self
             .files_font_family
             .take()

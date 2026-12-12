@@ -109,6 +109,7 @@ impl Render for Host {
                     font_size: 14.,
                     app_zoom: 1.,
                     line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
+                    cjk_font: None,
                     copy_on_select: false,
                 };
                 let route = crate::file_links::FileLinkRoute::new(

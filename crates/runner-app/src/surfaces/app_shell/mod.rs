@@ -99,6 +99,9 @@ pub(crate) fn terminal_style_for(
     crate::terminal::element::TerminalStyle {
         palette: app_settings::terminal_palette(settings, theme::active_variant()),
         font: settings.terminal_font_family.font(cx),
+        cjk_font: settings
+            .terminal_font_family
+            .terminal_cjk_font(settings.terminal_cjk_font_family.as_deref(), cx),
         font_size: settings.terminal_font_size as f32 * settings.app_zoom,
         app_zoom: settings.app_zoom,
         line_height_factor: settings.terminal_line_height,
