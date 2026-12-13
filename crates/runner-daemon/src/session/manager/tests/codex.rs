@@ -1,6 +1,54 @@
 use super::*;
 
 #[test]
+fn codex_terminal_identity_drops_only_the_inherited_version_on_unix() {
+    let mgr = mgr_with_fake(None, fake_runtime());
+    let spawn = |runtime: &str, version: Option<&str>| {
+        let mut role = role(runtime, &[]);
+        role.runtime = runtime.into();
+        if let Some(version) = version {
+            role.env
+                .insert("TERM_PROGRAM_VERSION".into(), version.into());
+        }
+        let shell = crate::shell_path::LoginShellEnv {
+            path: None,
+            vars: BTreeMap::from([
+                ("TERM_PROGRAM".into(), "iTerm.app".into()),
+                ("TERM_PROGRAM_VERSION".into(), "3.5.0".into()),
+                ("KEEP".into(), "yes".into()),
+            ]),
+        };
+        mgr.base_spawn_spec_with_shell_env(
+            "terminal".into(),
+            &role,
+            None,
+            false,
+            None,
+            None,
+            None,
+            BTreeMap::new(),
+            shell,
+        )
+    };
+    for runtime in ["codex", "shell", "claude-code"] {
+        let spec = spawn(runtime, None);
+        assert_eq!(spec.env["KEEP"], "yes");
+        if cfg!(unix) && runtime == "codex" {
+            assert_eq!(spec.env["TERM_PROGRAM"], "ghostty");
+            assert!(!spec.env.contains_key("TERM_PROGRAM_VERSION"));
+            assert_eq!(spec.env_remove, ["TERM_PROGRAM_VERSION"]);
+        } else {
+            assert_eq!(spec.env["TERM_PROGRAM"], "iTerm.app");
+            assert_eq!(spec.env["TERM_PROGRAM_VERSION"], "3.5.0");
+            assert!(spec.env_remove.is_empty());
+        }
+    }
+    let explicit = spawn("codex", Some("1.1.0"));
+    assert_eq!(explicit.env["TERM_PROGRAM_VERSION"], "1.1.0");
+    assert!(explicit.env_remove.is_empty());
+}
+
+#[test]
 fn codex_speed_follows_role_args_for_direct_and_mission_spawns() {
     use crate::model::CodexSpeed;
     let root = tempfile::tempdir().unwrap();

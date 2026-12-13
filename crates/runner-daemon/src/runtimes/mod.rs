@@ -656,6 +656,9 @@ pub trait RuntimeAdapter: Send + Sync {
     fn launch_env(&self) -> &'static [(&'static str, &'static str)] {
         &[]
     }
+    fn launch_env_remove(&self) -> &'static [&'static str] {
+        &[]
+    }
     fn launch_context_env(
         &self,
         _ctx: &LaunchContext<'_>,

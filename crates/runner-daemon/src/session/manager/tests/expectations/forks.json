@@ -73,7 +73,8 @@
         "RUNNER_HOOK_SESSION",
         "RUNNER_SESSION_CLI",
         "RUNNER_SESSION_ID",
-        "TERM"
+        "TERM",
+        "TERM_PROGRAM"
       ],
       "headless": "cwd=<TMP>\nenv=\narg=exec\narg=fork\narg=<ID2>\narg=--json\narg=--skip-git-repo-check\narg=This chat was forked from 'Golden source'.\n"
     }

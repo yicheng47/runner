@@ -17,9 +17,9 @@
 - **浅色模式主题**（“Runner 为浅色时使用”）：Runner Light、Catppuccin Latte、Rosé Pine Dawn、Tokyo Night Day、Gruvbox Light 与 Solarized Light。Runner Light 将非终端界面保留为偏冷的灰色，并让会话窗格标题栏与 Rosé Pine Dawn 的奶油色终端背景无缝衔接。
 - **深色模式主题**（“Runner 为深色时使用”）：Runner、Catppuccin Mocha、Rosé Pine Moon、Tokyo Night、Gruvbox Dark 与 Solarized Dark。所有深色主题都将工作区卡片抬升在更深的侧边栏底壳之上。
 
-为两种模式各选好一次主题后，浅色和深色之间即可直接切换，无需重新组合搭配。已打开的终端会立即更新，Claude Code 也会实时跟随 Runner 的浅色/深色切换；其他智能体自行绘制的颜色可能需使用其自己的主题控制。
+Runner 会记住每种模式的主题。已打开的终端会立即更新，Claude Code 也会跟随浅色和深色模式的切换。在 macOS 和 Linux 上，使用 Codex CLI 0.175.0 或更高版本时，切换或预览主题会同步更新输入框和已提交提示词的配色，即使在同一模式下切换主题也是如此。
 
-Codex 等自行绘制颜色的智能体会在启动时按当前主题的终端配色选择一次浅色或深色样式。Runner 启动时恢复的聊天使用上次的终端配色。如果 **模式** 跟随系统，且 Runner 关闭期间系统切换了浅色/深色，颜色不匹配的聊天需停止再恢复。另一台电脑的终端使用那台电脑的终端配色；见[远程访问](remote-access.md#在应用中配对并打开另一台电脑)。
+部分智能体（包括 Windows 上的 Codex 和旧版 Codex）在启动时确定配色。如果聊天的配色与主题不一致，请停止并恢复该聊天。恢复聊天时，Runner 会使用上次的终端配色，因此在 **自动（Auto）** 模式下，如果系统在 Runner 关闭期间切换了外观，就可能出现这种情况。另一台电脑的终端使用那台电脑的终端配色。详见[远程访问](remote-access.md#在应用中配对并打开另一台电脑)。
 
 ## 窗口材质
 
