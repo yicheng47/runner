@@ -88,6 +88,8 @@ For shell splits, Runner follows the shell's reported working directory. It inst
 
 When the program in a pane stops reading its input, Runner shows an error after about five seconds that the session stopped reading its input. The input it was sending at that moment is still waiting and reaches the program once the program reads again, so do not type or paste it a second time. Other input sent while the program is not reading is refused with an error and never arrives; send it again once the program responds. Mission notices that Runner types into the session follow the same rule. Other panes, windows and sessions keep working, and the session's status stays current. A large paste sent while earlier input is still waiting can also be refused, with an error that the session's input queue is full.
 
+While composing text in a terminal with an input method such as Pinyin, Runner underlines the unconfirmed text at the cursor and temporarily shifts any following text on that row to the right as the composition grows or shrinks, hiding trailing cells that no longer fit inside the pane rather than splitting wide characters. Only committed text reaches the session; committing or cancelling returns the row to its normal layout.
+
 ## Find in a terminal
 
 Press **⌘F** / **Ctrl+Shift+F** in a chat pane, a terminal, a mission slot or a mission drawer terminal to open the find bar over the terminal’s top-right corner; the terminal keeps its size. Text selected in the terminal fills the query, and pressing the shortcut again while the bar is open selects the query. Each pane has its own find bar, which keeps its query until you close it. On Windows and Linux, **Ctrl+F** still reaches the shell.

@@ -82,6 +82,9 @@ fn materialize_with_extra_args(
         }
         command.env(name, value);
     }
+    for name in &spec.env_remove {
+        command.env_remove(name);
+    }
     if let Some((cols, rows)) = spec.initial_size {
         command.env("COLUMNS", cols.to_string());
         command.env("LINES", rows.to_string());

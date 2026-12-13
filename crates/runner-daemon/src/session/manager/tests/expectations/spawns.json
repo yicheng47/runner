@@ -38,7 +38,8 @@
         "RUNNER_HOOK_SESSION",
         "RUNNER_SESSION_CLI",
         "RUNNER_SESSION_ID",
-        "TERM"
+        "TERM",
+        "TERM_PROGRAM"
       ]
     }
   },
@@ -76,7 +77,8 @@
         "RUNNER_HOOK_SESSION",
         "RUNNER_SESSION_CLI",
         "RUNNER_SESSION_ID",
-        "TERM"
+        "TERM",
+        "TERM_PROGRAM"
       ]
     }
   },
@@ -120,7 +122,8 @@
         "RUNNER_HOOK_SESSION",
         "RUNNER_SESSION_CLI",
         "RUNNER_SESSION_ID",
-        "TERM"
+        "TERM",
+        "TERM_PROGRAM"
       ]
     }
   },
@@ -164,7 +167,8 @@
         "RUNNER_HOOK_SESSION",
         "RUNNER_SESSION_CLI",
         "RUNNER_SESSION_ID",
-        "TERM"
+        "TERM",
+        "TERM_PROGRAM"
       ]
     }
   },
@@ -197,7 +201,8 @@
         "RUNNER_HANDLE",
         "RUNNER_SESSION_CLI",
         "RUNNER_SESSION_ID",
-        "TERM"
+        "TERM",
+        "TERM_PROGRAM"
       ]
     }
   },
@@ -242,7 +247,8 @@
         "RUNNER_HOOK_SESSION",
         "RUNNER_SESSION_CLI",
         "RUNNER_SESSION_ID",
-        "TERM"
+        "TERM",
+        "TERM_PROGRAM"
       ]
     }
   },
@@ -286,7 +292,8 @@
         "RUNNER_HOOK_SESSION",
         "RUNNER_SESSION_CLI",
         "RUNNER_SESSION_ID",
-        "TERM"
+        "TERM",
+        "TERM_PROGRAM"
       ]
     }
   },
@@ -330,7 +337,8 @@
         "RUNNER_HOOK_SESSION",
         "RUNNER_SESSION_CLI",
         "RUNNER_SESSION_ID",
-        "TERM"
+        "TERM",
+        "TERM_PROGRAM"
       ]
     }
   },
@@ -374,7 +382,8 @@
         "RUNNER_HOOK_SESSION",
         "RUNNER_SESSION_CLI",
         "RUNNER_SESSION_ID",
-        "TERM"
+        "TERM",
+        "TERM_PROGRAM"
       ]
     }
   },
@@ -418,7 +427,8 @@
         "RUNNER_HOOK_SESSION",
         "RUNNER_SESSION_CLI",
         "RUNNER_SESSION_ID",
-        "TERM"
+        "TERM",
+        "TERM_PROGRAM"
       ]
     }
   },
@@ -472,7 +482,8 @@
         "RUNNER_MISSION_ID",
         "RUNNER_SESSION_CLI",
         "RUNNER_SESSION_ID",
-        "TERM"
+        "TERM",
+        "TERM_PROGRAM"
       ]
     }
   },
@@ -526,7 +537,8 @@
         "RUNNER_MISSION_ID",
         "RUNNER_SESSION_CLI",
         "RUNNER_SESSION_ID",
-        "TERM"
+        "TERM",
+        "TERM_PROGRAM"
       ]
     }
   },

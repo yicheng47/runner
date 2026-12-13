@@ -17,9 +17,9 @@ Open **Settings → Appearance**. **Mode** (**Auto**, **Light**, or **Dark**) fo
 - **Light mode theme** ("Used while Runner is light"): Runner Light, Catppuccin Latte, Rosé Pine Dawn, Tokyo Night Day, Gruvbox Light and Solarized Light. Runner Light pairs cool gray non-terminal surfaces with Rosé Pine Dawn’s cream terminal ground, blending session pane headers seamlessly into the terminal.
 - **Dark mode theme** ("Used while Runner is dark"): Runner, Catppuccin Mocha, Rosé Pine Moon, Tokyo Night, Gruvbox Dark and Solarized Dark. Every dark theme elevates workspace islands over a darker sidebar shell.
 
-Choose a theme for each mode once, then switch between light and dark without rebuilding pairings. Open terminals update immediately, and Claude Code follows Runner’s light/dark switch live; other agents may use their own theme controls for colors they draw themselves.
+Runner remembers a theme for each mode. Open terminals update immediately, and Claude Code follows light and dark mode changes. On macOS and Linux, Codex CLI 0.175.0 or later also updates the composer and submitted prompts as you switch or preview themes, even within the same mode.
 
-Agents that draw their own colors, such as Codex, choose light or dark styling once, when they start, from the active theme’s terminal palette. Chats that resume when Runner starts get the terminal palette you last used. If **Mode** follows the operating system and it switched between light and dark while Runner was closed, stop and resume a chat whose colors look mismatched. Terminals on another computer use that computer’s terminal palette; see [Remote access](remote-access.md#pair-and-open-another-computer-in-the-app).
+Some agents, including Codex on Windows and older Codex versions, choose their colors at startup. If a chat’s colors no longer match, stop and resume it. This can happen in **Auto** mode if the system appearance changed while Runner was closed, since chats resume with the last terminal palette Runner used. Terminals on another computer use that computer’s terminal palette. See [Remote access](remote-access.md#pair-and-open-another-computer-in-the-app).
 
 ## Window material
 

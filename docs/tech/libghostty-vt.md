@@ -33,7 +33,7 @@ During `vt_write`, `libghostty-vt` invokes registered C effect callbacks synchro
 
 - **`WRITE_PTY`:** terminal query replies (`DSR`, `DECRQM`, Kitty keyboard queries, `OSC 4/10/11/12`, etc.). `TerminalModel` forwards replies to the PTY through its FIFO host-effects worker; `TerminalMirror` leaves host replies disabled so every query produces exactly one reply.
 - **`PWD_CHANGED` (`OSC 7`):** validates a `file://` URI and `host.is_local_host` before updating the session's live cwd.
-- **`COLOR_SCHEME` (`DEC 2031`):** answers color-scheme queries and mode subscriptions via `color_scheme_report_encode`.
+- **`COLOR_SCHEME` (`DEC 2031`)** answers color-scheme queries. `TerminalModel` sends a `CSI ? 997 ; 1|2 n` report to subscribers whenever the terminal palette changes, including switches between two dark or two light palettes. This lets programs such as Codex re-query the foreground and background with OSC 10 and 11.
 - **`CLIPBOARD_WRITE`:** handles stock `OSC 52`, `OSC 1337 Copy`, and `OSC 5522` UTF-8 `text/plain` writes up to 1 MiB; `CLIPBOARD_READ` stays unset so clipboard reads remain denied.
 - **`SIZE` (`CSI 14/16/18 t`) and `DEVICE_ATTRIBUTES`:** answers text-area/cell size queries via `size_report_encode` and serves DA1 (`\x1b[?6c`), DA2 (`\x1b[>0;2600;1c`), and DA3 (`\x1bP!|00000000\x1b\\`).
 - **`PROGRAM_STATUS` (`OSC 7501`) and `SEMANTIC_PROMPT` (`OSC 133`):** drive Runner's record-tree status reducer (`program_status.rs`) alongside `ActivityFilter` (matching Ghostty's VT500 ESC-ends-OSC and CAN/SUB abort semantics).

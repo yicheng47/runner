@@ -14,7 +14,8 @@
         "RUNNER_HOOK_SESSION": "<ID1>",
         "RUNNER_SESSION_CLI": "<TMP>/bin/runner",
         "RUNNER_SESSION_ID": "<ID1>",
-        "TERM": "xterm-256color"
+        "TERM": "xterm-256color",
+        "TERM_PROGRAM": "ghostty"
       },
       "codex_pending_turn": true,
       "watcher": "codex",
@@ -44,7 +45,8 @@
         "RUNNER_HOOK_SESSION": "<ID2>",
         "RUNNER_SESSION_CLI": "<TMP>/bin/runner",
         "RUNNER_SESSION_ID": "<ID2>",
-        "TERM": "xterm-256color"
+        "TERM": "xterm-256color",
+        "TERM_PROGRAM": "ghostty"
       },
       "codex_pending_turn": false,
       "watcher": "codex",
@@ -74,7 +76,8 @@
         "RUNNER_HOOK_SESSION": "<ID3>",
         "RUNNER_SESSION_CLI": "<TMP>/bin/runner",
         "RUNNER_SESSION_ID": "<ID3>",
-        "TERM": "xterm-256color"
+        "TERM": "xterm-256color",
+        "TERM_PROGRAM": "ghostty"
       },
       "codex_pending_turn": false,
       "watcher": "codex",
@@ -101,7 +104,8 @@
         "RUNNER_HOOK_SESSION": "<ID3>",
         "RUNNER_SESSION_CLI": "<TMP>/bin/runner",
         "RUNNER_SESSION_ID": "<ID3>",
-        "TERM": "xterm-256color"
+        "TERM": "xterm-256color",
+        "TERM_PROGRAM": "ghostty"
       },
       "codex_pending_turn": false,
       "watcher": "codex",
@@ -125,7 +129,8 @@
         "RUNNER_HANDLE": "tester",
         "RUNNER_SESSION_CLI": "<TMP>/bin/runner",
         "RUNNER_SESSION_ID": "<ID1>",
-        "TERM": "xterm-256color"
+        "TERM": "xterm-256color",
+        "TERM_PROGRAM": "ghostty"
       },
       "codex_pending_turn": true,
       "watcher": null,
@@ -155,7 +160,8 @@
         "RUNNER_HOOK_SESSION": "<ID1>",
         "RUNNER_SESSION_CLI": "<TMP>/bin/runner",
         "RUNNER_SESSION_ID": "<ID1>",
-        "TERM": "xterm-256color"
+        "TERM": "xterm-256color",
+        "TERM_PROGRAM": "ghostty"
       },
       "codex_pending_turn": true,
       "watcher": "codex",
@@ -186,7 +192,8 @@
         "RUNNER_HOOK_SESSION": "<ID1>",
         "RUNNER_SESSION_CLI": "<TMP>/bin/runner",
         "RUNNER_SESSION_ID": "<ID1>",
-        "TERM": "xterm-256color"
+        "TERM": "xterm-256color",
+        "TERM_PROGRAM": "ghostty"
       },
       "codex_pending_turn": true,
       "watcher": "codex",
@@ -217,7 +224,8 @@
         "RUNNER_HOOK_SESSION": "<ID1>",
         "RUNNER_SESSION_CLI": "<TMP>/bin/runner",
         "RUNNER_SESSION_ID": "<ID1>",
-        "TERM": "xterm-256color"
+        "TERM": "xterm-256color",
+        "TERM_PROGRAM": "ghostty"
       },
       "codex_pending_turn": true,
       "watcher": "codex",
@@ -248,7 +256,8 @@
         "RUNNER_HOOK_SESSION": "<ID1>",
         "RUNNER_SESSION_CLI": "<TMP>/bin/runner",
         "RUNNER_SESSION_ID": "<ID1>",
-        "TERM": "xterm-256color"
+        "TERM": "xterm-256color",
+        "TERM_PROGRAM": "ghostty"
       },
       "codex_pending_turn": true,
       "watcher": "codex",
@@ -279,7 +288,8 @@
         "RUNNER_HOOK_SESSION": "<ID1>",
         "RUNNER_SESSION_CLI": "<TMP>/bin/runner",
         "RUNNER_SESSION_ID": "<ID1>",
-        "TERM": "xterm-256color"
+        "TERM": "xterm-256color",
+        "TERM_PROGRAM": "ghostty"
       },
       "codex_pending_turn": true,
       "watcher": "codex",
@@ -314,7 +324,8 @@
         "RUNNER_MISSION_ID": "<ID1>",
         "RUNNER_SESSION_CLI": "<TMP>/missions/<ID1>/shims/tester/bin/runner",
         "RUNNER_SESSION_ID": "<ID2>",
-        "TERM": "xterm-256color"
+        "TERM": "xterm-256color",
+        "TERM_PROGRAM": "ghostty"
       },
       "codex_pending_turn": true,
       "watcher": "codex",
@@ -349,7 +360,8 @@
         "RUNNER_MISSION_ID": "<ID1>",
         "RUNNER_SESSION_CLI": "<TMP>/missions/<ID1>/shims/tester/bin/runner",
         "RUNNER_SESSION_ID": "<ID2>",
-        "TERM": "xterm-256color"
+        "TERM": "xterm-256color",
+        "TERM_PROGRAM": "ghostty"
       },
       "codex_pending_turn": true,
       "watcher": "codex",
