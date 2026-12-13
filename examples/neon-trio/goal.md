@@ -7,7 +7,7 @@ The author's current best daily delivery team: an Antigravity coder, a Codex rev
 Import [`neon-trio.crew.toml`](neon-trio.crew.toml) for all three roles and the team conventions:
 
 - **@coder** (Antigravity `gemini-4-neon`, `xhigh`) — implements on a task branch, runs automated tests, hands off frozen local snapshots, and fixes review/QA findings.
-- **@reviewer** (Codex `gpt-6.2-astra`, `xhigh`) — reviews each snapshot in full before QA or push, reports must-fix issues with `file:line` pointers, and selects required live checks.
+- **@reviewer** (Codex `gpt-6.3-astra`, `xhigh`) — reviews each snapshot in full before QA or push, reports must-fix issues with `file:line` pointers, and selects required live checks.
 - **@qa** (Codex `gpt-6.2-sol`, `high`) — builds and validates the reviewed candidate in the live development app and reports concrete findings with evidence.
 
 ## Goal (replace this)

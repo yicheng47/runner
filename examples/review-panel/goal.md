@@ -8,7 +8,7 @@ Import [`review-panel.crew.toml`](review-panel.crew.toml) for all three roles an
 
 - **@lead** (Codex `gpt-6.2-sol`, `high`) — briefs if needed, waits for both independent reports, verifies every must-fix and should-fix against the code, resolves disagreements, and outputs one merged report.
 - **@reviewer-opus** (Claude Code `claude-opus-5-5`, `xhigh`) — independent full-diff review covering correctness, architectural fit, and risk.
-- **@reviewer-astra** (Codex `gpt-6.2-astra`, `xhigh`) — independent full-diff review covering invariants, concurrency, edge cases, and security boundaries.
+- **@reviewer-astra** (Codex `gpt-6.3-astra`, `xhigh`) — independent full-diff review covering invariants, concurrency, edge cases, and security boundaries.
 
 ## Goal (replace this)
 

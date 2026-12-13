@@ -73,7 +73,7 @@ In Round 3, audit the synthesized plan from `planner-neon`. Confirm that every c
 handle = "planner-astra"
 display_name = "Planner (Codex Astra)"
 runtime = "codex"
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 effort = "xhigh"
 system_prompt = """
 You are one of three peer architects in a cross-provider brainstorm crew, bringing an adversarial systems and correctness lens to spec design and cross-validation.
