@@ -4420,3 +4420,345 @@ fn settings_find_shortcut_yields_to_recording_popups_and_overlays() {
     })
     .unwrap();
 }
+
+#[test]
+#[cfg(target_os = "macos")]
+fn interface_font_size_syncs_across_windows_without_stale_blur() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = gpui::TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let windows = ["ui-font-one", "ui-font-two"].map(|label| {
+        cx.add_window(|window, cx| {
+            NativeRoot::new(
+                label.into(),
+                temp.path().join("logs"),
+                None,
+                None,
+                store.clone(),
+                window,
+                cx,
+            )
+        })
+    });
+    cx.run_until_parked();
+    for window in windows {
+        window
+            .update(&mut cx, |root, window, cx| {
+                root.enter_settings_pane(SettingsPane::Appearance, window, cx);
+            })
+            .unwrap();
+    }
+    cx.run_until_parked();
+
+    windows[0]
+        .update(&mut cx, |root, _window, cx| {
+            root.set_ui_font_size(18.5, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    for window in windows {
+        window
+            .read_with(&cx, |root, cx| {
+                assert_eq!(root.settings(cx).ui_font_size, 18.5);
+                assert_eq!(
+                    root.settings_page.ui_font_size_input.read(cx).text(),
+                    "18.5"
+                );
+            })
+            .unwrap();
+    }
+
+    let draft = windows[1]
+        .read_with(&cx, |root, _| root.settings_page.ui_font_size_input.clone())
+        .unwrap();
+    windows[1]
+        .update(&mut cx, |_root, window, cx| {
+            window.focus(&draft.read(cx).focus_handle(), cx);
+        })
+        .unwrap();
+    windows[0]
+        .update(&mut cx, |root, _window, cx| {
+            root.set_ui_font_size(21.0, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    windows[1]
+        .read_with(&cx, |root, cx| {
+            assert_eq!(root.settings(cx).ui_font_size, 21.0);
+            assert_eq!(
+                root.settings_page.ui_font_size_input.read(cx).text(),
+                "18.5"
+            );
+        })
+        .unwrap();
+
+    windows[1]
+        .update(&mut cx, |root, _window, cx| {
+            root.commit_ui_font_size_input(cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    windows[1]
+        .read_with(&cx, |root, cx| {
+            assert_eq!(root.settings(cx).ui_font_size, 21.0);
+            assert_eq!(
+                root.settings_page.ui_font_size_input.read(cx).text(),
+                "21.0"
+            );
+        })
+        .unwrap();
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn interface_font_controls_apply_persist_and_reset() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = gpui::TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let host = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "interface-font".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1440.), px(900.)));
+    host.update(&mut visual, |root, window, cx| {
+        root.enter_settings_pane(SettingsPane::Appearance, window, cx);
+        root.apply_settings_selection(
+            SettingsSelection::UiFontChineseFamily,
+            "Songti SC",
+            window,
+            cx,
+        );
+        root.apply_settings_selection(
+            SettingsSelection::UiFontChineseFace,
+            "SongtiSC-Regular",
+            window,
+            cx,
+        );
+        root.apply_settings_selection(
+            SettingsSelection::UiFontEnglishFamily,
+            "Georgia",
+            window,
+            cx,
+        );
+        root.apply_settings_selection(SettingsSelection::UiFontEnglishFace, "Georgia", window, cx);
+        root.set_ui_font_size(18.26, cx);
+        root.set_ui_font_smoothing(false, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+
+    let read = |host: &gpui::WindowHandle<NativeRoot>, visual: &gpui::VisualTestContext| {
+        host.read_with(visual, |root, cx| {
+            let settings = root.settings(cx);
+            (
+                settings.ui_font_chinese_family.clone(),
+                settings.ui_font_chinese_face.clone(),
+                settings.ui_font_english_family.clone(),
+                settings.ui_font_english_face.clone(),
+                settings.ui_font_size,
+                settings.ui_font_smoothing,
+                root.settings_page
+                    .ui_font_chinese_face
+                    .read(cx)
+                    .value()
+                    .to_owned(),
+            )
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        read(&host, &visual),
+        (
+            Some("Songti SC".to_owned()),
+            Some("SongtiSC-Regular".to_owned()),
+            Some("Georgia".to_owned()),
+            Some("Georgia".to_owned()),
+            18.5,
+            false,
+            "SongtiSC-Regular".to_owned(),
+        )
+    );
+    assert!(visual.debug_bounds("SETTINGS_INTERFACE_FONT").is_some());
+    assert!(visual
+        .debug_bounds("SETTINGS_UI_FONT_CHINESE_FAMILY")
+        .is_some());
+    assert!(visual
+        .debug_bounds("SETTINGS_UI_FONT_ENGLISH_FAMILY")
+        .is_some());
+    assert!(visual.debug_bounds("SETTINGS_UI_FONT_SIZE").is_some());
+
+    host.update(&mut visual, |root, _window, cx| {
+        let input = root.settings_page.ui_font_size_input.clone();
+        input.update(cx, |input, cx| input.reset("21", cx));
+        root.commit_ui_font_size_input(cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    host.read_with(&visual, |root, cx| {
+        assert_eq!(root.settings(cx).ui_font_size, 21.0);
+        assert_eq!(
+            root.settings_page.ui_font_size_input.read(cx).text(),
+            "21.0"
+        );
+    })
+    .unwrap();
+
+    host.update(&mut visual, |root, window, cx| {
+        let input = root.settings_page.ui_font_size_input.clone();
+        input.update(cx, |input, cx| input.reset("19", cx));
+        window.focus(&input.read(cx).focus_handle(), cx);
+    })
+    .unwrap();
+    visual.simulate_keystrokes("enter");
+    visual.run_until_parked();
+    host.read_with(&visual, |root, cx| {
+        assert_eq!(root.settings(cx).ui_font_size, 19.0);
+        assert_eq!(
+            root.settings_page.ui_font_size_input.read(cx).text(),
+            "19.0"
+        );
+    })
+    .unwrap();
+
+    let select = host
+        .read_with(&visual, |root, _cx| {
+            root.settings_page.ui_font_english_family.clone()
+        })
+        .unwrap();
+    visual.update(|window, cx| {
+        select.update(cx, |select, cx| {
+            let current = select.value().to_owned();
+            if let Some(next) = select
+                .options()
+                .iter()
+                .find(|option| option.value != current)
+                .map(|option| option.value.clone())
+            {
+                select.choose_for_test(&next, window, cx);
+            }
+        });
+    });
+    visual.run_until_parked();
+    host.read_with(&visual, |root, cx| {
+        assert_eq!(
+            root.settings(cx).ui_font_english_family.as_deref(),
+            Some(crate::ui_fonts::SYSTEM_UI_FAMILY)
+        );
+    })
+    .unwrap();
+
+    host.update(&mut visual, |root, window, cx| {
+        root.set_ui_font_size(18.5, cx);
+        let input = root.settings_page.ui_font_size_input.clone();
+        window.focus(&input.read(cx).focus_handle(), cx);
+    })
+    .unwrap();
+    host.update(&mut visual, |root, _window, cx| {
+        root.apply_ui_font_size(21.0, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    host.read_with(&visual, |root, cx| {
+        assert_eq!(root.settings(cx).ui_font_size, 21.0);
+        assert_eq!(
+            root.settings_page.ui_font_size_input.read(cx).text(),
+            "18.5"
+        );
+    })
+    .unwrap();
+    host.update(&mut visual, |root, _window, cx| {
+        root.commit_ui_font_size_input(cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    host.read_with(&visual, |root, cx| {
+        assert_eq!(root.settings(cx).ui_font_size, 21.0);
+        assert_eq!(
+            root.settings_page.ui_font_size_input.read(cx).text(),
+            "21.0"
+        );
+    })
+    .unwrap();
+
+    host.update(&mut visual, |root, _window, cx| {
+        let input = root.settings_page.ui_font_size_input.clone();
+        input.update(cx, |input, cx| input.reset("30", cx));
+        root.commit_ui_font_size_input(cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    host.read_with(&visual, |root, cx| {
+        assert_eq!(root.settings(cx).ui_font_size, 24.0);
+    })
+    .unwrap();
+
+    host.update(&mut visual, |root, _window, cx| {
+        assert!(root.settings_confirm_overlay(cx).is_none());
+        root.settings_page.appearance_confirm.open();
+        assert!(root.settings_confirm_overlay(cx).is_some());
+        root.reset_ui_fonts(cx);
+        root.settings_page.appearance_confirm.finish();
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        read(&host, &visual),
+        (None, None, None, None, 13.0, true, String::new())
+    );
+
+    host.update(&mut visual, |root, _window, cx| {
+        root.set_ui_font_size(24.0, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let section = visual.debug_bounds("SETTINGS_INTERFACE_FONT").unwrap();
+    let chinese_family = visual
+        .debug_bounds("SETTINGS_UI_FONT_CHINESE_FAMILY")
+        .unwrap();
+    let chinese_face = visual
+        .debug_bounds("SETTINGS_UI_FONT_CHINESE_FACE")
+        .unwrap();
+    let english_family = visual
+        .debug_bounds("SETTINGS_UI_FONT_ENGLISH_FAMILY")
+        .unwrap();
+    let english_face = visual
+        .debug_bounds("SETTINGS_UI_FONT_ENGLISH_FACE")
+        .unwrap();
+    let size_input = visual.debug_bounds("SETTINGS_UI_FONT_SIZE").unwrap();
+    let smoothing = visual.debug_bounds("SETTINGS_UI_FONT_SMOOTHING").unwrap();
+    let reset = visual.debug_bounds("SETTINGS_UI_FONT_RESET").unwrap();
+    assert!(
+        chinese_face.top() >= chinese_family.bottom()
+            && english_family.top() >= chinese_face.bottom()
+            && english_face.top() >= english_family.bottom()
+            && size_input.top() >= english_face.bottom()
+            && smoothing.top() >= size_input.bottom()
+            && reset.top() >= smoothing.bottom(),
+        "interface font rows must not overlap at 24 pt: \
+         {chinese_family:?} {chinese_face:?} {english_family:?} {english_face:?} \
+         {size_input:?} {smoothing:?} {reset:?}"
+    );
+    for control in [
+        chinese_family,
+        chinese_face,
+        english_family,
+        english_face,
+        size_input,
+        smoothing,
+        reset,
+    ] {
+        assert!(
+            control.left() >= section.left() && control.right() <= section.right(),
+            "control at 24 pt escapes the interface font card: {section:?} {control:?}"
+        );
+        assert!(control.size.width > px(0.));
+    }
+}

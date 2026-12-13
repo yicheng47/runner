@@ -522,7 +522,8 @@ impl NativeRoot {
                             .map(|layout| (layout.id.clone(), layout.all_session_ids()))
                     })
                     .flatten();
-                this.handle_app_store_update(cx);
+                this.handle_app_store_update(window, cx);
+
                 if this.route == AppRoute::Chat && this.remote_client.is_local() {
                     let next_tab = this
                         .tabs

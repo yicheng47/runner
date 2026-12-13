@@ -716,6 +716,18 @@ impl StyledSelect {
         cx.notify();
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn choose_for_test(
+        &mut self,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(index) = self.options.iter().position(|option| option.value == value) {
+            self.choose(index, window, cx);
+        }
+    }
+
     fn choose(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(option) = self.options.get(index) else {
             return;

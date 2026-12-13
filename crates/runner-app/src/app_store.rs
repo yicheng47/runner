@@ -253,6 +253,12 @@ impl From<&AppSettings> for ShellSettingsSnapshot {
         std::mem::discriminant(&settings.light_app_theme).hash(&mut hasher);
         std::mem::discriminant(&settings.dark_app_theme).hash(&mut hasher);
         settings.app_zoom.to_bits().hash(&mut hasher);
+        settings.ui_font_chinese_family.hash(&mut hasher);
+        settings.ui_font_chinese_face.hash(&mut hasher);
+        settings.ui_font_english_family.hash(&mut hasher);
+        settings.ui_font_english_face.hash(&mut hasher);
+        settings.ui_font_size.to_bits().hash(&mut hasher);
+        settings.ui_font_smoothing.hash(&mut hasher);
         settings.terminal_font_family.hash(&mut hasher);
         settings.terminal_cjk_font_family.hash(&mut hasher);
         settings.terminal_font_size.hash(&mut hasher);

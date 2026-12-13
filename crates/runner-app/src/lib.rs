@@ -47,6 +47,7 @@ mod runtime_ui;
 mod single_instance;
 mod surfaces;
 mod terminal;
+mod ui_fonts;
 mod window_state;
 
 mod stall_watchdog;

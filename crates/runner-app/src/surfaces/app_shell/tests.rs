@@ -4099,8 +4099,8 @@ fn store_update_and_runtime_changed_never_block_on_usage_or_runtime_rpcs_1626() 
         .forbid_foreground_rpcs
         .store(true, Ordering::Release);
     host_b
-        .update(&mut visual, |root, _, cx| {
-            root.handle_app_store_update(cx);
+        .update(&mut visual, |root, window, cx| {
+            root.handle_app_store_update(window, cx);
             cx.notify();
         })
         .unwrap();

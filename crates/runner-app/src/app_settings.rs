@@ -61,17 +61,18 @@ pub fn configure_terminal(
     );
 }
 
-/// The UI typeface is pinned to the bundled Inter (`assets/fonts/Inter-*.ttf`);
-/// a legacy `appFontFamily` key in `ui-settings.json` is ignored on load.
-pub fn app_font() -> Font {
-    let mut font = font("Inter");
-    font.fallbacks = Some(FontFallbacks::from_fonts(
-        runner_app::platform_fonts::APP_FONT_FALLBACKS
-            .iter()
-            .map(|family| (*family).to_owned())
-            .collect(),
-    ));
-    font
+/// The interface font selected in Settings → Appearance. Until the background
+/// font catalog loads, the requested family names are still usable; once it
+/// has loaded, missing families fall back to the platform UI font.
+pub fn app_font(settings: &AppSettings, cx: &gpui::App) -> Font {
+    let catalog = crate::terminal::fonts::FontFamilyCache::loaded(cx)
+        .and_then(|families| families.ui_catalog.as_ref());
+    crate::ui_fonts::app_font(settings, catalog)
+}
+
+fn normalize_optional_font_name(name: Option<String>) -> Option<String> {
+    name.map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -908,6 +909,14 @@ pub struct AppSettings {
     pub light_app_theme: LightTheme,
     pub dark_app_theme: DarkTheme,
     pub app_zoom: f32,
+    /// Interface font preferences. `None` means the platform default for the
+    /// language: PingFang SC for Chinese and SF Pro Text for English.
+    pub ui_font_chinese_family: Option<String>,
+    pub ui_font_chinese_face: Option<String>,
+    pub ui_font_english_family: Option<String>,
+    pub ui_font_english_face: Option<String>,
+    pub ui_font_size: f32,
+    pub ui_font_smoothing: bool,
     pub terminal_font_family: TerminalFontFamily,
     /// A Chinese font the terminal draws with only where the code font has no
     /// glyph; `None` keeps the platform's fallbacks alone. Stored as the plain
@@ -995,6 +1004,12 @@ impl Default for AppSettings {
             light_app_theme: LightTheme::RunnerLight,
             dark_app_theme: DarkTheme::Runner,
             app_zoom: 1.,
+            ui_font_chinese_family: None,
+            ui_font_chinese_face: None,
+            ui_font_english_family: None,
+            ui_font_english_face: None,
+            ui_font_size: crate::ui_fonts::DEFAULT_SIZE,
+            ui_font_smoothing: true,
             terminal_font_family: TerminalFontFamily::default(),
             terminal_cjk_font_family: None,
             terminal_font_size: TERMINAL_FONT_SIZE_DEFAULT,
@@ -1104,6 +1119,13 @@ impl AppSettings {
 
     pub fn normalize(&mut self) {
         self.app_zoom = normalize_zoom(self.app_zoom);
+        self.ui_font_size = crate::ui_fonts::normalize_size(self.ui_font_size);
+        self.ui_font_chinese_family =
+            normalize_optional_font_name(self.ui_font_chinese_family.take());
+        self.ui_font_chinese_face = normalize_optional_font_name(self.ui_font_chinese_face.take());
+        self.ui_font_english_family =
+            normalize_optional_font_name(self.ui_font_english_family.take());
+        self.ui_font_english_face = normalize_optional_font_name(self.ui_font_english_face.take());
         self.terminal_font_size = normalize_terminal_font_size(self.terminal_font_size);
         self.terminal_line_height = normalize_terminal_line_height(self.terminal_line_height);
         self.terminal_scrollback_lines =

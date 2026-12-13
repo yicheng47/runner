@@ -165,10 +165,194 @@ impl NativeRoot {
                 zoom,
                 dark_cards,
             ))
+            .child(self.render_interface_font_settings(cx))
             .when(cfg!(target_os = "macos"), |page| page.child(
                 div().text_size(theme::text_ui()).text_color(theme::muted())
                     .child(crate::i18n::text("ui.runner_follows_macos_reduce_transparency_when_enabled_glass_uses_the_solid_appearance")),
             ))
+            .into_any_element()
+    }
+
+    pub(super) fn render_interface_font_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = cx;
+            div().into_any_element()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.render_interface_font_settings_macos(cx)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn render_interface_font_settings_macos(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (size, smoothing, catalog) = {
+            let settings = self.settings(cx);
+            let catalog = crate::terminal::fonts::FontFamilyCache::loaded(cx)
+                .and_then(|families| families.ui_catalog.as_ref());
+            let chinese_fallback = crate::ui_fonts::falls_back(settings, catalog, true);
+            let chinese_face_fallback = face_falls_back(settings, catalog, true);
+            let english_fallback = crate::ui_fonts::falls_back(settings, catalog, false);
+            let english_face_fallback = face_falls_back(settings, catalog, false);
+            (
+                settings.ui_font_size,
+                settings.ui_font_smoothing,
+                (
+                    chinese_fallback,
+                    chinese_face_fallback,
+                    english_fallback,
+                    english_face_fallback,
+                ),
+            )
+        };
+        let (chinese_fallback, chinese_face_fallback, english_fallback, english_face_fallback) =
+            catalog;
+        let root = cx.entity();
+        let size_stepper = {
+            let (down, up) = (root.clone(), root.clone());
+            Stepper::new(
+                "settings-ui-font-size",
+                72.,
+                stepper_value(format!("{size:.1}"), Some("pt")),
+                Rc::new(move |_, cx| {
+                    down.update(cx, |this, cx| {
+                        this.set_ui_font_size(size - crate::ui_fonts::SIZE_STEP, cx)
+                    });
+                }),
+                Rc::new(move |_, cx| {
+                    up.update(cx, |this, cx| {
+                        this.set_ui_font_size(size + crate::ui_fonts::SIZE_STEP, cx)
+                    });
+                }),
+            )
+            .decrement_disabled(size <= crate::ui_fonts::MIN_SIZE)
+            .increment_disabled(size >= crate::ui_fonts::MAX_SIZE)
+        };
+        let smoothing_root = root.clone();
+        let smoothing_toggle = div()
+            .debug_selector(|| "SETTINGS_UI_FONT_SMOOTHING".into())
+            .child(
+                Toggle::new("settings-ui-font-smoothing", smoothing).on_change(
+                    move |enabled, _, cx| {
+                        smoothing_root.update(cx, |this, cx| {
+                            this.set_ui_font_smoothing(enabled, cx);
+                        });
+                    },
+                ),
+            );
+        let reset_root = root;
+        let reset = div()
+            .debug_selector(|| "SETTINGS_UI_FONT_RESET".into())
+            .child(
+                Button::new(
+                    "settings-ui-font-reset",
+                    crate::i18n::text("appearance.reset_interface_fonts"),
+                )
+                .icon("rotate-ccw.svg")
+                .size(ButtonSize::Sm)
+                .on_press(move |_, cx| {
+                    reset_root.update(cx, |this, cx| {
+                        this.settings_page.appearance_confirm.open();
+                        cx.notify();
+                    });
+                }),
+            );
+
+        let chinese_family_row = SettingsRow::new(
+            crate::i18n::text("appearance.chinese_font"),
+            div()
+                .debug_selector(|| "SETTINGS_UI_FONT_CHINESE_FAMILY".into())
+                .child(self.settings_page.ui_font_chinese_family.clone()),
+        )
+        .subtitle(if chinese_fallback {
+            crate::i18n::text("appearance.font_unavailable")
+        } else {
+            crate::i18n::text("appearance.chinese_font_description")
+        });
+        let chinese_face_row = SettingsRow::new(
+            crate::i18n::text("appearance.chinese_style"),
+            div()
+                .debug_selector(|| "SETTINGS_UI_FONT_CHINESE_FACE".into())
+                .child(self.settings_page.ui_font_chinese_face.clone()),
+        );
+        let chinese_face_row = if chinese_face_fallback {
+            chinese_face_row.subtitle(crate::i18n::text("appearance.font_unavailable"))
+        } else {
+            chinese_face_row
+        };
+        let english_family_row = SettingsRow::new(
+            crate::i18n::text("appearance.english_font"),
+            div()
+                .debug_selector(|| "SETTINGS_UI_FONT_ENGLISH_FAMILY".into())
+                .child(self.settings_page.ui_font_english_family.clone()),
+        )
+        .subtitle(if english_fallback {
+            crate::i18n::text("appearance.font_unavailable")
+        } else {
+            crate::i18n::text("appearance.english_font_description")
+        });
+        let english_face_row = SettingsRow::new(
+            crate::i18n::text("appearance.english_style"),
+            div()
+                .debug_selector(|| "SETTINGS_UI_FONT_ENGLISH_FACE".into())
+                .child(self.settings_page.ui_font_english_face.clone()),
+        );
+        let english_face_row = if english_face_fallback {
+            english_face_row.subtitle(crate::i18n::text("appearance.font_unavailable"))
+        } else {
+            english_face_row
+        };
+        let size_control = div()
+            .flex()
+            .items_center()
+            .gap(rems(6. / 16.))
+            .child(
+                div()
+                    .w(rems(64. / 16.))
+                    .debug_selector(|| "SETTINGS_UI_FONT_SIZE".into())
+                    .child(self.settings_page.ui_font_size_input.clone()),
+            )
+            .child(size_stepper)
+            .into_any_element();
+        let size_row = SettingsRow::new(
+            crate::i18n::text("appearance.interface_font_size"),
+            ranged_stepper(
+                format!(
+                    "{}–{}",
+                    crate::ui_fonts::MIN_SIZE,
+                    crate::ui_fonts::MAX_SIZE
+                ),
+                size_control,
+            ),
+        )
+        .subtitle(crate::i18n::text(
+            "appearance.interface_font_size_description",
+        ));
+        let smoothing_row = SettingsRow::new(
+            crate::i18n::text("appearance.font_smoothing"),
+            smoothing_toggle,
+        )
+        .subtitle(crate::i18n::text("appearance.font_smoothing_description"));
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(rems(10. / 16.))
+            .child(settings_section(
+                crate::i18n::text("appearance.interface_font"),
+                "SETTINGS_INTERFACE_FONT",
+                false,
+                vec![
+                    chinese_family_row.into_any_element(),
+                    chinese_face_row.into_any_element(),
+                    english_family_row.into_any_element(),
+                    english_face_row.into_any_element(),
+                    size_row.into_any_element(),
+                    smoothing_row.into_any_element(),
+                ],
+            ))
+            .child(div().flex().justify_end().child(reset))
             .into_any_element()
     }
 
@@ -1197,7 +1381,7 @@ pub(super) fn settings_section(
 }
 
 /// A stepper with its range shown to its left, as `8–32`.
-fn ranged_stepper(range: String, stepper: Stepper) -> AnyElement {
+fn ranged_stepper(range: String, control: impl IntoElement) -> AnyElement {
     div()
         .flex()
         .items_center()
@@ -1208,7 +1392,7 @@ fn ranged_stepper(range: String, stepper: Stepper) -> AnyElement {
                 .text_color(theme::faint())
                 .child(range),
         )
-        .child(stepper)
+        .child(control)
         .into_any_element()
 }
 

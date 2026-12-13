@@ -103,6 +103,9 @@ impl FallbackDecisionCache {
 pub(crate) struct FontFamilies {
     pub(crate) all: Vec<String>,
     pub(crate) monospace: Vec<String>,
+    /// Weight, slant and Chinese coverage for the interface-font pickers.
+    /// `None` until the background load completes.
+    pub(crate) ui_catalog: Option<crate::ui_fonts::UiFontCatalog>,
 }
 
 pub(crate) struct FontFamilyCache {
@@ -128,7 +131,12 @@ impl FontFamilyCache {
                     .filter(|name| is_monospace(&text_system, name))
                     .cloned()
                     .collect();
-                FontFamilies { all, monospace }
+                let ui_catalog = crate::ui_fonts::load_catalog();
+                FontFamilies {
+                    all,
+                    monospace,
+                    ui_catalog: Some(ui_catalog),
+                }
             });
             Self {
                 families: None,

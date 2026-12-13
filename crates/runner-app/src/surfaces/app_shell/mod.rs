@@ -134,7 +134,18 @@ impl NativeRoot {
         let background =
             runner_app::appearance::effective(self.settings(cx).window_material, cx).background();
         window.set_background_appearance(background);
-        window.set_rem_size(px(16. * self.settings(cx).app_zoom));
+
+        let ui_font_scale = {
+            #[cfg(target_os = "macos")]
+            {
+                crate::ui_fonts::scale_for_size(self.settings(cx).ui_font_size)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                1.0
+            }
+        };
+        window.set_rem_size(px(16. * self.settings(cx).app_zoom * ui_font_scale));
         if let Some(error) = self.error.take() {
             self.show_toast(error, ToastTone::Error, cx);
         }
@@ -267,7 +278,7 @@ impl NativeRoot {
             .size_full()
             .overflow_hidden()
             .track_focus(&self.root_focus)
-            .font(crate::app_settings::app_font())
+            .font(crate::app_settings::app_font(self.settings(cx), cx))
             .bg(theme::chrome())
             .map(|root| {
                 #[cfg(target_os = "linux")]

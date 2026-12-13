@@ -1,7 +1,7 @@
 use super::*;
 
 impl NativeRoot {
-    pub(crate) fn handle_app_store_update(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn handle_app_store_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let _turn = crate::stall_watchdog::enter_turn("root.store_update");
         self.app_store
             .update(cx, |store, store_cx| store.sync_usage_to_daemon(store_cx));
@@ -34,7 +34,9 @@ impl NativeRoot {
         }
 
         if revisions.settings != previous.settings {
+            self.sync_ui_font_controls(window, cx);
             let settings = self.settings(cx).clone();
+
             if !settings.show_side_panel {
                 self.side_panel.clear_all_maximized();
             }

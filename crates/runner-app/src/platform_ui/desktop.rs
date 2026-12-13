@@ -226,7 +226,7 @@ impl NativeRoot {
                     .rounded_br(px(0.));
                 titlebar
             })
-            .font(crate::app_settings::app_font())
+            .font(crate::app_settings::app_font(self.settings(cx), cx))
             .child(
                 self.render_titlebar_drag_area(
                     "windows-titlebar-drag",

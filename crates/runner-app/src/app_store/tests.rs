@@ -601,6 +601,27 @@ fn font_family_names_invalidate_terminal_and_shell_settings() {
 }
 
 #[test]
+fn interface_font_settings_invalidate_shell_but_not_terminal() {
+    let base = AppSettings::default();
+    let terminal = TerminalSettingsSnapshot::from(&base);
+    let shell = ShellSettingsSnapshot::from(&base);
+    let changes: [fn(&mut AppSettings); 6] = [
+        |settings| settings.ui_font_chinese_family = Some("PingFang SC".into()),
+        |settings| settings.ui_font_chinese_face = Some("PingFangSC-Semibold".into()),
+        |settings| settings.ui_font_english_family = Some("SF Pro Text".into()),
+        |settings| settings.ui_font_english_face = Some("SFProText-Semibold".into()),
+        |settings| settings.ui_font_size = 18.0,
+        |settings| settings.ui_font_smoothing = false,
+    ];
+    for change in changes {
+        let mut settings = base.clone();
+        change(&mut settings);
+        assert_ne!(shell, ShellSettingsSnapshot::from(&settings));
+        assert_eq!(terminal, TerminalSettingsSnapshot::from(&settings));
+    }
+}
+
+#[test]
 fn terminal_settings_snapshot_ignores_unrelated_preferences() {
     let before = AppSettings {
         dark_app_theme: DarkTheme::CatppuccinMocha,

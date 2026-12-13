@@ -994,29 +994,101 @@ fn enabled_runtimes_and_usage_sidebar_runtimes_follow_settings() {
 }
 
 #[test]
-fn app_font_is_inter_with_the_platform_fallback_chain() {
-    let inter = app_font();
-    assert_eq!(inter.family.as_ref(), "Inter");
-    #[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
+fn app_font_keeps_inter_and_platform_fallbacks_off_macos() {
+    let font = crate::ui_fonts::app_font(&AppSettings::default(), None);
+    assert_eq!(font.family.as_ref(), "Inter");
     assert_eq!(
-        inter.fallbacks.unwrap().fallback_list(),
-        ["Segoe UI", "Microsoft YaHei"]
-    );
-    #[cfg(target_os = "linux")]
-    assert_eq!(
-        inter.fallbacks.clone().unwrap().fallback_list(),
+        font.fallbacks.unwrap().fallback_list(),
         runner_app::platform_fonts::APP_FONT_FALLBACKS
     );
-    #[cfg(target_os = "macos")]
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn app_font_uses_platform_defaults_until_the_catalog_loads() {
+    let settings = AppSettings::default();
+    let font = crate::ui_fonts::app_font(&settings, None);
     assert_eq!(
-        inter.fallbacks.unwrap().fallback_list(),
-        [
-            "Inter Variable",
-            "Segoe UI",
-            "Microsoft YaHei",
-            "sans-serif"
-        ]
+        font.family.as_ref(),
+        crate::ui_fonts::DEFAULT_ENGLISH_FAMILY
     );
+    assert_eq!(
+        font.fallbacks.unwrap().fallback_list(),
+        runner_app::platform_fonts::APP_FONT_FALLBACKS
+    );
+}
+
+#[test]
+fn interface_font_settings_persist_and_normalize() {
+    let defaults = AppSettings::default();
+    assert_eq!(defaults.ui_font_chinese_family, None);
+    assert_eq!(defaults.ui_font_chinese_face, None);
+    assert_eq!(defaults.ui_font_english_family, None);
+    assert_eq!(defaults.ui_font_english_face, None);
+    assert_eq!(defaults.ui_font_size, 13.0);
+    assert!(defaults.ui_font_smoothing);
+
+    let mut settings = defaults.clone();
+    settings.ui_font_chinese_family = Some("  PingFang SC  ".into());
+    settings.ui_font_chinese_face = Some(" PingFangSC-Semibold ".into());
+    settings.ui_font_english_family = Some(" SF Pro Text ".into());
+    settings.ui_font_english_face = Some(" SFProText-Semibold ".into());
+    settings.ui_font_size = 15.26;
+    settings.ui_font_smoothing = false;
+    settings.normalize();
+
+    assert_eq!(
+        settings.ui_font_chinese_family.as_deref(),
+        Some("PingFang SC")
+    );
+    assert_eq!(
+        settings.ui_font_chinese_face.as_deref(),
+        Some("PingFangSC-Semibold")
+    );
+    assert_eq!(
+        settings.ui_font_english_family.as_deref(),
+        Some("SF Pro Text")
+    );
+    assert_eq!(
+        settings.ui_font_english_face.as_deref(),
+        Some("SFProText-Semibold")
+    );
+    assert_eq!(settings.ui_font_size, 15.5);
+    assert!(!settings.ui_font_smoothing);
+
+    let json = serde_json::to_string(&settings).unwrap();
+    let loaded: AppSettings = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        loaded.ui_font_chinese_family,
+        settings.ui_font_chinese_family
+    );
+    assert_eq!(loaded.ui_font_chinese_face, settings.ui_font_chinese_face);
+    assert_eq!(
+        loaded.ui_font_english_family,
+        settings.ui_font_english_family
+    );
+    assert_eq!(loaded.ui_font_english_face, settings.ui_font_english_face);
+    assert_eq!(loaded.ui_font_size, settings.ui_font_size);
+    assert!(!loaded.ui_font_smoothing);
+
+    let mut blank = AppSettings {
+        ui_font_chinese_family: Some("   ".into()),
+        ui_font_chinese_face: Some("".into()),
+        ui_font_size: f32::NAN,
+        ..AppSettings::default()
+    };
+    blank.normalize();
+    assert_eq!(blank.ui_font_chinese_family, None);
+    assert_eq!(blank.ui_font_chinese_face, None);
+    assert_eq!(blank.ui_font_size, 13.0);
+
+    blank.ui_font_size = 100.0;
+    blank.normalize();
+    assert_eq!(blank.ui_font_size, 24.0);
+    blank.ui_font_size = 1.0;
+    blank.normalize();
+    assert_eq!(blank.ui_font_size, 9.0);
 }
 
 #[test]
