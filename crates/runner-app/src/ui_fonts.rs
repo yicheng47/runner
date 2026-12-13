@@ -5,13 +5,12 @@
 #[cfg(all(target_os = "macos", not(test)))]
 use std::collections::BTreeMap;
 
-use gpui::prelude::*;
-use gpui::{div, font, px, Font, FontFallbacks};
+use gpui::{font, Font, FontFallbacks};
 #[cfg(target_os = "macos")]
 use gpui::{FontFeatures, FontStyle, FontWeight};
 
 use crate::app_settings::AppSettings;
-use crate::ui::{SelectLeading, SelectOption};
+use crate::ui::SelectOption;
 
 #[cfg(target_os = "macos")]
 pub(crate) const DEFAULT_CHINESE_FAMILY: &str = "PingFang SC";
@@ -384,18 +383,7 @@ fn family_option_with_label(
     label: impl Into<crate::i18n::Text>,
     unavailable: bool,
 ) -> SelectOption {
-    let value = name.to_owned();
-    let preview_family = value.clone();
-    let option = SelectOption::new(value, label).leading(SelectLeading::new(
-        format!("ui-font-family:{name}"),
-        move |size| {
-            div()
-                .font(font(preview_family.clone()))
-                .text_size(px(size))
-                .child("Aa 中文")
-                .into_any_element()
-        },
-    ));
+    let option = SelectOption::new(name, label);
     if unavailable {
         option.description(crate::i18n::message("appearance.font_unavailable"))
     } else {
@@ -404,17 +392,7 @@ fn family_option_with_label(
 }
 
 fn face_option(face: &UiFontFace) -> SelectOption {
-    let preview_family = format!("{POSTSCRIPT_PREFIX}{}", face.postscript_name);
-    SelectOption::new(face.postscript_name.clone(), face.label.clone()).leading(SelectLeading::new(
-        format!("ui-font-face:{}", face.postscript_name),
-        move |size| {
-            div()
-                .font(font(preview_family.clone()))
-                .text_size(px(size))
-                .child("Aa 中文")
-                .into_any_element()
-        },
-    ))
+    SelectOption::new(face.postscript_name.clone(), face.label.clone())
 }
 
 fn family_options(
@@ -646,6 +624,7 @@ fn resolved_family<'a>(
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+    use gpui::px;
 
     fn face(postscript: &str, label: &str, weight: u32, style: UiFaceStyle) -> UiFontFace {
         UiFontFace {
@@ -871,6 +850,11 @@ mod tests {
         assert_eq!(options[0].value, SYSTEM_UI_FAMILY);
         assert_eq!(options[0].label, "SF Pro Text");
         assert!(options.iter().any(|option| option.value == "PingFang SC"));
+        assert!(options.iter().all(|option| option.leading.is_none()));
+
+        let faces = english_face_options(None, "PingFang SC", Some(&catalog()));
+        assert!(!faces.is_empty());
+        assert!(faces.iter().all(|option| option.leading.is_none()));
     }
 
     #[test]
