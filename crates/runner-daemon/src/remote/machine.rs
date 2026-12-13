@@ -39,10 +39,9 @@ pub enum Command {
     Retry,
     Logout,
     ResetIdentity(Identity),
-    SetPin(Secret),
-    UnlockPin,
+    OpenPairingWindow,
+    ClosePairingWindow,
     RevokeDevice(String),
-    RecordFailedPin,
     RecordPaired {
         public_key: Vec<u8>,
         name: String,
@@ -145,8 +144,6 @@ impl Machine {
                         .map(|k| fingerprint(&k.public))
                 })
                 .clone(),
-            pin_set: self.identity.as_ref().is_some_and(|i| i.pin.is_some()),
-            pin_locked: self.trust.pin_locked,
             devices: self.trust.devices.clone(),
         }
     }
@@ -260,10 +257,8 @@ impl Machine {
                 Input::Command(
                     Command::Logout
                         | Command::ResetIdentity(_)
-                        | Command::SetPin(_)
-                        | Command::UnlockPin
+                        | Command::ClosePairingWindow
                         | Command::RevokeDevice(_)
-                        | Command::RecordFailedPin
                         | Command::RecordPaired { .. }
                         | Command::Shutdown
                 )
@@ -273,210 +268,217 @@ impl Machine {
             return Ok((effects, self.deadline));
         }
         match input {
-            Input::Command(command) => {
-                match command {
-                    #[cfg(test)]
-                    Command::TestSocket(_) => {
-                        return Err("Test socket belongs to the socket loop".into())
+            Input::Command(command) => match command {
+                #[cfg(test)]
+                Command::TestSocket(_) => {
+                    return Err("Test socket belongs to the socket loop".into())
+                }
+                #[cfg(test)]
+                Command::TestDeadline => return self.step(Input::Deadline, now, rng),
+                #[cfg(test)]
+                Command::TestClaimDeadline => {
+                    return self.step(
+                        Input::Deadline,
+                        self.saved
+                            .as_ref()
+                            .map(|s| s.claim_expires_at)
+                            .unwrap_or(now),
+                        rng,
+                    )
+                }
+                #[cfg(test)]
+                Command::TestTextAtClaimDeadline(text) => {
+                    return self.step(
+                        Input::Text(text),
+                        self.saved
+                            .as_ref()
+                            .map(|s| s.claim_expires_at)
+                            .unwrap_or(now),
+                        rng,
+                    )
+                }
+                Command::Start {
+                    origin,
+                    confirm_account,
+                    owner,
+                } => {
+                    if self.sleeping {
+                        return Err(super::SLEEPING_ERROR.into());
                     }
-                    #[cfg(test)]
-                    Command::TestDeadline => return self.step(Input::Deadline, now, rng),
-                    #[cfg(test)]
-                    Command::TestClaimDeadline => {
-                        return self.step(
-                            Input::Deadline,
-                            self.saved
-                                .as_ref()
-                                .map(|s| s.claim_expires_at)
-                                .unwrap_or(now),
-                            rng,
-                        )
+                    if !matches!(
+                        self.status.state,
+                        RemoteState::Off
+                            | RemoteState::Stopped { .. }
+                            | RemoteState::Enrolling { .. }
+                    ) {
+                        return Err(
+                            "This computer is already connected. Run `runner remote logout` first."
+                                .into(),
+                        );
                     }
-                    #[cfg(test)]
-                    Command::TestTextAtClaimDeadline(text) => {
-                        return self.step(
-                            Input::Text(text),
-                            self.saved
-                                .as_ref()
-                                .map(|s| s.claim_expires_at)
-                                .unwrap_or(now),
-                            rng,
-                        )
+                    let key = self
+                        .identity
+                        .as_ref()
+                        .ok_or("Host identity is unavailable")?
+                        .host_key()?;
+                    let origin = canonical_origin(origin.as_deref().unwrap_or(&self.status.origin))
+                        .map_err(str::to_owned)?;
+                    if self.secrets.is_some() {
+                        self.logout(&mut effects);
                     }
-                    Command::Start {
+                    self.status = RemoteStatus {
                         origin,
-                        confirm_account,
+                        fingerprint: Some(fingerprint(&key.public)),
+                        ..RemoteStatus::default()
+                    };
+                    effects.push(Effect::Start(StartRequest {
+                        host: self.host.clone(),
+                        host_key: encode_key(&key.public),
+                    }));
+                    self.enrollment = Some(Enrollment {
+                        key,
+                        device: Secret::default(),
+                        confirm: confirm_account,
                         owner,
-                    } => {
-                        if self.sleeping {
-                            return Err(super::SLEEPING_ERROR.into());
-                        }
-                        if !matches!(
-                            self.status.state,
-                            RemoteState::Off
-                                | RemoteState::Stopped { .. }
-                                | RemoteState::Enrolling { .. }
-                        ) {
-                            return Err("This computer is already connected. Run `runner remote logout` first.".into());
-                        }
-                        let key = self
-                            .identity
-                            .as_ref()
-                            .ok_or("Host identity is unavailable")?
-                            .host_key()?;
-                        let origin =
-                            canonical_origin(origin.as_deref().unwrap_or(&self.status.origin))
-                                .map_err(str::to_owned)?;
-                        if self.secrets.is_some() {
-                            self.logout(&mut effects);
-                        }
-                        self.status = RemoteStatus {
-                            origin,
-                            fingerprint: Some(fingerprint(&key.public)),
-                            ..RemoteStatus::default()
-                        };
-                        effects.push(Effect::Start(StartRequest {
-                            host: self.host.clone(),
-                            host_key: encode_key(&key.public),
-                        }));
-                        self.enrollment = Some(Enrollment {
-                            key,
-                            device: Secret::default(),
-                            confirm: confirm_account,
-                            owner,
-                            interval: 5,
-                            recovery_end: now,
-                            start_deadline: now + Duration::seconds(30),
-                        });
-                        self.deadline = None;
-                        self.poll_attempt = 0;
+                        interval: 5,
+                        recovery_end: now,
+                        start_deadline: now + Duration::seconds(30),
+                    });
+                    self.deadline = None;
+                    self.poll_attempt = 0;
+                }
+                Command::Confirm(allow) => {
+                    if !matches!(self.status.state, RemoteState::Confirming { .. }) {
+                        return Err("No account is waiting for confirmation.".into());
                     }
-                    Command::Confirm(allow) => {
-                        if !matches!(self.status.state, RemoteState::Confirming { .. }) {
-                            return Err("No account is waiting for confirmation.".into());
-                        }
-                        if allow {
-                            self.enrollment = None;
-                            effects.push(Effect::Store);
-                            self.connect(now, &mut effects);
-                        } else {
-                            self.logout(&mut effects);
-                        }
-                    }
-                    Command::Cancel => {
-                        if !matches!(self.status.state, RemoteState::Enrolling { .. }) {
-                            return Err("No enrollment is waiting for approval.".into());
-                        }
-                        self.off();
-                    }
-                    Command::OwnerGone(owner) => {
-                        if self
-                            .enrollment
-                            .as_ref()
-                            .is_some_and(|e| e.confirm && e.owner == Some(owner))
-                        {
-                            if self.secrets.is_some() {
-                                self.logout(&mut effects);
-                            } else {
-                                self.off();
-                            }
-                        }
-                    }
-                    Command::Pause(paused) => {
-                        let s = self
-                            .saved
-                            .as_mut()
-                            .ok_or("This computer is not connected.")?;
-                        if matches!(
-                            self.status.state,
-                            RemoteState::Confirming { .. } | RemoteState::Stopped { .. }
-                        ) {
-                            return Err("Remote access cannot be paused in this state.".into());
-                        }
-                        s.paused = paused;
-                        effects.push(Effect::Save);
-                        if paused {
-                            self.pairing_generation = next_pairing_generation();
-                            self.resume_on_wake = false;
-                            self.status.state = RemoteState::Paused;
-                            self.awaiting_pong = false;
-                            self.deadline = (!s.activated).then_some(s.claim_expires_at);
-                            effects.push(Effect::Close);
-                        } else {
-                            self.connect(now, &mut effects);
-                        }
-                    }
-                    Command::Retry => {
-                        if self.sleeping {
-                            return Err(super::SLEEPING_ERROR.into());
-                        }
-                        if !matches!(
-                            self.status.state,
-                            RemoteState::Reconnecting { .. }
-                                | RemoteState::Stopped {
-                                    reason: StopReason::Removed | StopReason::InUseElsewhere
-                                }
-                        ) || self.secrets.is_none()
-                        {
-                            return Err("Remote access cannot be retried in this state.".into());
-                        }
-                        self.retry_after_until = None;
-                        if let Some(s) = &mut self.saved {
-                            s.stopped = None;
-                            effects.push(Effect::Save);
-                        }
+                    if allow {
+                        self.enrollment = None;
+                        effects.push(Effect::Store);
                         self.connect(now, &mut effects);
-                    }
-                    Command::Logout => {
+                    } else {
                         self.logout(&mut effects);
-                    }
-                    Command::ResetIdentity(identity) => {
-                        self.logout(&mut effects);
-                        self.set_identity(Some(identity));
-                        self.trust = super::trust::Trust::default();
-                        effects.extend([Effect::SaveIdentity, Effect::SaveTrust]);
-                    }
-                    Command::SetPin(pin) => {
-                        super::trust::validate_pin(&pin.0)?;
-                        self.identity
-                            .as_mut()
-                            .ok_or("Host identity is unavailable")?
-                            .pin = Some(pin);
-                        self.pairing_generation = next_pairing_generation();
-                        effects.push(Effect::SaveIdentity);
-                    }
-                    Command::UnlockPin => {
-                        self.trust.unlock();
-                        effects.push(Effect::SaveTrust);
-                    }
-                    Command::RevokeDevice(fingerprint) => {
-                        if !self.trust.revoke(&fingerprint) {
-                            return Err(format!("No paired device has fingerprint {fingerprint}."));
-                        }
-                        effects.push(Effect::SaveTrust);
-                    }
-                    Command::RecordFailedPin => {
-                        if !self.trust().pin_set {
-                            return Err("Set a PIN before pairing a device.".into());
-                        }
-                        self.trust.record_failed_pin();
-                        effects.push(Effect::SaveTrust);
-                    }
-                    Command::RecordPaired { public_key, name } => {
-                        if !self.trust().pin_set {
-                            return Err("Set a PIN before pairing a device.".into());
-                        }
-                        self.trust.record_paired(&public_key, name, now)?;
-                        effects.push(Effect::SaveTrust);
-                    }
-                    Command::Shutdown => {
-                        effects.push(Effect::Close);
-                        self.shutting_down = true;
-                        self.resume_on_wake = false;
-                        self.deadline = None;
                     }
                 }
-            }
+                Command::Cancel => {
+                    if !matches!(self.status.state, RemoteState::Enrolling { .. }) {
+                        return Err("No enrollment is waiting for approval.".into());
+                    }
+                    self.off();
+                }
+                Command::OwnerGone(owner) => {
+                    if self
+                        .enrollment
+                        .as_ref()
+                        .is_some_and(|e| e.confirm && e.owner == Some(owner))
+                    {
+                        if self.secrets.is_some() {
+                            self.logout(&mut effects);
+                        } else {
+                            self.off();
+                        }
+                    }
+                }
+                Command::Pause(paused) => {
+                    let s = self
+                        .saved
+                        .as_mut()
+                        .ok_or("This computer is not connected.")?;
+                    if matches!(
+                        self.status.state,
+                        RemoteState::Confirming { .. } | RemoteState::Stopped { .. }
+                    ) {
+                        return Err("Remote access cannot be paused in this state.".into());
+                    }
+                    s.paused = paused;
+                    effects.push(Effect::Save);
+                    if paused {
+                        self.pairing_generation = next_pairing_generation();
+                        self.resume_on_wake = false;
+                        self.status.state = RemoteState::Paused;
+                        self.awaiting_pong = false;
+                        self.deadline = (!s.activated).then_some(s.claim_expires_at);
+                        effects.push(Effect::Close);
+                    } else {
+                        self.connect(now, &mut effects);
+                    }
+                }
+                Command::Retry => {
+                    if self.sleeping {
+                        return Err(super::SLEEPING_ERROR.into());
+                    }
+                    if !matches!(
+                        self.status.state,
+                        RemoteState::Reconnecting { .. }
+                            | RemoteState::Stopped {
+                                reason: StopReason::Removed | StopReason::InUseElsewhere
+                            }
+                    ) || self.secrets.is_none()
+                    {
+                        return Err("Remote access cannot be retried in this state.".into());
+                    }
+                    self.retry_after_until = None;
+                    if let Some(s) = &mut self.saved {
+                        s.stopped = None;
+                        effects.push(Effect::Save);
+                    }
+                    self.connect(now, &mut effects);
+                }
+                Command::Logout => {
+                    self.logout(&mut effects);
+                }
+                Command::ResetIdentity(identity) => {
+                    self.logout(&mut effects);
+                    self.set_identity(Some(identity));
+                    self.trust = super::trust::Trust::default();
+                    effects.extend([Effect::SaveIdentity, Effect::SaveTrust]);
+                }
+                Command::OpenPairingWindow => {
+                    if self.sleeping {
+                        return Err(super::SLEEPING_ERROR.into());
+                    }
+                    self.identity
+                        .as_ref()
+                        .ok_or("Host identity is unavailable")?
+                        .host_key()?;
+                    match self.status.state {
+                        RemoteState::Connected { .. }
+                        | RemoteState::Connecting { .. }
+                        | RemoteState::Reconnecting { .. } => {}
+                        RemoteState::Paused => {
+                            return Err(
+                                "Turn on Allow remote access before pairing a device.".into()
+                            );
+                        }
+                        _ => {
+                            return Err("Sign in to your account before pairing a device.".into());
+                        }
+                    }
+                    if self.status.host_id.is_none() {
+                        return Err("This computer is not connected.".into());
+                    }
+                    self.pairing_generation = next_pairing_generation();
+                }
+                Command::ClosePairingWindow => {
+                    self.pairing_generation = next_pairing_generation();
+                }
+                Command::RevokeDevice(fingerprint) => {
+                    if !self.trust.revoke(&fingerprint) {
+                        return Err(format!("No paired device has fingerprint {fingerprint}."));
+                    }
+                    effects.push(Effect::SaveTrust);
+                }
+                Command::RecordPaired { public_key, name } => {
+                    self.trust.record_paired(&public_key, name, now)?;
+                    effects.push(Effect::SaveTrust);
+                }
+                Command::Shutdown => {
+                    self.pairing_generation = next_pairing_generation();
+                    effects.push(Effect::Close);
+                    self.shutting_down = true;
+                    self.resume_on_wake = false;
+                    self.deadline = None;
+                }
+            },
             Input::Started(result) => match result {
                 Ok(response) => {
                     if !same_origin(&self.status.origin, &response.verification_uri)
@@ -966,6 +968,7 @@ impl Machine {
         }
     }
     fn stop(&mut self, reason: StopReason, effects: &mut Vec<Effect>) {
+        self.pairing_generation = next_pairing_generation();
         self.status.state = RemoteState::Stopped { reason };
         self.deadline = None;
         self.awaiting_pong = false;

@@ -162,6 +162,7 @@ pub(super) struct ClientTestHooks {
     pub before_route_run_gate: StdMutex<Option<Arc<TestGate>>>,
     pub pair_before_raw_close_gate: StdMutex<Option<Arc<TestGate>>>,
     pub wait_parked_after_wait_for_gate: StdMutex<Option<Arc<TestGate>>>,
+    pub fail_directory_save: std::sync::atomic::AtomicBool,
 }
 
 pub(super) async fn wait_for_power_change(power_rx: &mut watch::Receiver<liveness::PowerSnapshot>) {
@@ -690,6 +691,69 @@ impl Client {
             cached.keys = None;
         }
     }
+    async fn save_paired(&self, computer: &Computer, origin: &str, key: ClientKey) -> Result<()> {
+        #[cfg(test)]
+        {
+            let gate = self
+                .0
+                .hooks
+                .update_key_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(gate) = gate {
+                gate.wait().await;
+            }
+        }
+        let mut cached = self.cached().await;
+        let store = self.0.store.clone();
+        let writes = self.0.writes.clone();
+        let root = self.0.root.clone();
+        let fingerprint = computer.fingerprint.clone();
+        let computer_copy = computer.clone();
+        let origin = origin.to_owned();
+        #[cfg(test)]
+        let fail_directory_save = self.0.hooks.fail_directory_save.load(Ordering::Acquire);
+        let saved = tokio::task::spawn_blocking(move || {
+            let _guard = writes.lock().map_err(|_| "Client keys lock failed")?;
+            let mut keys = ClientKeys::load(store.as_ref())?;
+            let previous_keys = keys.clone();
+            let mut local = directory::LocalDirectory::load(&root)?;
+            keys.0.insert(fingerprint, key);
+            local.update(&origin, std::slice::from_ref(&computer_copy), &keys);
+            keys.save(store.as_ref())?;
+            #[cfg(test)]
+            let save_result = if fail_directory_save {
+                Err("Could not replace remote-computers.json")
+            } else {
+                local.save(&root)
+            };
+            #[cfg(not(test))]
+            let save_result = local.save(&root);
+            if let Err(error) = save_result {
+                if let Err(rollback) = previous_keys.save(store.as_ref()) {
+                    log::warn!(
+                        "remote: failed to roll back client keys after directory save failure: {rollback}"
+                    );
+                }
+                return Err(error);
+            }
+            Ok::<_, &'static str>((keys, local))
+        })
+        .await
+        .map_err(|_| "Client keys worker failed")?;
+        match saved {
+            Ok((keys, local)) => {
+                cached.keys = Some(keys);
+                cached.local = local;
+                Ok(())
+            }
+            Err(error) => {
+                cached.keys = None;
+                Err(error.to_owned())
+            }
+        }
+    }
     async fn update_key(
         &self,
         fingerprint: String,
@@ -905,18 +969,34 @@ impl Client {
         self.save_directory(&mut cached).await;
         Ok(())
     }
-    pub async fn pair(&self, id: String, pin: Secret) -> Result<()> {
-        remote::validate_pin_format(&pin.0).map_err(|error| error.message())?;
+    pub async fn pair_link(&self, raw_link: Secret) -> Result<Computer> {
+        let link = remote::PairingLink::parse(&raw_link.0).map_err(|error| error.to_string())?;
         if self.is_fenced() {
             return Err(SLEEPING_ERROR.into());
         }
-        let computer = self.computer(&id).await?;
-        let host_id = computer
-            .relay_host_id
-            .as_deref()
-            .ok_or("This computer is offline.")?;
+        let Some(host_id) = link.relay_host_id.as_deref() else {
+            return Err(
+                "This pairing link has no Runner relay route. Direct local-network pairing isn't supported yet."
+                    .into(),
+            );
+        };
+        let context = self.context().await?;
+        if link.origin != context.origin {
+            return Err(format!(
+                "This pairing link belongs to a different remote service ({}).",
+                link.origin
+            ));
+        }
+        {
+            let status = self.0.status.borrow();
+            if status.fingerprint.as_deref() == Some(link.fingerprint.as_str())
+                || status.host_id.as_deref() == Some(host_id)
+            {
+                return Err("You can't pair a computer with itself.".into());
+            }
+        }
         let _pairing = self.0.pairing.lock().await;
-        if self.keys().await?.0.contains_key(&computer.fingerprint) {
+        if self.keys().await?.0.contains_key(&link.fingerprint) {
             return Err("This computer is already paired; Forget it before pairing again.".into());
         }
         if let Some(route) = self
@@ -924,13 +1004,12 @@ impl Client {
             .routes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&computer.fingerprint)
+            .get(&link.fingerprint)
         {
             if !route.cancel.is_cancelled() {
                 return Err("A channel to this computer is already open.".into());
             }
         }
-        let context = self.context().await?;
         let key = remote::HostKey::generate().map_err(|_| "Could not generate a client key")?;
 
         let service = self.service().await?;
@@ -1073,7 +1152,13 @@ impl Client {
         }
         let label = pairing_label(&context.name);
         let pair_res = {
-            let pair_fut = route::pair(&mut socket, &key, &pin, label);
+            let pair_fut = route::pair(
+                &mut socket,
+                &key,
+                &link.secret,
+                Some(link.fingerprint.as_str()),
+                label,
+            );
             tokio::pin!(pair_fut);
             loop {
                 let snap = *power_rx.borrow_and_update();
@@ -1131,12 +1216,55 @@ impl Client {
                         self.0.http.invalidate_generation(generation);
                     }
                 }
-                return Err(error.message);
+                let display_name = link
+                    .name
+                    .as_deref()
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or(&link.fingerprint);
+                let message = match error.message.as_str() {
+                    "Remote channel: noPin." | "Remote channel: pinLocked." => {
+                        format!("Pairing isn't open on {display_name}. Choose Pair a device there.")
+                    }
+                    "Remote channel: wrongPin." => {
+                        "This pairing link has expired or was replaced.".into()
+                    }
+                    _ => error.message,
+                };
+                return Err(message);
             }
         };
-        if remote::fingerprint(&public) != computer.fingerprint {
-            return Err("The computer's identity does not match the account listing.".into());
+        if remote::fingerprint(&public) != link.fingerprint {
+            return Err("The computer's identity does not match the pairing link.".into());
         }
+
+        let paired_at = self.0.clock.now();
+        let name = if !welcome.name.trim().is_empty() {
+            welcome.name.clone()
+        } else if let Some(link_name) = link.name.as_ref().filter(|n| !n.trim().is_empty()) {
+            link_name.clone()
+        } else {
+            link.fingerprint.clone()
+        };
+        let paired_at_rfc3339 = paired_at.to_rfc3339();
+        let computer = Computer {
+            id: link.fingerprint.clone(),
+            relay_host_id: Some(host_id.to_owned()),
+            relay_host_aliases: Vec::new(),
+            name: name.clone(),
+            info: remote::HostInfo {
+                hostname: name.clone(),
+                platform: welcome.platform.clone(),
+                arch: String::new(),
+                os_version: String::new(),
+                runner_version: welcome.runner_version.clone(),
+            },
+            fingerprint: link.fingerprint.clone(),
+            online: true,
+            connected_at: Some(paired_at_rfc3339.clone()),
+            last_seen_at: Some(paired_at_rfc3339),
+            is_self: false,
+            paired: true,
+        };
 
         #[cfg(test)]
         {
@@ -1191,15 +1319,15 @@ impl Client {
             );
         }
 
-        self.update_key(
-            computer.fingerprint.clone(),
-            Some(ClientKey {
+        self.save_paired(
+            &computer,
+            &context.origin,
+            ClientKey {
                 private: Secret(remote::encode_key(&key.private)),
                 public,
-                name: computer.name.clone(),
-                paired_at: chrono::Utc::now(),
-            }),
-            std::slice::from_ref(&computer),
+                name,
+                paired_at,
+            },
         )
         .await?;
 
@@ -1224,7 +1352,7 @@ impl Client {
             if can_install {
                 let handle = route::spawn(
                     self.clone(),
-                    computer,
+                    computer.clone(),
                     context,
                     Some(route::InitialRoute {
                         writer,
@@ -1240,7 +1368,7 @@ impl Client {
                 drop(state);
                 active.entries.remove(&pair_id);
                 pair_guard.disarmed = true;
-                return Ok(());
+                return Ok(computer);
             }
             let deadline = state
                 .sleep_requested
@@ -1268,7 +1396,7 @@ impl Client {
             latest
         };
         advance_parked(&entry.parked_tx, latest);
-        Ok(())
+        Ok(computer)
     }
     fn active_route(&self, id: &str) -> Option<route::Handle> {
         let routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());

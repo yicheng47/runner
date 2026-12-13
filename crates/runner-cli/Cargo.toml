@@ -29,7 +29,6 @@ serde_json = { workspace = true }
 chrono = { workspace = true }
 ulid = { workspace = true }
 tokio = { version = "1", features = ["macros", "net", "rt", "time", "io-util", "io-std", "signal"] }
-rpassword = "7"
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
