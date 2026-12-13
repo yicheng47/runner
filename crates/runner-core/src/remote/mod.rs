@@ -388,8 +388,8 @@ mod origin;
 mod status;
 pub use origin::{canonical_origin, same_origin, valid_relay_url};
 pub use status::{
-    DeviceKind, PairedDevice, PairingWindowOpen, PairingWindowStatus, RemoteAccount, RemoteLogout,
-    RemoteState, RemoteStatus, RemoteTrust,
+    DeviceKind, LanListenerStatus, PairedDevice, PairingWindowOpen, PairingWindowStatus,
+    RemoteAccount, RemoteLogout, RemoteState, RemoteStatus, RemoteTrust, TailscaleListenerStatus,
 };
 
 pub fn valid_credential(value: &str) -> bool {

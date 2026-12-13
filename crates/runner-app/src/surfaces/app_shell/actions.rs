@@ -702,9 +702,7 @@ impl NativeRoot {
             return;
         }
         self.remote_client.ui.picker_open = false;
-        if self.app_store.read(cx).remote_signed_in() {
-            self.remote_client.refresh_computers(cx);
-        }
+        self.remote_client.refresh_computers(cx);
         self.remote_client
             .refresh_remote_palette(&self.command_palette, cx);
         self.sync_palette_context(cx);

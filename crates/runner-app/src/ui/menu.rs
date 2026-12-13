@@ -472,6 +472,10 @@ impl PopoverMenu {
         self.state.open
     }
 
+    pub fn anchor_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.anchor_bounds
+    }
+
     pub fn toggle_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.items.is_empty() && self.header_renderer.is_none() {
             return;

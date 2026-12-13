@@ -100,7 +100,7 @@ pub(crate) enum PaletteGroup {
     SettingsApp,
     SettingsSidePanel,
     SettingsIntegrations,
-    SettingsCloud,
+    SettingsRemote,
     SettingsSystem,
 }
 
@@ -127,7 +127,7 @@ impl PaletteGroup {
             Self::SettingsApp => crate::i18n::text("ui.app").to_uppercase(),
             Self::SettingsSidePanel => crate::i18n::text("side_panel.group").to_uppercase(),
             Self::SettingsIntegrations => crate::i18n::text("ui.integrations").to_uppercase(),
-            Self::SettingsCloud => crate::i18n::text("ui.cloud").to_uppercase(),
+            Self::SettingsRemote => crate::i18n::text("ui.remote").to_uppercase(),
             Self::SettingsSystem => crate::i18n::text("ui.system").to_uppercase(),
         }
     }
@@ -152,7 +152,7 @@ impl PaletteGroup {
             Self::SettingsApp => "settings-app",
             Self::SettingsSidePanel => "settings-side-panel",
             Self::SettingsIntegrations => "settings-integrations",
-            Self::SettingsCloud => "settings-cloud",
+            Self::SettingsRemote => "settings-remote",
             Self::SettingsSystem => "settings-system",
         }
     }
@@ -1804,51 +1804,28 @@ pub(crate) fn switch_computer_items(
             order,
         });
     }
-    if signed_in {
-        let (label, search_text) = bilingual_search(
-            "client.remote_access_settings",
-            None,
-            "remote access settings relay pair",
-        );
-        items.push(PaletteItem {
-            group: PaletteGroup::SwitchComputerSettings,
-            leading: PaletteLeading::Icon(ChatIcon::generic("sliders-horizontal.svg")),
-            live: false,
-            id: "remote-access-settings".into(),
-            recent_key: "settings".into(),
-            label,
-            context: None,
-            shortcut: None,
-            is_pill: false,
-            is_checked: false,
-            extras: Default::default(),
-            destination: PaletteDestination::OpenThisComputerSettings(SettingsPane::Remote),
-            search_text,
-            order: 0,
-        });
-    } else {
-        let (label, search_text) = bilingual_search(
-            "client.sign_in_other_computers",
-            None,
-            "sign in account login remote access",
-        );
-        items.push(PaletteItem {
-            group: PaletteGroup::Computers,
-            leading: PaletteLeading::Icon(ChatIcon::generic("log-in.svg")),
-            live: false,
-            id: "sign-in-other-computers".into(),
-            recent_key: "settings".into(),
-            label,
-            context: None,
-            shortcut: None,
-            is_pill: false,
-            is_checked: false,
-            extras: Default::default(),
-            destination: PaletteDestination::OpenThisComputerSettings(SettingsPane::Account),
-            search_text,
-            order: entries.len(),
-        });
-    }
+    let _ = signed_in;
+    let (label, search_text) = bilingual_search(
+        "client.remote_access_settings",
+        None,
+        "remote access settings lan relay pair",
+    );
+    items.push(PaletteItem {
+        group: PaletteGroup::SwitchComputerSettings,
+        leading: PaletteLeading::Icon(ChatIcon::generic("sliders-horizontal.svg")),
+        live: false,
+        id: "remote-access-settings".into(),
+        recent_key: "settings".into(),
+        label,
+        context: None,
+        shortcut: None,
+        is_pill: false,
+        is_checked: false,
+        extras: Default::default(),
+        destination: PaletteDestination::OpenThisComputerSettings(SettingsPane::Remote),
+        search_text,
+        order: 0,
+    });
     items
 }
 
@@ -1978,7 +1955,7 @@ fn settings_group_for_key(group_key: &str) -> PaletteGroup {
         "ui.app" => PaletteGroup::SettingsApp,
         "side_panel.group" => PaletteGroup::SettingsSidePanel,
         "ui.integrations" => PaletteGroup::SettingsIntegrations,
-        "ui.cloud" => PaletteGroup::SettingsCloud,
+        "ui.remote" => PaletteGroup::SettingsRemote,
         _ => PaletteGroup::SettingsSystem,
     }
 }
