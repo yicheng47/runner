@@ -1513,6 +1513,7 @@ fn pairing_notification_and_toast_open_remote_access_once_per_event() {
     let pairing = RemotePairing {
         name: "MacBook Air".into(),
         fingerprint: "device-fingerprint".into(),
+        consumed_window: false,
     };
     cx.run_until_parked();
     controller.update(&mut cx, |controller, _| {
@@ -1579,6 +1580,7 @@ fn pairing_notification_and_toast_open_remote_access_once_per_event() {
         cx.emit(RemotePairing {
             name: "MacBook Air".into(),
             fingerprint: "device-fingerprint".into(),
+            consumed_window: true,
         })
     });
     cx.run_until_parked();
@@ -1596,6 +1598,7 @@ fn pairing_copy_is_localized_in_both_languages() {
     let pairing = crate::app_store::RemotePairing {
         name: "MacBook Air".into(),
         fingerprint: "fingerprint".into(),
+        consumed_window: false,
     };
     with_locale(Locale::English, || {
         assert_eq!(
@@ -1642,6 +1645,7 @@ fn linux_pairing_uses_desktop_delivery_and_an_actionable_toast_with_unknown_perm
         cx.emit(crate::app_store::RemotePairing {
             name: "Linux host".into(),
             fingerprint: "fixture-fingerprint".into(),
+            consumed_window: false,
         })
     });
     cx.run_until_parked();

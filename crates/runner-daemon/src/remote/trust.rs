@@ -87,6 +87,27 @@ impl Trust {
             }
         }
     }
+    pub fn record_failed_pin(&mut self) {
+        self.failed_pins = (self.failed_pins + 1).min(5);
+        self.pin_locked = self.failed_pins == 5;
+    }
+    pub fn unlock(&mut self) {
+        self.failed_pins = 0;
+        self.pin_locked = false;
+    }
+    pub fn record_paired_pin(
+        &mut self,
+        public_key: &[u8],
+        name: String,
+        now: DateTime<Utc>,
+    ) -> Result<(), &'static str> {
+        if self.pin_locked {
+            return Err("PIN entry is locked. Unlock it in Settings.");
+        }
+        self.record_paired(public_key, name, now)?;
+        self.failed_pins = 0;
+        Ok(())
+    }
     pub fn record_paired(
         &mut self,
         public_key: &[u8],
@@ -116,9 +137,6 @@ impl Trust {
                 kind: DeviceKind::Unknown,
             });
         }
-        // Keep the v1 file invariant `(failed_pins == 5) == pin_locked` satisfied on every write.
-        self.failed_pins = 0;
-        self.pin_locked = false;
         Ok(())
     }
     pub fn revoke(&mut self, fingerprint: &str) -> bool {
@@ -126,6 +144,10 @@ impl Trust {
         self.devices.retain(|d| d.fingerprint != fingerprint);
         self.devices.len() != count
     }
+}
+
+pub fn validate_pin(pin: &str) -> Result<(), &'static str> {
+    runner_core::remote::validate_pin_format(pin).map_err(runner_core::remote::PinError::message)
 }
 
 #[cfg(test)]
@@ -155,22 +177,87 @@ mod tests {
         assert_eq!(trust.devices.len(), 1);
 
         let now = Utc::now();
+        // PIN pairing is blocked while locked, while link pairing still succeeds without unlocking.
+        assert!(trust
+            .record_paired_pin(&[3; 32], "PIN Laptop".into(), now)
+            .is_err());
         trust
             .record_paired(&[3; 32], "New Laptop".into(), now)
             .unwrap();
-        assert_eq!(trust.failed_pins, 0);
-        assert!(!trust.pin_locked);
+        assert_eq!(trust.failed_pins, 5);
+        assert!(trust.pin_locked);
         assert_eq!(trust.devices.len(), 2);
         trust.save(root.path()).unwrap();
 
         let mut restored = Trust::load(root.path()).unwrap();
         assert!(!root.path().join("remote-trust.json.bad").exists());
         assert_eq!(restored.devices, trust.devices);
-        assert_eq!(restored.failed_pins, 0);
-        assert!(!restored.pin_locked);
+        assert_eq!(restored.failed_pins, 5);
+        assert!(restored.pin_locked);
         assert!(restored.revoke(&fingerprint(&[3; 32])));
         restored.save(root.path()).unwrap();
         assert_eq!(Trust::load(root.path()).unwrap().devices.len(), 1);
+    }
+
+    #[test]
+    fn pin_validation_requires_six_ascii_digits() {
+        for pin in ["001234", "019438", "000000", "123456", "121212", "987654"] {
+            assert!(validate_pin(pin).is_ok());
+        }
+        for pin in [
+            "",
+            "12345",
+            "1234567",
+            "0123456789",
+            "１２３４５６",
+            " 123456",
+            "123456\n",
+            "12345a",
+        ] {
+            assert_eq!(
+                validate_pin(pin),
+                Err("The PIN must be exactly six digits.")
+            );
+        }
+    }
+
+    #[test]
+    fn failures_survive_restart_lock_at_five_and_success_resets_the_count() {
+        let root = tempfile::tempdir().unwrap();
+        let mut trust = Trust::default();
+        for count in 1..=5 {
+            trust.record_failed_pin();
+            trust.save(root.path()).unwrap();
+            trust = Trust::load(root.path()).unwrap();
+            assert_eq!(trust.failed_pins, count);
+            assert_eq!(trust.pin_locked, count == 5);
+        }
+        let now = Utc::now();
+        assert!(trust
+            .record_paired_pin(&[3; 32], "Browser".into(), now)
+            .is_err());
+        trust.record_failed_pin();
+        assert_eq!(trust.failed_pins, 5);
+        trust.unlock();
+        assert_eq!(trust.failed_pins, 0);
+        assert!(!trust.pin_locked);
+        trust.record_failed_pin();
+        assert_eq!(trust.failed_pins, 1);
+        // Link pairing preserves failed_pins without resetting it.
+        trust.record_paired(&[4; 32], "Link".into(), now).unwrap();
+        assert_eq!(trust.failed_pins, 1);
+        // PIN pairing resets failed_pins on success.
+        trust
+            .record_paired_pin(&[3; 32], "Browser".into(), now)
+            .unwrap();
+        assert_eq!(trust.failed_pins, 0);
+        trust.save(root.path()).unwrap();
+        let mut restored = Trust::load(root.path()).unwrap();
+        assert_eq!(restored.devices, trust.devices);
+        assert!(restored.revoke(&fingerprint(&[3; 32])));
+        assert!(restored.revoke(&fingerprint(&[4; 32])));
+        restored.save(root.path()).unwrap();
+        assert!(Trust::load(root.path()).unwrap().devices.is_empty());
     }
     #[test]
     fn kinds_survive_a_restart_and_a_trust_file_from_before_them_loads_as_unknown() {

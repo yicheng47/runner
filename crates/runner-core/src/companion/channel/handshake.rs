@@ -1,6 +1,30 @@
-use super::{body, frame, Cpace, Kind, Reject, PAIR_PROLOGUE};
+use super::{body, frame, Cpace, Kind, Reject, PAIR_LINK_PROLOGUE, PAIR_PROLOGUE};
 use serde::{Deserialize, Serialize};
 use snow::{Builder, HandshakeState, TransportState};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairMode {
+    /// 0.21-compatible relay PIN pairing (`0x03`, `runner-pair-v1`).
+    Pin,
+    /// One-time QR/link pairing over any route (`0x08`, `runner-pair-link-v1`).
+    Link,
+}
+
+impl PairMode {
+    pub const fn kind(self) -> Kind {
+        match self {
+            Self::Pin => Kind::Pair,
+            Self::Link => Kind::PairLink,
+        }
+    }
+
+    pub const fn prologue(self) -> &'static [u8] {
+        match self {
+            Self::Pin => PAIR_PROLOGUE,
+            Self::Link => PAIR_LINK_PROLOGUE,
+        }
+    }
+}
 
 pub struct NoiseKeys<'a> {
     pub private: &'a [u8],
@@ -9,17 +33,16 @@ pub struct NoiseKeys<'a> {
 impl NoiseKeys<'_> {
     fn build(
         &self,
-        pairing: bool,
+        pairing: Option<PairMode>,
         initiator: bool,
         remote: Option<&[u8]>,
     ) -> Result<HandshakeState, Reject> {
-        let (pattern, prologue) = if pairing {
-            ("Noise_XXpsk3_25519_ChaChaPoly_SHA256", PAIR_PROLOGUE)
-        } else {
-            (
+        let (pattern, prologue) = match pairing {
+            Some(mode) => ("Noise_XXpsk3_25519_ChaChaPoly_SHA256", mode.prologue()),
+            None => (
                 "Noise_IK_25519_ChaChaPoly_SHA256",
                 b"runner-connect-v1".as_slice(),
-            )
+            ),
         };
         let mut builder = Builder::new(pattern.parse().map_err(|_| Reject::BadHandshake)?)
             .local_private_key(self.private)
@@ -78,14 +101,33 @@ impl HostPair {
         input: &[u8],
         scalar: [u8; 32],
     ) -> Result<(Self, Vec<u8>), Reject> {
-        let input = body(input, Kind::Pair)?;
+        Self::start_mode(keys, PairMode::Pin, pin, input, scalar)
+    }
+
+    pub fn start_link(
+        keys: NoiseKeys<'_>,
+        secret: &str,
+        input: &[u8],
+        scalar: [u8; 32],
+    ) -> Result<(Self, Vec<u8>), Reject> {
+        Self::start_mode(keys, PairMode::Link, secret, input, scalar)
+    }
+
+    pub fn start_mode(
+        keys: NoiseKeys<'_>,
+        mode: PairMode,
+        secret: &str,
+        input: &[u8],
+        scalar: [u8; 32],
+    ) -> Result<(Self, Vec<u8>), Reject> {
+        let input = body(input, mode.kind())?;
         if input.len() != 96 {
             return Err(Reject::BadHandshake);
         }
         let (sid, ya) = (&input[..16], input[16..48].try_into().unwrap());
-        let cpace = Cpace::new(pin.as_bytes(), PAIR_PROLOGUE, sid, scalar)?;
+        let cpace = Cpace::new(secret.as_bytes(), mode.prologue(), sid, scalar)?;
         let isk = zeroize::Zeroizing::new(cpace.isk(&ya, sid, false, b"", b"")?);
-        let mut noise = keys.build(true, false, None)?;
+        let mut noise = keys.build(Some(mode), false, None)?;
         empty(&mut noise, &input[48..])?;
         let reply = write(&mut noise, Kind::PairReply, &[])?;
         let mut reply_body = cpace.share.to_vec();
@@ -146,7 +188,7 @@ pub fn connect(
     if input.len() != 96 {
         return Err(Reject::BadHandshake);
     }
-    let mut noise = keys.build(false, false, None)?;
+    let mut noise = keys.build(None, false, None)?;
     empty(&mut noise, input).map_err(|_| Reject::UnknownDevice)?;
     let device = noise
         .get_remote_static()
@@ -177,13 +219,32 @@ impl BrowserPair {
         sid: [u8; 16],
         scalar: [u8; 32],
     ) -> Result<(Self, Vec<u8>), Reject> {
-        let mut noise = keys.build(true, true, None)?;
-        let cpace = Cpace::new(pin.as_bytes(), PAIR_PROLOGUE, &sid, scalar)?;
-        let first = write(&mut noise, Kind::Pair, &[])?;
+        Self::start_mode(keys, PairMode::Pin, pin, sid, scalar)
+    }
+
+    pub fn start_link(
+        keys: NoiseKeys<'_>,
+        secret: &str,
+        sid: [u8; 16],
+        scalar: [u8; 32],
+    ) -> Result<(Self, Vec<u8>), Reject> {
+        Self::start_mode(keys, PairMode::Link, secret, sid, scalar)
+    }
+
+    pub fn start_mode(
+        keys: NoiseKeys<'_>,
+        mode: PairMode,
+        secret: &str,
+        sid: [u8; 16],
+        scalar: [u8; 32],
+    ) -> Result<(Self, Vec<u8>), Reject> {
+        let mut noise = keys.build(Some(mode), true, None)?;
+        let cpace = Cpace::new(secret.as_bytes(), mode.prologue(), &sid, scalar)?;
+        let first = write(&mut noise, mode.kind(), &[])?;
         let mut payload = sid.to_vec();
         payload.extend_from_slice(&cpace.share);
         payload.extend_from_slice(&first[1..]);
-        Ok((Self { noise, cpace, sid }, frame(Kind::Pair, &payload)))
+        Ok((Self { noise, cpace, sid }, frame(mode.kind(), &payload)))
     }
     pub fn finish(
         mut self,
@@ -228,7 +289,7 @@ pub struct BrowserConnect {
 }
 impl BrowserConnect {
     pub fn start(keys: NoiseKeys<'_>, host: &[u8]) -> Result<(Self, Vec<u8>), Reject> {
-        let mut noise = keys.build(false, true, Some(host))?;
+        let mut noise = keys.build(None, true, Some(host))?;
         let input = write(&mut noise, Kind::Connect, &[])?;
         Ok((Self { noise }, input))
     }

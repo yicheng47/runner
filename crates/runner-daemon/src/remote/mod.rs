@@ -578,6 +578,9 @@ impl RemoteHandle {
     pub async fn computers(&self) -> Result<Vec<remote::Computer>, String> {
         self.client()?.computers().await
     }
+    pub async fn pair(&self, computer: String, pin: remote::Secret) -> Result<(), String> {
+        self.client()?.pair(computer, pin).await
+    }
     pub async fn pair_link(&self, link: remote::Secret) -> Result<remote::Computer, String> {
         self.client()?.pair_link(link).await
     }
@@ -700,6 +703,13 @@ impl RemoteHandle {
     }
     pub fn trust(&self) -> RemoteTrust {
         self.trust.borrow().clone()
+    }
+    pub async fn set_pin(&self, pin: remote::Secret) -> Result<RemoteTrust, String> {
+        trust::validate_pin(&pin.0)?;
+        self.trust_command(Command::SetPin(pin)).await
+    }
+    pub async fn unlock_pin(&self) -> Result<RemoteTrust, String> {
+        self.trust_command(Command::UnlockPin).await
     }
     pub async fn open_pairing_window(&self) -> Result<remote::PairingWindowOpen, String> {
         match self.request(Command::OpenPairingWindow).await? {
@@ -1218,15 +1228,26 @@ async fn apply_input(
     trust_writes: &std::sync::OnceLock<Arc<channels::TrustWrites>>,
 ) -> Result<Vec<Effect>, ApplyError> {
     let generation = machine.pairing_generation;
+    let pin_generation = machine.pin_generation;
+    let link_generation = machine.link_generation;
     // Reset may clear trust before its new identity is durably saved.
     let previous = machine.trust.clone();
     let (effects, _) = machine
         .step(input, clock.now(), &mut rand::random)
         .map_err(ApplyError::Command)?;
-    if machine.pairing_generation != generation {
+    let scope = if machine.pairing_generation != generation {
+        Some(channels::PendingScope::All)
+    } else if machine.pin_generation != pin_generation {
+        Some(channels::PendingScope::Pin)
+    } else if machine.link_generation != link_generation {
+        Some(channels::PendingScope::Link)
+    } else {
+        None
+    };
+    if let Some(scope) = scope {
         if let Some(writes) = trust_writes.get() {
             let removed = writes
-                .invalidate_pending(previous, root.to_path_buf())
+                .invalidate_pending(previous, root.to_path_buf(), scope)
                 .await
                 .map_err(ApplyError::Persistence)?;
             machine
@@ -2205,7 +2226,11 @@ async fn run(
         let trust_command = matches!(
             &input,
             Input::Command(
-                Command::RevokeDevice(_) | Command::ResetIdentity(_) | Command::RecordPaired { .. }
+                Command::SetPin(_)
+                    | Command::UnlockPin
+                    | Command::RevokeDevice(_)
+                    | Command::ResetIdentity(_)
+                    | Command::RecordPaired { .. }
             )
         );
         let opening_pairing = matches!(&input, Input::Command(Command::OpenPairingWindow));
@@ -2229,8 +2254,9 @@ async fn run(
                 | remote::RemoteState::Connecting { .. }
                 | remote::RemoteState::Reconnecting { .. }
         ) && machine.status.host_id.is_some());
-        let needs_identity =
-            (starting || (opening_pairing && pair_route_ready)) && !machine.sleeping;
+        let needs_identity = ((starting || (opening_pairing && pair_route_ready))
+            && !machine.sleeping)
+            || matches!(&input, Input::Command(Command::SetPin(_)));
         if needs_identity && machine.identity.is_none() {
             #[cfg(test)]
             if let Some(gate) = TestHooks::take(&inbox.hooks.identity_save_gate) {

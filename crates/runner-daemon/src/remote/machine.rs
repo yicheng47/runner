@@ -44,6 +44,8 @@ pub enum Command {
     Retry,
     Logout,
     ResetIdentity(Identity),
+    SetPin(Secret),
+    UnlockPin,
     OpenPairingWindow,
     ClosePairingWindow,
     RevokeDevice(String),
@@ -108,6 +110,8 @@ pub struct Machine {
     pub trust: super::trust::Trust,
     fingerprint: std::sync::OnceLock<Option<String>>,
     pub(super) pairing_generation: u64,
+    pub(super) pin_generation: u64,
+    pub(super) link_generation: u64,
     pub status: RemoteStatus,
     pub saved: Option<Saved>,
     pub secrets: Option<Secrets>,
@@ -149,6 +153,8 @@ impl Machine {
                         .map(|k| fingerprint(&k.public))
                 })
                 .clone(),
+            pin_set: self.identity.as_ref().is_some_and(|i| i.pin.is_some()),
+            pin_locked: self.trust.pin_locked,
             devices: self.trust.devices.clone(),
         }
     }
@@ -190,6 +196,8 @@ impl Machine {
             saved,
             secrets,
             pairing_generation: next_pairing_generation(),
+            pin_generation: next_pairing_generation(),
+            link_generation: next_pairing_generation(),
             sleeping,
             ..Self::default()
         };
@@ -262,6 +270,8 @@ impl Machine {
                 Input::Command(
                     Command::Logout
                         | Command::ResetIdentity(_)
+                        | Command::SetPin(_)
+                        | Command::UnlockPin
                         | Command::ClosePairingWindow
                         | Command::RevokeDevice(_)
                         | Command::RecordPaired { .. }
@@ -453,6 +463,19 @@ impl Machine {
                     self.trust = super::trust::Trust::default();
                     effects.extend([Effect::SaveIdentity, Effect::SaveTrust]);
                 }
+                Command::SetPin(pin) => {
+                    super::trust::validate_pin(&pin.0)?;
+                    self.identity
+                        .as_mut()
+                        .ok_or("Host identity is unavailable")?
+                        .pin = Some(pin);
+                    self.pin_generation = next_pairing_generation();
+                    effects.push(Effect::SaveIdentity);
+                }
+                Command::UnlockPin => {
+                    self.trust.unlock();
+                    effects.push(Effect::SaveTrust);
+                }
                 Command::SetLan { .. } | Command::SetRoutePriority(_) => {}
                 Command::OpenPairingWindow => {
                     if self.sleeping {
@@ -490,10 +513,10 @@ impl Machine {
                         .as_ref()
                         .ok_or("Host identity is unavailable")?
                         .host_key()?;
-                    self.pairing_generation = next_pairing_generation();
+                    self.link_generation = next_pairing_generation();
                 }
                 Command::ClosePairingWindow => {
-                    self.pairing_generation = next_pairing_generation();
+                    self.link_generation = next_pairing_generation();
                 }
                 Command::RevokeDevice(fingerprint) => {
                     if !self.trust.revoke(&fingerprint) {

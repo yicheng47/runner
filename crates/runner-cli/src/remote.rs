@@ -7,7 +7,7 @@ use runner_core::{
         RemoteLogout, RemoteState, RemoteStatus, RemoteTrust, RouteKind, Secret,
     },
 };
-use std::io::{IsTerminal, Write};
+use std::io::{BufRead, IsTerminal, Write};
 
 #[derive(Subcommand)]
 pub enum RemoteCommand {
@@ -31,6 +31,8 @@ pub enum RemoteCommand {
     Logout,
     /// Show remote access status, local network listener, and route priority.
     Status,
+    /// Set or change the 6-digit relay pairing PIN (interactive terminal required).
+    Pin,
     /// List devices paired with this computer and their active route.
     Devices,
     /// Revoke a paired device by its fingerprint.
@@ -58,6 +60,7 @@ impl std::fmt::Debug for RemoteCommand {
             Self::Login { server } => f.debug_struct("Login").field("server", server).finish(),
             Self::Logout => f.write_str("Logout"),
             Self::Status => f.write_str("Status"),
+            Self::Pin => f.write_str("Pin"),
             Self::Devices => f.write_str("Devices"),
             Self::Revoke { fingerprint } => f
                 .debug_struct("Revoke")
@@ -70,6 +73,7 @@ impl std::fmt::Debug for RemoteCommand {
 fn interactive_command(command: &RemoteCommand) -> Option<&'static str> {
     match command {
         RemoteCommand::Login { .. } => Some("login"),
+        RemoteCommand::Pin => Some("pin"),
         RemoteCommand::Pair { .. } => Some("pair"),
         RemoteCommand::ResetIdentity => Some("reset-identity"),
         _ => None,
@@ -227,8 +231,17 @@ async fn execute_connected(
             }
             Ok(0)
         }
+        RemoteCommand::Pin => {
+            println!(
+                "Runner’s service never sees this PIN, so it cannot pair a device on its own."
+            );
+            let pin = read_pin()?;
+            typed(client, move |c| c.remote_set_pin(pin)).await?;
+            println!("PIN saved. Devices already paired stay paired.");
+            Ok(0)
+        }
         RemoteCommand::ResetIdentity => {
-            print!("Disconnect this computer and unpair every device? [y/N] ");
+            print!("Disconnect this computer, unpair every device and clear the PIN? [y/N] ");
             std::io::stdout()
                 .flush()
                 .map_err(|_| ClientError::Protocol("Could not display confirmation".into()))?;
@@ -241,7 +254,7 @@ async fn execute_connected(
                 return Ok(0);
             }
             let trust = typed(client.clone(), |c| c.remote_reset_identity()).await?;
-            println!("Identity reset. Run `runner remote pair` when you're ready to pair devices.");
+            println!("Identity reset. Run `runner remote pair` or `runner remote pin` when you're ready to pair devices.");
             if let Some(fingerprint) = trust.fingerprint {
                 println!("Fingerprint  {fingerprint}");
             }
@@ -334,7 +347,7 @@ async fn execute_connected(
                                 .unwrap_or("unknown"),
                             status.host_name.as_deref().unwrap_or("unknown")
                         );
-                        println!("Run `runner remote pair` when you're ready to pair a device.");
+                        print_login_pin_hint(client.clone(), &mut std::io::stdout()).await;
                         return Ok(0);
                     }
                     RemoteState::Stopped { reason } => {
@@ -544,6 +557,65 @@ fn status_with_trust(status: &RemoteStatus, trust: &RemoteTrust) -> serde_json::
     value["trust"] = serde_json::to_value(trust).expect("RemoteTrust serializes to JSON");
     value
 }
+
+async fn print_login_pin_hint(client: DaemonClient, output: &mut impl Write) {
+    let Ok(trust) = typed(client, |c| c.remote_trust()).await else {
+        return;
+    };
+    if !trust.pin_set {
+        let _ = writeln!(
+            output,
+            "Set a PIN so your other computers can pair over Runner relay: runner remote pin"
+        );
+    }
+}
+
+fn read_pin() -> Result<Secret, ClientError> {
+    let pin = rpassword::prompt_password("New PIN (6 digits): ")
+        .map_err(|_| ClientError::Protocol("Could not read PIN".into()))?;
+    let confirmation = rpassword::prompt_password("Repeat PIN: ")
+        .map_err(|_| ClientError::Protocol("Could not read PIN confirmation".into()))?;
+    let pin = confirmed_pin(pin, confirmation)?;
+    confirm_weak_pin(
+        pin,
+        &mut std::io::stdin().lock(),
+        &mut std::io::stderr().lock(),
+    )
+}
+
+fn confirmed_pin(pin: String, confirmation: String) -> Result<Secret, ClientError> {
+    if pin != confirmation {
+        return Err(ClientError::Refused("The PINs do not match.".into()));
+    }
+    runner_core::remote::validate_pin_format(&pin)
+        .map_err(|error| ClientError::Refused(error.message().into()))?;
+    Ok(Secret(pin))
+}
+
+fn confirm_weak_pin(
+    pin: Secret,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<Secret, ClientError> {
+    if !runner_core::remote::is_weak_pin(&pin.0) {
+        return Ok(pin);
+    }
+    writeln!(
+        output,
+        "Warning: this PIN could be guessed within five tries.\n警告：此 PIN 可能在五次尝试内被猜中。"
+    )
+    .and_then(|_| write!(output, "Use this PIN anyway? / 仍然使用？ [y/N]: "))
+    .and_then(|_| output.flush())
+    .map_err(|_| ClientError::Protocol("Could not display PIN warning".into()))?;
+    let mut answer = String::new();
+    input
+        .read_line(&mut answer)
+        .map_err(|_| ClientError::Protocol("Could not read PIN confirmation".into()))?;
+    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        return Err(ClientError::Refused("PIN was not changed.".into()));
+    }
+    Ok(pin)
+}
 fn short_route_label(route: RouteKind) -> &'static str {
     match route {
         RouteKind::Lan => "LAN",
@@ -644,6 +716,17 @@ fn format_status(s: &RemoteStatus, trust: &RemoteTrust) -> String {
         let _ = writeln!(out, "Fingerprint  {fp}");
     }
     let _ = writeln!(out, "Service      {}", s.origin);
+    let _ = writeln!(
+        out,
+        "PIN          {}",
+        if trust.pin_locked {
+            "locked — unlock in Settings"
+        } else if trust.pin_set {
+            "set"
+        } else {
+            "not set"
+        }
+    );
     let pairing = match &s.pairing_window {
         PairingWindowStatus::Closed => "closed".into(),
         PairingWindowStatus::Open { expires_at, routes } => {
@@ -751,9 +834,10 @@ mod tests {
         }
     }
     #[test]
-    fn interactive_commands_and_status_snapshot_match_zero_pin_contract() {
+    fn interactive_commands_and_status_snapshot_include_pin_and_pairing_window() {
         for command in [
             RemoteCommand::Login { server: None },
+            RemoteCommand::Pin,
             RemoteCommand::Pair { link: None },
             RemoteCommand::Pair {
                 link: Some(
@@ -777,67 +861,8 @@ mod tests {
         let value = status_with_trust(&RemoteStatus::default(), &RemoteTrust::default());
         assert_eq!(value["state"]["kind"], "off");
         assert_eq!(value["pairing_window"]["state"], "closed");
-        assert!(value["trust"].get("pin_set").is_none());
-        assert!(value["trust"].get("pin_locked").is_none());
-    }
-
-    #[tokio::test]
-    async fn login_completion_succeeds_without_pin_checks() {
-        use runner_core::protocol::{EventSubscription, Request, Response, Transport};
-        struct Source;
-        impl Transport for Source {
-            fn call(
-                &self,
-                request: Request,
-            ) -> Result<Response, runner_core::protocol::ClientError> {
-                let connected = RemoteStatus {
-                    state: RemoteState::Connected {
-                        since: chrono::Utc::now(),
-                    },
-                    ..Default::default()
-                };
-                Ok(match request {
-                    Request::remote_status {} => Response::remote_status(Ok(connected)),
-                    Request::remote_enroll_start { .. } => {
-                        Response::remote_enroll_start(Ok(connected))
-                    }
-                    _ => panic!("unexpected login request"),
-                })
-            }
-            fn subscribe(&self) -> Box<dyn EventSubscription> {
-                Box::new(NoEvents)
-            }
-        }
-        struct NoEvents;
-        impl EventSubscription for NoEvents {
-            fn recv(
-                &mut self,
-            ) -> std::pin::Pin<
-                Box<
-                    dyn std::future::Future<
-                            Output = Result<
-                                runner_core::protocol::ClientEvent,
-                                runner_core::protocol::EventError,
-                            >,
-                        > + Send
-                        + '_,
-                >,
-            > {
-                Box::pin(std::future::pending())
-            }
-        }
-        let client = DaemonClient::new(std::sync::Arc::new(Source));
-        assert_eq!(
-            execute_connected(
-                &RemoteCommand::Login { server: None },
-                false,
-                client.clone(),
-                client.subscribe()
-            )
-            .await
-            .unwrap(),
-            0
-        );
+        assert_eq!(value["trust"]["pin_set"], false);
+        assert_eq!(value["trust"]["pin_locked"], false);
     }
 
     #[test]
@@ -1059,5 +1084,166 @@ mod computer_tests {
             ..Default::default()
         };
         assert_eq!(format_computer_route(&idle).as_deref(), Some("LAN / Relay"));
+    }
+
+    #[test]
+    fn pin_confirmation_validates_without_echoing_the_input() {
+        for pin in ["000000", "123456", "111111", "121212", "654321"] {
+            assert!(confirmed_pin(pin.into(), pin.into()).unwrap().0 == pin);
+        }
+        assert_eq!(
+            confirmed_pin("001234".into(), "001234".into()).unwrap().0,
+            "001234"
+        );
+        for (pin, repeat) in [
+            ("123456", "654321"),
+            ("12345", "12345"),
+            ("1234567", "1234567"),
+            ("0123456789", "0123456789"),
+            ("１２３４５６", "１２３４５６"),
+            ("12345x", "12345x"),
+        ] {
+            let error = confirmed_pin(pin.into(), repeat.into()).unwrap_err();
+            assert!(!error.to_string().contains(pin));
+            if pin == repeat {
+                assert_eq!(error.to_string(), "The PIN must be exactly six digits.");
+            }
+        }
+        for command in [RemoteCommand::Pin, RemoteCommand::ResetIdentity] {
+            assert!(interactive_command(&command).is_some());
+        }
+        for command in [
+            RemoteCommand::Devices,
+            RemoteCommand::Revoke {
+                fingerprint: "device".into(),
+            },
+        ] {
+            assert!(interactive_command(&command).is_none());
+        }
+        let value = status_with_trust(&RemoteStatus::default(), &RemoteTrust::default());
+        assert_eq!(value["state"]["kind"], "off");
+        assert_eq!(value["trust"]["pin_set"], false);
+        assert_eq!(value["trust"]["pin_locked"], false);
+
+        let rendered_not_set = format_status(&RemoteStatus::default(), &RemoteTrust::default());
+        assert!(rendered_not_set.contains("PIN          not set"));
+        let rendered_set = format_status(
+            &RemoteStatus::default(),
+            &RemoteTrust {
+                pin_set: true,
+                ..Default::default()
+            },
+        );
+        assert!(rendered_set.contains("PIN          set"));
+        let rendered_locked = format_status(
+            &RemoteStatus::default(),
+            &RemoteTrust {
+                pin_set: true,
+                pin_locked: true,
+                ..Default::default()
+            },
+        );
+        assert!(rendered_locked.contains("PIN          locked — unlock in Settings"));
+    }
+
+    #[test]
+    fn weak_pin_cli_warning_requires_explicit_confirmation_without_echoing_the_pin() {
+        for answer in ["", "\n", "n\n", "no\n", "yes\n", "Y\n"] {
+            let mut output = Vec::new();
+            let result = confirm_weak_pin(
+                Secret("121212".into()),
+                &mut std::io::Cursor::new(answer),
+                &mut output,
+            );
+            let accepted = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+            assert_eq!(result.is_ok(), accepted);
+            let warning = String::from_utf8(output).unwrap();
+            assert!(warning.contains("five tries") && warning.contains("五次尝试"));
+            assert!(!warning.contains("121212"));
+            match result {
+                Ok(pin) => assert!(pin.0 == "121212"),
+                Err(error) => assert!(!error.to_string().contains("121212")),
+            }
+        }
+        let mut input = std::io::Cursor::new("n\n");
+        let mut output = Vec::new();
+        assert!(confirm_weak_pin(Secret("019438".into()), &mut input, &mut output).is_ok());
+        assert!(output.is_empty());
+        assert_eq!(input.position(), 0);
+    }
+
+    #[tokio::test]
+    async fn login_completion_keeps_success_when_hint_is_unavailable() {
+        use runner_core::protocol::{EventSubscription, Request, Response, Transport};
+        struct Source(Option<bool>);
+        impl Transport for Source {
+            fn call(
+                &self,
+                request: Request,
+            ) -> Result<Response, runner_core::protocol::ClientError> {
+                let connected = RemoteStatus {
+                    state: RemoteState::Connected {
+                        since: chrono::Utc::now(),
+                    },
+                    ..Default::default()
+                };
+                Ok(match request {
+                    Request::remote_status {} => Response::remote_status(Ok(connected)),
+                    Request::remote_enroll_start { .. } => {
+                        Response::remote_enroll_start(Ok(connected))
+                    }
+                    Request::remote_trust {} => Response::remote_trust(
+                        self.0
+                            .map(|pin_set| RemoteTrust {
+                                pin_set,
+                                ..Default::default()
+                            })
+                            .ok_or_else(|| {
+                                runner_core::protocol::ClientError::msg("trust unavailable")
+                            }),
+                    ),
+                    _ => panic!("unexpected login request"),
+                })
+            }
+            fn subscribe(&self) -> Box<dyn EventSubscription> {
+                Box::new(NoEvents)
+            }
+        }
+        struct NoEvents;
+        impl EventSubscription for NoEvents {
+            fn recv(
+                &mut self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<
+                                runner_core::protocol::ClientEvent,
+                                runner_core::protocol::EventError,
+                            >,
+                        > + Send
+                        + '_,
+                >,
+            > {
+                Box::pin(async { Err(runner_core::protocol::EventError::Closed) })
+            }
+        }
+        for (pin_set, expects_hint) in [(Some(false), true), (Some(true), false), (None, false)] {
+            let client = DaemonClient::new(std::sync::Arc::new(Source(pin_set)));
+            assert_eq!(
+                execute_connected(
+                    &RemoteCommand::Login { server: None },
+                    false,
+                    client.clone(),
+                    Box::new(NoEvents),
+                )
+                .await
+                .unwrap(),
+                0
+            );
+            let mut out = Vec::new();
+            print_login_pin_hint(client, &mut out).await;
+            let text = String::from_utf8(out).unwrap();
+            assert_eq!(text.contains("runner remote pin"), expects_hint);
+        }
     }
 }
