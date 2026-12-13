@@ -345,7 +345,14 @@ impl Relay {
 
 #[tokio::test]
 async fn invalidating_commands_remove_pending_trust_before_a_fresh_daemon_load() {
-    for action in ["regenerate", "close", "pause", "logout", "reset"] {
+    for action in [
+        "regenerate",
+        "close",
+        "pause",
+        "logout",
+        "reset",
+        "disable_lan",
+    ] {
         let mut relay = Relay::new();
         let store = Arc::new(MemoryStore::default());
         relay
@@ -357,18 +364,63 @@ async fn invalidating_commands_remove_pending_trust_before_a_fresh_daemon_load()
             .unwrap();
         let (mut confirmed, _) = relay.pair_finish(1, "").await;
         relay.hello(1, &mut confirmed).await;
-        let _completion = relay.saved_pending_pair(2).await;
-        let command = match action {
-            "regenerate" => Command::OpenPairingWindow,
-            "close" => Command::ClosePairingWindow,
-            "pause" => Command::Pause(true),
-            "logout" => Command::Logout,
-            _ => Command::ResetIdentity(Identity::generate().unwrap()),
-        };
-        relay
-            .command_persisted(command, store.clone())
+        let completion = relay.saved_pending_pair(2).await;
+        let mut events_rx = relay.events.subscribe();
+        if action == "disable_lan" {
+            // Exercise the production `SetLan(false)` last-route shutdown helper directly
+            // (with LAN transitioning true -> false while Relay is Off).
+            relay.machine.status.state = remote::RemoteState::Off;
+            let mut prev_cfg = super::super::direct_config::DirectConfig::default();
+            prev_cfg.set_lan(true, None).unwrap();
+            let mut next_cfg = prev_cfg.clone();
+            next_cfg.set_lan(false, None).unwrap();
+            let writes = std::sync::OnceLock::from(relay.writes.clone());
+            let cancel = tokio_util::sync::CancellationToken::new();
+            super::super::shutdown_direct_routes_for_config_change(
+                &prev_cfg,
+                &next_cfg,
+                &mut relay.machine,
+                &relay.pairing_window,
+                &relay.linger,
+                &mut relay.routes,
+                relay.root.path(),
+                &Clock::default(),
+                &relay.events,
+                &writes,
+                &cancel,
+            )
             .await
             .unwrap();
+            // Late completion arriving after LAN disable must not confirm the device or emit remote/paired.
+            relay.writes.clone().complete_in_pools(
+                completion,
+                None,
+                relay.routes.as_mut(),
+                &mut relay.machine,
+                &relay.pairing_window,
+                relay.root.path(),
+                &relay.events,
+            );
+            while let Ok(ev) = events_rx.try_recv() {
+                assert_ne!(
+                    ev.name, "remote/paired",
+                    "late PairFinish completion after disabling last LAN route must not emit remote/paired"
+                );
+            }
+            assert_eq!(relay.machine.trust.devices.len(), 1);
+        } else {
+            let command = match action {
+                "regenerate" => Command::OpenPairingWindow,
+                "close" => Command::ClosePairingWindow,
+                "pause" => Command::Pause(true),
+                "logout" => Command::Logout,
+                _ => Command::ResetIdentity(Identity::generate().unwrap()),
+            };
+            relay
+                .command_persisted(command, store.clone())
+                .await
+                .unwrap();
+        }
         assert_fresh_load_refuses_pending_pair(&relay, store.as_ref(), action != "reset");
     }
 }
@@ -2882,7 +2934,7 @@ async fn direct_channel_rejects_closed_window_before_cpace_pairs_and_sends_welco
         (server_res, client_res.expect("client direct connect"))
     };
 
-    // 1. Closed pairing window rejects `pair` (0x03) with `noPin` BEFORE CPace runs (even on truncated payload).
+    // 1. Closed pairing window rejects `pairLink` (0x08) with `noPin` BEFORE CPace runs (even on truncated payload).
     let (server_ws, mut client_ws) = open_ws().await;
     let (open_guard, handshake_guard) = limiter.try_acquire(peer_ip).unwrap();
     direct_channels.open_direct(
@@ -2890,6 +2942,7 @@ async fn direct_channel_rejects_closed_window_before_cpace_pairs_and_sends_welco
             stream: server_ws,
             route: RouteKind::Lan,
             deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+            binding_cancel: tokio_util::sync::CancellationToken::new(),
             open_guard,
             handshake_guard,
         },
@@ -2922,6 +2975,7 @@ async fn direct_channel_rejects_closed_window_before_cpace_pairs_and_sends_welco
             stream: server_ws,
             route: RouteKind::Lan,
             deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+            binding_cancel: tokio_util::sync::CancellationToken::new(),
             open_guard,
             handshake_guard,
         },
@@ -3107,6 +3161,7 @@ async fn direct_peer_close_ends_idle_serve_and_releases_open_permit() {
             stream: server_ws,
             route: RouteKind::Lan,
             deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+            binding_cancel: tokio_util::sync::CancellationToken::new(),
             open_guard,
             handshake_guard,
         },
@@ -3235,6 +3290,402 @@ async fn direct_peer_close_ends_idle_serve_and_releases_open_permit() {
     .expect("per-IP open permit must be released after direct peer close");
     drop(reacquired);
     drop(held_open);
+}
+
+#[tokio::test(start_paused = true)]
+async fn direct_half_open_peer_expires_on_heartbeat_and_releases_permit_status_and_terminal() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::net::{IpAddr, Ipv4Addr};
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    let dir = tempfile::tempdir().unwrap();
+    let events = crate::events::EventChannel::new();
+    let pairing_window = PairingWindow::new();
+    let mut machine = Machine::default();
+    let identity = super::super::store::Identity::generate().unwrap();
+    let host_public = identity.host_key().unwrap().public.clone();
+    machine.set_identity(Some(identity));
+    let opened = pairing_window.open(chrono::Utc::now(), vec![RouteKind::Lan]);
+
+    let writes = Arc::new(TrustWrites::default());
+    let fake = Arc::new(crate::companion::tests::Fake::default());
+    let companion = Arc::new(std::sync::OnceLock::new());
+    let _ = companion.set(fake.clone() as Arc<dyn crate::companion::core::Core>);
+    let linger = crate::companion::LingerStore::new();
+    let mut direct_channels = Channels::new(writes.clone(), companion.clone(), linger.clone());
+    let mut relay_channels = Channels::new(writes.clone(), companion, linger);
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let mut client_ws =
+        tokio_tungstenite::WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+    let server_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        Box::new(server_io) as _,
+        Role::Server,
+        None,
+    )
+    .await;
+
+    let limiter = Arc::new(super::super::direct_listener::IpLimiter::default());
+    let peer_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 89));
+    let mut held_open = Vec::new();
+    for _ in 0..7 {
+        let (open_g, handshake_g) = limiter.try_acquire(peer_ip).unwrap();
+        drop(handshake_g);
+        held_open.push(open_g);
+    }
+    let (open_guard, handshake_guard) = limiter.try_acquire(peer_ip).unwrap();
+    assert!(limiter.try_acquire(peer_ip).is_none());
+
+    direct_channels.open_direct(
+        super::super::direct_listener::AcceptedDirect {
+            stream: server_ws,
+            route: RouteKind::Lan,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+            binding_cancel: tokio_util::sync::CancellationToken::new(),
+            open_guard,
+            handshake_guard,
+        },
+        &machine,
+    );
+    let direct_instance = direct_channels.entries.values().next().unwrap().instance;
+
+    let device_priv = [24u8; 32];
+    let (browser, cpace_req) = BrowserPair::start_link(
+        NoiseKeys {
+            private: &device_priv,
+            fixed_ephemeral: None,
+        },
+        &opened.secret.0,
+        [24u8; 16],
+        [7u8; 32],
+    )
+    .unwrap();
+    client_ws
+        .send(Message::Binary(cpace_req.into()))
+        .await
+        .unwrap();
+    let server_msg1 = loop {
+        tokio::select! {
+            ev = direct_channels.next() => {
+                let _ = direct_channels.handle(ev, &mut machine, &pairing_window, dir.path(), &Clock::default(), &events);
+            }
+            msg = client_ws.next() => {
+                if let Some(Ok(Message::Binary(bytes))) = msg {
+                    break bytes;
+                }
+            }
+        }
+    };
+    let (transport, finish, seen_host) = browser.finish(&server_msg1, "Half-Open Peer").unwrap();
+    assert_eq!(seen_host, host_public);
+    client_ws
+        .send(Message::Binary(finish.into()))
+        .await
+        .unwrap();
+
+    let mut records = Records::new(transport);
+    records
+        .queue(
+            serde_json::to_vec(&serde_json::json!({
+                "type": "hello",
+                "versions": [1],
+                "client": "desktop",
+                "build": "test"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    while let Some(frame) = records.next_frame().unwrap() {
+        client_ws.send(Message::Binary(frame.into())).await.unwrap();
+    }
+
+    let mut got_welcome = false;
+    while !got_welcome
+        || machine
+            .trust
+            .devices
+            .first()
+            .and_then(|d| d.connected_route)
+            != Some(RouteKind::Lan)
+    {
+        tokio::select! {
+            ev = direct_channels.next() => {
+                let _ = direct_channels.handle(ev, &mut machine, &pairing_window, dir.path(), &Clock::default(), &events);
+                sync_devices(&mut machine, Some(&relay_channels), Some(&direct_channels));
+            }
+            c = writes.next() => {
+                writes.complete_in_pools(c, Some(&mut relay_channels), Some(&mut direct_channels), &mut machine, &pairing_window, dir.path(), &events);
+                sync_devices(&mut machine, Some(&relay_channels), Some(&direct_channels));
+            }
+            msg = client_ws.next(), if !got_welcome => {
+                if let Some(Ok(Message::Binary(bytes))) = msg {
+                    if let Some(plain) = records.receive(&bytes).unwrap() {
+                        records.handled();
+                        let v: Value = serde_json::from_slice(&plain).unwrap();
+                        assert_eq!(v["type"], "welcome");
+                        got_welcome = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Attach terminal "s" taking control over LAN and record last seq for later resume.
+    records
+        .queue(
+            serde_json::to_vec(&serde_json::json!({
+                "type": "attach",
+                "id": 1,
+                "session": "s",
+                "cols": 80,
+                "rows": 24,
+                "control": "take"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    while let Some(frame) = records.next_frame().unwrap() {
+        client_ws.send(Message::Binary(frame.into())).await.unwrap();
+    }
+    let last_seq = loop {
+        tokio::select! {
+            ev = direct_channels.next() => {
+                let _ = direct_channels.handle(ev, &mut machine, &pairing_window, dir.path(), &Clock::default(), &events);
+            }
+            msg = client_ws.next() => {
+                if let Some(Ok(Message::Binary(bytes))) = msg {
+                    if let Some(plain) = records.receive(&bytes).unwrap() {
+                        records.handled();
+                        let v: Value = serde_json::from_slice(&plain).unwrap();
+                        if v["type"] == "resized" {
+                            break v["seq"].as_u64().unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    // 1. Healthy idle peer answering the 10s Ping with Pong stays connected past 15s.
+    tokio::time::advance(super::super::direct_listener::DIRECT_IDLE_PING).await;
+    let ping = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            match client_ws.next().await {
+                Some(Ok(Message::Ping(payload))) => break payload,
+                Some(Ok(_)) => continue,
+                other => panic!("expected Ping frame, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("host must send Ping after idle interval");
+    client_ws.send(Message::Pong(ping)).await.unwrap();
+    tokio::task::yield_now().await;
+    tokio::time::advance(
+        super::super::direct_listener::DIRECT_PONG_TIMEOUT + Duration::from_secs(1),
+    )
+    .await;
+    tokio::task::yield_now().await;
+    assert!(
+        direct_channels.rx.try_recv().is_err(),
+        "peer that replies to heartbeat Ping must not emit channel finish"
+    );
+    assert!(
+        machine.trust.devices[0].connected,
+        "peer that replies to heartbeat Ping must stay connected"
+    );
+
+    // 2. Half-open peer: keep `client_ws` open (withholding EOF) and stop reading/replying.
+    // Advance in two steps (with a yield in between) so the idle Ping fires first and arms
+    // the Pong deadline, then the unanswered Pong deadline expires.
+    tokio::time::advance(super::super::direct_listener::DIRECT_IDLE_PING).await;
+    tokio::task::yield_now().await;
+    tokio::time::advance(
+        super::super::direct_listener::DIRECT_PONG_TIMEOUT + Duration::from_millis(50),
+    )
+    .await;
+    while !direct_channels.entries.is_empty() {
+        let ev = tokio::time::timeout(Duration::from_secs(1), direct_channels.next())
+            .await
+            .expect("half-open direct channel must finish after heartbeat timeout");
+        let _ = direct_channels.handle(
+            ev,
+            &mut machine,
+            &pairing_window,
+            dir.path(),
+            &Clock::default(),
+            &events,
+        );
+        sync_devices(&mut machine, Some(&relay_channels), Some(&direct_channels));
+    }
+    // `client_ws` is still alive and unclosed, proving timeout closed the stale channel without EOF.
+    let _keep_half_open = client_ws;
+    assert!(!machine.trust.devices[0].connected);
+    assert_eq!(machine.trust.devices[0].connected_route, None);
+
+    // Terminal control must already be released by the heartbeat timeout BEFORE any relay
+    // reconnect/resume happens (not merely released by `companion::resume`).
+    {
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let (timeout_tx, mut timeout_rx) = tokio::sync::oneshot::channel::<()>();
+        std::thread::spawn(move || {
+            if done_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                let _ = timeout_tx.send(());
+            }
+        });
+        loop {
+            let wait = fake.released_notify.notified();
+            if fake.released.lock().unwrap().contains(&direct_instance) {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = wait => {}
+                _ = &mut timeout_rx => {
+                    panic!(
+                        "stale direct adapter must release terminal control before reconnect; released={:?}",
+                        *fake.released.lock().unwrap()
+                    );
+                }
+            }
+        }
+        let _ = done_tx.send(());
+    }
+
+    // Per-IP open permit must be freed once the stale channel tears down (event-driven wait).
+    let reacquired = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let wait = limiter.released.notified();
+            if let Some(guards) = limiter.try_acquire(peer_ip) {
+                break guards;
+            }
+            wait.await;
+        }
+    })
+    .await
+    .expect("per-IP open permit must be freed after half-open timeout");
+    drop(reacquired);
+    drop(held_open);
+
+    // 3. Relay reconnect with `resume` and `ifFree` now sees the parked stream and takes control cleanly.
+    let (connecting, connect) = BrowserConnect::start(
+        NoiseKeys {
+            private: &device_priv,
+            fixed_ephemeral: None,
+        },
+        &host_public,
+    )
+    .unwrap();
+    relay_channels.open(7, &machine).unwrap();
+    assert!(relay_channels.feed(7, &connect));
+    let accept = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = relay_channels.next().await;
+            if let Some(Message::Binary(bytes)) = relay_channels.handle(
+                ev,
+                &mut machine,
+                &pairing_window,
+                dir.path(),
+                &Clock::default(),
+                &events,
+            ) {
+                let (ch, frame) = channel::unwrap(&bytes).unwrap();
+                assert_eq!(ch, 7);
+                break frame.to_vec();
+            }
+        }
+    })
+    .await
+    .expect("relay connect accept");
+    let mut relay_records = Records::new(connecting.accept(&accept).unwrap());
+    relay_records
+        .queue(
+            serde_json::to_vec(&serde_json::json!({
+                "type": "hello",
+                "versions": [1],
+                "client": "desktop",
+                "build": "test"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    while let Some(frame) = relay_records.next_frame().unwrap() {
+        assert!(relay_channels.feed(7, &frame));
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = relay_channels.next().await;
+            if let Some(Message::Binary(bytes)) = relay_channels.handle(
+                ev,
+                &mut machine,
+                &pairing_window,
+                dir.path(),
+                &Clock::default(),
+                &events,
+            ) {
+                let (_, frame) = channel::unwrap(&bytes).unwrap();
+                if let Some(plain) = relay_records.receive(frame).unwrap() {
+                    relay_records.handled();
+                    let v: Value = serde_json::from_slice(&plain).unwrap();
+                    if v["type"] == "welcome" {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("relay welcome");
+    relay_records
+        .queue(
+            serde_json::to_vec(&serde_json::json!({
+                "type": "attach",
+                "id": 2,
+                "session": "s",
+                "cols": 80,
+                "rows": 24,
+                "control": "ifFree",
+                "resume": last_seq
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    while let Some(frame) = relay_records.next_frame().unwrap() {
+        assert!(relay_channels.feed(7, &frame));
+    }
+    let attach_reply = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = relay_channels.next().await;
+            if let Some(Message::Binary(bytes)) = relay_channels.handle(
+                ev,
+                &mut machine,
+                &pairing_window,
+                dir.path(),
+                &Clock::default(),
+                &events,
+            ) {
+                let (_, frame) = channel::unwrap(&bytes).unwrap();
+                if let Some(plain) = relay_records.receive(frame).unwrap() {
+                    relay_records.handled();
+                    let v: Value = serde_json::from_slice(&plain).unwrap();
+                    if v["id"] == 2 {
+                        break v;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("relay attach reply");
+    assert_eq!(
+        attach_reply["result"]["resumed"], true,
+        "relay resume after half-open direct expiry must claim the parked stream: {attach_reply}"
+    );
+    assert!(
+        fake.released.lock().unwrap().contains(&direct_instance),
+        "stale direct adapter must release terminal control on heartbeat timeout: released={:?}",
+        *fake.released.lock().unwrap()
+    );
 }
 
 #[tokio::test]
@@ -3395,6 +3846,7 @@ async fn direct_lan_refuses_pin_opener_before_cpace_without_touching_counters() 
                 stream: server_ws,
                 route: RouteKind::Lan,
                 deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                binding_cancel: tokio_util::sync::CancellationToken::new(),
                 open_guard,
                 handshake_guard,
             },
@@ -3439,6 +3891,7 @@ async fn direct_lan_refuses_pin_opener_before_cpace_without_touching_counters() 
             stream: server_ws,
             route: RouteKind::Lan,
             deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+            binding_cancel: tokio_util::sync::CancellationToken::new(),
             open_guard,
             handshake_guard,
         },

@@ -5295,6 +5295,7 @@ mod lan_route_tests {
         Live,
         NotFound,
         Reject(channel::Reject),
+        RateLimited(u64),
     }
 
     enum DualCmd {
@@ -5319,6 +5320,7 @@ mod lan_route_tests {
         relay_corrupt_rx: StdMutex<Option<oneshot::Receiver<()>>>,
         relay_list_error: Arc<StdMutex<Option<String>>>,
         relay_opened_ids: Arc<StdMutex<Vec<String>>>,
+        lan_opened_endpoints: Arc<StdMutex<Vec<DirectEndpoint>>>,
         lan_opens: Arc<AtomicU32>,
         relay_opens: Arc<AtomicU32>,
     }
@@ -5349,6 +5351,11 @@ mod lan_route_tests {
                         code: "not_found".into(),
                         message: "Computer not found on relay.".into(),
                         retry: remote::Retry::Stop(remote::StopReason::Removed),
+                    }),
+                    RelayOpenBehavior::RateLimited(seconds) => Err(transport::Failure {
+                        code: "rate_limited".into(),
+                        message: "Remote route refused: rate_limited (HTTP 429).".into(),
+                        retry: remote::Retry::After(seconds),
                     }),
                     RelayOpenBehavior::Reject(reject) => {
                         let (client, host) = tokio::io::duplex(64 * 1024);
@@ -5401,11 +5408,13 @@ mod lan_route_tests {
 
         fn open_direct<'a>(
             &'a self,
-            _endpoint: &'a DirectEndpoint,
+            endpoint: &'a DirectEndpoint,
             _timeout: Duration,
         ) -> BoxFuture<'a, std::result::Result<transport::Socket, transport::Failure>> {
+            let endpoint = endpoint.clone();
             Box::pin(async move {
                 self.lan_opens.fetch_add(1, Ordering::Relaxed);
+                self.lan_opened_endpoints.lock().unwrap().push(endpoint);
                 let gate = self.direct_open_gate.lock().unwrap().take();
                 if let Some((entered, release)) = gate {
                     entered.notify_one();
@@ -5574,6 +5583,7 @@ mod lan_route_tests {
         client: Client,
         service: Arc<DualService>,
         status: watch::Sender<RemoteStatus>,
+        priority_tx: watch::Sender<Vec<RouteKind>>,
         network_tx: watch::Sender<u64>,
         core: Arc<TestCore>,
         host_fp: String,
@@ -5592,6 +5602,13 @@ mod lan_route_tests {
 
     impl DualFixture {
         async fn new(signed_in: bool) -> Self {
+            Self::new_with_wall(signed_in, None).await
+        }
+
+        async fn new_with_wall(
+            signed_in: bool,
+            wall: Option<Arc<StdMutex<chrono::DateTime<chrono::Utc>>>>,
+        ) -> Self {
             let root = tempfile::tempdir().unwrap();
             let store: Arc<dyn SecretStore> = Arc::new(MemoryStore::default());
             let host_identity = Identity::generate().unwrap();
@@ -5637,7 +5654,7 @@ mod lan_route_tests {
             };
             let (status, status_rx) = watch::channel(initial_status);
             let (_, trust_rx) = watch::channel(RemoteTrust::default());
-            let (_priority_tx, priority_rx) = watch::channel(RouteKind::default_priority());
+            let (priority_tx, priority_rx) = watch::channel(RouteKind::default_priority());
             let (network_tx, network_rx) = watch::channel(0u64);
             let cancel = CancellationToken::new();
             let events = crate::events::EventChannel::new();
@@ -5666,7 +5683,7 @@ mod lan_route_tests {
                 signal.subscribe_power(),
                 wake_rx,
                 Clock {
-                    wall: None,
+                    wall,
                     disable_native_watch: true,
                 },
             );
@@ -5694,6 +5711,7 @@ mod lan_route_tests {
                 relay_corrupt_rx: StdMutex::new(None),
                 relay_list_error: Arc::new(StdMutex::new(None)),
                 relay_opened_ids: Arc::new(StdMutex::new(Vec::new())),
+                lan_opened_endpoints: Arc::new(StdMutex::new(Vec::new())),
                 lan_opens: lan_opens.clone(),
                 relay_opens: relay_opens.clone(),
             });
@@ -5761,6 +5779,7 @@ mod lan_route_tests {
                                                 stream: *ws,
                                                 route: RouteKind::Lan,
                                                 deadline,
+                                                binding_cancel: tokio_util::sync::CancellationToken::new(),
                                                 open_guard: og,
                                                 handshake_guard: hg,
                                             },
@@ -5880,6 +5899,7 @@ mod lan_route_tests {
                 client,
                 service,
                 status,
+                priority_tx,
                 network_tx,
                 core,
                 host_fp,
@@ -7092,5 +7112,890 @@ mod lan_route_tests {
             .await
             .unwrap();
         assert_eq!(ClientKeys::load(fixture.store.as_ref()).unwrap().0.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn seamless_switch_emits_replaced_and_advances_generation_on_lan_relay_lan() {
+        let fixture = DualFixture::new(true).await;
+        let mut events = fixture.client.0.events.subscribe();
+        let link = fixture.open_link(true, true);
+        fixture.client.pair_link(link).await.unwrap();
+        fixture
+            .client
+            .follow(fixture.host_fp.clone(), 1, true)
+            .await
+            .unwrap();
+        fixture
+            .client
+            .overview(fixture.host_fp.clone())
+            .await
+            .unwrap();
+
+        let (g1, replaced1) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("lan")
+                {
+                    break (
+                        ev.payload["generation"]
+                            .as_u64()
+                            .expect("generation present"),
+                        ev.payload["replaced"].as_bool().unwrap_or(false),
+                    );
+                }
+            }
+        })
+        .await
+        .expect("initial LAN connected event");
+        assert!(!replaced1, "initial connect must not set replaced=true");
+
+        // Seamless LAN -> Relay via RouteDisabled.
+        let (tx, rx) = oneshot::channel();
+        fixture.service.tx.send(DualCmd::DisableLan(tx)).unwrap();
+        rx.await.unwrap();
+        let (g2, replaced2) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection" {
+                    assert_eq!(
+                        ev.payload["state"].as_str(),
+                        Some("connected"),
+                        "seamless LAN->Relay must stay connected, got: {}",
+                        ev.payload
+                    );
+                    if ev.payload["route"].as_str() == Some("relay") {
+                        break (
+                            ev.payload["generation"]
+                                .as_u64()
+                                .expect("generation present"),
+                            ev.payload["replaced"].as_bool().unwrap_or(false),
+                        );
+                    }
+                }
+            }
+        })
+        .await
+        .expect("seamless Relay connected event");
+        assert!(g2 > g1, "generation must advance on LAN->Relay switch");
+        assert!(
+            replaced2,
+            "LAN->Relay seamless switch must set replaced=true"
+        );
+
+        // Seamless Relay -> LAN via higher-route probe.
+        let (tx, rx) = oneshot::channel();
+        fixture.service.tx.send(DualCmd::EnableLan(tx)).unwrap();
+        rx.await.unwrap();
+        fixture.network_tx.send_modify(|n| *n += 1);
+        let (g3, replaced3) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection" {
+                    assert_eq!(
+                        ev.payload["state"].as_str(),
+                        Some("connected"),
+                        "seamless Relay->LAN must stay connected, got: {}",
+                        ev.payload
+                    );
+                    if ev.payload["route"].as_str() == Some("lan") {
+                        break (
+                            ev.payload["generation"]
+                                .as_u64()
+                                .expect("generation present"),
+                            ev.payload["replaced"].as_bool().unwrap_or(false),
+                        );
+                    }
+                }
+            }
+        })
+        .await
+        .expect("seamless LAN connected event");
+        assert!(g3 > g2, "generation must advance on Relay->LAN switch");
+        assert!(
+            replaced3,
+            "Relay->LAN seamless switch must set replaced=true"
+        );
+    }
+
+    #[tokio::test]
+    async fn replaced_link_with_lan_and_relay_stops_on_verified_wrong_pin_without_burning_relay_attempt(
+    ) {
+        let fixture = DualFixture::new(true).await;
+        // Open link 1, then replace it with link 2 (same host fingerprint, different secret).
+        let replaced_link = fixture.open_link(true, true);
+        let fresh_link = fixture.open_link(true, true);
+
+        // 1. Submitting the replaced link reaches the verified host on LAN, gets wrongPin after
+        // PairFinish, and must STOP without retrying on Relay (burning only 1 of 5 attempts).
+        for attempt in 1..=4 {
+            let err = fixture
+                .client
+                .pair_link(replaced_link.clone())
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("expired or was replaced"),
+                "attempt {attempt}: expected replaced-link error, got: {err}"
+            );
+            assert_eq!(
+                fixture.service.relay_opens.load(Ordering::Relaxed),
+                0,
+                "attempt {attempt}: verified wrongPin on LAN must never retry on relay"
+            );
+            assert!(
+                matches!(
+                    fixture.pairing_window.status(),
+                    remote::PairingWindowStatus::Open { .. }
+                ),
+                "attempt {attempt}: single burn per submission must keep window open through attempt 4"
+            );
+        }
+        // 5th bad attempt closes the window.
+        let err = fixture.client.pair_link(replaced_link).await.unwrap_err();
+        assert!(err.contains("expired or was replaced"), "got: {err}");
+        assert_eq!(fixture.service.relay_opens.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            fixture.pairing_window.status(),
+            remote::PairingWindowStatus::Closed,
+            "5th bad submission must burn the pairing window"
+        );
+
+        // 2. Stale LAN IP pointing to a different host (pre-verification failure) still falls back to Relay!
+        let _ = fresh_link;
+        let fresh_link2 = fixture.open_link(true, true);
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::WrongHostKey;
+        let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+        let paired = fixture.client.pair_link(fresh_link2).await.unwrap();
+        assert_eq!(paired.fingerprint, fixture.host_fp);
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            lan_before + 1
+        );
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            1,
+            "unverified LAN host mismatch must still fall back to relay"
+        );
+    }
+
+    #[tokio::test]
+    async fn origin_scoped_numeric_relay_ids_allow_foreign_self_number_and_avoid_alias_collisions()
+    {
+        // Signed in to origin A ("https://relay.invalid") where THIS computer's host_id is "2".
+        let fixture = DualFixture::new(true).await;
+        let saved_as_2 = Saved {
+            version: 1,
+            origin: "https://relay.invalid".into(),
+            host_id: "2".into(),
+            relay_url: "wss://relay.invalid/relay/host".into(),
+            account: remote::RemoteAccount::default(),
+            host_name: "client".into(),
+            fingerprint: String::new(),
+            activated: true,
+            claim_expires_at: chrono::Utc::now(),
+            paused: false,
+            stopped: None,
+        };
+        saved_as_2.save(fixture.root.path()).unwrap();
+        fixture.status.send_modify(|s| {
+            s.host_id = Some("2".into());
+        });
+        // Origin A's directory lists a completely different host with numeric ID "2" (or "7").
+        let other_origin_a_fp = "aaaa bbbb cccc dddd eeee".to_owned();
+        *fixture.service.hosts.lock().unwrap() = vec![Computer {
+            id: other_origin_a_fp.clone(),
+            fingerprint: other_origin_a_fp.clone(),
+            relay_host_id: Some("2".into()),
+            name: "OriginA-Other".into(),
+            online: true,
+            ..Default::default()
+        }];
+
+        // 1. Foreign-origin LAN link carrying r=2 (matching our own host_id on origin A!) must
+        // NOT be rejected as self and must pair over LAN cleanly.
+        let foreign_link = fixture.open_link_with_origin(true, true, "https://other-relay.invalid");
+        let paired = fixture.client.pair_link(foreign_link).await.unwrap();
+        assert_eq!(paired.fingerprint, fixture.host_fp);
+        assert_eq!(paired.relay_host_id, None);
+        assert_eq!(paired.available_routes, vec![RouteKind::Lan]);
+
+        // 2. Listing computers on origin A must retain BOTH the foreign-origin LAN peer AND the
+        // origin-A peer sharing numeric ID "2".
+        let listed = fixture.client.computers().await.unwrap();
+        assert!(
+            listed.iter().any(|c| c.id == fixture.host_fp),
+            "foreign-origin LAN peer must survive merge despite colliding numeric ID on origin A"
+        );
+        assert!(
+            listed.iter().any(|c| c.id == other_origin_a_fp),
+            "origin A peer must remain listed"
+        );
+        assert!(
+            fixture.client.active_route("2").is_none(),
+            "foreign-origin LAN handle must not match numeric ID '2' on origin A"
+        );
+
+        // 3. Same-origin paired LAN+Relay host drops numeric ID/aliases/origin from its retained
+        // LAN handle when signing out or switching origins, including when `cached()` wins
+        // synchronization before the background status watcher runs.
+        let fixture2 = DualFixture::new(true).await;
+        let same_origin_link = fixture2.open_link(true, true);
+        fixture2.client.pair_link(same_origin_link).await.unwrap();
+        fixture2
+            .client
+            .follow(fixture2.host_fp.clone(), 1, true)
+            .await
+            .unwrap();
+        fixture2
+            .client
+            .overview(fixture2.host_fp.clone())
+            .await
+            .unwrap();
+        assert!(
+            fixture2.client.active_route("2").is_some(),
+            "signed-in same-origin route must match its numeric relay ID"
+        );
+
+        // Switch directly to a DIFFERENT signed-in origin (so the signed-out guard in
+        // `active_route` does not hide stale handles) and call `cached()` immediately so
+        // `cached()` wins `synchronize` ahead of the background watcher.
+        fixture2.status.send_modify(|s| {
+            s.origin = "https://other.invalid".into();
+            s.host_id = Some("99".into());
+        });
+        drop(fixture2.client.cached().await);
+        {
+            let routes = fixture2.client.0.routes.lock().unwrap();
+            let retained = routes
+                .get(&fixture2.host_fp)
+                .expect("LAN-capable route handle must be retained across origin change");
+            assert!(!retained.cancel.is_cancelled());
+            assert_eq!(
+                retained.relay_host_id, None,
+                "cached()-won synchronization must clear retained handle relay_host_id"
+            );
+            assert!(
+                retained.relay_host_aliases.is_empty(),
+                "cached()-won synchronization must clear retained handle relay_host_aliases"
+            );
+            assert_eq!(
+                retained.relay_origin, None,
+                "cached()-won synchronization must clear retained handle relay_origin"
+            );
+        }
+        assert!(
+            fixture2.client.active_route("2").is_none(),
+            "old numeric relay ID must not resolve after origin switch"
+        );
+
+        fixture2.status.send_modify(|s| {
+            s.state = RemoteState::Off;
+            s.host_id = None;
+        });
+        drop(fixture2.client.cached().await);
+        assert!(
+            fixture2.client.overview("2".into()).await.is_err(),
+            "numeric relay ID must not resolve retained LAN peer after sign-out"
+        );
+        fixture2
+            .client
+            .overview(fixture2.host_fp.clone())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_retry_after_tracked_across_dials_and_probes_while_lan_recovers_independently() {
+        let advance_both = |wall: &Arc<StdMutex<chrono::DateTime<chrono::Utc>>>, secs: u64| {
+            let wall = wall.clone();
+            async move {
+                let mut remaining = secs;
+                while remaining > 0 {
+                    let step = remaining.min(4);
+                    *wall.lock().unwrap() += chrono::Duration::seconds(step as i64);
+                    tokio::time::advance(Duration::from_secs(step)).await;
+                    for _ in 0..4 {
+                        tokio::task::yield_now().await;
+                    }
+                    remaining -= step;
+                }
+            }
+        };
+
+        // 0. Relay-first 429 followed by LIVE LAN succeeding on the VERY FIRST attempt must keep
+        // the 90s Relay cooldown across 30s probe backoff and network refresh until original expiry.
+        let wall0 = Arc::new(StdMutex::new(chrono::Utc::now()));
+        let live_lan_fixture = DualFixture::new_with_wall(true, Some(wall0.clone())).await;
+        let link0 = live_lan_fixture.open_link(true, true);
+        live_lan_fixture.client.pair_link(link0).await.unwrap();
+        live_lan_fixture
+            .client
+            .set_computer_routes(
+                live_lan_fixture.host_fp.clone(),
+                runner_core::remote::ComputerRoutePolicy {
+                    use_default: false,
+                    order: vec![RouteKind::Relay, RouteKind::Lan],
+                    disabled: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        live_lan_fixture.drop_client_routes();
+        *live_lan_fixture.service.relay_open_behavior.lock().unwrap() =
+            RelayOpenBehavior::RateLimited(90);
+        *live_lan_fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+        let mut events0 = live_lan_fixture.client.0.events.subscribe();
+        live_lan_fixture
+            .client
+            .follow(live_lan_fixture.host_fp.clone(), 1, true)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let ev = events0.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("lan")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("live LAN must connect immediately after Relay 429 in the same dial");
+        let opens_after_first_attempt =
+            live_lan_fixture.service.relay_opens.load(Ordering::Relaxed);
+        assert!(opens_after_first_attempt >= 1);
+        *live_lan_fixture.service.relay_open_behavior.lock().unwrap() = RelayOpenBehavior::Live;
+        // Advance 40s (past 30s probe backoff), fire a network refresh, advance 10s more (50s < 90s):
+        // Relay must NOT be probed early.
+        advance_both(&wall0, 40).await;
+        live_lan_fixture.network_tx.send_modify(|n| *n += 1);
+        advance_both(&wall0, 10).await;
+        assert_eq!(
+            live_lan_fixture
+                .service
+                .relay_opens
+                .load(Ordering::Relaxed),
+            opens_after_first_attempt,
+            "Relay 429 recorded before LAN succeeded in the same dial must suppress probes and network refresh until 90s expiry"
+        );
+        // Advancing past the original 90s deadline allows the higher-route probe to switch to Relay.
+        advance_both(&wall0, 45).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let ev = events0.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("relay")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Relay probe must switch once original 90s cooldown expires");
+
+        // 0b. Time-consuming failed LAN retries during a Relay 429 cooldown must NOT extend the
+        // original Relay expiry by each failed LAN dial's duration.
+        let wall_drift = Arc::new(StdMutex::new(chrono::Utc::now()));
+        let drift_fixture = DualFixture::new_with_wall(true, Some(wall_drift.clone())).await;
+        let link_d = drift_fixture.open_link(true, true);
+        drift_fixture.client.pair_link(link_d).await.unwrap();
+        drift_fixture
+            .client
+            .set_computer_routes(
+                drift_fixture.host_fp.clone(),
+                runner_core::remote::ComputerRoutePolicy {
+                    use_default: false,
+                    order: vec![RouteKind::Relay, RouteKind::Lan],
+                    disabled: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        drift_fixture.drop_client_routes();
+        *drift_fixture.service.relay_open_behavior.lock().unwrap() =
+            RelayOpenBehavior::RateLimited(15);
+        *drift_fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Down;
+        let mut events_d = drift_fixture.client.0.events.subscribe();
+        let opens_before_drift = drift_fixture.service.relay_opens.load(Ordering::Relaxed);
+        drift_fixture
+            .client
+            .follow(drift_fixture.host_fp.clone(), 1, true)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let ev = events_d.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && matches!(
+                        ev.payload["state"].as_str(),
+                        Some("reconnecting" | "offline")
+                    )
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("initial Relay(429, 15s)+LAN(Down) dial");
+        let opens_after_drift_429 = drift_fixture.service.relay_opens.load(Ordering::Relaxed);
+        assert_eq!(opens_after_drift_429, opens_before_drift + 1);
+        *drift_fixture.service.relay_open_behavior.lock().unwrap() = RelayOpenBehavior::Live;
+
+        // Run 3 failed LAN-only retries that each consume 4s of clock time (12s total < 15s).
+        // If each retry re-recorded remaining duration on completion, expiry would drift to 27s.
+        for _ in 0..3 {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            *drift_fixture.service.direct_open_gate.lock().unwrap() =
+                Some((entered.clone(), release.clone()));
+            drift_fixture.network_tx.send_modify(|n| *n += 1);
+            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .expect("LAN retry should start during Relay cooldown");
+            *wall_drift.lock().unwrap() += chrono::Duration::seconds(4);
+            tokio::time::advance(Duration::from_secs(4)).await;
+            release.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let ev = events_d.recv().await.unwrap();
+                    if ev.name == "remote/connection"
+                        && matches!(
+                            ev.payload["state"].as_str(),
+                            Some("reconnecting" | "offline")
+                        )
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("failed LAN retry should emit connection state");
+        }
+        assert_eq!(
+            drift_fixture.service.relay_opens.load(Ordering::Relaxed),
+            opens_after_drift_429,
+            "Relay must stay skipped during the 12s of failed LAN retries inside the 15s cooldown"
+        );
+        // Advance just 4s more (to t=16s, past original 15s expiry and well before a drifted 27s)
+        // and trigger a retry: Relay must dial and connect immediately.
+        *wall_drift.lock().unwrap() += chrono::Duration::seconds(4);
+        tokio::time::advance(Duration::from_secs(4)).await;
+        drift_fixture.network_tx.send_modify(|n| *n += 1);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let ev = events_d.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("relay")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect(
+            "Relay must connect right at original 15s expiry without drift from failed LAN dials",
+        );
+
+        let wall = Arc::new(StdMutex::new(chrono::Utc::now()));
+        let fixture = DualFixture::new_with_wall(true, Some(wall.clone())).await;
+        let link = fixture.open_link(true, true);
+        fixture.client.pair_link(link).await.unwrap();
+        // Set per-computer priority: Relay first, LAN second.
+        fixture
+            .client
+            .set_computer_routes(
+                fixture.host_fp.clone(),
+                runner_core::remote::ComputerRoutePolicy {
+                    use_default: false,
+                    order: vec![RouteKind::Relay, RouteKind::Lan],
+                    disabled: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        fixture.drop_client_routes();
+
+        // 1. Relay-first 429 followed by LAN failure preserves Retry-After without blocking LAN.
+        *fixture.service.relay_open_behavior.lock().unwrap() = RelayOpenBehavior::RateLimited(60);
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Down;
+        let mut events = fixture.client.0.events.subscribe();
+        fixture
+            .client
+            .follow(fixture.host_fp.clone(), 1, true)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && matches!(
+                        ev.payload["state"].as_str(),
+                        Some("reconnecting" | "offline")
+                    )
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("initial failed Relay(429)+LAN dial");
+        let relay_opens_after_429 = fixture.service.relay_opens.load(Ordering::Relaxed);
+        assert!(relay_opens_after_429 >= 1);
+
+        // Restore LAN and trigger network refresh immediately (59s left on Relay cooldown):
+        // LAN recovers immediately while Relay is NOT redialed!
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+        fixture.network_tx.send_modify(|n| *n += 1);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("lan")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("LAN must recover immediately while Relay stays in 429 cooldown");
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay_opens_after_429,
+            "Relay-first 429 Retry-After must not be lost after LAN failure"
+        );
+
+        // 2. Higher-route probe for Relay gets 429 (90s) after the first 60s cooldown expires,
+        // and records that 90s deadline directly into route-owned state before returning. Even if
+        // a concurrent network refresh cancels/aborts the probe and discards its JoinHandle result
+        // before the parent ever polls it, the 90s cooldown must still suppress Relay until expiry.
+        *fixture.service.relay_open_behavior.lock().unwrap() = RelayOpenBehavior::RateLimited(90);
+        let probe_429_gate = TestGate::new();
+        *fixture.client.0.hooks.probe_after_429_gate.lock().unwrap() = Some(probe_429_gate.clone());
+        advance_both(&wall, 65).await;
+        tokio::time::timeout(Duration::from_secs(5), probe_429_gate.entered())
+            .await
+            .expect("Relay higher-route probe should hit 429 and enter post-429 gate");
+        let relay_opens_after_probe_429 = fixture.service.relay_opens.load(Ordering::Relaxed);
+        assert!(relay_opens_after_probe_429 > relay_opens_after_429);
+
+        // Switch Relay back to Live and fire a network refresh WHILE the probe is still gated
+        // before returning (never releasing the gate). Waiting until the probe's Arc clone drops
+        // proves the parent aborted/dropped the JoinHandle without ever consuming its result.
+        *fixture.service.relay_open_behavior.lock().unwrap() = RelayOpenBehavior::Live;
+        fixture.network_tx.send_modify(|n| *n += 1);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&probe_429_gate) > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("network refresh must cancel and abort the gated 429 probe before it returns");
+
+        // Advance 40s (past 30s probe backoff, inside 90s Retry-After) + another network refresh:
+        // must NOT redial Relay even though the aborted probe's JoinHandle result was discarded.
+        advance_both(&wall, 40).await;
+        fixture.network_tx.send_modify(|n| *n += 1);
+        advance_both(&wall, 10).await;
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay_opens_after_probe_429,
+            "aborted probe's recorded 429 Retry-After must suppress subsequent Relay probes and refreshes until expiry"
+        );
+
+        // Once the original 90s cooldown expires (50s + 45s = 95s > 90s), the probe switches to Relay.
+        advance_both(&wall, 45).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("relay")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Relay probe should switch once 90s cooldown expires");
+
+        // 3. Reverse order (LAN-first fail + Relay 429): Relay cooldown must still allow
+        // immediate LAN recovery on network change without redialing Relay.
+        fixture
+            .client
+            .set_computer_routes(
+                fixture.host_fp.clone(),
+                runner_core::remote::ComputerRoutePolicy {
+                    use_default: false,
+                    order: vec![RouteKind::Lan, RouteKind::Relay],
+                    disabled: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        fixture.drop_client_routes();
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Down;
+        *fixture.service.relay_open_behavior.lock().unwrap() = RelayOpenBehavior::RateLimited(120);
+        let relay_before_reverse = fixture.service.relay_opens.load(Ordering::Relaxed);
+        fixture
+            .client
+            .follow(fixture.host_fp.clone(), 2, true)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if fixture.service.relay_opens.load(Ordering::Relaxed) > relay_before_reverse {
+                    break;
+                }
+                tokio::time::advance(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("LAN-first fail must hit Relay 429");
+        let relay_after_reverse_429 = fixture.service.relay_opens.load(Ordering::Relaxed);
+        // Drain until backoff is entered, then restore LAN and bump network signal.
+        tokio::time::advance(Duration::from_millis(200)).await;
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+        fixture.network_tx.send_modify(|n| *n += 1);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("lan")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("LAN must recover on network change despite active Relay 429 cooldown");
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay_after_reverse_429,
+            "independent LAN recovery must not redial Relay during 429 cooldown"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_higher_route_probe_racing_priority_flip_or_endpoint_edit_does_not_displace_active_route(
+    ) {
+        let fixture = DualFixture::new(true).await;
+        let link = fixture.open_link(true, true);
+        fixture.client.pair_link(link).await.unwrap();
+        fixture.drop_client_routes();
+
+        // Start on Relay while LAN is down under [Lan, Relay].
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Down;
+        let mut events = fixture.client.0.events.subscribe();
+        fixture
+            .client
+            .follow(fixture.host_fp.clone(), 1, true)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("relay")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("initial connect on Relay");
+
+        // 1. Exact target check: priority flip and manual endpoint edit both invalidate stale targets.
+        let relay_ctx = fixture.client.context_opt().await.unwrap().unwrap();
+        let active_relay = DialTarget::Relay {
+            context: relay_ctx,
+            host_id: "2".into(),
+        };
+        let old_lan = DialTarget::Lan(DirectEndpoint {
+            address: "192.168.1.42".into(),
+            port: 41920,
+        });
+        let new_lan = DialTarget::Lan(DirectEndpoint {
+            address: "192.168.1.99".into(),
+            port: 41925,
+        });
+        let (allowed, higher) = fixture
+            .client
+            .higher_route_targets(
+                &fixture.host_fp,
+                Some(("https://relay.invalid", "2")),
+                &active_relay,
+            )
+            .await;
+        assert!(allowed);
+        assert!(higher.iter().any(|t| t.same_target(&old_lan)));
+        assert!(!higher.iter().any(|t| t.same_target(&new_lan)));
+
+        // 2. Priority flip [Lan, Relay] -> [Relay, Lan] racing DURING the probe recheck must NOT
+        // displace Relay (deterministic gate inside the recheck, no fixed yield counts).
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+        let recheck_gate = TestGate::new();
+        let rejected = Arc::new(tokio::sync::Notify::new());
+        *fixture.client.0.hooks.probe_recheck_gate.lock().unwrap() = Some(recheck_gate.clone());
+        *fixture
+            .client
+            .0
+            .hooks
+            .probe_recheck_rejected
+            .lock()
+            .unwrap() = Some(rejected.clone());
+        fixture.network_tx.send_modify(|n| *n += 1);
+        tokio::time::timeout(Duration::from_secs(5), recheck_gate.entered())
+            .await
+            .expect("LAN probe should complete and enter the recheck gate");
+
+        // Flip priority WHILE the probe recheck is in flight (after higher_route_targets ran!).
+        let _ = fixture
+            .priority_tx
+            .send(vec![RouteKind::Relay, RouteKind::Lan]);
+        let rejected_wait = rejected.notified();
+        recheck_gate.release();
+        tokio::time::timeout(Duration::from_secs(5), rejected_wait)
+            .await
+            .expect("stale LAN probe must be rejected after priority flip during recheck");
+        assert_eq!(
+            fixture.client.computers().await.unwrap()[0].active_route,
+            Some(RouteKind::Relay),
+            "stale LAN probe racing priority flip during recheck must never displace active Relay"
+        );
+
+        // 3. Manual LAN endpoint edit racing DURING the probe recheck must discard the old
+        // endpoint and switch only to the new manual endpoint.
+        let recheck_gate2 = TestGate::new();
+        let rejected2 = Arc::new(tokio::sync::Notify::new());
+        *fixture.client.0.hooks.probe_recheck_gate.lock().unwrap() = Some(recheck_gate2.clone());
+        *fixture
+            .client
+            .0
+            .hooks
+            .probe_recheck_rejected
+            .lock()
+            .unwrap() = Some(rejected2.clone());
+        let _ = fixture
+            .priority_tx
+            .send(vec![RouteKind::Lan, RouteKind::Relay]);
+        tokio::time::timeout(Duration::from_secs(5), recheck_gate2.entered())
+            .await
+            .expect("LAN probe for old endpoint should enter recheck gate");
+
+        fixture
+            .client
+            .set_computer_endpoint(
+                fixture.host_fp.clone(),
+                RouteKind::Lan,
+                Some("192.168.1.99".into()),
+                Some(41925),
+            )
+            .await
+            .unwrap();
+        let rejected2_wait = rejected2.notified();
+        recheck_gate2.release();
+        tokio::time::timeout(Duration::from_secs(5), rejected2_wait)
+            .await
+            .expect("stale old-endpoint probe must be rejected after edit during recheck");
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("lan")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("probe for updated manual LAN endpoint should activate");
+        let dialed = fixture.service.lan_opened_endpoints.lock().unwrap().clone();
+        assert_eq!(
+            dialed.last(),
+            Some(&DirectEndpoint {
+                address: "192.168.1.99".into(),
+                port: 41925,
+            }),
+            "active LAN switch must use the edited manual endpoint, dialed={dialed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn welcome_last_seen_at_persists_through_production_learn_path_without_bumping_policy_epoch(
+    ) {
+        let wall = Arc::new(StdMutex::new(chrono::Utc::now()));
+        let fixture = DualFixture::new_with_wall(true, Some(wall.clone())).await;
+        let link = fixture.open_link(true, true);
+        fixture.client.pair_link(link).await.unwrap();
+        let initial_dir = directory::LocalDirectory::load(fixture.root.path()).unwrap();
+        let initial_seen = initial_dir
+            .get(&fixture.host_fp)
+            .unwrap()
+            .last_seen_at
+            .clone();
+        let epoch_before = *fixture.client.subscribe_policy_epoch().borrow();
+
+        // Advance wall clock and call the production `learn_welcome_endpoints` with unchanged
+        // endpoints: `last_seen_at` must persist to disk under `cached` without bumping policy_epoch.
+        *wall.lock().unwrap() += chrono::Duration::minutes(5);
+        let expected_seen = wall.lock().unwrap().to_rfc3339();
+        fixture
+            .client
+            .learn_welcome_endpoints(
+                &fixture.host_fp,
+                &c::Welcome {
+                    version: 1,
+                    name: "Studio".into(),
+                    runner_version: "test".into(),
+                    platform: "macos".into(),
+                    features: vec![],
+                    lan: Some(DirectEndpoint {
+                        address: "192.168.1.42".into(),
+                        port: 41920,
+                    }),
+                    tailscale: None,
+                },
+            )
+            .await;
+        assert_eq!(
+            *fixture.client.subscribe_policy_epoch().borrow(),
+            epoch_before,
+            "last_seen_at-only Welcome update must not bump policy_epoch"
+        );
+        let reloaded = directory::LocalDirectory::load(fixture.root.path()).unwrap();
+        let persisted_seen = reloaded.get(&fixture.host_fp).unwrap().last_seen_at.clone();
+        assert_ne!(persisted_seen, initial_seen);
+        assert_eq!(persisted_seen.as_deref(), Some(expected_seen.as_str()));
+
+        // Live reconnect after advancing wall clock again persists via route.rs -> learn_welcome_endpoints
+        // before emitting connected, so a fresh load immediately sees the updated timestamp.
+        fixture.drop_client_routes();
+        *wall.lock().unwrap() += chrono::Duration::minutes(5);
+        let expected_reconnect_seen = wall.lock().unwrap().to_rfc3339();
+        fixture
+            .client
+            .overview(fixture.host_fp.clone())
+            .await
+            .unwrap();
+        let reloaded2 = directory::LocalDirectory::load(fixture.root.path()).unwrap();
+        assert_eq!(
+            reloaded2
+                .get(&fixture.host_fp)
+                .unwrap()
+                .last_seen_at
+                .as_deref(),
+            Some(expected_reconnect_seen.as_str())
+        );
     }
 }

@@ -491,115 +491,8 @@ impl NativeRoot {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let lan_ready = matches!(status.lan, LanListenerStatus::Listening { .. });
-        let signed_in = account::signed_in(status);
-        let relay_on = signed_in && !matches!(status.state, RemoteState::Paused);
-        let pair = routes::active_priority_pair(&status.route_priority);
-
-        let (title, subtitle, color, spinning): (SharedString, String, gpui::Hsla, bool) =
-            if lan_ready && relay_on {
-                (
-                    crate::i18n::text("remote.reachable_lan_and_relay").into(),
-                    tr(
-                        "remote.reachable_lan_and_relay_detail",
-                        &[
-                            ("primary", routes::route_display_name(pair[0])),
-                            ("fallback", routes::route_display_name(pair[1])),
-                        ],
-                    ),
-                    theme::accent(),
-                    false,
-                )
-            } else if lan_ready {
-                (
-                    crate::i18n::text("remote.reachable_lan_only").into(),
-                    crate::i18n::text("remote.reachable_lan_only_detail").into(),
-                    theme::accent(),
-                    false,
-                )
-            } else if relay_on {
-                match status.state {
-                    RemoteState::Connected { since } => (
-                        crate::i18n::text("remote.reachable_relay_only").into(),
-                        tr(
-                            "remote.online_since",
-                            &[
-                                (
-                                    "time",
-                                    &since
-                                        .with_timezone(&chrono::Local)
-                                        .format("%H:%M")
-                                        .to_string(),
-                                ),
-                                (
-                                    "minutes",
-                                    &chrono::Utc::now()
-                                        .signed_duration_since(since)
-                                        .num_minutes()
-                                        .to_string(),
-                                ),
-                            ],
-                        ),
-                        theme::accent(),
-                        false,
-                    ),
-                    RemoteState::Reconnecting { next_retry_at, .. } => (
-                        crate::i18n::text("remote.reconnecting").into(),
-                        tr(
-                            "remote.retry_in",
-                            &[(
-                                "seconds",
-                                &next_retry_at
-                                    .signed_duration_since(chrono::Utc::now())
-                                    .num_seconds()
-                                    .max(0)
-                                    .to_string(),
-                            )],
-                        ),
-                        theme::warning(),
-                        false,
-                    ),
-                    _ => (
-                        crate::i18n::text("remote.connecting").into(),
-                        String::new(),
-                        theme::muted(),
-                        true,
-                    ),
-                }
-            } else {
-                match &status.lan {
-                    LanListenerStatus::NoNetwork => (
-                        crate::i18n::text("remote.lan_no_network_badge").into(),
-                        crate::i18n::text("remote.lan_no_network_detail").into(),
-                        theme::warning(),
-                        false,
-                    ),
-                    LanListenerStatus::PortConflict { port, .. } => (
-                        tr(
-                            "remote.lan_port_conflict_badge",
-                            &[("port", &port.to_string())],
-                        )
-                        .into(),
-                        tr(
-                            "remote.lan_port_conflict_detail",
-                            &[("port", &port.to_string())],
-                        ),
-                        theme::danger(),
-                        false,
-                    ),
-                    LanListenerStatus::Error { message } => (
-                        crate::i18n::text("remote.lan_error_badge").into(),
-                        message.clone(),
-                        theme::danger(),
-                        false,
-                    ),
-                    _ => (
-                        crate::i18n::text("remote.reachable_off").into(),
-                        crate::i18n::text("remote.reachable_off_detail").into(),
-                        theme::muted(),
-                        false,
-                    ),
-                }
-            };
+        let relay_on = account::signed_in(status) && !matches!(status.state, RemoteState::Paused);
+        let (title, subtitle, color, spinning) = status_card_copy(status);
 
         let mut header = div().p_4().flex().items_center().gap_4();
         header = header
@@ -1275,6 +1168,121 @@ fn tr(key: &str, args: &[(&str, &str)]) -> String {
             .map(|(k, v)| (*k, (*v).to_owned()))
             .collect::<Vec<_>>(),
     )
+}
+
+fn status_card_copy(status: &RemoteStatus) -> (SharedString, String, gpui::Hsla, bool) {
+    let lan_ready = matches!(status.lan, LanListenerStatus::Listening { .. });
+    let signed_in = account::signed_in(status);
+    let relay_connected = matches!(status.state, RemoteState::Connected { .. });
+    let relay_on = signed_in && !matches!(status.state, RemoteState::Paused);
+
+    if lan_ready && relay_connected {
+        (
+            crate::i18n::text("remote.reachable_lan_and_relay").into(),
+            crate::i18n::text("remote.reachable_lan_and_relay_detail").into(),
+            theme::accent(),
+            false,
+        )
+    } else if lan_ready {
+        let detail = match status.state {
+            RemoteState::Reconnecting { .. } => {
+                crate::i18n::text("remote.reachable_lan_relay_reconnecting_detail")
+            }
+            RemoteState::Connecting { .. } => {
+                crate::i18n::text("remote.reachable_lan_relay_connecting_detail")
+            }
+            _ => crate::i18n::text("remote.reachable_lan_only_detail"),
+        };
+        (
+            crate::i18n::text("remote.reachable_lan_only").into(),
+            detail.into(),
+            theme::accent(),
+            false,
+        )
+    } else if relay_on {
+        match status.state {
+            RemoteState::Connected { since } => (
+                crate::i18n::text("remote.reachable_relay_only").into(),
+                tr(
+                    "remote.online_since",
+                    &[
+                        (
+                            "time",
+                            &since
+                                .with_timezone(&chrono::Local)
+                                .format("%H:%M")
+                                .to_string(),
+                        ),
+                        (
+                            "minutes",
+                            &chrono::Utc::now()
+                                .signed_duration_since(since)
+                                .num_minutes()
+                                .to_string(),
+                        ),
+                    ],
+                ),
+                theme::accent(),
+                false,
+            ),
+            RemoteState::Reconnecting { next_retry_at, .. } => (
+                crate::i18n::text("remote.reconnecting").into(),
+                tr(
+                    "remote.retry_in",
+                    &[(
+                        "seconds",
+                        &next_retry_at
+                            .signed_duration_since(chrono::Utc::now())
+                            .num_seconds()
+                            .max(0)
+                            .to_string(),
+                    )],
+                ),
+                theme::warning(),
+                false,
+            ),
+            _ => (
+                crate::i18n::text("remote.connecting").into(),
+                String::new(),
+                theme::muted(),
+                true,
+            ),
+        }
+    } else {
+        match &status.lan {
+            LanListenerStatus::NoNetwork => (
+                crate::i18n::text("remote.lan_no_network_badge").into(),
+                crate::i18n::text("remote.lan_no_network_detail").into(),
+                theme::warning(),
+                false,
+            ),
+            LanListenerStatus::PortConflict { port, .. } => (
+                tr(
+                    "remote.lan_port_conflict_badge",
+                    &[("port", &port.to_string())],
+                )
+                .into(),
+                tr(
+                    "remote.lan_port_conflict_detail",
+                    &[("port", &port.to_string())],
+                ),
+                theme::danger(),
+                false,
+            ),
+            LanListenerStatus::Error { message } => (
+                crate::i18n::text("remote.lan_error_badge").into(),
+                message.clone(),
+                theme::danger(),
+                false,
+            ),
+            _ => (
+                crate::i18n::text("remote.reachable_off").into(),
+                crate::i18n::text("remote.reachable_off_detail").into(),
+                theme::muted(),
+                false,
+            ),
+        }
+    }
 }
 
 #[cfg(test)]

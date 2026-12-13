@@ -72,7 +72,7 @@ impl PairState {
             Self::AlreadyPaired
         } else if error.contains("pair a computer with itself") {
             Self::SelfPair
-        } else if error.contains("no Runner relay route") {
+        } else if error.contains("no Runner relay route") || error.contains("no reachable route") {
             Self::NoRelayRoute
         } else if error.contains("different remote service") {
             Self::WrongOrigin
@@ -193,20 +193,20 @@ fn validate_link(
             .fingerprint
             .as_deref()
             .is_some_and(|fp| !fp.is_empty() && fp == link.fingerprint);
-        let same_host = status
-            .host_id
-            .as_deref()
-            .zip(link.relay_host_id.as_deref())
-            .is_some_and(|(self_id, link_id)| !self_id.is_empty() && self_id == link_id);
+        let status_origin = runner_core::remote::canonical_origin(&status.origin)
+            .unwrap_or_else(|_| runner_core::remote::DEFAULT_ORIGIN.to_owned());
+        let same_host = signed_in
+            && status_origin == link.origin
+            && status
+                .host_id
+                .as_deref()
+                .zip(link.relay_host_id.as_deref())
+                .is_some_and(|(self_id, link_id)| !self_id.is_empty() && self_id == link_id);
         if same_fp || same_host {
             return Some(LinkProblem::SelfPair);
         }
-        if !has_lan && has_relay {
-            let expected_origin = runner_core::remote::canonical_origin(&status.origin)
-                .unwrap_or_else(|_| runner_core::remote::DEFAULT_ORIGIN.to_owned());
-            if link.origin != expected_origin {
-                return Some(LinkProblem::WrongOrigin);
-            }
+        if !has_lan && has_relay && link.origin != status_origin {
+            return Some(LinkProblem::WrongOrigin);
         }
     }
     None
@@ -248,6 +248,7 @@ pub(super) enum PairMode {
 pub(crate) struct PairDialog {
     pub(crate) computer: Option<Computer>,
     pub(super) target_missing: bool,
+    pub(super) allow_missing_target: bool,
     purpose: Purpose,
     pub(super) mode: PairMode,
     pub(super) state: PairState,
@@ -423,6 +424,7 @@ impl RemoteClient {
         self.ui.pair = Some(PairDialog {
             computer: None,
             target_missing: false,
+            allow_missing_target: false,
             purpose,
             mode: PairMode::Link(field),
             state: PairState::Entry,
@@ -447,7 +449,13 @@ impl RemoteClient {
         cx: &mut Context<NativeRoot>,
     ) {
         let signed_in = self.app_store.read(cx).remote_signed_in();
-        if signed_in && computer.relay_host_id.is_some() {
+        let clients = state(&self.app_store, cx);
+        let can_pin = signed_in
+            && clients
+                .read(cx)
+                .pairing_target(&computer)
+                .is_some_and(|found| found.relay_host_id.is_some());
+        if can_pin {
             self.open_computer_pin_pair(computer, purpose, window, cx);
         } else {
             self.open_computer_link_pair(computer, purpose, window, cx);
@@ -486,6 +494,7 @@ impl RemoteClient {
         self.ui.pair = Some(PairDialog {
             computer: Some(computer),
             target_missing: false,
+            allow_missing_target: false,
             purpose,
             mode: PairMode::Pin(field),
             state,
@@ -531,19 +540,34 @@ impl RemoteClient {
         cx: &mut Context<NativeRoot>,
     ) {
         let clients = state(&self.app_store, cx);
-        let Some(computer) = clients.read(cx).pairing_target(&computer).cloned() else {
-            self.refresh_computers(cx);
-            return;
-        };
+        let signed_in = self.app_store.read(cx).remote_signed_in();
+        let forgotten = clients.read(cx).connection(&computer.id) == Connection::Forgotten;
+        let (computer, allow_missing_target) =
+            match clients.read(cx).pairing_target(&computer).cloned() {
+                Some(found) => {
+                    let allow_missing = forgotten && (found.relay_host_id.is_none() || !signed_in);
+                    (found, allow_missing)
+                }
+                None if forgotten => {
+                    let mut target = computer;
+                    target.paired = false;
+                    target.online = false;
+                    (target, true)
+                }
+                None => {
+                    self.refresh_computers(cx);
+                    return;
+                }
+            };
         let changed = clients.read(cx).changed_identities.contains(&computer.id);
         let again = changed || clients.read(cx).connection(&computer.id) == Connection::Revoked;
         let field = make_link_field(cx);
         let subscription = observe_link_field(&field, cx);
         let primary = cx.focus_handle();
-        // An explicit link choice can reach a relay-offline host directly over LAN, so it
-        // opens the targeted link input with fingerprint validation instead of gating on the
-        // relay listing's online flag.
-        let state = if allow_offline || computer.online {
+        // An explicit link choice or a forgotten LAN-only peer can reach the host directly
+        // over LAN, so open targeted link input with fingerprint validation instead of gating
+        // on the relay listing's online flag.
+        let state = if allow_offline || allow_missing_target || computer.online {
             PairState::Entry
         } else {
             PairState::TargetOffline
@@ -558,6 +582,7 @@ impl RemoteClient {
         self.ui.pair = Some(PairDialog {
             computer: Some(computer),
             target_missing: false,
+            allow_missing_target,
             purpose,
             mode: PairMode::Link(field),
             state,
@@ -620,6 +645,9 @@ impl RemoteClient {
         let clients = state(&self.app_store, cx);
         let Some(computer) = clients.read(cx).pairing_target(&target).cloned() else {
             if let Some(dialog) = self.ui.pair.as_mut() {
+                if dialog.allow_missing_target && !is_pin {
+                    return false;
+                }
                 if is_pin || dialog.state == PairState::TargetOffline {
                     self.ui.pair = None;
                     self.ui.pair_generation += 1;
@@ -946,6 +974,7 @@ impl RemoteClient {
         }
         let link = Secret(raw);
         let expected_target = dialog.computer.clone();
+        let allow_missing_target = dialog.allow_missing_target;
         let forget_target = dialog
             .again
             .then(|| dialog.computer.as_ref().map(|c| c.id.clone()))
@@ -961,16 +990,25 @@ impl RemoteClient {
         });
         let client = self.core(cx).clone();
         let task = cx.background_spawn(async move {
-            let status = client.remote_status()?;
+            let status = match client.remote_status() {
+                Ok(status) => status,
+                Err(err) => return (false, Err(err)),
+            };
             if let Some(problem) =
                 validate_link(&parsed, expected_target.as_ref(), false, Some(&status))
             {
-                return Err(runner_core::protocol::ClientError::msg(
-                    problem.error_message(),
-                ));
+                return (
+                    false,
+                    Err(runner_core::protocol::ClientError::msg(
+                        problem.error_message(),
+                    )),
+                );
             }
             if let Some(target) = expected_target.as_ref() {
-                let computers = client.remote_computers()?;
+                let computers = match client.remote_computers() {
+                    Ok(computers) => computers,
+                    Err(err) => return (false, Err(err)),
+                };
                 let current = computers
                     .iter()
                     .find(|row| row.id == target.id)
@@ -978,19 +1016,30 @@ impl RemoteClient {
                         let relay_id = target.relay_host_id.as_deref()?;
                         computers.iter().find(|row| row.matches_relay_id(relay_id))
                     });
-                if !current.is_some_and(|row| target_matches_link(row, &parsed)) {
-                    return Err(runner_core::protocol::ClientError::msg(
-                        LinkProblem::TargetMismatch.error_message(),
-                    ));
+                let matches = match current {
+                    Some(row) => target_matches_link(row, &parsed),
+                    None => allow_missing_target && target_matches_link(target, &parsed),
+                };
+                if !matches {
+                    return (
+                        false,
+                        Err(runner_core::protocol::ClientError::msg(
+                            LinkProblem::TargetMismatch.error_message(),
+                        )),
+                    );
                 }
             }
+            let mut forgot_target = false;
             if let Some(target_id) = forget_target {
-                client.remote_forget(target_id)?;
+                if let Err(err) = client.remote_forget(target_id) {
+                    return (false, Err(err));
+                }
+                forgot_target = true;
             }
-            client.remote_pair_link(link)
+            (forgot_target, client.remote_pair_link(link))
         });
         cx.spawn_in(window, async move |weak, cx| {
-            let result = task.await;
+            let (forgot_target, result) = task.await;
             let _ = weak.update_in(cx, |root, window, cx| {
                 if let Ok(paired) = &result {
                     state(&root.app_store, cx).update(cx, |clients, cx| {
@@ -1010,6 +1059,14 @@ impl RemoteClient {
                         clients.send(Command::Paired(paired.id.clone()));
                         clients.refresh(cx);
                     });
+                } else if forgot_target {
+                    if let Some(dialog) = root.remote_client.ui.pair.as_mut() {
+                        if dialog.generation == generation {
+                            dialog.again = false;
+                            dialog.allow_missing_target = true;
+                            dialog.target_missing = false;
+                        }
+                    }
                 }
                 root.remote_client.sync_computer_pair(cx);
                 if !root
@@ -1039,16 +1096,24 @@ impl RemoteClient {
                         if let Some(field) = dialog.link_field().cloned() {
                             field.update(cx, |field, field_cx| {
                                 field.set_disabled(false, field_cx);
-                                if matches!(
-                                    dialog.state,
-                                    PairState::Expired | PairState::NoRelayRoute
-                                ) {
-                                    field.set_validation(
-                                        FieldValidation::error(crate::i18n::message(
-                                            "client.pair_link_expired",
-                                        )),
-                                        field_cx,
-                                    );
+                                match dialog.state {
+                                    PairState::Expired => {
+                                        field.set_validation(
+                                            FieldValidation::error(crate::i18n::message(
+                                                "client.pair_link_expired",
+                                            )),
+                                            field_cx,
+                                        );
+                                    }
+                                    PairState::NoRelayRoute => {
+                                        field.set_validation(
+                                            FieldValidation::error(crate::i18n::message(
+                                                "client.pair_no_relay_route",
+                                            )),
+                                            field_cx,
+                                        );
+                                    }
+                                    _ => {}
                                 }
                             });
                             if matches!(

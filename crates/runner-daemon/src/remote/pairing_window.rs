@@ -280,6 +280,38 @@ impl PairingWindow {
         status
     }
 
+    /// Reconciles an open pairing window's advertised routes with currently active host routes.
+    /// Closes the window when no route remains and returns `true` if a previously open window
+    /// closed (either now or via expiry pruning).
+    pub fn sync_routes(&self, routes: Vec<RouteKind>) -> bool {
+        let (closed, changed) = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if self.inner.prune_expired(&mut state) {
+                (true, true)
+            } else if let Some(window) = state.open.as_mut() {
+                if routes.is_empty() {
+                    if let Some(task) = state.expiry_task.take() {
+                        task.abort();
+                    }
+                    state.open = None;
+                    state.generation = next_window_generation();
+                    (true, true)
+                } else if window.routes != routes {
+                    window.routes = routes;
+                    (false, true)
+                } else {
+                    (false, false)
+                }
+            } else {
+                (false, false)
+            }
+        };
+        if changed {
+            self.inner.bump();
+        }
+        closed
+    }
+
     pub fn secret_if_open(&self) -> Option<(Secret, u64)> {
         let (result, pruned) = {
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());

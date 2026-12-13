@@ -132,6 +132,12 @@ impl Default for LocalDirectory {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LearnOutcome {
+    pub endpoints_changed: bool,
+    pub dirty: bool,
+}
+
 impl LocalDirectory {
     pub fn load(root: &Path) -> Result<Self, &'static str> {
         let path = root.join("remote-computers.json");
@@ -253,11 +259,11 @@ impl LocalDirectory {
         lan: Option<DirectEndpoint>,
         tailscale: Option<DirectEndpoint>,
         last_seen_at: Option<String>,
-    ) -> bool {
+    ) -> LearnOutcome {
         let Some(entry) = self.computers.get_mut(fingerprint) else {
-            return false;
+            return LearnOutcome::default();
         };
-        let mut changed = false;
+        let mut outcome = LearnOutcome::default();
         if let Some(ep) = lan {
             if entry.lan.as_ref().is_none_or(|cur| cur.auto_learned) {
                 let next = LearnedEndpoint {
@@ -266,7 +272,8 @@ impl LocalDirectory {
                 };
                 if entry.lan.as_ref() != Some(&next) {
                     entry.lan = Some(next);
-                    changed = true;
+                    outcome.endpoints_changed = true;
+                    outcome.dirty = true;
                 }
             }
         }
@@ -278,16 +285,18 @@ impl LocalDirectory {
                 };
                 if entry.tailscale.as_ref() != Some(&next) {
                     entry.tailscale = Some(next);
-                    changed = true;
+                    outcome.endpoints_changed = true;
+                    outcome.dirty = true;
                 }
             }
         }
         if let Some(ts) = last_seen_at {
             if entry.last_seen_at.as_deref() != Some(ts.as_str()) {
                 entry.last_seen_at = Some(ts);
+                outcome.dirty = true;
             }
         }
-        changed
+        outcome
     }
 
     pub fn set_route_override(
@@ -409,12 +418,18 @@ impl LocalDirectory {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn relay_id(&self, fingerprint: &str) -> Option<&str> {
         self.computers
             .get(fingerprint)?
             .relay
             .as_ref()
             .map(|r| r.host_id.as_str())
+    }
+
+    pub fn relay_id_for_origin(&self, fingerprint: &str, origin: &str) -> Option<&str> {
+        let relay = self.computers.get(fingerprint)?.relay.as_ref()?;
+        (relay.origin == origin).then_some(relay.host_id.as_str())
     }
 
     pub fn fingerprint_for_relay(&self, origin: &str, host_id: &str) -> Option<&str> {
@@ -440,16 +455,14 @@ impl LocalDirectory {
                 continue;
             }
             let has_direct = local.lan.is_some() || local.tailscale.is_some();
-            // Only the current account list can vouch for a numeric relay address.
+            // Only the current account list can vouch for a numeric relay address on this origin.
             if let Some(origin) = origin {
                 if let Some(relay) = &local.relay {
-                    if !has_direct
-                        && (relay.origin != origin
-                            || hosts.iter().any(|h| h.matches_relay_id(&relay.host_id)))
-                    {
-                        continue;
-                    }
-                    if hosts.iter().any(|h| h.matches_relay_id(&relay.host_id)) {
+                    if relay.origin != origin {
+                        if !has_direct {
+                            continue;
+                        }
+                    } else if hosts.iter().any(|h| h.matches_relay_id(&relay.host_id)) {
                         continue;
                     }
                 }
@@ -765,15 +778,19 @@ mod tests {
             ..Default::default()
         };
         assert!(directory.update("", &[direct_only], &keys));
-        assert!(directory.learn_endpoints(
-            HOST,
-            Some(DirectEndpoint {
-                address: "192.168.1.42".into(),
-                port: 41921,
-            }),
-            None,
-            None,
-        ));
+        assert!(
+            directory
+                .learn_endpoints(
+                    HOST,
+                    Some(DirectEndpoint {
+                        address: "192.168.1.42".into(),
+                        port: 41921,
+                    }),
+                    None,
+                    None,
+                )
+                .endpoints_changed
+        );
         assert_eq!(
             directory.get(HOST).unwrap().lan.as_ref().unwrap().endpoint,
             DirectEndpoint {
@@ -791,15 +808,19 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert!(!directory.learn_endpoints(
-            HOST,
-            Some(DirectEndpoint {
-                address: "192.168.1.99".into(),
-                port: 41920,
-            }),
-            None,
-            None,
-        ));
+        assert!(
+            !directory
+                .learn_endpoints(
+                    HOST,
+                    Some(DirectEndpoint {
+                        address: "192.168.1.99".into(),
+                        port: 41920,
+                    }),
+                    None,
+                    None,
+                )
+                .endpoints_changed
+        );
         assert_eq!(
             directory.get(HOST).unwrap().lan.as_ref().unwrap().endpoint,
             DirectEndpoint {
@@ -842,15 +863,19 @@ mod tests {
             "10.0.0.5"
         );
         // Authenticated Welcome can now update the restored auto-learned endpoint.
-        assert!(directory.learn_endpoints(
-            HOST,
-            Some(DirectEndpoint {
-                address: "192.168.1.77".into(),
-                port: 41920,
-            }),
-            None,
-            None,
-        ));
+        assert!(
+            directory
+                .learn_endpoints(
+                    HOST,
+                    Some(DirectEndpoint {
+                        address: "192.168.1.77".into(),
+                        port: 41920,
+                    }),
+                    None,
+                    None,
+                )
+                .endpoints_changed
+        );
         assert_eq!(
             directory
                 .get(HOST)
@@ -971,5 +996,97 @@ mod tests {
             assert!(directory.computers.contains_key(HOST));
             assert_eq!(store.get("client-keys").unwrap().unwrap(), CLIENT_KEYS);
         }
+    }
+
+    #[test]
+    fn learn_endpoints_marks_dirty_for_last_seen_at_without_endpoint_change_and_persists() {
+        let root = tempfile::tempdir().unwrap();
+        let store = MemoryStore::default();
+        store.put("client-keys", CLIENT_KEYS).unwrap();
+        let keys = ClientKeys::load(&store).unwrap();
+
+        let mut directory = LocalDirectory::default();
+        assert!(directory.update(remote::DEFAULT_ORIGIN, &[relay_host()], &keys));
+        let ep = DirectEndpoint {
+            address: "192.168.1.42".into(),
+            port: 41920,
+        };
+        assert_eq!(
+            directory.learn_endpoints(HOST, Some(ep.clone()), None, None),
+            LearnOutcome {
+                endpoints_changed: true,
+                dirty: true,
+            }
+        );
+
+        let ts = "2026-12-13T12:00:00Z".to_owned();
+        assert_eq!(
+            directory.learn_endpoints(HOST, Some(ep), None, Some(ts.clone())),
+            LearnOutcome {
+                endpoints_changed: false,
+                dirty: true,
+            }
+        );
+        directory.save(root.path()).unwrap();
+        let reloaded = LocalDirectory::load(root.path()).unwrap();
+        assert_eq!(
+            reloaded.get(HOST).unwrap().last_seen_at.as_deref(),
+            Some(ts.as_str())
+        );
+    }
+
+    #[test]
+    fn merge_keeps_foreign_origin_lan_peer_even_when_numeric_relay_id_collides() {
+        let store = MemoryStore::default();
+        store.put("client-keys", CLIENT_KEYS).unwrap();
+        let keys = ClientKeys::load(&store).unwrap();
+
+        let foreign_origin = "https://other.example.com";
+        let mut directory = LocalDirectory::default();
+        let mut foreign_host = relay_host();
+        foreign_host.relay_host_id = Some("2".into());
+        assert!(directory.update(foreign_origin, &[foreign_host], &keys));
+        let _ = directory.learn_endpoints(
+            HOST,
+            Some(DirectEndpoint {
+                address: "192.168.1.44".into(),
+                port: 41920,
+            }),
+            None,
+            None,
+        );
+        assert_eq!(
+            directory.relay_id_for_origin(HOST, foreign_origin),
+            Some("2")
+        );
+        assert_eq!(
+            directory.relay_id_for_origin(HOST, remote::DEFAULT_ORIGIN),
+            None
+        );
+
+        // Current origin lists a completely different computer that also happens to have numeric ID "2".
+        let current_other = Computer {
+            id: "aaaa bbbb cccc dddd eeee".into(),
+            fingerprint: "aaaa bbbb cccc dddd eeee".into(),
+            relay_host_id: Some("2".into()),
+            name: "Other".into(),
+            online: true,
+            ..Default::default()
+        };
+        let mut merged = vec![current_other];
+        directory.merge(Some(remote::DEFAULT_ORIGIN), &mut merged, &keys);
+
+        assert_eq!(
+            merged.len(),
+            2,
+            "foreign-origin LAN peer must not be hidden by a colliding numeric relay ID on another origin"
+        );
+        let kept = merged.iter().find(|c| c.id == HOST).unwrap();
+        assert_eq!(kept.relay_host_id, None);
+        assert_eq!(
+            kept.lan_endpoint.as_ref().map(|e| e.address.as_str()),
+            Some("192.168.1.44")
+        );
+        assert_eq!(kept.available_routes, vec![RouteKind::Lan]);
     }
 }

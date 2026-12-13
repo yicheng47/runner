@@ -660,7 +660,35 @@ async fn next_connection_state(
             tokio::task::yield_now().await;
         }
     }
-    panic!("timed out waiting for remote/connection event");
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let (timeout_tx, mut timeout_rx) = tokio::sync::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        if done_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+            let _ = timeout_tx.send(());
+        }
+    });
+    let state = loop {
+        tokio::select! {
+            biased;
+            received = events.recv() => match received {
+                Ok(event) if event.name == "remote/connection" => {
+                    break event.payload["state"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("remote/connection channel closed");
+                }
+            },
+            _ = &mut timeout_rx => {
+                panic!("timed out waiting for remote/connection event");
+            }
+        }
+    };
+    let _ = done_tx.send(());
+    state
 }
 
 #[tokio::test(start_paused = true)]

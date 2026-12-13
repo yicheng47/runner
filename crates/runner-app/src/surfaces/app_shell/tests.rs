@@ -2981,6 +2981,7 @@ fn switcher_keyboard_selection_and_cycling_preserve_visible_focus() {
 fn feedback_toast_unified_bottom_right_geometry_themes_and_zooms() {
     use crate::theme_snapshot::{assert_border, assert_fill_color, assert_text, ThemeGuard};
     use gpui::{size, TestAppContext, VisualTestContext};
+    use std::time::Duration;
 
     let _theme = ThemeGuard::new();
     let temp = tempfile::tempdir().unwrap();
@@ -3043,10 +3044,14 @@ fn feedback_toast_unified_bottom_right_geometry_themes_and_zooms() {
             visual.run_until_parked();
             let viewport = visual.update(|window, _| window.viewport_size());
 
-            for kind in ["info", "error", "pairing"] {
+            for kind in ["info", "error", "pin", "pairing"] {
                 host.update(&mut visual, |root, _, cx| match kind {
                     "info" => root.show_toast("Copied to clipboard", ToastTone::Info, cx),
                     "error" => root.show_chat_error("Too small to split", cx),
+                    "pin" => root.show_pin_lock_warning_toast(
+                        crate::i18n::message("remote.pin_locked_toast"),
+                        cx,
+                    ),
                     "pairing" => root.show_remote_pairing_toast("Pair request from MacBook", cx),
                     _ => unreachable!(),
                 })
@@ -3075,6 +3080,15 @@ fn feedback_toast_unified_bottom_right_geometry_themes_and_zooms() {
                 assert_fill_color(&mut visual, "GLOBAL_TOAST", Some(theme::panel()));
                 assert_border(&mut visual, "GLOBAL_TOAST", theme::border_strong());
                 assert_text(&mut visual, "GLOBAL_TOAST_CLOSE_ICON", theme::faint());
+
+                if kind == "pin" {
+                    visual.executor().advance_clock(Duration::from_secs(12));
+                    visual.run_until_parked();
+                    assert!(
+                        visual.debug_bounds("GLOBAL_TOAST").is_some(),
+                        "{variant:?} {zoom}: pin lock warning toast must remain persistent"
+                    );
+                }
             }
         }
     }

@@ -61,6 +61,7 @@ pub(super) struct RouteError {
     pub message: String,
     pub transport: bool,
     pub reject: Option<String>,
+    pub host_verified: bool,
 }
 impl RouteError {
     pub(super) fn transport(message: impl Into<String>) -> Self {
@@ -68,6 +69,7 @@ impl RouteError {
             message: message.into(),
             transport: true,
             reject: None,
+            host_verified: false,
         }
     }
     fn protocol(message: impl Into<String>) -> Self {
@@ -75,6 +77,7 @@ impl RouteError {
             message: message.into(),
             transport: false,
             reject: None,
+            host_verified: false,
         }
     }
     fn direct_reject(reason: &str) -> Self {
@@ -82,6 +85,7 @@ impl RouteError {
             message: "Local network route unavailable.".into(),
             transport: true,
             reject: Some(reason.to_owned()),
+            host_verified: false,
         }
     }
     fn relay_reject(reason: &str, message: impl Into<String>) -> Self {
@@ -89,6 +93,7 @@ impl RouteError {
             message: message.into(),
             transport: false,
             reject: Some(reason.to_owned()),
+            host_verified: false,
         }
     }
 }
@@ -243,6 +248,7 @@ pub(super) struct RouteHandoff {
 }
 
 pub(super) struct InitialRoute {
+    pub target: DialTarget,
     pub route: RouteKind,
     pub writer: Writer,
     pub incoming: futures_util::stream::SplitStream<transport::Socket>,
@@ -284,6 +290,7 @@ pub(super) struct Handle {
     pub fingerprint: String,
     pub relay_host_id: Option<String>,
     pub relay_host_aliases: Vec<String>,
+    pub relay_origin: Option<String>,
     pub tx: mpsc::Sender<QueuedCommand>,
     pub cancel: CancellationToken,
     pub ready: Arc<AtomicBool>,
@@ -736,10 +743,15 @@ pub(super) fn spawn(
     if let Some(owner) = initial_follower {
         followers.insert(owner);
     }
+    let relay_origin = computer
+        .relay_host_id
+        .as_ref()
+        .and_then(|_| context.as_ref().map(|ctx| ctx.origin.clone()));
     let handle = Handle {
         fingerprint: computer.fingerprint.clone(),
         relay_host_id: computer.relay_host_id.clone(),
         relay_host_aliases: computer.relay_host_aliases.clone(),
+        relay_origin,
         tx,
         cancel: client.0.cancel.child_token(),
         ready: Arc::new(AtomicBool::new(false)),
@@ -1026,7 +1038,14 @@ pub(super) async fn pair(
         }
         send(socket, finish).await?;
         let mut records = Records::new(transport);
-        let welcome = welcome(socket, &mut records, is_direct).await?;
+        let welcome = welcome(socket, &mut records, is_direct)
+            .await
+            .map_err(|mut err| {
+                if expected_fingerprint.is_some() {
+                    err.host_verified = true;
+                }
+                err
+            })?;
         Ok((records, public, welcome))
     })
     .await
@@ -1043,8 +1062,10 @@ pub(super) async fn pair(
 struct ConnectFailure {
     message: String,
     after: Option<Duration>,
+    relay_after: Option<Duration>,
     fatal: bool,
     stop_plan: bool,
+    has_direct: bool,
 }
 impl From<String> for ConnectFailure {
     fn from(message: String) -> Self {
@@ -1054,8 +1075,10 @@ impl From<String> for ConnectFailure {
         Self {
             message,
             after: None,
+            relay_after: None,
             fatal,
             stop_plan: fatal,
+            has_direct: false,
         }
     }
 }
@@ -1169,8 +1192,10 @@ async fn connect_one_route(
             if is_direct {
                 return ConnectOutcome::Failed(ConnectFailure {
                     after: None,
+                    relay_after: None,
                     fatal: false,
                     stop_plan: false,
+                    has_direct: true,
                     message: if f.message.contains("timed out") {
                         "Local network connection timed out.".into()
                     } else {
@@ -1178,16 +1203,19 @@ async fn connect_one_route(
                     },
                 });
             }
+            let retry_after = if let remote::Retry::After(seconds) = f.retry {
+                Some(Duration::from_secs(seconds))
+            } else {
+                None
+            };
             return ConnectOutcome::Failed(ConnectFailure {
-                after: if let remote::Retry::After(seconds) = f.retry {
-                    Some(Duration::from_secs(seconds))
-                } else {
-                    None
-                },
+                after: retry_after,
+                relay_after: retry_after,
                 fatal: matches!(f.retry, remote::Retry::Stop(_)) || f.code == "not_found",
                 // Route-specific relay unavailability (404 / account stop) must still allow
                 // remaining routes in the plan (such as LAN) to be tried.
                 stop_plan: false,
+                has_direct: false,
                 message: f.message,
             });
         }
@@ -1207,8 +1235,10 @@ async fn connect_one_route(
                 return ConnectOutcome::Failed(ConnectFailure {
                     message: "Local network connection timed out.".into(),
                     after: None,
+                    relay_after: None,
                     fatal: false,
                     stop_plan: false,
+                    has_direct: true,
                 });
             }
             remaining
@@ -1240,6 +1270,7 @@ async fn connect_one_route(
                 DialTarget::Lan(_) => None,
             };
             ConnectOutcome::Connected(Box::new(InitialRoute {
+                target: target.clone(),
                 route: target.kind(),
                 writer,
                 incoming,
@@ -1267,8 +1298,10 @@ async fn connect_one_route(
                         "Local network route unavailable.".into()
                     },
                     after: None,
+                    relay_after: None,
                     fatal: false,
                     stop_plan: false,
+                    has_direct: true,
                 })
             } else {
                 ConnectOutcome::Failed(ConnectFailure::from(error.message))
@@ -1295,6 +1328,7 @@ async fn connect(
     computer: &Computer,
     fallback_relay: Option<(&str, &str)>,
     skip_route: Option<RouteKind>,
+    relay_cooldown: &RelayCooldown,
     cancel: &CancellationToken,
     power_rx: &mut watch::Receiver<liveness::PowerSnapshot>,
     wake_released_rx: &watch::Receiver<u64>,
@@ -1337,23 +1371,40 @@ async fn connect(
     let mut plan = client
         .effective_dial_plan(&computer.fingerprint, fallback_relay)
         .await;
+    let has_direct_in_plan = plan
+        .iter()
+        .any(|target| !matches!(target, DialTarget::Relay { .. }));
     if let Some(skipped) = skip_route {
         if plan.iter().any(|target| target.kind() != skipped) {
             plan.retain(|target| target.kind() != skipped);
         }
     }
+    let active_cooldown = relay_cooldown.remaining(client.0.clock.now());
+    if active_cooldown.is_some() {
+        plan.retain(|target| !matches!(target, DialTarget::Relay { .. }));
+    }
     if plan.is_empty() {
+        if let Some(remaining) = active_cooldown {
+            return ConnectOutcome::Failed(ConnectFailure {
+                message: "Remote relay rate limited; waiting to retry.".into(),
+                after: (!has_direct_in_plan).then_some(remaining),
+                relay_after: None,
+                fatal: false,
+                stop_plan: false,
+                has_direct: has_direct_in_plan,
+            });
+        }
         return ConnectOutcome::Failed(ConnectFailure {
             message: "This computer is offline.".into(),
             after: None,
+            relay_after: None,
             fatal: false,
             stop_plan: false,
+            has_direct: false,
         });
     }
-    let has_direct_in_plan = plan
-        .iter()
-        .any(|target| !matches!(target, DialTarget::Relay { .. }));
     let mut last_failure: Option<ConnectFailure> = None;
+    let mut fresh_relay_after: Option<Duration> = None;
     for target in &plan {
         match connect_one_route(
             client,
@@ -1371,8 +1422,13 @@ async fn connect(
             ConnectOutcome::Connected(conn) => return ConnectOutcome::Connected(conn),
             ConnectOutcome::Power(snap, outcome) => return ConnectOutcome::Power(snap, outcome),
             ConnectOutcome::Cancelled => return ConnectOutcome::Cancelled,
-            ConnectOutcome::Failed(failure) => {
+            ConnectOutcome::Failed(mut failure) => {
+                if let Some(after) = failure.relay_after.take() {
+                    relay_cooldown.record(client.0.clock.now(), after);
+                    fresh_relay_after = fresh_relay_after.max(Some(after));
+                }
                 if failure.stop_plan {
+                    failure.has_direct = has_direct_in_plan;
                     return ConnectOutcome::Failed(failure);
                 }
                 last_failure = Some(failure);
@@ -1382,11 +1438,20 @@ async fn connect(
     let mut failure = last_failure.unwrap_or_else(|| ConnectFailure {
         message: "This computer is offline.".into(),
         after: None,
+        relay_after: None,
         fatal: false,
         stop_plan: false,
+        has_direct: has_direct_in_plan,
     });
-    if has_direct_in_plan && !failure.stop_plan {
-        failure.fatal = false;
+    failure.relay_after = None;
+    failure.has_direct = has_direct_in_plan;
+    if has_direct_in_plan {
+        failure.after = None;
+        if !failure.stop_plan {
+            failure.fatal = false;
+        }
+    } else {
+        failure.after = failure.after.or(fresh_relay_after);
     }
     ConnectOutcome::Failed(failure)
 }
@@ -1777,16 +1842,57 @@ async fn route_account_abandoned(
         .is_none_or(|l| l.lan.is_none() && l.tailscale.is_none())
 }
 
+#[derive(Clone, Copy)]
+struct CooldownDeadline {
+    until: chrono::DateTime<chrono::Utc>,
+    cap: Duration,
+}
+
+#[derive(Clone, Default)]
+struct RelayCooldown(Arc<StdMutex<Option<CooldownDeadline>>>);
+
+impl RelayCooldown {
+    fn remaining(&self, now: chrono::DateTime<chrono::Utc>) -> Option<Duration> {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let CooldownDeadline { until, cap } = (*guard)?;
+        if now < until {
+            Some((until - now).to_std().unwrap_or_default().min(cap))
+        } else {
+            *guard = None;
+            None
+        }
+    }
+
+    fn record(&self, now: chrono::DateTime<chrono::Utc>, after: Duration) {
+        let until = now
+            .checked_add_signed(chrono::Duration::from_std(after).unwrap_or(chrono::Duration::MAX))
+            .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(match *guard {
+            Some(prev) if prev.until > until => CooldownDeadline {
+                until: prev.until,
+                cap: prev.cap.max(after),
+            },
+            _ => CooldownDeadline { until, cap: after },
+        });
+    }
+
+    fn clear(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_higher_route_probe(
     client: Client,
     fingerprint: String,
     targets: Vec<DialTarget>,
+    relay_cooldown: RelayCooldown,
     cancel: CancellationToken,
     mut power_rx: watch::Receiver<liveness::PowerSnapshot>,
     wake_released_rx: watch::Receiver<u64>,
     admitted_sleep_gen: u64,
-) -> tokio::task::JoinHandle<Option<InitialRoute>> {
+) -> tokio::task::JoinHandle<Option<Box<InitialRoute>>> {
     tokio::spawn(async move {
         let keys = client.keys().await.ok()?;
         let key = keys.0.get(&fingerprint)?;
@@ -1812,9 +1918,26 @@ fn spawn_higher_route_probe(
             )
             .await
             {
-                ConnectOutcome::Connected(conn) => return Some(*conn),
+                ConnectOutcome::Connected(conn) => return Some(conn),
                 ConnectOutcome::Cancelled | ConnectOutcome::Power(..) => return None,
-                ConnectOutcome::Failed(_) => continue,
+                ConnectOutcome::Failed(failure) => {
+                    if let Some(after) = failure.relay_after {
+                        relay_cooldown.record(client.0.clock.now(), after);
+                        #[cfg(test)]
+                        {
+                            let gate = client
+                                .0
+                                .hooks
+                                .probe_after_429_gate
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take();
+                            if let Some(gate) = gate {
+                                gate.wait().await;
+                            }
+                        }
+                    }
+                }
             }
         }
         None
@@ -1825,11 +1948,13 @@ fn spawn_higher_route_probe(
 async fn wait_backoff(
     client: &Client,
     computer_id: &str,
+    fingerprint: &str,
+    fallback_relay: Option<(&str, &str)>,
     delay: Duration,
     respect_retry_after: bool,
     offline: &mut bool,
     grace_deadline: Option<Instant>,
-    retry_after_until: &mut Option<(chrono::DateTime<chrono::Utc>, Duration)>,
+    relay_cooldown: &RelayCooldown,
     attempt: &mut u32,
     applied_sleep_gen: u64,
     handle: &Handle,
@@ -1861,7 +1986,7 @@ async fn wait_backoff(
             changed = status.changed() => {
                 let current = status.borrow_and_update().clone();
                 if changed.is_err()
-                    || route_account_abandoned(client, computer_id, context, &current).await
+                    || route_account_abandoned(client, fingerprint, context, &current).await
                 {
                     return BackoffOutcome::Exit;
                 }
@@ -1874,7 +1999,7 @@ async fn wait_backoff(
             }
             _ = &mut sleep => {
                 if respect_retry_after {
-                    *retry_after_until = None;
+                    relay_cooldown.clear();
                 }
                 return BackoffOutcome::Retry;
             }
@@ -1916,10 +2041,18 @@ async fn wait_backoff(
                 *attempt = 0;
                 return BackoffOutcome::Retry;
             }
-            _ = wait_watch_changed(policy_epoch), if !respect_retry_after => {
+            _ = wait_watch_changed(policy_epoch) => {
                 let _ = policy_epoch.borrow_and_update();
-                *attempt = 0;
-                return BackoffOutcome::Retry;
+                if !respect_retry_after
+                    || client
+                        .effective_dial_plan(fingerprint, fallback_relay)
+                        .await
+                        .iter()
+                        .any(|t| !matches!(t, DialTarget::Relay { .. }))
+                {
+                    *attempt = 0;
+                    return BackoffOutcome::Retry;
+                }
             }
             queued = commands.recv() => {
                 let Some(queued) = queued else {
@@ -2129,7 +2262,7 @@ async fn run(
         || power_rx.borrow().last_sleep_gen,
         |i| i.admitted_sleep_gen,
     );
-    let mut retry_after_until: Option<(chrono::DateTime<chrono::Utc>, Duration)> = None;
+    let relay_cooldown = RelayCooldown::default();
     let mut pending_wake_commands = VecDeque::<QueuedCommand>::new();
     let mut attempt = 0u32;
     let mut reconnect_attempts = 0u32;
@@ -2139,6 +2272,7 @@ async fn run(
     let mut disconnected_at: Option<Instant> = None;
     let mut resumed_from_sleep = false;
     let mut skip_next_route: Option<RouteKind> = None;
+    let mut seamless_switch = false;
     let mut last_use = Instant::now();
     let power_state = |offline: bool| {
         if offline {
@@ -2361,57 +2495,74 @@ async fn run(
                 }
             }
         }
-        if let Some((until, cap)) = retry_after_until {
-            let now = client.0.clock.now();
-            if now < until {
-                let remaining = (until - now).to_std().unwrap_or_default().min(cap);
-                let sleep = tokio::time::sleep(remaining);
-                tokio::pin!(sleep);
-                let mut interrupted_by_power = false;
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = handle.cancel.cancelled() => break 'outer,
-                        changed = status.changed() => {
-                            let current = status.borrow_and_update().clone();
-                            if changed.is_err()
-                                || route_account_abandoned(
-                                    &client,
-                                    &computer.fingerprint,
-                                    context.as_ref(),
-                                    &current,
-                                )
-                                .await
-                            {
-                                break 'outer;
+        let relay_fallback = spawn_relay_fallback
+            .as_ref()
+            .map(|(o, id)| (o.as_str(), id.as_str()));
+        if initial.is_none() {
+            if let Some(remaining) = relay_cooldown.remaining(client.0.clock.now()) {
+                let has_direct = client
+                    .effective_dial_plan(&computer.fingerprint, relay_fallback)
+                    .await
+                    .iter()
+                    .any(|t| !matches!(t, DialTarget::Relay { .. }));
+                if !has_direct {
+                    let sleep = tokio::time::sleep(remaining);
+                    tokio::pin!(sleep);
+                    let mut interrupted_by_power = false;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = handle.cancel.cancelled() => break 'outer,
+                            changed = status.changed() => {
+                                let current = status.borrow_and_update().clone();
+                                if changed.is_err()
+                                    || route_account_abandoned(
+                                        &client,
+                                        &computer.fingerprint,
+                                        context.as_ref(),
+                                        &current,
+                                    )
+                                    .await
+                                {
+                                    break 'outer;
+                                }
                             }
-                        }
-                        _ = wait_for_power_change(&mut power_rx) => {
-                            let cur = *power_rx.borrow_and_update();
-                            if cur.sleeping || cur.last_sleep_gen > applied_sleep_gen {
-                                interrupted_by_power = true;
+                            _ = wait_for_power_change(&mut power_rx) => {
+                                let cur = *power_rx.borrow_and_update();
+                                if cur.sleeping || cur.last_sleep_gen > applied_sleep_gen {
+                                    interrupted_by_power = true;
+                                    break;
+                                }
+                            }
+                            _ = wait_watch_changed(&mut policy_epoch) => {
+                                let _ = policy_epoch.borrow_and_update();
+                                let direct_added = client
+                                    .effective_dial_plan(&computer.fingerprint, relay_fallback)
+                                    .await
+                                    .iter()
+                                    .any(|t| !matches!(t, DialTarget::Relay { .. }));
+                                if direct_added {
+                                    break;
+                                }
+                            }
+                            _ = &mut sleep => {
+                                relay_cooldown.clear();
                                 break;
                             }
                         }
-                        _ = &mut sleep => {
-                            retry_after_until = None;
-                            break;
-                        }
+                    }
+                    if interrupted_by_power {
+                        drain_commands_with_error(
+                            &mut pending_wake_commands,
+                            &mut commands,
+                            &mut followers,
+                            &mut terminals,
+                            SLEEPING_ERROR,
+                            SLEEPING_ERROR,
+                        );
+                        continue 'outer;
                     }
                 }
-                if interrupted_by_power {
-                    drain_commands_with_error(
-                        &mut pending_wake_commands,
-                        &mut commands,
-                        &mut followers,
-                        &mut terminals,
-                        SLEEPING_ERROR,
-                        SLEEPING_ERROR,
-                    );
-                    continue 'outer;
-                }
-            } else {
-                retry_after_until = None;
             }
         }
         let admitted_sleep_gen = applied_sleep_gen;
@@ -2433,14 +2584,12 @@ async fn run(
                 }
             }
             let skip = skip_next_route.take();
-            let relay_fallback = spawn_relay_fallback
-                .as_ref()
-                .map(|(o, id)| (o.as_str(), id.as_str()));
             match connect(
                 &client,
                 &computer,
                 relay_fallback,
                 skip,
+                &relay_cooldown,
                 &handle.cancel,
                 &mut power_rx,
                 &wake_released_rx,
@@ -2451,6 +2600,7 @@ async fn run(
                 ConnectOutcome::Connected(conn) => *conn,
                 ConnectOutcome::Cancelled => break,
                 ConnectOutcome::Power(snap, close_outcome) => {
+                    seamless_switch = false;
                     log::info!(
                         "{}",
                         format_sleep_suspended_log(relay_id, snap.last_sleep_gen, close_outcome)
@@ -2488,6 +2638,7 @@ async fn run(
                     continue;
                 }
                 ConnectOutcome::Failed(error) => {
+                    seamless_switch = false;
                     log::warn!(
                         "{}",
                         format_connect_failure_log(relay_id, &error.message, error.fatal)
@@ -2548,17 +2699,6 @@ async fn run(
                     }
                     while inputs.try_recv().is_ok() {}
                     handle.remember_viewports(&mut terminals);
-                    if let Some(after) = error.after {
-                        let until = client
-                            .0
-                            .clock
-                            .now()
-                            .checked_add_signed(
-                                chrono::Duration::from_std(after).unwrap_or(chrono::Duration::MAX),
-                            )
-                            .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
-                        retry_after_until = Some((until, after));
-                    }
                     attempt = attempt.saturating_add(1);
                     reconnect_attempts = reconnect_attempts.saturating_add(1);
                     log::info!(
@@ -2568,15 +2708,18 @@ async fn run(
                     let grace_deadline = (!offline && ever_connected)
                         .then(|| disconnected_at.map(|at| at + RECONNECT_GRACE_DURATION))
                         .flatten();
+                    let respect_retry_after = error.after.is_some() && !error.has_direct;
                     if matches!(
                         wait_backoff(
                             &client,
                             &computer.id,
+                            &computer.fingerprint,
+                            relay_fallback,
                             delay,
-                            error.after.is_some(),
+                            respect_retry_after,
                             &mut offline,
                             grace_deadline,
-                            &mut retry_after_until,
+                            &relay_cooldown,
                             &mut attempt,
                             applied_sleep_gen,
                             &handle,
@@ -2602,6 +2745,7 @@ async fn run(
             }
         };
         let InitialRoute {
+            target: active_target,
             route: active_route_kind,
             mut writer,
             mut incoming,
@@ -2611,9 +2755,6 @@ async fn run(
             admitted_sleep_gen: conn_sleep_gen,
             relay_context,
         } = conn;
-        let relay_fallback = spawn_relay_fallback
-            .as_ref()
-            .map(|(o, id)| (o.as_str(), id.as_str()));
         // Never install or publish a cancelled route or one disallowed by a concurrent policy change.
         if handle.cancel.is_cancelled() {
             let _ = writer
@@ -2628,7 +2769,7 @@ async fn run(
         let _ = route_priority.borrow_and_update();
         let _ = policy_epoch.borrow_and_update();
         let (active_allowed, _) = client
-            .higher_route_targets(&computer.fingerprint, relay_fallback, active_route_kind)
+            .higher_route_targets(&computer.fingerprint, relay_fallback, &active_target)
             .await;
         if handle.cancel.is_cancelled() {
             let _ = writer
@@ -2698,7 +2839,9 @@ async fn run(
             }
             continue;
         }
-        retry_after_until = None;
+        if active_route_kind == RouteKind::Relay {
+            relay_cooldown.clear();
+        }
         ever_connected = true;
         offline = false;
         recovery_failures = 0;
@@ -2722,7 +2865,7 @@ async fn run(
         let _ = route_priority.borrow_and_update();
         let _ = policy_epoch.borrow_and_update();
         let (active_allowed, mut higher_targets) = client
-            .higher_route_targets(&computer.fingerprint, relay_fallback, active_route_kind)
+            .higher_route_targets(&computer.fingerprint, relay_fallback, &active_target)
             .await;
         if handle.cancel.is_cancelled() {
             let _ = writer
@@ -2748,14 +2891,24 @@ async fn run(
             attempt = 0;
             continue 'outer;
         }
-        let mut next_higher_probe: Option<Instant> =
-            (!higher_targets.is_empty()).then(|| Instant::now() + HIGHER_ROUTE_PROBE_BACKOFF[0]);
+        let mut next_higher_probe: Option<Instant> = (!higher_targets.is_empty()).then(|| {
+            let mut delay = HIGHER_ROUTE_PROBE_BACKOFF[0];
+            if higher_targets
+                .iter()
+                .all(|t| matches!(t, DialTarget::Relay { .. }))
+            {
+                if let Some(rem) = relay_cooldown.remaining(client.0.clock.now()) {
+                    delay = delay.max(rem);
+                }
+            }
+            Instant::now() + delay
+        });
         let mut next_probe_backoff_idx: usize = 1;
         let mut probe_cancel = handle.cancel.child_token();
-        let mut higher_probe: Option<tokio::task::JoinHandle<Option<InitialRoute>>> = None;
+        let mut higher_probe: Option<tokio::task::JoinHandle<Option<Box<InitialRoute>>>> = None;
         struct ProbeAbortGuard<'a>(
             &'a mut CancellationToken,
-            &'a mut Option<tokio::task::JoinHandle<Option<InitialRoute>>>,
+            &'a mut Option<tokio::task::JoinHandle<Option<Box<InitialRoute>>>>,
         );
         impl Drop for ProbeAbortGuard<'_> {
             fn drop(&mut self) {
@@ -2784,7 +2937,7 @@ async fn run(
         // publishing `connected` and refreshing overview/latency.
         handle.set_active_route(Some(active_route_kind));
         handle.set_active_rtt_ms(None);
-        handle.generation.fetch_add(1, Ordering::AcqRel);
+        let channel_gen = handle.generation.fetch_add(1, Ordering::AcqRel) + 1;
         if let Err(error) = terminals.reattach(&mut session, &handle, can_resume) {
             log::warn!(
                 "{}",
@@ -2798,14 +2951,20 @@ async fn run(
             break;
         }
         handle.ready.store(true, Ordering::Release);
-        client.0.events.emit(
-            "remote/connection",
-            &serde_json::json!({
-                "computer": computer.id,
-                "state": "connected",
-                "route": active_route_kind.as_str(),
-            }),
-        );
+        let replaced = std::mem::take(&mut seamless_switch);
+        let mut connected_payload = serde_json::json!({
+            "computer": computer.id,
+            "state": "connected",
+            "route": active_route_kind.as_str(),
+            "generation": channel_gen,
+        });
+        if replaced {
+            connected_payload["replaced"] = serde_json::json!(true);
+        }
+        client
+            .0
+            .events
+            .emit("remote/connection", &connected_payload);
         if reconnect_attempts > 0 {
             log::info!("{}", format_recovered_log(relay_id, reconnect_attempts));
             reconnect_attempts = 0;
@@ -2938,7 +3097,7 @@ async fn run(
                                     .higher_route_targets(
                                         &computer.fingerprint,
                                         relay_fallback,
-                                        active_route_kind,
+                                        &active_target,
                                     )
                                     .await;
                                 if !higher.is_empty() {
@@ -2951,7 +3110,7 @@ async fn run(
                                 .higher_route_targets(
                                     &computer.fingerprint,
                                     relay_fallback,
-                                    active_route_kind,
+                                    &active_target,
                                 )
                                 .await;
                             if !active_allowed {
@@ -2961,7 +3120,7 @@ async fn run(
                                 || next_higher
                                     .iter()
                                     .zip(higher_targets.iter())
-                                    .any(|(a, b)| a.kind() != b.kind())
+                                    .any(|(a, b)| !a.same_target(b))
                             {
                                 higher_targets = next_higher;
                                 probe_guard.0.cancel();
@@ -2984,7 +3143,7 @@ async fn run(
                             .higher_route_targets(
                                 &computer.fingerprint,
                                 relay_fallback,
-                                active_route_kind,
+                                &active_target,
                             )
                             .await;
                         if !active_allowed {
@@ -3009,7 +3168,7 @@ async fn run(
                             .higher_route_targets(
                                 &computer.fingerprint,
                                 relay_fallback,
-                                active_route_kind,
+                                &active_target,
                             )
                             .await;
                         if !active_allowed {
@@ -3042,16 +3201,31 @@ async fn run(
                     _ = higher_probe_sleep, if !has_probe_task && next_higher_probe.is_some() => {
                         next_higher_probe = None;
                         if !higher_targets.is_empty() {
-                            *probe_guard.0 = handle.cancel.child_token();
-                            *probe_guard.1 = Some(spawn_higher_route_probe(
-                                client.clone(),
-                                computer.fingerprint.clone(),
-                                higher_targets.clone(),
-                                probe_guard.0.clone(),
-                                power_rx.clone(),
-                                wake_released_rx.clone(),
-                                admitted_sleep_gen,
-                            ));
+                            let relay_cd = relay_cooldown.remaining(client.0.clock.now());
+                            let probe_targets: Vec<DialTarget> = higher_targets
+                                .iter()
+                                .filter(|t| {
+                                    relay_cd.is_none() || !matches!(t, DialTarget::Relay { .. })
+                                })
+                                .cloned()
+                                .collect();
+                            if probe_targets.is_empty() {
+                                if let Some(rem) = relay_cd {
+                                    next_higher_probe = Some(Instant::now() + rem);
+                                }
+                            } else {
+                                *probe_guard.0 = handle.cancel.child_token();
+                                *probe_guard.1 = Some(spawn_higher_route_probe(
+                                    client.clone(),
+                                    computer.fingerprint.clone(),
+                                    probe_targets,
+                                    relay_cooldown.clone(),
+                                    probe_guard.0.clone(),
+                                    power_rx.clone(),
+                                    wake_released_rx.clone(),
+                                    admitted_sleep_gen,
+                                ));
+                            }
                         }
                     }
                     probed = async {
@@ -3062,15 +3236,37 @@ async fn run(
                     }, if has_probe_task => {
                         *probe_guard.1 = None;
                         if let Ok(Some(mut new_route)) = probed {
-                            let (still_allowed, _) = client
+                            let prio_before = route_priority.borrow().clone();
+                            let epoch_before = *policy_epoch.borrow();
+                            let (_, current_higher) = client
                                 .higher_route_targets(
                                     &computer.fingerprint,
                                     relay_fallback,
-                                    new_route.route,
+                                    &active_target,
                                 )
                                 .await;
-                            if still_allowed {
-                                return SessionOutcome::Switched(Box::new(new_route));
+                            #[cfg(test)]
+                            {
+                                let gate = client
+                                    .0
+                                    .hooks
+                                    .probe_recheck_gate
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .take();
+                                if let Some(gate) = gate {
+                                    gate.wait().await;
+                                }
+                            }
+                            let changed_during_recheck =
+                                *route_priority.borrow() != prio_before
+                                    || *policy_epoch.borrow() != epoch_before;
+                            if !changed_during_recheck
+                                && current_higher
+                                    .iter()
+                                    .any(|target| target.same_target(&new_route.target))
+                            {
+                                return SessionOutcome::Switched(new_route);
                             }
                             let _ = new_route
                                 .writer
@@ -3080,11 +3276,30 @@ async fn run(
                                 )
                                 .await;
                             drop(new_route);
+                            #[cfg(test)]
+                            if let Some(notify) = client
+                                .0
+                                .hooks
+                                .probe_recheck_rejected
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_ref()
+                            {
+                                notify.notify_waiters();
+                            }
                         }
                         if !higher_targets.is_empty() {
                             let idx = next_probe_backoff_idx.min(HIGHER_ROUTE_PROBE_BACKOFF.len() - 1);
-                            let delay = HIGHER_ROUTE_PROBE_BACKOFF[idx];
+                            let mut delay = HIGHER_ROUTE_PROBE_BACKOFF[idx];
                             next_probe_backoff_idx = (idx + 1).min(HIGHER_ROUTE_PROBE_BACKOFF.len() - 1);
+                            if higher_targets
+                                .iter()
+                                .all(|t| matches!(t, DialTarget::Relay { .. }))
+                            {
+                                if let Some(rem) = relay_cooldown.remaining(client.0.clock.now()) {
+                                    delay = delay.max(rem);
+                                }
+                            }
                             next_higher_probe = Some(Instant::now() + delay);
                         }
                     }
@@ -3449,6 +3664,7 @@ async fn run(
                 feeds.clear();
                 handle.remember_viewports(&mut terminals);
                 skip_next_route = None;
+                seamless_switch = true;
                 attempt = 0;
                 initial = Some(*new_route);
                 continue 'outer;
@@ -3480,6 +3696,7 @@ async fn run(
                     break;
                 }
                 skip_next_route = Some(active_route_kind);
+                seamless_switch = true;
                 attempt = 0;
                 continue 'outer;
             }
@@ -3627,11 +3844,13 @@ async fn run(
                     wait_backoff(
                         &client,
                         &computer.id,
+                        &computer.fingerprint,
+                        relay_fallback,
                         delay,
                         false,
                         &mut offline,
                         None,
-                        &mut retry_after_until,
+                        &relay_cooldown,
                         &mut attempt,
                         applied_sleep_gen,
                         &handle,
@@ -3744,11 +3963,13 @@ async fn run(
                     wait_backoff(
                         &client,
                         &computer.id,
+                        &computer.fingerprint,
+                        relay_fallback,
                         delay,
                         false,
                         &mut offline,
                         grace_deadline,
-                        &mut retry_after_until,
+                        &relay_cooldown,
                         &mut attempt,
                         applied_sleep_gen,
                         &handle,
@@ -3810,6 +4031,7 @@ mod tests {
             fingerprint: "host".into(),
             relay_host_id: Some("2".into()),
             relay_host_aliases: Vec::new(),
+            relay_origin: Some(remote::DEFAULT_ORIGIN.into()),
             tx,
             cancel: CancellationToken::new(),
             ready: Arc::new(AtomicBool::new(true)),

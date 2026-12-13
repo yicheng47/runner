@@ -6150,3 +6150,194 @@ async fn host_pause_sends_closing_paused_on_every_channel_before_relay_close_and
         }
     }
 }
+
+#[tokio::test]
+async fn lan_listener_stays_inactive_until_identity_and_trust_restore_succeeds() {
+    // 1. Hold worker startup at the preparation gate BEFORE identity/trust restore finishes (and
+    //    before any supervisor restart/reset can run). Observing the actual direct listener via
+    //    `trigger_rebind()` must report `Off` even though `DirectConfig` has `lan_enabled = true`;
+    //    once restore finishes, the listener activates and leaves `Off`.
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = direct_config::DirectConfig::default();
+    cfg.set_lan(true, None).unwrap();
+    cfg.save(root.path()).unwrap();
+
+    let prep_gate = TestGate::new();
+    let hooks = TestHooks::default();
+    *hooks.preparation_gate.lock().unwrap() = Some(prep_gate.clone());
+    let handle = spawn_with_signal(
+        root.path().into(),
+        Arc::new(store::MemoryStore::default()),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        hooks,
+    );
+    tokio::time::timeout(Duration::from_secs(5), prep_gate.entered())
+        .await
+        .expect("worker must pause at preparation gate before restore");
+
+    let direct_listener = handle.direct_listener.as_ref().unwrap();
+    assert_eq!(
+        direct_listener.trigger_rebind().await,
+        remote::LanListenerStatus::Off,
+        "direct listener must remain Off (lan_enabled=false) until identity/trust restore succeeds"
+    );
+    assert_eq!(handle.status().lan, remote::LanListenerStatus::Off);
+
+    // Release restore: listener must now configure lan_enabled=true and leave Off.
+    let mut status_rx = handle.status.clone();
+    prep_gate.release();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        status_rx.wait_for(|s| s.lan != remote::LanListenerStatus::Off),
+    )
+    .await
+    .expect("LAN listener must activate after identity/trust restore succeeds")
+    .unwrap();
+    assert_ne!(
+        direct_listener.trigger_rebind().await,
+        remote::LanListenerStatus::Off,
+        "actual listener target must be enabled once restore completes"
+    );
+    handle.shutdown().await;
+
+    // 2. When identity/trust restore fails, the listener stays Off across restart cycles.
+    struct FailingStore;
+    impl store::SecretStore for FailingStore {
+        fn get(&self, _origin: &str) -> store::StoreResult<Option<Vec<u8>>> {
+            Err("keychain locked")
+        }
+        fn put(&self, _origin: &str, _value: &[u8]) -> store::StoreResult<()> {
+            Err("keychain locked")
+        }
+        fn delete(&self, _origin: &str) -> store::StoreResult<()> {
+            Err("keychain locked")
+        }
+    }
+
+    let failing_root = tempfile::tempdir().unwrap();
+    cfg.save(failing_root.path()).unwrap();
+    let failing = spawn_with_clock(
+        failing_root.path().into(),
+        Arc::new(FailingStore),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    let mut restarts = failing.restarts.clone();
+    tokio::time::timeout(Duration::from_secs(5), restarts.wait_for(|&n| n >= 1))
+        .await
+        .expect("failed restore should trigger a restart cycle")
+        .unwrap();
+    assert_eq!(
+        failing
+            .direct_listener
+            .as_ref()
+            .unwrap()
+            .trigger_rebind()
+            .await,
+        remote::LanListenerStatus::Off,
+        "LAN listener must stay Off while identity/trust restore fails"
+    );
+    failing.shutdown().await;
+}
+
+#[tokio::test]
+async fn pairing_window_reconciles_routes_and_closes_when_last_route_drops() {
+    let root = tempfile::tempdir().unwrap();
+    let pairing_window = pairing_window::PairingWindow::new();
+    let writes = std::sync::OnceLock::new();
+    let mut machine = Machine::default();
+    machine.set_identity(Some(store::Identity::generate().unwrap()));
+    let mut direct_config = direct_config::DirectConfig::default();
+    direct_config.set_lan(true, Some(41920)).unwrap();
+
+    // 1. LAN-only window closes immediately when the LAN listener loses its network (NoNetwork).
+    machine.status.lan = remote::LanListenerStatus::Listening {
+        interface: "en0".into(),
+        ipv4: "192.168.1.42".into(),
+        port: 41920,
+    };
+    let _opened = pairing_window.open(Utc::now(), vec![remote::RouteKind::Lan]);
+    assert!(pairing_window.secret_if_open().is_some());
+    let gen_before = machine.link_generation;
+    machine.status.lan = remote::LanListenerStatus::NoNetwork;
+    reconcile_pairing_window(
+        &mut machine,
+        &direct_config,
+        &pairing_window,
+        root.path(),
+        &writes,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        machine.status.pairing_window,
+        remote::PairingWindowStatus::Closed
+    );
+    assert!(
+        pairing_window.secret_if_open().is_none(),
+        "copied LAN-only secret must be invalidated when listener drops to NoNetwork"
+    );
+    assert_ne!(machine.link_generation, gen_before);
+
+    // 2. LAN + Relay window preserves the open secret on Relay when LAN turns off, then closes if Relay also pauses.
+    machine.status.lan = remote::LanListenerStatus::Listening {
+        interface: "en0".into(),
+        ipv4: "192.168.1.42".into(),
+        port: 41920,
+    };
+    machine.status.state = remote::RemoteState::Connected { since: Utc::now() };
+    machine.status.host_id = Some("42".into());
+    let opened = pairing_window.open(
+        Utc::now(),
+        vec![remote::RouteKind::Lan, remote::RouteKind::Relay],
+    );
+    direct_config.set_lan(false, None).unwrap();
+    machine.status.lan = remote::LanListenerStatus::Off;
+    reconcile_pairing_window(
+        &mut machine,
+        &direct_config,
+        &pairing_window,
+        root.path(),
+        &writes,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            &machine.status.pairing_window,
+            remote::PairingWindowStatus::Open { routes, .. } if routes == &[remote::RouteKind::Relay]
+        ),
+        "disabling LAN while Relay is active must keep window open with Relay only: {:?}",
+        machine.status.pairing_window
+    );
+    assert_eq!(
+        pairing_window.secret_if_open().map(|(_, g)| g),
+        Some(opened.generation),
+        "valid Relay route must retain the same pairing secret"
+    );
+
+    machine.status.state = remote::RemoteState::Paused;
+    reconcile_pairing_window(
+        &mut machine,
+        &direct_config,
+        &pairing_window,
+        root.path(),
+        &writes,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        machine.status.pairing_window,
+        remote::PairingWindowStatus::Closed
+    );
+    assert!(pairing_window.secret_if_open().is_none());
+}

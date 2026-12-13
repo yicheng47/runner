@@ -2896,6 +2896,7 @@ mod remote_isolation_tests {
             online: false,
             paired: true,
             fingerprint: "paired-offline-key".into(),
+            relay_host_id: Some("43".into()),
             ..Default::default()
         };
         fake.add_computer(unpaired_online.clone());
@@ -3192,8 +3193,12 @@ mod remote_isolation_tests {
         assert!(visual.debug_bounds("COMPUTER_PAIR_DIALOG").is_some());
         assert!(visual.debug_bounds("COMPUTER_PAIR_LINK_INPUT").is_some());
 
+        // 5. Offline computers without a direct route (unpaired or paired relay-only) open the
+        // offline dialog on both Enter and Shift+Enter without opening a new window or leaving
+        // this computer.
         for (label, keystroke) in [
             ("Unpaired Offline", "enter"),
+            ("Unpaired Offline", "shift-enter"),
             ("Paired Offline", "enter"),
             ("Paired Offline", "shift-enter"),
         ] {
@@ -3240,6 +3245,130 @@ mod remote_isolation_tests {
                 .unwrap();
         }
     }
+}
+
+#[test]
+fn signed_out_switch_computer_dials_cold_lan_peer_and_hides_relay_only_peer_after_refresh() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = gpui::TestAppContext::single();
+    let (store, fake, clients) =
+        crate::surfaces::remote_client::tests::fixture(&mut cx, temp.path());
+    let lan_peer = runner_core::remote::Computer {
+        id: "1111 2222 3333 4444 5555".into(),
+        fingerprint: "1111 2222 3333 4444 5555".into(),
+        name: "LAN Studio".into(),
+        online: false,
+        paired: true,
+        lan_endpoint: Some(runner_core::remote::DirectEndpoint {
+            address: "192.168.1.42".into(),
+            port: 41920,
+        }),
+        available_routes: vec![runner_core::remote::RouteKind::Lan],
+        ..Default::default()
+    };
+    let relay_only_peer = runner_core::remote::Computer {
+        id: "6666 7777 8888 9999 aaaa".into(),
+        fingerprint: "6666 7777 8888 9999 aaaa".into(),
+        name: "Relay Only".into(),
+        online: false,
+        paired: true,
+        relay_host_id: None,
+        lan_endpoint: None,
+        tailscale_endpoint: None,
+        ..Default::default()
+    };
+    *fake.computers.lock().unwrap() = vec![lan_peer.clone(), relay_only_peer.clone()];
+    store.update(&mut cx, |store, cx| {
+        store.remote_status = Some(runner_core::remote::RemoteStatus::default());
+        cx.notify();
+    });
+    fake.emit(
+        "remote/status",
+        serde_json::to_value(runner_core::remote::RemoteStatus::default()).unwrap(),
+    );
+    clients.update(&mut cx, |clients, cx| clients.refresh(cx));
+    cx.run_until_parked();
+
+    let window = crate::surfaces::remote_client::tests::add_window(
+        &mut cx,
+        &store,
+        temp.path(),
+        "signed-out-switch",
+    );
+    cx.simulate_window_resize(window.into(), size(px(1200.), px(900.)));
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), &cx);
+    let palette = window
+        .read_with(&visual, |root, _| root.command_palette.clone())
+        .unwrap();
+
+    // 1. Both on cold start and after refresh, Switch computer excludes relay-only peers while
+    //    ClientState::computers still retains them so Settings can manage/forget them.
+    for round in 0..2 {
+        if round == 1 {
+            clients.update(&mut visual, |clients, cx| clients.refresh(cx));
+            visual.run_until_parked();
+        }
+        window
+            .update(&mut visual, |root, window, cx| {
+                root.show_command_palette_switch_computer(window, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        let labels: Vec<String> = visual.read(|cx| {
+            palette
+                .read(cx)
+                .visible_palette(cx)
+                .groups
+                .into_iter()
+                .flat_map(|group| group.items.into_iter())
+                .map(|item| item.label)
+                .collect()
+        });
+        assert!(
+            labels.iter().any(|l| l == "LAN Studio"),
+            "round {round}: signed-out Switch computer must include paired LAN peer: {labels:?}"
+        );
+        assert!(
+            !labels.iter().any(|l| l == "Relay Only"),
+            "round {round}: signed-out Switch computer must hide relay-only peer: {labels:?}"
+        );
+        assert!(
+            clients.read_with(&visual, |c, _| c
+                .computers
+                .iter()
+                .any(|row| row.id == relay_only_peer.id)),
+            "round {round}: ClientState::computers must retain saved relay-only peer for Settings"
+        );
+    }
+
+    // 2. Selecting the cold paired LAN peer (online=false) dials it via choose_computer.
+    visual.update(|_, cx| {
+        palette.update(cx, |palette, cx| {
+            palette.active_index = palette
+                .visible_palette(cx)
+                .position(|item| item.label == "LAN Studio")
+                .unwrap();
+            cx.notify();
+        });
+    });
+    visual.run_until_parked();
+    visual.simulate_keystrokes("enter");
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("COMPUTER_PAIR_DIALOG").is_none(),
+        "cold paired LAN peer must dial instead of opening the offline pairing dialog"
+    );
+    window
+        .read_with(&visual, |root, _| {
+            assert_eq!(
+                root.remote_client
+                    .workspace()
+                    .map(|ws| ws.computer.id.as_str()),
+                Some(lan_peer.id.as_str())
+            );
+        })
+        .unwrap();
 }
 
 #[test]

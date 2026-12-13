@@ -58,7 +58,7 @@ impl PairWindowRequests {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ClosedReason {
     Expired,
     Paired,
@@ -67,7 +67,7 @@ pub(super) enum ClosedReason {
 
 pub(super) struct PairDeviceDialog {
     pub(super) opened: Option<PairingWindowOpen>,
-    qr: Option<QrMatrix>,
+    pub(super) qr: Option<QrMatrix>,
     pub(super) loading: bool,
     pub(super) copied: bool,
     copy_generation: u64,
@@ -81,6 +81,7 @@ pub(super) struct PairDeviceDialog {
     app_generation: u64,
     cancelled: Arc<AtomicBool>,
     close_on_drop: Arc<AtomicBool>,
+    owns_daemon_window: bool,
 }
 
 impl Drop for PairDeviceDialog {
@@ -109,6 +110,72 @@ impl PairDeviceDialog {
             self.closed_reason = Some(reason);
         }
     }
+}
+
+fn sync_opened_link_with_status(
+    opened: &mut PairingWindowOpen,
+    qr: &mut Option<QrMatrix>,
+    copied: &mut bool,
+    status: &runner_core::remote::RemoteStatus,
+    window_routes: &[RouteKind],
+) -> bool {
+    let Ok(mut parsed) = runner_core::remote::PairingLink::parse(&opened.link.0) else {
+        return false;
+    };
+    let expected_lan = if window_routes.contains(&RouteKind::Lan) {
+        match &status.lan {
+            LanListenerStatus::Listening { ipv4, port, .. } => Some((ipv4.clone(), *port)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let relay_ready = account::signed_in(status) && !matches!(status.state, RemoteState::Paused);
+    let expected_relay = if window_routes.contains(&RouteKind::Relay) && relay_ready {
+        status.host_id.clone()
+    } else {
+        None
+    };
+    let mut next_routes = Vec::new();
+    if expected_lan.is_some() {
+        next_routes.push(RouteKind::Lan);
+    }
+    if expected_relay.is_some() {
+        next_routes.push(RouteKind::Relay);
+    }
+    if next_routes.is_empty() {
+        return false;
+    }
+    let next_lan = expected_lan.as_ref().map(|(ip, _)| ip.clone());
+    let next_port = expected_lan
+        .as_ref()
+        .map(|(_, port)| *port)
+        .unwrap_or(runner_core::remote::DEFAULT_DIRECT_PORT);
+    let next_origin = if expected_relay.is_some() && !status.origin.is_empty() {
+        runner_core::remote::canonical_origin(&status.origin)
+            .unwrap_or_else(|_| runner_core::remote::DEFAULT_ORIGIN.to_owned())
+    } else {
+        runner_core::remote::DEFAULT_ORIGIN.to_owned()
+    };
+    if parsed.lan != next_lan
+        || parsed.port != next_port
+        || parsed.relay_host_id != expected_relay
+        || parsed.origin != next_origin
+        || opened.routes != next_routes
+    {
+        parsed.lan = next_lan;
+        parsed.port = next_port;
+        parsed.relay_host_id = expected_relay;
+        parsed.origin = next_origin;
+        let Ok(encoded) = parsed.encode() else {
+            return false;
+        };
+        *qr = qr_matrix(&encoded.0).ok();
+        opened.link = encoded;
+        opened.routes = next_routes;
+        *copied = false;
+    }
+    true
 }
 
 fn format_countdown(remaining_secs: i64) -> String {
@@ -250,6 +317,7 @@ impl NativeRoot {
             app_generation,
             cancelled: cancelled.clone(),
             close_on_drop,
+            owns_daemon_window: true,
         });
 
         let client = self.core(cx).clone();
@@ -269,6 +337,7 @@ impl NativeRoot {
                     let _ = weak.update(cx, |root, cx| {
                         if let Some(dialog) = root.settings_page.remote.pair_device.as_mut() {
                             if dialog.generation == generation {
+                                dialog.owns_daemon_window = false;
                                 dialog.mark_closed(ClosedReason::Closed);
                                 cx.notify();
                             }
@@ -316,10 +385,15 @@ impl NativeRoot {
                             dialog.seen_open_status = already_seen;
                             dialog.copied = false;
                             dialog.copy_focus.focus(window, cx);
+                            if already_seen {
+                                root.sync_pair_device_with_store(cx);
+                            }
                         }
                         Err(error) => {
                             dialog.opened = None;
                             dialog.qr = None;
+                            dialog.owns_daemon_window = false;
+                            dialog.close_on_drop.store(false, Ordering::SeqCst);
                             dialog.error = Some(runner_core::remote::redact(&error.message));
                             dialog.regenerate_focus.focus(window, cx);
                         }
@@ -349,7 +423,8 @@ impl NativeRoot {
         let Some(dialog) = self.settings_page.remote.pair_device.take() else {
             return;
         };
-        let had_active_window = dialog.opened.is_some() || dialog.loading;
+        let had_active_window =
+            dialog.owns_daemon_window || dialog.opened.is_some() || dialog.loading;
         let app_generation = dialog.app_generation;
         dialog.cancelled.store(true, Ordering::SeqCst);
         dialog.close_on_drop.store(false, Ordering::SeqCst);
@@ -370,50 +445,84 @@ impl NativeRoot {
     }
 
     pub(crate) fn sync_pair_device_with_store(&mut self, cx: &mut Context<Self>) {
-        let Some(dialog) = self.settings_page.remote.pair_device.as_mut() else {
-            return;
-        };
-        let store = self.app_store.read(cx);
-        let status = store.remote_status.as_ref();
+        let status = self.app_store.read(cx).remote_status.clone();
+        let mut close_daemon_generation: Option<u64> = None;
 
-        if status.is_some_and(|s| {
-            let lan_ready = matches!(s.lan, LanListenerStatus::Listening { .. });
-            let relay_ready = account::signed_in(s) && !matches!(s.state, RemoteState::Paused);
-            !lan_ready && !relay_ready
-        }) {
-            if dialog.opened.is_some() || dialog.loading {
-                dialog.mark_closed(ClosedReason::Closed);
-            }
-            return;
-        }
-
-        if let Some(opened) = &dialog.opened {
-            if chrono::Utc::now() >= opened.expires_at {
-                dialog.mark_closed(ClosedReason::Expired);
+        {
+            let Some(dialog) = self.settings_page.remote.pair_device.as_mut() else {
                 return;
-            }
-            if let Some(status) = status {
-                match &status.pairing_window {
-                    PairingWindowStatus::Open { expires_at, .. } => {
-                        if *expires_at == opened.expires_at {
-                            dialog.seen_open_status = true;
-                        } else if dialog.seen_open_status {
-                            dialog.mark_closed(ClosedReason::Closed);
-                        }
+            };
+            let no_route_ready = status.as_ref().is_some_and(|s| {
+                let lan_ready = matches!(s.lan, LanListenerStatus::Listening { .. });
+                let relay_ready = account::signed_in(s) && !matches!(s.state, RemoteState::Paused);
+                !lan_ready && !relay_ready
+            });
+            if no_route_ready {
+                let daemon_closed = status
+                    .as_ref()
+                    .is_some_and(|s| matches!(s.pairing_window, PairingWindowStatus::Closed));
+                if daemon_closed {
+                    dialog.owns_daemon_window = false;
+                }
+                if dialog.opened.is_some() || dialog.loading {
+                    if dialog.owns_daemon_window && (dialog.loading || !daemon_closed) {
+                        dialog.cancelled.store(true, Ordering::SeqCst);
+                        close_daemon_generation = Some(dialog.app_generation);
                     }
-                    PairingWindowStatus::Closed => {
-                        if dialog.seen_open_status {
-                            dialog.mark_closed(ClosedReason::Closed);
+                    dialog.mark_closed(ClosedReason::Closed);
+                }
+            } else if let Some(opened) = dialog.opened.as_mut() {
+                if chrono::Utc::now() >= opened.expires_at {
+                    dialog.owns_daemon_window = false;
+                    dialog.mark_closed(ClosedReason::Expired);
+                } else if let Some(status) = status.as_ref() {
+                    match &status.pairing_window {
+                        PairingWindowStatus::Open { expires_at, routes } => {
+                            if *expires_at == opened.expires_at {
+                                dialog.seen_open_status = true;
+                                if !sync_opened_link_with_status(
+                                    opened,
+                                    &mut dialog.qr,
+                                    &mut dialog.copied,
+                                    status,
+                                    routes,
+                                ) {
+                                    if dialog.owns_daemon_window {
+                                        dialog.cancelled.store(true, Ordering::SeqCst);
+                                        close_daemon_generation = Some(dialog.app_generation);
+                                    }
+                                    dialog.mark_closed(ClosedReason::Closed);
+                                }
+                            } else if dialog.seen_open_status {
+                                dialog.owns_daemon_window = false;
+                                dialog.mark_closed(ClosedReason::Closed);
+                            }
+                        }
+                        PairingWindowStatus::Closed => {
+                            if dialog.seen_open_status {
+                                dialog.owns_daemon_window = false;
+                                dialog.mark_closed(ClosedReason::Closed);
+                            }
                         }
                     }
                 }
             }
+        }
+
+        if let Some(app_generation) = close_daemon_generation {
+            let client = self.core(cx).clone();
+            let requests = self.app_store.read(cx).pair_window_requests.clone();
+            cx.background_spawn(async move {
+                requests.close(app_generation, client).await;
+            })
+            .detach();
         }
     }
 
     pub(crate) fn note_remote_device_paired_for_dialog(&mut self, cx: &mut Context<Self>) {
         if let Some(dialog) = self.settings_page.remote.pair_device.as_mut() {
             if dialog.opened.is_some() {
+                dialog.owns_daemon_window = false;
                 dialog.mark_closed(ClosedReason::Paired);
                 cx.notify();
             }

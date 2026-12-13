@@ -65,7 +65,7 @@ pub(crate) struct Fake {
     status: Mutex<RemoteStatus>,
     directory_calls: AtomicUsize,
     enrolls: AtomicUsize,
-    computers: Mutex<Vec<Computer>>,
+    pub(crate) computers: Mutex<Vec<Computer>>,
     overview: Mutex<Overview>,
     local_usage: Mutex<runner_core::protocol::usage::UsageSnapshot>,
     overview_calls: AtomicUsize,
@@ -430,13 +430,16 @@ impl Transport for Fake {
             }
             Request::remote_forget { computer } => {
                 self.pair_ops.lock().unwrap().push("forget");
-                self.computers
-                    .lock()
-                    .unwrap()
-                    .iter_mut()
+                let mut computers = self.computers.lock().unwrap();
+                let remove_local_only = computers
+                    .iter()
                     .find(|row| row.id == computer)
-                    .unwrap()
-                    .paired = false;
+                    .is_some_and(|row| row.relay_host_id.is_none() && row.lan_endpoint.is_some());
+                if remove_local_only {
+                    computers.retain(|row| row.id != computer);
+                } else if let Some(row) = computers.iter_mut().find(|row| row.id == computer) {
+                    row.paired = false;
+                }
                 Response::remote_forget(Ok(()))
             }
             Request::remote_take_control {
@@ -4178,7 +4181,15 @@ fn account_sign_in_resumes_directory_refresh_and_signed_in_failures_remain_error
         fake.emit("daemon/reconnected", serde_json::json!({}));
         cx.run_until_parked();
         assert!(fake.directory_calls.load(Ordering::SeqCst) > calls);
-        clients.read_with(&cx, |clients, _| assert!(clients.computers.is_empty()));
+        clients.read_with(&cx, |clients, _| {
+            assert_eq!(clients.computers.len(), 1);
+            let saved = &clients.computers[0];
+            assert_eq!(saved.id, "host");
+            assert!(saved.paired);
+            assert!(!saved.online);
+            assert!(saved.relay_host_id.is_none());
+            assert!(saved.lan_endpoint.is_none() && saved.tailscale_endpoint.is_none());
+        });
 
         let calls_before_sign_in = fake.directory_calls.load(Ordering::SeqCst);
         let status = RemoteStatus {
@@ -18649,4 +18660,277 @@ fn offline_computer_use_pairing_link_opens_targeted_lan_link_entry_with_fingerpr
             assert!(visual.debug_bounds("COMPUTER_PAIR_LINK_INPUT").is_some());
         });
     }
+}
+
+#[test]
+fn forgotten_lan_only_peer_re_pairs_from_remaining_window_and_retry_survives_forgetting_last_row() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    let lan_fp = "630d cd29 66c4 3366 9112".to_owned();
+    let lan_peer = Computer {
+        id: lan_fp.clone(),
+        fingerprint: lan_fp.clone(),
+        name: "LAN Studio".into(),
+        online: true,
+        paired: true,
+        relay_host_id: None,
+        lan_endpoint: Some(runner_core::remote::DirectEndpoint {
+            address: "192.168.1.50".into(),
+            port: 41920,
+        }),
+        available_routes: vec![RouteKind::Lan],
+        ..Default::default()
+    };
+    let self_row = fake.computers.lock().unwrap()[0].clone();
+    *fake.computers.lock().unwrap() = vec![self_row, lan_peer.clone()];
+    clients.update(&mut cx, |clients, cx| clients.refresh(cx));
+    cx.run_until_parked();
+
+    let window = add_window(&mut cx, &store, temp.path(), "forgotten-lan-window");
+    window
+        .update(&mut cx, |root, window, cx| {
+            root.choose_computer(lan_peer.clone(), false, window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // 1. Should-fix 6: Another window forgets the LAN-only peer, removing its only local row.
+    clients.update(&mut cx, |clients, _| {
+        clients.send(Command::Forget(lan_fp.clone()));
+    });
+    cx.run_until_parked();
+    assert!(
+        !fake
+            .computers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.id == lan_fp),
+        "forgetting a LAN-only peer removes its sole local row"
+    );
+    window
+        .update(&mut cx, |root, window, cx| {
+            root.remote_client.open_computer_pair(
+                lan_peer.clone(),
+                pairing::Purpose::Open { new_window: false },
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .read_with(&cx, |root, _| {
+            let dialog = root
+                .remote_client
+                .ui
+                .pair
+                .as_ref()
+                .expect("Pair on forgotten LAN-only peer must open link entry");
+            assert!(!dialog.is_pin());
+            assert_eq!(dialog.state, pairing::PairState::Entry);
+            assert!(dialog.allow_missing_target);
+            assert!(!dialog.target_missing);
+        })
+        .unwrap();
+
+    // Wrong-host fingerprint is still rejected even when the local row is gone.
+    let wrong_link =
+        "runner://pair?v=1&fp=bbbbbbbbbbbbbbbbbbbb&k=secret-canary-0123456789&n=Other&lan=192.168.1.99";
+    window
+        .update(&mut cx, |root, window, cx| {
+            let field = root
+                .remote_client
+                .ui
+                .pair
+                .as_ref()
+                .unwrap()
+                .link_field()
+                .unwrap()
+                .clone();
+            field.update(cx, |f, cx| f.set_text(wrong_link, cx));
+            root.remote_client.submit_computer_link(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .read_with(&cx, |root, _| {
+            assert_eq!(
+                root.remote_client.ui.pair.as_ref().unwrap().state,
+                pairing::PairState::TargetMismatch
+            );
+        })
+        .unwrap();
+    assert_eq!(fake.pairs.load(Ordering::SeqCst), 0);
+
+    // Expired link fails with Expired while keeping the dialog open and bound.
+    let matching_link =
+        "runner://pair?v=1&fp=630dcd2966c433669112&k=secret-canary-0123456789&n=LAN+Studio&lan=192.168.1.50";
+    *fake.refusal.lock().unwrap() = Some("wrongPin".into());
+    window
+        .update(&mut cx, |root, window, cx| {
+            let field = root
+                .remote_client
+                .ui
+                .pair
+                .as_ref()
+                .unwrap()
+                .link_field()
+                .unwrap()
+                .clone();
+            field.update(cx, |f, cx| f.set_text(matching_link, cx));
+            root.remote_client.submit_computer_link(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .read_with(&cx, |root, _| {
+            let dialog = root.remote_client.ui.pair.as_ref().unwrap();
+            assert_eq!(dialog.state, pairing::PairState::Expired);
+            assert!(!dialog.target_missing);
+        })
+        .unwrap();
+
+    // Fresh matching link pairs cleanly.
+    *fake.refusal.lock().unwrap() = None;
+    let fresh_link =
+        "runner://pair?v=1&fp=630dcd2966c433669112&k=secret-canary-9876543210&n=LAN+Studio&lan=192.168.1.50";
+    window
+        .update(&mut cx, |root, window, cx| {
+            let field = root
+                .remote_client
+                .ui
+                .pair
+                .as_ref()
+                .unwrap()
+                .link_field()
+                .unwrap()
+                .clone();
+            field.update(cx, |f, cx| f.set_text(fresh_link, cx));
+            root.remote_client.submit_computer_link(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .read_with(&cx, |root, _| {
+            assert!(root.remote_client.ui.pair.is_none());
+        })
+        .unwrap();
+
+    // 2. Plausible 6b: Targeted `again=true` submission forgets the peer's last local row and
+    //    fails on the first link; retrying with a fresh link must succeed without re-forgetting
+    //    or failing on the missing local row.
+    fake.pair_ops.lock().unwrap().clear();
+    {
+        let mut rows = fake.computers.lock().unwrap();
+        let row = rows.iter_mut().find(|r| r.id == lan_fp).unwrap();
+        row.relay_host_id = None;
+        row.lan_endpoint = Some(runner_core::remote::DirectEndpoint {
+            address: "192.168.1.50".into(),
+            port: 41920,
+        });
+        row.paired = true;
+        row.online = true;
+    }
+    clients.update(&mut cx, |clients, cx| {
+        clients
+            .connections
+            .insert(lan_fp.clone(), Connection::Revoked);
+        clients.refresh(cx);
+    });
+    cx.run_until_parked();
+    window
+        .update(&mut cx, |root, window, cx| {
+            root.remote_client.open_computer_link_pair(
+                lan_peer.clone(),
+                pairing::Purpose::PairOnly,
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .read_with(&cx, |root, _| {
+            let dialog = root.remote_client.ui.pair.as_ref().unwrap();
+            assert!(dialog.again);
+            assert!(!dialog.allow_missing_target);
+        })
+        .unwrap();
+
+    *fake.refusal.lock().unwrap() = Some("wrongPin".into());
+    window
+        .update(&mut cx, |root, window, cx| {
+            let field = root
+                .remote_client
+                .ui
+                .pair
+                .as_ref()
+                .unwrap()
+                .link_field()
+                .unwrap()
+                .clone();
+            field.update(cx, |f, cx| f.set_text(matching_link, cx));
+            root.remote_client.submit_computer_link(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(*fake.pair_ops.lock().unwrap(), ["forget", "pair"]);
+    assert!(
+        !fake
+            .computers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.id == lan_fp),
+        "first targeted submit forgot and removed the last local row"
+    );
+    window
+        .read_with(&cx, |root, _| {
+            let dialog = root.remote_client.ui.pair.as_ref().unwrap();
+            assert_eq!(dialog.state, pairing::PairState::Expired);
+            assert!(
+                !dialog.again,
+                "retry must not re-forget an already-forgotten row"
+            );
+            assert!(
+                dialog.allow_missing_target,
+                "retry must allow the missing local row while keeping fingerprint validation"
+            );
+            assert!(!dialog.target_missing);
+        })
+        .unwrap();
+
+    // Retry with a fresh matching link succeeds without calling forget again.
+    *fake.refusal.lock().unwrap() = None;
+    window
+        .update(&mut cx, |root, window, cx| {
+            let field = root
+                .remote_client
+                .ui
+                .pair
+                .as_ref()
+                .unwrap()
+                .link_field()
+                .unwrap()
+                .clone();
+            field.update(cx, |f, cx| f.set_text(fresh_link, cx));
+            root.remote_client.submit_computer_link(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(*fake.pair_ops.lock().unwrap(), ["forget", "pair", "pair"]);
+    window
+        .read_with(&cx, |root, _| {
+            assert!(root.remote_client.ui.pair.is_none());
+        })
+        .unwrap();
+
+    // 3. Rejected #7 nit: "no reachable route" maps to NoRelayRoute and sets the right validation message.
+    assert_eq!(
+        pairing::PairState::refusal("This pairing link has no reachable route.", false),
+        pairing::PairState::NoRelayRoute
+    );
 }

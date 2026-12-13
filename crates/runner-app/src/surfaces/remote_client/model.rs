@@ -289,6 +289,7 @@ pub(crate) struct ClientState {
     reconcile_generation: u64,
     pub(crate) connections: HashMap<String, Connection>,
     active_routes: HashMap<String, RouteKind>,
+    channel_generations: HashMap<String, u64>,
     latencies: HashMap<String, u64>,
     link_qualities: HashMap<String, LinkQuality>,
     pub(super) usage: HashMap<String, runner_core::companion::Usage>,
@@ -417,6 +418,7 @@ impl ClientState {
             reconcile_generation: 0,
             connections: HashMap::new(),
             active_routes: HashMap::new(),
+            channel_generations: HashMap::new(),
             latencies: HashMap::new(),
             link_qualities: HashMap::new(),
             usage: HashMap::new(),
@@ -554,13 +556,21 @@ impl ClientState {
                 self.directory_error = result.is_err();
                 if let Ok(mut computers) = result {
                     if self.signed_in == Some(false) {
-                        computers.retain(|computer| {
-                            !computer.is_self
-                                && computer.paired
-                                && (computer.lan_endpoint.is_some()
-                                    || computer.tailscale_endpoint.is_some()
-                                    || computer.relay_host_id.is_none())
-                        });
+                        computers.retain(|computer| !computer.is_self && computer.paired);
+                        for computer in &mut computers {
+                            computer.relay_host_id = None;
+                            computer.relay_host_aliases.clear();
+                            computer
+                                .available_routes
+                                .retain(|route| *route != RouteKind::Relay);
+                            if computer.lan_endpoint.is_none()
+                                && computer.tailscale_endpoint.is_none()
+                            {
+                                computer.online = false;
+                                computer.active_route = None;
+                                computer.active_rtt_ms = None;
+                            }
+                        }
                     }
                     for computer in &mut computers {
                         if let Some(route) = computer.active_route {
@@ -639,6 +649,7 @@ impl ClientState {
                 if connection != Connection::Connected {
                     self.invalidate_capabilities(&computer);
                     self.active_routes.remove(&computer);
+                    self.channel_generations.remove(&computer);
                     if let Some(row) = self.computers.iter_mut().find(|row| row.id == computer) {
                         row.active_route = None;
                         row.active_rtt_ms = None;
@@ -668,6 +679,7 @@ impl ClientState {
                     self.usage.remove(&computer);
                     self.loads.remove(&computer);
                     self.active_routes.remove(&computer);
+                    self.channel_generations.remove(&computer);
                     self.invalidate_capabilities(&computer);
                     self.connections
                         .insert(computer.clone(), Connection::Forgotten);
@@ -908,6 +920,7 @@ impl ClientState {
             "daemon/disconnected" | "daemon/reconnected"
         ) {
             self.active_routes.clear();
+            self.channel_generations.clear();
             self.latencies.clear();
             self.link_qualities.clear();
             self.loads.clear();
@@ -937,32 +950,43 @@ impl ClientState {
                     self.send(Command::Refresh);
                 }
                 if !signed_in {
-                    let keep_ids: HashSet<String> = self
+                    let keep_live_ids: HashSet<String> = self
                         .computers
                         .iter()
                         .filter(|c| {
-                            c.paired && (c.lan_endpoint.is_some() || c.tailscale_endpoint.is_some())
+                            !c.is_self
+                                && c.paired
+                                && (c.lan_endpoint.is_some() || c.tailscale_endpoint.is_some())
                         })
                         .map(|c| c.id.clone())
                         .collect();
-                    self.loads.retain(|id, _| keep_ids.contains(id));
+                    self.loads.retain(|id, _| keep_live_ids.contains(id));
                     for (id, access) in &self.capabilities {
-                        if !keep_ids.contains(id) {
+                        if !keep_live_ids.contains(id) {
                             access.invalidate();
                         }
                     }
-                    self.capabilities.retain(|id, _| keep_ids.contains(id));
-                    self.computers.retain(|c| keep_ids.contains(&c.id));
+                    self.capabilities.retain(|id, _| keep_live_ids.contains(id));
+                    self.channel_generations
+                        .retain(|id, _| keep_live_ids.contains(id));
+                    self.computers.retain(|c| !c.is_self && c.paired);
                     for computer in &mut self.computers {
                         computer.relay_host_id = None;
+                        computer.relay_host_aliases.clear();
                         computer
                             .available_routes
                             .retain(|route| *route != RouteKind::Relay);
+                        if !keep_live_ids.contains(&computer.id) {
+                            computer.online = false;
+                            computer.active_route = None;
+                            computer.active_rtt_ms = None;
+                        }
                     }
-                    self.overviews.retain(|id, _| keep_ids.contains(id));
-                    self.active_routes.retain(|id, _| keep_ids.contains(id));
+                    self.overviews.retain(|id, _| keep_live_ids.contains(id));
+                    self.active_routes
+                        .retain(|id, _| keep_live_ids.contains(id));
                     for (id, connection) in &mut self.connections {
-                        if *connection != Connection::Forgotten && !keep_ids.contains(id) {
+                        if *connection != Connection::Forgotten && !keep_live_ids.contains(id) {
                             *connection = Connection::Unreachable;
                         }
                     }
@@ -1052,6 +1076,7 @@ impl ClientState {
                 if state != Connection::Connected {
                     self.invalidate_capabilities(&computer);
                     self.active_routes.remove(&computer);
+                    self.channel_generations.remove(&computer);
                     self.latencies.remove(&computer);
                     self.link_qualities.remove(&computer);
                     if let Some(row) = self.computers.iter_mut().find(|row| row.id == computer) {
@@ -1062,7 +1087,30 @@ impl ClientState {
                     let next_route =
                         parse_route(event.payload.get("route").and_then(|v| v.as_str()));
                     let previous_route = self.active_routes.get(&computer).copied();
-                    let switched = previous_route != next_route || current != Connection::Connected;
+                    let next_generation = event.payload.get("generation").and_then(|v| v.as_u64());
+                    let previous_generation = self.channel_generations.get(&computer).copied();
+                    let explicit_replaced = event
+                        .payload
+                        .get("replaced")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let generation_changed = next_generation.is_some_and(|next_gen| {
+                        previous_generation.is_some_and(|prev| prev != next_gen)
+                    });
+                    let route_changed = previous_route.is_some()
+                        && next_route.is_some()
+                        && previous_route != next_route;
+                    let replaced_channel = current == Connection::Connected
+                        && (explicit_replaced || generation_changed || route_changed);
+                    if let Some(next_gen) = next_generation {
+                        self.channel_generations.insert(computer.clone(), next_gen);
+                    }
+                    let switched = previous_route != next_route
+                        || current != Connection::Connected
+                        || replaced_channel;
+                    if replaced_channel {
+                        self.invalidate_capabilities(&computer);
+                    }
                     if switched {
                         self.latencies.remove(&computer);
                         self.link_qualities.remove(&computer);
@@ -1082,7 +1130,7 @@ impl ClientState {
                             row.active_rtt_ms = None;
                         }
                     }
-                    if current != Connection::Connected {
+                    if current != Connection::Connected || replaced_channel {
                         if let Some(polling) = self.usage_polling.get_mut(&computer) {
                             polling.reconnected();
                         }

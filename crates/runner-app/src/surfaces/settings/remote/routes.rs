@@ -1217,7 +1217,7 @@ impl NativeRoot {
                 match result {
                     Ok(status) => {
                         root.app_store.update(cx, |store, cx| {
-                            store.remote_status = Some(status);
+                            store.apply_remote_status(status, false);
                             cx.notify();
                         });
                         root.close_direct_port_dialog(Some(window), cx);

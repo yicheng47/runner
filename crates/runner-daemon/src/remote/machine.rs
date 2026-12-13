@@ -229,6 +229,10 @@ impl Machine {
         }
         (m, effects)
     }
+    pub(super) fn invalidate_link_pairing(&mut self) {
+        self.link_generation = next_pairing_generation();
+    }
+
     pub fn step(
         &mut self,
         input: Input,
@@ -516,7 +520,7 @@ impl Machine {
                     self.link_generation = next_pairing_generation();
                 }
                 Command::ClosePairingWindow => {
-                    self.link_generation = next_pairing_generation();
+                    self.invalidate_link_pairing();
                 }
                 Command::RevokeDevice(fingerprint) => {
                     if !self.trust.revoke(&fingerprint) {

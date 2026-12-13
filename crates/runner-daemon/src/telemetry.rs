@@ -33,6 +33,46 @@ const DISCOVERY_WAIT_LIMIT: Duration = Duration::from_secs(5);
 const ALLOWED_REMOTE_ROUTES: &[&str] = &["lan", "relay", "tailscale"];
 const REMOTE_ROUTE_LAST_USED_PREFIX: &str = "remote_route_last_used_";
 
+pub fn route_usage_recorder(db: Arc<DbPool>) -> Arc<dyn Fn(RouteKind) + Send + Sync> {
+    route_usage_recorder_inner(db, None)
+}
+
+#[cfg(test)]
+pub(crate) fn route_usage_recorder_with_notify(
+    db: Arc<DbPool>,
+    done: Arc<tokio::sync::Notify>,
+) -> Arc<dyn Fn(RouteKind) + Send + Sync> {
+    route_usage_recorder_inner(db, Some(done))
+}
+
+fn route_usage_recorder_inner(
+    db: Arc<DbPool>,
+    done: Option<Arc<tokio::sync::Notify>>,
+) -> Arc<dyn Fn(RouteKind) + Send + Sync> {
+    let slots = Arc::new(tokio::sync::Semaphore::new(4));
+    Arc::new(move |route| {
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            return;
+        };
+        let db = db.clone();
+        let done = done.clone();
+        let run = move || {
+            let _permit = permit;
+            record_remote_route_used(&db, route);
+            if let Some(notify) = done {
+                notify.notify_waiters();
+            }
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(run);
+        } else {
+            let _ = thread::Builder::new()
+                .name("telemetry-route-usage".into())
+                .spawn(run);
+        }
+    })
+}
+
 pub fn record_remote_route_used(db: &DbPool, route: RouteKind) {
     let Ok(conn) = db.get() else {
         return;

@@ -105,7 +105,7 @@ fn parse_direct_port(raw: &str) -> Option<u16> {
         return Some(DEFAULT_DIRECT_PORT);
     }
     let port = trimmed.parse::<u16>().ok()?;
-    (port >= 1024).then_some(port)
+    (port >= 1).then_some(port)
 }
 
 fn parse_ipv4_or_empty(raw: &str) -> Result<Option<String>, ()> {
@@ -853,7 +853,7 @@ impl RemoteClient {
             let validation = if parse_direct_port(&text).is_some() {
                 FieldValidation::Valid
             } else {
-                FieldValidation::error(crate::i18n::message("remote.port_invalid"))
+                FieldValidation::error(crate::i18n::message("remote.endpoint_port_invalid"))
             };
             if field.read(cx).validation() != &validation {
                 field.update(cx, |field, field_cx| {
@@ -923,7 +923,9 @@ impl RemoteClient {
             let Some(port) = parse_direct_port(&raw_port) else {
                 dialog.port_field.update(cx, |field, field_cx| {
                     field.set_validation(
-                        FieldValidation::error(crate::i18n::message("remote.port_invalid")),
+                        FieldValidation::error(crate::i18n::message(
+                            "remote.endpoint_port_invalid",
+                        )),
                         field_cx,
                     )
                 });

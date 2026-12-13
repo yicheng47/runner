@@ -594,6 +594,7 @@ impl Channels {
             stream,
             route,
             deadline,
+            binding_cancel: _,
             open_guard,
             handshake_guard,
         } = accepted;

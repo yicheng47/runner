@@ -28,6 +28,8 @@ use tokio_util::sync::CancellationToken;
 
 pub(super) const CHANNEL_PATH: &str = "/runner/v1/channel";
 pub(super) const DIRECT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const DIRECT_IDLE_PING: Duration = Duration::from_secs(10);
+pub(super) const DIRECT_PONG_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const DIRECT_REBIND_DEBOUNCE: Duration = Duration::from_millis(500);
 pub(super) const MAX_OPEN_PER_IP: usize = 8;
 pub(super) const MAX_HANDSHAKING_PER_IP: usize = 2;
@@ -80,13 +82,20 @@ pub(super) fn is_private_lan_ipv4(ip: Ipv4Addr) -> bool {
     matches!(octets, [10, ..] | [172, 16..=31, ..] | [192, 168, ..])
 }
 
+fn is_docker_bridge_interface(name: &str) -> bool {
+    starts_with_ascii_case(name, "br-")
+        && name.len() > 3
+        && name[3..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub(super) fn is_excluded_lan_interface(name: &str) -> bool {
     if name.trim().is_empty() {
         return true;
     }
-    EXCLUDED_INTERFACE_PREFIXES
-        .iter()
-        .any(|prefix| starts_with_ascii_case(name, prefix))
+    is_docker_bridge_interface(name)
+        || EXCLUDED_INTERFACE_PREFIXES
+            .iter()
+            .any(|prefix| starts_with_ascii_case(name, prefix))
 }
 
 fn interface_rank(name: &str) -> u8 {
@@ -167,6 +176,8 @@ struct IpCounts {
 #[derive(Default)]
 pub(super) struct IpLimiter {
     counts: Mutex<HashMap<IpAddr, IpCounts>>,
+    #[cfg(test)]
+    pub(super) released: tokio::sync::Notify,
 }
 
 pub(super) struct OpenGuard {
@@ -187,6 +198,9 @@ impl Drop for OpenGuard {
                 counts.remove(&self.ip);
             }
         }
+        drop(counts);
+        #[cfg(test)]
+        self.limiter.released.notify_waiters();
     }
 }
 
@@ -289,6 +303,7 @@ pub(super) struct AcceptedDirect {
     pub stream: DirectWebSocket,
     pub route: RouteKind,
     pub deadline: Instant,
+    pub binding_cancel: CancellationToken,
     pub open_guard: OpenGuard,
     pub handshake_guard: HandshakeGuard,
 }
@@ -445,11 +460,13 @@ type InterfaceProvider = Arc<dyn Fn() -> Result<Vec<InterfaceCandidate>, String>
 struct BoundSocket {
     interface: String,
     port: u16,
+    cancel: CancellationToken,
     task: JoinHandle<()>,
 }
 
 impl BoundSocket {
     async fn stop(self) {
+        self.cancel.cancel();
         self.task.abort();
         let _ = self.task.await;
     }
@@ -553,17 +570,20 @@ pub(super) fn spawn_with_provider(
                 let addr = SocketAddr::V4(SocketAddrV4::new(candidate.ipv4, target.port));
                 match bind_tcp_listener(addr) {
                     Ok(listener) => {
+                        let binding_cancel = CancellationToken::new();
                         let task = spawn_accept_loop(
                             listener,
                             RouteKind::Lan,
                             limiter.clone(),
                             accepted_tx.clone(),
+                            binding_cancel.clone(),
                         );
                         bound.insert(
                             candidate.ipv4,
                             BoundSocket {
                                 interface: candidate.interface.clone(),
                                 port: target.port,
+                                cancel: binding_cancel,
                                 task,
                             },
                         );
@@ -792,6 +812,7 @@ fn spawn_accept_loop(
     route: RouteKind,
     limiter: Arc<IpLimiter>,
     accepted_tx: mpsc::Sender<AcceptedDirect>,
+    binding_cancel: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -810,19 +831,35 @@ fn spawn_accept_loop(
             };
             let deadline = Instant::now() + DIRECT_HANDSHAKE_TIMEOUT;
             let accepted_tx = accepted_tx.clone();
+            let binding_cancel = binding_cancel.clone();
             tokio::spawn(async move {
-                let Some(stream) = accept_direct_websocket(tcp, deadline).await else {
-                    return;
+                let stream = tokio::select! {
+                    biased;
+                    _ = binding_cancel.cancelled() => return,
+                    stream = accept_direct_websocket(tcp, deadline) => match stream {
+                        Some(stream) => stream,
+                        None => return,
+                    },
                 };
-                let _ = accepted_tx
-                    .send(AcceptedDirect {
-                        stream,
-                        route,
-                        deadline,
-                        open_guard,
-                        handshake_guard,
-                    })
-                    .await;
+                if binding_cancel.is_cancelled() || Instant::now() >= deadline {
+                    return;
+                }
+                let accepted = AcceptedDirect {
+                    stream,
+                    route,
+                    deadline,
+                    binding_cancel: binding_cancel.clone(),
+                    open_guard,
+                    handshake_guard,
+                };
+                tokio::select! {
+                    biased;
+                    _ = binding_cancel.cancelled() => {}
+                    _ = tokio::time::sleep_until(deadline) => {}
+                    res = accepted_tx.send(accepted) => {
+                        let _ = res;
+                    }
+                }
             });
         }
     })
@@ -845,27 +882,37 @@ pub(super) async fn pump_direct_ws(
     on_binary: impl FnMut(Vec<u8>) -> bool + Send + 'static,
 ) -> (JoinHandle<()>, JoinHandle<()>) {
     let (mut ws_sink, mut ws_stream) = stream.split();
-    let (pong_tx, mut pong_rx) = mpsc::channel::<Message>(8);
+    let (control_tx, mut control_rx) = mpsc::channel::<Message>(8);
     let writer_dead = CancellationToken::new();
     let writer_dead_rx = writer_dead.clone();
+    let reader_timed_out = CancellationToken::new();
+    let reader_timed_out_rx = reader_timed_out.clone();
 
     let writer = tokio::spawn(async move {
         loop {
             let msg = tokio::select! {
                 biased;
-                Some(pong) = pong_rx.recv() => pong,
+                _ = reader_timed_out_rx.cancelled() => return,
+                Some(control) = control_rx.recv() => control,
                 item = writer_rx.recv() => match item {
                     Some(msg) => msg,
                     None => break,
                 },
             };
-            if tokio::time::timeout(Duration::from_secs(10), ws_sink.send(msg))
-                .await
-                .map_or(true, |r| r.is_err())
-            {
+            let send_failed = tokio::select! {
+                biased;
+                _ = reader_timed_out_rx.cancelled() => return,
+                res = tokio::time::timeout(Duration::from_secs(10), ws_sink.send(msg)) => {
+                    res.map_or(true, |r| r.is_err())
+                }
+            };
+            if send_failed {
                 writer_dead.cancel();
                 return;
             }
+        }
+        if reader_timed_out_rx.is_cancelled() {
+            return;
         }
         let _ = tokio::time::timeout(
             Duration::from_millis(500),
@@ -877,7 +924,10 @@ pub(super) async fn pump_direct_ws(
 
     let mut on_binary = on_binary;
     let reader = tokio::spawn(async move {
+        let mut last_received = Instant::now();
+        let mut awaiting_pong: Option<Instant> = None;
         loop {
+            let deadline = awaiting_pong.unwrap_or(last_received + DIRECT_IDLE_PING);
             let frame = tokio::select! {
                 biased;
                 _ = writer_dead_rx.cancelled() => break,
@@ -885,17 +935,40 @@ pub(super) async fn pump_direct_ws(
                     Some(frame) => frame,
                     None => break,
                 },
+                _ = tokio::time::sleep_until(deadline) => {
+                    if awaiting_pong.is_some() {
+                        reader_timed_out.cancel();
+                        break;
+                    }
+                    match control_tx.try_send(Message::Ping(Vec::new().into())) {
+                        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {
+                            awaiting_pong = Some(Instant::now() + DIRECT_PONG_TIMEOUT);
+                            continue;
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            reader_timed_out.cancel();
+                            break;
+                        }
+                    }
+                }
             };
             match frame {
                 Ok(Message::Binary(bytes)) => {
+                    last_received = Instant::now();
+                    awaiting_pong = None;
                     if !on_binary(bytes.to_vec()) {
                         break;
                     }
                 }
                 Ok(Message::Ping(payload)) => {
-                    let _ = pong_tx.try_send(Message::Pong(payload));
+                    last_received = Instant::now();
+                    awaiting_pong = None;
+                    let _ = control_tx.try_send(Message::Pong(payload));
                 }
-                Ok(Message::Pong(_)) => {}
+                Ok(Message::Pong(_)) => {
+                    last_received = Instant::now();
+                    awaiting_pong = None;
+                }
                 Ok(Message::Close(_)) | Ok(Message::Text(_)) | Err(_) => break,
                 Ok(_) => {}
             }
@@ -931,6 +1004,9 @@ mod tests {
             ("ap1".into(), "192.168.50.3".parse().unwrap()),
             ("anpi0".into(), "192.168.50.4".parse().unwrap()),
             ("bridge100".into(), "192.168.64.1".parse().unwrap()),
+            ("br-a1b2c3d4e5f6".into(), "172.18.0.1".parse().unwrap()),
+            ("BR-00ffaa".into(), "172.19.0.1".parse().unwrap()),
+            ("br0".into(), "192.168.10.2".parse().unwrap()),
             ("docker0".into(), "172.17.0.1".parse().unwrap()),
             ("veth1234".into(), "172.18.0.2".parse().unwrap()),
             ("virbr0".into(), "192.168.122.1".parse().unwrap()),
@@ -952,6 +1028,7 @@ mod tests {
                 ("en0", "192.168.1.42".to_owned()),
                 ("eth0", "172.16.4.2".to_owned()),
                 ("en1", "10.0.1.9".to_owned()),
+                ("br0", "192.168.10.2".to_owned()),
             ]
         );
     }
@@ -1149,5 +1226,175 @@ mod tests {
         );
 
         cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn detached_upgrade_retires_when_binding_stops_or_rebinds() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let limiter = Arc::new(IpLimiter::default());
+        let (accepted_tx, mut accepted_rx) = mpsc::channel::<AcceptedDirect>(4);
+        let binding_cancel = CancellationToken::new();
+        let accept_task = spawn_accept_loop(
+            listener,
+            RouteKind::Lan,
+            limiter.clone(),
+            accepted_tx,
+            binding_cancel.clone(),
+        );
+
+        // Open a raw TCP socket and hold the HTTP upgrade before sending headers.
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        // Wait until the accept loop has acquired a handshake slot for 127.0.0.1.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let count = limiter
+                    .counts
+                    .lock()
+                    .unwrap()
+                    .get(&IpAddr::V4(Ipv4Addr::LOCALHOST))
+                    .map(|c| c.handshaking)
+                    .unwrap_or(0);
+                if count == 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("accept loop should acquire handshake slot");
+
+        // Stop/retire the binding while the detached upgrade task is in flight.
+        let bound = BoundSocket {
+            interface: "en0".into(),
+            port: addr.port(),
+            cancel: binding_cancel,
+            task: accept_task,
+        };
+        bound.stop().await;
+
+        // Now send a valid WebSocket upgrade on the old socket; it must be retired and never admitted.
+        let req = format!(
+            "GET {CHANNEL_PATH} HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {}\r\n\r\n",
+            tokio_tungstenite::tungstenite::handshake::client::generate_key()
+        );
+        let _ = client.write_all(req.as_bytes()).await;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let count = limiter
+                    .counts
+                    .lock()
+                    .unwrap()
+                    .get(&IpAddr::V4(Ipv4Addr::LOCALHOST))
+                    .map(|c| c.open + c.handshaking)
+                    .unwrap_or(0);
+                if count == 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("retired upgrade must release per-IP guards");
+        assert!(
+            accepted_rx.try_recv().is_err(),
+            "retired binding must never deliver an upgraded socket"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_handoff_queue_bounds_queued_time_by_handshake_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let limiter = Arc::new(IpLimiter::default());
+        let (accepted_tx, mut accepted_rx) = mpsc::channel::<AcceptedDirect>(1);
+        let binding_cancel = CancellationToken::new();
+        let accept_task = spawn_accept_loop(
+            listener,
+            RouteKind::Lan,
+            limiter.clone(),
+            accepted_tx,
+            binding_cancel.clone(),
+        );
+
+        let connect_ws = || async move {
+            let req = tokio_tungstenite::tungstenite::http::Request::builder()
+                .uri(format!("ws://{addr}{CHANNEL_PATH}"))
+                .header("Host", addr.to_string())
+                .header("Connection", "Upgrade")
+                .header("Upgrade", "websocket")
+                .header("Sec-WebSocket-Version", "13")
+                .header(
+                    "Sec-WebSocket-Key",
+                    tokio_tungstenite::tungstenite::handshake::client::generate_key(),
+                )
+                .body(())
+                .unwrap();
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            tokio_tungstenite::client_async(req, tcp).await.unwrap().0
+        };
+
+        // Fill the single queue slot and leave it undrained.
+        let _c1 = connect_ws().await;
+        // Connect a second peer that completes WS upgrade and blocks on full `accepted_tx`.
+        let _c2 = connect_ws().await;
+        for _ in 0..50 {
+            let open = limiter
+                .counts
+                .lock()
+                .unwrap()
+                .get(&IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .map(|c| c.open)
+                .unwrap_or(0);
+            if open == 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            limiter
+                .counts
+                .lock()
+                .unwrap()
+                .get(&IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .map(|c| c.open),
+            Some(2)
+        );
+
+        // Advance past DIRECT_HANDSHAKE_TIMEOUT: the blocked 2nd handoff must time out and release its slot.
+        tokio::time::advance(DIRECT_HANDSHAKE_TIMEOUT + Duration::from_millis(10)).await;
+        for _ in 0..50 {
+            let open = limiter
+                .counts
+                .lock()
+                .unwrap()
+                .get(&IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .map(|c| c.open)
+                .unwrap_or(0);
+            if open == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            limiter
+                .counts
+                .lock()
+                .unwrap()
+                .get(&IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .map(|c| c.open),
+            Some(1),
+            "blocked handoff past handshake deadline must drop and release its per-IP permit"
+        );
+
+        // First queued item is now also past its deadline; draining it leaves the queue empty.
+        let first = accepted_rx.try_recv().unwrap();
+        assert!(Instant::now() >= first.deadline);
+        drop(first);
+        assert!(accepted_rx.try_recv().is_err());
+
+        binding_cancel.cancel();
+        accept_task.abort();
     }
 }

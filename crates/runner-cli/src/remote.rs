@@ -487,18 +487,20 @@ async fn run_pair(
         }
         Some(raw) => {
             let trimmed = raw.trim();
-            if !trimmed.starts_with("runner://pair") {
-                return Err(ClientError::Refused(
-                    "Pairing now uses a one-time runner://pair link. Run `runner remote pair` on the host computer, then run `runner remote pair <link>` here."
-                        .into(),
-                ));
+            if let Err(error) = PairingLink::parse(trimmed) {
+                if error == runner_core::remote::PairingUriError::InvalidFormat
+                    && !trimmed.to_ascii_lowercase().starts_with("runner://pair")
+                {
+                    return Err(ClientError::Refused(
+                        "Pairing now uses a one-time runner://pair link. Run `runner remote pair` on the host computer, then run `runner remote pair <link>` here."
+                            .into(),
+                    ));
+                }
+                return Err(ClientError::Refused(error.message().into()));
             }
-            let parsed = PairingLink::parse(trimmed)
-                .map_err(|error| ClientError::Refused(error.message().into()))?;
-            let routes = parsed.routes();
             let owned = trimmed.to_owned();
             let computer = typed(client, move |c| c.remote_pair_link(Secret(owned))).await?;
-            write_pair_result(&computer, &routes, json, output)
+            write_pair_result(&computer, json, output)
         }
     }
 }
@@ -531,7 +533,6 @@ fn write_pair_open(
 
 fn write_pair_result(
     computer: &Computer,
-    routes: &[RouteKind],
     json: bool,
     output: &mut impl Write,
 ) -> Result<(), ClientError> {
@@ -547,7 +548,7 @@ fn write_pair_result(
         "Paired with {}.\n  Fingerprint  {}\n  Routes       {}",
         computer.name,
         computer.fingerprint,
-        format_routes(routes),
+        format_routes(&computer.available_routes),
     )
     .map_err(|_| ClientError::Protocol("Could not write pairing result".into()))
 }
@@ -930,6 +931,7 @@ mod computer_tests {
                         name: "Studio".into(),
                         online: true,
                         paired: true,
+                        available_routes: vec![RouteKind::Relay],
                         ..Default::default()
                     }))
                 }
@@ -1084,6 +1086,58 @@ mod computer_tests {
             ..Default::default()
         };
         assert_eq!(format_computer_route(&idle).as_deref(), Some("LAN / Relay"));
+    }
+
+    #[tokio::test]
+    async fn pair_link_uses_shared_parser_and_prints_computer_available_routes() {
+        struct PairSource(Vec<RouteKind>);
+        impl Transport for PairSource {
+            fn call(&self, request: Request) -> runner_core::protocol::ClientResult<Response> {
+                match request {
+                    Request::remote_pair_link { .. } => {
+                        Ok(Response::remote_pair_link(Ok(Computer {
+                            id: SAMPLE_FP.into(),
+                            fingerprint: SAMPLE_FP.into(),
+                            name: "Studio".into(),
+                            online: true,
+                            paired: true,
+                            available_routes: self.0.clone(),
+                            ..Default::default()
+                        })))
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            }
+            fn subscribe(&self) -> Box<dyn EventSubscription> {
+                Box::new(NoEvents)
+            }
+        }
+
+        // Uppercase scheme parses via shared PairingLink::parse (no case-sensitive CLI prefix check);
+        // signed-out LAN+relay link prints only the daemon's live available_routes ([Lan]), agreeing with JSON.
+        let uppercase_lan_relay =
+            "RUNNER://pair?v=1&fp=300c9c9603b92a4b39ed&k=secret-canary-0123456789&lan=192.168.1.42&r=42";
+        let client = DaemonClient::new(Arc::new(PairSource(vec![RouteKind::Lan])));
+        let mut out = Vec::new();
+        run_pair(Some(uppercase_lan_relay), false, client, &mut out)
+            .await
+            .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Local network"), "{text}");
+        assert!(
+            !text.contains("Runner relay"),
+            "signed-out text output must not advertise Relay from the URI: {text}"
+        );
+
+        // Relay-only URI that learned LAN from Welcome prints both routes from available_routes.
+        let client =
+            DaemonClient::new(Arc::new(PairSource(vec![RouteKind::Lan, RouteKind::Relay])));
+        let mut out = Vec::new();
+        run_pair(Some(SAMPLE_LINK), false, client, &mut out)
+            .await
+            .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Local network, Runner relay"), "{text}");
     }
 
     #[test]

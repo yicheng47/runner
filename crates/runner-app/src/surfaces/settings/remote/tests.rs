@@ -302,19 +302,34 @@ impl runner_core::protocol::Transport for RemoteRequests {
                     .clone()
                     .unwrap_or_else(|| "630d cd29 66c4 3366 9112".into());
                 let secret = format!("pair-secret-token-{n:06}");
+                let (lan, port) = match &status.lan {
+                    LanListenerStatus::Listening { ipv4, port, .. } => (Some(ipv4.clone()), *port),
+                    _ => (None, runner_core::remote::DEFAULT_DIRECT_PORT),
+                };
+                let relay_host_id = if matches!(status.state, RemoteState::Connected { .. }) {
+                    Some(status.host_id.clone().unwrap_or_else(|| "42".into()))
+                } else {
+                    None
+                };
+                let mut routes = Vec::new();
+                if lan.is_some() {
+                    routes.push(runner_core::remote::RouteKind::Lan);
+                }
+                if relay_host_id.is_some() {
+                    routes.push(runner_core::remote::RouteKind::Relay);
+                }
                 let link = runner_core::remote::PairingLink {
                     fingerprint: fingerprint.clone(),
                     secret: runner_core::remote::Secret(secret),
                     name: status.host_name.clone(),
-                    lan: None,
+                    lan,
                     tailscale: None,
-                    port: runner_core::remote::DEFAULT_DIRECT_PORT,
-                    relay_host_id: Some("42".into()),
+                    port,
+                    relay_host_id,
                     origin: runner_core::remote::DEFAULT_ORIGIN.into(),
                 }
                 .encode()
                 .unwrap();
-                let routes = vec![runner_core::remote::RouteKind::Relay];
                 status.pairing_window = runner_core::remote::PairingWindowStatus::Open {
                     expires_at,
                     routes: routes.clone(),
@@ -2234,6 +2249,61 @@ fn computers_table_route_column_routes_popover_and_edit_direct_address() {
             .unwrap();
         cx.run_until_parked();
         assert!(visual.debug_bounds("REMOTE_EDIT_ADDRESS_DIALOG").is_some());
+        // Verify port boundaries 1..=65535 on both live editing and submission (0 and 65536
+        // report `remote.endpoint_port_invalid`, while 1, 1023, and 65535 are accepted).
+        let expected_port_err = crate::ui::field::FieldValidation::error(crate::i18n::message(
+            "remote.endpoint_port_invalid",
+        ));
+        window
+            .update(&mut cx, |root, _, cx| {
+                let dialog = root.remote_client.ui.edit_address.as_ref().unwrap();
+                dialog
+                    .address_field
+                    .update(cx, |f, cx| f.set_text("192.168.1.99", cx));
+            })
+            .unwrap();
+        for (port_text, valid) in [
+            ("0", false),
+            ("1", true),
+            ("1023", true),
+            ("65535", true),
+            ("65536", false),
+        ] {
+            window
+                .update(&mut cx, |root, _, cx| {
+                    let dialog = root.remote_client.ui.edit_address.as_ref().unwrap();
+                    dialog
+                        .port_field
+                        .update(cx, |f, cx| f.set_text(port_text, cx));
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .update(&mut cx, |root, window, cx| {
+                    let dialog = root.remote_client.ui.edit_address.as_ref().unwrap();
+                    if !valid {
+                        assert_eq!(
+                            dialog.port_field.read(cx).validation(),
+                            &expected_port_err,
+                            "live edit must reject port {port_text} with remote.endpoint_port_invalid"
+                        );
+                        root.remote_client.submit_edit_direct_address(window, cx);
+                        let dialog = root.remote_client.ui.edit_address.as_ref().unwrap();
+                        assert_eq!(
+                            dialog.port_field.read(cx).validation(),
+                            &expected_port_err,
+                            "submit must reject port {port_text} with remote.endpoint_port_invalid"
+                        );
+                    } else {
+                        assert_eq!(
+                            dialog.port_field.read(cx).validation(),
+                            &crate::ui::field::FieldValidation::Valid,
+                            "port {port_text} must be accepted for direct endpoints"
+                        );
+                    }
+                })
+                .unwrap();
+        }
         window
             .update(&mut cx, |root, _, cx| {
                 let dialog = root.remote_client.ui.edit_address.as_ref().unwrap();
@@ -2418,5 +2488,644 @@ fn relay_pin_states_setup_weak_warning_unlock_and_sign_in_prompt_work() {
         cx.run_until_parked();
         assert!(visual.debug_bounds("REMOTE_PIN_DIALOG").is_none());
         assert!(visual.debug_bounds("REMOTE_PIN_SETUP_ROW").is_some());
+    }
+}
+
+#[test]
+fn pin_prompt_requires_this_windows_live_sign_in_and_fresh_trust() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    for case in [
+        "new",
+        "confirming",
+        "connecting",
+        "existing",
+        "other-window",
+        "left-settings",
+        "left-during-trust",
+        "startup",
+        "paused",
+        "reconnecting",
+        "daemon-reconnect",
+        "cancelled",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+        let requests = std::sync::Arc::new(RemoteRequests::default());
+        requests.trust.lock().unwrap().pin_set = case == "existing";
+        cx.run_until_parked();
+        store.update(&mut cx, |store, _| {
+            store.remote_trust = Some(RemoteTrust::default());
+        });
+        let window = switch_window(&mut cx, &store, temp.path(), "sign-in-pin");
+        let peer = switch_window(&mut cx, &store, temp.path(), "peer-pin");
+        store.update(&mut cx, |store, _| {
+            store.client = DaemonClient::new(requests.clone())
+        });
+        window
+            .update(&mut cx, |root, _, cx| {
+                root.route = crate::AppRoute::Settings;
+                root.settings_page.pane = SettingsPane::Account;
+                if case != "startup" && case != "other-window" {
+                    root.remote_connect(cx);
+                }
+            })
+            .unwrap();
+        cx.run_until_parked();
+        peer.update(&mut cx, |root, _, _| root.route = crate::AppRoute::Settings)
+            .unwrap();
+        let previous = match case {
+            "confirming" | "other-window" => RemoteState::Confirming {
+                account: Default::default(),
+                expires_at: chrono::Utc::now(),
+            },
+            "paused" => RemoteState::Paused,
+            "reconnecting" => RemoteState::Reconnecting {
+                attempt: 1,
+                next_retry_at: chrono::Utc::now(),
+            },
+            _ => requests.status.lock().unwrap().state.clone(),
+        };
+        store.update(&mut cx, |store, _| {
+            store.remote_status = (case != "startup").then_some(RemoteStatus {
+                state: previous,
+                ..Default::default()
+            });
+        });
+        if case == "left-settings" || case == "cancelled" {
+            window
+                .update(&mut cx, |root, _, cx| {
+                    if case == "cancelled" {
+                        root.remote_cancel_start(cx);
+                    } else {
+                        root.route = crate::AppRoute::Chat;
+                    }
+                })
+                .unwrap();
+        }
+        let events = store.read_with(&cx, |store, _| store.test_core.events.clone());
+        if case == "daemon-reconnect" {
+            events.emit("daemon/reconnected", &serde_json::Value::Null);
+            cx.run_until_parked();
+        }
+        events.emit(
+            "remote/status",
+            &RemoteStatus {
+                state: if case == "connecting" {
+                    RemoteState::Connecting { attempt: 0 }
+                } else {
+                    RemoteState::Connected {
+                        since: chrono::Utc::now(),
+                    }
+                },
+                ..Default::default()
+            },
+        );
+        if case == "left-during-trust" {
+            window
+                .update(&mut cx, |root, _, _| root.route = crate::AppRoute::Chat)
+                .unwrap();
+        }
+        cx.run_until_parked();
+        window
+            .read_with(&cx, |root, _| {
+                assert_eq!(
+                    root.settings_page.remote.pin.is_some(),
+                    matches!(case, "new" | "confirming" | "connecting"),
+                    "{case}"
+                );
+            })
+            .unwrap();
+        peer.read_with(&cx, |root, _| {
+            assert!(root.settings_page.remote.pin.is_none())
+        })
+        .unwrap();
+        if case == "new" {
+            window
+                .update(&mut cx, |root, _, cx| root.dismiss_remote_dialog(cx))
+                .unwrap();
+            events.emit(
+                "remote/status",
+                &RemoteStatus {
+                    state: RemoteState::Connected {
+                        since: chrono::Utc::now(),
+                    },
+                    ..Default::default()
+                },
+            );
+            cx.run_until_parked();
+            window
+                .read_with(&cx, |root, _| {
+                    assert!(root.settings_page.remote.pin.is_none())
+                })
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn replaced_sign_in_prompts_only_the_winning_window() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    cx.run_until_parked();
+    let first = switch_window(&mut cx, &store, temp.path(), "first-sign-in");
+    let second = switch_window(&mut cx, &store, temp.path(), "second-sign-in");
+    let requests = std::sync::Arc::new(RemoteRequests::default());
+    store.update(&mut cx, |store, _| {
+        store.client = DaemonClient::new(requests.clone())
+    });
+    first
+        .update(&mut cx, |root, _, cx| {
+            root.route = crate::AppRoute::Settings;
+            root.remote_connect(cx);
+        })
+        .unwrap();
+    for _ in 0..100 {
+        if !requests.calls.lock().unwrap().is_empty() {
+            break;
+        }
+        assert!(cx.dispatcher.tick(true));
+    }
+    assert_eq!(*requests.calls.lock().unwrap(), ["sign in"]);
+    first
+        .read_with(&cx, |root, _| assert!(root.settings_page.remote.busy))
+        .unwrap();
+    second
+        .update(&mut cx, |root, _, cx| {
+            root.route = crate::AppRoute::Settings;
+            root.remote_connect(cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(*requests.calls.lock().unwrap(), ["sign in", "sign in"]);
+    store.update(&mut cx, |store, _| {
+        store.remote_status = Some(requests.status.lock().unwrap().clone())
+    });
+    store
+        .read_with(&cx, |store, _| store.test_core.events.clone())
+        .emit(
+            "remote/status",
+            &RemoteStatus {
+                state: RemoteState::Connected {
+                    since: chrono::Utc::now(),
+                },
+                ..Default::default()
+            },
+        );
+    cx.run_until_parked();
+    first
+        .read_with(&cx, |root, _| {
+            assert!(root.settings_page.remote.pin.is_none())
+        })
+        .unwrap();
+    second
+        .read_with(&cx, |root, _| {
+            assert!(root.settings_page.remote.pin.is_some())
+        })
+        .unwrap();
+    assert_eq!(
+        *requests.calls.lock().unwrap(),
+        ["sign in", "sign in", "trust"]
+    );
+}
+
+#[test]
+fn pin_confirmation_and_lock_warning_keep_secrets_out_of_errors() {
+    let pin = Secret("001234".into());
+    assert!(confirmed_pin(&pin, &pin).unwrap().0 == pin.0);
+    for weak in ["000000", "123456", "111111", "121212", "654321"] {
+        let weak = Secret(weak.into());
+        assert!(confirmed_pin(&weak, &weak).unwrap().0 == weak.0);
+    }
+    for invalid in [
+        "12345",
+        "1234567",
+        "0123456789",
+        " 123456",
+        "１２３４５６",
+        "12345x",
+    ] {
+        let invalid = Secret(invalid.into());
+        assert_eq!(
+            confirmed_pin(&invalid, &invalid).unwrap_err(),
+            "remote.pin_invalid"
+        );
+    }
+    assert_eq!(
+        confirmed_pin(&pin, &Secret("654321".into())).unwrap_err(),
+        "remote.pin_mismatch"
+    );
+    let unlocked = RemoteTrust {
+        pin_set: true,
+        ..Default::default()
+    };
+    let locked = RemoteTrust {
+        pin_locked: true,
+        ..unlocked.clone()
+    };
+    assert!(!warn_pin_lock(None, &locked));
+    assert!(warn_pin_lock(Some(&unlocked), &locked));
+    assert!(!warn_pin_lock(Some(&locked), &locked));
+    assert!(!warn_pin_lock(Some(&locked), &unlocked));
+}
+
+#[test]
+fn two_step_pin_requires_six_digits_clears_on_back_and_mismatch_and_submits_on_enter() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    with_locale(Locale::English, || {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+        let window = cx.add_window(|window, cx| {
+            let mut root = NativeRoot::new(
+                "pin-steps".into(),
+                temp.path().join("logs"),
+                None,
+                None,
+                store.clone(),
+                window,
+                cx,
+            );
+            root.route = crate::AppRoute::Settings;
+            root.settings_page.pane = SettingsPane::Remote;
+            root.remote_open_pin(cx);
+            root.settings_page.remote.pin.as_ref().unwrap().fields[0]
+                .read(cx)
+                .focus
+                .clone()
+                .focus(window, cx);
+            root
+        });
+        cx.simulate_window_resize(window.into(), size(px(1200.), px(900.)));
+        cx.simulate_keystrokes(window.into(), "tab tab");
+        window
+            .update(&mut cx, |root, window, cx| {
+                assert!(root.settings_page.remote.pin.as_ref().unwrap().fields[0]
+                    .read(cx)
+                    .focus
+                    .is_focused(window));
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "0 0 1 2 3 enter");
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        assert!(visual.debug_bounds("REMOTE_PIN_STEP_0").is_some());
+        let primary = visual.debug_bounds("REMOTE_PIN_PRIMARY").unwrap();
+        visual.simulate_click(primary.center(), Default::default());
+        window
+            .read_with(&cx, |root, cx| {
+                let dialog = root.settings_page.remote.pin.as_ref().unwrap();
+                assert_eq!(dialog.step, 0);
+                assert_eq!(dialog.fields[0].read(cx).value().0.len(), 5);
+            })
+            .unwrap();
+        let input = visual.debug_bounds("REMOTE_PIN_BOX_5").unwrap();
+        visual.simulate_click(input.center(), Default::default());
+        cx.simulate_keystrokes(window.into(), "4");
+        cx.run_until_parked();
+        window
+            .read_with(&cx, |root, cx| {
+                assert_eq!(
+                    root.settings_page.remote.pin.as_ref().unwrap().fields[0]
+                        .read(cx)
+                        .value()
+                        .0
+                        .len(),
+                    6
+                );
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "tab tab");
+        window
+            .update(&mut cx, |root, window, _| {
+                assert!(root
+                    .settings_page
+                    .remote
+                    .pin
+                    .as_ref()
+                    .unwrap()
+                    .primary_focus
+                    .is_focused(window));
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "tab");
+        let primary = visual.debug_bounds("REMOTE_PIN_PRIMARY").unwrap();
+        visual.simulate_click(primary.center(), Default::default());
+        window
+            .update(&mut cx, |root, window, cx| {
+                let dialog = root.settings_page.remote.pin.as_ref().unwrap();
+                assert_eq!(dialog.step, 1);
+                assert!(dialog.fields[1].read(cx).focus.is_focused(window));
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "6 5 4 3 2 enter");
+        window
+            .read_with(&cx, |root, _| {
+                assert_eq!(root.settings_page.remote.pin.as_ref().unwrap().step, 1)
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "1 enter");
+        window
+            .read_with(&cx, |root, cx| {
+                let dialog = root.settings_page.remote.pin.as_ref().unwrap();
+                assert_eq!(dialog.step, 0);
+                assert!(dialog
+                    .fields
+                    .iter()
+                    .all(|field| field.read(cx).value().0.is_empty()));
+                let toast = root.toasts.active().unwrap();
+                assert_eq!(toast.message, crate::i18n::text("remote.pin_mismatch"));
+                assert_eq!(toast.tone, crate::toast::ToastTone::Error);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let close = visual.debug_bounds("GLOBAL_TOAST_CLOSE").unwrap();
+        visual.simulate_click(close.center(), Default::default());
+        window
+            .read_with(&cx, |root, cx| {
+                assert!(root.toasts.active().is_none());
+                let dialog = root.settings_page.remote.pin.as_ref().unwrap();
+                assert_eq!(dialog.step, 0);
+                assert!(dialog
+                    .fields
+                    .iter()
+                    .all(|field| field.read(cx).value().0.is_empty()));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(visual.debug_bounds("GLOBAL_TOAST").is_none());
+        assert!(visual.debug_bounds("REMOTE_PIN_STEP_0").is_some());
+        let input = visual.debug_bounds("REMOTE_PIN_BOX_0").unwrap();
+        visual.simulate_click(input.center(), Default::default());
+        cx.simulate_keystrokes(window.into(), "0 0 1 2 3 4 enter 0 0");
+        cx.run_until_parked();
+        let back = visual.debug_bounds("REMOTE_PIN_SECONDARY").unwrap();
+        visual.simulate_click(back.center(), Default::default());
+        window
+            .read_with(&cx, |root, cx| {
+                let dialog = root.settings_page.remote.pin.as_ref().unwrap();
+                assert_eq!(dialog.step, 0);
+                assert!(dialog
+                    .fields
+                    .iter()
+                    .all(|field| field.read(cx).value().0.is_empty()));
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "0 0 1 2 3 4 enter 0 0 1 2 3 4 enter");
+        window
+            .read_with(&cx, |root, _| {
+                assert!(root.settings_page.remote.pin.is_none());
+                assert!(root.settings_page.remote.request_generation > 0);
+            })
+            .unwrap();
+        window
+            .update(&mut cx, |root, window, cx| {
+                root.remote_open_pin(cx);
+                root.settings_page.remote.pin.as_ref().unwrap().fields[0]
+                    .read(cx)
+                    .focus
+                    .clone()
+                    .focus(window, cx);
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "0 0 escape");
+        window
+            .read_with(&cx, |root, _| {
+                assert!(root.settings_page.remote.pin.is_none())
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn pair_device_dialog_closes_daemon_on_listener_loss_and_refreshes_on_port_or_route_change() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let requests = std::sync::Arc::new(RemoteRequests::default());
+    let lan_only = RemoteStatus {
+        state: RemoteState::Off,
+        lan: LanListenerStatus::Listening {
+            interface: "en0".into(),
+            ipv4: "192.168.1.42".into(),
+            port: 41920,
+        },
+        direct_port: 41920,
+        host_name: Some("Mac Studio".into()),
+        fingerprint: Some("630d cd29 66c4 3366 9112".into()),
+        ..Default::default()
+    };
+    *requests.status.lock().unwrap() = lan_only.clone();
+    let window = switch_window(&mut cx, &store, temp.path(), "pair-device-lifecycle");
+    cx.run_until_parked();
+    store.update(&mut cx, |store, cx| {
+        store.client = DaemonClient::new(requests.clone());
+        store.remote_status = Some(lan_only.clone());
+        cx.notify();
+    });
+
+    // 1. Must-fix 1: LAN-only window loses listener (NoNetwork) while daemon pairing_window is
+    //    still Open -> dialog closes daemon window immediately and Done keeps daemon closed.
+    window
+        .update(&mut cx, |root, window, cx| {
+            root.route = crate::AppRoute::Settings;
+            root.settings_page.pane = SettingsPane::Remote;
+            root.remote_open_pair_device(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let calls_before_loss = requests.calls.lock().unwrap().len();
+    let open_window_status = requests.status.lock().unwrap().pairing_window.clone();
+    store.update(&mut cx, |store, cx| {
+        let mut next = lan_only.clone();
+        next.lan = LanListenerStatus::NoNetwork;
+        next.pairing_window = open_window_status;
+        store.remote_status = Some(next);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    window
+        .read_with(&cx, |root, _| {
+            let dialog = root.settings_page.remote.pair_device.as_ref().unwrap();
+            assert!(dialog.opened.is_none());
+            assert_eq!(
+                dialog.closed_reason,
+                Some(pair_device::ClosedReason::Closed)
+            );
+        })
+        .unwrap();
+    assert!(
+        requests.calls.lock().unwrap()[calls_before_loss..].contains(&"pair close"),
+        "listener loss must dispatch remote_pair_close to kill the daemon pairing window"
+    );
+    window
+        .update(&mut cx, |root, _, cx| root.dismiss_remote_dialog(cx))
+        .unwrap();
+    cx.run_until_parked();
+
+    // 2. Should-fix 14: Port change from a second window refreshes opened link & QR in place;
+    //    disabling LAN while Relay stays connected strips LAN from the link without closing.
+    let lan_and_relay = RemoteStatus {
+        state: RemoteState::Connected {
+            since: chrono::Utc::now(),
+        },
+        account: Some(runner_core::remote::RemoteAccount {
+            username: "jason".into(),
+            display_name: "Jason".into(),
+        }),
+        host_id: Some("42".into()),
+        host_name: Some("Mac Studio".into()),
+        fingerprint: Some("630d cd29 66c4 3366 9112".into()),
+        lan: LanListenerStatus::Listening {
+            interface: "en0".into(),
+            ipv4: "192.168.1.42".into(),
+            port: 41920,
+        },
+        direct_port: 41920,
+        ..Default::default()
+    };
+    *requests.status.lock().unwrap() = lan_and_relay.clone();
+    store.update(&mut cx, |store, cx| {
+        store.remote_status = Some(lan_and_relay.clone());
+        cx.notify();
+    });
+    window
+        .update(&mut cx, |root, window, cx| {
+            root.remote_open_pair_device(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let initial_link = window
+        .read_with(&cx, |root, _| {
+            let opened = root
+                .settings_page
+                .remote
+                .pair_device
+                .as_ref()
+                .unwrap()
+                .opened
+                .as_ref()
+                .unwrap();
+            assert_eq!(opened.routes, vec![RouteKind::Lan, RouteKind::Relay]);
+            opened.link.0.clone()
+        })
+        .unwrap();
+    assert_eq!(
+        runner_core::remote::PairingLink::parse(&initial_link)
+            .unwrap()
+            .port,
+        41920
+    );
+
+    // Port changes to 41925 in another window -> open link refreshes port and keeps window open.
+    let open_pw = requests.status.lock().unwrap().pairing_window.clone();
+    store.update(&mut cx, |store, cx| {
+        let mut next = lan_and_relay.clone();
+        next.lan = LanListenerStatus::Listening {
+            interface: "en0".into(),
+            ipv4: "192.168.1.42".into(),
+            port: 41925,
+        };
+        next.direct_port = 41925;
+        next.pairing_window = open_pw.clone();
+        store.remote_status = Some(next);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    window
+        .read_with(&cx, |root, _| {
+            let dialog = root.settings_page.remote.pair_device.as_ref().unwrap();
+            let opened = dialog
+                .opened
+                .as_ref()
+                .expect("window stays open on port refresh");
+            let parsed = runner_core::remote::PairingLink::parse(&opened.link.0).unwrap();
+            assert_eq!(parsed.port, 41925);
+            assert_eq!(parsed.lan.as_deref(), Some("192.168.1.42"));
+            assert_eq!(parsed.relay_host_id.as_deref(), Some("42"));
+            assert!(dialog.qr.is_some());
+        })
+        .unwrap();
+
+    // Disabling LAN while Relay stays connected strips LAN from the link and preserves Relay.
+    store.update(&mut cx, |store, cx| {
+        let mut next = lan_and_relay.clone();
+        next.lan = LanListenerStatus::Off;
+        next.pairing_window = open_pw;
+        store.remote_status = Some(next);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    window
+        .read_with(&cx, |root, _| {
+            let dialog = root.settings_page.remote.pair_device.as_ref().unwrap();
+            let opened = dialog
+                .opened
+                .as_ref()
+                .expect("relay route survives LAN off");
+            assert_eq!(opened.routes, vec![RouteKind::Relay]);
+            let parsed = runner_core::remote::PairingLink::parse(&opened.link.0).unwrap();
+            assert_eq!(parsed.lan, None);
+            assert_eq!(parsed.relay_host_id.as_deref(), Some("42"));
+        })
+        .unwrap();
+}
+
+#[test]
+fn status_card_distinguishes_relay_reconnecting_and_priority_order_in_both_locales() {
+    for locale in [Locale::English, Locale::SimplifiedChinese] {
+        with_locale(locale, || {
+            let lan_listening = LanListenerStatus::Listening {
+                interface: "en0".into(),
+                ipv4: "192.168.1.42".into(),
+                port: 41920,
+            };
+
+            // LAN up + Relay reconnecting must NOT report reachable over both routes.
+            let reconnecting = RemoteStatus {
+                state: RemoteState::Reconnecting {
+                    attempt: 2,
+                    next_retry_at: chrono::Utc::now() + chrono::Duration::seconds(5),
+                },
+                lan: lan_listening.clone(),
+                ..Default::default()
+            };
+            let (title, subtitle, _, _) = status_card_copy(&reconnecting);
+            assert_eq!(
+                title.as_ref(),
+                crate::i18n::text("remote.reachable_lan_only")
+            );
+            assert_eq!(
+                subtitle,
+                crate::i18n::text("remote.reachable_lan_relay_reconnecting_detail")
+            );
+
+            // LAN up + Relay connected shows the same accurate neutral subtitle regardless of
+            // local outgoing route_priority order.
+            for order in [
+                vec![RouteKind::Lan, RouteKind::Relay],
+                vec![RouteKind::Relay, RouteKind::Lan],
+            ] {
+                let both = RemoteStatus {
+                    state: RemoteState::Connected {
+                        since: chrono::Utc::now(),
+                    },
+                    lan: lan_listening.clone(),
+                    route_priority: order,
+                    ..Default::default()
+                };
+                let (title, subtitle, _, _) = status_card_copy(&both);
+                assert_eq!(
+                    title.as_ref(),
+                    crate::i18n::text("remote.reachable_lan_and_relay")
+                );
+                assert_eq!(
+                    subtitle,
+                    crate::i18n::text("remote.reachable_lan_and_relay_detail")
+                );
+            }
+        });
     }
 }

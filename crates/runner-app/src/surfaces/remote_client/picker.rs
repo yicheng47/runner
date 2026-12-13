@@ -223,8 +223,7 @@ impl RemoteClient {
                     || computer.is_self
                     || (computer.paired
                         && (computer.lan_endpoint.is_some()
-                            || computer.tailscale_endpoint.is_some()
-                            || computer.relay_host_id.is_none()))
+                            || computer.tailscale_endpoint.is_some()))
             })
             .cloned()
             .collect();
@@ -295,7 +294,10 @@ impl RemoteClient {
                 let detail = status
                     .as_ref()
                     .map_or_else(|| computer_detail(&computer), |status| status.text.clone());
-                let offline = !computer.is_self && !computer.online;
+                let has_direct_route =
+                    computer.lan_endpoint.is_some() || computer.tailscale_endpoint.is_some();
+                let offline =
+                    !computer.is_self && !computer.online && !(computer.paired && has_direct_route);
                 let unpaired = !computer.is_self && !computer.paired;
                 let attention = !current && clients.read(cx).needs_attention(&computer.id);
                 let glyph = computer_glyph(&computer);

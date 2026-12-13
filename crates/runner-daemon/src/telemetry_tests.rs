@@ -1654,3 +1654,36 @@ fn remote_route_telemetry_emits_only_allowlisted_sorted_values_and_matches_previ
     drop(_rt_guard);
     rt.shutdown_background();
 }
+
+#[tokio::test]
+async fn route_usage_recorder_does_not_block_async_worker_when_sqlite_is_locked() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Arc::new(crate::db::open_pool(&dir.path().join("telemetry-lock.db")).unwrap());
+    let locker = pool.get().unwrap();
+    locker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+
+    let done = Arc::new(tokio::sync::Notify::new());
+    let done_wait = done.notified();
+    tokio::pin!(done_wait);
+    done_wait.as_mut().enable();
+
+    let recorder = route_usage_recorder_with_notify(Arc::clone(&pool), Arc::clone(&done));
+    // If the recorder ran synchronously on the calling worker, it would block against the
+    // exclusive transaction held by `locker` on this very task before `COMMIT` can run.
+    (recorder)(RouteKind::Lan);
+
+    // Release the exclusive lock on the same task, then await the completion signal cleanly.
+    locker.execute_batch("COMMIT").unwrap();
+    drop(locker);
+
+    tokio::time::timeout(Duration::from_secs(5), done_wait)
+        .await
+        .expect("background telemetry write must finish after SQLite lock releases");
+    let conn = pool.get().unwrap();
+    assert!(
+        crate::db::app_state_get(&conn, "remote_route_last_used_lan")
+            .unwrap()
+            .is_some(),
+        "background telemetry write must persist remote_route_last_used_lan"
+    );
+}
