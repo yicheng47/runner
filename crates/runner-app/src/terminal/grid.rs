@@ -139,6 +139,16 @@ impl CellRectDp {
         self.bottom - self.top
     }
 
+    #[inline]
+    pub(crate) const fn offset_x(self, dx: i32) -> Self {
+        Self {
+            left: self.left.saturating_add(dx),
+            top: self.top,
+            right: self.right.saturating_add(dx),
+            bottom: self.bottom,
+        }
+    }
+
     pub(crate) fn to_bounds(self, scale_factor: f32) -> Bounds<Pixels> {
         let scale = sanitize_scale(scale_factor);
         Bounds::from_corners(
@@ -261,6 +271,7 @@ impl DeviceGrid {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn cell_rect_dp(self, row: usize, col: usize) -> CellRectDp {
         self.span_rect_dp(row, col, col + 1)
@@ -274,6 +285,29 @@ impl DeviceGrid {
         col_end: usize,
     ) -> Bounds<Pixels> {
         self.rect_dp_to_bounds(self.span_rect_dp(row, col_start, col_end))
+    }
+
+    #[inline]
+    pub(crate) fn span_rect_dp_shifted(
+        self,
+        row: usize,
+        col_start: usize,
+        col_end: usize,
+        x_offset_dp: i32,
+    ) -> CellRectDp {
+        self.span_rect_dp(row, col_start, col_end)
+            .offset_x(x_offset_dp)
+    }
+
+    #[inline]
+    pub(crate) fn span_bounds_shifted(
+        self,
+        row: usize,
+        col_start: usize,
+        col_end: usize,
+        x_offset_dp: i32,
+    ) -> Bounds<Pixels> {
+        self.rect_dp_to_bounds(self.span_rect_dp_shifted(row, col_start, col_end, x_offset_dp))
     }
 
     #[inline]

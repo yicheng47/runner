@@ -17,12 +17,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    fill, outline, point, px, relative, size, AnyTooltip, AnyView, App, Bounds, ContentMask,
-    Context, CursorStyle, DispatchPhase, Element, Entity, EntityId, FocusHandle, Font,
-    FontFallbacks, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId,
-    LineLayout, MouseButton as GpuiMouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Point, ScrollDelta, ScrollEvent, ShapedLine, SharedString, StrikethroughStyle, Style,
-    Task, TextAlign, TextRun, UnderlineStyle, Window,
+    fill, outline, point, px, relative, AnyTooltip, AnyView, App, Bounds, ContentMask, Context,
+    CursorStyle, DispatchPhase, Element, Entity, EntityId, FocusHandle, Font, FontFallbacks,
+    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, LineLayout,
+    MouseButton as GpuiMouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ScrollDelta, ScrollEvent, ShapedLine, SharedString, StrikethroughStyle, Style, Task, TextAlign,
+    TextRun, UnderlineStyle, Window,
 };
 
 use runner_app::terminal_ime::{TerminalInput, TerminalInputHandler};
@@ -49,7 +49,7 @@ use super::glyphs::ProceduralCell;
 use super::graphics::{
     paint_band, PaintOutcome, PaintedImage, PrepaintGuard, TerminalTextureCache, TextureStore,
 };
-use super::grid::{measure_terminal_grid, round_half_toward_zero, DeviceGrid};
+use super::grid::{measure_terminal_grid, round_half_toward_zero, CellRectDp, DeviceGrid};
 use crate::file_links::FileLinkRoute;
 
 /// A row's height in logical pixels: the font size times the line-height
@@ -938,6 +938,7 @@ struct GridSpan {
     row: usize,
     col_start: usize,
     col_end: usize,
+    x_offset_dp: i32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -945,6 +946,7 @@ struct BgRun {
     row: usize,
     col_start: usize,
     col_end: usize,
+    x_offset_dp: i32,
     color: Hsla,
 }
 
@@ -954,6 +956,7 @@ struct FindSpan {
     row: usize,
     col_start: usize,
     col_end: usize,
+    x_offset_dp: i32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -973,6 +976,7 @@ struct PendingDecorationRun<S> {
     row: usize,
     col_start: usize,
     col_end: usize,
+    x_offset_dp: i32,
     style: S,
     source: DecorationMetricSource,
 }
@@ -982,46 +986,74 @@ struct DecorationRun<S> {
     row: usize,
     col_start: usize,
     col_end: usize,
+    x_offset_dp: i32,
     y_dp: i32,
     style: S,
 }
 
-fn push_bg_cell(runs: &mut Vec<BgRun>, row: usize, col: usize, cell_cols: usize, color: Hsla) {
+fn push_bg_cell(
+    runs: &mut Vec<BgRun>,
+    row: usize,
+    col: usize,
+    cell_cols: usize,
+    x_offset_dp: i32,
+    color: Hsla,
+) {
     match runs.last_mut() {
-        Some(last) if last.row == row && last.col_end == col && last.color == color => {
+        Some(last)
+            if last.row == row
+                && last.col_end == col
+                && last.x_offset_dp == x_offset_dp
+                && last.color == color =>
+        {
             last.col_end = col + cell_cols;
         }
         _ => runs.push(BgRun {
             row,
             col_start: col,
             col_end: col + cell_cols,
+            x_offset_dp,
             color,
         }),
     }
 }
 
-fn push_selection_cell(spans: &mut Vec<GridSpan>, row: usize, col: usize, cell_cols: usize) {
+fn push_selection_cell(
+    spans: &mut Vec<GridSpan>,
+    row: usize,
+    col: usize,
+    cell_cols: usize,
+    x_offset_dp: i32,
+) {
     match spans.last_mut() {
-        Some(last) if last.row == row && last.col_end == col => {
+        Some(last) if last.row == row && last.col_end == col && last.x_offset_dp == x_offset_dp => {
             last.col_end = col + cell_cols;
         }
         _ => spans.push(GridSpan {
             row,
             col_start: col,
             col_end: col + cell_cols,
+            x_offset_dp,
         }),
     }
 }
 
 /// Adds a find match's cell to its row's grid span. Merging strictly by
-/// `(match_idx, row, col_end)` and projecting through `DeviceGrid::span_bounds`
-/// eliminates floating-point width drift and quad splitting at every scale.
+/// `(match_idx, row, col_end, x_offset_dp)` and projecting through
+/// `DeviceGrid::span_bounds_shifted` eliminates floating-point width drift and
+/// quad splitting at every scale.
 fn push_match_cell(
     spans: &mut Vec<FindSpan>,
     (match_idx, row, col, cell_cols): (usize, usize, usize, usize),
+    x_offset_dp: i32,
 ) {
     match spans.last_mut() {
-        Some(last) if last.match_idx == match_idx && last.row == row && last.col_end == col => {
+        Some(last)
+            if last.match_idx == match_idx
+                && last.row == row
+                && last.col_end == col
+                && last.x_offset_dp == x_offset_dp =>
+        {
             last.col_end = col + cell_cols;
         }
         _ => spans.push(FindSpan {
@@ -1029,6 +1061,7 @@ fn push_match_cell(
             row,
             col_start: col,
             col_end: col + cell_cols,
+            x_offset_dp,
         }),
     }
 }
@@ -1038,6 +1071,7 @@ fn push_pending_decoration_cell<S: PartialEq>(
     row: usize,
     col: usize,
     cell_cols: usize,
+    x_offset_dp: i32,
     style: S,
     source: DecorationMetricSource,
 ) {
@@ -1045,6 +1079,7 @@ fn push_pending_decoration_cell<S: PartialEq>(
         Some(last)
             if last.row == row
                 && last.col_end == col
+                && last.x_offset_dp == x_offset_dp
                 && last.style == style
                 && last.source == source =>
         {
@@ -1054,6 +1089,7 @@ fn push_pending_decoration_cell<S: PartialEq>(
             row,
             col_start: col,
             col_end: col + cell_cols,
+            x_offset_dp,
             style,
             source,
         }),
@@ -1071,6 +1107,7 @@ fn coalesce_resolved_decorations<S: Copy + PartialEq>(
             Some(last)
                 if last.row == run.row
                     && last.col_end == run.col_start
+                    && last.x_offset_dp == run.x_offset_dp
                     && last.style == run.style
                     && last.y_dp == y_dp =>
             {
@@ -1080,6 +1117,7 @@ fn coalesce_resolved_decorations<S: Copy + PartialEq>(
                 row: run.row,
                 col_start: run.col_start,
                 col_end: run.col_end,
+                x_offset_dp: run.x_offset_dp,
                 y_dp,
                 style: run.style,
             }),
@@ -1406,6 +1444,7 @@ impl TerminalElement {
 struct AsciiSpan {
     row: usize,
     col: usize,
+    x_offset_dp: i32,
     layout: Arc<LineLayout>,
     baseline_dp: i32,
     underline_y_dp: i32,
@@ -1420,6 +1459,7 @@ struct AsciiSpan {
 struct SingleCellText {
     row: usize,
     col: usize,
+    x_offset_dp: i32,
     layout: Arc<LineLayout>,
     baseline_dp: i32,
     color: Hsla,
@@ -1437,9 +1477,37 @@ struct PaintedStrikethrough {
     style: StrikethroughStyle,
 }
 
+struct MarkedText {
+    origin: Point<Pixels>,
+    quad_bounds: Bounds<Pixels>,
+    #[cfg(test)]
+    width_dp: i32,
+    line: ShapedLine,
+    background: Hsla,
+}
+
+#[derive(Clone, Copy)]
+struct CompositionShift {
+    row: usize,
+    cursor_col: usize,
+    shift_x_dp: i32,
+    max_right_dp: i32,
+}
+
+fn marked_width_dp(line_width: Pixels, grid: DeviceGrid) -> i32 {
+    let raw = f32::from(line_width) * grid.scale_factor;
+    let width_dp = if raw.is_finite() && raw > 0.0 {
+        raw.ceil().min(i32::MAX as f32) as i32
+    } else {
+        0
+    };
+    width_dp.max(i32::from(grid.cell_w_dp))
+}
+
 struct AsciiSpanBuilder {
     row: usize,
     col: usize,
+    x_offset_dp: i32,
     text: String,
     runs: Vec<TextRun>,
     colors: Vec<Hsla>,
@@ -1504,7 +1572,10 @@ fn ascii_run_glyph_positions<'a>(
     let mut last_index: Option<usize> = None;
     let mut cluster_start_x = px(0.);
     run.glyphs.iter().map(move |g| {
-        let col_x_px = grid.dp_to_px(grid.col_x_dp(span.col + g.index));
+        let col_x_px = grid.dp_to_px(
+            grid.col_x_dp(span.col + g.index)
+                .saturating_add(span.x_offset_dp),
+        );
         let x = if last_index == Some(g.index) {
             col_x_px + (g.position.x - cluster_start_x)
         } else {
@@ -1592,7 +1663,7 @@ fn paint_single_cell_layout(
 ) {
     let mask_bounds = window.content_mask().bounds;
     let text_system = window.text_system().clone();
-    let col_x_px = grid.dp_to_px(grid.col_x_dp(cell.col));
+    let col_x_px = grid.dp_to_px(grid.col_x_dp(cell.col).saturating_add(cell.x_offset_dp));
     let row_top = grid.dp_to_px(grid.row_y_dp(cell.row));
     let row_bottom = grid.dp_to_px(grid.row_y_dp(cell.row + 1));
     let baseline_y_px = grid.dp_to_px(grid.row_y_dp(cell.row) + cell.baseline_dp);
@@ -1652,7 +1723,7 @@ pub struct GridPrepaint {
     cursor_procedural: Option<ProceduralCell>,
     cursor_text: Option<SingleCellText>,
     cursor_cell: Option<Bounds<Pixels>>,
-    marked_text: Option<(Bounds<Pixels>, ShapedLine, Hsla)>,
+    marked_text: Option<MarkedText>,
     grid: DeviceGrid,
     mode: TermMode,
     hovered_link: Option<TerminalLink>,
@@ -1946,10 +2017,6 @@ impl Element for TerminalElement {
         let display_offset = view.display_offset();
         let renderable_cursor = view.cursor();
         let focused = self.focus_handle.is_focused(window);
-        // Gate block-cursor span isolation on focus + block shape (independent
-        // of blink phase) so ligatures never flicker on blink ticks.
-        let focused_block_cursor_point = (focused && renderable_cursor.shape == CursorShape::Block)
-            .then_some(renderable_cursor.point);
         let highlights = self
             .find
             .as_ref()
@@ -1977,6 +2044,94 @@ impl Element for TerminalElement {
             terminal_palette,
         );
         let cell_h_px = grid.cell_height_px();
+        let cursor_vp = point_to_viewport(display_offset, renderable_cursor.point)
+            .filter(|vp| vp.line < rows as usize && vp.column.0 < cols as usize);
+        let (marked_text, composition_shift) = self
+            .input
+            .read(cx)
+            .marked_text()
+            .zip(cursor_vp)
+            .map(|(text, vp)| {
+                let color = to_hsla(marked_foreground, 1.);
+                let line = window.text_system().shape_line(
+                    SharedString::from(text.to_owned()),
+                    font_size,
+                    &[TextRun {
+                        len: text.len(),
+                        font: base_font.clone(),
+                        color,
+                        background_color: None,
+                        underline: Some(UnderlineStyle {
+                            color: Some(color),
+                            thickness: px(self.style.app_zoom),
+                            wavy: false,
+                        }),
+                        strikethrough: None,
+                    }],
+                    None,
+                );
+                let width_dp = marked_width_dp(line.width, grid);
+                // If the raw cursor sits on a wide glyph's spacer cell (e.g.
+                // explicit CUP or a wide char at the right margin with wrap
+                // pending), anchor and shift from its lead column so the whole
+                // glyph moves or drops intact instead of being split in half.
+                let composition_col = if vp.column.0 > 0
+                    && view
+                        .cell(renderable_cursor.point)
+                        .is_some_and(|cell| cell.flags().contains(Flags::WIDE_CHAR_SPACER))
+                    && view
+                        .cell(GridPoint::new(
+                            renderable_cursor.point.line,
+                            Column(vp.column.0 - 1),
+                        ))
+                        .is_some_and(|lead| lead.flags().contains(Flags::WIDE_CHAR))
+                {
+                    vp.column.0 - 1
+                } else {
+                    vp.column.0
+                };
+                let left_dp = grid.col_x_dp(composition_col);
+                let grid_right_dp = grid.col_x_dp(cols as usize);
+                let raw_right = f32::from(bounds.right()) * grid.scale_factor;
+                let pane_right_dp = if raw_right.is_finite() {
+                    round_half_toward_zero(raw_right).clamp(i32::MIN as f32, i32::MAX as f32) as i32
+                } else {
+                    grid_right_dp
+                };
+                let max_right_dp = grid_right_dp.min(pane_right_dp);
+                let quad_right_dp = left_dp
+                    .saturating_add(width_dp)
+                    .min(pane_right_dp.max(left_dp));
+                let quad_bounds = grid.rect_dp_to_bounds(CellRectDp::new(
+                    left_dp,
+                    grid.row_y_dp(vp.line),
+                    quad_right_dp,
+                    grid.row_y_dp(vp.line + 1),
+                ));
+                let marked = MarkedText {
+                    origin: quad_bounds.origin,
+                    quad_bounds,
+                    #[cfg(test)]
+                    width_dp,
+                    line,
+                    background: to_hsla(marked_background, 1.),
+                };
+                let shift = CompositionShift {
+                    row: vp.line,
+                    cursor_col: composition_col,
+                    shift_x_dp: width_dp,
+                    max_right_dp,
+                };
+                (Some(marked), Some(shift))
+            })
+            .unwrap_or((None, None));
+        // Gate block-cursor span isolation on focus + block shape (independent
+        // of blink phase) so ligatures never flicker on blink ticks. While IME
+        // preedit is active, paint() draws the marked text instead of the
+        // cursor, so keep trailing cells unisolated.
+        let focused_block_cursor_point =
+            (focused && renderable_cursor.shape == CursorShape::Block && marked_text.is_none())
+                .then_some(renderable_cursor.point);
 
         for cell in view.visible_cells() {
             let (row, col) = (cell.viewport_row, cell.viewport_col);
@@ -1990,8 +2145,23 @@ impl Element for TerminalElement {
             if cell.point == renderable_cursor.point {
                 cursor_cols = cell_cols;
             }
+            let x_offset_dp = if let Some(shift) = composition_shift {
+                if row == shift.row && col >= shift.cursor_col {
+                    let right_dp = grid
+                        .col_x_dp(col + cell_cols)
+                        .saturating_add(shift.shift_x_dp);
+                    if right_dp > shift.max_right_dp {
+                        continue;
+                    }
+                    shift.shift_x_dp
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
             if cell.selected && !flags.contains(Flags::WIDE_CHAR_SPACER) {
-                push_selection_cell(&mut selection_spans, row, col, cell_cols);
+                push_selection_cell(&mut selection_spans, row, col, cell_cols, x_offset_dp);
             }
 
             while highlighted
@@ -2010,9 +2180,9 @@ impl Element for TerminalElement {
             if in_match && !flags.contains(Flags::WIDE_CHAR_SPACER) {
                 let cell_at = (next_match, row, col, cell_cols);
                 if in_current {
-                    push_match_cell(&mut find_current_spans, cell_at);
+                    push_match_cell(&mut find_current_spans, cell_at, x_offset_dp);
                 } else {
-                    push_match_cell(&mut find_match_spans, cell_at);
+                    push_match_cell(&mut find_match_spans, cell_at, x_offset_dp);
                 }
             }
 
@@ -2032,7 +2202,14 @@ impl Element for TerminalElement {
             let explicit_bg =
                 cell.bg() != Color::Named(NamedColor::Background) || flags.contains(Flags::INVERSE);
             if bg != marked_background || (!image_bands[0].is_empty() && explicit_bg) {
-                push_bg_cell(&mut bg_runs, row, col, cell_cols, to_hsla(bg, 1.));
+                push_bg_cell(
+                    &mut bg_runs,
+                    row,
+                    col,
+                    cell_cols,
+                    x_offset_dp,
+                    to_hsla(bg, 1.),
+                );
             }
 
             let cell_c = cell.c();
@@ -2093,6 +2270,7 @@ impl Element for TerminalElement {
                         row,
                         col,
                         cell_cols,
+                        x_offset_dp,
                         style,
                         DecorationMetricSource::Base,
                     );
@@ -2103,17 +2281,14 @@ impl Element for TerminalElement {
                         row,
                         col,
                         cell_cols,
+                        x_offset_dp,
                         style,
                         DecorationMetricSource::Base,
                     );
                 }
                 continue;
             };
-            let cell_rect_dp = if wide {
-                grid.span_rect_dp(row, col, col + cell_cols)
-            } else {
-                grid.cell_rect_dp(row, col)
-            };
+            let cell_rect_dp = grid.span_rect_dp_shifted(row, col, col + cell_cols, x_offset_dp);
             if let Some(procedural_cell) = ProceduralCell::new(
                 cell_c,
                 cell_rect_dp,
@@ -2128,6 +2303,7 @@ impl Element for TerminalElement {
                         row,
                         col,
                         cell_cols,
+                        x_offset_dp,
                         style,
                         DecorationMetricSource::Base,
                     );
@@ -2138,6 +2314,7 @@ impl Element for TerminalElement {
                         row,
                         col,
                         cell_cols,
+                        x_offset_dp,
                         style,
                         DecorationMetricSource::Base,
                     );
@@ -2191,6 +2368,7 @@ impl Element for TerminalElement {
                 cursor_text = Some(SingleCellText {
                     row,
                     col,
+                    x_offset_dp: 0,
                     layout,
                     baseline_dp,
                     color: to_hsla(terminal_palette.cursor_accent, 1.),
@@ -2209,6 +2387,7 @@ impl Element for TerminalElement {
                     && ascii_span_builders.last().is_some_and(|span| {
                         !span.isolated_cursor
                             && span.row == row
+                            && span.x_offset_dp == x_offset_dp
                             && span.col + span.text.len() == col
                     });
                 if can_extend {
@@ -2225,6 +2404,7 @@ impl Element for TerminalElement {
                     ascii_span_builders.push(AsciiSpanBuilder {
                         row,
                         col,
+                        x_offset_dp,
                         text,
                         runs: vec![run],
                         colors: vec![text_color],
@@ -2238,6 +2418,7 @@ impl Element for TerminalElement {
                         row,
                         col,
                         cell_cols,
+                        x_offset_dp,
                         style,
                         DecorationMetricSource::AsciiSpan(span_idx),
                     );
@@ -2248,6 +2429,7 @@ impl Element for TerminalElement {
                         row,
                         col,
                         cell_cols,
+                        x_offset_dp,
                         style,
                         DecorationMetricSource::AsciiSpan(span_idx),
                     );
@@ -2270,6 +2452,7 @@ impl Element for TerminalElement {
                             row,
                             col,
                             cell_cols,
+                            x_offset_dp,
                             style,
                             DecorationMetricSource::FixedY(ul_y_dp),
                         );
@@ -2280,6 +2463,7 @@ impl Element for TerminalElement {
                             row,
                             col,
                             cell_cols,
+                            x_offset_dp,
                             style,
                             DecorationMetricSource::FixedY(st_y_dp),
                         );
@@ -2288,6 +2472,7 @@ impl Element for TerminalElement {
                 non_ascii_cells.push(SingleCellText {
                     row,
                     col,
+                    x_offset_dp,
                     layout,
                     baseline_dp,
                     color: text_color,
@@ -2299,33 +2484,37 @@ impl Element for TerminalElement {
             .into_iter()
             .map(|run| {
                 (
-                    grid.span_bounds(run.row, run.col_start, run.col_end),
+                    grid.span_bounds_shifted(run.row, run.col_start, run.col_end, run.x_offset_dp),
                     run.color,
                 )
             })
             .collect();
         let selections: Vec<Bounds<Pixels>> = selection_spans
             .into_iter()
-            .map(|span| grid.span_bounds(span.row, span.col_start, span.col_end))
+            .map(|span| {
+                grid.span_bounds_shifted(span.row, span.col_start, span.col_end, span.x_offset_dp)
+            })
             .collect();
         let find_matches: Vec<Bounds<Pixels>> = find_match_spans
             .into_iter()
-            .map(|span| grid.span_bounds(span.row, span.col_start, span.col_end))
+            .map(|span| {
+                grid.span_bounds_shifted(span.row, span.col_start, span.col_end, span.x_offset_dp)
+            })
             .collect();
         let find_current: Vec<Bounds<Pixels>> = find_current_spans
             .into_iter()
-            .map(|span| grid.span_bounds(span.row, span.col_start, span.col_end))
+            .map(|span| {
+                grid.span_bounds_shifted(span.row, span.col_start, span.col_end, span.x_offset_dp)
+            })
             .collect();
 
-        if let Some(vp) = point_to_viewport(display_offset, renderable_cursor.point) {
-            if vp.line < rows as usize && vp.column.0 < cols as usize {
-                let bounds = grid.cell_bounds(vp.line, vp.column.0, cursor_cols);
-                cursor_cell = Some(bounds);
-                if renderable_cursor.shape != CursorShape::Hidden {
-                    cursor = Some((bounds, renderable_cursor.shape));
-                    cursor_blinks = renderable_cursor.blinking;
-                    cursor_point = renderable_cursor.point;
-                }
+        if let Some(vp) = cursor_vp {
+            let bounds = grid.cell_bounds(vp.line, vp.column.0, cursor_cols);
+            cursor_cell = Some(bounds);
+            if renderable_cursor.shape != CursorShape::Hidden {
+                cursor = Some((bounds, renderable_cursor.shape));
+                cursor_blinks = renderable_cursor.blinking;
+                cursor_point = renderable_cursor.point;
             }
         }
         let blinking = cursor_blinks && cursor.is_some() && focused && window.is_window_active();
@@ -2357,6 +2546,7 @@ impl Element for TerminalElement {
                 AsciiSpan {
                     row: span.row,
                     col: span.col,
+                    x_offset_dp: span.x_offset_dp,
                     layout,
                     baseline_dp,
                     underline_y_dp,
@@ -2380,7 +2570,7 @@ impl Element for TerminalElement {
             let base_layout = window.text_system().layout_line(
                 SharedString::from("x"),
                 font_size,
-                &[font_only_run(1, base_font.clone())],
+                &[font_only_run(1, base_font)],
                 None,
             );
             layout_decoration_offsets_dp(&base_layout, cell_h_px, grid.scale_factor)
@@ -2403,7 +2593,7 @@ impl Element for TerminalElement {
             .into_iter()
             .map(|run| PaintedUnderline {
                 origin: point(
-                    grid.dp_to_px(grid.col_x_dp(run.col_start)),
+                    grid.dp_to_px(grid.col_x_dp(run.col_start).saturating_add(run.x_offset_dp)),
                     grid.dp_to_px(grid.row_y_dp(run.row) + run.y_dp),
                 ),
                 width: grid
@@ -2415,7 +2605,7 @@ impl Element for TerminalElement {
             .into_iter()
             .map(|run| PaintedStrikethrough {
                 origin: point(
-                    grid.dp_to_px(grid.col_x_dp(run.col_start)),
+                    grid.dp_to_px(grid.col_x_dp(run.col_start).saturating_add(run.x_offset_dp)),
                     grid.dp_to_px(grid.row_y_dp(run.row) + run.y_dp),
                 ),
                 width: grid
@@ -2423,33 +2613,6 @@ impl Element for TerminalElement {
                 style: run.style,
             })
             .collect();
-
-        let marked_text =
-            self.input
-                .read(cx)
-                .marked_text()
-                .zip(cursor_cell)
-                .map(|(text, cursor_bounds)| {
-                    let color = to_hsla(marked_foreground, 1.);
-                    let line = window.text_system().shape_line(
-                        SharedString::from(text.to_owned()),
-                        font_size,
-                        &[TextRun {
-                            len: text.len(),
-                            font: base_font,
-                            color,
-                            background_color: None,
-                            underline: Some(UnderlineStyle {
-                                color: Some(color),
-                                thickness: px(self.style.app_zoom),
-                                wavy: false,
-                            }),
-                            strikethrough: None,
-                        }],
-                        None,
-                    );
-                    (cursor_bounds, line, to_hsla(marked_background, 1.))
-                });
 
         if !missing_images.is_empty() {
             texture_store.schedule_decode(&self.session, &self.interaction, missing_images, cx);
@@ -2622,19 +2785,13 @@ impl Element for TerminalElement {
             painted_images || prepaint.has_image_placements,
             cx,
         );
-        if let Some((cursor_bounds, line, background)) = &prepaint.marked_text {
+        if let Some(marked) = &prepaint.marked_text {
             #[cfg(test)]
             super::graphics::record_paint_event(super::graphics::PaintEvent::CursorOrIme, cx);
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        cursor_bounds.origin,
-                        size(line.width.max(grid.cell_width_px()), grid.cell_height_px()),
-                    ),
-                    *background,
-                ));
-                let _ = line.paint(
-                    cursor_bounds.origin,
+                window.paint_quad(fill(marked.quad_bounds, marked.background));
+                let _ = marked.line.paint(
+                    marked.origin,
                     grid.cell_height_px(),
                     TextAlign::Left,
                     None,
@@ -3056,7 +3213,7 @@ mod tests {
         let mut find_spans = Vec::new();
         let mut push = |found, row: usize, cols: std::ops::Range<usize>| {
             for col in cols {
-                push_match_cell(&mut find_spans, (found, row, col, 1));
+                push_match_cell(&mut find_spans, (found, row, col, 1), 0);
             }
         };
         push(0, 1, 5..14);
@@ -3696,6 +3853,7 @@ mod tests {
                             0,
                             col,
                             1,
+                            0,
                             true,
                             DecorationMetricSource::Base,
                         );
@@ -3743,7 +3901,15 @@ mod tests {
                     } else {
                         DecorationMetricSource::AsciiSpan(usize::from(col > 9))
                     };
-                    push_pending_decoration_cell(&mut pending_underlines, 0, col, 1, true, source);
+                    push_pending_decoration_cell(
+                        &mut pending_underlines,
+                        0,
+                        col,
+                        1,
+                        0,
+                        true,
+                        source,
+                    );
                 }
                 cell_text(cell.c(), cell.zerowidth())
             })
@@ -3764,6 +3930,7 @@ mod tests {
                 row: 0,
                 col_start: 2,
                 col_end: 17,
+                x_offset_dp: 0,
                 y_dp: 14,
                 style: true,
             }]
@@ -7330,6 +7497,7 @@ mod tests {
     struct CapturedAsciiSpan {
         row: usize,
         col: usize,
+        x_offset_dp: i32,
         text: String,
         runs: Vec<gpui::TextRun>,
         colors: Vec<gpui::Hsla>,
@@ -7341,8 +7509,17 @@ mod tests {
     struct CapturedSingleCell {
         row: usize,
         col: usize,
+        x_offset_dp: i32,
         layout: Arc<gpui::LineLayout>,
         color: gpui::Hsla,
+    }
+
+    #[derive(Clone)]
+    struct CapturedMarkedText {
+        origin: gpui::Point<gpui::Pixels>,
+        quad_bounds: Bounds<gpui::Pixels>,
+        width_dp: i32,
+        line_width: gpui::Pixels,
     }
 
     #[derive(Clone)]
@@ -7355,10 +7532,13 @@ mod tests {
     #[derive(Clone)]
     struct CapturedPrepaint {
         grid: DeviceGrid,
+        pane_bounds: Bounds<gpui::Pixels>,
         backgrounds: Vec<(Bounds<gpui::Pixels>, gpui::Hsla)>,
         find_matches: Vec<Bounds<gpui::Pixels>>,
         find_current: Vec<Bounds<gpui::Pixels>>,
+        selections: Vec<Bounds<gpui::Pixels>>,
         procedural_count: usize,
+        procedural_bounds: Vec<Bounds<gpui::Pixels>>,
         ascii_spans: Vec<CapturedAsciiSpan>,
         non_ascii_cells: Vec<CapturedSingleCell>,
         underlines: Vec<CapturedDecoration<gpui::UnderlineStyle>>,
@@ -7366,6 +7546,7 @@ mod tests {
         cursor: Option<(Bounds<gpui::Pixels>, runner_terminal::CursorShape)>,
         cursor_text: Option<CapturedSingleCell>,
         cursor_cell: Option<Bounds<gpui::Pixels>>,
+        marked_text: Option<CapturedMarkedText>,
     }
 
     struct CaptureTerminal {
@@ -7409,16 +7590,24 @@ mod tests {
                 .prepaint(id, inspector_id, bounds, state, window, cx);
             let captured = CapturedPrepaint {
                 grid: prepaint.grid,
+                pane_bounds: bounds,
                 backgrounds: prepaint.backgrounds.clone(),
                 find_matches: prepaint.find_matches.clone(),
                 find_current: prepaint.find_current.clone(),
+                selections: prepaint.selections.clone(),
                 procedural_count: prepaint.procedural.len(),
+                procedural_bounds: prepaint
+                    .procedural
+                    .iter()
+                    .map(|cell| cell.bounds())
+                    .collect(),
                 ascii_spans: prepaint
                     .ascii_spans
                     .iter()
                     .map(|span| CapturedAsciiSpan {
                         row: span.row,
                         col: span.col,
+                        x_offset_dp: span.x_offset_dp,
                         text: span.text.clone(),
                         runs: span.runs.clone(),
                         colors: span.colors.clone(),
@@ -7432,6 +7621,7 @@ mod tests {
                     .map(|cell| CapturedSingleCell {
                         row: cell.row,
                         col: cell.col,
+                        x_offset_dp: cell.x_offset_dp,
                         layout: Arc::clone(&cell.layout),
                         color: cell.color,
                     })
@@ -7461,10 +7651,20 @@ mod tests {
                     .map(|cell| CapturedSingleCell {
                         row: cell.row,
                         col: cell.col,
+                        x_offset_dp: cell.x_offset_dp,
                         layout: Arc::clone(&cell.layout),
                         color: cell.color,
                     }),
                 cursor_cell: prepaint.cursor_cell,
+                marked_text: prepaint
+                    .marked_text
+                    .as_ref()
+                    .map(|marked| CapturedMarkedText {
+                        origin: marked.origin,
+                        quad_bounds: marked.quad_bounds,
+                        width_dp: marked.width_dp,
+                        line_width: marked.line.width,
+                    }),
             };
             *self.out.lock().unwrap() = Some(captured);
             prepaint
@@ -7857,6 +8057,7 @@ mod tests {
         let synthetic_span = AsciiSpan {
             row: 2,
             col: 5,
+            x_offset_dp: 0,
             layout: synthetic_layout,
             baseline_dp: 15,
             underline_y_dp: 17,
@@ -8251,6 +8452,7 @@ mod tests {
             &AsciiSpan {
                 row: ok_span.row,
                 col: ok_span.col,
+                x_offset_dp: ok_span.x_offset_dp,
                 layout: Arc::clone(&ok_span.layout),
                 baseline_dp: ok_span.baseline_dp,
                 underline_y_dp: 0,
@@ -9705,5 +9907,772 @@ mod tests {
             .unwrap();
         drop(mirror);
         let _ = release_tx.send(());
+    }
+
+    #[test]
+    fn marked_width_dp_rounds_up_and_floors_to_one_cell() {
+        let bounds = Bounds::new(point(px(0.), px(0.)), gpui::size(px(320.), px(120.)));
+        let grid_1x = DeviceGrid::from_bounds(bounds, 8.4, 16.8, 1.0, 38, 7);
+        assert_eq!(grid_1x.cell_w_dp, 8);
+        // Fractional advances round up to the next device pixel without jumping
+        // to an extra full cell, while never letting preedit overlap the next cell.
+        assert_eq!(super::marked_width_dp(px(8.4), grid_1x), 9);
+        assert_eq!(super::marked_width_dp(px(16.8), grid_1x), 17);
+        assert_eq!(super::marked_width_dp(px(0.0), grid_1x), 8);
+        assert_eq!(super::marked_width_dp(px(-4.0), grid_1x), 8);
+        assert_eq!(super::marked_width_dp(px(f32::NAN), grid_1x), 8);
+        assert_eq!(super::marked_width_dp(px(f32::INFINITY), grid_1x), 8);
+
+        let grid_2x = DeviceGrid::from_bounds(bounds, 8.4, 16.8, 2.0, 37, 7);
+        assert_eq!(grid_2x.cell_w_dp, 17);
+        assert_eq!(super::marked_width_dp(px(8.4), grid_2x), 17);
+        assert_eq!(super::marked_width_dp(px(16.8), grid_2x), 34);
+        assert_eq!(super::marked_width_dp(px(14.0), grid_2x), 28);
+        assert_eq!(super::marked_width_dp(px(1e20), grid_2x), i32::MAX);
+
+        let grid_15x = DeviceGrid::from_bounds(bounds, 8.4, 16.8, 1.5, 36, 7);
+        assert_eq!(grid_15x.cell_w_dp, 13);
+        assert_eq!(super::marked_width_dp(px(14.0), grid_15x), 21);
+    }
+
+    #[test]
+    fn ime_composition_shifts_trailing_cells_tracks_width_and_restores_on_cancel_and_commit() {
+        use gpui::EntityInputHandler as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(RecordingRuntime::default());
+        let core = test_core(temp.path(), Arc::clone(&runtime));
+        let terminal = spawn_terminal(&core, &runtime, &probe_role(&core), temp.path());
+        let session_id = terminal.session_id().to_owned();
+        let _view_lease = terminal.view();
+        let mut cx = TestAppContext::single();
+        cx.background_executor.allow_parking();
+        let pane = wheel_pane(&mut cx, &terminal);
+        let focus = pane.focus.clone();
+        let input = pane.input.clone();
+        let captured = Arc::new(Mutex::new(None));
+        let window = cx.add_window(|_, _| CaptureHost {
+            pane,
+            captured: Arc::clone(&captured),
+            pad_x: 10.,
+            pad_y: 10.,
+            pane_w: 640.,
+            pane_h: 200.,
+            font_size: 14.,
+            line_height_factor: 1.4,
+            find: None,
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        visual.simulate_resize(gpui::size(px(700.), px(240.)));
+        visual.update(|window, cx| focus.focus(window, cx));
+        wait_for_pane_grid(&mut visual, window, &terminal);
+
+        // Row 0: underlined blue-background `ABC` with cursor between `A` and `BC`.
+        // Row 1: unrelated `ROW2` that must remain unshifted during composition.
+        let payload = "\x1b[2J\x1b[H\x1b[4;44mABC\x1b[0m\r\nROW2\x1b[1;2H";
+        emit_output(&runtime, &terminal, payload.as_bytes(), |t| {
+            let snap = t.viewport_snapshot();
+            let view = snap.view();
+            snapshot_cell_char(t, 0, 2) == Some('C')
+                && snapshot_cell_char(t, 1, 3) == Some('2')
+                && view.cursor().point == GridPoint::new(Line(0), Column(1))
+        });
+        // Select across `A` and `BC` to verify selection quads split and shift cleanly too.
+        terminal.start_selection(
+            runner_terminal::SelectionKind::Simple,
+            GridPoint::new(Line(0), Column(0)),
+            Side::Left,
+        );
+        terminal.update_selection(GridPoint::new(Line(0), Column(2)), Side::Right);
+
+        let refresh_snap = |visual: &mut VisualTestContext| {
+            window.update(visual, |_, _, cx| cx.notify()).unwrap();
+            visual.refresh().unwrap();
+            captured.lock().unwrap().clone().unwrap()
+        };
+
+        // Baseline: outside composition, normal rendering is intact.
+        let baseline = refresh_snap(&mut visual);
+        assert!(baseline.marked_text.is_none());
+        assert_eq!(
+            baseline.cursor_cell,
+            Some(baseline.grid.cell_bounds(0, 1, 1))
+        );
+        assert!(baseline.cursor_text.is_some());
+        assert!(baseline.ascii_spans.iter().all(|s| s.x_offset_dp == 0));
+        assert_eq!(baseline.backgrounds.len(), 1);
+        assert_eq!(
+            baseline.backgrounds[0].0,
+            baseline.grid.span_bounds(0, 0, 3)
+        );
+        assert_eq!(
+            baseline.selections,
+            vec![baseline.grid.span_bounds(0, 0, 3)]
+        );
+        assert_eq!(baseline.underlines.len(), 1);
+        assert_eq!(
+            baseline.underlines[0].origin.x,
+            baseline.grid.dp_to_px(baseline.grid.col_x_dp(0))
+        );
+        let row1_before = baseline
+            .ascii_spans
+            .iter()
+            .find(|s| s.row == 1 && s.text == "ROW2")
+            .expect("row 1 baseline span")
+            .clone();
+        assert_eq!((row1_before.col, row1_before.x_offset_dp), (0, 0));
+
+        // 1. Start composition `"ni"` between `A` and `BC`.
+        visual.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+            });
+        });
+        let snap_ni = refresh_snap(&mut visual);
+        assert!(
+            runtime.writes.lock().unwrap().is_empty(),
+            "marked composition must never send preedit bytes to PTY"
+        );
+        assert_eq!(snapshot_cell_char(&terminal, 0, 0), Some('A'));
+        assert_eq!(snapshot_cell_char(&terminal, 0, 1), Some('B'));
+        assert_eq!(snapshot_cell_char(&terminal, 0, 2), Some('C'));
+        let marked_ni = snap_ni
+            .marked_text
+            .as_ref()
+            .expect("marked text must prepaint during composition");
+        assert_eq!(marked_ni.origin, snap_ni.grid.cell_origin(0, 1));
+        assert_eq!(
+            marked_ni.width_dp,
+            super::marked_width_dp(marked_ni.line_width, snap_ni.grid)
+        );
+        let expected_quad_right = snap_ni
+            .grid
+            .dp_to_px(snap_ni.grid.col_x_dp(1) + marked_ni.width_dp);
+        assert_eq!(marked_ni.quad_bounds.left(), marked_ni.origin.x);
+        assert_eq!(marked_ni.quad_bounds.right(), expected_quad_right);
+        assert_eq!(snap_ni.cursor_cell, Some(snap_ni.grid.cell_bounds(0, 1, 1)));
+        assert!(
+            snap_ni.cursor_text.is_none(),
+            "focused block cursor must not isolate trailing cells while marked text replaces it"
+        );
+
+        let row0_spans: Vec<_> = snap_ni
+            .ascii_spans
+            .iter()
+            .filter(|s| s.row == 0)
+            .map(|s| (s.text.as_str(), s.col, s.x_offset_dp))
+            .collect();
+        assert_eq!(
+            row0_spans,
+            vec![("A", 0, 0), ("BC", 1, marked_ni.width_dp)],
+            "prefix stays at col 0 while trailing `BC` shifts right as one span"
+        );
+        let bc_span = snap_ni
+            .ascii_spans
+            .iter()
+            .find(|s| s.row == 0 && s.text == "BC")
+            .unwrap();
+        let bc_positions: Vec<_> = ascii_span_glyph_positions(
+            &AsciiSpan {
+                row: bc_span.row,
+                col: bc_span.col,
+                x_offset_dp: bc_span.x_offset_dp,
+                layout: Arc::clone(&bc_span.layout),
+                baseline_dp: bc_span.baseline_dp,
+                underline_y_dp: 0,
+                strikethrough_y_dp: 0,
+                colors: bc_span.colors.clone(),
+                text: bc_span.text.clone(),
+                runs: bc_span.runs.clone(),
+            },
+            snap_ni.grid,
+        )
+        .collect();
+        assert_eq!(bc_positions.len(), 2);
+        assert_eq!(bc_positions[0].3.x, marked_ni.quad_bounds.right());
+        assert_eq!(
+            bc_positions[1].3.x,
+            snap_ni
+                .grid
+                .dp_to_px(snap_ni.grid.col_x_dp(2) + marked_ni.width_dp)
+        );
+        assert_eq!(
+            snap_ni
+                .backgrounds
+                .iter()
+                .map(|(b, _)| *b)
+                .collect::<Vec<_>>(),
+            vec![
+                snap_ni.grid.span_bounds(0, 0, 1),
+                snap_ni
+                    .grid
+                    .span_bounds_shifted(0, 1, 3, marked_ni.width_dp),
+            ],
+            "backgrounds must split at cursor and shift with trailing cells"
+        );
+        assert_eq!(
+            snap_ni.selections,
+            vec![
+                snap_ni.grid.span_bounds(0, 0, 1),
+                snap_ni
+                    .grid
+                    .span_bounds_shifted(0, 1, 3, marked_ni.width_dp),
+            ],
+            "selections must split at cursor and shift with trailing cells"
+        );
+        assert_eq!(snap_ni.underlines.len(), 2);
+        assert_eq!(
+            snap_ni.underlines[0].origin.x,
+            snap_ni.grid.dp_to_px(snap_ni.grid.col_x_dp(0))
+        );
+        assert_eq!(snap_ni.underlines[0].width, snap_ni.grid.cell_width_px());
+        assert_eq!(
+            snap_ni.underlines[1].origin.x,
+            marked_ni.quad_bounds.right()
+        );
+        assert_eq!(
+            snap_ni.underlines[1].width,
+            snap_ni.grid.dp_to_px(2 * i32::from(snap_ni.grid.cell_w_dp))
+        );
+        let row1_during = snap_ni
+            .ascii_spans
+            .iter()
+            .find(|s| s.row == 1 && s.text == "ROW2")
+            .expect("row 1 must stay painted");
+        assert_eq!((row1_during.col, row1_during.x_offset_dp), (0, 0));
+
+        // 2. Grow composition to a longer phrase and verify trailing cells track it.
+        visual.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(
+                    None,
+                    "ni'hao'shi'jie",
+                    Some(14..14),
+                    window,
+                    cx,
+                );
+            });
+        });
+        let snap_long = refresh_snap(&mut visual);
+        let marked_long = snap_long.marked_text.as_ref().unwrap();
+        assert!(marked_long.width_dp > marked_ni.width_dp);
+        assert_eq!(
+            snap_long
+                .ascii_spans
+                .iter()
+                .filter(|s| s.row == 0)
+                .map(|s| (s.text.as_str(), s.col, s.x_offset_dp))
+                .collect::<Vec<_>>(),
+            vec![("A", 0, 0), ("BC", 1, marked_long.width_dp)]
+        );
+        assert_eq!(
+            snap_long.backgrounds[1].0,
+            snap_long
+                .grid
+                .span_bounds_shifted(0, 1, 3, marked_long.width_dp)
+        );
+        assert!(runtime.writes.lock().unwrap().is_empty());
+
+        // 3. Shrink composition (partially selected phrase, then single letter).
+        visual.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "你好shi", Some(5..5), window, cx);
+            });
+        });
+        let snap_partial = refresh_snap(&mut visual);
+        let marked_partial = snap_partial.marked_text.as_ref().unwrap();
+        assert!(marked_partial.width_dp < marked_long.width_dp);
+        assert_eq!(
+            snap_partial
+                .ascii_spans
+                .iter()
+                .filter(|s| s.row == 0)
+                .map(|s| (s.text.as_str(), s.col, s.x_offset_dp))
+                .collect::<Vec<_>>(),
+            vec![("A", 0, 0), ("BC", 1, marked_partial.width_dp)]
+        );
+
+        visual.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "n", Some(1..1), window, cx);
+            });
+        });
+        let snap_short = refresh_snap(&mut visual);
+        let marked_short = snap_short.marked_text.as_ref().unwrap();
+        assert!(marked_short.width_dp < marked_ni.width_dp);
+        assert_eq!(
+            snap_short
+                .ascii_spans
+                .iter()
+                .filter(|s| s.row == 0)
+                .map(|s| (s.text.as_str(), s.col, s.x_offset_dp))
+                .collect::<Vec<_>>(),
+            vec![("A", 0, 0), ("BC", 1, marked_short.width_dp)]
+        );
+        assert!(runtime.writes.lock().unwrap().is_empty());
+
+        // 4. Cancel composition: preview clears and `ABC` returns to original positions.
+        visual.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "", None, window, cx);
+            });
+        });
+        let snap_cancelled = refresh_snap(&mut visual);
+        assert!(snap_cancelled.marked_text.is_none());
+        assert!(snap_cancelled.cursor_text.is_some());
+        assert!(snap_cancelled
+            .ascii_spans
+            .iter()
+            .all(|s| s.x_offset_dp == 0));
+        assert_eq!(snap_cancelled.backgrounds.len(), 1);
+        assert_eq!(
+            snap_cancelled.backgrounds[0].0,
+            snap_cancelled.grid.span_bounds(0, 0, 3)
+        );
+        assert_eq!(snap_cancelled.underlines.len(), 1);
+        assert!(runtime.writes.lock().unwrap().is_empty());
+
+        // 4b. Cancelling via `cancel_composition` (used on focus loss) also clears shift.
+        visual.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+            });
+        });
+        let snap_before_blur = refresh_snap(&mut visual);
+        assert!(snap_before_blur.marked_text.is_some());
+        visual.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                assert!(input.cancel_composition());
+                window.invalidate_character_coordinates();
+                cx.notify();
+            });
+        });
+        let snap_after_blur = refresh_snap(&mut visual);
+        assert!(snap_after_blur.marked_text.is_none());
+        assert!(snap_after_blur
+            .ascii_spans
+            .iter()
+            .all(|s| s.x_offset_dp == 0));
+        assert!(runtime.writes.lock().unwrap().is_empty());
+
+        // 5. Re-compose and commit `你`: exactly one commit reaches PTY and preview clears.
+        visual.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+                input.replace_text_in_range(None, "你", window, cx);
+            });
+        });
+        runtime.wait_for_writes(1);
+        assert_eq!(
+            runtime.writes.lock().unwrap().as_slice(),
+            &[(session_id, "你".as_bytes().to_vec())]
+        );
+        let snap_committed = refresh_snap(&mut visual);
+        assert!(snap_committed.marked_text.is_none());
+        assert!(snap_committed
+            .ascii_spans
+            .iter()
+            .all(|s| s.x_offset_dp == 0));
+
+        // PTY redraws `A你BC` with cursor after `你`: normal rendering holds with no stale state.
+        emit_output(
+            &runtime,
+            &terminal,
+            "\x1b[1;2H\u{4f60}BC\x1b[1;4H".as_bytes(),
+            |t| {
+                let snap = t.viewport_snapshot();
+                let view = snap.view();
+                snapshot_cell_char(t, 0, 1) == Some('你')
+                    && snapshot_cell_char(t, 0, 3) == Some('B')
+                    && view.cursor().point == GridPoint::new(Line(0), Column(3))
+            },
+        );
+        let snap_echoed = refresh_snap(&mut visual);
+        assert!(snap_echoed.marked_text.is_none());
+        assert_eq!(
+            snap_echoed
+                .non_ascii_cells
+                .iter()
+                .filter(|c| c.row == 0)
+                .map(|c| (c.col, c.x_offset_dp))
+                .collect::<Vec<_>>(),
+            vec![(1, 0)]
+        );
+        assert_eq!(
+            snap_echoed.cursor_cell,
+            Some(snap_echoed.grid.cell_bounds(0, 3, 1))
+        );
+        assert!(snap_echoed.ascii_spans.iter().all(|s| s.x_offset_dp == 0));
+    }
+
+    #[test]
+    fn ime_composition_preserves_mixed_width_trailing_cells_and_clips_intact_at_right_edge() {
+        use gpui::EntityInputHandler as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(RecordingRuntime::default());
+        let core = test_core(temp.path(), Arc::clone(&runtime));
+        let terminal = spawn_terminal(&core, &runtime, &probe_role(&core), temp.path());
+        let _view_lease = terminal.view();
+        let mut cx = TestAppContext::single();
+        cx.background_executor.allow_parking();
+        let pane = wheel_pane(&mut cx, &terminal);
+        let input = pane.input.clone();
+        let captured = Arc::new(Mutex::new(None));
+        // Narrow pane so trailing cells sit close to the right edge.
+        let window = cx.add_window(|_, _| CaptureHost {
+            pane,
+            captured: Arc::clone(&captured),
+            pad_x: 10.,
+            pad_y: 10.,
+            pane_w: 140.,
+            pane_h: 120.,
+            font_size: 14.,
+            line_height_factor: 1.4,
+            find: None,
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        visual.simulate_resize(gpui::size(px(200.), px(180.)));
+        let target = wait_for_pane_grid(&mut visual, window, &terminal);
+        let cols = usize::from(target.cols);
+        assert!(cols >= 10, "expected at least 10 cols, got {cols}");
+
+        // Fill row 0 up to the right edge:
+        // [0 .. cols-7): ASCII prefix 'a'...
+        // [cols-7 .. cols-5): wide CJK `中` (2 cols)
+        // [cols-5 .. cols-4): ASCII `x` (1 col)
+        // [cols-4 .. cols-2): wide CJK `文` (2 cols)
+        // [cols-2 .. cols-1): procedural box-drawing `│` (1 col)
+        // [cols-1 .. cols):   ASCII `y` (1 col)
+        let cursor_col = cols - 7;
+        let prefix = "a".repeat(cursor_col);
+        let payload = format!(
+            "\x1b[2J\x1b[H\x1b[44m{prefix}\u{4e2d}x\u{6587}\u{2502}y\x1b[0m\x1b[1;{}H",
+            cursor_col + 1
+        );
+        emit_output(&runtime, &terminal, payload.as_bytes(), |t| {
+            let snap = t.viewport_snapshot();
+            let view = snap.view();
+            snapshot_cell_char(t, 0, cursor_col) == Some('中')
+                && snapshot_cell_char(t, 0, cols - 1) == Some('y')
+                && view.cursor().point == GridPoint::new(Line(0), Column(cursor_col))
+        });
+
+        let refresh_snap = |visual: &mut VisualTestContext| {
+            window.update(visual, |_, _, cx| cx.notify()).unwrap();
+            visual.refresh().unwrap();
+            captured.lock().unwrap().clone().unwrap()
+        };
+
+        let assert_all_within_bounds = |snap: &CapturedPrepaint| {
+            let grid_right_px = snap.grid.dp_to_px(snap.grid.col_x_dp(cols));
+            let pane_right_px = snap.pane_bounds.right();
+            let max_cell_right_px = grid_right_px.min(pane_right_px);
+            for (bg, _) in &snap.backgrounds {
+                assert!(
+                    bg.right() <= max_cell_right_px,
+                    "background spilled past right edge: {:?} > {:?}",
+                    bg.right(),
+                    max_cell_right_px
+                );
+            }
+            for proc_bounds in &snap.procedural_bounds {
+                assert!(
+                    proc_bounds.right() <= max_cell_right_px,
+                    "procedural cell spilled past right edge: {:?} > {:?}",
+                    proc_bounds.right(),
+                    max_cell_right_px
+                );
+            }
+            for span in &snap.ascii_spans {
+                let right_px = snap.grid.dp_to_px(
+                    snap.grid
+                        .col_x_dp(span.col + span.text.len())
+                        .saturating_add(span.x_offset_dp),
+                );
+                assert!(
+                    right_px <= max_cell_right_px,
+                    "ascii span {:?} spilled past right edge: {:?} > {:?}",
+                    span.text,
+                    right_px,
+                    max_cell_right_px
+                );
+            }
+            if let Some(marked) = &snap.marked_text {
+                assert!(
+                    marked.quad_bounds.right() <= pane_right_px,
+                    "marked quad spilled past pane bounds: {:?} > {:?}",
+                    marked.quad_bounds.right(),
+                    pane_right_px
+                );
+            }
+        };
+
+        // Sweep composition lengths from 1 char up to overflowing past the right edge.
+        // Verify that every mixed-width trailing cell is kept iff its FULL width fits
+        // inside `max_right_dp`, wide glyphs are never half-painted, and nothing spills.
+        let mut saw_partial_wide_clip = false;
+        let mut saw_full_right_edge_overflow = false;
+        for sample in ["n", "ni", "nih", "niha", "nihao", "nihaoshijieceshi"] {
+            visual.update(|window, cx| {
+                input.update(cx, |input, cx| {
+                    let len_u16 = sample.encode_utf16().count();
+                    input.replace_and_mark_text_in_range(
+                        None,
+                        sample,
+                        Some(len_u16..len_u16),
+                        window,
+                        cx,
+                    );
+                });
+            });
+            let snap = refresh_snap(&mut visual);
+            assert_all_within_bounds(&snap);
+
+            let marked = snap.marked_text.as_ref().unwrap();
+            let shift_dp = marked.width_dp;
+            let grid_right_dp = snap.grid.col_x_dp(cols);
+            let pane_right_dp = round_half_toward_zero(
+                f32::from(snap.pane_bounds.right()) * snap.grid.scale_factor,
+            ) as i32;
+            let max_right_dp = grid_right_dp.min(pane_right_dp);
+
+            let fits = |col: usize, cell_cols: usize| {
+                snap.grid.col_x_dp(col + cell_cols).saturating_add(shift_dp) <= max_right_dp
+            };
+            let zhong_col = cursor_col;
+            let x_col = cursor_col + 2;
+            let wen_col = cursor_col + 3;
+            let bar_col = cursor_col + 5;
+            let y_col = cursor_col + 6;
+
+            // Detect the exact case where a wide char's start is inside the grid
+            // (`left_dp < max_right_dp`) while its 2nd column would cross the right edge.
+            for wide_col in [zhong_col, wen_col] {
+                let left_dp = snap.grid.col_x_dp(wide_col).saturating_add(shift_dp);
+                let right_dp = snap.grid.col_x_dp(wide_col + 2).saturating_add(shift_dp);
+                if left_dp < max_right_dp && right_dp > max_right_dp {
+                    saw_partial_wide_clip = true;
+                }
+            }
+            if snap.grid.col_x_dp(cursor_col).saturating_add(shift_dp) > max_right_dp {
+                saw_full_right_edge_overflow = true;
+            }
+
+            // Prefix stays intact and unshifted at every composition length.
+            let prefix_span = snap
+                .ascii_spans
+                .iter()
+                .find(|s| s.row == 0 && s.col == 0)
+                .expect("prefix span must remain visible");
+            assert_eq!(prefix_span.text, prefix);
+            assert_eq!(prefix_span.x_offset_dp, 0);
+
+            // Wide CJK cells: present iff both columns fit intact.
+            let mut expected_non_ascii = Vec::new();
+            if fits(zhong_col, 2) {
+                expected_non_ascii.push((zhong_col, shift_dp));
+            }
+            if fits(wen_col, 2) {
+                expected_non_ascii.push((wen_col, shift_dp));
+            }
+            let actual_non_ascii: Vec<_> = snap
+                .non_ascii_cells
+                .iter()
+                .filter(|c| c.row == 0)
+                .map(|c| (c.col, c.x_offset_dp))
+                .collect();
+            assert_eq!(
+                actual_non_ascii, expected_non_ascii,
+                "wide trailing cells mismatch for sample={sample:?} (shift_dp={shift_dp}, cols={cols})"
+            );
+
+            // Trailing ASCII cells `x` and `y`: present iff they fit.
+            let has_x = snap.ascii_spans.iter().any(|s| {
+                s.row == 0 && s.col == x_col && s.text == "x" && s.x_offset_dp == shift_dp
+            });
+            assert_eq!(has_x, fits(x_col, 1), "sample={sample:?}");
+            let has_y = snap.ascii_spans.iter().any(|s| {
+                s.row == 0 && s.col == y_col && s.text == "y" && s.x_offset_dp == shift_dp
+            });
+            assert_eq!(has_y, fits(y_col, 1), "sample={sample:?}");
+
+            // Procedural box-drawing cell `│`: present iff it fits, and shifted identically.
+            if fits(bar_col, 1) {
+                assert_eq!(
+                    snap.procedural_bounds,
+                    vec![snap
+                        .grid
+                        .span_bounds_shifted(0, bar_col, bar_col + 1, shift_dp)],
+                    "sample={sample:?}"
+                );
+            } else {
+                assert!(snap.procedural_bounds.is_empty(), "sample={sample:?}");
+            }
+        }
+        assert!(
+            saw_partial_wide_clip,
+            "test sweep must exercise a wide glyph straddling the right edge"
+        );
+        assert!(
+            saw_full_right_edge_overflow,
+            "test sweep must exercise marked text extending past the right edge"
+        );
+
+        // Cancel composition: every trailing cell reappears intact at its original column.
+        visual.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "", None, window, cx);
+            });
+        });
+        let restored = refresh_snap(&mut visual);
+        assert!(restored.marked_text.is_none());
+        assert_all_within_bounds(&restored);
+        assert_eq!(
+            restored
+                .non_ascii_cells
+                .iter()
+                .filter(|c| c.row == 0)
+                .map(|c| (c.col, c.x_offset_dp))
+                .collect::<Vec<_>>(),
+            vec![(cursor_col, 0), (cursor_col + 3, 0)]
+        );
+        assert_eq!(
+            restored.procedural_bounds,
+            vec![restored.grid.span_bounds(0, cursor_col + 5, cursor_col + 6)]
+        );
+        assert!(restored
+            .ascii_spans
+            .iter()
+            .any(|s| s.row == 0 && s.col == cols - 1 && s.text == "y" && s.x_offset_dp == 0));
+
+        // Cursor on the wide-glyph spacer (`中` tail at `cursor_col + 1`):
+        // marked origin and shift boundary must step back to the lead column so
+        // the entire wide glyph shifts intact rather than being half-covered.
+        let tail_col = cursor_col + 1;
+        let move_to_tail = format!("\x1b[1;{}H", tail_col + 1);
+        emit_output(&runtime, &terminal, move_to_tail.as_bytes(), |t| {
+            let snap = t.viewport_snapshot();
+            let view = snap.view();
+            let point = GridPoint::new(Line(0), Column(tail_col));
+            view.cursor().point == point
+                && view
+                    .cell(point)
+                    .is_some_and(|cell| cell.flags().contains(Flags::WIDE_CHAR_SPACER))
+        });
+        visual.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "n", Some(1..1), window, cx);
+            });
+        });
+        let snap_tail = refresh_snap(&mut visual);
+        assert_all_within_bounds(&snap_tail);
+        let marked_tail = snap_tail.marked_text.as_ref().unwrap();
+        assert_eq!(
+            marked_tail.origin,
+            snap_tail.grid.cell_origin(0, cursor_col),
+            "marked origin must anchor at the wide glyph lead column"
+        );
+        assert_eq!(
+            snap_tail.cursor_cell,
+            Some(snap_tail.grid.cell_bounds(0, tail_col, 1)),
+            "raw cursor_cell must remain unchanged"
+        );
+        let prefix_tail = snap_tail
+            .ascii_spans
+            .iter()
+            .find(|s| s.row == 0 && s.col == 0)
+            .expect("prefix stays visible");
+        assert_eq!(
+            (prefix_tail.text.as_str(), prefix_tail.x_offset_dp),
+            (prefix.as_str(), 0)
+        );
+        assert!(
+            snap_tail.non_ascii_cells.iter().any(|c| c.row == 0
+                && c.col == cursor_col
+                && c.x_offset_dp == marked_tail.width_dp),
+            "entire wide glyph `中` must shift intact right of the marked quad"
+        );
+        visual.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "", None, window, cx);
+            });
+        });
+        let snap_tail_restored = refresh_snap(&mut visual);
+        assert!(snap_tail_restored.marked_text.is_none());
+        assert_eq!(
+            snap_tail_restored
+                .non_ascii_cells
+                .iter()
+                .filter(|c| c.row == 0)
+                .map(|c| (c.col, c.x_offset_dp))
+                .collect::<Vec<_>>(),
+            vec![(cursor_col, 0), (cursor_col + 3, 0)]
+        );
+
+        // Wide glyph ending at the right margin with pending wrap puts the raw
+        // cursor on its trailing spacer (`cols - 1`): the whole wide glyph drops
+        // cleanly during composition and restores intact on cancel.
+        let margin_lead = cols - 2;
+        let margin_prefix = "b".repeat(margin_lead);
+        let margin_payload = format!("\x1b[2J\x1b[H{margin_prefix}\u{4e2d}");
+        emit_output(&runtime, &terminal, margin_payload.as_bytes(), |t| {
+            let snap = t.viewport_snapshot();
+            let view = snap.view();
+            let tail = GridPoint::new(Line(0), Column(cols - 1));
+            snapshot_cell_char(t, 0, margin_lead) == Some('中')
+                && view.cursor().point == tail
+                && view
+                    .cell(tail)
+                    .is_some_and(|cell| cell.flags().contains(Flags::WIDE_CHAR_SPACER))
+        });
+        visual.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "n", Some(1..1), window, cx);
+            });
+        });
+        let snap_margin = refresh_snap(&mut visual);
+        assert_all_within_bounds(&snap_margin);
+        let marked_margin = snap_margin.marked_text.as_ref().unwrap();
+        assert_eq!(
+            marked_margin.origin,
+            snap_margin.grid.cell_origin(0, margin_lead)
+        );
+        assert_eq!(
+            snap_margin.cursor_cell,
+            Some(snap_margin.grid.cell_bounds(0, cols - 1, 1))
+        );
+        assert!(
+            snap_margin.non_ascii_cells.iter().all(|c| c.row != 0),
+            "right-margin wide glyph must drop intact rather than stay half-painted"
+        );
+        let margin_prefix_span = snap_margin
+            .ascii_spans
+            .iter()
+            .find(|s| s.row == 0 && s.col == 0)
+            .expect("prefix before right-margin wide glyph stays intact");
+        assert_eq!(
+            (
+                margin_prefix_span.text.as_str(),
+                margin_prefix_span.x_offset_dp
+            ),
+            (margin_prefix.as_str(), 0)
+        );
+        visual.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "", None, window, cx);
+            });
+        });
+        let snap_margin_restored = refresh_snap(&mut visual);
+        assert!(snap_margin_restored.marked_text.is_none());
+        assert_eq!(
+            snap_margin_restored
+                .non_ascii_cells
+                .iter()
+                .filter(|c| c.row == 0)
+                .map(|c| (c.col, c.x_offset_dp))
+                .collect::<Vec<_>>(),
+            vec![(margin_lead, 0)]
+        );
     }
 }
