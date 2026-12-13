@@ -2,9 +2,6 @@
 // Inter interface font, so the catalog machinery is intentionally unused.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
-#[cfg(all(target_os = "macos", not(test)))]
-use std::collections::BTreeMap;
-
 use gpui::{font, Font, FontFallbacks};
 #[cfg(target_os = "macos")]
 use gpui::{FontFeatures, FontStyle, FontWeight};
@@ -38,7 +35,7 @@ pub(crate) const SIZE_STEP: f32 = 0.5;
 /// face instead of inheriting the primary font's weight and slant.
 const POSTSCRIPT_PREFIX: &str = "ps:";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum UiFaceStyle {
     Normal,
     Italic,
@@ -81,23 +78,11 @@ impl UiFontCatalog {
     pub(crate) fn family(&self, name: &str) -> Option<&UiFontFamily> {
         self.families.iter().find(|family| family.name == name)
     }
+}
 
-    pub(crate) fn face_by_postscript(
-        &self,
-        postscript: &str,
-    ) -> Option<(&UiFontFamily, &UiFontFace)> {
-        self.families.iter().find_map(|family| {
-            family
-                .faces
-                .iter()
-                .find(|face| face.postscript_name == postscript)
-                .map(|face| (family, face))
-        })
-    }
-
-    fn is_loaded(&self) -> bool {
-        !self.families.is_empty()
-    }
+/// The catalog once the background load has found fonts.
+fn loaded(catalog: Option<&UiFontCatalog>) -> Option<&UiFontCatalog> {
+    catalog.filter(|catalog| !catalog.families.is_empty())
 }
 
 impl UiFontFamily {
@@ -107,32 +92,22 @@ impl UiFontFamily {
             .find(|face| face.postscript_name == postscript)
     }
 
-    fn nearest_face(&self, weight: u32, style: UiFaceStyle) -> Option<&UiFontFace> {
-        let mut candidates: Vec<&UiFontFace> = self
-            .faces
-            .iter()
-            .filter(|face| face.style == style)
-            .collect();
-        candidates
-            .drain(..)
-            .min_by_key(|face| (face.weight.abs_diff(weight), face.label.to_lowercase()))
+    fn saved_or_regular(&self, saved: Option<&str>) -> Option<&UiFontFace> {
+        saved
+            .and_then(|saved| self.face(saved))
             .or_else(|| self.regular_face())
     }
 
-    fn regular_face(&self) -> Option<&UiFontFace> {
+    /// The eligible face nearest `weight`, preferring `style`, then the label.
+    fn closest(
+        &self,
+        weight: u32,
+        style: UiFaceStyle,
+        eligible: impl Fn(&UiFontFace) -> bool,
+    ) -> Option<&UiFontFace> {
         self.faces
             .iter()
-            .filter(|face| face.style == UiFaceStyle::Normal)
-            .min_by_key(|face| (face.weight.abs_diff(400), face.label.to_lowercase()))
-            .or_else(|| self.faces.first())
-    }
-
-    #[cfg(target_os = "macos")]
-    fn nearest_chinese_face(&self, weight: u32, style: UiFaceStyle) -> Option<&UiFontFace> {
-        let mut candidates: Vec<&UiFontFace> =
-            self.faces.iter().filter(|face| face.chinese).collect();
-        candidates
-            .drain(..)
+            .filter(|face| eligible(face))
             .min_by_key(|face| {
                 (
                     face.weight.abs_diff(weight),
@@ -140,42 +115,53 @@ impl UiFontFamily {
                     face.label.to_lowercase(),
                 )
             })
-            .or_else(|| self.faces.iter().find(|face| face.chinese))
     }
-}
 
-#[cfg(all(target_os = "macos", not(test)))]
-fn lenient_font_traits(font: &font_kit::font::Font) -> bool {
-    use core_foundation::number::CFNumber;
-    use core_text::font_descriptor::{
-        kCTFontSlantTrait, kCTFontSymbolicTrait, kCTFontWeightTrait, kCTFontWidthTrait,
-    };
+    fn nearest_face(&self, weight: u32, style: UiFaceStyle) -> Option<&UiFontFace> {
+        self.closest(weight, style, |face| face.style == style)
+            .or_else(|| self.regular_face())
+    }
 
-    let traits = font.native_font().all_traits();
-    let has_number = |key| {
-        traits
-            .find(key)
-            .and_then(|value| value.downcast::<CFNumber>())
-            .is_some()
-    };
-    unsafe {
-        has_number(kCTFontSymbolicTrait)
-            && has_number(kCTFontWidthTrait)
-            && has_number(kCTFontWeightTrait)
-            && has_number(kCTFontSlantTrait)
+    fn regular_face(&self) -> Option<&UiFontFace> {
+        self.closest(400, UiFaceStyle::Normal, |face| {
+            face.style == UiFaceStyle::Normal
+        })
+        .or_else(|| self.faces.first())
     }
 }
 
 #[cfg(all(target_os = "macos", not(test)))]
 pub(crate) fn load_catalog() -> UiFontCatalog {
-    use font_kit::source::SystemSource;
+    use core_foundation::number::CFNumber;
+    use core_text::font_descriptor::{
+        kCTFontSlantTrait, kCTFontSymbolicTrait, kCTFontWeightTrait, kCTFontWidthTrait,
+    };
 
-    let mut families: BTreeMap<String, Vec<UiFontFace>> = BTreeMap::new();
-    for handle in SystemSource::new().all_fonts().unwrap_or_default() {
+    // font-kit panics reading the properties of a face whose Core Text traits
+    // are not numbers.
+    let trait_keys = unsafe {
+        [
+            kCTFontSymbolicTrait,
+            kCTFontWidthTrait,
+            kCTFontWeightTrait,
+            kCTFontSlantTrait,
+        ]
+    };
+    let mut families = std::collections::BTreeMap::<String, Vec<UiFontFace>>::new();
+    for handle in font_kit::source::SystemSource::new()
+        .all_fonts()
+        .unwrap_or_default()
+    {
         let Ok(font) = handle.load() else {
             continue;
         };
-        if !lenient_font_traits(&font) {
+        let traits = font.native_font().all_traits();
+        if !trait_keys.iter().all(|key| {
+            traits
+                .find(*key)
+                .and_then(|value| value.downcast::<CFNumber>())
+                .is_some()
+        }) {
             eprintln!("skipping a font with unreadable Core Text traits");
             continue;
         }
@@ -183,21 +169,18 @@ pub(crate) fn load_catalog() -> UiFontCatalog {
         if family.is_empty() || family.starts_with('.') {
             continue;
         }
-        let properties = font.properties();
+        let full_name = font.full_name();
         let postscript_name = font
             .postscript_name()
             .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| font.full_name());
+            .unwrap_or_else(|| full_name.clone());
         if postscript_name.is_empty() {
             continue;
         }
-        let full_name = font.full_name();
         let label = full_name
             .strip_prefix(&format!("{family} "))
-            .filter(|label| !label.is_empty())
             .unwrap_or_default()
             .to_owned();
-        let chinese = font.glyph_for_char('中').is_some() && font.glyph_for_char('文').is_some();
         let faces = families.entry(family).or_default();
         if faces
             .iter()
@@ -205,34 +188,24 @@ pub(crate) fn load_catalog() -> UiFontCatalog {
         {
             continue;
         }
+        let properties = font.properties();
         faces.push(UiFontFace {
             postscript_name,
             label,
             weight: (properties.weight.0.round() as u32).clamp(1, 1000),
             style: properties.style.into(),
-            chinese,
+            chinese: font.glyph_for_char('中').is_some() && font.glyph_for_char('文').is_some(),
         });
     }
 
     let mut families = families
         .into_iter()
         .map(|(name, mut faces)| {
-            faces.sort_by_key(|face| {
-                (
-                    face.weight,
-                    match face.style {
-                        UiFaceStyle::Normal => 0,
-                        UiFaceStyle::Italic => 1,
-                        UiFaceStyle::Oblique => 2,
-                    },
-                    face.label.to_lowercase(),
-                )
-            });
-            let chinese = faces.iter().any(|face| face.chinese);
+            faces.sort_by_key(|face| (face.weight, face.style, face.label.to_lowercase()));
             UiFontFamily {
+                chinese: faces.iter().any(|face| face.chinese),
                 name,
                 faces,
-                chinese,
             }
         })
         .collect::<Vec<_>>();
@@ -257,20 +230,34 @@ pub(crate) fn scale_for_size(size: f32) -> f32 {
     normalize_size(size) / DEFAULT_SIZE
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn chinese_family(settings: &AppSettings) -> &str {
+fn chinese_family(settings: &AppSettings) -> &str {
     settings
         .ui_font_chinese_family
         .as_deref()
         .unwrap_or(DEFAULT_CHINESE_FAMILY)
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn english_family(settings: &AppSettings) -> &str {
+fn english_family(settings: &AppSettings) -> &str {
     settings
         .ui_font_english_family
         .as_deref()
         .unwrap_or(DEFAULT_ENGLISH_FAMILY)
+}
+
+/// The family and saved face of one language's pickers.
+#[cfg(target_os = "macos")]
+fn selection(settings: &AppSettings, chinese: bool) -> (&str, Option<&str>) {
+    if chinese {
+        (
+            chinese_family(settings),
+            settings.ui_font_chinese_face.as_deref(),
+        )
+    } else {
+        (
+            english_family(settings),
+            settings.ui_font_english_face.as_deref(),
+        )
+    }
 }
 
 /// Whether a saved family has disappeared or cannot serve the selected
@@ -281,21 +268,13 @@ pub(crate) fn falls_back(
     catalog: Option<&UiFontCatalog>,
     chinese: bool,
 ) -> bool {
-    let Some(catalog) = catalog.filter(|catalog| catalog.is_loaded()) else {
-        return false;
-    };
-    let family = if chinese {
-        chinese_family(settings)
-    } else {
-        english_family(settings)
-    };
-    if family == SYSTEM_UI_FAMILY {
-        return false;
-    }
-    let Some(info) = catalog.family(family) else {
-        return true;
-    };
-    chinese && !info.chinese
+    let (family, _) = selection(settings, chinese);
+    loaded(catalog).is_some_and(|catalog| {
+        family != SYSTEM_UI_FAMILY
+            && catalog
+                .family(family)
+                .is_none_or(|info| chinese && !info.chinese)
+    })
 }
 
 /// Whether a saved face has disappeared from its still-installed family.
@@ -305,24 +284,11 @@ pub(crate) fn face_falls_back(
     catalog: Option<&UiFontCatalog>,
     chinese: bool,
 ) -> bool {
-    let Some(catalog) = catalog.filter(|catalog| catalog.is_loaded()) else {
-        return false;
-    };
-    let (family, face) = if chinese {
-        (
-            chinese_family(settings),
-            settings.ui_font_chinese_face.as_deref(),
-        )
-    } else {
-        (
-            english_family(settings),
-            settings.ui_font_english_face.as_deref(),
-        )
-    };
-    let Some(info) = catalog.family(family) else {
-        return false;
-    };
-    face.is_some_and(|face| info.face(face).is_none())
+    let (family, face) = selection(settings, chinese);
+    loaded(catalog)
+        .and_then(|catalog| catalog.family(family))
+        .zip(face)
+        .is_some_and(|(info, face)| info.face(face).is_none())
 }
 
 /// The face a family should show, preferring the saved face's weight and
@@ -332,53 +298,41 @@ pub(crate) fn matching_face_postscript(
     family: &str,
     previous_face: Option<&str>,
 ) -> Option<String> {
-    let catalog = catalog.filter(|catalog| catalog.is_loaded())?;
+    let catalog = loaded(catalog)?;
     let info = catalog.family(family)?;
-    if let Some(previous) = previous_face
-        && let Some(face) = info.face(previous)
-    {
+    if let Some(face) = previous_face.and_then(|previous| info.face(previous)) {
         return Some(face.postscript_name.clone());
     }
-    let previous = previous_face.and_then(|face| catalog.face_by_postscript(face));
-    let (weight, style) = previous.map_or((400, UiFaceStyle::Normal), |(_, face)| {
-        (face.weight, face.style)
-    });
+    let (weight, style) = previous_face
+        .and_then(|previous| {
+            catalog
+                .families
+                .iter()
+                .find_map(|family| family.face(previous))
+        })
+        .map_or((400, UiFaceStyle::Normal), |face| (face.weight, face.style));
     info.nearest_face(weight, style)
         .map(|face| face.postscript_name.clone())
 }
 
 pub(crate) fn chinese_family_names(catalog: Option<&UiFontCatalog>) -> Vec<String> {
-    catalog
-        .filter(|catalog| catalog.is_loaded())
+    family_names(catalog, true)
+}
+
+fn family_names(catalog: Option<&UiFontCatalog>, chinese_only: bool) -> Vec<String> {
+    loaded(catalog)
         .map(|catalog| {
             catalog
                 .families
                 .iter()
-                .filter(|family| family.chinese)
+                .filter(|family| family.chinese || !chinese_only)
                 .map(|family| family.name.clone())
                 .collect()
         })
         .unwrap_or_default()
 }
 
-pub(crate) fn family_names(catalog: Option<&UiFontCatalog>) -> Vec<String> {
-    catalog
-        .filter(|catalog| catalog.is_loaded())
-        .map(|catalog| {
-            catalog
-                .families
-                .iter()
-                .map(|family| family.name.clone())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn family_option(name: &str, unavailable: bool) -> SelectOption {
-    family_option_with_label(name, name, unavailable)
-}
-
-fn family_option_with_label(
+fn named_option(
     name: &str,
     label: impl Into<crate::i18n::Text>,
     unavailable: bool,
@@ -400,63 +354,47 @@ fn face_option(face: &UiFontFace) -> SelectOption {
     SelectOption::new(face.postscript_name.clone(), label)
 }
 
+/// The installed families, led on macOS by SF Pro Text for English and by a
+/// saved family that is no longer installed.
 fn family_options(
     requested: Option<&str>,
-    default: &str,
-    names: Vec<String>,
     catalog: Option<&UiFontCatalog>,
+    english: bool,
 ) -> Vec<SelectOption> {
-    let selected = requested.unwrap_or(default);
-    let mut options = Vec::with_capacity(names.len() + 1);
-    let selected_exists = names.iter().any(|name| name == selected);
-    if !selected_exists {
-        let unavailable = catalog.is_some_and(UiFontCatalog::is_loaded);
-        options.push(family_option(selected, unavailable));
+    let (selected, names) = if english {
+        (
+            requested.unwrap_or(DEFAULT_ENGLISH_FAMILY),
+            family_names(catalog, false),
+        )
+    } else {
+        (
+            requested.unwrap_or(DEFAULT_CHINESE_FAMILY),
+            chinese_family_names(catalog),
+        )
+    };
+    let mut options = Vec::with_capacity(names.len() + 2);
+    if english && cfg!(target_os = "macos") {
+        options.push(named_option(SYSTEM_UI_FAMILY, "SF Pro Text", false));
     }
-    options.extend(names.iter().map(|name| family_option(name, false)));
+    if !(english && selected == SYSTEM_UI_FAMILY) && !names.iter().any(|name| name == selected) {
+        options.push(named_option(selected, selected, loaded(catalog).is_some()));
+    }
+    options.extend(
+        names
+            .iter()
+            .map(|name| named_option(name, name.as_str(), false)),
+    );
     options
 }
 
-pub(crate) fn chinese_family_options(
-    requested: Option<&str>,
-    catalog: Option<&UiFontCatalog>,
-) -> Vec<SelectOption> {
-    let names = chinese_family_names(catalog);
-    family_options(requested, DEFAULT_CHINESE_FAMILY, names, catalog)
-}
-
-pub(crate) fn english_family_options(
-    requested: Option<&str>,
-    catalog: Option<&UiFontCatalog>,
-) -> Vec<SelectOption> {
-    let names = family_names(catalog);
-    let selected = requested.unwrap_or(DEFAULT_ENGLISH_FAMILY);
-    let mut options = Vec::with_capacity(names.len() + 1);
-    if cfg!(target_os = "macos") {
-        options.push(family_option_with_label(
-            SYSTEM_UI_FAMILY,
-            "SF Pro Text",
-            false,
-        ));
-    }
-    if selected != SYSTEM_UI_FAMILY && !names.iter().any(|name| name == selected) {
-        let unavailable = catalog.is_some_and(UiFontCatalog::is_loaded);
-        options.push(family_option(selected, unavailable));
-    }
-    options.extend(names.iter().map(|name| family_option(name, false)));
-    options
-}
-
-fn selected_face_options(
+fn face_options(
     saved: Option<&str>,
     family: &str,
     catalog: Option<&UiFontCatalog>,
 ) -> Vec<SelectOption> {
-    let faces = catalog
-        .filter(|catalog| catalog.is_loaded())
+    let faces = loaded(catalog)
         .and_then(|catalog| catalog.family(family))
-        .map(|family| family.faces.clone())
-        .unwrap_or_default();
+        .map_or(&[][..], |family| family.faces.as_slice());
     let mut options = Vec::with_capacity(faces.len() + 2);
     if faces.is_empty() {
         options.push(SelectOption::new(
@@ -464,19 +402,10 @@ fn selected_face_options(
             crate::i18n::message("appearance.regular"),
         ));
     }
-    let saved_exists = faces
-        .iter()
-        .any(|face| Some(face.postscript_name.as_str()) == saved);
     if let Some(saved) = saved
-        && !saved_exists
+        && !faces.iter().any(|face| face.postscript_name == saved)
     {
-        let option = SelectOption::new(saved.to_owned(), saved.to_owned());
-        let loaded = catalog.is_some_and(UiFontCatalog::is_loaded);
-        options.push(if loaded {
-            option.description(crate::i18n::message("appearance.font_unavailable"))
-        } else {
-            option
-        });
+        options.push(named_option(saved, saved, loaded(catalog).is_some()));
     }
     options.extend(faces.iter().map(face_option));
     options
@@ -484,7 +413,7 @@ fn selected_face_options(
 
 /// The selector value for a family's face. With no explicit choice, show the
 /// face the renderer would use, so the picker never needs a synthetic option.
-pub(crate) fn face_selector_value(
+fn face_selector_value(
     saved: Option<&str>,
     family: &str,
     catalog: Option<&UiFontCatalog>,
@@ -492,126 +421,71 @@ pub(crate) fn face_selector_value(
     if let Some(saved) = saved {
         return saved.to_owned();
     }
-    catalog
-        .filter(|catalog| catalog.is_loaded())
+    loaded(catalog)
         .and_then(|catalog| catalog.family(family))
         .and_then(UiFontFamily::regular_face)
         .map(|face| face.postscript_name.clone())
         .unwrap_or_default()
 }
 
-pub(crate) fn chinese_face_options(
-    saved: Option<&str>,
-    family: &str,
+/// The value and options of the Chinese family, Chinese face, English family
+/// and English face selectors, in that order.
+pub(crate) fn selector_states(
+    settings: &AppSettings,
     catalog: Option<&UiFontCatalog>,
-) -> Vec<SelectOption> {
-    selected_face_options(saved, family, catalog)
+) -> [(String, Vec<SelectOption>); 4] {
+    let (chinese, english) = (chinese_family(settings), english_family(settings));
+    let chinese_face = settings.ui_font_chinese_face.as_deref();
+    let english_face = settings.ui_font_english_face.as_deref();
+    [
+        (
+            chinese.to_owned(),
+            family_options(settings.ui_font_chinese_family.as_deref(), catalog, false),
+        ),
+        (
+            face_selector_value(chinese_face, chinese, catalog),
+            face_options(chinese_face, chinese, catalog),
+        ),
+        (
+            english.to_owned(),
+            family_options(settings.ui_font_english_family.as_deref(), catalog, true),
+        ),
+        (
+            face_selector_value(english_face, english, catalog),
+            face_options(english_face, english, catalog),
+        ),
+    ]
 }
 
-pub(crate) fn english_face_options(
-    saved: Option<&str>,
-    family: &str,
-    catalog: Option<&UiFontCatalog>,
-) -> Vec<SelectOption> {
-    selected_face_options(saved, family, catalog)
-}
+/// The settings the interface font and its selectors are built from. They are
+/// rebuilt only when these change, not on every render or settings change.
+#[derive(Default)]
+pub(crate) struct UiFontInputs([Option<String>; 4], bool, bool);
 
-pub(crate) fn app_font(settings: &AppSettings, catalog: Option<&UiFontCatalog>) -> Font {
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (settings, catalog);
-        let mut primary = font("Inter");
-        primary.fallbacks = Some(FontFallbacks::from_fonts(
-            runner_app::platform_fonts::APP_FONT_FALLBACKS
-                .iter()
-                .map(|family| (*family).to_owned())
-                .collect(),
-        ));
-        primary
-    }
-    #[cfg(target_os = "macos")]
-    {
-        app_font_macos(settings, catalog)
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn app_font_macos(settings: &AppSettings, catalog: Option<&UiFontCatalog>) -> Font {
-    let catalog = catalog.filter(|catalog| catalog.is_loaded());
-    let english_family = resolved_family(
-        catalog,
-        english_family(settings),
-        DEFAULT_ENGLISH_FAMILY,
-        false,
-    );
-    let chinese_family = resolved_family(
-        catalog,
-        chinese_family(settings),
-        DEFAULT_CHINESE_FAMILY,
-        true,
-    );
-
-    let english_face = catalog.and_then(|catalog| {
-        let family = catalog.family(english_family)?;
-        family
-            .faces
-            .iter()
-            .find(|face| {
-                Some(face.postscript_name.as_str()) == settings.ui_font_english_face.as_deref()
-            })
-            .or_else(|| family.regular_face())
-    });
-
-    let chinese_face = catalog.and_then(|catalog| {
-        let family = catalog.family(chinese_family)?;
-        family
-            .faces
-            .iter()
-            .find(|face| {
-                Some(face.postscript_name.as_str()) == settings.ui_font_chinese_face.as_deref()
-            })
-            .or_else(|| family.regular_face())
-    });
-
-    let mut primary = font(
-        english_face
-            .map(|face| format!("{POSTSCRIPT_PREFIX}{}", face.postscript_name))
-            .unwrap_or_else(|| english_family.to_owned()),
-    );
-    if let Some(face) = english_face {
-        primary.weight = FontWeight(face.weight as f32);
-        primary.style = match face.style {
-            UiFaceStyle::Normal => FontStyle::Normal,
-            UiFaceStyle::Italic => FontStyle::Italic,
-            UiFaceStyle::Oblique => FontStyle::Oblique,
-        };
-    }
-
-    // Include the smoothing state in the font key so a toggle does not reuse
-    // glyphs rasterized under the previous `shouldSmoothFonts` setting.
-    let smoothing_tag = if settings.ui_font_smoothing { 1 } else { 0 };
-    primary.features = FontFeatures(std::sync::Arc::new(vec![(
-        "zzzz".to_owned(),
-        smoothing_tag,
-    )]));
-
-    let mut fallbacks = Vec::new();
-    if let Some(face) = chinese_face {
-        fallbacks.push(format!("{POSTSCRIPT_PREFIX}{}", face.postscript_name));
-        if !face.chinese
-            && let Some(fallback) = catalog
-                .and_then(|catalog| catalog.family(chinese_family))
-                .and_then(|family| family.nearest_chinese_face(face.weight, face.style))
-            && fallback.postscript_name != face.postscript_name
-        {
-            fallbacks.push(format!("{POSTSCRIPT_PREFIX}{}", fallback.postscript_name));
+impl UiFontInputs {
+    /// Records the current inputs, returning whether they changed.
+    pub(crate) fn update(&mut self, settings: &AppSettings, catalog_loaded: bool) -> bool {
+        let names = [
+            settings.ui_font_chinese_family.as_deref(),
+            settings.ui_font_chinese_face.as_deref(),
+            settings.ui_font_english_family.as_deref(),
+            settings.ui_font_english_face.as_deref(),
+        ];
+        let changed = !self.0.iter().map(Option::as_deref).eq(names)
+            || self.1 != settings.ui_font_smoothing
+            || self.2 != catalog_loaded;
+        if changed {
+            *self = Self(
+                names.map(|name| name.map(str::to_owned)),
+                settings.ui_font_smoothing,
+                catalog_loaded,
+            );
         }
-    } else if catalog
-        .and_then(|catalog| catalog.family(chinese_family))
-        .is_some()
-    {
-        fallbacks.push(chinese_family.to_owned());
+        changed
     }
+}
+
+fn with_platform_fallbacks(mut primary: Font, mut fallbacks: Vec<String>) -> Font {
     fallbacks.extend(
         runner_app::platform_fonts::APP_FONT_FALLBACKS
             .iter()
@@ -621,29 +495,86 @@ fn app_font_macos(settings: &AppSettings, catalog: Option<&UiFontCatalog>) -> Fo
     primary
 }
 
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn app_font(_settings: &AppSettings, _catalog: Option<&UiFontCatalog>) -> Font {
+    with_platform_fallbacks(font("Inter"), Vec::new())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn app_font(settings: &AppSettings, catalog: Option<&UiFontCatalog>) -> Font {
+    let postscript = |face: &UiFontFace| format!("{POSTSCRIPT_PREFIX}{}", face.postscript_name);
+    let catalog = loaded(catalog);
+    let (english_family, english) = resolved_family(
+        catalog,
+        english_family(settings),
+        DEFAULT_ENGLISH_FAMILY,
+        false,
+    );
+    let (chinese_family, chinese) = resolved_family(
+        catalog,
+        chinese_family(settings),
+        DEFAULT_CHINESE_FAMILY,
+        true,
+    );
+    let english_face = english
+        .and_then(|family| family.saved_or_regular(settings.ui_font_english_face.as_deref()));
+    let chinese_face = chinese
+        .and_then(|family| family.saved_or_regular(settings.ui_font_chinese_face.as_deref()));
+
+    let mut primary = font(english_face.map_or_else(|| english_family.to_owned(), postscript));
+    if let Some(face) = english_face {
+        primary.weight = FontWeight(face.weight as f32);
+        primary.style = match face.style {
+            UiFaceStyle::Normal => FontStyle::Normal,
+            UiFaceStyle::Italic => FontStyle::Italic,
+            UiFaceStyle::Oblique => FontStyle::Oblique,
+        };
+    }
+    // Include the smoothing state in the font key so a toggle does not reuse
+    // glyphs rasterized under the previous `shouldSmoothFonts` setting.
+    primary.features = FontFeatures(std::sync::Arc::new(vec![(
+        "zzzz".to_owned(),
+        settings.ui_font_smoothing.into(),
+    )]));
+
+    let mut fallbacks = Vec::new();
+    if let Some(face) = chinese_face {
+        fallbacks.push(postscript(face));
+        // A Latin-only face in a Chinese family still needs a face for Han.
+        if let Some(cover) = chinese
+            .filter(|_| !face.chinese)
+            .and_then(|family| family.closest(face.weight, face.style, |face| face.chinese))
+            .filter(|cover| cover.postscript_name != face.postscript_name)
+        {
+            fallbacks.push(postscript(cover));
+        }
+    } else if chinese.is_some() {
+        fallbacks.push(chinese_family.to_owned());
+    }
+    with_platform_fallbacks(primary, fallbacks)
+}
+
+/// The requested family when installed (and covering Chinese where needed),
+/// else the default, else the system UI font.
 #[cfg(target_os = "macos")]
 fn resolved_family<'a>(
     catalog: Option<&'a UiFontCatalog>,
     requested: &'a str,
     default: &'a str,
     chinese: bool,
-) -> &'a str {
+) -> (&'a str, Option<&'a UiFontFamily>) {
     let Some(catalog) = catalog else {
-        return requested;
+        return (requested, None);
     };
-    if catalog
-        .family(requested)
-        .is_some_and(|family| !chinese || family.chinese)
-    {
-        return requested;
-    }
-    if catalog
-        .family(default)
-        .is_some_and(|family| !chinese || family.chinese)
-    {
-        return default;
-    }
-    ".SystemUIFont"
+    [requested, default]
+        .into_iter()
+        .find_map(|name| {
+            catalog
+                .family(name)
+                .filter(|family| !chinese || family.chinese)
+                .map(|family| (name, Some(family)))
+        })
+        .unwrap_or_else(|| (SYSTEM_UI_FAMILY, catalog.family(SYSTEM_UI_FAMILY)))
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -871,13 +802,13 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn english_family_options_offer_the_system_ui_font() {
-        let options = english_family_options(None, Some(&catalog()));
+        let options = family_options(None, Some(&catalog()), true);
         assert_eq!(options[0].value, SYSTEM_UI_FAMILY);
         assert_eq!(options[0].label, "SF Pro Text");
         assert!(options.iter().any(|option| option.value == "PingFang SC"));
         assert!(options.iter().all(|option| option.leading.is_none()));
 
-        let faces = english_face_options(None, "PingFang SC", Some(&catalog()));
+        let faces = face_options(None, "PingFang SC", Some(&catalog()));
         assert!(!faces.is_empty());
         assert!(faces.iter().all(|option| option.leading.is_none()));
     }
@@ -885,7 +816,7 @@ mod tests {
     #[test]
     fn face_options_only_include_installed_faces() {
         let catalog = catalog();
-        let options = chinese_face_options(None, "PingFang SC", Some(&catalog));
+        let options = face_options(None, "PingFang SC", Some(&catalog));
         assert_eq!(
             options
                 .iter()
@@ -902,7 +833,7 @@ mod tests {
             "PingFangSC-Semibold"
         );
 
-        let loading = chinese_face_options(None, "PingFang SC", None);
+        let loading = face_options(None, "PingFang SC", None);
         assert_eq!(loading.len(), 1);
         assert_eq!(loading[0].value, "");
         assert_eq!(face_selector_value(None, "PingFang SC", None), "");

@@ -55,13 +55,7 @@ use crate::theme::{DarkTheme, LightTheme, ThemeIntent};
 
 use crate::ui::overlay::{ConfirmDialog, ConfirmDialogState};
 
-#[cfg(target_os = "macos")]
-use crate::ui_fonts::face_falls_back;
-use crate::ui_fonts::{
-    chinese_face_options, chinese_family_options, english_face_options, english_family_options,
-    face_selector_value, matching_face_postscript, normalize_size, DEFAULT_CHINESE_FAMILY,
-    DEFAULT_ENGLISH_FAMILY,
-};
+use crate::ui_fonts::{matching_face_postscript, normalize_size, UiFontInputs};
 
 use crate::*;
 
@@ -192,26 +186,20 @@ impl SettingsPane {
                 "settings.file_link_open_in",
                 "settings.file_link_editor",
             ],
-            #[cfg(target_os = "macos")]
             Self::Appearance => &[
                 "appearance.mode",
                 "ui.theme",
                 "ui.window_material",
+                #[cfg(target_os = "macos")]
                 "appearance.interface_font",
+                #[cfg(target_os = "macos")]
                 "appearance.chinese_font",
+                #[cfg(target_os = "macos")]
                 "appearance.english_font",
+                #[cfg(target_os = "macos")]
                 "appearance.interface_font_size",
+                #[cfg(target_os = "macos")]
                 "appearance.font_smoothing",
-                "appearance.light_mode_theme",
-                "appearance.dark_mode_theme",
-                "ui.light_theme",
-                "ui.dark_theme",
-            ],
-            #[cfg(not(target_os = "macos"))]
-            Self::Appearance => &[
-                "appearance.mode",
-                "ui.theme",
-                "ui.window_material",
                 "appearance.light_mode_theme",
                 "appearance.dark_mode_theme",
                 "ui.light_theme",
@@ -408,6 +396,8 @@ pub(crate) struct SettingsState {
     /// A focused field may hold this stale text while another window changes the
     /// size; committing it unchanged must not overwrite the newer value.
     ui_font_size_synced: String,
+    /// What the interface-font selectors were last built from.
+    ui_font_inputs: UiFontInputs,
     pub(crate) appearance_confirm: ConfirmDialogState,
     terminal_cursor: Entity<StyledSelect>,
     terminal_scrollback: Entity<StyledSelect>,
@@ -557,77 +547,42 @@ impl SettingsState {
         let terminal_cjk_font = settings_select(
             &root,
             "settings-terminal-cjk-font",
-            terminal_cjk_font_value(settings.terminal_cjk_font_family.as_deref()),
+            settings
+                .terminal_cjk_font_family
+                .clone()
+                .unwrap_or_default(),
             terminal_cjk_font_options(settings.terminal_cjk_font_family.as_deref(), cx),
             SettingsSelection::TerminalCjkFont,
             cx,
         );
         let ui_catalog = crate::terminal::fonts::FontFamilyCache::loaded(cx)
             .and_then(|families| families.ui_catalog.as_ref());
-        let ui_chinese_family = settings
-            .ui_font_chinese_family
-            .as_deref()
-            .unwrap_or(DEFAULT_CHINESE_FAMILY);
-        let ui_english_family = settings
-            .ui_font_english_family
-            .as_deref()
-            .unwrap_or(DEFAULT_ENGLISH_FAMILY);
-        let ui_chinese_face_value = face_selector_value(
-            settings.ui_font_chinese_face.as_deref(),
-            ui_chinese_family,
-            ui_catalog,
-        );
-        let ui_english_face_value = face_selector_value(
-            settings.ui_font_english_face.as_deref(),
-            ui_english_family,
-            ui_catalog,
-        );
-        let ui_chinese_family_options =
-            chinese_family_options(settings.ui_font_chinese_family.as_deref(), ui_catalog);
-        let ui_chinese_face_options = chinese_face_options(
-            settings.ui_font_chinese_face.as_deref(),
-            ui_chinese_family,
-            ui_catalog,
-        );
-        let ui_english_family_options =
-            english_family_options(settings.ui_font_english_family.as_deref(), ui_catalog);
-        let ui_english_face_options = english_face_options(
-            settings.ui_font_english_face.as_deref(),
-            ui_english_family,
-            ui_catalog,
-        );
-        let ui_font_chinese_family = settings_select(
-            &root,
-            "settings-ui-font-chinese-family",
-            ui_chinese_family,
-            ui_chinese_family_options,
-            SettingsSelection::UiFontChineseFamily,
-            cx,
-        );
-        let ui_font_chinese_face = settings_select(
-            &root,
-            "settings-ui-font-chinese-face",
-            ui_chinese_face_value,
-            ui_chinese_face_options,
-            SettingsSelection::UiFontChineseFace,
-            cx,
-        );
-        let ui_font_english_family = settings_select(
-            &root,
-            "settings-ui-font-english-family",
-            ui_english_family,
-            ui_english_family_options,
-            SettingsSelection::UiFontEnglishFamily,
-            cx,
-        );
-        let ui_font_english_face = settings_select(
-            &root,
-            "settings-ui-font-english-face",
-            ui_english_face_value,
-            ui_english_face_options,
-            SettingsSelection::UiFontEnglishFace,
-            cx,
-        );
+        let mut ui_font_inputs = UiFontInputs::default();
+        ui_font_inputs.update(settings, ui_catalog.is_some());
+        let mut ui_font_states = crate::ui_fonts::selector_states(settings, ui_catalog).into_iter();
+        let [ui_font_chinese_family, ui_font_chinese_face, ui_font_english_family, ui_font_english_face] =
+            [
+                (
+                    "settings-ui-font-chinese-family",
+                    SettingsSelection::UiFontChineseFamily,
+                ),
+                (
+                    "settings-ui-font-chinese-face",
+                    SettingsSelection::UiFontChineseFace,
+                ),
+                (
+                    "settings-ui-font-english-family",
+                    SettingsSelection::UiFontEnglishFamily,
+                ),
+                (
+                    "settings-ui-font-english-face",
+                    SettingsSelection::UiFontEnglishFace,
+                ),
+            ]
+            .map(|(id, selection)| {
+                let (value, options) = ui_font_states.next().expect("one state per selector");
+                settings_select(&root, id, value, options, selection, cx)
+            });
         let size_commit_root = root.downgrade();
         let ui_font_size_input = cx.new(|input_cx| {
             TextField::new(
@@ -859,6 +814,7 @@ impl SettingsState {
             ui_font_english_face,
             ui_font_size_input,
             ui_font_size_synced: format!("{:.1}", settings.ui_font_size),
+            ui_font_inputs,
             appearance_confirm: ConfirmDialogState::default(),
             terminal_cursor,
             terminal_scrollback,
@@ -1011,10 +967,6 @@ fn settings_content_column(
                         .child(scrollbar),
                 ),
         )
-}
-
-fn terminal_cjk_font_value(family: Option<&str>) -> String {
-    family.unwrap_or_default().to_owned()
 }
 
 /// Every installed family, since a Chinese fallback need not be monospaced;
@@ -1433,15 +1385,17 @@ impl NativeRoot {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let catalog = crate::terminal::fonts::FontFamilyCache::loaded(cx)
-            .and_then(|families| families.ui_catalog.as_ref());
-        let (chinese_face, english_face) = {
-            let settings = self.settings(cx);
-            (
-                matching_face_postscript(catalog, value, settings.ui_font_chinese_face.as_deref()),
-                matching_face_postscript(catalog, value, settings.ui_font_english_face.as_deref()),
-            )
+        // A new interface family keeps the face nearest the saved one.
+        let saved_face = match selection {
+            SettingsSelection::UiFontChineseFamily => Some(&self.settings(cx).ui_font_chinese_face),
+            SettingsSelection::UiFontEnglishFamily => Some(&self.settings(cx).ui_font_english_face),
+            _ => None,
         };
+        let matched_face = saved_face.and_then(|saved| {
+            let catalog = crate::terminal::fonts::FontFamilyCache::loaded(cx)
+                .and_then(|families| families.ui_catalog.as_ref());
+            matching_face_postscript(catalog, value, saved.as_deref())
+        });
         let changed = self.update_app_settings(cx, true, |settings| match selection {
             SettingsSelection::Language => i18n::Language::ALL
                 .into_iter()
@@ -1462,7 +1416,7 @@ impl NativeRoot {
             ),
             SettingsSelection::UiFontChineseFamily => {
                 update_if_changed(&mut settings.ui_font_chinese_family, Some(value.to_owned()))
-                    | update_if_changed(&mut settings.ui_font_chinese_face, chinese_face.clone())
+                    | update_if_changed(&mut settings.ui_font_chinese_face, matched_face)
             }
             SettingsSelection::UiFontChineseFace => update_if_changed(
                 &mut settings.ui_font_chinese_face,
@@ -1470,7 +1424,7 @@ impl NativeRoot {
             ),
             SettingsSelection::UiFontEnglishFamily => {
                 update_if_changed(&mut settings.ui_font_english_family, Some(value.to_owned()))
-                    | update_if_changed(&mut settings.ui_font_english_face, english_face.clone())
+                    | update_if_changed(&mut settings.ui_font_english_face, matched_face)
             }
             SettingsSelection::UiFontEnglishFace => update_if_changed(
                 &mut settings.ui_font_english_face,
@@ -1542,7 +1496,7 @@ impl NativeRoot {
         self.settings_page
             .terminal_cjk_font
             .update(cx, |select, cx| {
-                select.set_value(terminal_cjk_font_value(cjk_family.as_deref()), cx);
+                select.set_value(cjk_family.unwrap_or_default(), cx);
                 select.set_options(cjk_options, cx);
             });
         self.sync_ui_font_options(cx);
@@ -1550,75 +1504,35 @@ impl NativeRoot {
     }
 
     fn sync_ui_font_options(&self, cx: &mut Context<Self>) {
-        let settings = self.settings(cx);
         let catalog = crate::terminal::fonts::FontFamilyCache::loaded(cx)
             .and_then(|families| families.ui_catalog.as_ref());
-        let ui_chinese_family = settings.ui_font_chinese_family.clone();
-        let ui_chinese_face = settings.ui_font_chinese_face.clone();
-        let ui_english_family = settings.ui_font_english_family.clone();
-        let ui_english_face = settings.ui_font_english_face.clone();
-        let ui_chinese_family_value = ui_chinese_family
-            .as_deref()
-            .unwrap_or(DEFAULT_CHINESE_FAMILY)
-            .to_owned();
-        let ui_english_family_value = ui_english_family
-            .as_deref()
-            .unwrap_or(DEFAULT_ENGLISH_FAMILY)
-            .to_owned();
-        let ui_chinese_family_options =
-            chinese_family_options(ui_chinese_family.as_deref(), catalog);
-        let ui_chinese_face_options = chinese_face_options(
-            ui_chinese_face.as_deref(),
-            &ui_chinese_family_value,
-            catalog,
-        );
-        let ui_chinese_face_value = face_selector_value(
-            ui_chinese_face.as_deref(),
-            &ui_chinese_family_value,
-            catalog,
-        );
-        let ui_english_face_value = face_selector_value(
-            ui_english_face.as_deref(),
-            &ui_english_family_value,
-            catalog,
-        );
-        let ui_english_family_options =
-            english_family_options(ui_english_family.as_deref(), catalog);
-        let ui_english_face_options = english_face_options(
-            ui_english_face.as_deref(),
-            &ui_english_family_value,
-            catalog,
-        );
-        self.settings_page
-            .ui_font_chinese_family
-            .update(cx, |select, cx| {
-                select.set_value(ui_chinese_family_value.clone(), cx);
-                select.set_options(ui_chinese_family_options, cx);
+        let states = crate::ui_fonts::selector_states(self.settings(cx), catalog);
+        let page = &self.settings_page;
+        for ((value, options), select) in states.into_iter().zip([
+            &page.ui_font_chinese_family,
+            &page.ui_font_chinese_face,
+            &page.ui_font_english_family,
+            &page.ui_font_english_face,
+        ]) {
+            select.update(cx, |select, cx| {
+                select.set_value(value, cx);
+                select.set_options(options, cx);
             });
-        self.settings_page
-            .ui_font_chinese_face
-            .update(cx, |select, cx| {
-                select.set_value(ui_chinese_face_value, cx);
-                select.set_options(ui_chinese_face_options, cx);
-            });
-        self.settings_page
-            .ui_font_english_family
-            .update(cx, |select, cx| {
-                select.set_value(ui_english_family_value.clone(), cx);
-                select.set_options(ui_english_family_options, cx);
-            });
-        self.settings_page
-            .ui_font_english_face
-            .update(cx, |select, cx| {
-                select.set_value(ui_english_face_value, cx);
-                select.set_options(ui_english_face_options, cx);
-            });
+        }
     }
 
     /// Sync interface-font controls changed by another window. Leave the size
     /// field alone while it has focus so an in-progress edit is not clobbered.
     pub(crate) fn sync_ui_font_controls(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.sync_ui_font_options(cx);
+        let catalog_loaded = crate::terminal::fonts::FontFamilyCache::loaded(cx)
+            .is_some_and(|families| families.ui_catalog.is_some());
+        if self
+            .settings_page
+            .ui_font_inputs
+            .update(self.settings(cx), catalog_loaded)
+        {
+            self.sync_ui_font_options(cx);
+        }
         let input = self.settings_page.ui_font_size_input.clone();
         let focused = input.read(cx).focus_handle().is_focused(window);
         if !focused {
@@ -1826,7 +1740,7 @@ impl NativeRoot {
                 | update_if_changed(&mut settings.ui_font_size, crate::ui_fonts::DEFAULT_SIZE)
                 | update_if_changed(&mut settings.ui_font_smoothing, true)
         }) {
-            self.sync_terminal_font_options(cx);
+            self.sync_ui_font_options(cx);
             self.sync_ui_font_size_input(cx);
             cx.refresh_windows();
             cx.notify();

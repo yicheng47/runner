@@ -1162,17 +1162,14 @@ fn cell_text(c: char, zerowidth: Option<&[char]>) -> Option<String> {
 fn is_chinese_glyph(c: char) -> bool {
     matches!(
         c as u32,
-        0x2E80..=0x2EFF
-            | 0x2F00..=0x2FDF
+        0x2E80..=0x2FDF
             | 0x2FF0..=0x2FFF
             | 0x3000..=0x3003
             | 0x3005
-            | 0x3007
-            | 0x3008..=0x3011
+            | 0x3007..=0x3011
             | 0x3014..=0x301B
             | 0x301D..=0x301F
-            | 0x3021..=0x3029
-            | 0x302A..=0x302D
+            | 0x3021..=0x302D
             | 0x3038..=0x303B
             | 0x3400..=0x4DBF
             | 0x4E00..=0x9FFF
@@ -1184,8 +1181,7 @@ fn is_chinese_glyph(c: char) -> bool {
             | 0xFF5B..=0xFF60
             | 0xFFE0..=0xFFE6
             | 0x20000..=0x2FA1F
-            | 0x30000..=0x323AF
-            | 0x323B0..=0x33479
+            | 0x30000..=0x33479
     )
 }
 

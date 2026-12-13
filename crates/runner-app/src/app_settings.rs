@@ -65,9 +65,7 @@ pub fn configure_terminal(
 /// font catalog loads, the requested family names are still usable; once it
 /// has loaded, missing families fall back to the platform UI font.
 pub fn app_font(settings: &AppSettings, cx: &gpui::App) -> Font {
-    let catalog = crate::terminal::fonts::FontFamilyCache::loaded(cx)
-        .and_then(|families| families.ui_catalog.as_ref());
-    crate::ui_fonts::app_font(settings, catalog)
+    crate::terminal::fonts::FontFamilyCache::app_font(settings, cx)
 }
 
 fn normalize_optional_font_name(name: Option<String>) -> Option<String> {

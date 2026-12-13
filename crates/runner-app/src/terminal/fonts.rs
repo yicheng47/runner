@@ -7,7 +7,9 @@ use std::sync::OnceLock;
 #[cfg(windows)]
 use std::sync::{Arc, Mutex};
 
-use gpui::{font, px, App, AppContext, Context, Entity, Global, Task, TextSystem};
+use std::cell::RefCell;
+
+use gpui::{font, px, App, AppContext, Context, Entity, Font, Global, Task, TextSystem};
 #[cfg(any(windows, test))]
 use gpui::{FontId, GlyphId, LineLayout};
 #[cfg(windows)]
@@ -110,6 +112,9 @@ pub(crate) struct FontFamilies {
 
 pub(crate) struct FontFamilyCache {
     pub(crate) families: Option<FontFamilies>,
+    /// The interface font last resolved, reused while its inputs are unchanged:
+    /// the root view asks for it on every render.
+    app_font: RefCell<(crate::ui_fonts::UiFontInputs, Option<Font>)>,
     _task: Task<()>,
 }
 
@@ -140,6 +145,7 @@ impl FontFamilyCache {
             });
             Self {
                 families: None,
+                app_font: RefCell::default(),
                 _task: cx.spawn(async move |cache, cx| {
                     let families = load.await;
                     let _ = cache.update(cx, |cache, cx| {
@@ -152,6 +158,24 @@ impl FontFamilyCache {
         });
         cx.set_global(GlobalFontFamilyCache(cache.clone()));
         cache
+    }
+
+    pub(crate) fn app_font(settings: &crate::app_settings::AppSettings, cx: &App) -> Font {
+        let Some(cache) = cx.try_global::<GlobalFontFamilyCache>() else {
+            return crate::ui_fonts::app_font(settings, None);
+        };
+        let cache = cache.0.read(cx);
+        let catalog = cache
+            .families
+            .as_ref()
+            .and_then(|families| families.ui_catalog.as_ref());
+        let mut memo = cache.app_font.borrow_mut();
+        let (inputs, font) = &mut *memo;
+        if inputs.update(settings, catalog.is_some()) {
+            *font = None;
+        }
+        font.get_or_insert_with(|| crate::ui_fonts::app_font(settings, catalog))
+            .clone()
     }
 
     pub(crate) fn loaded(cx: &App) -> Option<&FontFamilies> {
