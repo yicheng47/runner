@@ -325,10 +325,14 @@ impl AppleTextSystemState {
         features: &FontFeatures,
         fallbacks: Option<&FontFallbacks>,
     ) -> Result<FontId> {
-        let mut font = self
-            .system_source
-            .select_by_postscript_name(postscript_name)?
-            .load()?;
+        // Use Core Text's registered face, as `load_family` does: font-kit's
+        // `select_by_postscript_name` reads the whole font file into memory, and
+        // copies a collection once for each face it inspects.
+        let native = core_text::font::new_from_name(postscript_name, 16.)
+            .ok()
+            .filter(|font| font.postscript_name() == postscript_name)
+            .ok_or_else(|| anyhow!("no font has the PostScript name {postscript_name}"))?;
+        let mut font = unsafe { FontKitFont::from_native_font(&native) };
         apply_features_and_fallbacks(&mut font, features, fallbacks)?;
         let font_id = FontId(self.fonts.len());
         self.font_ids_by_postscript_name
@@ -1425,6 +1429,4 @@ mod tests {
         assert_eq!(layout.len, 0);
         assert!(layout.runs.is_empty());
     }
-
-
 }

@@ -23,7 +23,6 @@ pub use dispatcher::{AppleActivity, AppleDispatcher};
 #[cfg(feature = "font-kit")]
 pub use text_system::AppleTextSystem;
 
-
 #[inline]
 pub fn main_thread_marker() -> Option<MainThreadMarker> {
     thread_local! {
