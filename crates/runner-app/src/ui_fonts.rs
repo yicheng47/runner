@@ -195,7 +195,7 @@ pub(crate) fn load_catalog() -> UiFontCatalog {
         let label = full_name
             .strip_prefix(&format!("{family} "))
             .filter(|label| !label.is_empty())
-            .unwrap_or(&full_name)
+            .unwrap_or_default()
             .to_owned();
         let chinese = font.glyph_for_char('中').is_some() && font.glyph_for_char('文').is_some();
         let faces = families.entry(family).or_default();
@@ -392,7 +392,12 @@ fn family_option_with_label(
 }
 
 fn face_option(face: &UiFontFace) -> SelectOption {
-    SelectOption::new(face.postscript_name.clone(), face.label.clone())
+    let label = if face.label.is_empty() {
+        crate::i18n::message("appearance.regular")
+    } else {
+        face.label.clone().into()
+    };
+    SelectOption::new(face.postscript_name.clone(), label)
 }
 
 fn family_options(
@@ -453,10 +458,12 @@ fn selected_face_options(
         .map(|family| family.faces.clone())
         .unwrap_or_default();
     let mut options = Vec::with_capacity(faces.len() + 2);
-    options.push(SelectOption::new(
-        "",
-        crate::i18n::message("appearance.regular"),
-    ));
+    if faces.is_empty() {
+        options.push(SelectOption::new(
+            "",
+            crate::i18n::message("appearance.regular"),
+        ));
+    }
     let saved_exists = faces
         .iter()
         .any(|face| Some(face.postscript_name.as_str()) == saved);
@@ -473,6 +480,24 @@ fn selected_face_options(
     }
     options.extend(faces.iter().map(face_option));
     options
+}
+
+/// The selector value for a family's face. With no explicit choice, show the
+/// face the renderer would use, so the picker never needs a synthetic option.
+pub(crate) fn face_selector_value(
+    saved: Option<&str>,
+    family: &str,
+    catalog: Option<&UiFontCatalog>,
+) -> String {
+    if let Some(saved) = saved {
+        return saved.to_owned();
+    }
+    catalog
+        .filter(|catalog| catalog.is_loaded())
+        .and_then(|catalog| catalog.family(family))
+        .and_then(UiFontFamily::regular_face)
+        .map(|face| face.postscript_name.clone())
+        .unwrap_or_default()
 }
 
 pub(crate) fn chinese_face_options(
@@ -855,6 +880,41 @@ mod tests {
         let faces = english_face_options(None, "PingFang SC", Some(&catalog()));
         assert!(!faces.is_empty());
         assert!(faces.iter().all(|option| option.leading.is_none()));
+    }
+
+    #[test]
+    fn face_options_only_include_installed_faces() {
+        let catalog = catalog();
+        let options = chinese_face_options(None, "PingFang SC", Some(&catalog));
+        assert_eq!(
+            options
+                .iter()
+                .map(|option| option.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["PingFangSC-Regular", "PingFangSC-Semibold"]
+        );
+        assert_eq!(
+            face_selector_value(None, "PingFang SC", Some(&catalog)),
+            "PingFangSC-Regular"
+        );
+        assert_eq!(
+            face_selector_value(Some("PingFangSC-Semibold"), "PingFang SC", Some(&catalog)),
+            "PingFangSC-Semibold"
+        );
+
+        let loading = chinese_face_options(None, "PingFang SC", None);
+        assert_eq!(loading.len(), 1);
+        assert_eq!(loading[0].value, "");
+        assert_eq!(face_selector_value(None, "PingFang SC", None), "");
+    }
+
+    #[test]
+    fn a_face_without_a_style_name_is_labelled_regular() {
+        let option = face_option(&face("AndaleMono", "", 400, UiFaceStyle::Normal));
+        assert_eq!(
+            option.label,
+            crate::i18n::message("appearance.regular").resolve()
+        );
     }
 
     #[test]

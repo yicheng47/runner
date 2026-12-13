@@ -59,7 +59,8 @@ use crate::ui::overlay::{ConfirmDialog, ConfirmDialogState};
 use crate::ui_fonts::face_falls_back;
 use crate::ui_fonts::{
     chinese_face_options, chinese_family_options, english_face_options, english_family_options,
-    matching_face_postscript, normalize_size, DEFAULT_CHINESE_FAMILY, DEFAULT_ENGLISH_FAMILY,
+    face_selector_value, matching_face_postscript, normalize_size, DEFAULT_CHINESE_FAMILY,
+    DEFAULT_ENGLISH_FAMILY,
 };
 
 use crate::*;
@@ -571,6 +572,16 @@ impl SettingsState {
             .ui_font_english_family
             .as_deref()
             .unwrap_or(DEFAULT_ENGLISH_FAMILY);
+        let ui_chinese_face_value = face_selector_value(
+            settings.ui_font_chinese_face.as_deref(),
+            ui_chinese_family,
+            ui_catalog,
+        );
+        let ui_english_face_value = face_selector_value(
+            settings.ui_font_english_face.as_deref(),
+            ui_english_family,
+            ui_catalog,
+        );
         let ui_chinese_family_options =
             chinese_family_options(settings.ui_font_chinese_family.as_deref(), ui_catalog);
         let ui_chinese_face_options = chinese_face_options(
@@ -596,7 +607,7 @@ impl SettingsState {
         let ui_font_chinese_face = settings_select(
             &root,
             "settings-ui-font-chinese-face",
-            settings.ui_font_chinese_face.as_deref().unwrap_or(""),
+            ui_chinese_face_value,
             ui_chinese_face_options,
             SettingsSelection::UiFontChineseFace,
             cx,
@@ -612,7 +623,7 @@ impl SettingsState {
         let ui_font_english_face = settings_select(
             &root,
             "settings-ui-font-english-face",
-            settings.ui_font_english_face.as_deref().unwrap_or(""),
+            ui_english_face_value,
             ui_english_face_options,
             SettingsSelection::UiFontEnglishFace,
             cx,
@@ -1577,7 +1588,7 @@ impl NativeRoot {
         self.settings_page
             .ui_font_chinese_face
             .update(cx, |select, cx| {
-                select.set_value(ui_chinese_face.unwrap_or_default(), cx);
+                select.set_value(ui_chinese_face_value, cx);
                 select.set_options(ui_chinese_face_options, cx);
             });
         self.settings_page
@@ -1589,7 +1600,7 @@ impl NativeRoot {
         self.settings_page
             .ui_font_english_face
             .update(cx, |select, cx| {
-                select.set_value(ui_english_face.unwrap_or_default(), cx);
+                select.set_value(ui_english_face_value, cx);
                 select.set_options(ui_english_face_options, cx);
             });
     }
