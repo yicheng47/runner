@@ -1,4 +1,5 @@
 use super::{
+    direct_listener::{AcceptedDirect, HandshakeGuard},
     machine::Machine,
     pairing_window::{FinishGate, PairingWindow},
     trust::Trust,
@@ -10,7 +11,7 @@ use runner_core::{
         self,
         channel::{self, HostPair, NoiseKeys, Records, Reject, Transport},
     },
-    remote::{self, Control},
+    remote::{self, Control, DirectEndpoint, RouteKind},
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -29,6 +30,53 @@ use tokio::{
 use tokio_tungstenite::tungstenite::Message;
 
 pub(super) const MAX_CHANNELS: usize = 16;
+
+pub(super) type DirectEndpointProvider =
+    Arc<dyn Fn() -> (Option<DirectEndpoint>, Option<DirectEndpoint>) + Send + Sync>;
+
+pub(super) type RouteUsageRecorder = Arc<dyn Fn(RouteKind) + Send + Sync>;
+
+pub(super) enum ChannelSink {
+    Relay {
+        channel: u32,
+        instance: u64,
+        tx: mpsc::Sender<Event>,
+    },
+    Direct {
+        tx: mpsc::Sender<Message>,
+    },
+}
+
+impl ChannelSink {
+    pub(super) fn encode_relay(channel: u32, frame: &[u8]) -> Message {
+        Message::Binary(channel::wrap(channel, frame).into())
+    }
+
+    pub(super) fn encode_direct(frame: Vec<u8>) -> Message {
+        Message::Binary(frame.into())
+    }
+
+    pub(super) async fn send(&self, frame: Vec<u8>) -> Result<(), &'static str> {
+        match self {
+            Self::Relay {
+                channel,
+                instance,
+                tx,
+            } => tx
+                .send(Event::Send {
+                    channel: *channel,
+                    instance: *instance,
+                    frame,
+                })
+                .await
+                .map_err(|_| "route closed"),
+            Self::Direct { tx } => tx
+                .send(Self::encode_direct(frame))
+                .await
+                .map_err(|_| "route closed"),
+        }
+    }
+}
 
 pub(super) enum Event {
     Authenticated {
@@ -81,7 +129,8 @@ struct QueuedFrame {
 }
 struct Entry {
     instance: u64,
-    input: mpsc::UnboundedSender<QueuedFrame>,
+    route: RouteKind,
+    input: Option<mpsc::UnboundedSender<QueuedFrame>>,
     closing: Option<oneshot::Sender<companion::ClosingReason>>,
     budget: Arc<Semaphore>,
     abort: AbortHandle,
@@ -99,6 +148,9 @@ pub(super) struct Channels {
     linger: Arc<crate::companion::LingerStore>,
     initialize_slots: Arc<Semaphore>,
     initialize_timeout: Duration,
+    endpoint_provider: DirectEndpointProvider,
+    route_usage_recorder: Option<RouteUsageRecorder>,
+    next_direct_id: u32,
     pub(super) features: Vec<&'static str>,
 }
 
@@ -191,8 +243,30 @@ impl TrustWrites {
     }
     pub fn complete(
         self: &Arc<Self>,
-        mut completion: Completion,
+        completion: Completion,
         routes: Option<&mut Channels>,
+        machine: &mut Machine,
+        pairing_window: &PairingWindow,
+        root: &Path,
+        events: &crate::events::EventChannel,
+    ) {
+        self.complete_in_pools(
+            completion,
+            routes,
+            None,
+            machine,
+            pairing_window,
+            root,
+            events,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_in_pools(
+        self: &Arc<Self>,
+        mut completion: Completion,
+        relay_routes: Option<&mut Channels>,
+        direct_routes: Option<&mut Channels>,
         machine: &mut Machine,
         pairing_window: &PairingWindow,
         root: &Path,
@@ -254,14 +328,20 @@ impl TrustWrites {
                 &serde_json::json!({"name":device.name,"fingerprint":device.fingerprint}),
             );
         }
-        let Some(routes) = routes else {
-            return;
-        };
-        let Some(_) = routes
-            .entries
-            .get_mut(&channel)
-            .filter(|entry| entry.instance == instance)
-        else {
+        let owner = relay_routes
+            .filter(|r| {
+                r.entries
+                    .get(&channel)
+                    .is_some_and(|entry| entry.instance == instance)
+            })
+            .or_else(|| {
+                direct_routes.filter(|r| {
+                    r.entries
+                        .get(&channel)
+                        .is_some_and(|entry| entry.instance == instance)
+                })
+            });
+        let Some(routes) = owner else {
             return;
         };
         let linger = routes.linger.clone();
@@ -322,7 +402,56 @@ impl Channels {
             linger,
             initialize_slots: Arc::new(Semaphore::new(MAX_CHANNELS)),
             initialize_timeout: crate::companion::INITIALIZE_TIMEOUT,
+            endpoint_provider: Arc::new(|| (None, None)),
+            route_usage_recorder: None,
+            next_direct_id: 1,
             features: crate::companion::FEATURES.to_vec(),
+        }
+    }
+    pub fn set_endpoint_provider(&mut self, provider: DirectEndpointProvider) {
+        self.endpoint_provider = provider;
+    }
+    pub fn set_route_usage_recorder(&mut self, recorder: Option<RouteUsageRecorder>) {
+        self.route_usage_recorder = recorder;
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    pub fn clear(&mut self) {
+        for (channel, entry) in self.entries.drain() {
+            entry.abort.abort();
+            log::info!(
+                "remote channel {channel} closed (route cleared), device {}",
+                entry.fingerprint.as_deref().unwrap_or("unpaired")
+            );
+        }
+    }
+    fn next_direct_channel_id(&mut self) -> u32 {
+        loop {
+            let id = self.next_direct_id;
+            self.next_direct_id = self.next_direct_id.wrapping_add(1);
+            if self.next_direct_id == 0 {
+                self.next_direct_id = 1;
+            }
+            if id != 0 && !self.entries.contains_key(&id) {
+                return id;
+            }
+        }
+    }
+    fn base_welcome(&self, machine: &Machine) -> companion::Welcome {
+        companion::Welcome {
+            version: companion::VERSION,
+            name: machine
+                .status
+                .host_name
+                .clone()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| machine.host.hostname.clone()),
+            runner_version: machine.host.runner_version.clone(),
+            platform: machine.host.platform.clone(),
+            features: self.features.iter().map(|name| (*name).into()).collect(),
+            lan: None,
+            tailscale: None,
         }
     }
     #[cfg(test)]
@@ -342,21 +471,17 @@ impl Channels {
         let tx = self.tx.clone();
         let instance = self.writes.issued.fetch_add(1, Ordering::Relaxed) + 1;
         let deadline = Instant::now() + Duration::from_secs(30);
-        let welcome = companion::Welcome {
-            version: companion::VERSION,
-            name: machine
-                .status
-                .host_name
-                .clone()
-                .unwrap_or_else(|| machine.host.hostname.clone()),
-            runner_version: machine.host.runner_version.clone(),
-            platform: machine.host.platform.clone(),
-            features: self.features.iter().map(|name| (*name).into()).collect(),
-        };
+        let welcome = self.base_welcome(machine);
+        let endpoint_provider = self.endpoint_provider.clone();
         let companion = self.companion.clone();
         let linger = self.linger.clone();
         let initialize_slots = self.initialize_slots.clone();
         let initialize_timeout = self.initialize_timeout;
+        let sink = ChannelSink::Relay {
+            channel: id,
+            instance,
+            tx: tx.clone(),
+        };
         let task = tokio::spawn(async move {
             let result = AssertUnwindSafe(serve(
                 id,
@@ -364,12 +489,15 @@ impl Channels {
                 rx,
                 closing_rx,
                 &tx,
+                sink,
                 deadline,
                 initialize_timeout,
                 welcome,
+                endpoint_provider,
                 companion,
                 linger,
                 initialize_slots,
+                None,
             ))
             .catch_unwind()
             .await;
@@ -390,7 +518,8 @@ impl Channels {
             id,
             Entry {
                 instance,
-                input,
+                route: RouteKind::Relay,
+                input: Some(input),
                 closing: Some(closing),
                 budget,
                 abort: task.abort_handle(),
@@ -401,6 +530,123 @@ impl Channels {
             },
         );
         Ok(())
+    }
+
+    pub fn open_direct(&mut self, accepted: AcceptedDirect, machine: &Machine) {
+        if self.entries.len() >= MAX_CHANNELS {
+            let AcceptedDirect {
+                stream,
+                open_guard,
+                handshake_guard,
+                ..
+            } = accepted;
+            tokio::spawn(async move {
+                let _guards = (open_guard, handshake_guard);
+                super::direct_listener::reject_busy(stream).await;
+            });
+            return;
+        }
+        let id = self.next_direct_channel_id();
+        let AcceptedDirect {
+            stream,
+            route,
+            deadline,
+            open_guard,
+            handshake_guard,
+        } = accepted;
+        let (input, rx) = mpsc::unbounded_channel();
+        let (closing, closing_rx) = oneshot::channel();
+        let budget = Arc::new(Semaphore::new(companion::MAX_MESSAGE_SIZE));
+        let tx = self.tx.clone();
+        let instance = self.writes.issued.fetch_add(1, Ordering::Relaxed) + 1;
+        let welcome = self.base_welcome(machine);
+        let endpoint_provider = self.endpoint_provider.clone();
+        let companion = self.companion.clone();
+        let linger = self.linger.clone();
+        let initialize_slots = self.initialize_slots.clone();
+        let initialize_timeout = self.initialize_timeout;
+        // Move the sole `input` sender into the direct reader task so peer Close/EOF/error
+        // closes `rx` and ends `serve` immediately instead of stranding an idle connection.
+        let feed_input = input;
+        let feed_budget = budget.clone();
+        let task = tokio::spawn(async move {
+            let _open_guard = open_guard;
+            let (writer_tx, writer_rx) = mpsc::channel::<Message>(64);
+            let (reader_task, writer_task) =
+                super::direct_listener::pump_direct_ws(stream, writer_rx, move |frame| {
+                    let Ok(permit) = feed_budget
+                        .clone()
+                        .try_acquire_many_owned((frame.len() + 64) as u32)
+                    else {
+                        return false;
+                    };
+                    feed_input
+                        .send(QueuedFrame {
+                            frame,
+                            _permit: permit,
+                        })
+                        .is_ok()
+                })
+                .await;
+            struct AbortPair(AbortHandle, AbortHandle);
+            impl Drop for AbortPair {
+                fn drop(&mut self) {
+                    self.0.abort();
+                    self.1.abort();
+                }
+            }
+            let _io_guard = AbortPair(reader_task.abort_handle(), writer_task.abort_handle());
+            let sink = ChannelSink::Direct { tx: writer_tx };
+            let result = AssertUnwindSafe(serve(
+                id,
+                instance,
+                rx,
+                closing_rx,
+                &tx,
+                sink,
+                deadline,
+                initialize_timeout,
+                welcome,
+                endpoint_provider,
+                companion,
+                linger,
+                initialize_slots,
+                Some(handshake_guard),
+            ))
+            .catch_unwind()
+            .await;
+            // `sink` was dropped inside `serve`, closing `writer_rx` so the writer
+            // can flush any final Reject/Closing frame and WebSocket Close cleanly.
+            reader_task.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(600), writer_task).await;
+            let reason = match result {
+                Ok(Ok(())) => "closed",
+                Ok(Err(reason)) => reason,
+                Err(_) => "task failed",
+            };
+            let _ = tx
+                .send(Event::Finished {
+                    channel: id,
+                    instance,
+                    reason,
+                })
+                .await;
+        });
+        self.entries.insert(
+            id,
+            Entry {
+                instance,
+                route,
+                input: None,
+                closing: Some(closing),
+                budget,
+                abort: task.abort_handle(),
+                pair: None,
+                fingerprint: None,
+                ready: false,
+                deadline,
+            },
+        );
     }
     pub fn begin_closing(
         &mut self,
@@ -437,8 +683,10 @@ impl Channels {
             self.closed(id);
             return false;
         };
-        if entry
-            .input
+        let Some(input) = &entry.input else {
+            return true;
+        };
+        if input
             .send(QueuedFrame {
                 frame: frame.to_vec(),
                 _permit: permit,
@@ -457,24 +705,29 @@ impl Channels {
             .expect("channel event sender is owned by receiver")
     }
 
+    #[cfg(test)]
     pub fn sync(&self, machine: &mut Machine) {
-        for device in &mut machine.trust.devices {
-            device.connected = self.entries.values().any(|entry| {
-                entry.ready && entry.fingerprint.as_ref() == Some(&device.fingerprint)
-            });
-        }
+        sync_devices(machine, Some(self), None);
     }
+
+    pub fn active_route_for(&self, fingerprint: &str) -> Option<RouteKind> {
+        self.entries
+            .values()
+            .find(|entry| entry.ready && entry.fingerprint.as_deref() == Some(fingerprint))
+            .map(|entry| entry.route)
+    }
+
     pub fn revoke(&mut self, fingerprint: &str) -> Vec<Message> {
         let ids: Vec<_> = self
             .entries
             .iter()
             .filter(|(_, e)| e.fingerprint.as_deref() == Some(fingerprint))
-            .map(|(id, _)| *id)
+            .map(|(id, e)| (*id, e.route))
             .collect();
         ids.into_iter()
-            .map(|id| {
+            .filter_map(|(id, route)| {
                 self.closed(id);
-                close_message(id)
+                (route == RouteKind::Relay).then(|| close_message(id))
             })
             .collect()
     }
@@ -498,6 +751,7 @@ impl Channels {
                     .entries
                     .get_mut(&channel)
                     .filter(|entry| entry.instance == instance && !entry.ready)?;
+                let route = entry.route;
                 let fingerprint = entry.fingerprint.as_ref()?;
                 let device = machine
                     .trust
@@ -507,6 +761,9 @@ impl Channels {
                 entry.ready = true;
                 device.last_seen_at = clock.now();
                 device.kind = kind;
+                if let Some(recorder) = &self.route_usage_recorder {
+                    (recorder)(route);
+                }
                 if let Ok(permit) = self.writes.slots.clone().try_acquire_owned() {
                     let job = self.writes.job(machine.trust.clone(), root.to_path_buf());
                     tokio::spawn(async move {
@@ -516,7 +773,10 @@ impl Channels {
                         }
                     });
                 }
-                log::info!("remote channel {channel} opened, device {fingerprint}");
+                log::info!(
+                    "remote channel {channel} opened ({}), device {fingerprint}",
+                    route.as_str()
+                );
                 None
             }
             Event::Send {
@@ -527,7 +787,7 @@ impl Channels {
                 .entries
                 .get(&channel)
                 .filter(|entry| entry.instance == instance)
-                .map(|_| Message::Binary(channel::wrap(channel, &frame).into())),
+                .map(|_| ChannelSink::encode_relay(channel, &frame)),
             Event::Finished {
                 channel,
                 instance,
@@ -541,7 +801,7 @@ impl Channels {
                     "remote channel {channel} closed ({reason}), device {}",
                     entry.fingerprint.as_deref().unwrap_or("unpaired")
                 );
-                Some(close_message(channel))
+                (entry.route == RouteKind::Relay).then(|| close_message(channel))
             }
             Event::Handshake {
                 channel,
@@ -691,6 +951,26 @@ fn authorize(
             }
         }
         _ => {
+            // Gate 4: reject `pair` (0x03) before touching host keys, Noise, or CPace
+            // unless the pairing window currently holds an active secret.
+            if frame.first() == Some(&3) {
+                let (secret, win_gen) = pairing_window.secret_if_open().ok_or(Reject::NoPin)?;
+                let identity = machine.identity.as_ref().ok_or(Reject::NoPin)?;
+                let key = identity.host_key().map_err(|_| Reject::BadHandshake)?;
+                let keys = NoiseKeys {
+                    private: &key.private,
+                    fixed_ephemeral: None,
+                };
+                let mut scalar: [u8; 32] = rand::random();
+                scalar[31] &= 15;
+                while scalar == [0; 32] {
+                    scalar = rand::random();
+                    scalar[31] &= 15;
+                }
+                let (pair, reply) = HostPair::start(keys, &secret.0, frame, scalar)?;
+                entry.pair = Some((pair, machine.pairing_generation, win_gen));
+                return Ok((None, Some(reply), String::new()));
+            }
             let identity = machine.identity.as_ref().ok_or(Reject::NoPin)?;
             let key = identity.host_key().map_err(|_| Reject::BadHandshake)?;
             let keys = NoiseKeys {
@@ -698,18 +978,6 @@ fn authorize(
                 fixed_ephemeral: None,
             };
             match frame.first() {
-                Some(3) => {
-                    let (secret, win_gen) = pairing_window.secret_if_open().ok_or(Reject::NoPin)?;
-                    let mut scalar: [u8; 32] = rand::random();
-                    scalar[31] &= 15;
-                    while scalar == [0; 32] {
-                        scalar = rand::random();
-                        scalar[31] &= 15;
-                    }
-                    let (pair, reply) = HostPair::start(keys, &secret.0, frame, scalar)?;
-                    entry.pair = Some((pair, machine.pairing_generation, win_gen));
-                    Ok((None, Some(reply), String::new()))
-                }
                 Some(1) => {
                     let (transport, accept, public) = channel::connect(keys, frame, |key| {
                         machine.trust.devices.iter().any(|d| {
@@ -734,6 +1002,20 @@ pub(super) fn close_message(channel: u32) -> Message {
     )
 }
 
+pub(super) fn sync_devices(
+    machine: &mut Machine,
+    relay: Option<&Channels>,
+    direct: Option<&Channels>,
+) {
+    for device in &mut machine.trust.devices {
+        let route = direct
+            .and_then(|pool| pool.active_route_for(&device.fingerprint))
+            .or_else(|| relay.and_then(|pool| pool.active_route_for(&device.fingerprint)));
+        device.connected = route.is_some();
+        device.connected_route = route;
+    }
+}
+
 pub(super) fn transition(
     channels: &mut Option<Channels>,
     linger: &crate::companion::LingerStore,
@@ -742,12 +1024,16 @@ pub(super) fn transition(
     revoke: Option<&str>,
 ) -> Vec<Message> {
     let remote_off = machine.shutting_down
-        || matches!(
+        || (matches!(
             machine.status.state,
             remote::RemoteState::Off
                 | remote::RemoteState::Paused
                 | remote::RemoteState::Stopped { .. }
-        );
+        ) && matches!(machine.status.lan, remote::LanListenerStatus::Off)
+            && matches!(
+                machine.status.tailscale,
+                remote::TailscaleListenerStatus::Off
+            ));
     if remote_off {
         linger.drop_all();
     }
@@ -766,29 +1052,8 @@ pub(super) fn transition(
         (Some(routes), Some(fingerprint)) => routes.revoke(fingerprint),
         _ => Vec::new(),
     };
-    if let Some(routes) = channels {
-        routes.sync(machine);
-    } else {
-        for device in &mut machine.trust.devices {
-            device.connected = false;
-        }
-    }
+    sync_devices(machine, channels.as_ref(), None);
     frames
-}
-
-async fn send(
-    tx: &mpsc::Sender<Event>,
-    channel: u32,
-    instance: u64,
-    frame: Vec<u8>,
-) -> Result<(), &'static str> {
-    tx.send(Event::Send {
-        channel,
-        instance,
-        frame,
-    })
-    .await
-    .map_err(|_| "route closed")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -798,12 +1063,15 @@ async fn serve(
     mut input: mpsc::UnboundedReceiver<QueuedFrame>,
     mut closing_rx: oneshot::Receiver<companion::ClosingReason>,
     tx: &mpsc::Sender<Event>,
+    sink: ChannelSink,
     deadline: Instant,
     initialize_timeout: Duration,
-    welcome: companion::Welcome,
+    mut welcome: companion::Welcome,
+    endpoint_provider: DirectEndpointProvider,
     core: Arc<std::sync::OnceLock<Arc<dyn crate::companion::core::Core>>>,
     linger: Arc<crate::companion::LingerStore>,
     initialize_slots: Arc<Semaphore>,
+    mut handshake_guard: Option<HandshakeGuard>,
 ) -> Result<(), &'static str> {
     let handshake = async {
         loop {
@@ -818,7 +1086,7 @@ async fn serve(
             .await
             .map_err(|_| "route closed")?;
             match rx.await.map_err(|_| "route closed")? {
-                Decision::Reply(frame) => send(tx, id, instance, frame).await?,
+                Decision::Reply(frame) => sink.send(frame).await?,
                 Decision::Open {
                     transport,
                     reply,
@@ -827,7 +1095,7 @@ async fn serve(
                     linger_token,
                 } => {
                     if let Some(frame) = reply {
-                        send(tx, id, instance, frame).await?;
+                        sink.send(frame).await?;
                     }
                     return Ok::<_, &'static str>(Some((
                         *transport,
@@ -837,7 +1105,7 @@ async fn serve(
                     )));
                 }
                 Decision::Reject(reason) => {
-                    send(tx, id, instance, reason.frame()).await?;
+                    sink.send(reason.frame()).await?;
                     return Ok(None);
                 }
             }
@@ -849,7 +1117,7 @@ async fn serve(
         result = tokio::time::timeout_at(deadline, handshake) => match result {
             Ok(result) => result?,
             Err(_) => {
-                send(tx, id, instance, Reject::BadHandshake.frame()).await?;
+                sink.send(Reject::BadHandshake.frame()).await?;
                 return Err("handshake deadline");
             }
         },
@@ -894,7 +1162,7 @@ async fn serve(
             .next_frame_at(Instant::now().into_std())
             .map_err(|_| "invalid record")?
         {
-            send(tx, id, instance, frame).await?;
+            sink.send(frame).await?;
             continue;
         }
         if ending && !records.sending() && pending.is_empty() {
@@ -949,6 +1217,7 @@ async fn serve(
                 hello = true;
                 match (companion::VersionRange { min: 1, max: 1 }).negotiate(&greeting.versions) {
                     Ok(_) => {
+                        let _ = handshake_guard.take();
                         tx.send(Event::Authenticated {
                             channel: id,
                             instance,
@@ -986,6 +1255,9 @@ async fn serve(
                         };
                         initialized?;
                         adapter = Some(serving);
+                        let (lan, tailscale) = (endpoint_provider)();
+                        welcome.lan = lan;
+                        welcome.tailscale = tailscale;
                         Some(companion::HostMessage::Welcome(welcome.clone()))
                     }
                     Err(error) => {

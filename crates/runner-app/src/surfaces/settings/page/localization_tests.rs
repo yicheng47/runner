@@ -498,6 +498,7 @@ fn diagnostics_left_the_nav_and_a_saved_pane_opens_about() {
     assert_eq!(
         SYSTEM_PANES,
         [
+            SettingsPane::Account,
             SettingsPane::Privacy,
             SettingsPane::Updates,
             SettingsPane::About,

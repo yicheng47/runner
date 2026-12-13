@@ -781,7 +781,10 @@ async fn lists_pairs_uses_overview_while_paused_and_keeps_keys_on_signout() {
         .sessions
         .is_empty());
     fixture.status.send_modify(|s| s.state = RemoteState::Off);
-    assert!(fixture.client.computers().await.is_err());
+    let local_only = fixture.client.computers().await.unwrap();
+    assert_eq!(local_only.len(), 1);
+    assert!(local_only[0].paired);
+    assert!(!local_only[0].online);
     assert_eq!(ClientKeys::load(fixture.store.as_ref()).unwrap().0.len(), 1);
     assert!(
         !format!("{:?}", ClientKeys::load(fixture.store.as_ref()).unwrap())
@@ -1549,6 +1552,8 @@ async fn a_client_without_credit_does_not_stall_a_second_client() {
         &opened.secret,
         Some(fixture.fingerprint().as_str()),
         "stalled",
+        Duration::from_secs(20),
+        false,
     )
     .await
     .unwrap();
@@ -5268,4 +5273,1617 @@ async fn client_pre_sleep_blocked_send_and_stale_live_dispatch_return_sleeping_e
         attaches_before_stale
     );
     assert_eq!(fixture.core.sizes.lock().unwrap().len(), sizes_before_stale);
+}
+
+mod lan_route_tests {
+    use super::super::super::direct_listener::{AcceptedDirect, IpLimiter};
+    use super::*;
+    use runner_core::remote::{DirectEndpoint, PairingLink, RouteKind};
+
+    #[derive(Clone, Copy)]
+    enum DirectBehavior {
+        Live,
+        Down,
+        Reject(channel::Reject),
+        WrongHostKey,
+        StalledAfterOpen(Duration),
+    }
+
+    #[derive(Clone, Copy)]
+    enum RelayOpenBehavior {
+        Live,
+        NotFound,
+        Reject(channel::Reject),
+    }
+
+    enum DualCmd {
+        RelayOpen(Box<transport::Socket>),
+        RelayFrame(u32, Option<Vec<u8>>),
+        DirectOpen(Box<transport::Socket>),
+        DisableLan(oneshot::Sender<()>),
+        EnableLan(oneshot::Sender<()>),
+    }
+
+    struct DualService {
+        tx: mpsc::UnboundedSender<DualCmd>,
+        hosts: StdMutex<Vec<Computer>>,
+        lan_addr: std::net::SocketAddr,
+        direct_behavior: Arc<StdMutex<DirectBehavior>>,
+        direct_open_gate: StdMutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+        direct_corrupt_rx: StdMutex<Option<oneshot::Receiver<()>>>,
+        relay_open_behavior: Arc<StdMutex<RelayOpenBehavior>>,
+        relay_corrupt_rx: StdMutex<Option<oneshot::Receiver<()>>>,
+        relay_list_error: Arc<StdMutex<Option<String>>>,
+        relay_opened_ids: Arc<StdMutex<Vec<String>>>,
+        lan_opens: Arc<AtomicU32>,
+        relay_opens: Arc<AtomicU32>,
+    }
+
+    impl Service for DualService {
+        fn list<'a>(&'a self, _: &'a Context) -> BoxFuture<'a, Result<Vec<Computer>>> {
+            Box::pin(async {
+                if let Some(err) = self.relay_list_error.lock().unwrap().clone() {
+                    return Err(err);
+                }
+                Ok(self.hosts.lock().unwrap().clone())
+            })
+        }
+
+        fn open<'a>(
+            &'a self,
+            _: &'a Context,
+            host_id: &'a str,
+        ) -> BoxFuture<'a, std::result::Result<(transport::Socket, Option<u64>), transport::Failure>>
+        {
+            let host_id = host_id.to_owned();
+            Box::pin(async move {
+                self.relay_opens.fetch_add(1, Ordering::Relaxed);
+                self.relay_opened_ids.lock().unwrap().push(host_id);
+                let behavior = *self.relay_open_behavior.lock().unwrap();
+                match behavior {
+                    RelayOpenBehavior::NotFound => Err(transport::Failure {
+                        code: "not_found".into(),
+                        message: "Computer not found on relay.".into(),
+                        retry: remote::Retry::Stop(remote::StopReason::Removed),
+                    }),
+                    RelayOpenBehavior::Reject(reject) => {
+                        let (client, host) = tokio::io::duplex(64 * 1024);
+                        let client = WebSocketStream::from_raw_socket(
+                            Box::new(client) as Box<dyn transport::Connection>,
+                            Role::Client,
+                            None,
+                        )
+                        .await;
+                        let mut host = WebSocketStream::from_raw_socket(
+                            Box::new(host) as Box<dyn transport::Connection>,
+                            Role::Server,
+                            None,
+                        )
+                        .await;
+                        tokio::spawn(async move {
+                            let _ = host.next().await;
+                            let _ = host.send(Message::Binary(reject.frame().into())).await;
+                        });
+                        Ok((client, None))
+                    }
+                    RelayOpenBehavior::Live => {
+                        let corrupt_rx = self.relay_corrupt_rx.lock().unwrap().take();
+                        let (client, host) = if let Some(corrupt_rx) = corrupt_rx {
+                            corruptible_ws_pair(corrupt_rx).await
+                        } else {
+                            let (client, host) = tokio::io::duplex(2 * 1024 * 1024);
+                            let client = WebSocketStream::from_raw_socket(
+                                Box::new(client) as Box<dyn transport::Connection>,
+                                Role::Client,
+                                None,
+                            )
+                            .await;
+                            let host = WebSocketStream::from_raw_socket(
+                                Box::new(host) as Box<dyn transport::Connection>,
+                                Role::Server,
+                                None,
+                            )
+                            .await;
+                            (client, host)
+                        };
+                        self.tx
+                            .send(DualCmd::RelayOpen(Box::new(host)))
+                            .map_err(|_| transport::Failure::network())?;
+                        Ok((client, None))
+                    }
+                }
+            })
+        }
+
+        fn open_direct<'a>(
+            &'a self,
+            _endpoint: &'a DirectEndpoint,
+            _timeout: Duration,
+        ) -> BoxFuture<'a, std::result::Result<transport::Socket, transport::Failure>> {
+            Box::pin(async move {
+                self.lan_opens.fetch_add(1, Ordering::Relaxed);
+                let gate = self.direct_open_gate.lock().unwrap().take();
+                if let Some((entered, release)) = gate {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                let behavior = *self.direct_behavior.lock().unwrap();
+                match behavior {
+                    DirectBehavior::Down => Err(transport::Failure::network()),
+                    DirectBehavior::Reject(reject) => {
+                        let (client, host) = tokio::io::duplex(64 * 1024);
+                        let client = WebSocketStream::from_raw_socket(
+                            Box::new(client) as Box<dyn transport::Connection>,
+                            Role::Client,
+                            None,
+                        )
+                        .await;
+                        let mut host = WebSocketStream::from_raw_socket(
+                            Box::new(host) as Box<dyn transport::Connection>,
+                            Role::Server,
+                            None,
+                        )
+                        .await;
+                        tokio::spawn(async move {
+                            let _ = host.next().await;
+                            let frame = reject.frame();
+                            let _ = host.send(Message::Binary(frame.into())).await;
+                        });
+                        Ok(client)
+                    }
+                    DirectBehavior::StalledAfterOpen(delay) => {
+                        tokio::time::sleep(delay).await;
+                        let (client, host) = tokio::io::duplex(64 * 1024);
+                        let client = WebSocketStream::from_raw_socket(
+                            Box::new(client) as Box<dyn transport::Connection>,
+                            Role::Client,
+                            None,
+                        )
+                        .await;
+                        let mut host = WebSocketStream::from_raw_socket(
+                            Box::new(host) as Box<dyn transport::Connection>,
+                            Role::Server,
+                            None,
+                        )
+                        .await;
+                        // Keep the peer socket open and silent forever until the client drops it.
+                        tokio::spawn(async move { while host.next().await.is_some() {} });
+                        Ok(client)
+                    }
+                    DirectBehavior::WrongHostKey => {
+                        // A different machine at the same LAN IP answers Noise IK with its own key
+                        // or rejects because it cannot decrypt the initiator's handshake.
+                        let (client, host) = tokio::io::duplex(64 * 1024);
+                        let client = WebSocketStream::from_raw_socket(
+                            Box::new(client) as Box<dyn transport::Connection>,
+                            Role::Client,
+                            None,
+                        )
+                        .await;
+                        let mut host = WebSocketStream::from_raw_socket(
+                            Box::new(host) as Box<dyn transport::Connection>,
+                            Role::Server,
+                            None,
+                        )
+                        .await;
+                        tokio::spawn(async move {
+                            let _ = host.next().await;
+                            // Corrupt responder Noise message -> AEAD / host key mismatch on client.
+                            let mut bad = vec![0x02u8];
+                            bad.extend_from_slice(&[0xABu8; 64]);
+                            let _ = host.send(Message::Binary(bad.into())).await;
+                        });
+                        Ok(client)
+                    }
+                    DirectBehavior::Live => {
+                        let corrupt_rx = self.direct_corrupt_rx.lock().unwrap().take();
+                        let (client, host) = if let Some(corrupt_rx) = corrupt_rx {
+                            corruptible_ws_pair(corrupt_rx).await
+                        } else {
+                            let (client, host) = tokio::io::duplex(2 * 1024 * 1024);
+                            let client = WebSocketStream::from_raw_socket(
+                                Box::new(client) as Box<dyn transport::Connection>,
+                                Role::Client,
+                                None,
+                            )
+                            .await;
+                            let host = WebSocketStream::from_raw_socket(
+                                Box::new(host) as Box<dyn transport::Connection>,
+                                Role::Server,
+                                None,
+                            )
+                            .await;
+                            (client, host)
+                        };
+                        self.tx
+                            .send(DualCmd::DirectOpen(Box::new(host)))
+                            .map_err(|_| transport::Failure::network())?;
+                        Ok(client)
+                    }
+                }
+            })
+        }
+    }
+
+    async fn corruptible_ws_pair(
+        mut corrupt_rx: oneshot::Receiver<()>,
+    ) -> (transport::Socket, transport::Socket) {
+        let (c_a, c_b) = tokio::io::duplex(2 * 1024 * 1024);
+        let (h_a, h_b) = tokio::io::duplex(2 * 1024 * 1024);
+        let client = WebSocketStream::from_raw_socket(
+            Box::new(c_a) as Box<dyn transport::Connection>,
+            Role::Client,
+            None,
+        )
+        .await;
+        let proxy_client = WebSocketStream::from_raw_socket(
+            Box::new(c_b) as Box<dyn transport::Connection>,
+            Role::Server,
+            None,
+        )
+        .await;
+        let proxy_host = WebSocketStream::from_raw_socket(
+            Box::new(h_a) as Box<dyn transport::Connection>,
+            Role::Client,
+            None,
+        )
+        .await;
+        let host = WebSocketStream::from_raw_socket(
+            Box::new(h_b) as Box<dyn transport::Connection>,
+            Role::Server,
+            None,
+        )
+        .await;
+        tokio::spawn(async move {
+            let (mut pc_sink, mut pc_stream) = proxy_client.split();
+            let (mut ph_sink, mut ph_stream) = proxy_host.split();
+            let mut corrupt_done = false;
+            loop {
+                tokio::select! {
+                    _ = &mut corrupt_rx, if !corrupt_done => {
+                        corrupt_done = true;
+                        let _ = pc_sink.send(Message::Binary(vec![0xFFu8; 48].into())).await;
+                    }
+                    msg = pc_stream.next() => match msg {
+                        Some(Ok(msg)) => {
+                            if ph_sink.send(msg).await.is_err() {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    },
+                    msg = ph_stream.next() => match msg {
+                        Some(Ok(msg)) => {
+                            if pc_sink.send(msg).await.is_err() {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    },
+                }
+            }
+        });
+        (client, host)
+    }
+
+    struct DualFixture {
+        client: Client,
+        service: Arc<DualService>,
+        status: watch::Sender<RemoteStatus>,
+        network_tx: watch::Sender<u64>,
+        core: Arc<TestCore>,
+        host_fp: String,
+        pairing_window: super::super::super::pairing_window::PairingWindow,
+        root: tempfile::TempDir,
+        store: Arc<dyn SecretStore>,
+        cancel: CancellationToken,
+        recorded_routes: Arc<StdMutex<Vec<RouteKind>>>,
+    }
+
+    impl Drop for DualFixture {
+        fn drop(&mut self) {
+            self.cancel.cancel();
+        }
+    }
+
+    impl DualFixture {
+        async fn new(signed_in: bool) -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let store: Arc<dyn SecretStore> = Arc::new(MemoryStore::default());
+            let host_identity = Identity::generate().unwrap();
+            let host_fp = remote::fingerprint(&host_identity.host_key().unwrap().public);
+            let saved = Saved {
+                version: 1,
+                origin: "https://relay.invalid".into(),
+                host_id: "1".into(),
+                relay_url: "wss://relay.invalid/relay/host".into(),
+                account: remote::RemoteAccount::default(),
+                host_name: "client".into(),
+                fingerprint: String::new(),
+                activated: true,
+                claim_expires_at: chrono::Utc::now(),
+                paused: false,
+                stopped: None,
+            };
+            if signed_in {
+                saved.save(root.path()).unwrap();
+                store
+                    .put(
+                        &saved.origin,
+                        &serde_json::to_vec(&Secrets {
+                            v: 2,
+                            key: None,
+                            credential: Secret("cred".into()),
+                        })
+                        .unwrap(),
+                    )
+                    .unwrap();
+            }
+            let initial_status = if signed_in {
+                RemoteStatus {
+                    state: RemoteState::Connected {
+                        since: chrono::Utc::now(),
+                    },
+                    origin: saved.origin.clone(),
+                    host_id: Some(saved.host_id.clone()),
+                    ..Default::default()
+                }
+            } else {
+                RemoteStatus::default()
+            };
+            let (status, status_rx) = watch::channel(initial_status);
+            let (_, trust_rx) = watch::channel(RemoteTrust::default());
+            let (_priority_tx, priority_rx) = watch::channel(RouteKind::default_priority());
+            let (network_tx, network_rx) = watch::channel(0u64);
+            let cancel = CancellationToken::new();
+            let events = crate::events::EventChannel::new();
+            let signal = Arc::new(liveness::Signal::default());
+            let (_wake_tx, wake_rx) = watch::channel(0u64);
+            let recorded_routes: Arc<StdMutex<Vec<RouteKind>>> = Default::default();
+            let recorder_lock: Arc<
+                std::sync::OnceLock<super::super::super::channels::RouteUsageRecorder>,
+            > = Arc::new(std::sync::OnceLock::new());
+            let rec_clone = recorded_routes.clone();
+            let _ = recorder_lock.set(Arc::new(move |r| {
+                rec_clone.lock().unwrap().push(r);
+            }));
+
+            let client = Client::new_with_routes(
+                root.path().into(),
+                store.clone(),
+                status_rx,
+                trust_rx,
+                priority_rx,
+                network_rx,
+                recorder_lock,
+                events,
+                cancel.clone(),
+                transport::HttpClient::new(),
+                signal.subscribe_power(),
+                wake_rx,
+                Clock {
+                    wall: None,
+                    disable_native_watch: true,
+                },
+            );
+
+            let lan_addr: std::net::SocketAddr = "192.168.1.42:41920".parse().unwrap();
+            let direct_behavior = Arc::new(StdMutex::new(DirectBehavior::Live));
+            let lan_opens = Arc::new(AtomicU32::new(0));
+            let relay_opens = Arc::new(AtomicU32::new(0));
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let service = Arc::new(DualService {
+                tx: tx.clone(),
+                hosts: StdMutex::new(vec![Computer {
+                    id: host_fp.clone(),
+                    relay_host_id: Some("2".into()),
+                    name: "Studio".into(),
+                    fingerprint: host_fp.clone(),
+                    online: true,
+                    ..Default::default()
+                }]),
+                lan_addr,
+                direct_behavior: direct_behavior.clone(),
+                direct_open_gate: StdMutex::new(None),
+                direct_corrupt_rx: StdMutex::new(None),
+                relay_open_behavior: Arc::new(StdMutex::new(RelayOpenBehavior::Live)),
+                relay_corrupt_rx: StdMutex::new(None),
+                relay_list_error: Arc::new(StdMutex::new(None)),
+                relay_opened_ids: Arc::new(StdMutex::new(Vec::new())),
+                lan_opens: lan_opens.clone(),
+                relay_opens: relay_opens.clone(),
+            });
+            assert!(client.0.service.set(service.clone()).is_ok());
+
+            let core = Arc::new(TestCore::default());
+            {
+                let mut overview = core.fake.overview.lock().unwrap();
+                let session = overview.sessions.values().next().unwrap().clone();
+                overview.sessions.insert("session".into(), session);
+            }
+            let companion = Arc::new(std::sync::OnceLock::new());
+            assert!(companion
+                .set(core.clone() as Arc<dyn crate::companion::core::Core>)
+                .is_ok());
+
+            let mut machine = Machine::default();
+            machine.set_identity(Some(host_identity));
+            machine.saved = Some(saved);
+            machine.status.state = RemoteState::Connected {
+                since: chrono::Utc::now(),
+            };
+            let writes = Arc::new(TrustWrites::default());
+            let linger = crate::companion::LingerStore::new();
+            let pairing_window = super::super::super::pairing_window::PairingWindow::new();
+            let fixture_pairing_window = pairing_window.clone();
+            let host_events = crate::events::EventChannel::new();
+            let lan_enabled = Arc::new(AtomicBool::new(true));
+            let ep_lan_enabled = lan_enabled.clone();
+            let endpoint_provider: super::super::super::channels::DirectEndpointProvider =
+                Arc::new(move || {
+                    let lan = ep_lan_enabled
+                        .load(Ordering::Acquire)
+                        .then(|| DirectEndpoint {
+                            address: "192.168.1.42".into(),
+                            port: lan_addr.port(),
+                        });
+                    (lan, None)
+                });
+            let mut relay_channels =
+                Channels::new(writes.clone(), companion.clone(), linger.clone());
+            relay_channels.set_endpoint_provider(endpoint_provider.clone());
+            let mut direct_channels = Channels::new(writes.clone(), companion, linger);
+            direct_channels.set_endpoint_provider(endpoint_provider);
+            let limiter = Arc::new(IpLimiter::default());
+            let host_dir = root.path().join("host");
+            std::fs::create_dir_all(&host_dir).unwrap();
+            let stop = cancel.clone();
+
+            tokio::spawn(async move {
+                let mut relay_sockets = HashMap::new();
+                let mut next_relay_id = 1u32;
+                loop {
+                    tokio::select! {
+                        _ = stop.cancelled() => break,
+                        cmd = rx.recv() => {
+                            let Some(cmd) = cmd else { break };
+                            match cmd {
+                                DualCmd::DirectOpen(ws) => {
+                                    let peer_ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+                                    if let Some((og, hg)) = limiter.try_acquire(peer_ip) {
+                                        let deadline = Instant::now() + Duration::from_secs(5);
+                                        direct_channels.open_direct(
+                                            AcceptedDirect {
+                                                stream: *ws,
+                                                route: RouteKind::Lan,
+                                                deadline,
+                                                open_guard: og,
+                                                handshake_guard: hg,
+                                            },
+                                            &machine,
+                                        );
+                                    }
+                                }
+                                DualCmd::RelayOpen(socket) => {
+                                    let id = next_relay_id;
+                                    next_relay_id += 1;
+                                    let (sink, mut stream) = (*socket).split();
+                                    relay_sockets.insert(id, sink);
+                                    let _ = relay_channels.open(id, &machine);
+                                    let tx = tx.clone();
+                                    tokio::spawn(async move {
+                                        while let Some(frame) = stream.next().await {
+                                            match frame {
+                                                Ok(Message::Binary(bytes)) => {
+                                                    let _ = tx.send(DualCmd::RelayFrame(id, Some(bytes.to_vec())));
+                                                }
+                                                Ok(Message::Close(_)) => break,
+                                                Ok(_) => {}
+                                                Err(_) => break,
+                                            }
+                                        }
+                                        let _ = tx.send(DualCmd::RelayFrame(id, None));
+                                    });
+                                }
+                                DualCmd::RelayFrame(id, Some(frame)) => {
+                                    if !relay_channels.feed(id, &frame) {
+                                        relay_sockets.remove(&id);
+                                    }
+                                }
+                                DualCmd::RelayFrame(id, None) => {
+                                    relay_channels.closed(id);
+                                    relay_sockets.remove(&id);
+                                }
+                                DualCmd::DisableLan(reply) => {
+                                    lan_enabled.store(false, Ordering::Release);
+                                    *direct_behavior.lock().unwrap() = DirectBehavior::Down;
+                                    let mut closing = direct_channels.begin_closing(c::ClosingReason::RouteDisabled);
+                                    while !closing.is_empty() {
+                                        let ev = direct_channels.next().await;
+                                        if let super::super::super::channels::Event::Finished { channel, .. } = &ev {
+                                            closing.remove(channel);
+                                        }
+                                        let _ = direct_channels.handle(ev, &mut machine, &pairing_window, &host_dir, &Clock::default(), &host_events);
+                                    }
+                                    let _ = reply.send(());
+                                }
+                                DualCmd::EnableLan(reply) => {
+                                    lan_enabled.store(true, Ordering::Release);
+                                    *direct_behavior.lock().unwrap() = DirectBehavior::Live;
+                                    let _ = reply.send(());
+                                }
+                            }
+                        }
+                        ev = relay_channels.next() => {
+                            if let Some(frame) = relay_channels.handle(ev, &mut machine, &pairing_window, &host_dir, &Clock::default(), &host_events) {
+                                deliver(frame, &mut relay_sockets).await;
+                            }
+                        }
+                        ev = direct_channels.next() => {
+                            let _ = direct_channels.handle(ev, &mut machine, &pairing_window, &host_dir, &Clock::default(), &host_events);
+                        }
+                        c = writes.next() => {
+                            writes.complete_in_pools(c, Some(&mut relay_channels), Some(&mut direct_channels), &mut machine, &pairing_window, &host_dir, &host_events);
+                        }
+                    }
+                }
+            });
+
+            Self {
+                client,
+                service,
+                status,
+                network_tx,
+                core,
+                host_fp,
+                pairing_window: fixture_pairing_window,
+                root,
+                store,
+                cancel,
+                recorded_routes,
+            }
+        }
+
+        fn drop_client_routes(&self) {
+            let routes: Vec<_> = self
+                .client
+                .0
+                .routes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain()
+                .collect();
+            for (_, route) in routes {
+                route.cancel.cancel();
+            }
+        }
+
+        fn open_link(&self, with_relay: bool, with_lan: bool) -> Secret {
+            self.open_link_with_origin(with_relay, with_lan, "https://relay.invalid")
+        }
+
+        fn open_link_with_origin(&self, with_relay: bool, with_lan: bool, origin: &str) -> Secret {
+            let mut routes = Vec::new();
+            if with_lan {
+                routes.push(RouteKind::Lan);
+            }
+            if with_relay {
+                routes.push(RouteKind::Relay);
+            }
+            let opened = self.pairing_window.open(chrono::Utc::now(), routes);
+            let link = PairingLink {
+                fingerprint: self.host_fp.clone(),
+                secret: opened.secret,
+                name: Some("Studio".into()),
+                relay_host_id: with_relay.then(|| "2".into()),
+                origin: origin.into(),
+                lan: with_lan.then(|| "192.168.1.42".into()),
+                tailscale: None,
+                port: self.service.lan_addr.port(),
+            };
+            link.encode().unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_out_client_pairs_lists_opens_edits_and_forgets_over_lan() {
+        let fixture = DualFixture::new(false).await;
+        // Signed out: LAN-only pairing link works with no Runner account.
+        let link = fixture.open_link(false, true);
+        let paired = fixture.client.pair_link(link).await.unwrap();
+        assert_eq!(paired.fingerprint, fixture.host_fp);
+        assert!(paired.paired);
+        assert_eq!(paired.available_routes, vec![RouteKind::Lan]);
+
+        // Signed-out computers() returns the locally paired computer.
+        let listed = fixture.client.computers().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].fingerprint, fixture.host_fp);
+        assert!(listed[0].lan_endpoint.is_some());
+
+        // Overview opens over LAN without an account and records RouteKind::Lan telemetry.
+        let overview = fixture
+            .client
+            .overview(fixture.host_fp.clone())
+            .await
+            .unwrap();
+        assert!(!overview.sessions.is_empty());
+        let listed = fixture.client.computers().await.unwrap();
+        assert_eq!(listed[0].active_route, Some(RouteKind::Lan));
+        assert!(fixture
+            .recorded_routes
+            .lock()
+            .unwrap()
+            .contains(&RouteKind::Lan));
+
+        // Manual endpoint override sets auto_learned = false so subsequent Welcome cannot clobber it.
+        let edited = fixture
+            .client
+            .set_computer_endpoint(
+                fixture.host_fp.clone(),
+                RouteKind::Lan,
+                Some("192.168.50.9".into()),
+                Some(41925),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            edited.lan_endpoint,
+            Some(DirectEndpoint {
+                address: "192.168.50.9".into(),
+                port: 41925,
+            })
+        );
+        fixture
+            .client
+            .learn_welcome_endpoints(
+                &fixture.host_fp,
+                &c::Welcome {
+                    version: 1,
+                    name: "Studio".into(),
+                    runner_version: "test".into(),
+                    platform: "macos".into(),
+                    features: vec![],
+                    lan: Some(DirectEndpoint {
+                        address: "192.168.1.42".into(),
+                        port: 41920,
+                    }),
+                    tailscale: None,
+                },
+            )
+            .await;
+        let still_manual = fixture.client.computers().await.unwrap();
+        assert_eq!(
+            still_manual[0].lan_endpoint.as_ref().unwrap().address,
+            "192.168.50.9"
+        );
+
+        // Forget works signed out too.
+        fixture
+            .client
+            .forget(fixture.host_fp.clone())
+            .await
+            .unwrap();
+        assert!(fixture.client.computers().await.unwrap().is_empty());
+        assert!(ClientKeys::load(fixture.store.as_ref())
+            .unwrap()
+            .0
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn direct_unknown_device_and_key_mismatch_fall_through_to_relay_without_touching_client_keys(
+    ) {
+        for failure_mode in [
+            DirectBehavior::Reject(channel::Reject::UnknownDevice),
+            DirectBehavior::WrongHostKey,
+        ] {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link(true, true);
+            fixture.client.pair_link(link).await.unwrap();
+            assert_eq!(ClientKeys::load(fixture.store.as_ref()).unwrap().0.len(), 1);
+
+            // Close the post-pair route so the next open must dial fresh through the route list.
+            fixture.drop_client_routes();
+            fixture.service.lan_opens.store(0, Ordering::Relaxed);
+            fixture.service.relay_opens.store(0, Ordering::Relaxed);
+
+            // Switch LAN target to return unknownDevice or wrong host static key.
+            *fixture.service.direct_behavior.lock().unwrap() = failure_mode;
+            let mut events = fixture.client.0.events.subscribe();
+
+            // Client tries LAN first, falls through cleanly to Relay, never reports Revoked / "not recognized".
+            let overview = fixture
+                .client
+                .overview(fixture.host_fp.clone())
+                .await
+                .unwrap();
+            assert!(!overview.sessions.is_empty());
+            assert!(
+                fixture.service.lan_opens.load(Ordering::Relaxed) >= 1,
+                "LAN must have been attempted first"
+            );
+            assert!(
+                fixture.service.relay_opens.load(Ordering::Relaxed) >= 1,
+                "client must have fallen through to Relay"
+            );
+            let listed = fixture.client.computers().await.unwrap();
+            assert_eq!(listed[0].active_route, Some(RouteKind::Relay));
+            assert_eq!(
+                ClientKeys::load(fixture.store.as_ref()).unwrap().0.len(),
+                1,
+                "direct mismatch must never delete ClientKeys"
+            );
+
+            while let Ok(ev) = events.try_recv() {
+                if ev.name == "remote/connection" {
+                    let state = ev.payload["state"].as_str().unwrap_or_default();
+                    let error = ev.payload["error"].as_str().unwrap_or_default();
+                    assert_ne!(state, "revoked", "direct mismatch must never show revoked");
+                    assert!(
+                        !error.contains("unknownDevice") && !error.contains("not recognized"),
+                        "direct mismatch must never surface not-recognized: {error}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn route_disabled_moves_from_lan_to_relay_without_paused_and_switches_back_in_1263_order()
+    {
+        let fixture = DualFixture::new(true).await;
+        // Pair over Relay first (simulating upgrade/cloud discovery), learning LAN from Welcome!
+        let link = fixture.open_link(true, false);
+        fixture.client.pair_link(link).await.unwrap();
+        let listed = fixture.client.computers().await.unwrap();
+        assert!(
+            listed[0].lan_endpoint.is_some(),
+            "Welcome must auto-learn LAN endpoint"
+        );
+
+        // Close the post-pair relay route so the next open dials using the newly learned LAN address.
+        fixture.drop_client_routes();
+
+        // Open route -> dials LAN first because default priority is [Lan, Tailscale, Relay].
+        fixture
+            .client
+            .follow(fixture.host_fp.clone(), 1, true)
+            .await
+            .unwrap();
+        let attachment = fixture
+            .client
+            .attach(RemoteTerminal {
+                computer: fixture.host_fp.clone(),
+                session: "session".into(),
+                cols: 80,
+                rows: 24,
+                cell_width: 8,
+                cell_height: 16,
+                take_control: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(fixture.core.attaches.load(Ordering::Relaxed), 1);
+        assert_eq!(fixture.core.resumes.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            fixture.client.computers().await.unwrap()[0].active_route,
+            Some(RouteKind::Lan)
+        );
+
+        let mut events = fixture.client.0.events.subscribe();
+
+        // Host disables LAN while Relay remains active -> sends ClosingReason::RouteDisabled.
+        let (done_tx, done_rx) = oneshot::channel();
+        fixture
+            .service
+            .tx
+            .send(DualCmd::DisableLan(done_tx))
+            .unwrap();
+        done_rx.await.unwrap();
+
+        // Client moves to Relay WITHOUT emitting "paused", reattaching with resume!
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection" {
+                    let state = ev.payload["state"].as_str().unwrap_or_default();
+                    assert_ne!(state, "paused", "routeDisabled must never emit paused");
+                    if state == "connected" && ev.payload["route"].as_str() == Some("relay") {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("client must fail over to Relay on routeDisabled");
+        // Await an overview ordered strictly behind Attach { resume } on the companion FIFO
+        // so the host has processed and completed the resume before asserting counts.
+        fixture
+            .client
+            .overview(fixture.host_fp.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.core.resumes.load(Ordering::Relaxed),
+            1,
+            "failover to Relay must resume lingering terminal stream"
+        );
+        assert_eq!(fixture.core.attaches.load(Ordering::Relaxed), 1);
+
+        // Advance paused time in 2s steps so Relay ping/pong liveness stays healthy.
+        async fn advance_live(secs: u64) {
+            for _ in 0..(secs / 2) {
+                tokio::time::advance(Duration::from_secs(2)).await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            if secs % 2 == 1 {
+                tokio::time::advance(Duration::from_secs(1)).await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+
+        // Verify higher-route probing fires on the exact 30s, 60s, 120s backoff while on Relay.
+        let opens_at_relay = fixture.service.lan_opens.load(Ordering::Relaxed);
+        advance_live(28).await;
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            opens_at_relay,
+            "first probe must not fire before 30s"
+        );
+        advance_live(4).await;
+        let opens_after_30 = fixture.service.lan_opens.load(Ordering::Relaxed);
+        assert_eq!(
+            opens_after_30,
+            opens_at_relay + 1,
+            "first higher-route probe must fire at 30s"
+        );
+        advance_live(56).await;
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            opens_after_30,
+            "second probe must not fire before +60s"
+        );
+        advance_live(6).await;
+        let opens_after_90 = fixture.service.lan_opens.load(Ordering::Relaxed);
+        assert_eq!(
+            opens_after_90,
+            opens_after_30 + 1,
+            "second higher-route probe must fire at +60s"
+        );
+        advance_live(114).await;
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            opens_after_90,
+            "third probe must not fire before +120s"
+        );
+        advance_live(4).await;
+        let opens_after_210 = fixture.service.lan_opens.load(Ordering::Relaxed);
+        assert_eq!(
+            opens_after_210,
+            opens_after_90 + 1,
+            "third higher-route probe must fire at +120s"
+        );
+
+        // Host re-enables LAN and network change fires -> immediate probe switches back to LAN in #1263 order!
+        let (done_tx, done_rx) = oneshot::channel();
+        fixture
+            .service
+            .tx
+            .send(DualCmd::EnableLan(done_tx))
+            .unwrap();
+        done_rx.await.unwrap();
+        fixture.network_tx.send_modify(|n| *n += 1);
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("lan")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("client must switch back to LAN on probe");
+        // Synchronize behind Attach { resume } on the new LAN channel before asserting resume counts.
+        fixture
+            .client
+            .overview(fixture.host_fp.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.core.resumes.load(Ordering::Relaxed),
+            2,
+            "#1263 switch-back must park old Relay stream and resume on LAN"
+        );
+        assert_eq!(
+            fixture.core.attaches.load(Ordering::Relaxed),
+            1,
+            "#1263 switch-back must not fall back to cold attach"
+        );
+        drop(attachment);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn client_initiated_lan_to_relay_switch_parks_direct_stream_and_resumes() {
+        let fixture = DualFixture::new(true).await;
+        let link = fixture.open_link(true, true);
+        fixture.client.pair_link(link).await.unwrap();
+        fixture
+            .client
+            .follow(fixture.host_fp.clone(), 1, true)
+            .await
+            .unwrap();
+        let attachment = fixture
+            .client
+            .attach(RemoteTerminal {
+                computer: fixture.host_fp.clone(),
+                session: "session".into(),
+                cols: 80,
+                rows: 24,
+                cell_width: 8,
+                cell_height: 16,
+                take_control: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.client.computers().await.unwrap()[0].active_route,
+            Some(RouteKind::Lan)
+        );
+        assert_eq!(fixture.core.attaches.load(Ordering::Relaxed), 1);
+        assert_eq!(fixture.core.resumes.load(Ordering::Relaxed), 0);
+
+        let mut events = fixture.client.0.events.subscribe();
+        // Flip per-computer priority to Relay -> LAN: client probes Relay, closes LAN cleanly,
+        // host direct reader EOF ends serve & parks terminal in LingerStore, and Relay resumes!
+        fixture
+            .client
+            .set_computer_routes(
+                fixture.host_fp.clone(),
+                runner_core::remote::ComputerRoutePolicy {
+                    use_default: false,
+                    order: vec![RouteKind::Relay, RouteKind::Lan, RouteKind::Tailscale],
+                    disabled: vec![],
+                },
+            )
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("relay")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("client must switch from LAN to Relay on policy change");
+        fixture
+            .client
+            .overview(fixture.host_fp.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.core.resumes.load(Ordering::Relaxed),
+            1,
+            "client-initiated LAN -> Relay switch must resume parked terminal stream"
+        );
+        assert_eq!(fixture.core.attaches.load(Ordering::Relaxed), 1);
+        drop(attachment);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_lan_socket_uses_single_2s_budget_and_stale_nopin_falls_through_on_pairing() {
+        // 1. Stalled upgraded LAN socket on pairing uses a single 2s budget (1.5s open + 0.5s remaining,
+        //    NOT 1.5s + 20s or 1.5s + 2s) and falls back to Relay.
+        let fixture = DualFixture::new(true).await;
+        *fixture.service.direct_behavior.lock().unwrap() =
+            DirectBehavior::StalledAfterOpen(Duration::from_millis(1500));
+        let link = fixture.open_link(true, true);
+        let started = tokio::time::Instant::now();
+        let paired = fixture.client.pair_link(link).await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(paired.paired);
+        assert!(
+            elapsed <= Duration::from_millis(2200),
+            "LAN pairing must share a single 2s attempt budget, took {elapsed:?}"
+        );
+        assert_eq!(fixture.service.lan_opens.load(Ordering::Relaxed), 1);
+        assert_eq!(fixture.service.relay_opens.load(Ordering::Relaxed), 1);
+
+        // 2. Stalled upgraded LAN socket on normal connect uses a single 2s budget (1.5s open + 0.5s remaining,
+        //    NOT stacked 1.5s + 2s = 3.5s).
+        fixture.drop_client_routes();
+        fixture.service.lan_opens.store(0, Ordering::Relaxed);
+        fixture.service.relay_opens.store(0, Ordering::Relaxed);
+        let started = tokio::time::Instant::now();
+        let _ = fixture
+            .client
+            .overview(fixture.host_fp.clone())
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed <= Duration::from_millis(2200),
+            "LAN connect must share a single 2s attempt budget, took {elapsed:?}"
+        );
+        assert_eq!(fixture.service.lan_opens.load(Ordering::Relaxed), 1);
+        assert_eq!(fixture.service.relay_opens.load(Ordering::Relaxed), 1);
+
+        // 3. Stale LAN IP returning noPin during pairing falls through to eligible Relay.
+        let fixture2 = DualFixture::new(true).await;
+        *fixture2.service.direct_behavior.lock().unwrap() =
+            DirectBehavior::Reject(channel::Reject::NoPin);
+        let link = fixture2.open_link(true, true);
+        let paired = fixture2.client.pair_link(link).await.unwrap();
+        assert!(paired.paired);
+        assert_eq!(fixture2.service.lan_opens.load(Ordering::Relaxed), 1);
+        assert_eq!(fixture2.service.relay_opens.load(Ordering::Relaxed), 1);
+
+        // 4. Direct-only link returning noPin (with no Relay fallback) still reports the friendly pairing error.
+        let fixture3 = DualFixture::new(false).await;
+        *fixture3.service.direct_behavior.lock().unwrap() =
+            DirectBehavior::Reject(channel::Reject::NoPin);
+        let link = fixture3.open_link(false, true);
+        let err = fixture3.client.pair_link(link).await.unwrap_err();
+        assert!(
+            err.contains("Pairing isn't open"),
+            "LAN-only noPin must keep friendly pairing message, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_only_rejections_stay_neutral_and_never_emit_revocation_strings() {
+        for reject in [
+            channel::Reject::BadHandshake,
+            channel::Reject::PinLocked,
+            channel::Reject::UnknownDevice,
+        ] {
+            let fixture = DualFixture::new(false).await;
+            let link = fixture.open_link(false, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+
+            *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Reject(reject);
+            let mut events = fixture.client.0.events.subscribe();
+            let err = fixture
+                .client
+                .overview(fixture.host_fp.clone())
+                .await
+                .unwrap_err();
+            for forbidden in [
+                "badHandshake",
+                "pinLocked",
+                "unknownDevice",
+                "pinned",
+                "Pair with",
+                "identity does not match",
+                "not recognized",
+            ] {
+                assert!(
+                    !err.contains(forbidden),
+                    "direct error must stay neutral (matched {forbidden:?}): {err}"
+                );
+            }
+            while let Ok(ev) = events.try_recv() {
+                if ev.name == "remote/connection" {
+                    let error = ev.payload["error"].as_str().unwrap_or_default();
+                    let state = ev.payload["state"].as_str().unwrap_or_default();
+                    assert!(
+                        !(state == "disconnected" && ev.payload.get("error").is_some()),
+                        "direct rejection must not emit fatal disconnected: {}",
+                        ev.payload
+                    );
+                    for forbidden in [
+                        "badHandshake",
+                        "pinLocked",
+                        "unknownDevice",
+                        "pinned",
+                        "Pair with",
+                        "identity does not match",
+                        "not recognized",
+                    ] {
+                        assert!(
+                            !error.contains(forbidden),
+                            "direct event error must stay neutral (matched {forbidden:?}): {error}"
+                        );
+                    }
+                }
+            }
+            assert_eq!(ClientKeys::load(fixture.store.as_ref()).unwrap().0.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_in_offline_directory_keeps_pinned_lan_host_usable_and_editable() {
+        let fixture = DualFixture::new(true).await;
+        let link = fixture.open_link(true, true);
+        fixture.client.pair_link(link).await.unwrap();
+        fixture.drop_client_routes();
+        fixture.client.clear_directory().await;
+
+        // Internet down: relay list fails.
+        *fixture.service.relay_list_error.lock().unwrap() = Some("network unreachable".into());
+        // Fresh failure + cached error must both return the pinned LAN host.
+        for _ in 0..2 {
+            let listed = fixture.client.computers().await.unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].fingerprint, fixture.host_fp);
+            assert!(!listed[0].is_self);
+            assert_eq!(listed[0].relay_host_id, None);
+            assert!(listed[0].lan_endpoint.is_some());
+        }
+        // Opening over LAN works while signed in with relay directory down.
+        let overview = fixture
+            .client
+            .overview(fixture.host_fp.clone())
+            .await
+            .unwrap();
+        assert!(!overview.sessions.is_empty());
+        // Editing manual endpoint works while signed in with relay directory down.
+        let edited = fixture
+            .client
+            .set_computer_endpoint(
+                fixture.host_fp.clone(),
+                RouteKind::Lan,
+                Some("192.168.1.99".into()),
+                Some(41925),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            edited.lan_endpoint.as_ref().unwrap().address,
+            "192.168.1.99"
+        );
+    }
+
+    #[tokio::test]
+    async fn latest_relay_id_and_relay_first_404_fallthrough_vs_confirmed_revocation() {
+        // 1. Running LAN route uses latest matching-origin relay ID after same-fingerprint re-enrollment.
+        let fixture = DualFixture::new(true).await;
+        let link = fixture.open_link(true, true);
+        fixture.client.pair_link(link).await.unwrap();
+        fixture
+            .client
+            .overview(fixture.host_fp.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.client.computers().await.unwrap()[0].active_route,
+            Some(RouteKind::Lan)
+        );
+        fixture.client.clear_directory().await;
+        fixture.service.hosts.lock().unwrap()[0].relay_host_id = Some("50".into());
+        let refreshed = fixture.client.computers().await.unwrap();
+        assert_eq!(refreshed[0].relay_host_id.as_deref(), Some("50"));
+        fixture.service.relay_opened_ids.lock().unwrap().clear();
+
+        // Host disables LAN -> running route fails over to Relay using new ID "50", NOT stale "2".
+        let mut events = fixture.client.0.events.subscribe();
+        let (done_tx, done_rx) = oneshot::channel();
+        fixture
+            .service
+            .tx
+            .send(DualCmd::DisableLan(done_tx))
+            .unwrap();
+        done_rx.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("relay")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("must fail over to re-enrolled relay ID");
+        assert_eq!(
+            fixture.service.relay_opened_ids.lock().unwrap().as_slice(),
+            &["50".to_string()]
+        );
+
+        // 2. Relay-first 404 falls through to LAN instead of terminating the whole plan.
+        let fixture2 = DualFixture::new(true).await;
+        let link = fixture2.open_link(true, true);
+        fixture2.client.pair_link(link).await.unwrap();
+        fixture2
+            .client
+            .set_computer_routes(
+                fixture2.host_fp.clone(),
+                runner_core::remote::ComputerRoutePolicy {
+                    use_default: false,
+                    order: vec![RouteKind::Relay, RouteKind::Lan, RouteKind::Tailscale],
+                    disabled: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        fixture2.drop_client_routes();
+        fixture2.service.lan_opens.store(0, Ordering::Relaxed);
+        fixture2.service.relay_opens.store(0, Ordering::Relaxed);
+        *fixture2.service.relay_open_behavior.lock().unwrap() = RelayOpenBehavior::NotFound;
+
+        let overview = fixture2
+            .client
+            .overview(fixture2.host_fp.clone())
+            .await
+            .unwrap();
+        assert!(!overview.sessions.is_empty());
+        assert_eq!(fixture2.service.relay_opens.load(Ordering::Relaxed), 1);
+        assert_eq!(fixture2.service.lan_opens.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            fixture2.client.computers().await.unwrap()[0].active_route,
+            Some(RouteKind::Lan)
+        );
+
+        // 3. Confirmed relay revocation (unknownDevice) stops the plan immediately without falling through.
+        fixture2.drop_client_routes();
+        fixture2.service.lan_opens.store(0, Ordering::Relaxed);
+        fixture2.service.relay_opens.store(0, Ordering::Relaxed);
+        *fixture2.service.relay_open_behavior.lock().unwrap() =
+            RelayOpenBehavior::Reject(channel::Reject::UnknownDevice);
+        let err = fixture2
+            .client
+            .overview(fixture2.host_fp.clone())
+            .await
+            .unwrap_err();
+        assert!(err.contains("unknownDevice"), "got: {err}");
+        assert_eq!(fixture2.service.relay_opens.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            fixture2.service.lan_opens.load(Ordering::Relaxed),
+            0,
+            "confirmed relay revocation must not fall through to LAN"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_directory_save_propagates_error_and_restores_previous_policy() {
+        let fixture = DualFixture::new(true).await;
+        let link = fixture.open_link(true, true);
+        fixture.client.pair_link(link).await.unwrap();
+        let initial_ep = fixture.client.computers().await.unwrap()[0]
+            .lan_endpoint
+            .clone();
+        let mut epoch_rx = fixture.client.subscribe_policy_epoch();
+        let epoch_before = *epoch_rx.borrow_and_update();
+
+        fixture
+            .client
+            .0
+            .hooks
+            .fail_directory_save
+            .store(true, Ordering::Release);
+        assert!(fixture
+            .client
+            .set_computer_routes(
+                fixture.host_fp.clone(),
+                runner_core::remote::ComputerRoutePolicy {
+                    use_default: false,
+                    order: vec![RouteKind::Relay, RouteKind::Lan, RouteKind::Tailscale],
+                    disabled: vec![RouteKind::Lan],
+                },
+            )
+            .await
+            .is_err());
+        assert!(fixture
+            .client
+            .set_computer_endpoint(
+                fixture.host_fp.clone(),
+                RouteKind::Lan,
+                Some("10.0.0.88".into()),
+                Some(41999),
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            *epoch_rx.borrow(),
+            epoch_before,
+            "failed saves must not bump policy epoch"
+        );
+
+        fixture
+            .client
+            .0
+            .hooks
+            .fail_directory_save
+            .store(false, Ordering::Release);
+        let after = fixture.client.computers().await.unwrap();
+        assert_eq!(after[0].route_override, None);
+        assert_eq!(after[0].lan_endpoint, initial_ep);
+    }
+
+    #[tokio::test]
+    async fn policy_change_crossing_inflight_dial_rechecks_eligibility_before_activating() {
+        let fixture = DualFixture::new(true).await;
+        let link = fixture.open_link(true, true);
+        fixture.client.pair_link(link).await.unwrap();
+        fixture.drop_client_routes();
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *fixture.service.direct_open_gate.lock().unwrap() =
+            Some((entered.clone(), release.clone()));
+        let mut events = fixture.client.0.events.subscribe();
+        let client_clone = fixture.client.clone();
+        let fp = fixture.host_fp.clone();
+        let open_task = tokio::spawn(async move { client_clone.overview(fp).await });
+        entered.notified().await;
+
+        // Disable LAN AFTER connect() already chose LAN and entered open_direct().
+        fixture
+            .client
+            .set_computer_routes(
+                fixture.host_fp.clone(),
+                runner_core::remote::ComputerRoutePolicy {
+                    use_default: true,
+                    order: vec![],
+                    disabled: vec![RouteKind::Lan],
+                },
+            )
+            .await
+            .unwrap();
+        release.notify_one();
+
+        let overview = open_task.await.unwrap().unwrap();
+        assert!(!overview.sessions.is_empty());
+        assert_eq!(
+            fixture.client.computers().await.unwrap()[0].active_route,
+            Some(RouteKind::Relay),
+            "route must reject disallowed LAN dial and activate eligible Relay"
+        );
+        while let Ok(ev) = events.try_recv() {
+            if ev.name == "remote/connection" && ev.payload["state"].as_str() == Some("connected") {
+                assert_ne!(
+                    ev.payload["route"].as_str(),
+                    Some("lan"),
+                    "disallowed LAN dial must never be published as connected"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cross_origin_pairing_link_never_dials_foreign_relay_id() {
+        // Signed in to origin A ("https://relay.invalid"), which does NOT list this peer.
+        let fixture = DualFixture::new(true).await;
+        fixture.service.hosts.lock().unwrap().clear();
+
+        // Pair over LAN using a link carrying r=2 for a DIFFERENT origin B.
+        let link = fixture.open_link_with_origin(true, true, "https://other-relay.invalid");
+        let paired = fixture.client.pair_link(link).await.unwrap();
+        assert!(paired.paired);
+        assert_eq!(
+            paired.relay_host_id, None,
+            "foreign-origin relay ID must not populate live Computer.relay_host_id"
+        );
+        assert_eq!(paired.available_routes, vec![RouteKind::Lan]);
+        assert_eq!(fixture.service.relay_opens.load(Ordering::Relaxed), 0);
+
+        // Ensure LAN works, then disable LAN: route must NOT fall back to dialing A/2!
+        fixture
+            .client
+            .overview(fixture.host_fp.clone())
+            .await
+            .unwrap();
+        let (done_tx, done_rx) = oneshot::channel();
+        fixture
+            .service
+            .tx
+            .send(DualCmd::DisableLan(done_tx))
+            .unwrap();
+        done_rx.await.unwrap();
+
+        assert!(fixture
+            .client
+            .overview(fixture.host_fp.clone())
+            .await
+            .is_err());
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            0,
+            "foreign-origin relay host ID must never be dialed against origin A"
+        );
+    }
+
+    #[tokio::test]
+    async fn reenrolled_relay_after_lan_stay_survives_subsequent_status_updates() {
+        // Start signed in as enrollment #1 (host_id="1") and open a live LAN route.
+        let fixture = DualFixture::new(true).await;
+        let link = fixture.open_link(true, true);
+        fixture.client.pair_link(link).await.unwrap();
+        fixture
+            .client
+            .follow(fixture.host_fp.clone(), 1, true)
+            .await
+            .unwrap();
+        fixture
+            .client
+            .overview(fixture.host_fp.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.client.computers().await.unwrap()[0].active_route,
+            Some(RouteKind::Lan)
+        );
+
+        // Sign out of enrollment #1 while staying connected over LAN, then re-enroll as host_id="99".
+        fixture.status.send_modify(|s| {
+            s.state = RemoteState::Off;
+            s.host_id = None;
+        });
+        tokio::task::yield_now().await;
+
+        let reenrolled = Saved {
+            version: 1,
+            origin: "https://relay.invalid".into(),
+            host_id: "99".into(),
+            relay_url: "wss://relay.invalid/relay/host".into(),
+            account: remote::RemoteAccount::default(),
+            host_name: "client".into(),
+            fingerprint: String::new(),
+            activated: true,
+            claim_expires_at: chrono::Utc::now(),
+            paused: false,
+            stopped: None,
+        };
+        reenrolled.save(fixture.root.path()).unwrap();
+        fixture.status.send_modify(|s| {
+            s.state = RemoteState::Connected {
+                since: chrono::Utc::now(),
+            };
+            s.origin = reenrolled.origin.clone();
+            s.host_id = Some("99".into());
+        });
+        // Wait for the route task to process the status transitions while still on LAN.
+        fixture
+            .client
+            .overview(fixture.host_fp.clone())
+            .await
+            .unwrap();
+
+        // Host disables LAN -> client moves to Relay using enrollment #2 (host_id="99").
+        let mut events = fixture.client.0.events.subscribe();
+        let (done_tx, done_rx) = oneshot::channel();
+        fixture
+            .service
+            .tx
+            .send(DualCmd::DisableLan(done_tx))
+            .unwrap();
+        done_rx.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("relay")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("must fail over to Relay on enrollment #2");
+        let relay_opens_after_failover = fixture.service.relay_opens.load(Ordering::Relaxed);
+
+        // Send a benign status update for enrollment #2 (e.g. direct_port changed):
+        // the active Relay dial belongs to enrollment #2 and must NOT be dropped against old host_id="1"!
+        fixture.status.send_modify(|s| {
+            s.direct_port = 41925;
+        });
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        fixture
+            .client
+            .overview(fixture.host_fp.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay_opens_after_failover,
+            "benign status update on new enrollment must not drop or redial healthy Relay"
+        );
+        while let Ok(ev) = events.try_recv() {
+            if ev.name == "remote/connection" {
+                assert_ne!(
+                    ev.payload["error"].as_str(),
+                    Some("Remote account changed"),
+                    "healthy Relay for new enrollment must not report Remote account changed"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn post_welcome_corrupted_record_stays_neutral_on_direct_and_keeps_relay_bad_handshake() {
+        // 1. Direct LAN: invalid post-Welcome record must map to neutral direct error, NEVER badHandshake.
+        let fixture = DualFixture::new(false).await;
+        let (corrupt_tx, corrupt_rx) = oneshot::channel();
+        *fixture.service.direct_corrupt_rx.lock().unwrap() = Some(corrupt_rx);
+        let link = fixture.open_link(false, true);
+        fixture.client.pair_link(link).await.unwrap();
+        fixture
+            .client
+            .follow(fixture.host_fp.clone(), 1, true)
+            .await
+            .unwrap();
+        fixture
+            .client
+            .overview(fixture.host_fp.clone())
+            .await
+            .unwrap();
+
+        let mut events = fixture.client.0.events.subscribe();
+        let _ = corrupt_tx.send(());
+        let direct_err = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("reconnecting")
+                {
+                    break ev.payload["error"].as_str().unwrap_or_default().to_owned();
+                }
+            }
+        })
+        .await
+        .expect("corrupted direct record must trigger reconnecting");
+        assert!(
+            !direct_err.contains("badHandshake")
+                && !direct_err.contains("unknownDevice")
+                && !direct_err.contains("not recognized"),
+            "post-Welcome direct record failure must stay neutral, got: {direct_err}"
+        );
+        assert_eq!(ClientKeys::load(fixture.store.as_ref()).unwrap().0.len(), 1);
+
+        // 2. Relay: invalid post-Welcome record retains existing badHandshake error.
+        let fixture_relay = DualFixture::new(true).await;
+        let (corrupt_tx, corrupt_rx) = oneshot::channel();
+        *fixture_relay.service.relay_corrupt_rx.lock().unwrap() = Some(corrupt_rx);
+        let link = fixture_relay.open_link(true, false);
+        fixture_relay.client.pair_link(link).await.unwrap();
+        fixture_relay
+            .client
+            .follow(fixture_relay.host_fp.clone(), 1, true)
+            .await
+            .unwrap();
+        fixture_relay
+            .client
+            .overview(fixture_relay.host_fp.clone())
+            .await
+            .unwrap();
+
+        let mut events = fixture_relay.client.0.events.subscribe();
+        let _ = corrupt_tx.send(());
+        let relay_err = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("reconnecting")
+                {
+                    break ev.payload["error"].as_str().unwrap_or_default().to_owned();
+                }
+            }
+        })
+        .await
+        .expect("corrupted relay record must emit reconnecting");
+        assert!(
+            relay_err.contains("badHandshake"),
+            "relay post-Welcome record failure must retain badHandshake, got: {relay_err}"
+        );
+    }
 }

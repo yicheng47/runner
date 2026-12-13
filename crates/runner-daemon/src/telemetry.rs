@@ -8,13 +8,13 @@ use chrono::{DateTime, TimeDelta, Utc};
 use runner_core::protocol::telemetry::{
     HeartbeatMeta, HeartbeatPayload, TelemetryStatus, DEFAULT_HEARTBEAT_ENDPOINT,
 };
-use runner_core::remote::RemoteState;
+use runner_core::remote::{LanListenerStatus, RemoteState, RouteKind, TailscaleListenerStatus};
 use runner_core::runtime::Runtime;
 use runner_core::version;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use uuid::Uuid;
 
-use crate::db::{app_state_delete, app_state_get, app_state_set};
+use crate::db::{app_state_delete, app_state_get, app_state_set, DbPool};
 use crate::error::Result;
 use crate::AppCore;
 
@@ -29,6 +29,27 @@ const TELEMETRY_INSTALL_ID_KEY: &str = "telemetry_install_id";
 const TELEMETRY_LAST_SENT_AT_KEY: &str = "telemetry_last_sent_at";
 const EXAMPLE_INSTALL_ID: &str = "8f3c2d10-4b7a-4e21-9c83-6a1f9e04a91e";
 const DISCOVERY_WAIT_LIMIT: Duration = Duration::from_secs(5);
+
+const ALLOWED_REMOTE_ROUTES: &[&str] = &["lan", "relay", "tailscale"];
+const REMOTE_ROUTE_LAST_USED_PREFIX: &str = "remote_route_last_used_";
+
+pub fn record_remote_route_used(db: &DbPool, route: RouteKind) {
+    let Ok(conn) = db.get() else {
+        return;
+    };
+    if let Err(error) = record_remote_route_used_at(&conn, route, Utc::now()) {
+        log::debug!("telemetry route usage persist failed: {error}");
+    }
+}
+
+pub(crate) fn record_remote_route_used_at(
+    conn: &Connection,
+    route: RouteKind,
+    at: DateTime<Utc>,
+) -> Result<()> {
+    let key = format!("{REMOTE_ROUTE_LAST_USED_PREFIX}{}", route.as_str());
+    app_state_set(conn, &key, &at.to_rfc3339())
+}
 
 const ALLOWED_RUNTIMES: &[&str] = &[
     "claude-code",
@@ -280,7 +301,7 @@ impl TelemetryService {
         };
         let last_sent_at = app_state_get(conn, TELEMETRY_LAST_SENT_AT_KEY)?;
         let meta = if enabled {
-            compute_meta(conn, now)
+            compute_meta(conn, core, now)
         } else {
             HeartbeatMeta::default()
         };
@@ -688,7 +709,7 @@ impl TelemetryService {
                     generation: attempt_generation,
                 }
             };
-            let meta = compute_meta(&conn, prep_now);
+            let meta = compute_meta(&conn, core, prep_now);
             (
                 self.build_payload(&install_id, is_remote_enabled(core), meta),
                 attempt_generation,
@@ -804,12 +825,56 @@ impl TelemetryService {
 }
 
 fn is_remote_enabled(core: &AppCore) -> bool {
-    matches!(
-        core.remote.status().state,
+    let status = core.remote.status();
+    let relay_on = matches!(
+        status.state,
         RemoteState::Connecting { .. }
             | RemoteState::Connected { .. }
             | RemoteState::Reconnecting { .. }
-    )
+    );
+    let lan_on = !matches!(status.lan, LanListenerStatus::Off);
+    let tailscale_on = !matches!(status.tailscale, TailscaleListenerStatus::Off);
+    relay_on || lan_on || tailscale_on || core.remote.has_paired_computers()
+}
+
+fn remote_routes_enabled(core: &AppCore) -> Vec<String> {
+    let status = core.remote.status();
+    let lan_on = !matches!(status.lan, LanListenerStatus::Off);
+    let relay_on = matches!(
+        status.state,
+        RemoteState::Connecting { .. }
+            | RemoteState::Connected { .. }
+            | RemoteState::Reconnecting { .. }
+    );
+    let tailscale_on = !matches!(status.tailscale, TailscaleListenerStatus::Off);
+    ALLOWED_REMOTE_ROUTES
+        .iter()
+        .copied()
+        .filter(|route| match *route {
+            "lan" => lan_on,
+            "relay" => relay_on,
+            "tailscale" => tailscale_on,
+            _ => false,
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+fn remote_routes_used_7d(conn: &Connection, now: DateTime<Utc>) -> Vec<String> {
+    let cutoff = now - TimeDelta::days(7);
+    ALLOWED_REMOTE_ROUTES
+        .iter()
+        .copied()
+        .filter(|route| {
+            let key = format!("{REMOTE_ROUTE_LAST_USED_PREFIX}{route}");
+            app_state_get(conn, &key)
+                .ok()
+                .flatten()
+                .and_then(|raw| raw.parse::<DateTime<Utc>>().ok())
+                .is_some_and(|used_at| used_at >= cutoff)
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 fn read_stored_enabled(conn: &Connection) -> Result<bool> {
@@ -899,7 +964,7 @@ fn failure_cooldown_remaining(
     cooldown.checked_sub(elapsed).filter(|rem| !rem.is_zero())
 }
 
-pub(crate) fn compute_meta(conn: &Connection, now: DateTime<Utc>) -> HeartbeatMeta {
+pub(crate) fn compute_meta(conn: &Connection, core: &AppCore, now: DateTime<Utc>) -> HeartbeatMeta {
     let cutoff = (now - TimeDelta::days(7)).to_rfc3339();
     let mut found = HashSet::new();
 
@@ -962,6 +1027,8 @@ pub(crate) fn compute_meta(conn: &Connection, now: DateTime<Utc>) -> HeartbeatMe
     HeartbeatMeta {
         active_runtimes,
         used_mission_7d,
+        remote_routes_enabled: remote_routes_enabled(core),
+        remote_routes_used_7d: remote_routes_used_7d(conn, now),
     }
 }
 

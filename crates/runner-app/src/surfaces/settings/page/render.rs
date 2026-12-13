@@ -131,7 +131,10 @@ impl NativeRoot {
             .on_mouse_up(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if this.settings_page.sidebar.clear_drag() {
+                    let cleared = this.settings_page.sidebar.clear_drag()
+                        | this.settings_page.remote.clear_route_drag()
+                        | this.remote_client.clear_computer_route_drag();
+                    if cleared {
                         cx.notify();
                     }
                 }),
@@ -139,7 +142,10 @@ impl NativeRoot {
             .on_mouse_up_out(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if this.settings_page.sidebar.clear_drag() {
+                    let cleared = this.settings_page.sidebar.clear_drag()
+                        | this.settings_page.remote.clear_route_drag()
+                        | this.remote_client.clear_computer_route_drag();
+                    if cleared {
                         cx.notify();
                     }
                 }),

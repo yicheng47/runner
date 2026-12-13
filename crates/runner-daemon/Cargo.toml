@@ -25,6 +25,7 @@ md-5 = "0.10"
 shlex = "2"
 sha2 = "0.10"
 futures-util = { version = "0.3", features = ["sink"] }
+if-addrs = "0.16"
 rand = "0.8"
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 serde = { workspace = true }

@@ -61,12 +61,15 @@ impl RemoteClient {
         let clients = state(&self.app_store, cx);
         let current = self.workspace.as_ref();
         let signed_in = self.app_store.read(cx).remote_signed_in();
-        let attention = signed_in
-            && clients.read(cx).computers.iter().any(|computer| {
-                !computer.is_self
-                    && current.is_none_or(|remote| remote.computer.id != computer.id)
-                    && clients.read(cx).needs_attention(&computer.id)
-            });
+        let attention = clients.read(cx).computers.iter().any(|computer| {
+            let reachable = signed_in
+                || computer.lan_endpoint.is_some()
+                || computer.tailscale_endpoint.is_some();
+            reachable
+                && !computer.is_self
+                && current.is_none_or(|remote| remote.computer.id != computer.id)
+                && clients.read(cx).needs_attention(&computer.id)
+        });
         let tone = current.map(|remote| {
             host_tone(
                 remote.connection,
@@ -147,9 +150,7 @@ impl RemoteClient {
         self.ui.picker_open = !self.ui.picker_open;
         self.ui.picker_signed_in = self.app_store.read(cx).remote_signed_in();
         if self.ui.picker_open {
-            if self.ui.picker_signed_in {
-                self.refresh_computers(cx);
-            }
+            self.refresh_computers(cx);
             self.ui.picker_focus.focus(window, cx);
         } else {
             self.ui.host_focus.focus(window, cx);
@@ -213,11 +214,20 @@ impl RemoteClient {
             .clone()
             .unwrap_or_default();
         let signed_in = crate::surfaces::settings::remote::account::signed_in(&status);
-        let mut computers = if signed_in {
-            clients.read(cx).computers.clone()
-        } else {
-            Vec::new()
-        };
+        let mut computers: Vec<Computer> = clients
+            .read(cx)
+            .computers
+            .iter()
+            .filter(|computer| {
+                signed_in
+                    || computer.is_self
+                    || (computer.paired
+                        && (computer.lan_endpoint.is_some()
+                            || computer.tailscale_endpoint.is_some()
+                            || computer.relay_host_id.is_none()))
+            })
+            .cloned()
+            .collect();
         if !computers.iter().any(|c| c.is_self) {
             let mut this = model::this_computer(&status, signed_in);
             if !signed_in {
@@ -230,7 +240,7 @@ impl RemoteClient {
             computers.insert(0, this);
         }
         if let Some(remote) = &self.workspace {
-            if !signed_in || clients.read(cx).pairing_target(&remote.computer).is_none() {
+            if clients.read(cx).pairing_target(&remote.computer).is_none() {
                 computers.push(remote.computer.clone());
             }
         }
@@ -269,9 +279,14 @@ impl RemoteClient {
                         .is_some_and(|remote| remote.computer.id == computer.id)
                 };
                 let status = self.workspace.as_ref().filter(|_| current).map(|remote| {
+                    let route = clients
+                        .read(cx)
+                        .active_route(&computer.id)
+                        .or(computer.active_route);
                     connection_status(
                         remote.connection,
                         clients.read(cx).latency(&computer.id),
+                        route,
                         clients.read(cx).lacks_ping(&computer.id),
                         clients.read(cx).link_quality(&computer.id),
                         &computer.name,
@@ -308,7 +323,7 @@ impl RemoteClient {
         }
         let anchor = self.ui.anchor?;
         let clients = state(&self.app_store, cx);
-        let (signed_in, computers) = self.ordered_picker_computers(cx);
+        let (_, computers) = self.ordered_picker_computers(cx);
         let trust = self
             .app_store
             .read(cx)
@@ -325,9 +340,14 @@ impl RemoteClient {
                     .is_some_and(|remote| remote.computer.id == computer.id)
             };
             let status = self.workspace.as_ref().filter(|_| current).map(|remote| {
+                let route = clients
+                    .read(cx)
+                    .active_route(&computer.id)
+                    .or(computer.active_route);
                 connection_status(
                     remote.connection,
                     clients.read(cx).latency(&computer.id),
+                    route,
                     clients.read(cx).lacks_ping(&computer.id),
                     clients.read(cx).link_quality(&computer.id),
                     &computer.name,
@@ -339,7 +359,7 @@ impl RemoteClient {
             );
             let attention = !current && clients.read(cx).needs_attention(&computer.id);
             let devices = model::incoming_devices(computer, &computers, &trust);
-            let menu = self.computer_menu(Some(computer), &devices, cx);
+            let menu = self.computer_menu(Some(computer), &devices, false, cx);
             let select = computer.clone();
             let keyboard = computer.clone();
             let another = computer.clone();
@@ -486,7 +506,7 @@ impl RemoteClient {
                     })
                     .into_any_element(),
             );
-            if computer.is_self && (computers.len() > 1 || !signed_in) {
+            if computer.is_self && computers.len() > 1 {
                 rows.push(picker_divider("COMPUTER_PICKER_DIVIDER"));
             }
         }
@@ -537,7 +557,7 @@ impl RemoteClient {
                 menu
             })
             .children(rows)
-            .when(signed_in && clients.read(cx).action_failed, |menu| {
+            .when(clients.read(cx).action_failed, |menu| {
                 menu.child(
                     div()
                         .debug_selector(|| "COMPUTER_PICKER_ACTION_ERROR".into())
@@ -548,7 +568,7 @@ impl RemoteClient {
                         .child(crate::i18n::text("client.action_failed")),
                 )
             })
-            .when(signed_in && clients.read(cx).directory_error, |menu| {
+            .when(clients.read(cx).directory_error, |menu| {
                 menu.child(
                     div()
                         .debug_selector(|| "COMPUTER_PICKER_ERROR".into())
@@ -559,64 +579,41 @@ impl RemoteClient {
                         .child(crate::i18n::text("client.directory_failed")),
                 )
             })
-            .map(|menu| {
-                let (selector, id, pane, glyph, key) = if signed_in {
-                    (
-                        "COMPUTER_PICKER_SETTINGS",
-                        "computer-picker-remote-settings",
-                        "remote",
-                        "sliders-horizontal.svg",
-                        "client.remote_access_settings",
-                    )
-                } else {
-                    (
-                        "COMPUTER_PICKER_SIGN_IN",
-                        "computer-picker-sign-in",
-                        "account",
-                        "log-in.svg",
-                        "client.sign_in_other_computers",
-                    )
-                };
-                menu.when(signed_in, |menu| {
-                    menu.child(picker_divider("COMPUTER_PICKER_SETTINGS_DIVIDER"))
-                })
-                .child(
-                    div()
-                        .id(id)
-                        .debug_selector(move || selector.into())
-                        .tab_index(0)
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_2()
-                        .py_2()
-                        .rounded(rems(6. / 16.))
-                        .hover(|row| row.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
-                        .focus_visible(|row| {
-                            row.bg(theme::with_alpha(theme::surface_selected(), 0.6))
-                        })
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |root, _, window, cx| {
-                            root.open_this_computer_settings(Some(pane), window, cx);
+            .child(picker_divider("COMPUTER_PICKER_SETTINGS_DIVIDER"))
+            .child(
+                div()
+                    .id("computer-picker-remote-settings")
+                    .debug_selector(|| "COMPUTER_PICKER_SETTINGS".into())
+                    .tab_index(0)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_2()
+                    .rounded(rems(6. / 16.))
+                    .hover(|row| row.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
+                    .focus_visible(|row| row.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|root, _, window, cx| {
+                        root.open_this_computer_settings(Some("remote"), window, cx);
+                        cx.stop_propagation();
+                    }))
+                    .on_key_down(cx.listener(|root, event: &KeyDownEvent, window, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            root.open_this_computer_settings(Some("remote"), window, cx);
                             cx.stop_propagation();
-                        }))
-                        .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                root.open_this_computer_settings(Some(pane), window, cx);
-                                cx.stop_propagation();
-                            }
-                        }))
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(rems(28. / 16.))
-                                .flex()
-                                .justify_center()
-                                .child(icon(glyph, theme::muted())),
-                        )
-                        .child(crate::i18n::text(key)),
-                )
-            });
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(rems(28. / 16.))
+                            .flex()
+                            .justify_center()
+                            .child(icon("sliders-horizontal.svg", theme::muted())),
+                    )
+                    .child(crate::i18n::text("client.remote_access_settings")),
+            );
         let zoom = self.settings(cx).app_zoom;
         Some(popup_layer_positioned(
             anchor,
@@ -668,11 +665,12 @@ pub(super) struct LinkStatus {
 pub(super) fn connection_status(
     connection: Connection,
     latency: Option<u64>,
+    route: Option<runner_core::remote::RouteKind>,
     lacks_ping: bool,
     quality: LinkQuality,
     computer: &str,
 ) -> LinkStatus {
-    let (text, text_color) = connection_subtitle(connection, latency, quality, computer);
+    let (text, text_color) = connection_subtitle(connection, latency, route, quality, computer);
     let mark = match (connection, latency) {
         (Connection::Connected, Some(ms)) => LinkMark::Bars(match ms {
             0..=99 => 4,
@@ -739,22 +737,40 @@ fn connection_mark(status: &LinkStatus) -> Option<AnyElement> {
 pub(super) fn connection_subtitle(
     connection: Connection,
     latency: Option<u64>,
+    route: Option<runner_core::remote::RouteKind>,
     quality: LinkQuality,
     computer: &str,
 ) -> (String, Hsla) {
     let (key, color) = match connection {
         Connection::Connected => {
+            let is_lan = route == Some(runner_core::remote::RouteKind::Lan);
             return (
                 latency.map_or_else(
-                    || crate::i18n::text("client.connection_live").into(),
-                    |ms| crate::i18n::tf("client.connection_latency", &[("ms", ms.to_string())]),
+                    || {
+                        crate::i18n::text(if is_lan {
+                            "client.connection_live_lan"
+                        } else {
+                            "client.connection_live"
+                        })
+                        .into()
+                    },
+                    |ms| {
+                        crate::i18n::tf(
+                            if is_lan {
+                                "client.connection_latency_lan"
+                            } else {
+                                "client.connection_latency"
+                            },
+                            &[("ms", ms.to_string())],
+                        )
+                    },
                 ),
                 match quality {
                     LinkQuality::Good => theme::faint(),
                     LinkQuality::Slow => theme::warning(),
                     LinkQuality::Poor => theme::danger(),
                 },
-            )
+            );
         }
         Connection::Opening => ("client.connection_opening", theme::faint()),
         Connection::Reconnecting => ("client.connection_reconnecting", theme::warning()),

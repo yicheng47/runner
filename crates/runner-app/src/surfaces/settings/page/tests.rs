@@ -2095,7 +2095,7 @@ fn nav_search_filters_labels_and_removes_empty_groups() {
         let all = filtered_nav_groups("");
         assert_eq!(
             all.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
-            ["App", "Right sidebar", "Integrations", "Cloud", "System"]
+            ["App", "Right sidebar", "Integrations", "Remote", "System"]
         );
         assert_eq!(all.iter().map(|(_, panes)| panes.len()).sum::<usize>(), 17);
         assert_eq!(
@@ -2149,13 +2149,26 @@ fn nav_search_filters_labels_and_removes_empty_groups() {
                 vec![SettingsPane::Agents, SettingsPane::Usage]
             )
         );
+        assert_eq!(all[3], ("Remote", vec![SettingsPane::Remote]));
         assert_eq!(
-            all[3],
-            ("Cloud", vec![SettingsPane::Account, SettingsPane::Remote])
+            all[4],
+            (
+                "System",
+                vec![
+                    SettingsPane::Account,
+                    SettingsPane::Privacy,
+                    SettingsPane::Updates,
+                    SettingsPane::About,
+                ]
+            )
         );
         assert_eq!(
             filtered_nav_groups("remote"),
-            vec![("Cloud", vec![SettingsPane::Remote])]
+            vec![("Remote", vec![SettingsPane::Remote])]
+        );
+        assert_eq!(
+            filtered_nav_groups("account"),
+            vec![("System", vec![SettingsPane::Account])]
         );
         assert_eq!(
             SettingsPane::from_route(Some("skills")),

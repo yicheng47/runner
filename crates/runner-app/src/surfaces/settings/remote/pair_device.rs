@@ -6,7 +6,8 @@ use gpui::{
 };
 use runner_app::ui::{Button, ButtonSize, ButtonVariant};
 use runner_core::remote::{
-    qr_matrix, PairingWindowOpen, PairingWindowStatus, QrMatrix, RemoteState, RouteKind,
+    qr_matrix, LanListenerStatus, PairingWindowOpen, PairingWindowStatus, QrMatrix, RemoteState,
+    RouteKind,
 };
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -119,6 +120,7 @@ fn format_countdown(remaining_secs: i64) -> String {
 fn routes_label(routes: &[RouteKind]) -> String {
     let names: Vec<String> = routes
         .iter()
+        .filter(|route| **route != RouteKind::Tailscale)
         .map(|route| match route {
             RouteKind::Lan => crate::i18n::text("remote.route_lan").to_string(),
             RouteKind::Tailscale => crate::i18n::text("remote.route_tailscale").to_string(),
@@ -378,8 +380,11 @@ impl NativeRoot {
         let status = store.remote_status.as_ref();
         let trust = store.remote_trust.as_ref();
 
-        if status.is_some_and(|s| !account::signed_in(s) || matches!(s.state, RemoteState::Paused))
-        {
+        if status.is_some_and(|s| {
+            let lan_ready = matches!(s.lan, LanListenerStatus::Listening { .. });
+            let relay_ready = account::signed_in(s) && !matches!(s.state, RemoteState::Paused);
+            !lan_ready && !relay_ready
+        }) {
             if dialog.opened.is_some() || dialog.loading {
                 dialog.mark_closed(ClosedReason::Closed);
             }
@@ -464,7 +469,18 @@ impl NativeRoot {
         let store = self.app_store.read(cx);
         let status = store.remote_status.clone().unwrap_or_default();
         let trust = store.remote_trust.clone().unwrap_or_default();
-        let host_name = status.host_name.clone().unwrap_or_default();
+        let host_name = status
+            .host_name
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| {
+                let host = runner_core::remote::HostInfo::current();
+                if host.hostname == "unknown" {
+                    String::new()
+                } else {
+                    host.hostname
+                }
+            });
         let title = if host_name.trim().is_empty() {
             crate::i18n::text("remote.pair_device").to_string()
         } else {

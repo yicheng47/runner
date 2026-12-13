@@ -64,6 +64,11 @@ fn assert_update_preferences(plist: &str) {
         plist_integer(plist, "SUScheduledCheckInterval"),
         6 * 60 * 60
     );
+    let local_network = plist_value(plist, "NSLocalNetworkUsageDescription");
+    assert!(
+        !local_network.trim().is_empty(),
+        "NSLocalNetworkUsageDescription must be non-empty"
+    );
 }
 
 #[test]

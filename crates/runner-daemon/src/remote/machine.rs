@@ -36,6 +36,11 @@ pub enum Command {
     Confirm(bool),
     Cancel,
     Pause(bool),
+    SetLan {
+        enabled: bool,
+        port: Option<u16>,
+    },
+    SetRoutePriority(Vec<RouteKind>),
     Retry,
     Logout,
     ResetIdentity(Identity),
@@ -326,9 +331,19 @@ impl Machine {
                     if self.secrets.is_some() {
                         self.logout(&mut effects);
                     }
+                    let lan = self.status.lan.clone();
+                    let tailscale = self.status.tailscale.clone();
+                    let direct_port = self.status.direct_port;
+                    let route_priority = self.status.route_priority.clone();
+                    let pairing_window = self.status.pairing_window.clone();
                     self.status = RemoteStatus {
                         origin,
                         fingerprint: Some(fingerprint(&key.public)),
+                        lan,
+                        tailscale,
+                        direct_port,
+                        route_priority,
+                        pairing_window,
                         ..RemoteStatus::default()
                     };
                     effects.push(Effect::Start(StartRequest {
@@ -428,34 +443,53 @@ impl Machine {
                 }
                 Command::ResetIdentity(identity) => {
                     self.logout(&mut effects);
+                    let next_fingerprint = identity.host_key().ok().map(|k| fingerprint(&k.public));
                     self.set_identity(Some(identity));
+                    if !matches!(self.status.lan, LanListenerStatus::Off)
+                        || !matches!(self.status.tailscale, TailscaleListenerStatus::Off)
+                    {
+                        self.status.fingerprint = next_fingerprint;
+                    }
                     self.trust = super::trust::Trust::default();
                     effects.extend([Effect::SaveIdentity, Effect::SaveTrust]);
                 }
+                Command::SetLan { .. } | Command::SetRoutePriority(_) => {}
                 Command::OpenPairingWindow => {
                     if self.sleeping {
                         return Err(super::SLEEPING_ERROR.into());
+                    }
+                    let lan_ready =
+                        matches!(self.status.lan, remote::LanListenerStatus::Listening { .. });
+                    let relay_ready = matches!(
+                        self.status.state,
+                        RemoteState::Connected { .. }
+                            | RemoteState::Connecting { .. }
+                            | RemoteState::Reconnecting { .. }
+                    ) && self.status.host_id.is_some();
+                    if !lan_ready && !relay_ready {
+                        match self.status.state {
+                            RemoteState::Paused => {
+                                return Err(
+                                    "Turn on a remote route before pairing a device.".into()
+                                );
+                            }
+                            RemoteState::Connected { .. }
+                            | RemoteState::Connecting { .. }
+                            | RemoteState::Reconnecting { .. } => {
+                                return Err("This computer is not connected.".into());
+                            }
+                            _ => {
+                                return Err(
+                                    "Turn on Local network or sign in to Runner relay before pairing a device."
+                                        .into(),
+                                );
+                            }
+                        }
                     }
                     self.identity
                         .as_ref()
                         .ok_or("Host identity is unavailable")?
                         .host_key()?;
-                    match self.status.state {
-                        RemoteState::Connected { .. }
-                        | RemoteState::Connecting { .. }
-                        | RemoteState::Reconnecting { .. } => {}
-                        RemoteState::Paused => {
-                            return Err(
-                                "Turn on Allow remote access before pairing a device.".into()
-                            );
-                        }
-                        _ => {
-                            return Err("Sign in to your account before pairing a device.".into());
-                        }
-                    }
-                    if self.status.host_id.is_none() {
-                        return Err("This computer is not connected.".into());
-                    }
                     self.pairing_generation = next_pairing_generation();
                 }
                 Command::ClosePairingWindow => {
@@ -990,8 +1024,28 @@ impl Machine {
     }
     fn off(&mut self) {
         let origin = self.status.origin.clone();
+        let lan = self.status.lan.clone();
+        let tailscale = self.status.tailscale.clone();
+        let direct_port = self.status.direct_port;
+        let route_priority = self.status.route_priority.clone();
+        let keep_fingerprint = !matches!(lan, LanListenerStatus::Off)
+            || !matches!(tailscale, TailscaleListenerStatus::Off);
+        let fingerprint = keep_fingerprint
+            .then(|| {
+                self.identity
+                    .as_ref()
+                    .and_then(|id| id.host_key().ok())
+                    .map(|k| fingerprint(&k.public))
+                    .or_else(|| self.status.fingerprint.clone())
+            })
+            .flatten();
         self.status = RemoteStatus {
             origin,
+            fingerprint,
+            lan,
+            tailscale,
+            direct_port,
+            route_priority,
             ..RemoteStatus::default()
         };
         self.enrollment = None;
@@ -1984,5 +2038,68 @@ mod review_tests {
         assert!(shut_m.secrets.is_some());
         assert!(shut_m.identity.is_some());
         assert_eq!(shut_m.deadline, None);
+    }
+
+    #[test]
+    fn lan_state_persists_across_start_cancel_and_reset_identity_refreshes_fingerprint() {
+        let mut m = Machine::default();
+        let old_id = Identity::generate().unwrap();
+        let old_fp = fingerprint(&old_id.host_key().unwrap().public);
+        m.set_identity(Some(old_id));
+        let listening = LanListenerStatus::Listening {
+            interface: "en0".into(),
+            ipv4: "192.168.1.42".into(),
+            port: 41921,
+        };
+        let custom_order = vec![RouteKind::Relay, RouteKind::Lan, RouteKind::Tailscale];
+        m.status.lan = listening.clone();
+        m.status.direct_port = 41921;
+        m.status.route_priority = custom_order.clone();
+        m.status.fingerprint = Some(old_fp.clone());
+
+        // Start enrollment while signed out with LAN active: direct state must survive.
+        let t0 = super::tests::now();
+        let _ = super::tests::command(
+            &mut m,
+            Command::Start {
+                origin: Some("https://runner.example".into()),
+                confirm_account: false,
+                owner: Some(1),
+            },
+            t0,
+        );
+        assert_eq!(m.status.lan, listening);
+        assert_eq!(m.status.direct_port, 41921);
+        assert_eq!(m.status.route_priority, custom_order);
+        assert_eq!(m.status.fingerprint.as_deref(), Some(old_fp.as_str()));
+
+        // Enter Enrolling and then cancel: direct state and fingerprint must stay intact.
+        let response = serde_json::from_str(include_str!(
+            "../../../runner-core/src/remote/fixtures/start_response.json"
+        ))
+        .unwrap();
+        m.step(Input::Started(Ok(response)), t0, &mut || 0).unwrap();
+        assert_eq!(m.status.lan, listening);
+        let _ = super::tests::command(&mut m, Command::Cancel, t0);
+        assert_eq!(m.status.lan, listening);
+        assert_eq!(m.status.direct_port, 41921);
+        assert_eq!(m.status.route_priority, custom_order);
+        assert_eq!(m.status.fingerprint.as_deref(), Some(old_fp.as_str()));
+
+        // ResetIdentity while LAN is on: status.fingerprint must refresh to the new identity.
+        let new_id = Identity::generate().unwrap();
+        let new_fp = fingerprint(&new_id.host_key().unwrap().public);
+        assert_ne!(new_fp, old_fp);
+        let _ = super::tests::command(&mut m, Command::ResetIdentity(new_id), t0);
+        assert_eq!(m.status.lan, listening);
+        assert_eq!(m.status.direct_port, 41921);
+        assert_eq!(m.status.route_priority, custom_order);
+        assert_eq!(m.status.fingerprint.as_deref(), Some(new_fp.as_str()));
+
+        // ResetIdentity while LAN is off: fingerprint clears to None.
+        m.status.lan = LanListenerStatus::Off;
+        let third_id = Identity::generate().unwrap();
+        let _ = super::tests::command(&mut m, Command::ResetIdentity(third_id), t0);
+        assert_eq!(m.status.fingerprint, None);
     }
 }
