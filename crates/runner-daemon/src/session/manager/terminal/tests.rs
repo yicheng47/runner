@@ -1134,12 +1134,14 @@ fn keys_follow_the_apps_kitty_keyboard_mode() {
 }
 
 #[test]
-fn a_subscribed_tui_learns_of_a_scheme_flip() {
+fn a_subscribed_tui_learns_of_each_palette_change() {
+    use runner_terminal::palette::{CATPPUCCIN_LATTE, CATPPUCCIN_MOCHA, ROSE_PINE_DAWN, RUNNER};
+
     let temp = tempfile::tempdir().unwrap();
     let runtime = Arc::new(RecordingRuntime::default());
     let core = test_core_with_runtime(temp.path(), Arc::clone(&runtime) as _);
     let bridge = TerminalBridge::new(core.clone(), Arc::new(|| {})).unwrap();
-    bridge.set_palette(runner_terminal::palette::RUNNER);
+    bridge.set_palette(RUNNER);
     let role = crate::ops::role::create(
         &core.db.get().unwrap(),
         crate::ops::role::CreateRoleInput {
@@ -1173,13 +1175,13 @@ fn a_subscribed_tui_learns_of_a_scheme_flip() {
             Arc::new(core.session_events()),
         )
         .unwrap();
-    assert!(bridge.session(&spawned.id).is_some());
+    let session = bridge.session(&spawned.id).unwrap();
     let wait_for = |count: usize| {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while runtime.writes().len() < count && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(wait_until(Duration::from_secs(5), || runtime
+            .writes()
+            .len()
+            >= count));
+        session.model.flush_events();
         runtime.writes()
     };
 
@@ -1193,17 +1195,30 @@ fn a_subscribed_tui_learns_of_a_scheme_flip() {
         [b"\x1b[?997;1n".to_vec(), b"\x1b[?2031;1$y".to_vec()]
     );
 
-    bridge.set_palette(runner_terminal::palette::ROSE_PINE_DAWN);
-    assert_eq!(wait_for(4)[3], b"\x1b[?997;2n".to_vec());
-    bridge.set_palette(runner_terminal::palette::CATPPUCCIN_MOCHA);
-    assert_eq!(wait_for(5)[4], b"\x1b[?997;1n".to_vec());
-    bridge.set_palette(runner_terminal::palette::RUNNER);
-    assert_eq!(wait_for(5).len(), 5, "dark to dark is not a scheme change");
+    bridge.set_palette(ROSE_PINE_DAWN);
+    bridge.set_palette(CATPPUCCIN_LATTE);
+    bridge.set_palette(CATPPUCCIN_MOCHA);
+    bridge.set_palette(RUNNER);
+    bridge.set_palette(RUNNER);
+    assert_eq!(
+        &wait_for(7)[3..],
+        [
+            b"\x1b[?997;2n",
+            b"\x1b[?997;2n",
+            b"\x1b[?997;1n",
+            b"\x1b[?997;1n"
+        ]
+    );
 
-    runtime.push_output(b"\x1b[?2031l");
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    bridge.set_palette(runner_terminal::palette::ROSE_PINE_DAWN);
-    assert_eq!(wait_for(5).len(), 5, "unsubscribed sessions get no report");
+    runtime.push_output(b"\x1b[?2031l\x1b[?2031$p");
+    assert_eq!(wait_for(8)[7], b"\x1b[?2031;2$y");
+    bridge.set_palette(ROSE_PINE_DAWN);
+    session.model.flush_events();
+    assert_eq!(
+        runtime.writes().len(),
+        8,
+        "unsubscribed sessions get no report"
+    );
     core.sessions.kill(&spawned.id).ok();
 }
 

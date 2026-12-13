@@ -104,6 +104,11 @@ impl ProceduralCell {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn bounds(&self) -> Bounds<Pixels> {
+        self.bounds
+    }
+
     pub(crate) fn paint(&self, window: &mut Window) {
         if matches!(self.glyph, Glyph::Braille(0)) {
             return;

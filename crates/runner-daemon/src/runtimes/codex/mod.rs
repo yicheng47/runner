@@ -174,6 +174,15 @@ fn codex_hook_args(role_args: &[String], app_data_dir: &Path) -> Vec<String> {
 
 use runner_core::protocol::runtime_metadata::codex::{PERMISSIONS, SKILL_DIRS};
 
+fn codex_launch_env(unix: bool) -> &'static [(&'static str, &'static str)] {
+    if unix {
+        // Codex gates DEC 2031 palette refresh on a known terminal identity.
+        &[("TERM_PROGRAM", "ghostty")]
+    } else {
+        &[]
+    }
+}
+
 pub struct Codex;
 impl RuntimeAdapter for Codex {
     fn skill_roots_with_env(
@@ -361,6 +370,14 @@ impl RuntimeAdapter for Codex {
     }
     fn probe_uses_shell_env(&self) -> bool {
         true
+    }
+    fn launch_env(&self) -> &'static [(&'static str, &'static str)] {
+        codex_launch_env(cfg!(unix))
+    }
+    #[cfg(unix)]
+    fn launch_env_remove(&self) -> &'static [&'static str] {
+        // A parent terminal's version can make Codex assume Ghostty 1.2+ copy shortcuts.
+        &["TERM_PROGRAM_VERSION"]
     }
     fn conversation_exists(&self, key: &str, ctx: &ProbeContext<'_>) -> Option<bool> {
         conversation::conversation_exists(&probe_home(ctx)?, key)

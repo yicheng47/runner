@@ -1531,10 +1531,10 @@ impl ModelActor {
             }
             ModelCommand::SetPalette { palette, reply } => {
                 if self.palette.theme != palette {
-                    let flipped = self.palette.theme.is_light() != palette.is_light();
                     self.palette = PaletteState::new(palette);
                     let _ = self.term.set_theme_defaults(palette);
-                    if flipped && self.term.mode(vt::dec_mode(2031)) {
+                    // Subscribers re-query OSC 10/11 even when both themes are dark or both light.
+                    if self.term.mode(vt::dec_mode(2031)) {
                         let scheme = if palette.is_light() {
                             ColorScheme::Light
                         } else {

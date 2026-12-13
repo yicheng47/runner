@@ -4894,38 +4894,95 @@ fn post_invalidation_osc_7501_accepts_subsequent_report_in_same_or_split_chunk()
     }
 }
 
+#[derive(Default)]
+struct RecordingHost {
+    replies: Mutex<Vec<Vec<u8>>>,
+    titles: Mutex<Vec<String>>,
+}
+impl TerminalHost for RecordingHost {
+    fn write_input(&self, _: &str, _: &[u8]) -> Result<()> {
+        Ok(())
+    }
+    fn write_reply(&self, _: &str, bytes: &[u8]) -> Result<()> {
+        self.replies.lock().unwrap().push(bytes.to_vec());
+        Ok(())
+    }
+    fn report_input_state(&self, _: &str, _: InputObservation) {}
+    fn set_live_title(&self, _: &str, title: &str) -> Result<()> {
+        self.titles.lock().unwrap().push(title.to_owned());
+        Ok(())
+    }
+    fn resize(&self, _: &str, _: u16, _: u16) -> Result<()> {
+        Ok(())
+    }
+    fn is_local_host(&self, _: &str) -> bool {
+        true
+    }
+    fn clipboard_store(&self, _: &str, _: ClipboardTarget, _: &str) {}
+}
+
+#[test]
+fn palette_reports_track_changes_while_subscribed_and_refresh_default_colors() {
+    let host = Arc::new(RecordingHost::default());
+    let model = TerminalModel::new(
+        host.clone(),
+        "palette".into(),
+        40,
+        4,
+        ModelOptions::default(),
+    )
+    .unwrap();
+    let replies = || {
+        model.flush_events();
+        std::mem::take(&mut *host.replies.lock().unwrap()).concat()
+    };
+
+    model.set_palette(palette::CATPPUCCIN_MOCHA);
+    assert!(replies().is_empty());
+    model.feed_output(1, b"\x1b[?2031h");
+    model.set_palette(palette::RUNNER);
+    assert_eq!(replies(), b"\x1b[?997;1n");
+    model.feed_output(2, b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[?2031$p");
+    assert_eq!(
+        replies(),
+        b"\x1b]10;rgb:dcdc/dcdc/e0e0\x1b\\\x1b]11;rgb:1c1c/1d1d/2323\x1b\\\x1b[?2031;1$y"
+    );
+
+    model.set_palette(palette::ROSE_PINE_DAWN);
+    assert_eq!(replies(), b"\x1b[?997;2n");
+    model.set_palette(palette::CATPPUCCIN_LATTE);
+    assert_eq!(replies(), b"\x1b[?997;2n");
+    model.set_palette(palette::CATPPUCCIN_LATTE);
+    assert!(replies().is_empty());
+    model.set_palette(palette::RUNNER);
+    assert_eq!(replies(), b"\x1b[?997;1n");
+    model.feed_output(3, b"\x1b[?2031l");
+    model.set_palette(palette::ROSE_PINE_DAWN);
+    assert!(replies().is_empty());
+    for worker in model.stop_workers() {
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn codex_kitty_keyboard_flags_report_disambiguation_only() {
+    let host = Arc::new(RecordingHost::default());
+    let model =
+        TerminalModel::new(host.clone(), "kitty".into(), 40, 4, ModelOptions::default()).unwrap();
+    model.feed_output(1, b"\x1b[>7u\x1b[?u\x1b[<u\x1b[>5u\x1b[?u\x1b[<u\x1b[?u");
+    model.flush_events();
+    assert_eq!(
+        host.replies.lock().unwrap().concat(),
+        b"\x1b[?1u\x1b[?1u\x1b[?0u"
+    );
+    for worker in model.stop_workers() {
+        worker.join().unwrap();
+    }
+}
+
 #[test]
 fn title_stack_da1_da2_da3_and_kitty_keyboard_bit0_cap_match_contract() {
-    struct RecordingHost {
-        replies: Mutex<Vec<Vec<u8>>>,
-        titles: Mutex<Vec<String>>,
-    }
-    impl TerminalHost for RecordingHost {
-        fn write_input(&self, _: &str, _: &[u8]) -> Result<()> {
-            Ok(())
-        }
-        fn write_reply(&self, _: &str, bytes: &[u8]) -> Result<()> {
-            self.replies.lock().unwrap().push(bytes.to_vec());
-            Ok(())
-        }
-        fn report_input_state(&self, _: &str, _: InputObservation) {}
-        fn set_live_title(&self, _: &str, title: &str) -> Result<()> {
-            self.titles.lock().unwrap().push(title.to_owned());
-            Ok(())
-        }
-        fn resize(&self, _: &str, _: u16, _: u16) -> Result<()> {
-            Ok(())
-        }
-        fn is_local_host(&self, _: &str) -> bool {
-            true
-        }
-        fn clipboard_store(&self, _: &str, _: ClipboardTarget, _: &str) {}
-    }
-
-    let host = Arc::new(RecordingHost {
-        replies: Mutex::default(),
-        titles: Mutex::default(),
-    });
+    let host = Arc::new(RecordingHost::default());
     let model = TerminalModel::new(
         host.clone(),
         "da-title-kitty".into(),
