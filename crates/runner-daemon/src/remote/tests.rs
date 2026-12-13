@@ -1544,7 +1544,8 @@ async fn trust_commands_persist_without_exposing_secrets_and_reset_signs_out() {
     let events = crate::events::EventChannel::new();
     let mut pushed = events.subscribe();
     let handle = spawn_with_store(root.path().into(), store.clone(), events.clone());
-    // Pairing succeeds even when a 0.21.x trust file had pin_locked: true, and leaves identity untouched.
+    // Link pairing succeeds even when a 0.21.x trust file had pin_locked: true, and preserves
+    // both the identity PIN and the PIN lock counter independently.
     handle
         .record_paired(vec![3; 32], "Browser".into())
         .await
@@ -1554,9 +1555,11 @@ async fn trust_commands_persist_without_exposing_secrets_and_reset_signs_out() {
         raw_identity
     );
     let saved_trust = trust::Trust::load(root.path()).unwrap();
-    assert_eq!(saved_trust.failed_pins, 0);
-    assert!(!saved_trust.pin_locked);
+    assert_eq!(saved_trust.failed_pins, 5);
+    assert!(saved_trust.pin_locked);
     assert_eq!(saved_trust.devices.len(), 1);
+    assert!(handle.trust().pin_set);
+    assert!(handle.trust().pin_locked);
     handle.shutdown().await;
 
     let handle = spawn_with_store(root.path().into(), store.clone(), events);
@@ -1569,7 +1572,22 @@ async fn trust_commands_persist_without_exposing_secrets_and_reset_signs_out() {
     assert_eq!(std::fs::read(&trust_path).unwrap(), persisted);
     let restored = handle.trust();
     assert_eq!(restored.fingerprint, original_fp);
+    assert!(restored.pin_set);
+    assert!(restored.pin_locked);
     assert_eq!(restored.devices.len(), 1);
+    // Changing the PIN while locked keeps PIN entry locked and keeps paired devices paired.
+    let after_pin_change = handle
+        .set_pin(remote::Secret("654321".into()))
+        .await
+        .unwrap();
+    assert!(after_pin_change.pin_set);
+    assert!(after_pin_change.pin_locked);
+    assert_eq!(after_pin_change.devices.len(), 1);
+    assert_eq!(trust::Trust::load(root.path()).unwrap().failed_pins, 5);
+    let after_unlock = handle.unlock_pin().await.unwrap();
+    assert!(after_unlock.pin_set);
+    assert!(!after_unlock.pin_locked);
+    assert_eq!(trust::Trust::load(root.path()).unwrap().failed_pins, 0);
     let revoked = handle
         .revoke_device(restored.devices[0].fingerprint.clone())
         .await
@@ -1599,17 +1617,21 @@ async fn trust_commands_persist_without_exposing_secrets_and_reset_signs_out() {
     let persisted = std::fs::read_to_string(root.path().join("remote-trust.json")).unwrap();
     for text in [&public, &status_json, &persisted] {
         assert!(!text.contains("001234"));
+        assert!(!text.contains("654321"));
         assert!(!text.contains(&window_secret));
         assert!(!text.contains(&legacy_identity.key.0));
     }
     while let Ok(event) = pushed.try_recv() {
         let debug = format!("{event:?}");
         assert!(!debug.contains("001234"));
+        assert!(!debug.contains("654321"));
         assert!(!debug.contains(&window_secret));
         assert!(!debug.contains(&legacy_identity.key.0));
     }
     let reset = handle.reset_identity().await.unwrap();
     assert_ne!(reset.fingerprint, original_fp);
+    assert!(!reset.pin_set);
+    assert!(!reset.pin_locked);
     assert!(reset.devices.is_empty());
     assert!(matches!(handle.status().state, RemoteState::Off));
     assert_eq!(
@@ -1732,6 +1754,19 @@ async fn trust_requests_round_trip_over_the_client_socket() {
     let client = server.client(std::time::Duration::from_secs(10)).await;
     tokio::task::spawn_blocking(move || {
         let original = client.remote_trust().unwrap();
+        assert!(!original.pin_set);
+        assert!(!original.pin_locked);
+        assert!(client
+            .remote_set_pin(remote::Secret("12345".into()))
+            .is_err());
+        let with_pin = client
+            .remote_set_pin(remote::Secret("042819".into()))
+            .unwrap();
+        assert!(with_pin.pin_set);
+        assert!(!with_pin.pin_locked);
+        let unlocked = client.remote_unlock_pin().unwrap();
+        assert!(unlocked.pin_set);
+        assert!(!unlocked.pin_locked);
         let opened = client.remote_pair_open().unwrap();
         assert_eq!(Some(opened.fingerprint.clone()), original.fingerprint);
         assert_eq!(opened.routes, vec![remote::RouteKind::Relay]);

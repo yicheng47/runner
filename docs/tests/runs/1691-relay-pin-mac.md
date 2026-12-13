@@ -1,0 +1,29 @@
+# #1691 relay PIN live QA on macOS, 2026-12-13
+
+Reviewed candidate `bf69de86cc7cd8874bf626d44e04dc8e20505fa9` on `feat/1691-relay-pin`, clean before and after the run apart from this record. The legacy debug build came from detached `origin/main` at `448bc9c24cceb2eae29cfd387778a1bbbda48e81`. Both ends ran on one Apple Silicon Mac on macOS 26.6.2 through the hosted relay and local LAN. The main pairing and route checks used the candidate on both ends.
+
+## Setup and evidence
+
+The mission built debug with `make run` and `cargo build -p runner-cli -p runner-app`. After the nightly restart I reacquired `script/qa-lock acquire --timeout 540`, stopped the two private daemons and resumed with the existing cmp-verified wrappers. Each wrapper used a private HOME and separate bundle ID with inherited agent variables cleared. Chrome approval codes and fingerprints matched the private instances. The two legacy enrollments survived the interruption. The new client for the second group used a fresh enrollment.
+
+Local evidence is under `/private/tmp/r1691.pjO08q/evidence/`. Numbers below identify filename prefixes. Native screenshots omit or mask pairing secrets. I checked state using `python3 fixture.py cli <side> remote` with `status --json`, `computers --json`, `devices --json` and `overview`. The fixture also used the private daemon protocol for listener, route and pairing setup, and the development CLI for revoke, forget and PIN changes. Native control needed reconnecting during the run. I raised occluded windows before relying on their contents and discarded a stale frame after Done.
+
+## Results
+
+| Check and reason | Result | Observation and evidence |
+| --- | --- | --- |
+| Upgrade with and without a PIN to check persistence and old wire compatibility | Passed | A no-PIN 0.21 installation showed Finish setup after upgrade. The new client verified the old host fingerprint and paired. After switching builds and restarting both daemons the saved pairing reconnected without a prompt. After revoke and forget, a 0.21 client paired afresh to the upgraded host with the original PIN. 01–08. |
+| First sign-in and delayed setup to verify recovery after Cancel | Passed | Set PIN opened after approval. Cancel left Finish setup in Remote access. Setting the PIN later changed the action to Change PIN. The weak-PIN warning offered Choose another. 09–11, 34. |
+| Closed and open windows to check the two pairing methods remain independent | Passed | A fresh client paired through the private daemon with the window closed, then through Pair with PIN with the window open. The host still showed Window open with the client connected. Done changed the daemon state to closed. A subsequent native PIN pairing with the window closed also connected over relay. 12, 16, 20, 33. |
+| Wrong submissions, lock, change and unlock to check local enforcement | Passed | Five explicit submissions incremented the persisted count one at a time. The fifth showed the client lock, host toast and amber banner. Change PIN left five failures and the lock intact. A relay link paired while locked and consumed its window. Local Unlock cleared the count. The changed PIN then worked. Changing it again with the CLI kept the saved LAN connection active. 18–24, 33, 35 and count.txt. |
+| Direct refusal and route selection to prevent LAN PIN use | Passed | A valid legacy opener on the private LAN listener returned badHandshake as the first reply, without a CPace reply. With LAN listening, the PIN exchange connected via relay and the saved device then used LAN. With the relay paused the PIN dialog reported offline. 25–28, 33, 35 and direct.txt. |
+| Force relay with a LAN endpoint already stored before the first PIN attempt | Blocked | Not reachable live in the fixture; covered by client/tests.rs:6938; accepted by the operator. The hosted directory returned only relay and a null LAN endpoint for the unpaired computer; setting an endpoint required pairing first, and Forget removed the saved endpoint. Follow-up not run: a host revoking a device that keeps its saved LAN endpoint would exercise this live. The security-relevant half passed live (the direct listener refuses the legacy PIN opener before any PairReply, and a relay PIN works with LAN listening). 14, 27–28, 38. |
+| Link pairing and route changes to check shared trust | Passed | With relay paused, Use pairing link from the offline host opened Add computer. Its LAN destination and fingerprint matched the host. Connect & pair produced Device paired and a closed window. Re-enabling relay and disabling LAN switched the same key to relay without prompting. 22–23, 26–32. |
+| Revoke a PIN-created pairing to check access ends on both routes | Passed | With only LAN enabled, overview worked before revoke and failed afterward. With LAN disabled and relay restored the same saved key returned unknownDevice. Host devices was empty. 35–37. |
+| Physical two-computer testing, Windows, Linux, Tailscale and iPhone | Skipped | Outside this desktop same-Mac assignment. |
+
+No product failure observed. Preloaded LAN endpoint condition: Not reachable live in the fixture; covered by client/tests.rs:6938; accepted by the operator (follow-up not run: a host revoking a device that keeps its saved LAN endpoint would exercise it live). All other selected checks passed, so the PR opens without `needs-live-test`.
+
+## Cleanup
+
+Revoked disposable trust, forgot the host, restored LAN off and relay on, and ran private `remote logout` on both sides. Chrome returned to no hosts and no phones (00 and 39). Closed the run's Chrome tabs, quit the wrappers, ran private `daemon stop`, unregistered the wrappers, verified no fixture processes remained, released the QA lock and removed the temporary detached legacy worktree. No chats or missions were created.

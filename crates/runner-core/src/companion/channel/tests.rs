@@ -488,3 +488,66 @@ fn delivery_pacing_uses_the_oldest_uncredited_frame_and_resumes_on_credit() {
     sender.receive(&credit).unwrap();
     assert!(!sender.output_paced(start + PACING_DELAY * 2));
 }
+
+#[test]
+fn pair_link_uses_distinct_opener_and_prologue_from_pin() {
+    let secret = "QkJCQkJCQkJCQkJCQkJCQg";
+    let (client_pin, pin_frame) = BrowserPair::start(keys(1), secret, [5; 16], [6; 32]).unwrap();
+    let (client_link, link_frame) =
+        BrowserPair::start_link(keys(1), secret, [5; 16], [6; 32]).unwrap();
+    assert_eq!(pin_frame[0], Kind::Pair as u8);
+    assert_eq!(link_frame[0], Kind::PairLink as u8);
+    assert_eq!(pin_frame.len(), 97);
+    assert_eq!(link_frame.len(), 97);
+    // Distinct prologue produces a distinct CPace share even with identical inputs.
+    assert_ne!(&pin_frame[17..49], &link_frame[17..49]);
+
+    // Mismatched opener kinds are rejected immediately.
+    assert!(matches!(
+        HostPair::start(keys(2), secret, &link_frame, [7; 32]),
+        Err(Reject::BadHandshake)
+    ));
+    assert!(matches!(
+        HostPair::start_link(keys(2), secret, &pin_frame, [7; 32]),
+        Err(Reject::BadHandshake)
+    ));
+
+    // Normal PairLink round trip succeeds and yields working Noise transport.
+    let (host_link, reply) = HostPair::start_link(keys(2), secret, &link_frame, [7; 32]).unwrap();
+    assert_eq!(reply[0], Kind::PairReply as u8);
+    let (mut ct, finish, host_pub) = client_link.finish(&reply, "Studio").unwrap();
+    assert_eq!(finish[0], Kind::PairFinish as u8);
+    let (mut ht, device) = host_link.finish(&finish).unwrap();
+    assert_eq!(device.name, "Studio");
+    assert_eq!(host_pub.len(), 32);
+    let sealed = encrypt_record(&mut ct, &[1, 99]);
+    assert_eq!(decrypt_record(&mut ht, &sealed), [1, 99]);
+
+    // Domain separation: Noise_XXpsk3 mixes the ephemeral key into the cipher state on message 1,
+    // so rewriting byte 0 from 0x03 to 0x08 (or vice versa) causes the host to reject the forged
+    // opener immediately with BadHandshake even when both sides know the same secret.
+    let mut forged_as_link = pin_frame.clone();
+    forged_as_link[0] = Kind::PairLink as u8;
+    assert!(matches!(
+        HostPair::start_link(keys(2), secret, &forged_as_link, [7; 32]),
+        Err(Reject::BadHandshake)
+    ));
+    let mut forged_as_pin = link_frame.clone();
+    forged_as_pin[0] = Kind::Pair as u8;
+    assert!(matches!(
+        HostPair::start(keys(2), secret, &forged_as_pin, [7; 32]),
+        Err(Reject::BadHandshake)
+    ));
+    drop(client_pin);
+
+    // Wrong link secret fails with WrongPin.
+    let (wrong_client, wrong_open) =
+        BrowserPair::start_link(keys(1), "AAAAAAAAAAAAAAAAAAAAAA", [5; 16], [6; 32]).unwrap();
+    let (host_wrong, wrong_reply) =
+        HostPair::start_link(keys(2), secret, &wrong_open, [7; 32]).unwrap();
+    let (_, wrong_finish, _) = wrong_client.finish(&wrong_reply, "Studio").unwrap();
+    assert!(matches!(
+        host_wrong.finish(&wrong_finish),
+        Err(Reject::WrongPin)
+    ));
+}

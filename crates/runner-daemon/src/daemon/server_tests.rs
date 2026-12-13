@@ -1381,6 +1381,34 @@ async fn slow_stage_warnings_fire_past_two_seconds_for_initialize_status_and_dis
         !dispatch_warnings[0].contains("secret-canary-value-1234"),
         "slow dispatch logs must never include private request payload fields"
     );
+
+    let win_pin = Arc::clone(&windows);
+    assert!(tokio::task::spawn_blocking(move || {
+        win_pin.dispatch(Request::remote_set_pin {
+            pin: runner_core::remote::Secret("482913".into()),
+        })
+    })
+    .await
+    .unwrap()
+    .is_some());
+    let win_pair = Arc::clone(&windows);
+    assert!(tokio::task::spawn_blocking(move || {
+        win_pair.dispatch(Request::remote_pair {
+            computer: "target-host".into(),
+            pin: runner_core::remote::Secret("918273".into()),
+        })
+    })
+    .await
+    .unwrap()
+    .is_some());
+    let pin_warnings = core_probe.take_warnings();
+    assert_eq!(pin_warnings.len(), 2);
+    assert!(pin_warnings[0].contains("method=remote_set_pin"));
+    assert!(pin_warnings[1].contains("method=remote_pair"));
+    for warning in &pin_warnings {
+        assert!(!warning.contains("482913"));
+        assert!(!warning.contains("918273"));
+    }
 }
 
 #[cfg(unix)]

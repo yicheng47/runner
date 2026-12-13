@@ -1060,6 +1060,27 @@ fn remote_pairing_requests_redact_debug_and_status_contains_no_secret() {
     assert!(!request.is_fast());
     assert!(!Request::remote_pair_open {}.is_fast());
     assert!(!Request::remote_pair_close {}.is_fast());
+
+    let pin = "001234567890";
+    let set_pin = Request::remote_set_pin {
+        pin: crate::remote::Secret(pin.into()),
+    };
+    let pair_pin = Request::remote_pair {
+        computer: "300c 9c96 03b9 2a4b 39ed".into(),
+        pin: crate::remote::Secret(pin.into()),
+    };
+    for req in [&set_pin, &pair_pin] {
+        assert!(!format!("{req:?}").contains(pin));
+        assert!(format!("{req:?}").contains("[redacted]"));
+        assert!(!req.is_fast());
+    }
+    let trust = crate::remote::RemoteTrust {
+        pin_set: true,
+        ..Default::default()
+    };
+    let response = Response::remote_set_pin(Ok(trust));
+    assert!(!serde_json::to_string(&response).unwrap().contains(pin));
+    assert!(!Request::remote_unlock_pin {}.is_fast());
 }
 
 #[test]

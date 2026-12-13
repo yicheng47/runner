@@ -308,6 +308,7 @@ pub(crate) struct NativeRoot {
     pub(crate) _shortcut_keystroke_interceptor: Option<Subscription>,
     pub(crate) _updater_subscription: Subscription,
     pub(crate) _store_subscription: Subscription,
+    pub(crate) _remote_pairing_subscription: Subscription,
     pub(crate) _focus_map_tasks: Option<[gpui::Task<()>; 2]>,
     pub(crate) _event_tasks: [gpui::Task<()>; 4],
 }

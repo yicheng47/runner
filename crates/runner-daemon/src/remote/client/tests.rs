@@ -1549,6 +1549,7 @@ async fn a_client_without_credit_does_not_stall_a_second_client() {
     let (mut records, _, _) = route::pair(
         &mut socket,
         &key,
+        channel::PairMode::Link,
         &opened.secret,
         Some(fixture.fingerprint().as_str()),
         "stalled",
@@ -5302,6 +5303,9 @@ mod lan_route_tests {
         DirectOpen(Box<transport::Socket>),
         DisableLan(oneshot::Sender<()>),
         EnableLan(oneshot::Sender<()>),
+        SetPin(Secret, oneshot::Sender<()>),
+        UnlockPin(oneshot::Sender<()>),
+        RevokeAll(oneshot::Sender<()>),
     }
 
     struct DualService {
@@ -5810,6 +5814,49 @@ mod lan_route_tests {
                                 DualCmd::EnableLan(reply) => {
                                     lan_enabled.store(true, Ordering::Release);
                                     *direct_behavior.lock().unwrap() = DirectBehavior::Live;
+                                    let _ = reply.send(());
+                                }
+                                DualCmd::SetPin(pin, reply) => {
+                                    let _ = machine.step(
+                                        super::super::super::machine::Input::Command(
+                                            super::super::super::machine::Command::SetPin(pin),
+                                        ),
+                                        chrono::Utc::now(),
+                                        &mut || 0,
+                                    );
+                                    let _ = reply.send(());
+                                }
+                                DualCmd::UnlockPin(reply) => {
+                                    let _ = machine.step(
+                                        super::super::super::machine::Input::Command(
+                                            super::super::super::machine::Command::UnlockPin,
+                                        ),
+                                        chrono::Utc::now(),
+                                        &mut || 0,
+                                    );
+                                    let _ = reply.send(());
+                                }
+                                DualCmd::RevokeAll(reply) => {
+                                    let fps: Vec<String> = machine
+                                        .trust
+                                        .devices
+                                        .iter()
+                                        .map(|d| d.fingerprint.clone())
+                                        .collect();
+                                    for fp in fps {
+                                        let _ = machine.step(
+                                            super::super::super::machine::Input::Command(
+                                                super::super::super::machine::Command::RevokeDevice(fp.clone()),
+                                            ),
+                                            chrono::Utc::now(),
+                                            &mut || 0,
+                                        );
+                                        let frames = relay_channels.revoke(&fp);
+                                        for frame in frames {
+                                            deliver(frame, &mut relay_sockets).await;
+                                        }
+                                        let _ = direct_channels.revoke(&fp);
+                                    }
                                     let _ = reply.send(());
                                 }
                             }
@@ -6885,5 +6932,165 @@ mod lan_route_tests {
             relay_err.contains("badHandshake"),
             "relay post-Welcome record failure must retain badHandshake, got: {relay_err}"
         );
+    }
+
+    #[tokio::test]
+    async fn pin_pairing_forces_relay_even_with_known_lan_address_then_reconnects_over_lan_and_revokes_all_routes(
+    ) {
+        let fixture = DualFixture::new(true).await;
+        // Pre-populate a known LAN endpoint on the discovered same-account computer while
+        // default route priority prefers LAN over Relay.
+        fixture.service.hosts.lock().unwrap()[0].lan_endpoint = Some(DirectEndpoint {
+            address: "192.168.1.42".into(),
+            port: fixture.service.lan_addr.port(),
+        });
+
+        // 1. Before a PIN is set, PIN pairing fails with noPin and never dials LAN.
+        let err = fixture
+            .client
+            .pair(fixture.host_fp.clone(), Secret("482913".into()))
+            .await
+            .unwrap_err();
+        assert!(err.contains("noPin"), "expected noPin, got: {err}");
+        assert!(!err.contains("482913"));
+        assert_eq!(fixture.service.lan_opens.load(Ordering::Relaxed), 0);
+
+        // 2. Host sets a PIN while pairing window stays closed.
+        let (tx, rx) = oneshot::channel();
+        fixture
+            .service
+            .tx
+            .send(DualCmd::SetPin(Secret("482913".into()), tx))
+            .unwrap();
+        rx.await.unwrap();
+
+        // 3. Pair with PIN succeeds over relay and NEVER dials direct LAN.
+        fixture
+            .client
+            .pair(fixture.host_fp.clone(), Secret("482913".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            0,
+            "PIN pairing must force relay and never dial LAN"
+        );
+        assert_eq!(fixture.service.relay_opens.load(Ordering::Relaxed), 2);
+        assert_eq!(ClientKeys::load(fixture.store.as_ref()).unwrap().0.len(), 1);
+
+        // Welcome advertised LAN endpoint, so saved record can reconnect over LAN.
+        let computers = fixture.client.computers().await.unwrap();
+        let host = computers.iter().find(|c| c.id == fixture.host_fp).unwrap();
+        assert!(host.paired);
+        assert_eq!(
+            host.lan_endpoint.as_ref().map(|e| e.address.as_str()),
+            Some("192.168.1.42")
+        );
+
+        // 4. Drop active route and reconnect: saved key works over LAN automatically.
+        fixture.drop_client_routes();
+        fixture
+            .client
+            .overview(fixture.host_fp.clone())
+            .await
+            .unwrap();
+        assert!(
+            fixture.service.lan_opens.load(Ordering::Relaxed) >= 1,
+            "reconnect after PIN pairing should use LAN when preferred"
+        );
+
+        // 5. Revoking on the host ends access on both LAN and Relay.
+        let (tx, rx) = oneshot::channel();
+        fixture.service.tx.send(DualCmd::RevokeAll(tx)).unwrap();
+        rx.await.unwrap();
+        fixture.drop_client_routes();
+        let err = fixture
+            .client
+            .overview(fixture.host_fp.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("unknownDevice") || err.contains("revoked") || err.contains("not paired"),
+            "expected revoked error after RevokeAll, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pin_pairing_wrong_pin_locks_at_five_stays_locked_on_pin_change_while_link_pairing_still_works(
+    ) {
+        let fixture = DualFixture::new(true).await;
+        let (tx, rx) = oneshot::channel();
+        fixture
+            .service
+            .tx
+            .send(DualCmd::SetPin(Secret("482913".into()), tx))
+            .unwrap();
+        rx.await.unwrap();
+        let link = fixture.open_link(true, true);
+
+        // 1..4 wrong PINs return wrongPin; 5th locks with pinLocked.
+        for attempt in 1..=5 {
+            let err = fixture
+                .client
+                .pair(fixture.host_fp.clone(), Secret("000000".into()))
+                .await
+                .unwrap_err();
+            let expected = if attempt == 5 {
+                "pinLocked"
+            } else {
+                "wrongPin"
+            };
+            assert!(
+                err.contains(expected),
+                "attempt {attempt}: expected {expected}, got: {err}"
+            );
+            assert!(!err.contains("000000"));
+        }
+
+        // Changing PIN while locked keeps PIN entry locked.
+        let (tx, rx) = oneshot::channel();
+        fixture
+            .service
+            .tx
+            .send(DualCmd::SetPin(Secret("918273".into()), tx))
+            .unwrap();
+        rx.await.unwrap();
+        let err = fixture
+            .client
+            .pair(fixture.host_fp.clone(), Secret("918273".into()))
+            .await
+            .unwrap_err();
+        assert!(err.contains("pinLocked"), "expected pinLocked, got: {err}");
+
+        // The open pairing link still works while PIN is locked!
+        let paired = fixture.client.pair_link(link).await.unwrap();
+        assert_eq!(paired.fingerprint, fixture.host_fp);
+        fixture
+            .client
+            .forget(fixture.host_fp.clone())
+            .await
+            .unwrap();
+
+        // Successful link pairing did NOT unlock PIN entry.
+        let err = fixture
+            .client
+            .pair(fixture.host_fp.clone(), Secret("918273".into()))
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("pinLocked"),
+            "link pairing must not unlock PIN entry, got: {err}"
+        );
+
+        // Unlocking on host restores PIN pairing with the new PIN.
+        let (tx, rx) = oneshot::channel();
+        fixture.service.tx.send(DualCmd::UnlockPin(tx)).unwrap();
+        rx.await.unwrap();
+        fixture
+            .client
+            .pair(fixture.host_fp.clone(), Secret("918273".into()))
+            .await
+            .unwrap();
+        assert_eq!(ClientKeys::load(fixture.store.as_ref()).unwrap().0.len(), 1);
     }
 }

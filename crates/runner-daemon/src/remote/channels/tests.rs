@@ -205,7 +205,22 @@ impl Relay {
             _ => panic!("expected binary frame"),
         }
     }
-    async fn pair_start(&mut self, id: u32, pin: &str) -> BrowserPair {
+    async fn pair_start(&mut self, id: u32, secret: &str) -> BrowserPair {
+        self.open(id);
+        let (browser, pair) = BrowserPair::start_link(
+            NoiseKeys {
+                private: &[id as u8; 32],
+                fixed_ephemeral: None,
+            },
+            secret,
+            [id as u8; 16],
+            [9; 32],
+        )
+        .unwrap();
+        self.feed(id, &pair);
+        browser
+    }
+    async fn pair_pin_start(&mut self, id: u32, pin: &str) -> BrowserPair {
         self.open(id);
         let (browser, pair) = BrowserPair::start(
             NoiseKeys {
@@ -219,6 +234,13 @@ impl Relay {
         .unwrap();
         self.feed(id, &pair);
         browser
+    }
+    async fn pair_pin_finish(&mut self, id: u32, pin: &str) -> (Records, Vec<u8>) {
+        let browser = self.pair_pin_start(id, pin).await;
+        let reply = self.frame(id).await;
+        let (transport, finish, host) = browser.finish(&reply, "test browser").unwrap();
+        self.feed(id, &finish);
+        (Records::new(transport), host)
     }
     async fn pair_finish(&mut self, id: u32, _ignored: &str) -> (Records, Vec<u8>) {
         let secret = self.open_window();
@@ -388,7 +410,6 @@ fn assert_fresh_load_refuses_pending_pair(
             &mut machine,
             &pairing_window,
             &Clock::default(),
-            &mut false,
             &mut None,
             &writes.unconfirmed.lock().unwrap(),
         );
@@ -499,8 +520,7 @@ async fn pending_pairing_cannot_finish_after_regenerate_close_pause_or_identity_
             relay.pairing_window.close();
         }
         let entry = relay.routes.as_mut().unwrap().entries.get_mut(&1).unwrap();
-        let mut paired = false;
-        let mut win_gen = None;
+        let mut paired = None;
         let result = authorize(
             entry,
             &finish,
@@ -508,14 +528,13 @@ async fn pending_pairing_cannot_finish_after_regenerate_close_pause_or_identity_
             &relay.pairing_window,
             &Clock::default(),
             &mut paired,
-            &mut win_gen,
             &HashMap::new(),
         );
         assert!(
             matches!(result, Err(reason) if reason == expected),
             "action {action}: expected {expected:?}, got {result:?}"
         );
-        assert!(!paired);
+        assert!(paired.is_none());
         assert!(relay.machine.trust.devices.is_empty());
         assert_eq!(relay.machine.trust.failed_pins, 0);
     }
@@ -791,9 +810,9 @@ async fn pair_frame_outside_window_rejects_with_no_pin_before_cpace_while_ik_sti
     assert!(relay.pairing_window.secret_if_open().is_none());
     relay.routes.as_mut().unwrap().closed(1);
 
-    // Even a truncated/malformed `pair` frame (0x03) gets `noPin` before CPace parses it.
+    // Even a truncated/malformed `pairLink` frame (0x08) gets `noPin` before CPace parses it.
     relay.open(2);
-    relay.feed(2, &[3, 0, 0]);
+    relay.feed(2, &[8, 0, 0]);
     assert_eq!(relay.frame(2).await, Reject::NoPin.frame());
     assert!(matches!(relay.output().await, Message::Text(_)));
 
@@ -1118,7 +1137,7 @@ async fn overlapping_pairings_of_one_device_preserve_the_successful_save_in_eith
         std::fs::remove_dir(relay.root.path().join("remote-trust.json")).unwrap();
         let second_secret = relay.open_window();
         relay.open(2);
-        let (browser, pair) = BrowserPair::start(
+        let (browser, pair) = BrowserPair::start_link(
             NoiseKeys {
                 private: &[1; 32],
                 fixed_ephemeral: None,
@@ -1304,7 +1323,7 @@ async fn socket_loop_pairs_over_an_in_process_websocket_and_answers_heartbeats()
     ))
     .await
     .unwrap();
-    let (browser, pair) = BrowserPair::start(
+    let (browser, pair) = BrowserPair::start_link(
         NoiseKeys {
             private: &[1; 32],
             fixed_ephemeral: None,
@@ -2608,7 +2627,7 @@ async fn revoke_reset_identity_and_remote_access_off_drop_lingering_streams_at_o
     // Even if Device A re-pairs with the exact same static key, its pre-revoke lingering stream is gone.
     let re_pair_secret = relay.open_window();
     relay.open(5);
-    let (browser_pair, pair_msg) = BrowserPair::start(
+    let (browser_pair, pair_msg) = BrowserPair::start_link(
         NoiseKeys {
             private: &[1; 32],
             fixed_ephemeral: None,
@@ -2877,7 +2896,7 @@ async fn direct_channel_rejects_closed_window_before_cpace_pairs_and_sends_welco
         &machine,
     );
     client_ws
-        .send(Message::Binary(vec![3u8, 0, 0].into()))
+        .send(Message::Binary(vec![8u8, 0, 0].into()))
         .await
         .unwrap();
     let reply = loop {
@@ -2909,7 +2928,7 @@ async fn direct_channel_rejects_closed_window_before_cpace_pairs_and_sends_welco
         &machine,
     );
 
-    let (browser, cpace_req) = BrowserPair::start(
+    let (browser, cpace_req) = BrowserPair::start_link(
         NoiseKeys {
             private: &[21u8; 32],
             fixed_ephemeral: None,
@@ -3094,7 +3113,7 @@ async fn direct_peer_close_ends_idle_serve_and_releases_open_permit() {
         &machine,
     );
 
-    let (browser, cpace_req) = BrowserPair::start(
+    let (browser, cpace_req) = BrowserPair::start_link(
         NoiseKeys {
             private: &[23u8; 32],
             fixed_ephemeral: None,
@@ -3216,4 +3235,277 @@ async fn direct_peer_close_ends_idle_serve_and_releases_open_permit() {
     .expect("per-IP open permit must be released after direct peer close");
     drop(reacquired);
     drop(held_open);
+}
+
+#[tokio::test]
+async fn relay_pin_and_link_pairings_have_independent_openers_secrets_and_counters() {
+    let mut relay = Relay::new();
+    let mut paired_events = relay.events.subscribe();
+    relay.command(Command::SetPin(remote::Secret("482913".into())));
+    assert!(relay.machine.trust().pin_set);
+    assert!(!relay.machine.trust().pin_locked);
+
+    // 1. Closed pairing window does not block 0x03 relay PIN, while 0x08 link gets NoPin.
+    let _link_closed = relay.pair_start(1, "unused-secret-12345678").await;
+    assert_eq!(relay.frame(1).await, Reject::NoPin.frame());
+    assert!(matches!(relay.output().await, Message::Text(_)));
+    assert_eq!(relay.machine.trust.failed_pins, 0);
+
+    let (mut pin_client, _) = relay.pair_pin_finish(2, "482913").await;
+    assert_eq!(relay.hello(2, &mut pin_client).await["type"], "welcome");
+    assert_eq!(relay.machine.trust.devices.len(), 1);
+    assert_eq!(relay.machine.trust.failed_pins, 0);
+    let pin_event = paired_events.try_recv().unwrap();
+    assert_eq!(pin_event.name, "remote/paired");
+    assert_eq!(pin_event.payload["consumed_window"], false);
+
+    // 2. Host never tries both secrets: 0x03 with the open window secret fails with WrongPin
+    //    and leaves the pairing window open; 0x08 with the PIN burns only the window and leaves
+    //    failed_pins untouched.
+    let window_secret = relay.open_window();
+    let _wrong_pin_using_window = relay.pair_pin_finish(3, &window_secret).await;
+    assert_eq!(relay.frame(3).await, Reject::WrongPin.frame());
+    assert!(matches!(relay.output().await, Message::Text(_)));
+    assert_eq!(relay.machine.trust.failed_pins, 1);
+    assert!(
+        relay.pairing_window.secret_if_open().is_some(),
+        "wrong PIN must never burn the open pairing window"
+    );
+
+    // Five wrong 0x08 link attempts (even using the host's valid PIN!) burn only the pairing
+    // window at 5 failures and never increment failed_pins.
+    for id in 4u32..=8 {
+        let _wrong_link_using_pin = relay.pair_finish_with(id, "482913").await;
+        assert_eq!(relay.frame(id).await, Reject::WrongPin.frame());
+        assert!(matches!(relay.output().await, Message::Text(_)));
+        assert_eq!(
+            relay.machine.trust.failed_pins, 1,
+            "wrong link secret must never increment failed_pins"
+        );
+    }
+    assert!(
+        relay.pairing_window.secret_if_open().is_none(),
+        "five wrong link secrets must burn the pairing window"
+    );
+
+    // 3. Four more wrong PINs (5 total) lock PIN entry while leaving a new open pairing window usable.
+    let window_secret = relay.open_window();
+    for id in 9u32..=12 {
+        let _wrong = relay.pair_pin_finish(id, "000000").await;
+        let expected = if id == 12 {
+            Reject::PinLocked.frame()
+        } else {
+            Reject::WrongPin.frame()
+        };
+        assert_eq!(relay.frame(id).await, expected);
+        assert!(matches!(relay.output().await, Message::Text(_)));
+    }
+    assert_eq!(relay.machine.trust.failed_pins, 5);
+    assert!(relay.machine.trust.pin_locked);
+
+    // Locked PIN refuses 0x03 immediately before CPace.
+    relay.open(13);
+    relay.feed(13, &[3, 0, 0]);
+    assert_eq!(relay.frame(13).await, Reject::PinLocked.frame());
+    assert!(matches!(relay.output().await, Message::Text(_)));
+
+    // 4. Open link window still pairs while PIN is locked, and does NOT unlock PIN entry.
+    let (mut link_client, _) = relay.pair_finish_with(14, &window_secret).await;
+    assert_eq!(relay.hello(14, &mut link_client).await["type"], "welcome");
+    assert_eq!(relay.machine.trust.devices.len(), 2);
+    assert!(relay.machine.trust.pin_locked);
+    assert_eq!(relay.machine.trust.failed_pins, 5);
+    let link_event = paired_events.try_recv().unwrap();
+    assert_eq!(link_event.name, "remote/paired");
+    assert_eq!(link_event.payload["consumed_window"], true);
+
+    // 5. Changing PIN while locked stays locked and keeps existing paired channels connected.
+    let out = relay.command(Command::SetPin(remote::Secret("918273".into())));
+    assert!(
+        out.is_empty(),
+        "changing PIN must not disconnect paired channels"
+    );
+    assert!(relay.machine.trust.pin_locked);
+    assert_eq!(relay.machine.trust.failed_pins, 5);
+    relay.open(15);
+    relay.feed(15, &[3, 0, 0]);
+    assert_eq!(relay.frame(15).await, Reject::PinLocked.frame());
+    assert!(matches!(relay.output().await, Message::Text(_)));
+
+    // 6. Unlocking clears lock and allows 0x03 pairing with the new PIN.
+    relay.command(Command::UnlockPin);
+    assert!(!relay.machine.trust.pin_locked);
+    assert_eq!(relay.machine.trust.failed_pins, 0);
+    let (mut pin_client_2, _) = relay.pair_pin_finish(16, "918273").await;
+    assert_eq!(relay.hello(16, &mut pin_client_2).await["type"], "welcome");
+    assert_eq!(relay.machine.trust.devices.len(), 3);
+}
+
+#[tokio::test]
+async fn direct_lan_refuses_pin_opener_before_cpace_without_touching_counters() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::net::{IpAddr, Ipv4Addr};
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    let dir = tempfile::tempdir().unwrap();
+    let events = crate::events::EventChannel::new();
+    let pairing_window = PairingWindow::new();
+    let mut machine = Machine::default();
+    let mut identity = super::super::store::Identity::generate().unwrap();
+    identity.pin = Some(remote::Secret("482913".into()));
+    let host_public = identity.host_key().unwrap().public.clone();
+    machine.set_identity(Some(identity));
+    let opened = pairing_window.open(chrono::Utc::now(), vec![RouteKind::Lan]);
+
+    let writes = Arc::new(TrustWrites::default());
+    let companion = Arc::new(std::sync::OnceLock::new());
+    let _ = companion
+        .set(Arc::new(crate::companion::tests::Fake::default())
+            as Arc<dyn crate::companion::core::Core>);
+    let linger = crate::companion::LingerStore::new();
+    let mut direct_channels = Channels::new(writes.clone(), companion, linger);
+    let limiter = Arc::new(super::super::direct_listener::IpLimiter::default());
+    let peer_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 77));
+
+    // Both a valid 0x03 CPace PIN opener and a truncated 0x03 frame are rejected pre-CPace.
+    let (_browser, valid_pin_open) = BrowserPair::start(
+        NoiseKeys {
+            private: &[31u8; 32],
+            fixed_ephemeral: None,
+        },
+        "482913",
+        [31u8; 16],
+        [9u8; 32],
+    )
+    .unwrap();
+    for frame in [vec![3u8, 0, 0], valid_pin_open] {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let mut client_ws =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(client_io, Role::Client, None)
+                .await;
+        let server_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            Box::new(server_io) as _,
+            Role::Server,
+            None,
+        )
+        .await;
+        let (open_guard, handshake_guard) = limiter.try_acquire(peer_ip).unwrap();
+        direct_channels.open_direct(
+            super::super::direct_listener::AcceptedDirect {
+                stream: server_ws,
+                route: RouteKind::Lan,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                open_guard,
+                handshake_guard,
+            },
+            &machine,
+        );
+        client_ws.send(Message::Binary(frame.into())).await.unwrap();
+        let reply = loop {
+            tokio::select! {
+                ev = direct_channels.next() => {
+                    let _ = direct_channels.handle(ev, &mut machine, &pairing_window, dir.path(), &Clock::default(), &events);
+                }
+                msg = client_ws.next() => {
+                    if let Some(Ok(Message::Binary(bytes))) = msg {
+                        break bytes;
+                    }
+                }
+            }
+        };
+        assert_eq!(reply.as_ref(), Reject::BadHandshake.frame().as_slice());
+    }
+
+    assert_eq!(machine.trust.failed_pins, 0);
+    assert!(!machine.trust.pin_locked);
+    assert!(
+        pairing_window.secret_if_open().is_some(),
+        "direct PIN refusal must not consume the open pairing window"
+    );
+
+    // 0x08 link pairing over the same direct LAN route still works cleanly.
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let mut client_ws =
+        tokio_tungstenite::WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+    let server_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        Box::new(server_io) as _,
+        Role::Server,
+        None,
+    )
+    .await;
+    let (open_guard, handshake_guard) = limiter.try_acquire(peer_ip).unwrap();
+    direct_channels.open_direct(
+        super::super::direct_listener::AcceptedDirect {
+            stream: server_ws,
+            route: RouteKind::Lan,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+            open_guard,
+            handshake_guard,
+        },
+        &machine,
+    );
+    let (browser, link_open) = BrowserPair::start_link(
+        NoiseKeys {
+            private: &[32u8; 32],
+            fixed_ephemeral: None,
+        },
+        &opened.secret.0,
+        [32u8; 16],
+        [9u8; 32],
+    )
+    .unwrap();
+    client_ws
+        .send(Message::Binary(link_open.into()))
+        .await
+        .unwrap();
+    let reply = loop {
+        tokio::select! {
+            ev = direct_channels.next() => {
+                let _ = direct_channels.handle(ev, &mut machine, &pairing_window, dir.path(), &Clock::default(), &events);
+            }
+            msg = client_ws.next() => {
+                if let Some(Ok(Message::Binary(bytes))) = msg {
+                    break bytes;
+                }
+            }
+        }
+    };
+    let (_transport, _finish, seen_host) = browser.finish(&reply, "Direct Peer").unwrap();
+    assert_eq!(seen_host, host_public);
+}
+
+#[tokio::test]
+async fn set_pin_and_window_commands_do_not_cancel_each_others_in_flight_pairings() {
+    let mut relay = Relay::new();
+    relay.command(Command::SetPin(remote::Secret("482913".into())));
+
+    // Start an in-flight PIN pairing, then open and close the link window: PIN finishes cleanly.
+    let pin_browser = relay.pair_pin_start(1, "482913").await;
+    let pin_reply = relay.frame(1).await;
+    let (pin_transport, pin_finish, _) = pin_browser.finish(&pin_reply, "PIN laptop").unwrap();
+    relay.command(Command::OpenPairingWindow);
+    relay.command(Command::ClosePairingWindow);
+    relay.feed(1, &pin_finish);
+    let mut pin_records = Records::new(pin_transport);
+    assert_eq!(relay.hello(1, &mut pin_records).await["type"], "welcome");
+
+    // Start an in-flight link pairing, then change the PIN: link finishes cleanly.
+    let secret = relay.open_window();
+    let link_browser = relay.pair_start(2, &secret).await;
+    let link_reply = relay.frame(2).await;
+    let (link_transport, link_finish, _) = link_browser.finish(&link_reply, "Link phone").unwrap();
+    relay.command(Command::SetPin(remote::Secret("654321".into())));
+    relay.feed(2, &link_finish);
+    let mut link_records = Records::new(link_transport);
+    assert_eq!(relay.hello(2, &mut link_records).await["type"], "welcome");
+
+    // Start an in-flight PIN pairing, then change the PIN: stale PIN finish is rejected.
+    let stale_pin = relay.pair_pin_start(3, "654321").await;
+    let stale_reply = relay.frame(3).await;
+    let (_, stale_finish, _) = stale_pin.finish(&stale_reply, "Stale PIN").unwrap();
+    relay.command(Command::SetPin(remote::Secret("777888".into())));
+    relay.feed(3, &stale_finish);
+    assert_eq!(relay.frame(3).await, Reject::BadHandshake.frame());
+    assert!(matches!(relay.output().await, Message::Text(_)));
+    assert_eq!(relay.machine.trust.devices.len(), 2);
 }

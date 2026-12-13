@@ -59,6 +59,20 @@ impl DialTarget {
     }
 }
 
+struct PairRequest {
+    fingerprint: String,
+    secret: Secret,
+    mode: runner_core::companion::channel::PairMode,
+    targets: Vec<DialTarget>,
+    context_opt: Option<Context>,
+    expected_name: Option<String>,
+    relay_host_id: Option<String>,
+    relay_origin: String,
+    fallback_lan: Option<DirectEndpoint>,
+    fallback_tailscale: Option<DirectEndpoint>,
+    fallback_info: Option<remote::HostInfo>,
+}
+
 pub(super) trait Service: Send + Sync {
     fn list<'a>(&'a self, context: &'a Context) -> BoxFuture<'a, Result<Vec<Computer>>>;
     fn open<'a>(
@@ -1392,6 +1406,57 @@ impl Client {
         let _ = self.save_directory(&mut cached).await;
         Ok(())
     }
+    pub async fn pair(&self, id: String, pin: Secret) -> Result<()> {
+        remote::validate_pin_format(&pin.0).map_err(|error| error.message())?;
+        if self.is_fenced() {
+            return Err(SLEEPING_ERROR.into());
+        }
+        let context = self.context().await?;
+        let computer = self.computer(&id).await?;
+        {
+            let status = self.0.status.borrow();
+            let trust = self.0.trust.borrow();
+            let same_fp = status.fingerprint.as_deref() == Some(computer.fingerprint.as_str())
+                || trust.fingerprint.as_deref() == Some(computer.fingerprint.as_str());
+            let same_host_id = computer
+                .relay_host_id
+                .as_deref()
+                .is_some_and(|hid| status.host_id.as_deref() == Some(hid));
+            if computer.is_self || same_fp || same_host_id {
+                return Err("You can't pair a computer with itself.".into());
+            }
+        }
+        let host_id = match computer.relay_host_id.clone() {
+            Some(host_id) => host_id,
+            None if computer.lan_endpoint.is_some() || computer.tailscale_endpoint.is_some() => {
+                return Err("This computer is not available on Runner relay.".into());
+            }
+            None => return Err("This computer is offline.".into()),
+        };
+        // PIN pairing always uses the authenticated Runner relay, overriding route priority
+        // even when a direct LAN/Tailscale address is known.
+        let targets = vec![DialTarget::Relay {
+            context: context.clone(),
+            host_id: host_id.clone(),
+        }];
+        let relay_origin = context.origin.clone();
+        self.pair_with_targets(PairRequest {
+            fingerprint: computer.fingerprint,
+            secret: pin,
+            mode: runner_core::companion::channel::PairMode::Pin,
+            targets,
+            context_opt: Some(context),
+            expected_name: (!computer.name.trim().is_empty()).then_some(computer.name),
+            relay_host_id: Some(host_id),
+            relay_origin,
+            fallback_lan: computer.lan_endpoint,
+            fallback_tailscale: computer.tailscale_endpoint,
+            fallback_info: Some(computer.info),
+        })
+        .await?;
+        Ok(())
+    }
+
     pub async fn pair_link(&self, raw_link: Secret) -> Result<Computer> {
         let link = remote::PairingLink::parse(&raw_link.0).map_err(|error| error.to_string())?;
         if self.is_fenced() {
@@ -1441,8 +1506,42 @@ impl Client {
         if targets.is_empty() {
             return Err("This pairing link has no reachable route.".into());
         }
+        let fallback_lan = link.lan.clone().map(|address| DirectEndpoint {
+            address,
+            port: link.port,
+        });
+        self.pair_with_targets(PairRequest {
+            fingerprint: link.fingerprint,
+            secret: link.secret,
+            mode: runner_core::companion::channel::PairMode::Link,
+            targets,
+            context_opt,
+            expected_name: link.name,
+            relay_host_id: link.relay_host_id,
+            relay_origin: link.origin,
+            fallback_lan,
+            fallback_tailscale: None,
+            fallback_info: None,
+        })
+        .await
+    }
+
+    async fn pair_with_targets(&self, request: PairRequest) -> Result<Computer> {
+        let PairRequest {
+            fingerprint,
+            secret,
+            mode,
+            targets,
+            context_opt,
+            expected_name,
+            relay_host_id,
+            relay_origin,
+            fallback_lan,
+            fallback_tailscale,
+            fallback_info,
+        } = request;
         let _pairing = self.0.pairing.lock().await;
-        if self.keys().await?.0.contains_key(&link.fingerprint) {
+        if self.keys().await?.0.contains_key(&fingerprint) {
             return Err("This computer is already paired; Forget it before pairing again.".into());
         }
         if let Some(route) = self
@@ -1450,7 +1549,7 @@ impl Client {
             .routes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&link.fingerprint)
+            .get(&fingerprint)
         {
             if !route.cancel.is_cancelled() {
                 return Err("A channel to this computer is already open.".into());
@@ -1662,8 +1761,9 @@ impl Client {
                 let pair_fut = route::pair(
                     &mut socket,
                     &key,
-                    &link.secret,
-                    Some(link.fingerprint.as_str()),
+                    mode,
+                    &secret,
+                    Some(fingerprint.as_str()),
                     label,
                     pair_timeout,
                     is_direct,
@@ -1687,16 +1787,20 @@ impl Client {
             match pair_res {
                 PairStep::Paired(paired) => {
                     let (records, public, welcome) = *paired;
-                    if remote::fingerprint(&public) != link.fingerprint {
+                    if remote::fingerprint(&public) != fingerprint {
+                        let mismatch = match mode {
+                            runner_core::companion::channel::PairMode::Pin => {
+                                "The computer's identity does not match the account listing."
+                            }
+                            runner_core::companion::channel::PairMode::Link => {
+                                "The computer's identity does not match the pairing link."
+                            }
+                        };
                         if matches!(target, DialTarget::Lan(_)) && has_next {
-                            last_error = Some(
-                                "The computer's identity does not match the pairing link.".into(),
-                            );
+                            last_error = Some(mismatch.into());
                             continue;
                         }
-                        return Err(
-                            "The computer's identity does not match the pairing link.".into()
-                        );
+                        return Err(mismatch.into());
                     }
                     paired_result = Some(PairedChannel {
                         socket,
@@ -1758,19 +1862,25 @@ impl Client {
                         last_error = Some(error.message);
                         continue;
                     }
-                    let display_name = link
-                        .name
-                        .as_deref()
-                        .filter(|name| !name.trim().is_empty())
-                        .unwrap_or(&link.fingerprint);
-                    let message = match error.reject.as_deref() {
-                        Some("noPin" | "pinLocked") => {
-                            format!(
-                                "Pairing isn't open on {display_name}. Choose Pair a device there."
-                            )
+                    let message = match mode {
+                        runner_core::companion::channel::PairMode::Pin => error.message,
+                        runner_core::companion::channel::PairMode::Link => {
+                            let display_name = expected_name
+                                .as_deref()
+                                .filter(|name| !name.trim().is_empty())
+                                .unwrap_or(&fingerprint);
+                            match error.reject.as_deref() {
+                                Some("noPin" | "pinLocked") => {
+                                    format!(
+                                        "Pairing isn't open on {display_name}. Choose Pair a device there."
+                                    )
+                                }
+                                Some("wrongPin") => {
+                                    "This pairing link has expired or was replaced.".into()
+                                }
+                                _ => error.message,
+                            }
                         }
-                        Some("wrongPin") => "This pairing link has expired or was replaced.".into(),
-                        _ => error.message,
                     };
                     return Err(message);
                 }
@@ -1796,43 +1906,53 @@ impl Client {
         let paired_at = self.0.clock.now();
         let name = if !welcome.name.trim().is_empty() {
             welcome.name.clone()
-        } else if let Some(link_name) = link.name.as_ref().filter(|n| !n.trim().is_empty()) {
-            link_name.clone()
+        } else if let Some(expected) = expected_name.as_ref().filter(|n| !n.trim().is_empty()) {
+            expected.clone()
         } else {
-            link.fingerprint.clone()
+            fingerprint.clone()
         };
         let paired_at_rfc3339 = paired_at.to_rfc3339();
-        let lan_endpoint = welcome.lan.clone().or_else(|| {
-            link.lan.clone().map(|address| DirectEndpoint {
-                address,
-                port: link.port,
-            })
-        });
-        let tailscale_endpoint = welcome.tailscale.clone();
+        let lan_endpoint = welcome.lan.clone().or(fallback_lan);
+        let tailscale_endpoint = welcome.tailscale.clone().or(fallback_tailscale);
         let relay_matches_account = context_opt
             .as_ref()
-            .is_some_and(|ctx| ctx.origin == link.origin);
+            .is_some_and(|ctx| ctx.origin == relay_origin);
         let live_relay_host_id = relay_matches_account
-            .then(|| link.relay_host_id.clone())
+            .then(|| relay_host_id.clone())
             .flatten();
         let available_routes = directory::available_routes(
             lan_endpoint.as_ref(),
             tailscale_endpoint.as_ref(),
             live_relay_host_id.as_deref(),
         );
-        let computer = Computer {
-            id: link.fingerprint.clone(),
-            relay_host_id: live_relay_host_id,
-            relay_host_aliases: Vec::new(),
-            name: name.clone(),
-            info: remote::HostInfo {
+        let info = match fallback_info {
+            Some(mut existing) => {
+                if existing.hostname.trim().is_empty() {
+                    existing.hostname = name.clone();
+                }
+                if !welcome.platform.trim().is_empty() {
+                    existing.platform = welcome.platform.clone();
+                }
+                if !welcome.runner_version.trim().is_empty() {
+                    existing.runner_version = welcome.runner_version.clone();
+                }
+                existing
+            }
+            None => remote::HostInfo {
                 hostname: name.clone(),
                 platform: welcome.platform.clone(),
                 arch: String::new(),
                 os_version: String::new(),
                 runner_version: welcome.runner_version.clone(),
             },
-            fingerprint: link.fingerprint.clone(),
+        };
+        let computer = Computer {
+            id: fingerprint.clone(),
+            relay_host_id: live_relay_host_id,
+            relay_host_aliases: Vec::new(),
+            name: name.clone(),
+            info,
+            fingerprint: fingerprint.clone(),
             online: true,
             connected_at: Some(paired_at_rfc3339.clone()),
             last_seen_at: Some(paired_at_rfc3339),
@@ -1901,9 +2021,9 @@ impl Client {
         }
 
         let mut computer_for_save = computer.clone();
-        computer_for_save.relay_host_id = link.relay_host_id.clone();
+        computer_for_save.relay_host_id = relay_host_id;
         let save_origin = if computer_for_save.relay_host_id.is_some() {
-            link.origin.as_str()
+            relay_origin.as_str()
         } else {
             ""
         };

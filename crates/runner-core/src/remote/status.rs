@@ -162,6 +162,10 @@ pub enum RemoteLogout {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RemoteTrust {
     pub fingerprint: Option<String>,
+    #[serde(default)]
+    pub pin_set: bool,
+    #[serde(default)]
+    pub pin_locked: bool,
     pub devices: Vec<PairedDevice>,
 }
 
