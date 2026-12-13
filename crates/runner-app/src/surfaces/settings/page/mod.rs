@@ -1572,6 +1572,16 @@ impl NativeRoot {
             &ui_chinese_family_value,
             catalog,
         );
+        let ui_chinese_face_value = face_selector_value(
+            ui_chinese_face.as_deref(),
+            &ui_chinese_family_value,
+            catalog,
+        );
+        let ui_english_face_value = face_selector_value(
+            ui_english_face.as_deref(),
+            &ui_english_family_value,
+            catalog,
+        );
         let ui_english_family_options =
             english_family_options(ui_english_family.as_deref(), catalog);
         let ui_english_face_options = english_face_options(
