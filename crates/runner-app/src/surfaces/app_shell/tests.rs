@@ -3284,6 +3284,25 @@ fn feedback_toast_click_dismiss_inline_action_isolation_and_pin_z_priority() {
     assert!(visual.debug_bounds("GLOBAL_TOAST").is_none());
     assert!(visual.debug_bounds("REMOTE_PAIR_DEVICE_DIALOG").is_some());
 
+    // 5. Over the PIN modal, pin_lock_warning stays clickable above the backdrop at bottom-right
+    //    and dismissing it leaves REMOTE_PIN_DIALOG open.
+    host.update(&mut visual, |root, _, cx| {
+        root.dismiss_remote_dialog(cx);
+        root.remote_open_pin(cx);
+        root.show_pin_lock_warning_toast(crate::i18n::message("remote.pin_locked_toast"), cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("REMOTE_PIN_DIALOG").is_some());
+    let toast = visual.debug_bounds("GLOBAL_TOAST").unwrap();
+    assert!((viewport.width - toast.right() - px(20.)).abs() <= px(1.5));
+    assert!((viewport.height - toast.bottom() - px(20.)).abs() <= px(1.5));
+    let close = visual.debug_bounds("GLOBAL_TOAST_CLOSE").unwrap();
+    visual.simulate_click(close.center(), Modifiers::default());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("GLOBAL_TOAST").is_none());
+    assert!(visual.debug_bounds("REMOTE_PIN_DIALOG").is_some());
+
     host.update(&mut visual, |_, window, _| window.remove_window())
         .unwrap();
 }

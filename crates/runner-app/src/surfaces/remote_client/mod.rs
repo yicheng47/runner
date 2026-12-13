@@ -399,6 +399,8 @@ fn route_pill(route: RouteKind) -> AnyElement {
 
 #[derive(Clone, Copy)]
 enum ComputerMenuAction {
+    PairPin,
+    UsePairingLink,
     Routes,
     EditAddress,
     Revoke,
@@ -421,7 +423,15 @@ impl RemoteClient {
             .map(|device| device.fingerprint.clone())
             .collect::<Vec<_>>();
         let outgoing = computer.filter(|c| c.paired).cloned();
-        if incoming.is_empty() && outgoing.is_none() {
+        let signed_in = self.app_store.read(cx).remote_signed_in();
+        let unpaired_relay = if in_settings && signed_in {
+            computer
+                .filter(|c| !c.is_self && !c.paired && c.relay_host_id.is_some())
+                .cloned()
+        } else {
+            None
+        };
+        if incoming.is_empty() && outgoing.is_none() && unpaired_relay.is_none() {
             return None;
         }
         let key = computer
@@ -457,6 +467,30 @@ impl RemoteClient {
             );
             actions.push(None);
         }
+        let mut had_section = false;
+        if unpaired_relay.is_some() {
+            if !incoming.is_empty() {
+                items.push(
+                    UiMenuItem::new(crate::i18n::message("client.pair_with_pin"))
+                        .icon("key-round.svg")
+                        .separator_before(fingerprint.is_some()),
+                );
+                actions.push(Some(ComputerMenuAction::PairPin));
+                items.push(
+                    UiMenuItem::new(crate::i18n::message("client.use_pairing_link_menu"))
+                        .icon("link-2.svg"),
+                );
+                actions.push(Some(ComputerMenuAction::UsePairingLink));
+            } else {
+                items.push(
+                    UiMenuItem::new(crate::i18n::message("client.use_pairing_link_menu"))
+                        .icon("link-2.svg")
+                        .separator_before(fingerprint.is_some()),
+                );
+                actions.push(Some(ComputerMenuAction::UsePairingLink));
+            }
+            had_section = true;
+        }
         if in_settings && outgoing.is_some() {
             let route_state = crate::i18n::text(if is_custom_routes {
                 "remote.routes_custom"
@@ -467,7 +501,7 @@ impl RemoteClient {
                 UiMenuItem::new(crate::i18n::message("remote.routes_menu"))
                     .icon("route.svg")
                     .shortcut(format!("{route_state} ▸"))
-                    .separator_before(fingerprint.is_some()),
+                    .separator_before(fingerprint.is_some() || had_section),
             );
             actions.push(Some(ComputerMenuAction::Routes));
             items.push(
@@ -475,8 +509,8 @@ impl RemoteClient {
                     .icon("pencil.svg"),
             );
             actions.push(Some(ComputerMenuAction::EditAddress));
+            had_section = true;
         }
-        let had_route_items = in_settings && outgoing.is_some();
         if !incoming.is_empty() {
             items.push(
                 UiMenuItem::new(crate::i18n::message(if in_settings {
@@ -485,7 +519,7 @@ impl RemoteClient {
                     "remote.revoke"
                 }))
                 .icon("shield-x.svg")
-                .separator_before(had_route_items || fingerprint.is_some()),
+                .separator_before(had_section || fingerprint.is_some()),
             );
             actions.push(Some(ComputerMenuAction::Revoke));
         }
@@ -498,14 +532,15 @@ impl RemoteClient {
                 }))
                 .icon("unplug.svg")
                 .destructive(in_settings)
-                .separator_before(had_route_items && incoming.is_empty()),
+                .separator_before(had_section && incoming.is_empty()),
             );
             actions.push(Some(ComputerMenuAction::Forget));
         }
         let cache_key = format!(
-            "{menu_key}-{}-{}-{}-{}-{}",
+            "{menu_key}-{}-{}-{}-{}-{}-{}",
             incoming.join("-"),
             outgoing.is_some(),
+            unpaired_relay.is_some(),
             is_custom_routes,
             lan_ep_key,
             fingerprint.as_deref().unwrap_or("")
@@ -565,6 +600,26 @@ impl RemoteClient {
                                 }
                                 let _ = owner.update(cx, |root, cx| match action {
                                     ComputerMenuAction::Routes => unreachable!(),
+                                    ComputerMenuAction::PairPin => {
+                                        if let Some(target) = &unpaired_relay {
+                                            root.remote_client.open_computer_pin_pair(
+                                                target.clone(),
+                                                pairing::Purpose::PairOnly,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                    ComputerMenuAction::UsePairingLink => {
+                                        if let Some(target) = &unpaired_relay {
+                                            root.remote_client.open_computer_explicit_link_pair(
+                                                target.clone(),
+                                                pairing::Purpose::PairOnly,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    }
                                     ComputerMenuAction::EditAddress => {
                                         if let Some(target) = &outgoing {
                                             let latest = state(&root.app_store, cx)
@@ -746,12 +801,18 @@ impl RemoteClient {
                 .and_then(|d| d.connected_route)
                 .filter(|r| *r != RouteKind::Tailscale);
             let connected = connected_incoming || active_outgoing_route.is_some();
+            let signed_in = crate::surfaces::settings::remote::account::signed_in(status);
+            let relay_pin_target = row
+                .computer
+                .filter(|c| !c.is_self && !c.paired && signed_in && c.relay_host_id.is_some());
             let menu = self.computer_menu(row.computer, &row.devices, true, cx);
             let mut action = div().w(rems(48. / 16.)).flex_none().flex().justify_end();
-            if let Some(computer) = row
-                .computer
-                .filter(|c| !c.is_self && !c.paired && row.access == Access::Unpaired)
-            {
+            if let Some(computer) = row.computer.filter(|c| {
+                !c.is_self
+                    && !c.paired
+                    && row.access == Access::Unpaired
+                    && relay_pin_target.is_none()
+            }) {
                 let computer = computer.clone();
                 let root = cx.weak_entity();
                 action = action.child(
@@ -783,7 +844,13 @@ impl RemoteClient {
             }
             let status_text = row
                 .computer
-                .map(|c| status_label(c, connected))
+                .map(|c| {
+                    if !c.is_self && !c.paired && c.online && row.access == Access::Unpaired {
+                        crate::i18n::text("client.online_not_paired").into()
+                    } else {
+                        status_label(c, connected)
+                    }
+                })
                 .unwrap_or_else(|| device_status(row.devices[0], connected_incoming));
             let route_cell: AnyElement = if row.access == Access::This {
                 div()
@@ -939,14 +1006,50 @@ impl RemoteClient {
                     )
                     .child(route_cell)
                     .child(div().w(rems(136. / 16.)).text_size(theme::text_ui()).child(
-                        render_access_label(
-                            row.access,
-                            if row.access == Access::Unpaired || row.access == Access::This {
-                                theme::faint()
-                            } else {
-                                theme::text()
-                            },
-                        ),
+                        if let Some(computer) =
+                            relay_pin_target.filter(|_| row.access == Access::Unpaired)
+                        {
+                            let computer = computer.clone();
+                            let root = cx.weak_entity();
+                            div()
+                                .id(SharedString::from(format!("pair-pin-{}", computer.id)))
+                                .debug_selector(|| "COMPUTER_PAIR_ACTION".into())
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(rems(6. / 16.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::accent())
+                                .hover(|el| el.underline())
+                                .on_click(move |_, window, cx| {
+                                    let _ = root.update(cx, |root, cx| {
+                                        root.remote_client.open_computer_pair(
+                                            computer.clone(),
+                                            pairing::Purpose::PairOnly,
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                })
+                                .child(
+                                    svg()
+                                        .path("key-round.svg")
+                                        .size(rems(13. / 16.))
+                                        .flex_none()
+                                        .text_color(theme::accent()),
+                                )
+                                .child(crate::i18n::text("client.pair_with_pin"))
+                                .into_any_element()
+                        } else {
+                            render_access_label(
+                                row.access,
+                                if row.access == Access::Unpaired || row.access == Access::This {
+                                    theme::faint()
+                                } else {
+                                    theme::text()
+                                },
+                            )
+                        },
                     ))
                     .child(action),
             );

@@ -16,6 +16,7 @@ Every public `runner` command and option below comes from the CLI shipped with t
 - [runner remote login](#runner-remote-login)
 - [runner remote logout](#runner-remote-logout)
 - [runner remote status](#runner-remote-status)
+- [runner remote pin](#runner-remote-pin)
 - [runner remote devices](#runner-remote-devices)
 - [runner remote revoke](#runner-remote-revoke)
 - [runner remote reset-identity](#runner-remote-reset-identity)
@@ -287,6 +288,7 @@ Commands:
   login           Connect this computer to your account (interactive terminal required)
   logout          Disconnect this computer and delete its enrollment credential
   status          Show remote access status, local network listener, and route priority
+  pin             Set or change the 6-digit relay pairing PIN (interactive terminal required)
   devices         List devices paired with this computer and their active route
   revoke          Revoke a paired device by its fingerprint
   reset-identity  Disconnect, unpair every device and create a new identity (interactive terminal required)
@@ -391,6 +393,19 @@ Options:
 Show remote access status, local network listener, and route priority
 
 Usage: runner remote status [OPTIONS]
+
+Options:
+      --json  Print the tool result as exact JSON
+  -q          Print only result IDs
+  -h, --help  Print help
+```
+
+## runner remote pin
+
+```text
+Set or change the 6-digit relay pairing PIN (interactive terminal required)
+
+Usage: runner remote pin [OPTIONS]
 
 Options:
       --json  Print the tool result as exact JSON

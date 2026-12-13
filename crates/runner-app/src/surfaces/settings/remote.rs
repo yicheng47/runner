@@ -9,15 +9,19 @@ use runner_app::ui::{
 };
 use runner_core::{
     protocol::DaemonClient,
-    remote::{LanListenerStatus, RemoteState, RemoteStatus, RemoteTrust, RouteKind, StopReason},
+    remote::{
+        LanListenerStatus, RemoteState, RemoteStatus, RemoteTrust, RouteKind, Secret, StopReason,
+    },
 };
 use std::rc::Rc;
 
 pub(crate) mod account;
 pub(crate) mod pair_device;
+pub(crate) mod pin;
 mod routes;
 use pair_device::PairDeviceDialog;
 pub(crate) use pair_device::PairWindowRequests;
+use pin::PinField;
 use routes::DirectPortDialog;
 
 pub(crate) struct RemotePaneState {
@@ -25,9 +29,11 @@ pub(crate) struct RemotePaneState {
     opening: bool,
     request_generation: u64,
     enrollment_start: Option<EnrollmentStart>,
+    prompt_pin_after_sign_in: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     error: Option<String>,
     pub(crate) confirm: bool,
     reset_identity: bool,
+    pin: Option<PinDialog>,
     pair_device: Option<PairDeviceDialog>,
     pair_device_generation: u64,
     port_dialog: Option<DirectPortDialog>,
@@ -37,6 +43,14 @@ pub(crate) struct RemotePaneState {
     fingerprint_copy: gpui::Entity<CopyValueButton>,
     pub(crate) focus: gpui::FocusHandle,
     generation: u64,
+}
+struct PinDialog {
+    fields: [gpui::Entity<PinField>; 2],
+    step: usize,
+    warning: bool,
+    secondary_focus: gpui::FocusHandle,
+    primary_focus: gpui::FocusHandle,
+    _subscriptions: Vec<gpui::Subscription>,
 }
 type EnrollmentTask =
     futures::future::Shared<gpui::Task<Result<RemoteStatus, runner_core::protocol::ClientError>>>;
@@ -83,9 +97,11 @@ impl RemotePaneState {
             opening: false,
             request_generation: 0,
             enrollment_start: None,
+            prompt_pin_after_sign_in: None,
             error: None,
             confirm: false,
             reset_identity: false,
+            pin: None,
             pair_device: None,
             pair_device_generation: 0,
             port_dialog: None,
@@ -104,6 +120,17 @@ impl RemotePaneState {
         self.route_drop_target = None;
         had
     }
+}
+pub(crate) fn warn_pin_lock(previous: Option<&RemoteTrust>, next: &RemoteTrust) -> bool {
+    // The daemon publishes an empty snapshot before restoring its secret store.
+    previous.is_some_and(|p| p.pin_set && !p.pin_locked) && next.pin_locked
+}
+fn confirmed_pin(first: &Secret, second: &Secret) -> Result<Secret, &'static str> {
+    runner_core::remote::validate_pin_format(&first.0).map_err(|_| "remote.pin_invalid")?;
+    if first.0 != second.0 {
+        return Err("remote.pin_mismatch");
+    }
+    Ok(first.clone())
 }
 pub(crate) fn warn_transition(previous: Option<&RemoteStatus>, next: &RemoteStatus) -> bool {
     previous.is_some_and(|p| p.state != next.state)
@@ -171,13 +198,13 @@ impl NativeRoot {
             self.remote_client.ui.picker_open = false;
             self.remote_client.ui.picker_signed_in = false;
         }
-        let close_pair = self
-            .remote_client
-            .ui
-            .pair
-            .as_ref()
-            .and_then(|dialog| dialog.computer.as_ref())
-            .is_some_and(|c| c.lan_endpoint.is_none() && c.tailscale_endpoint.is_none());
+        let close_pair = self.remote_client.ui.pair.as_ref().is_some_and(|dialog| {
+            dialog.is_pin()
+                || dialog
+                    .computer
+                    .as_ref()
+                    .is_some_and(|c| c.lan_endpoint.is_none() && c.tailscale_endpoint.is_none())
+        });
         if close_pair && self.remote_client.ui.pair.take().is_some() {
             self.remote_client.ui.pair_generation += 1;
         }
@@ -238,6 +265,7 @@ impl NativeRoot {
         let task = if open_browser {
             let requests = self.app_store.read(cx).enrollment_requests.clone();
             let abandoned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            self.settings_page.remote.prompt_pin_after_sign_in = Some(abandoned.clone());
             let cancelled = abandoned.clone();
             let task = cx
                 .background_spawn(async move {
@@ -276,7 +304,55 @@ impl NativeRoot {
                             }
                         }
                         root.app_store.update(cx, |store, cx| {
-                            store.remote_status = Some(status);
+                            store.apply_remote_status(status, true);
+                            cx.notify();
+                        });
+                    }
+                    Err(error) => {
+                        if open_browser {
+                            root.settings_page.remote.prompt_pin_after_sign_in = None;
+                        }
+                        root.settings_page.remote.error = Some(error.message);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    fn remote_trust_request(
+        &mut self,
+        request: impl FnOnce(
+                DaemonClient,
+            )
+                -> Result<(RemoteTrust, RemoteStatus), runner_core::protocol::ClientError>
+            + Send
+            + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_page.remote.busy {
+            return;
+        }
+        self.settings_page.remote.busy = true;
+        self.settings_page.remote.opening = false;
+        self.settings_page.remote.request_generation += 1;
+        let generation = self.settings_page.remote.request_generation;
+        self.settings_page.remote.error = None;
+        let client = self.core(cx).clone();
+        let task = cx.background_spawn(async move { request(client) });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |root, cx| {
+                if root.settings_page.remote.request_generation != generation {
+                    return;
+                }
+                root.settings_page.remote.busy = false;
+                match result {
+                    Ok((trust, status)) => {
+                        root.app_store.update(cx, |store, cx| {
+                            store.apply_remote_trust(trust, false);
+                            store.apply_remote_status(status, false);
                             cx.notify();
                         });
                     }
@@ -292,6 +368,73 @@ impl NativeRoot {
     }
     fn remote_connect(&mut self, cx: &mut Context<Self>) {
         self.remote_request(true, |c| c.remote_enroll_start(None, false), cx);
+    }
+    pub(crate) fn remote_finish_sign_in(&mut self, cx: &mut Context<Self>) {
+        let Some(attempt) = self.settings_page.remote.prompt_pin_after_sign_in.take() else {
+            return;
+        };
+        if attempt.load(std::sync::atomic::Ordering::SeqCst)
+            || self.route != crate::AppRoute::Settings
+            || !self
+                .app_store
+                .read(cx)
+                .remote_status
+                .as_ref()
+                .is_some_and(|status| {
+                    matches!(
+                        status.state,
+                        RemoteState::Connecting { .. } | RemoteState::Connected { .. }
+                    )
+                })
+        {
+            return;
+        }
+        let generation = self.settings_page.remote.request_generation;
+        let client = self.core(cx).clone();
+        let requests = self.app_store.read(cx).enrollment_requests.clone();
+        let owner = attempt.clone();
+        // Read after enrollment completes; the earlier trust snapshot may predate secret restoration.
+        let trust = cx.background_spawn(async move {
+            let active = requests.active.lock().await;
+            if !active
+                .as_ref()
+                .is_some_and(|active| std::sync::Arc::ptr_eq(active, &owner))
+            {
+                return None;
+            }
+            client.remote_trust().ok()
+        });
+        cx.spawn(async move |weak, cx| {
+            let Some(trust) = trust.await else {
+                return;
+            };
+            let _ = weak.update_in(cx, |root, window, cx| {
+                root.app_store.update(cx, |store, cx| {
+                    store.apply_remote_trust(trust.clone(), false);
+                    cx.notify();
+                });
+                if !trust.pin_set
+                    && !attempt.load(std::sync::atomic::Ordering::SeqCst)
+                    && root.route == crate::AppRoute::Settings
+                    && !root.remote_overlay_open()
+                    && root.settings_page.remote.request_generation == generation
+                    && root
+                        .app_store
+                        .read(cx)
+                        .remote_status
+                        .as_ref()
+                        .is_some_and(account::signed_in)
+                {
+                    root.remote_open_pin(cx);
+                    root.settings_page.remote.pin.as_ref().unwrap().fields[0]
+                        .read(cx)
+                        .focus
+                        .clone()
+                        .focus(window, cx);
+                }
+            });
+        })
+        .detach();
     }
     fn remote_button(
         &self,
@@ -334,7 +477,7 @@ impl NativeRoot {
         }
         body = body
             .child(self.status_card(&status, &trust, cx))
-            .child(self.render_routes_section(&status, cx))
+            .child(self.render_routes_section(&status, &trust, cx))
             .child(self.remote_client.render_computers(&trust, &status, cx))
             .child(SettingsCard::new(vec![self.remote_reset_row(cx)]))
             .child(account::footer("remote.footer"));
@@ -616,11 +759,13 @@ impl NativeRoot {
         self.close_direct_port_dialog(None, cx);
         self.remote_client.close_computer_routes_popover(None, cx);
         self.remote_client.close_edit_direct_address(None, cx);
+        self.settings_page.remote.pin = None;
         self.settings_page.remote.confirm = false;
         self.settings_page.remote.reset_identity = false;
     }
     pub(crate) fn remote_overlay_open(&self) -> bool {
         self.settings_page.remote.confirm
+            || self.settings_page.remote.pin.is_some()
             || self.settings_page.remote.pair_device.is_some()
             || self.settings_page.remote.port_dialog.is_some()
             || self.remote_client.ui.routes_popover.is_some()
@@ -628,6 +773,362 @@ impl NativeRoot {
     }
     pub(crate) fn remote_pair_device_open(&self) -> bool {
         self.settings_page.remote.pair_device.is_some()
+    }
+    pub(crate) fn remote_pin_dialog_open(&self) -> bool {
+        self.settings_page.remote.pin.is_some()
+    }
+    pub(crate) fn remote_open_pin(&mut self, cx: &mut Context<Self>) {
+        let fields = [cx.new(PinField::new), cx.new(PinField::new)];
+        let subscriptions = fields
+            .iter()
+            .map(|field| cx.observe(field, |_, _, cx| cx.notify()))
+            .collect();
+        self.settings_page.remote.pin = Some(PinDialog {
+            fields,
+            step: 0,
+            warning: false,
+            secondary_focus: cx.focus_handle(),
+            primary_focus: cx.focus_handle(),
+            _subscriptions: subscriptions,
+        });
+        cx.notify();
+    }
+    pub(super) fn remote_open_pin_focused(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.remote_open_pin(cx);
+        if let Some(dialog) = &self.settings_page.remote.pin {
+            dialog.fields[0].read(cx).focus.clone().focus(window, cx);
+        }
+    }
+    fn remote_advance_pin(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let Some(dialog) = &mut self.settings_page.remote.pin else {
+            return;
+        };
+        if dialog.warning || dialog.fields[dialog.step].read(cx).value().0.len() != 6 {
+            return;
+        }
+        if dialog.step == 0 {
+            dialog.step = 1;
+            dialog.fields[1].read(cx).focus.clone().focus(window, cx);
+            cx.notify();
+            return;
+        }
+        match confirmed_pin(
+            dialog.fields[0].read(cx).value(),
+            dialog.fields[1].read(cx).value(),
+        ) {
+            Ok(pin) => {
+                if runner_core::remote::is_weak_pin(&pin.0) {
+                    dialog.warning = true;
+                    dialog.secondary_focus.focus(window, cx);
+                } else {
+                    self.remote_submit_pin(pin, cx);
+                }
+            }
+            Err(error) => {
+                self.remote_open_pin(cx);
+                self.settings_page.remote.pin.as_ref().unwrap().fields[0]
+                    .read(cx)
+                    .focus
+                    .clone()
+                    .focus(window, cx);
+                self.show_toast(crate::i18n::text(error), crate::toast::ToastTone::Error, cx);
+            }
+        }
+        cx.notify();
+    }
+    fn remote_accept_pin_warning(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self
+            .settings_page
+            .remote
+            .pin
+            .as_ref()
+            .filter(|dialog| dialog.warning)
+        else {
+            return;
+        };
+        let pin = dialog.fields[0].read(cx).value().clone();
+        self.remote_submit_pin(pin, cx);
+    }
+    fn remote_submit_pin(&mut self, pin: Secret, cx: &mut Context<Self>) {
+        self.settings_page.remote.pin = None;
+        self.remote_trust_request(
+            move |c| {
+                let trust = c.remote_set_pin(pin)?;
+                let status = c.remote_status()?;
+                Ok((trust, status))
+            },
+            cx,
+        );
+    }
+    pub(super) fn remote_unlock_pin(&mut self, cx: &mut Context<Self>) {
+        self.remote_trust_request(
+            |c| {
+                let trust = c.remote_unlock_pin()?;
+                let status = c.remote_status()?;
+                Ok((trust, status))
+            },
+            cx,
+        );
+    }
+    fn remote_pin_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let dialog = self.settings_page.remote.pin.as_ref().unwrap();
+        let field = dialog.fields[dialog.step].clone();
+        let confirming = dialog.step == 1;
+        let warning = dialog.warning;
+        let complete = field.read(cx).value().0.len() == 6;
+        let changing = self
+            .app_store
+            .read(cx)
+            .remote_trust
+            .as_ref()
+            .is_some_and(|trust| trust.pin_set);
+        let root = cx.entity();
+        let cancel = root.clone();
+        let save = root.clone();
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .bg(theme::scrim())
+            .occlude()
+            .capture_key_down(move |event: &gpui::KeyDownEvent, _, cx| {
+                if warning
+                    && event.is_held
+                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                {
+                    cx.stop_propagation();
+                }
+            })
+            .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+                cancel.update(cx, |r, cx| {
+                    r.settings_page.remote.pin = None;
+                    r.focus_settings_page(window, cx);
+                    cx.notify();
+                });
+            })
+            .on_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
+                root.update(cx, |r, cx| match event.keystroke.key.as_str() {
+                    "escape" => {
+                        r.settings_page.remote.pin = None;
+                        r.focus_settings_page(window, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    "enter" => {
+                        r.remote_advance_pin(window, cx);
+                        cx.stop_propagation();
+                    }
+                    "tab" => {
+                        if let Some(dialog) = &r.settings_page.remote.pin {
+                            let stops = if dialog.warning {
+                                vec![dialog.secondary_focus.clone(), dialog.primary_focus.clone()]
+                            } else {
+                                let field = dialog.fields[dialog.step].read(cx);
+                                let mut stops =
+                                    vec![field.focus.clone(), dialog.secondary_focus.clone()];
+                                if field.value().0.len() == 6 {
+                                    stops.push(dialog.primary_focus.clone());
+                                }
+                                stops
+                            };
+                            let current = stops
+                                .iter()
+                                .position(|focus| focus.is_focused(window))
+                                .unwrap_or(0);
+                            let next = if event.keystroke.modifiers.shift {
+                                (current + stops.len() - 1) % stops.len()
+                            } else {
+                                (current + 1) % stops.len()
+                            };
+                            stops[next].focus(window, cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                });
+            })
+            .child(
+                div()
+                    .debug_selector(|| "REMOTE_PIN_DIALOG".into())
+                    .w_full()
+                    .max_w(rems(420. / 16.))
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .rounded(rems(12. / 16.))
+                    .border_1()
+                    .border_color(theme::border())
+                    .bg(theme::panel())
+                    .p(rems(22. / 16.))
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .text_size(theme::text_lead())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(
+                                svg()
+                                    .path(if warning {
+                                        "triangle-alert.svg"
+                                    } else {
+                                        "key-round.svg"
+                                    })
+                                    .size(rems(1.))
+                                    .text_color(if warning {
+                                        theme::warning()
+                                    } else {
+                                        theme::muted()
+                                    }),
+                            )
+                            .child(crate::i18n::text(if warning {
+                                "remote.pin_weak_title"
+                            } else if confirming {
+                                "remote.confirm_pin_title"
+                            } else if changing {
+                                "remote.change_pin_title"
+                            } else {
+                                "remote.set_pin_title"
+                            })),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(move || {
+                                if warning {
+                                    "REMOTE_PIN_WARNING"
+                                } else {
+                                    "REMOTE_PIN_EXPLANATION"
+                                }
+                                .into()
+                            })
+                            .text_size(theme::text_body())
+                            .text_color(theme::muted())
+                            .child(crate::i18n::text(if warning {
+                                "remote.pin_weak"
+                            } else if confirming {
+                                "remote.pin_confirm_explanation"
+                            } else {
+                                "remote.pin_explanation"
+                            })),
+                    )
+                    .when(!warning, |panel| {
+                        panel.child(
+                            div()
+                                .debug_selector(move || {
+                                    format!("REMOTE_PIN_STEP_{}", usize::from(confirming))
+                                })
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(theme::text_ui())
+                                        .text_color(theme::muted())
+                                        .child(crate::i18n::text(if confirming {
+                                            "remote.confirm_pin"
+                                        } else {
+                                            "remote.choose_pin"
+                                        })),
+                                )
+                                .child(field)
+                                .child(
+                                    div()
+                                        .text_size(theme::text_meta())
+                                        .text_color(theme::faint())
+                                        .child(crate::i18n::text(if confirming {
+                                            "remote.pin_hint_confirm"
+                                        } else {
+                                            "remote.pin_hint"
+                                        })),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .debug_selector(|| "REMOTE_PIN_SECONDARY".into())
+                                    .child(
+                                        Button::new(
+                                            "remote-pin-cancel",
+                                            crate::i18n::text(if warning {
+                                                "remote.pin_choose_another"
+                                            } else if confirming {
+                                                "remote.pin_back"
+                                            } else {
+                                                "ui.cancel"
+                                            }),
+                                        )
+                                        .size(ButtonSize::Compact)
+                                        .radius(8.)
+                                        .variant(ButtonVariant::Secondary)
+                                        .focus_handle(dialog.secondary_focus.clone())
+                                        .on_press({
+                                            let root = cx.entity();
+                                            move |window, cx| {
+                                                root.update(cx, |r, cx| {
+                                                    if warning || confirming {
+                                                        r.remote_open_pin_focused(window, cx);
+                                                    } else {
+                                                        r.settings_page.remote.pin = None;
+                                                        r.focus_settings_page(window, cx);
+                                                    }
+                                                    cx.notify();
+                                                })
+                                            }
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div().debug_selector(|| "REMOTE_PIN_PRIMARY".into()).child(
+                                    Button::new(
+                                        "remote-pin-save",
+                                        crate::i18n::text(if warning {
+                                            "remote.pin_use"
+                                        } else if confirming {
+                                            "remote.set_pin"
+                                        } else {
+                                            "remote.pin_continue"
+                                        }),
+                                    )
+                                    .size(ButtonSize::Compact)
+                                    .radius(8.)
+                                    .variant(if warning {
+                                        ButtonVariant::Secondary
+                                    } else {
+                                        ButtonVariant::Primary
+                                    })
+                                    .disabled(!warning && !complete)
+                                    .focus_handle(dialog.primary_focus.clone())
+                                    .on_press(
+                                        move |window, cx| {
+                                            save.update(cx, |r, cx| {
+                                                if warning {
+                                                    r.remote_accept_pin_warning(cx);
+                                                } else {
+                                                    r.remote_advance_pin(window, cx);
+                                                }
+                                            })
+                                        },
+                                    ),
+                                ),
+                            ),
+                    ),
+            )
+            .map(crate::platform_ui::window_scrim)
+            .into_any_element()
     }
     #[cfg(test)]
     pub(crate) fn remote_settings_busy(&self) -> bool {
@@ -682,6 +1183,9 @@ impl NativeRoot {
         window: &gpui::Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.settings_page.remote.pin.is_some() {
+            return self.remote_pin_overlay(cx);
+        }
         if self.settings_page.remote.pair_device.is_some() {
             return self.remote_pair_device_overlay(cx);
         }

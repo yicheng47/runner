@@ -983,9 +983,11 @@ async fn welcome(
         }
     }
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn pair(
     socket: &mut transport::Socket,
     key: &remote::HostKey,
+    mode: channel::PairMode,
     secret: &Secret,
     expected_fingerprint: Option<&str>,
     name: &str,
@@ -994,7 +996,7 @@ pub(super) async fn pair(
 ) -> std::result::Result<(Records, Vec<u8>, c::Welcome), RouteError> {
     tokio::time::timeout(timeout, async {
         let (pair, first) =
-            BrowserPair::start(keys(key), &secret.0, rand::random(), rand::random())
+            BrowserPair::start_mode(keys(key), mode, &secret.0, rand::random(), rand::random())
                 .map_err(bad_handshake)?;
         send(socket, first).await?;
         let (transport, finish, public) = pair
@@ -1011,7 +1013,14 @@ pub(super) async fn pair(
                 return Err(if is_direct {
                     RouteError::transport("Local network route unavailable.")
                 } else {
-                    RouteError::protocol("The computer's identity does not match the pairing link.")
+                    RouteError::protocol(match mode {
+                        channel::PairMode::Pin => {
+                            "The computer's identity does not match the account listing."
+                        }
+                        channel::PairMode::Link => {
+                            "The computer's identity does not match the pairing link."
+                        }
+                    })
                 });
             }
         }
@@ -1024,6 +1033,8 @@ pub(super) async fn pair(
     .map_err(|_| {
         RouteError::transport(if is_direct {
             "Local network pairing timed out."
+        } else if mode == channel::PairMode::Pin {
+            "Pairing timed out; enter the PIN again to retry."
         } else {
             "Pairing timed out. Try again."
         })
