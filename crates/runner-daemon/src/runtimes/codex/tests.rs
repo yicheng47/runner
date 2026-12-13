@@ -2,6 +2,13 @@ use super::*;
 use crate::runtimes::test_support::*;
 
 #[test]
+fn codex_launch_env_advertises_ghostty_only_on_unix() {
+    assert_eq!(codex_launch_env(true), &[("TERM_PROGRAM", "ghostty")]);
+    assert!(codex_launch_env(false).is_empty());
+    assert_eq!(Codex.launch_env(), codex_launch_env(cfg!(unix)));
+}
+
+#[test]
 fn rollout_capture_resolves_spawn_home_then_runner_home_then_default() {
     let root = tempfile::tempdir().unwrap();
     let cwd = root.path().join("project");

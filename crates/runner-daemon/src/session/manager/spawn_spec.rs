@@ -486,7 +486,7 @@ impl SessionManager {
                     .into_owned(),
             );
         }
-        SpawnSpec {
+        let mut spec = SpawnSpec {
             agent_runtime: Runtime::parse(&role.runtime),
             pending_turn: None,
             session_id,
@@ -501,7 +501,13 @@ impl SessionManager {
             shell_path: shell_env.path,
             initial_size,
             initial_cell_size: self.last_desktop_cell_size(),
+        };
+        for &name in crate::runtimes::for_key(&role.runtime).launch_env_remove() {
+            if !role.env.contains_key(name) {
+                spec.remove_env(name, cfg!(windows));
+            }
         }
+        spec
     }
 
     /// The PTY for a CLI's own update command (#533): the agent

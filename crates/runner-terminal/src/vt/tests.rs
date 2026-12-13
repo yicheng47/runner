@@ -274,8 +274,7 @@ fn sys_png_callback_decodes_pixels_and_enforces_limits_before_allocating() {
     );
 }
 
-#[test]
-fn sys_log_callback_routes_libghostty_warnings_to_tracing() {
+fn capture_vt_logs(run: impl FnOnce()) -> Vec<(tracing::Level, String)> {
     struct CaptureSubscriber {
         events: Arc<Mutex<Vec<(tracing::Level, String)>>>,
     }
@@ -327,23 +326,47 @@ fn sys_log_callback_routes_libghostty_warnings_to_tracing() {
     let subscriber = CaptureSubscriber {
         events: Arc::clone(&events),
     };
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::callsite::rebuild_interest_cache();
+        run();
+    });
+    let captured = events.lock().unwrap();
+    captured.clone()
+}
+
+#[test]
+fn sys_log_callback_routes_libghostty_warnings_to_tracing() {
     let mut term = Terminal::new(&TerminalConfig::default()).unwrap();
     // Register the `tracing::warn!` callsite inside `sys_log` before
     // `rebuild_interest_cache()` so a concurrent test thread cannot register
     // it with `NoSubscriber` (`Interest::never`) in between.
     term.vt_write(b"\x1b]7501;state=nonsense\x1b\\");
-    tracing::subscriber::with_default(subscriber, || {
-        tracing::callsite::rebuild_interest_cache();
+    let captured = capture_vt_logs(|| {
         // Malformed OSC 7501 triggers `log.warn("invalid OSC 7501 report ...")` inside Ghostty.
         term.vt_write(b"\x1b]7501;state=nonsense\x1b\\");
     });
-    let captured = events.lock().unwrap();
     assert!(
         captured
             .iter()
             .any(|(level, msg)| *level == tracing::Level::WARN && msg.contains("7501")),
         "expected tracing WARN from libghostty_vt, got {captured:?}"
     );
+}
+
+#[test]
+fn codex_osc9_notification_and_osc22_pointer_reset_leave_text_and_logs_clean() {
+    let mut term = crate::replay::Terminal::new(40, 2);
+    let notification = format!("\x1b]9;{}\x07", "x".repeat(255));
+    let logs = capture_vt_logs(|| {
+        term.feed(b"Codex \x1b]22;pointer\x1b\\");
+        term.feed(notification.as_bytes());
+        term.feed("\x1b]22;text\x1b\\中文 OK".as_bytes());
+    });
+    assert_eq!(term.visible_lines(), ["Codex 中文 OK", ""]);
+    assert!(term
+        .drain_replies(&crate::palette::base_palette(), crate::palette::RUNNER)
+        .is_empty());
+    assert!(logs.is_empty(), "{logs:?}");
 }
 
 #[test]
