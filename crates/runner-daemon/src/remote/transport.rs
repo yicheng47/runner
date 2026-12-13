@@ -639,6 +639,66 @@ impl std::fmt::Debug for Failure {
     }
 }
 
+pub async fn connect_direct(
+    address: &str,
+    port: u16,
+    timeout: std::time::Duration,
+) -> Result<Socket, Failure> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let tcp =
+        match tokio::time::timeout_at(deadline, tokio::net::TcpStream::connect((address, port)))
+            .await
+        {
+            Ok(Ok(tcp)) => tcp,
+            Ok(Err(err)) => {
+                log::debug!("remote direct connect to {address}:{port} failed: {err}");
+                return Err(Failure::network());
+            }
+            Err(_) => {
+                log::debug!("remote direct connect to {address}:{port} timed out");
+                return Err(Failure::network());
+            }
+        };
+    let _ = tcp.set_nodelay(true);
+    let host_header = if address.contains(':') && !address.starts_with('[') {
+        format!("[{address}]:{port}")
+    } else {
+        format!("{address}:{port}")
+    };
+    let request = tungstenite::http::Request::builder()
+        .uri(format!("ws://{host_header}/runner/v1/channel"))
+        .header("Host", &host_header)
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header(
+            "Sec-WebSocket-Key",
+            tungstenite::handshake::client::generate_key(),
+        )
+        .body(())
+        .map_err(|_| Failure::protocol())?;
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(runner_core::companion::channel::MAX_FRAME))
+        .max_frame_size(Some(runner_core::companion::channel::MAX_FRAME));
+    let conn: Box<dyn Connection> = Box::new(tcp);
+    match tokio::time::timeout_at(
+        deadline,
+        tokio_tungstenite::client_async_with_config(request, conn, Some(config)),
+    )
+    .await
+    {
+        Ok(Ok((ws, _))) => Ok(ws),
+        Ok(Err(err)) => {
+            log::debug!("remote direct upgrade to {address}:{port} failed: {err}");
+            Err(Failure::network())
+        }
+        Err(_) => {
+            log::debug!("remote direct upgrade to {address}:{port} timed out");
+            Err(Failure::network())
+        }
+    }
+}
+
 pub async fn connect_client(
     http: &HttpClient,
     origin: &str,

@@ -395,6 +395,48 @@ mod tests {
             OsStore::new(Path::new("unused"), false).namespace
         );
     }
+
+    #[test]
+    fn load_or_create_creates_once_and_never_replaces_failed_loads() {
+        let store = MemoryStore::default();
+        let created = Identity::load_or_create(&store).unwrap();
+        let again = Identity::load_or_create(&store).unwrap();
+        assert_eq!(
+            created.host_key().unwrap().public,
+            again.host_key().unwrap().public
+        );
+
+        for corrupt in [
+            b"not-json".as_slice(),
+            br#"{"v":2,"key":"AAAA","pin":null}"#.as_slice(),
+            br#"{"v":1,"key":"bad-key","pin":null}"#.as_slice(),
+        ] {
+            let store = MemoryStore::default();
+            store.put(IDENTITY_NAME, corrupt).unwrap();
+            assert!(Identity::load_or_create(&store).is_err());
+            assert_eq!(store.get(IDENTITY_NAME).unwrap().as_deref(), Some(corrupt));
+        }
+
+        struct FailingGetStore(std::sync::atomic::AtomicBool);
+        impl SecretStore for FailingGetStore {
+            fn get(&self, _origin: &str) -> StoreResult<Option<Vec<u8>>> {
+                Err("Keychain read failed")
+            }
+            fn put(&self, _origin: &str, _value: &[u8]) -> StoreResult<()> {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+            fn delete(&self, _origin: &str) -> StoreResult<()> {
+                Ok(())
+            }
+        }
+        let failing = FailingGetStore(std::sync::atomic::AtomicBool::new(false));
+        assert_eq!(
+            Identity::load_or_create(&failing).unwrap_err(),
+            "Keychain read failed"
+        );
+        assert!(!failing.0.load(std::sync::atomic::Ordering::SeqCst));
+    }
 }
 
 #[derive(Default)]
@@ -470,6 +512,16 @@ impl Identity {
                 Ok(identity)
             })
             .transpose()
+    }
+    /// Returns the existing host identity, or creates and saves one only when no
+    /// identity is stored (`Ok(None)`). Any load error is surfaced and never replaced.
+    pub fn load_or_create(store: &dyn SecretStore) -> StoreResult<Self> {
+        if let Some(existing) = Self::load(store)? {
+            return Ok(existing);
+        }
+        let identity = Self::generate()?;
+        identity.save(store)?;
+        Ok(identity)
     }
     pub fn save(&self, store: &dyn SecretStore) -> StoreResult<()> {
         let bytes = serde_json::to_vec(self).map_err(|_| "Could not encode host identity")?;

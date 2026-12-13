@@ -35,6 +35,7 @@ impl Trust {
             Some(mut value) => {
                 for device in &mut value.devices {
                     device.connected = false;
+                    device.connected_route = None;
                 }
                 Ok(value)
             }
@@ -64,6 +65,7 @@ impl Trust {
         let mut saved = self.clone();
         for device in &mut saved.devices {
             device.connected = false;
+            device.connected_route = None;
         }
         serde_json::to_writer(&mut file, &saved).map_err(|_| "Could not serialize remote trust")?;
         file.flush().map_err(|_| "Could not write remote trust")?;
@@ -110,6 +112,7 @@ impl Trust {
                 paired_at: now,
                 last_seen_at: now,
                 connected: false,
+                connected_route: None,
                 kind: DeviceKind::Unknown,
             });
         }

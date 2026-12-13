@@ -6,7 +6,7 @@ use gpui::{AppContext, Context, Entity};
 use runner_core::{
     companion::{NeedsYouReason, Overview, SessionStatus, Status, StatusPush},
     protocol::{ClientEvent, DaemonClient, EventError},
-    remote::{Computer, DeviceKind, PairedDevice, RemoteStatus, RemoteTrust},
+    remote::{Computer, DeviceKind, PairedDevice, RemoteStatus, RemoteTrust, RouteKind},
 };
 use std::sync::Arc;
 
@@ -288,6 +288,7 @@ pub(crate) struct ClientState {
     loads: HashMap<String, LoadRevision>,
     reconcile_generation: u64,
     pub(crate) connections: HashMap<String, Connection>,
+    active_routes: HashMap<String, RouteKind>,
     latencies: HashMap<String, u64>,
     link_qualities: HashMap<String, LinkQuality>,
     pub(super) usage: HashMap<String, runner_core::companion::Usage>,
@@ -365,7 +366,11 @@ impl ClientState {
                 if weak
                     .update(cx, |state, cx| {
                         if let Update::Computers(Ok(computers)) = &update {
-                            if state.signed_in == Some(true) {
+                            if state.signed_in == Some(true)
+                                && computers
+                                    .iter()
+                                    .any(|c| c.is_self || c.relay_host_id.is_some())
+                            {
                                 let _ = store.update(cx, |store, cx| {
                                     store.update_settings(
                                         |settings| settings.migrate_remote_computers(computers),
@@ -411,6 +416,7 @@ impl ClientState {
             loads: HashMap::new(),
             reconcile_generation: 0,
             connections: HashMap::new(),
+            active_routes: HashMap::new(),
             latencies: HashMap::new(),
             link_qualities: HashMap::new(),
             usage: HashMap::new(),
@@ -510,6 +516,12 @@ impl ClientState {
     pub(crate) fn connection(&self, computer: &str) -> Connection {
         self.connections.get(computer).copied().unwrap_or_default()
     }
+    pub(crate) fn tracked_connection(&self, computer: &str) -> Option<Connection> {
+        self.connections.get(computer).copied()
+    }
+    pub(crate) fn active_route(&self, computer: &str) -> Option<RouteKind> {
+        self.active_routes.get(computer).copied()
+    }
     pub(crate) fn latency(&self, computer: &str) -> Option<u64> {
         self.latencies.get(computer).copied()
     }
@@ -536,18 +548,26 @@ impl ClientState {
             }
             Update::Access(enabled) => {
                 self.signed_in = Some(enabled);
-                if !enabled {
-                    self.loading = false;
-                }
             }
             Update::Computers(result) => {
                 self.loading = false;
-                if self.signed_in == Some(false) {
-                    return ApplyOutcome::StateChanged;
-                }
                 self.directory_error = result.is_err();
                 if let Ok(mut computers) = result {
+                    if self.signed_in == Some(false) {
+                        computers.retain(|computer| {
+                            !computer.is_self
+                                && computer.paired
+                                && (computer.lan_endpoint.is_some()
+                                    || computer.tailscale_endpoint.is_some()
+                                    || computer.relay_host_id.is_none())
+                        });
+                    }
                     for computer in &mut computers {
+                        if let Some(route) = computer.active_route {
+                            self.active_routes.insert(computer.id.clone(), route);
+                        } else if self.connection(&computer.id) != Connection::Connected {
+                            self.active_routes.remove(&computer.id);
+                        }
                         if self.connection(&computer.id) == Connection::Forgotten {
                             computer.paired = false;
                         }
@@ -618,6 +638,11 @@ impl ClientState {
                 }
                 if connection != Connection::Connected {
                     self.invalidate_capabilities(&computer);
+                    self.active_routes.remove(&computer);
+                    if let Some(row) = self.computers.iter_mut().find(|row| row.id == computer) {
+                        row.active_route = None;
+                        row.active_rtt_ms = None;
+                    }
                 }
                 let current = self.connection(&computer);
                 if current != Connection::Forgotten
@@ -642,6 +667,7 @@ impl ClientState {
                 if success {
                     self.usage.remove(&computer);
                     self.loads.remove(&computer);
+                    self.active_routes.remove(&computer);
                     self.invalidate_capabilities(&computer);
                     self.connections
                         .insert(computer.clone(), Connection::Forgotten);
@@ -649,6 +675,8 @@ impl ClientState {
                     self.changed_identities.remove(&computer);
                     if let Some(row) = self.computers.iter_mut().find(|row| row.id == computer) {
                         row.paired = false;
+                        row.active_route = None;
+                        row.active_rtt_ms = None;
                     }
                 }
             }
@@ -678,12 +706,27 @@ impl ClientState {
         let Some(ms) = event.payload["ms"].as_u64() else {
             return ApplyOutcome::Unchanged;
         };
-        let was = self.link_quality(&computer);
+        let parsed_route = parse_route(event.payload.get("route").and_then(|v| v.as_str()));
+        let route_changed = parsed_route
+            .is_some_and(|route| self.active_routes.insert(computer.clone(), route) != Some(route));
+        let was = if route_changed {
+            LinkQuality::Good
+        } else {
+            self.link_quality(&computer)
+        };
         let quality = was.after(ms);
         self.link_qualities.insert(computer.clone(), quality);
         let quality_changed = quality != was;
         let latency_changed = self.latencies.insert(computer.clone(), ms) != Some(ms);
-        if quality_changed || latency_changed {
+        if let Some(row) = self.computers.iter_mut().find(|row| row.id == computer) {
+            if let Some(route) = parsed_route {
+                row.active_route = Some(route);
+            }
+            row.active_rtt_ms = Some(ms.min(u32::MAX as u64) as u32);
+        }
+        if route_changed {
+            ApplyOutcome::StateChanged
+        } else if quality_changed || latency_changed {
             ApplyOutcome::LatencyChanged(LatencyUpdate {
                 computer,
                 quality_changed,
@@ -821,7 +864,10 @@ impl ClientState {
             .computers
             .iter()
             .filter(|computer| {
-                self.signed_in == Some(true)
+                let reachable = self.signed_in == Some(true)
+                    || computer.lan_endpoint.is_some()
+                    || computer.tailscale_endpoint.is_some();
+                reachable
                     && !computer.is_self
                     && computer.online
                     && computer.paired
@@ -861,6 +907,7 @@ impl ClientState {
             event.name.as_str(),
             "daemon/disconnected" | "daemon/reconnected"
         ) {
+            self.active_routes.clear();
             self.latencies.clear();
             self.link_qualities.clear();
             self.loads.clear();
@@ -884,19 +931,38 @@ impl ClientState {
                 serde_json::from_value::<runner_core::remote::RemoteStatus>(event.payload.clone())
             {
                 let signed_in = crate::surfaces::settings::remote::account::signed_in(&status);
-                if signed_in && self.signed_in != Some(true) {
+                let was_signed_in = self.signed_in;
+                self.signed_in = Some(signed_in);
+                if signed_in && was_signed_in != Some(true) {
                     self.send(Command::Refresh);
                 }
-                self.signed_in = Some(signed_in);
                 if !signed_in {
-                    self.loads.clear();
-                    for (_, access) in self.capabilities.drain() {
-                        access.invalidate();
+                    let keep_ids: HashSet<String> = self
+                        .computers
+                        .iter()
+                        .filter(|c| {
+                            c.paired && (c.lan_endpoint.is_some() || c.tailscale_endpoint.is_some())
+                        })
+                        .map(|c| c.id.clone())
+                        .collect();
+                    self.loads.retain(|id, _| keep_ids.contains(id));
+                    for (id, access) in &self.capabilities {
+                        if !keep_ids.contains(id) {
+                            access.invalidate();
+                        }
                     }
-                    self.computers.clear();
-                    self.overviews.clear();
-                    for connection in self.connections.values_mut() {
-                        if *connection != Connection::Forgotten {
+                    self.capabilities.retain(|id, _| keep_ids.contains(id));
+                    self.computers.retain(|c| keep_ids.contains(&c.id));
+                    for computer in &mut self.computers {
+                        computer.relay_host_id = None;
+                        computer
+                            .available_routes
+                            .retain(|route| *route != RouteKind::Relay);
+                    }
+                    self.overviews.retain(|id, _| keep_ids.contains(id));
+                    self.active_routes.retain(|id, _| keep_ids.contains(id));
+                    for (id, connection) in &mut self.connections {
+                        if *connection != Connection::Forgotten && !keep_ids.contains(id) {
                             *connection = Connection::Unreachable;
                         }
                     }
@@ -985,17 +1051,49 @@ impl ClientState {
                 };
                 if state != Connection::Connected {
                     self.invalidate_capabilities(&computer);
+                    self.active_routes.remove(&computer);
                     self.latencies.remove(&computer);
                     self.link_qualities.remove(&computer);
-                } else if self.connection(&computer) != Connection::Connected {
-                    if let Some(polling) = self.usage_polling.get_mut(&computer) {
-                        polling.reconnected();
+                    if let Some(row) = self.computers.iter_mut().find(|row| row.id == computer) {
+                        row.active_route = None;
+                        row.active_rtt_ms = None;
+                    }
+                } else {
+                    let next_route =
+                        parse_route(event.payload.get("route").and_then(|v| v.as_str()));
+                    let previous_route = self.active_routes.get(&computer).copied();
+                    let switched = previous_route != next_route || current != Connection::Connected;
+                    if switched {
+                        self.latencies.remove(&computer);
+                        self.link_qualities.remove(&computer);
+                    }
+                    if let Some(route) = next_route {
+                        self.active_routes.insert(computer.clone(), route);
+                    } else if current != Connection::Connected {
+                        self.active_routes.remove(&computer);
+                    }
+                    if let Some(row) = self.computers.iter_mut().find(|row| row.id == computer) {
+                        if let Some(route) = next_route {
+                            row.active_route = Some(route);
+                        } else if current != Connection::Connected {
+                            row.active_route = None;
+                        }
+                        if switched {
+                            row.active_rtt_ms = None;
+                        }
+                    }
+                    if current != Connection::Connected {
+                        if let Some(polling) = self.usage_polling.get_mut(&computer) {
+                            polling.reconnected();
+                        }
                     }
                 }
                 self.connections.insert(computer.clone(), state);
                 if state == Connection::Revoked {
                     if let Some(row) = self.computers.iter_mut().find(|row| row.id == computer) {
                         row.paired = false;
+                        row.active_route = None;
+                        row.active_rtt_ms = None;
                     }
                 }
             }
@@ -1129,9 +1227,6 @@ pub(super) async fn run_commands(
                         let enabled =
                             crate::surfaces::settings::remote::account::signed_in(&status);
                         let _ = directory_updates.unbounded_send(Update::Access(enabled));
-                        if !enabled {
-                            continue;
-                        }
                         directory_client.remote_computers().map_err(|_| ())
                     }
                     Err(_) => Err(()),
@@ -1301,9 +1396,9 @@ impl Access {
     pub(crate) fn key(self) -> &'static str {
         match self {
             Self::This => "client.access_self",
-            Self::Incoming => "client.access_incoming",
-            Self::Outgoing => "client.access_outgoing",
-            Self::Both => "client.access_both",
+            Self::Incoming => "remote.access_incoming_short",
+            Self::Outgoing => "remote.access_outgoing_short",
+            Self::Both => "remote.access_both_short",
             Self::Unpaired => "client.access_none",
         }
     }
@@ -1384,6 +1479,15 @@ pub(crate) fn computer_rows<'a>(
             }),
     );
     rows
+}
+
+fn parse_route(value: Option<&str>) -> Option<RouteKind> {
+    match value {
+        Some("lan") => Some(RouteKind::Lan),
+        Some("tailscale") => Some(RouteKind::Tailscale),
+        Some("relay") => Some(RouteKind::Relay),
+        _ => None,
+    }
 }
 
 pub(crate) fn state(store: &Entity<crate::AppStore>, cx: &gpui::App) -> Entity<ClientState> {

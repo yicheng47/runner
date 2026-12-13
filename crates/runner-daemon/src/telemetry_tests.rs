@@ -1537,3 +1537,120 @@ fn stored_opt_out_takes_precedence_over_throttle_and_failure_cooldown() {
         SendOutcome::SkippedDisabled
     );
 }
+
+#[test]
+fn remote_route_telemetry_emits_only_allowlisted_sorted_values_and_matches_preview() {
+    let t0: DateTime<Utc> = "2026-12-13T12:00:00Z".parse().unwrap();
+    let server = MockServer::start("204 No Content", Duration::ZERO);
+    let mut core = test_core();
+    crate::db::mark_onboarding_completed(&core.db).unwrap();
+    core.telemetry = Arc::new(TelemetryService::with_config(stamped_config(
+        server.endpoint.clone(),
+    )));
+
+    // 1. Default isolated state: remote off, no paired computers, no route usage.
+    let initial = core.telemetry.status_at(&core, t0).unwrap();
+    let initial_json: serde_json::Value = serde_json::from_str(&initial.payload_preview).unwrap();
+    assert_eq!(initial_json["remote_enabled"], false);
+    assert_eq!(
+        initial_json["meta"]["remote_routes_enabled"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        initial_json["meta"]["remote_routes_used_7d"],
+        serde_json::json!([])
+    );
+
+    // 2. Record LAN (2 days ago), Relay (today), Tailscale (8 days ago -> expired), and an unallowlisted key.
+    {
+        let conn = core.db.get().unwrap();
+        record_remote_route_used_at(&conn, RouteKind::Relay, t0 - TimeDelta::hours(1)).unwrap();
+        record_remote_route_used_at(&conn, RouteKind::Lan, t0 - TimeDelta::days(2)).unwrap();
+        record_remote_route_used_at(&conn, RouteKind::Tailscale, t0 - TimeDelta::days(8)).unwrap();
+        app_state_set(
+            &conn,
+            "remote_route_last_used_bogus",
+            &(t0 - TimeDelta::minutes(5)).to_rfc3339(),
+        )
+        .unwrap();
+    }
+
+    // 3. Seed a locally paired computer on disk (signed out!) and spawn remote against that dir so
+    // `is_remote_enabled` reflects locally paired computers even when signed out.
+    let paired_dir = tempfile::tempdir().unwrap();
+    let local_computers = serde_json::json!({
+        "version": 1,
+        "computers": {
+            "300c 9c96 03b9 2a4b 39ed": {
+                "name": "Mac Studio",
+                "info": {
+                    "hostname": "Mac Studio",
+                    "platform": "macos",
+                    "arch": "aarch64",
+                    "os_version": "15.0",
+                    "runner_version": "0.22.0"
+                },
+                "paired_at": "2026-12-12T12:00:00Z",
+                "last_seen_at": null,
+                "relay": null,
+                "lan": {
+                    "endpoint": { "address": "192.168.1.42", "port": 41920 },
+                    "auto_learned": true
+                },
+                "tailscale": null,
+                "route_override": null
+            }
+        }
+    });
+    std::fs::write(
+        paired_dir.path().join("remote-computers.json"),
+        serde_json::to_vec(&local_computers).unwrap(),
+    )
+    .unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _rt_guard = rt.enter();
+    core.remote = crate::remote::spawn(paired_dir.path().to_path_buf(), core.events.clone(), true);
+    let _ = rt.block_on(core.remote.set_lan(true, Some(41929)));
+
+    let preview_status = core.telemetry.status_at(&core, t0).unwrap();
+    let preview: serde_json::Value = serde_json::from_str(&preview_status.payload_preview).unwrap();
+    assert_eq!(preview["remote_enabled"], true);
+    assert_eq!(
+        preview["meta"]["remote_routes_enabled"],
+        serde_json::json!(["lan"])
+    );
+    assert_eq!(
+        preview["meta"]["remote_routes_used_7d"],
+        serde_json::json!(["lan", "relay"])
+    );
+
+    // 4. Send actual heartbeat and confirm the wire JSON matches the Privacy preview byte-for-byte.
+    assert_eq!(core.telemetry.try_send_once(&core, t0), SendOutcome::Sent);
+    let sent_body = server.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let sent: serde_json::Value = serde_json::from_str(&sent_body).unwrap();
+    assert_eq!(sent["remote_enabled"], preview["remote_enabled"]);
+    assert_eq!(
+        sent["meta"]["remote_routes_enabled"],
+        preview["meta"]["remote_routes_enabled"]
+    );
+    assert_eq!(
+        sent["meta"]["remote_routes_used_7d"],
+        preview["meta"]["remote_routes_used_7d"]
+    );
+
+    // 5. Turning LAN off still keeps `remote_enabled == true` because a locally paired computer exists.
+    let _ = rt.block_on(core.remote.set_lan(false, None));
+    let lan_off = core.telemetry.status_at(&core, t0).unwrap();
+    let lan_off_json: serde_json::Value = serde_json::from_str(&lan_off.payload_preview).unwrap();
+    assert_eq!(lan_off_json["remote_enabled"], true);
+    assert_eq!(
+        lan_off_json["meta"]["remote_routes_enabled"],
+        serde_json::json!([])
+    );
+    rt.block_on(core.remote.shutdown());
+    drop(_rt_guard);
+    rt.shutdown_background();
+}

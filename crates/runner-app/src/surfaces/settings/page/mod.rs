@@ -282,9 +282,10 @@ const SIDE_PANEL_PANES: &[SettingsPane] = &[SettingsPane::SidePanel, SettingsPan
 
 const INTEGRATION_PANES: &[SettingsPane] = &[SettingsPane::Agents, SettingsPane::Usage];
 
-const CLOUD_PANES: &[SettingsPane] = &[SettingsPane::Account, SettingsPane::Remote];
+const REMOTE_PANES: &[SettingsPane] = &[SettingsPane::Remote];
 
 const SYSTEM_PANES: &[SettingsPane] = &[
+    SettingsPane::Account,
     SettingsPane::Privacy,
     SettingsPane::Updates,
     SettingsPane::About,
@@ -294,7 +295,7 @@ pub(crate) const NAV_GROUPS: &[(&str, &[SettingsPane])] = &[
     ("ui.app", APP_PANES),
     ("side_panel.group", SIDE_PANEL_PANES),
     ("ui.integrations", INTEGRATION_PANES),
-    ("ui.cloud", CLOUD_PANES),
+    ("ui.remote", REMOTE_PANES),
     ("ui.system", SYSTEM_PANES),
 ];
 
@@ -385,7 +386,7 @@ pub(crate) struct SettingsState {
     pub(crate) archived: Option<Entity<settings::archived::ArchivedPane>>,
     nav_scroll: ScrollHandle,
     nav_scrollbar: Entity<Scrollbar>,
-    content_scroll: ScrollHandle,
+    pub(crate) content_scroll: ScrollHandle,
     content_scrollbar: Entity<Scrollbar>,
     light_theme_scroll: ScrollHandle,
     dark_theme_scroll: ScrollHandle,
@@ -1633,12 +1634,16 @@ impl NativeRoot {
         }
     }
 
-    pub(crate) fn settings_confirm_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(crate) fn settings_confirm_overlay(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         if self.route != AppRoute::Settings {
             return None;
         }
         if self.remote_overlay_open() {
-            return Some(self.remote_confirm_overlay(cx));
+            return Some(self.remote_confirm_overlay(window, cx));
         }
         if self.settings_page.pane == SettingsPane::Agents {
             return self

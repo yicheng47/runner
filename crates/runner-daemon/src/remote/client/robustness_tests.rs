@@ -722,7 +722,7 @@ async fn unknown_closing_reason_does_not_claim_paused() {
     let mut events = fixture.client.0.events.subscribe();
 
     fixture
-        .push_closing(c::ClosingReason::Unrecognized("routeDisabled".into()))
+        .push_closing(c::ClosingReason::Unrecognized("hostRestarting".into()))
         .await;
     assert_eq!(next_connection_state(&mut events).await, "reconnecting");
 

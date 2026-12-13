@@ -3,15 +3,15 @@ use runner_cli::client::{ClientError, SocketClient};
 use runner_core::{
     protocol::DaemonClient,
     remote::{
-        Computer, PairingLink, PairingWindowOpen, PairingWindowStatus, QrMatrix, RemoteLogout,
-        RemoteState, RemoteStatus, RemoteTrust, RouteKind, Secret,
+        Computer, LanListenerStatus, PairingLink, PairingWindowOpen, PairingWindowStatus, QrMatrix,
+        RemoteLogout, RemoteState, RemoteStatus, RemoteTrust, RouteKind, Secret,
     },
 };
 use std::io::{IsTerminal, Write};
 
 #[derive(Subcommand)]
 pub enum RemoteCommand {
-    /// List this account's computers and their pairing status.
+    /// List paired and account computers, their pairing status, and routes.
     Computers,
     /// Open a 5-minute pairing window on this computer, or pair with a `runner://pair` link (interactive terminal required).
     Pair {
@@ -29,9 +29,9 @@ pub enum RemoteCommand {
     },
     /// Disconnect this computer and delete its enrollment credential.
     Logout,
-    /// Show remote access status.
+    /// Show remote access status, local network listener, and route priority.
     Status,
-    /// List devices paired with this computer.
+    /// List devices paired with this computer and their active route.
     Devices,
     /// Revoke a paired device by its fingerprint.
     Revoke { fingerprint: String },
@@ -172,6 +172,9 @@ async fn execute_connected(
                             "not paired"
                         }
                     );
+                    if let Some(route) = format_computer_route(&computer) {
+                        println!("  Route      {route}");
+                    }
                     if !computer.online {
                         if let Some(at) = computer.last_seen_at {
                             println!("  Last seen  {at}");
@@ -264,6 +267,9 @@ async fn execute_connected(
                         "{}\n  Fingerprint  {}\n  Paired       {}\n  Last seen    {}\n  Connected    {}",
                         device.name, device.fingerprint, device.paired_at, device.last_seen_at, device.connected
                     );
+                    if let Some(route) = device.connected_route {
+                        println!("  Route        {}", short_route_label(route));
+                    }
                 }
             }
             Ok(0)
@@ -538,7 +544,40 @@ fn status_with_trust(status: &RemoteStatus, trust: &RemoteTrust) -> serde_json::
     value["trust"] = serde_json::to_value(trust).expect("RemoteTrust serializes to JSON");
     value
 }
-fn print_status(s: &RemoteStatus, trust: &RemoteTrust) {
+fn short_route_label(route: RouteKind) -> &'static str {
+    match route {
+        RouteKind::Lan => "LAN",
+        RouteKind::Tailscale => "Tailscale",
+        RouteKind::Relay => "Relay",
+    }
+}
+
+fn format_computer_route(computer: &Computer) -> Option<String> {
+    if computer.is_self {
+        return None;
+    }
+    if let Some(route) = computer.active_route {
+        let mut parts = vec![short_route_label(route).to_owned()];
+        if let Some(ms) = computer.active_rtt_ms {
+            parts.push(format!("{ms} ms"));
+        }
+        if computer.route_pinned {
+            parts.push("pinned".to_owned());
+        }
+        return Some(parts.join(" · "));
+    }
+    let labels: Vec<&str> = computer
+        .available_routes
+        .iter()
+        .filter(|route| !matches!(route, RouteKind::Tailscale))
+        .map(|route| short_route_label(*route))
+        .collect();
+    (!labels.is_empty()).then(|| labels.join(" / "))
+}
+
+fn format_status(s: &RemoteStatus, trust: &RemoteTrust) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
     let state = match &s.state {
         RemoteState::Off => "not connected".into(),
         RemoteState::Enrolling { expires_at, .. } => {
@@ -562,20 +601,49 @@ fn print_status(s: &RemoteStatus, trust: &RemoteTrust) {
         RemoteState::Paused => "paused".into(),
         RemoteState::Stopped { reason } => format!("stopped: {reason:?}"),
     };
-    println!("State        {state}");
+    let _ = writeln!(out, "State        {state}");
+    let lan = match &s.lan {
+        LanListenerStatus::Off => "off".into(),
+        LanListenerStatus::Listening {
+            interface,
+            ipv4,
+            port,
+        } => format!("listening on {ipv4}:{port} ({interface})"),
+        LanListenerStatus::NoNetwork => "no network".into(),
+        LanListenerStatus::PortConflict { port, error } => {
+            format!("port {port} in use ({error})")
+        }
+        LanListenerStatus::Error { message } => format!("error: {message}"),
+    };
+    let _ = writeln!(out, "Local net    {lan}");
+    let _ = writeln!(out, "Direct port  {}", s.direct_port);
+    let priority: Vec<&str> = s
+        .route_priority
+        .iter()
+        .filter(|route| !matches!(route, RouteKind::Tailscale))
+        .map(|route| match route {
+            RouteKind::Lan => "Local network",
+            RouteKind::Tailscale => "Tailscale",
+            RouteKind::Relay => "Runner relay",
+        })
+        .collect();
+    if !priority.is_empty() {
+        let _ = writeln!(out, "Routes       {}", priority.join(" -> "));
+    }
     if let Some(a) = &s.account {
-        println!("Account      @{} ({})", a.username, a.display_name);
+        let _ = writeln!(out, "Account      @{} ({})", a.username, a.display_name);
     }
     if let Some(name) = &s.host_name {
-        println!(
+        let _ = writeln!(
+            out,
             "Computer     {name} (host {})",
             s.host_id.as_deref().unwrap_or("unknown")
         );
     }
     if let Some(fp) = trust.fingerprint.as_ref().or(s.fingerprint.as_ref()) {
-        println!("Fingerprint  {fp}");
+        let _ = writeln!(out, "Fingerprint  {fp}");
     }
-    println!("Service      {}", s.origin);
+    let _ = writeln!(out, "Service      {}", s.origin);
     let pairing = match &s.pairing_window {
         PairingWindowStatus::Closed => "closed".into(),
         PairingWindowStatus::Open { expires_at, routes } => {
@@ -586,11 +654,16 @@ fn print_status(s: &RemoteStatus, trust: &RemoteTrust) {
             )
         }
     };
-    println!("Pairing      {pairing}");
-    println!("Devices      {}", trust.devices.len());
+    let _ = writeln!(out, "Pairing      {pairing}");
+    let _ = writeln!(out, "Devices      {}", trust.devices.len());
     if let Some(e) = &s.last_error {
-        println!("Last error   {e}");
+        let _ = writeln!(out, "Last error   {e}");
     }
+    out
+}
+
+fn print_status(s: &RemoteStatus, trust: &RemoteTrust) {
+    print!("{}", format_status(s, trust));
 }
 #[cfg(test)]
 mod tests {
@@ -951,5 +1024,40 @@ mod computer_tests {
         let debug = format!("{parsed:?}");
         assert!(!debug.contains(canary), "{debug}");
         assert!(debug.contains("[redacted]"), "{debug}");
+    }
+
+    #[test]
+    fn status_and_computer_formatting_show_lan_listener_and_routes() {
+        let status = RemoteStatus {
+            lan: LanListenerStatus::Listening {
+                interface: "en0".into(),
+                ipv4: "192.168.1.42".into(),
+                port: 41921,
+            },
+            direct_port: 41921,
+            route_priority: vec![RouteKind::Relay, RouteKind::Lan],
+            ..Default::default()
+        };
+        let rendered = format_status(&status, &RemoteTrust::default());
+        assert!(rendered.contains("Local net    listening on 192.168.1.42:41921 (en0)"));
+        assert!(rendered.contains("Direct port  41921"));
+        assert!(rendered.contains("Routes       Runner relay -> Local network"));
+
+        let active = Computer {
+            active_route: Some(RouteKind::Lan),
+            active_rtt_ms: Some(2),
+            route_pinned: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_computer_route(&active).as_deref(),
+            Some("LAN · 2 ms · pinned")
+        );
+
+        let idle = Computer {
+            available_routes: vec![RouteKind::Lan, RouteKind::Relay],
+            ..Default::default()
+        };
+        assert_eq!(format_computer_route(&idle).as_deref(), Some("LAN / Relay"));
     }
 }

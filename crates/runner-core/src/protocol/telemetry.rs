@@ -8,6 +8,10 @@ pub const PRIVACY_GUIDE_URL_ZH: &str = "https://runnersh.dev/zh-CN/docs/guides/p
 pub struct HeartbeatMeta {
     pub active_runtimes: Vec<String>,
     pub used_mission_7d: bool,
+    #[serde(default)]
+    pub remote_routes_enabled: Vec<String>,
+    #[serde(default)]
+    pub remote_routes_used_7d: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
