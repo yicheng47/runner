@@ -719,18 +719,18 @@ fn switch_computer_catalog_orders_computers_marks_status_and_handles_signed_out(
         );
         assert_eq!(items[4].extras.active_hint, None);
 
-        // Signed out: only this computer + Sign in to use other computers.
+        // Signed out: this computer + Remote access settings (LAN needs no account).
         let mut local_only = self_entry;
         local_only.current = true;
         let signed_out = switch_computer_items(false, &[local_only]);
         assert_eq!(signed_out.len(), 2);
         assert_eq!(signed_out[0].group, PaletteGroup::Computers);
         assert!(signed_out[0].is_checked);
-        assert_eq!(signed_out[1].group, PaletteGroup::Computers);
-        assert_eq!(signed_out[1].label, "Sign in to use other computers");
+        assert_eq!(signed_out[1].group, PaletteGroup::SwitchComputerSettings);
+        assert_eq!(signed_out[1].label, "Remote access settings");
         assert_eq!(
             signed_out[1].destination,
-            PaletteDestination::OpenThisComputerSettings(SettingsPane::Account)
+            PaletteDestination::OpenThisComputerSettings(SettingsPane::Remote)
         );
     });
 }

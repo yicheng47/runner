@@ -97,9 +97,7 @@ impl LinkProblem {
 
     fn error_message(self) -> &'static str {
         match self {
-            Self::NoRelayRoute => {
-                "This pairing link has no Runner relay route. Direct local-network pairing isn't supported yet."
-            }
+            Self::NoRelayRoute => "This pairing link has no reachable route.",
             Self::TargetMismatch => "This pairing link belongs to a different computer.",
             Self::SelfPair => "You can't pair a computer with itself.",
             Self::WrongOrigin => "This pairing link belongs to a different remote service.",
@@ -108,11 +106,22 @@ impl LinkProblem {
 }
 
 fn target_matches_link(target: &Computer, link: &PairingLink) -> bool {
-    link.fingerprint == target.fingerprint
-        && link
-            .relay_host_id
+    if link.fingerprint != target.fingerprint {
+        return false;
+    }
+    if link.lan.is_some() {
+        match (
+            link.relay_host_id.as_deref(),
+            target.relay_host_id.as_deref(),
+        ) {
+            (Some(link_id), Some(_)) => target.matches_relay_id(link_id),
+            _ => true,
+        }
+    } else {
+        link.relay_host_id
             .as_deref()
             .is_some_and(|relay_id| target.matches_relay_id(relay_id))
+    }
 }
 
 fn validate_link(
@@ -121,7 +130,13 @@ fn validate_link(
     target_missing: bool,
     status: Option<&runner_core::remote::RemoteStatus>,
 ) -> Option<LinkProblem> {
-    if link.relay_host_id.is_none() {
+    let signed_in = status.is_some_and(crate::surfaces::settings::remote::account::signed_in);
+    let has_lan = link.lan.is_some();
+    let has_relay = link.relay_host_id.is_some();
+    if !has_lan && !has_relay {
+        return Some(LinkProblem::NoRelayRoute);
+    }
+    if !has_lan && has_relay && status.is_some() && !signed_in {
         return Some(LinkProblem::NoRelayRoute);
     }
     if let Some(target) = target {
@@ -142,10 +157,12 @@ fn validate_link(
         if same_fp || same_host {
             return Some(LinkProblem::SelfPair);
         }
-        let expected_origin = runner_core::remote::canonical_origin(&status.origin)
-            .unwrap_or_else(|_| runner_core::remote::DEFAULT_ORIGIN.to_owned());
-        if link.origin != expected_origin {
-            return Some(LinkProblem::WrongOrigin);
+        if !has_lan && has_relay {
+            let expected_origin = runner_core::remote::canonical_origin(&status.origin)
+                .unwrap_or_else(|_| runner_core::remote::DEFAULT_ORIGIN.to_owned());
+            if link.origin != expected_origin {
+                return Some(LinkProblem::WrongOrigin);
+            }
         }
     }
     None
@@ -180,7 +197,7 @@ fn format_wrong_origin(parsed: Option<&PairingLink>) -> String {
 }
 
 pub(crate) struct PairDialog {
-    pub(super) computer: Option<Computer>,
+    pub(crate) computer: Option<Computer>,
     pub(super) target_missing: bool,
     purpose: Purpose,
     pub(super) field: Entity<TextField>,
@@ -259,17 +276,15 @@ fn observe_link_field(field: &Entity<TextField>, cx: &mut Context<NativeRoot>) -
 }
 
 fn destination_display(link: &PairingLink) -> String {
-    if link.relay_host_id.is_some() {
+    if let Some(lan) = &link.lan {
+        format!("{lan}:{}", link.port)
+    } else if link.relay_host_id.is_some() {
         link.origin
             .trim()
             .trim_start_matches("https://")
             .trim_start_matches("http://")
             .trim_end_matches('/')
             .to_owned()
-    } else if let Some(lan) = &link.lan {
-        format!("{lan}:{}", link.port)
-    } else if let Some(ts) = &link.tailscale {
-        format!("{ts}:{}", link.port)
     } else {
         link.origin.clone()
     }
@@ -916,7 +931,12 @@ impl RemoteClient {
                                                 .truncate()
                                                 .child(SharedString::from(name)),
                                         )
-                                        .children(routes.into_iter().map(route_badge)),
+                                        .children(
+                                            routes
+                                                .into_iter()
+                                                .filter(|route| *route != RouteKind::Tailscale)
+                                                .map(route_badge),
+                                        ),
                                 )
                                 .child(
                                     div()

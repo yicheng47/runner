@@ -366,7 +366,7 @@ impl CommandPaletteState {
         if scope == PaletteScope::SwitchTheme {
             self.persisted_theme = self.resolved_persisted_theme(window, cx);
         }
-        if scope == PaletteScope::SwitchComputer && self.app_store.read(cx).remote_signed_in() {
+        if scope == PaletteScope::SwitchComputer {
             let shell = self.shell.clone();
             window.defer(cx, move |_, cx| {
                 let _ = shell.update(cx, |root, root_cx| {

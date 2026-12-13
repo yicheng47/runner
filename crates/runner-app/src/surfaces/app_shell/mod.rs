@@ -233,7 +233,7 @@ impl NativeRoot {
         let settings =
             (self.route == AppRoute::Settings).then(|| self.render_settings_takeover(window, cx));
         let settings_confirm = self
-            .settings_confirm_overlay(cx)
+            .settings_confirm_overlay(window, cx)
             .map(|overlay| deferred(overlay).with_priority(100));
         let computer_pair = self
             .remote_client

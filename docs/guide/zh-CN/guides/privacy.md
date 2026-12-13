@@ -17,7 +17,9 @@ Runner 绝不会在遥测中发送你的提示词、代码或会话记录，每�
   "remote_enabled": true,
   "meta": {
     "active_runtimes": ["claude-code", "codex"],
-    "used_mission_7d": true
+    "used_mission_7d": true,
+    "remote_routes_enabled": ["lan", "relay"],
+    "remote_routes_used_7d": ["lan"]
   }
 }
 ```
@@ -30,9 +32,11 @@ Runner 绝不会在遥测中发送你的提示词、代码或会话记录，每�
 | `channel` | 发布通道：`production`、`nightly` 或 `preview-nightly`。 |
 | `os` | 操作系统：`macos`、`windows` 或 `linux`。 |
 | `arch` | CPU 架构：`aarch64` 或 `x86_64`。 |
-| `remote_enabled` | 当前是否启用了远程访问（`true` 或 `false`）。 |
+| `remote_enabled` | 当前是否启用了远程访问（局域网或 Runner 中继已开启，或本机已配对其他远程电脑）。 |
 | `meta.active_runtimes` | 过去 7 天内在本机启动过的白名单编程智能体运行时键名（例如 `claude-code`、`codex`、`pi`）。 |
 | `meta.used_mission_7d` | 过去 7 天内是否至少运行过一次多智能体任务（`true` 或 `false`）。 |
+| `meta.remote_routes_enabled` | 本机当前启用的白名单远程线路类型排序列表（`lan`、`relay` 的子集）。绝不包含 IP 地址、主机名、指纹或数量。 |
+| `meta.remote_routes_used_7d` | 过去 7 天内在本机（作为主机或客户端）承载过已认证远程会话的白名单远程线路类型排序列表。 |
 | `country`（边缘推导） | Cloudflare 边缘节点仅在内存中根据请求推导的两位国家/地区代码；不会存储或记录你的 IP 地址。 |
 
 ## Runner 绝不发送的内容

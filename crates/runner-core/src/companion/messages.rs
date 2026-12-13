@@ -283,6 +283,10 @@ pub struct Welcome {
     pub platform: String,
     #[serde(default)]
     pub features: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan: Option<crate::remote::DirectEndpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale: Option<crate::remote::DirectEndpoint>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -585,7 +589,9 @@ pub struct Closed {
 }
 
 wire_enum!(ClosingReason, Unknown, {
-    Paused => "paused", Unknown => "unknown",
+    Paused => "paused",
+    RouteDisabled => "routeDisabled",
+    Unknown => "unknown",
 });
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

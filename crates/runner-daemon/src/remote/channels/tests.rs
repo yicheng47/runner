@@ -2779,3 +2779,441 @@ async fn older_client_without_resume_gets_snapshot_and_clears_lingering_stream()
     assert_eq!(relay.message(2, &mut dev2).await["type"], "resized");
     assert_eq!(relay.linger.len(), 0);
 }
+
+#[test]
+fn channel_sink_relay_framing_matches_channel_wrap_and_direct_is_raw_binary() {
+    for channel_id in [0u32, 1, 7, 42, u32::MAX] {
+        for payload in [b"".as_slice(), b"\x01", b"hello-encrypted-frame"] {
+            assert_eq!(
+                ChannelSink::encode_relay(channel_id, payload),
+                tokio_tungstenite::tungstenite::Message::Binary(
+                    channel::wrap(channel_id, payload).into()
+                ),
+                "relay framing mismatch for channel={channel_id}"
+            );
+            assert_eq!(
+                ChannelSink::encode_direct(payload.to_vec()),
+                tokio_tungstenite::tungstenite::Message::Binary(payload.to_vec().into()),
+                "direct framing must send raw binary bytes without 4-byte prefix"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn direct_channel_rejects_closed_window_before_cpace_pairs_and_sends_welcome_lan_and_route_disabled(
+) {
+    use futures_util::{SinkExt, StreamExt};
+    use runner_core::remote::{DirectEndpoint, RouteKind};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut machine = Machine::default();
+    let identity = Identity::generate().unwrap();
+    let host_key = identity.host_key().unwrap();
+    let host_public = host_key.public.clone();
+    machine.set_identity(Some(identity));
+    machine.status.state = remote::RemoteState::Off;
+    let pairing_window = PairingWindow::new();
+    let events = crate::events::EventChannel::new();
+    let writes = Arc::new(TrustWrites::default());
+    let linger = crate::companion::LingerStore::new();
+    let companion: Arc<std::sync::OnceLock<Arc<dyn crate::companion::core::Core>>> =
+        Arc::new(std::sync::OnceLock::new());
+    let fake_core = Arc::new(crate::companion::tests::Fake::default());
+    assert!(companion
+        .set(fake_core as Arc<dyn crate::companion::core::Core>)
+        .is_ok());
+
+    let mut direct_channels = Channels::new(writes.clone(), companion, linger.clone());
+    direct_channels.set_endpoint_provider(Arc::new(|| {
+        (
+            Some(DirectEndpoint {
+                address: "192.168.1.42".into(),
+                port: 41920,
+            }),
+            None,
+        )
+    }));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let limiter = Arc::new(super::super::direct_listener::IpLimiter::default());
+    let peer_ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+
+    // Helper to pump direct_channels + TrustWrites while awaiting a client-side future.
+    let open_ws = || async {
+        let (server_res, client_res) = tokio::join!(
+            async {
+                let (tcp, _) = listener.accept().await.unwrap();
+                super::super::direct_listener::accept_direct_websocket(
+                    tcp,
+                    tokio::time::Instant::now() + Duration::from_secs(5),
+                )
+                .await
+                .expect("direct websocket accept")
+            },
+            super::super::transport::connect_direct(
+                "127.0.0.1",
+                addr.port(),
+                Duration::from_secs(5)
+            ),
+        );
+        (server_res, client_res.expect("client direct connect"))
+    };
+
+    // 1. Closed pairing window rejects `pair` (0x03) with `noPin` BEFORE CPace runs (even on truncated payload).
+    let (server_ws, mut client_ws) = open_ws().await;
+    let (open_guard, handshake_guard) = limiter.try_acquire(peer_ip).unwrap();
+    direct_channels.open_direct(
+        super::super::direct_listener::AcceptedDirect {
+            stream: server_ws,
+            route: RouteKind::Lan,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+            open_guard,
+            handshake_guard,
+        },
+        &machine,
+    );
+    client_ws
+        .send(Message::Binary(vec![3u8, 0, 0].into()))
+        .await
+        .unwrap();
+    let reply = loop {
+        tokio::select! {
+            ev = direct_channels.next() => {
+                let _ = direct_channels.handle(ev, &mut machine, &pairing_window, dir.path(), &Clock::default(), &events);
+            }
+            msg = client_ws.next() => {
+                if let Some(Ok(Message::Binary(bytes))) = msg {
+                    break bytes;
+                }
+            }
+        }
+    };
+    assert_eq!(reply.as_ref(), Reject::NoPin.frame().as_slice());
+
+    // 2. Open pairing window: pair succeeds, Welcome advertises `lan`, PairedDevice records `connected_route = Lan`.
+    let opened = pairing_window.open(chrono::Utc::now(), vec![RouteKind::Lan]);
+    let (server_ws, mut client_ws) = open_ws().await;
+    let (open_guard, handshake_guard) = limiter.try_acquire(peer_ip).unwrap();
+    direct_channels.open_direct(
+        super::super::direct_listener::AcceptedDirect {
+            stream: server_ws,
+            route: RouteKind::Lan,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+            open_guard,
+            handshake_guard,
+        },
+        &machine,
+    );
+
+    let (browser, cpace_req) = BrowserPair::start(
+        NoiseKeys {
+            private: &[21u8; 32],
+            fixed_ephemeral: None,
+        },
+        &opened.secret.0,
+        [21u8; 16],
+        [9u8; 32],
+    )
+    .unwrap();
+    client_ws
+        .send(Message::Binary(cpace_req.into()))
+        .await
+        .unwrap();
+
+    let server_msg1 = loop {
+        tokio::select! {
+            ev = direct_channels.next() => {
+                let _ = direct_channels.handle(ev, &mut machine, &pairing_window, dir.path(), &Clock::default(), &events);
+            }
+            msg = client_ws.next() => {
+                if let Some(Ok(Message::Binary(bytes))) = msg {
+                    break bytes;
+                }
+            }
+        }
+    };
+    let (transport, finish, seen_host) = browser.finish(&server_msg1, "Direct Laptop").unwrap();
+    assert_eq!(seen_host, host_public);
+    client_ws
+        .send(Message::Binary(finish.into()))
+        .await
+        .unwrap();
+
+    // Pump direct_channels + TrustWrites until device is persisted and accepted.
+    let mut records = Records::new(transport);
+    let hello = serde_json::json!({
+        "type": "hello",
+        "versions": [1],
+        "client": "desktop",
+        "build": "test"
+    });
+    records.queue(serde_json::to_vec(&hello).unwrap()).unwrap();
+    while let Some(frame) = records.next_frame().unwrap() {
+        client_ws.send(Message::Binary(frame.into())).await.unwrap();
+    }
+
+    let welcome: Value = loop {
+        tokio::select! {
+            ev = direct_channels.next() => {
+                let _ = direct_channels.handle(ev, &mut machine, &pairing_window, dir.path(), &Clock::default(), &events);
+                sync_devices(&mut machine, None, Some(&direct_channels));
+            }
+            c = writes.next() => {
+                writes.complete_in_pools(c, None, Some(&mut direct_channels), &mut machine, &pairing_window, dir.path(), &events);
+                sync_devices(&mut machine, None, Some(&direct_channels));
+            }
+            msg = client_ws.next() => {
+                if let Some(Ok(Message::Binary(bytes))) = msg {
+                    if let Some(plain) = records.receive(&bytes).unwrap() {
+                        records.handled();
+                        break serde_json::from_slice(&plain).unwrap();
+                    }
+                }
+            }
+        }
+    };
+    assert_eq!(welcome["type"], "welcome");
+    assert_eq!(welcome["version"], 1);
+    assert_eq!(welcome["lan"]["address"], "192.168.1.42");
+    assert_eq!(welcome["lan"]["port"], 41920);
+    // Drain Authenticated event so sync_devices updates connected_route.
+    let _ = tokio::time::timeout(Duration::from_millis(200), async {
+        while machine
+            .trust
+            .devices
+            .first()
+            .and_then(|d| d.connected_route)
+            != Some(RouteKind::Lan)
+        {
+            let ev = direct_channels.next().await;
+            let _ = direct_channels.handle(
+                ev,
+                &mut machine,
+                &pairing_window,
+                dir.path(),
+                &Clock::default(),
+                &events,
+            );
+            sync_devices(&mut machine, None, Some(&direct_channels));
+        }
+    })
+    .await;
+    assert_eq!(machine.trust.devices.len(), 1);
+    assert!(machine.trust.devices[0].connected);
+    assert_eq!(
+        machine.trust.devices[0].connected_route,
+        Some(RouteKind::Lan)
+    );
+
+    // 3. Closing with RouteDisabled delivers Closing { reason: "routeDisabled" }.
+    let mut closing =
+        direct_channels.begin_closing(runner_core::companion::ClosingReason::RouteDisabled);
+    assert_eq!(closing.len(), 1);
+    let closing_msg: Value = loop {
+        tokio::select! {
+            ev = direct_channels.next() => {
+                if let Event::Finished { channel, .. } = &ev {
+                    closing.remove(channel);
+                }
+                let _ = direct_channels.handle(ev, &mut machine, &pairing_window, dir.path(), &Clock::default(), &events);
+            }
+            msg = client_ws.next() => {
+                if let Some(Ok(Message::Binary(bytes))) = msg {
+                    if let Some(plain) = records.receive(&bytes).unwrap() {
+                        records.handled();
+                        break serde_json::from_slice(&plain).unwrap();
+                    }
+                }
+            }
+        }
+    };
+    assert_eq!(closing_msg["type"], "closing");
+    assert_eq!(closing_msg["reason"], "routeDisabled");
+}
+
+#[tokio::test]
+async fn direct_peer_close_ends_idle_serve_and_releases_open_permit() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::net::{IpAddr, Ipv4Addr};
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    let dir = tempfile::tempdir().unwrap();
+    let events = crate::events::EventChannel::new();
+    let pairing_window = PairingWindow::new();
+    let mut machine = Machine::default();
+    let identity = super::super::store::Identity::generate().unwrap();
+    let host_public = identity.host_key().unwrap().public.clone();
+    machine.set_identity(Some(identity));
+    let opened = pairing_window.open(chrono::Utc::now(), vec![RouteKind::Lan]);
+
+    let writes = Arc::new(TrustWrites::default());
+    let companion = Arc::new(std::sync::OnceLock::new());
+    let _ = companion
+        .set(Arc::new(crate::companion::tests::Fake::default())
+            as Arc<dyn crate::companion::core::Core>);
+    let linger = crate::companion::LingerStore::new();
+    let mut direct_channels = Channels::new(writes.clone(), companion, linger);
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let mut client_ws =
+        tokio_tungstenite::WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+    let server_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        Box::new(server_io) as _,
+        Role::Server,
+        None,
+    )
+    .await;
+
+    let limiter = Arc::new(super::super::direct_listener::IpLimiter::default());
+    let peer_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 88));
+    // Fill 7 of 8 open permits so the direct connection takes the 8th and last slot.
+    let mut held_open = Vec::new();
+    for _ in 0..7 {
+        let (open_g, handshake_g) = limiter.try_acquire(peer_ip).unwrap();
+        drop(handshake_g);
+        held_open.push(open_g);
+    }
+    let (open_guard, handshake_guard) = limiter.try_acquire(peer_ip).unwrap();
+    assert!(
+        limiter.try_acquire(peer_ip).is_none(),
+        "all 8 per-IP open permits must be occupied"
+    );
+
+    direct_channels.open_direct(
+        super::super::direct_listener::AcceptedDirect {
+            stream: server_ws,
+            route: RouteKind::Lan,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+            open_guard,
+            handshake_guard,
+        },
+        &machine,
+    );
+
+    let (browser, cpace_req) = BrowserPair::start(
+        NoiseKeys {
+            private: &[23u8; 32],
+            fixed_ephemeral: None,
+        },
+        &opened.secret.0,
+        [23u8; 16],
+        [7u8; 32],
+    )
+    .unwrap();
+    client_ws
+        .send(Message::Binary(cpace_req.into()))
+        .await
+        .unwrap();
+    let server_msg1 = loop {
+        tokio::select! {
+            ev = direct_channels.next() => {
+                let _ = direct_channels.handle(ev, &mut machine, &pairing_window, dir.path(), &Clock::default(), &events);
+            }
+            msg = client_ws.next() => {
+                if let Some(Ok(Message::Binary(bytes))) = msg {
+                    break bytes;
+                }
+            }
+        }
+    };
+    let (transport, finish, seen_host) = browser.finish(&server_msg1, "Idle Peer").unwrap();
+    assert_eq!(seen_host, host_public);
+    client_ws
+        .send(Message::Binary(finish.into()))
+        .await
+        .unwrap();
+
+    let mut records = Records::new(transport);
+    records
+        .queue(
+            serde_json::to_vec(&serde_json::json!({
+                "type": "hello",
+                "versions": [1],
+                "client": "desktop",
+                "build": "test"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    while let Some(frame) = records.next_frame().unwrap() {
+        client_ws.send(Message::Binary(frame.into())).await.unwrap();
+    }
+
+    // Complete Hello/Welcome so serve is now idle.
+    let mut got_welcome = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !got_welcome
+            || machine
+                .trust
+                .devices
+                .first()
+                .and_then(|d| d.connected_route)
+                != Some(RouteKind::Lan)
+        {
+            tokio::select! {
+                ev = direct_channels.next() => {
+                    let _ = direct_channels.handle(ev, &mut machine, &pairing_window, dir.path(), &Clock::default(), &events);
+                    sync_devices(&mut machine, None, Some(&direct_channels));
+                }
+                c = writes.next() => {
+                    writes.complete_in_pools(c, None, Some(&mut direct_channels), &mut machine, &pairing_window, dir.path(), &events);
+                    sync_devices(&mut machine, None, Some(&direct_channels));
+                }
+                msg = client_ws.next(), if !got_welcome => {
+                    if let Some(Ok(Message::Binary(bytes))) = msg {
+                        if let Some(plain) = records.receive(&bytes).unwrap() {
+                            records.handled();
+                            let v: Value = serde_json::from_slice(&plain).unwrap();
+                            assert_eq!(v["type"], "welcome");
+                            got_welcome = true;
+                        }
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("idle peer must complete Hello/Welcome");
+    assert!(machine.trust.devices[0].connected);
+
+    // Peer closes cleanly while idle: serve must terminate, echo Close, disconnect device, and free permit.
+    client_ws.send(Message::Close(None)).await.unwrap();
+    let mut peer_saw_close = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !direct_channels.entries.is_empty() || !peer_saw_close {
+            tokio::select! {
+                ev = direct_channels.next(), if !direct_channels.entries.is_empty() => {
+                    let _ = direct_channels.handle(ev, &mut machine, &pairing_window, dir.path(), &Clock::default(), &events);
+                    sync_devices(&mut machine, None, Some(&direct_channels));
+                }
+                msg = client_ws.next(), if !peer_saw_close => {
+                    if matches!(msg, Some(Ok(Message::Close(_))) | None) {
+                        peer_saw_close = true;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("peer close on idle direct channel must finish serve promptly");
+
+    assert!(!machine.trust.devices[0].connected);
+    assert_eq!(machine.trust.devices[0].connected_route, None);
+    // Open permit must be released once serve + task exit.
+    let reacquired = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(guards) = limiter.try_acquire(peer_ip) {
+                break guards;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("per-IP open permit must be released after direct peer close");
+    drop(reacquired);
+    drop(held_open);
+}

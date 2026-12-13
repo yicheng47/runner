@@ -51,6 +51,23 @@ impl Sample for crate::remote::RemoteStatus {
         Self::default()
     }
 }
+impl Sample for crate::remote::RouteKind {
+    fn sample() -> Self {
+        Self::Lan
+    }
+}
+impl Sample for crate::remote::ComputerRoutePolicy {
+    fn sample() -> Self {
+        Self {
+            use_default: false,
+            order: vec![
+                crate::remote::RouteKind::Lan,
+                crate::remote::RouteKind::Relay,
+            ],
+            disabled: vec![crate::remote::RouteKind::Tailscale],
+        }
+    }
+}
 impl Sample for crate::remote::RemoteLogout {
     fn sample() -> Self {
         Self::Removed

@@ -186,6 +186,7 @@ struct SignalState {
 pub(super) struct Signal {
     state: Mutex<SignalState>,
     probe_notify: Notify,
+    network_tx: watch::Sender<u64>,
     power_tx: watch::Sender<PowerSnapshot>,
     #[cfg(any(target_os = "macos", test))]
     full_wake_probe: FullWakeProbe,
@@ -205,6 +206,7 @@ impl Default for Signal {
         {
             let snapshot = PowerSnapshot::awake();
             let (power_tx, _) = watch::channel(snapshot);
+            let (network_tx, _) = watch::channel(0u64);
             Self {
                 state: Mutex::new(SignalState {
                     probe_seq: 0,
@@ -213,6 +215,7 @@ impl Default for Signal {
                     pending_ack: None,
                 }),
                 probe_notify: Notify::new(),
+                network_tx,
                 power_tx,
             }
         }
@@ -224,6 +227,7 @@ impl Signal {
     pub(super) fn with_full_wake_probe(full_wake_probe: FullWakeProbe) -> Self {
         let snapshot = PowerSnapshot::awake();
         let (power_tx, _) = watch::channel(snapshot);
+        let (network_tx, _) = watch::channel(0u64);
         Self {
             state: Mutex::new(SignalState {
                 probe_seq: 0,
@@ -232,6 +236,7 @@ impl Signal {
                 pending_ack: None,
             }),
             probe_notify: Notify::new(),
+            network_tx,
             power_tx,
             full_wake_probe,
         }
@@ -239,6 +244,10 @@ impl Signal {
 
     pub(super) fn subscribe_power(&self) -> watch::Receiver<PowerSnapshot> {
         self.power_tx.subscribe()
+    }
+
+    pub(super) fn subscribe_network(&self) -> watch::Receiver<u64> {
+        self.network_tx.subscribe()
     }
 
     pub(super) fn is_sleeping(&self) -> bool {
@@ -257,6 +266,8 @@ impl Signal {
                 false
             } else {
                 state.probe_seq += 1;
+                let seq = state.probe_seq;
+                self.network_tx.send_replace(seq);
                 true
             }
         };

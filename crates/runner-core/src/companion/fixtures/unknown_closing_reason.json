@@ -1,4 +1,4 @@
 {
   "type": "closing",
-  "reason": "routeDisabled"
+  "reason": "hostRestarting"
 }

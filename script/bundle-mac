@@ -197,6 +197,8 @@ write_plist() {
     <string>$MINIMUM_SYSTEM_VERSION</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Runner connects directly to your paired computers and phones on the same local network.</string>
     <key>SUAllowsAutomaticUpdates</key>
     <false/>
     <key>SUAutomaticallyUpdate</key>

@@ -280,14 +280,14 @@ Connect this computer to your remote access account
 Usage: runner remote [OPTIONS] <COMMAND>
 
 Commands:
-  computers       List this account's computers and their pairing status
+  computers       List paired and account computers, their pairing status, and routes
   pair            Open a 5-minute pairing window on this computer, or pair with a `runner://pair` link (interactive terminal required)
   forget          Forget this computer's saved key for another computer
   overview        Show another computer's projects, tabs, missions and sessions
   login           Connect this computer to your account (interactive terminal required)
   logout          Disconnect this computer and delete its enrollment credential
-  status          Show remote access status
-  devices         List devices paired with this computer
+  status          Show remote access status, local network listener, and route priority
+  devices         List devices paired with this computer and their active route
   revoke          Revoke a paired device by its fingerprint
   reset-identity  Disconnect, unpair every device and create a new identity (interactive terminal required)
 
@@ -300,7 +300,7 @@ Options:
 ## runner remote computers
 
 ```text
-List this account's computers and their pairing status
+List paired and account computers, their pairing status, and routes
 
 Usage: runner remote computers [OPTIONS]
 
@@ -388,7 +388,7 @@ Options:
 ## runner remote status
 
 ```text
-Show remote access status
+Show remote access status, local network listener, and route priority
 
 Usage: runner remote status [OPTIONS]
 
@@ -401,7 +401,7 @@ Options:
 ## runner remote devices
 
 ```text
-List devices paired with this computer
+List devices paired with this computer and their active route
 
 Usage: runner remote devices [OPTIONS]
 

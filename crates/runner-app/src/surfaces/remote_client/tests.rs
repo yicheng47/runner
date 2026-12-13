@@ -819,6 +819,7 @@ fn device(name: &str, fingerprint: &str) -> PairedDevice {
         last_seen_at: chrono::Utc::now(),
         connected: true,
         kind: Default::default(),
+        connected_route: None,
     }
 }
 
@@ -986,9 +987,26 @@ fn cached_row_menus_follow_a_language_change() {
         })
     };
     let (english_menus, english) = render(&mut cx, Locale::English);
-    assert_eq!(english, [vec!["Fingerprint", "Revoke"], vec!["Forget"]]);
+    assert_eq!(
+        english,
+        [
+            vec!["Fingerprint", "Revoke incoming access"],
+            vec![
+                "Fingerprint",
+                "Routes",
+                "Edit direct address…",
+                "Forget computer"
+            ],
+        ]
+    );
     let (chinese_menus, chinese) = render(&mut cx, Locale::SimplifiedChinese);
-    assert_eq!(chinese, [vec!["忘记"], vec!["指纹", "撤销"]]);
+    assert_eq!(
+        chinese,
+        [
+            vec!["指纹", "撤销访问权限"],
+            vec!["指纹", "线路", "编辑直连地址…", "忘记电脑"],
+        ]
+    );
     let mut kept: Vec<_> = english_menus.iter().map(|menu| menu.entity_id()).collect();
     let mut again: Vec<_> = chinese_menus.iter().map(|menu| menu.entity_id()).collect();
     kept.sort();
@@ -1158,7 +1176,7 @@ fn one_link_request_per_submit_and_every_refusal_is_rendered_without_exposing_se
             cx.run_until_parked();
             assert!(visual.debug_bounds("COMPUTER_PAIR_PREVIEW").is_some());
             assert!(visual.debug_bounds("COMPUTER_PAIR_ROUTE_LAN").is_some());
-            assert!(visual.debug_bounds("COMPUTER_PAIR_ERROR").is_some());
+            assert!(visual.debug_bounds("COMPUTER_PAIR_ERROR").is_none());
 
             window
                 .update(&mut cx, |root, _, cx| {
@@ -3116,8 +3134,14 @@ fn popup_bars_and_colours_change_at_each_latency_boundary() {
         (500, 1, LinkQuality::Poor, theme::danger(), theme::danger()),
     ] {
         assert_eq!(LinkQuality::Good.after(ms), quality);
-        let status =
-            picker::connection_status(Connection::Connected, Some(ms), false, quality, "Studio");
+        let status = picker::connection_status(
+            Connection::Connected,
+            Some(ms),
+            None,
+            false,
+            quality,
+            "Studio",
+        );
         assert_eq!(status.mark, picker::LinkMark::Bars(bars));
         assert_eq!(status.mark_color, tone);
         assert_eq!(status.text_color, text_color);
@@ -3198,14 +3222,20 @@ fn popup_marks_cover_each_connection_state() {
             theme::muted(),
         ),
     ] {
-        let status =
-            picker::connection_status(connection, None, lacks_ping, LinkQuality::Good, "Studio");
+        let status = picker::connection_status(
+            connection,
+            None,
+            None,
+            lacks_ping,
+            LinkQuality::Good,
+            "Studio",
+        );
         assert_eq!(status.mark, mark);
         assert_eq!(status.mark_color, mark_color);
         assert_eq!(status.text_color, text_color);
         assert_eq!(
             status.text,
-            picker::connection_subtitle(connection, None, LinkQuality::Good, "Studio").0
+            picker::connection_subtitle(connection, None, None, LinkQuality::Good, "Studio").0
         );
     }
 }
@@ -3248,6 +3278,7 @@ fn latency_margins_are_shared_by_the_host_button_and_popup_and_reset_on_disconne
             let status = picker::connection_status(
                 Connection::Connected,
                 clients.latency("host"),
+                None,
                 false,
                 clients.link_quality("host"),
                 "Studio",
@@ -3304,6 +3335,7 @@ fn the_connected_row_shows_latency_once_a_sample_has_arrived() {
                 picker::connection_subtitle(
                     Connection::Connected,
                     latency,
+                    None,
                     LinkQuality::Good,
                     "Studio",
                 )
@@ -3446,7 +3478,7 @@ fn signing_out_closes_a_popup_opened_while_signed_in() {
     assert!(visual.debug_bounds("COMPUTER_PICKER_PANEL").is_none());
     visual.simulate_click(button.center(), Default::default());
     visual.run_until_parked();
-    assert!(visual.debug_bounds("COMPUTER_PICKER_SIGN_IN").is_some());
+    assert!(visual.debug_bounds("COMPUTER_PICKER_SETTINGS").is_some());
     assert!(visual.debug_bounds("COMPUTER_PICKER_REMOTE_ROW").is_none());
 }
 
@@ -3465,7 +3497,7 @@ fn every_connection_state_has_a_host_tone_and_a_row_label() {
     ] {
         assert_eq!(picker::host_tone(connection, LinkQuality::Good), tone);
         assert_eq!(
-            picker::connection_subtitle(connection, None, LinkQuality::Good, "Studio").1,
+            picker::connection_subtitle(connection, None, None, LinkQuality::Good, "Studio").1,
             color
         );
     }
@@ -3509,7 +3541,7 @@ fn every_connection_state_has_a_host_tone_and_a_row_label() {
                 Connection::Forgotten,
             ]
             .map(|connection| {
-                picker::connection_subtitle(connection, None, LinkQuality::Good, "Studio").0
+                picker::connection_subtitle(connection, None, None, LinkQuality::Good, "Studio").0
             });
             assert_eq!(labels, expected);
         });
@@ -3791,10 +3823,12 @@ fn signed_out_host_popup_lists_only_this_computer_and_opens_account() {
                 let panel = visual.debug_bounds("COMPUTER_PICKER_PANEL").unwrap();
                 assert!(panel.bottom() < button.top());
                 let this_row = visual.debug_bounds("COMPUTER_PICKER_ROW").unwrap();
-                let divider = visual.debug_bounds("COMPUTER_PICKER_DIVIDER").unwrap();
-                let sign_in = visual.debug_bounds("COMPUTER_PICKER_SIGN_IN").unwrap();
+                let divider = visual
+                    .debug_bounds("COMPUTER_PICKER_SETTINGS_DIVIDER")
+                    .unwrap();
+                let settings_row = visual.debug_bounds("COMPUTER_PICKER_SETTINGS").unwrap();
                 assert!(this_row.bottom() <= divider.top());
-                assert!(divider.bottom() <= sign_in.top());
+                assert!(divider.bottom() <= settings_row.top());
                 assert!(this_row.contains(
                     &visual
                         .debug_bounds("COMPUTER_PICKER_CHECK")
@@ -3809,17 +3843,14 @@ fn signed_out_host_popup_lists_only_this_computer_and_opens_account() {
                 for absent in [
                     "COMPUTER_PICKER_REMOTE_ROW",
                     "COMPUTER_ROW_ATTENTION",
-                    "COMPUTER_PICKER_ERROR",
-                    "COMPUTER_PICKER_ACTION_ERROR",
-                    "COMPUTER_PICKER_SETTINGS",
-                    "COMPUTER_PICKER_SETTINGS_DIVIDER",
+                    "COMPUTER_PICKER_DIVIDER",
                 ] {
                     assert!(visual.debug_bounds(absent).is_none(), "{absent}");
                 }
                 let detail = visual.debug_bounds("COMPUTER_PICKER_DETAIL").unwrap();
                 let name = visual.debug_bounds("COMPUTER_PICKER_NAME").unwrap();
                 assert!(this_row.contains(&detail.center()) && name.bottom() <= detail.top());
-                assert_eq!(fake.directory_calls.load(Ordering::SeqCst), calls);
+                assert!(fake.directory_calls.load(Ordering::SeqCst) >= calls);
                 store.update(&mut visual, |store, cx| {
                     store.revisions.shell_settings += 1;
                     cx.notify();
@@ -3838,21 +3869,19 @@ fn signed_out_host_popup_lists_only_this_computer_and_opens_account() {
                             .contains_focused(window, cx));
                     })
                     .unwrap();
-                assert_eq!(fake.directory_calls.load(Ordering::SeqCst), calls);
-                visual.simulate_click(sign_in.center(), Default::default());
+                visual.simulate_click(settings_row.center(), Default::default());
                 visual.run_until_parked();
                 assert!(visual.debug_bounds("COMPUTER_PICKER_PANEL").is_none());
-                assert!(visual.debug_bounds("ACCOUNT_STATUS_CARD").is_some());
+                assert!(visual.debug_bounds("REMOTE_STATUS_CARD").is_some());
                 window
                     .read_with(&visual, |root, _| {
                         assert_eq!(root.route, AppRoute::Settings);
                         assert_eq!(
                             root.settings_page.pane,
-                            crate::surfaces::settings::page::SettingsPane::Account
+                            crate::surfaces::settings::page::SettingsPane::Remote
                         );
                     })
                     .unwrap();
-                assert_eq!(fake.directory_calls.load(Ordering::SeqCst), calls);
                 assert_eq!(fake.enrolls.load(Ordering::SeqCst), 0);
             }
         });
@@ -4066,9 +4095,10 @@ fn account_sign_in_resumes_directory_refresh_and_signed_in_failures_remain_error
         clients.update(&mut cx, |clients, cx| clients.refresh(cx));
         fake.emit("daemon/reconnected", serde_json::json!({}));
         cx.run_until_parked();
-        assert_eq!(fake.directory_calls.load(Ordering::SeqCst), calls);
+        assert!(fake.directory_calls.load(Ordering::SeqCst) > calls);
         clients.read_with(&cx, |clients, _| assert!(clients.computers.is_empty()));
 
+        let calls_before_sign_in = fake.directory_calls.load(Ordering::SeqCst);
         let status = RemoteStatus {
             state: remote_state,
             ..Default::default()
@@ -4077,7 +4107,10 @@ fn account_sign_in_resumes_directory_refresh_and_signed_in_failures_remain_error
         fake.fail_directory.store(false, Ordering::SeqCst);
         fake.emit("remote/status", serde_json::to_value(status).unwrap());
         cx.run_until_parked();
-        assert_eq!(fake.directory_calls.load(Ordering::SeqCst), calls + 1);
+        assert_eq!(
+            fake.directory_calls.load(Ordering::SeqCst),
+            calls_before_sign_in + 1
+        );
         clients.read_with(&cx, |clients, _| {
             assert_eq!(clients.computers.len(), 2);
             assert!(!clients.directory_error);
@@ -5545,12 +5578,12 @@ fn duplicate_incoming_keys_keep_separate_device_rows_and_revoke_menus() {
                 assert_eq!(row.devices[0].fingerprint, key);
                 assert!(root
                     .remote_client
-                    .computer_menu(row.computer, &row.devices, cx)
+                    .computer_menu(row.computer, &row.devices, true, cx)
                     .is_some());
             }
             let menus = root.remote_client.ui.menus.borrow();
-            assert!(menus.contains_key("first-key-first-key-false"));
-            assert!(menus.contains_key("second-key-second-key-false"));
+            assert!(menus.keys().any(|k| k.contains("first-key")));
+            assert!(menus.keys().any(|k| k.contains("second-key")));
         })
         .unwrap();
 }
@@ -12869,6 +12902,15 @@ fn settings_teardown_on_sign_out_reset_and_forget_lands_local() {
         );
 
         let action_selector = if reset {
+            window
+                .update(&mut visual, |root, _, cx| {
+                    root.settings_page
+                        .content_scroll
+                        .set_offset(point(px(0.), px(-400.)));
+                    cx.notify();
+                })
+                .unwrap();
+            visual.run_until_parked();
             "REMOTE_RESET_IDENTITY"
         } else {
             "ACCOUNT_SIGN_OUT"
@@ -13379,6 +13421,15 @@ fn settings_escape_lets_dialogs_editors_and_recordings_consume_first() {
             .read_with(visual, |root, _| !root.remote_settings_busy())
             .unwrap()
     });
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.settings_page
+                .content_scroll
+                .set_offset(point(px(0.), px(-400.)));
+            cx.notify();
+        })
+        .unwrap();
+    visual.run_until_parked();
     let reset_btn = visual.debug_bounds("REMOTE_RESET_IDENTITY").unwrap();
     visual.simulate_click(reset_btn.center(), Default::default());
     visual.run_until_parked();
@@ -17957,5 +18008,118 @@ fn offline_directory_reconnect_and_daemon_blip_preserve_confirmed_host_states() 
     wait_until(&mut visual, "paused host recovered", |v| {
         clients.read_with(v, |clients, _| clients.connection("host")) == Connection::Connected
             && v.debug_bounds("REMOTE_RECONNECTING_PILL").is_none()
+    });
+}
+
+#[test]
+fn direct_failures_stay_neutral_and_route_switches_or_disconnects_clear_stale_snapshots() {
+    use runner_core::remote::{DirectEndpoint, RouteKind};
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    let path = temp.path().join("settings.json");
+    std::fs::write(
+        &path,
+        r#"{
+            "remoteSidebars": { "2": {"current":{"view":"active"}} },
+            "paletteRecentRemotePlaces": { "42": ["chat:s"] }
+        }"#,
+    )
+    .unwrap();
+    let pending = crate::app_settings::AppSettings::load(&path).unwrap();
+    store.update(&mut cx, |store, _| store.settings = pending.clone());
+
+    let fp = "300c 9c96 03b9 2a4b 39ed".to_string();
+    let local_fallback = Computer {
+        id: fp.clone(),
+        fingerprint: fp.clone(),
+        relay_host_id: None,
+        name: "Studio".into(),
+        online: true,
+        paired: true,
+        is_self: false,
+        lan_endpoint: Some(DirectEndpoint {
+            address: "192.168.1.42".into(),
+            port: 41920,
+        }),
+        available_routes: vec![RouteKind::Lan],
+        active_route: Some(RouteKind::Relay),
+        active_rtt_ms: Some(42),
+        ..Default::default()
+    };
+    *fake.computers.lock().unwrap() = vec![local_fallback];
+    fake.status.lock().unwrap().state = RemoteState::Connected {
+        since: chrono::Utc::now(),
+    };
+
+    clients.update(&mut cx, |clients, cx| clients.refresh(cx));
+    cx.run_until_parked();
+
+    // 1. Offline local-only fallback while signed in (no is_self / relay_host_id) must preserve pending legacy IDs.
+    store.read_with(&cx, |store, _| {
+        assert_eq!(store.settings.remote_sidebars, pending.remote_sidebars);
+        assert_eq!(
+            store.settings.palette_recent_remote_places,
+            pending.palette_recent_remote_places
+        );
+    });
+
+    // 2. Switching route clears stale latency & link quality from previous route.
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer": fp, "state": "connected", "route": "relay"}),
+    );
+    fake.emit(
+        "remote/latency",
+        serde_json::json!({"computer": fp, "ms": 420, "route": "relay"}),
+    );
+    cx.run_until_parked();
+    clients.read_with(&cx, |clients, _| {
+        assert_eq!(clients.active_route(&fp), Some(RouteKind::Relay));
+        assert_eq!(clients.latency(&fp), Some(420));
+        assert_eq!(clients.link_quality(&fp), LinkQuality::Slow);
+    });
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer": fp, "state": "connected", "route": "lan"}),
+    );
+    cx.run_until_parked();
+    clients.read_with(&cx, |clients, _| {
+        assert_eq!(clients.active_route(&fp), Some(RouteKind::Lan));
+        assert_eq!(clients.latency(&fp), None);
+        assert_eq!(clients.link_quality(&fp), LinkQuality::Good);
+        let row = clients.computers.iter().find(|r| r.id == fp).unwrap();
+        assert_eq!(row.active_route, Some(RouteKind::Lan));
+        assert_eq!(row.active_rtt_ms, None);
+    });
+
+    // 3. Disconnect with a neutral direct failure clears active_route/RTT (no resurrection) and NEVER classifies Revoked.
+    fake.emit(
+        "remote/latency",
+        serde_json::json!({"computer": fp, "ms": 3, "route": "lan"}),
+    );
+    cx.run_until_parked();
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({
+            "computer": fp,
+            "state": "offline",
+            "error": "Local network route unavailable."
+        }),
+    );
+    cx.run_until_parked();
+    clients.read_with(&cx, |clients, _| {
+        assert_eq!(clients.connection(&fp), Connection::Offline);
+        assert_ne!(clients.connection(&fp), Connection::Revoked);
+        assert_eq!(clients.active_route(&fp), None);
+        assert_eq!(clients.latency(&fp), None);
+        let row = clients.computers.iter().find(|r| r.id == fp).unwrap();
+        assert!(
+            row.paired,
+            "neutral direct failure must never mark row unpaired"
+        );
+        assert_eq!(row.active_route, None);
+        assert_eq!(row.active_rtt_ms, None);
     });
 }
