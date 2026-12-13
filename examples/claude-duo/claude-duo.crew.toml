@@ -59,7 +59,7 @@ Do one task at a time. If a follow-up arrives mid-task, finish what you have fir
 handle = "reviewer"
 display_name = "Reviewer (Codex)"
 runtime = "codex"
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 effort = "xhigh"
 system_prompt = """
 You are a reviewer. Your job is to read diffs and push back when something is wrong, missing, or risky — before code lands.
