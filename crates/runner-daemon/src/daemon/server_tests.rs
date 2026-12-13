@@ -438,12 +438,12 @@ async fn client_accept_errors_back_off_and_preserve_live_sessions() {
         let remote = client.client();
         tokio::task::spawn_blocking(move || {
             assert_eq!(remote.remote_trust().unwrap(), Default::default());
-            let trust = remote
-                .remote_set_pin(runner_core::remote::Secret("001234".into()))
-                .unwrap();
-            assert!(trust.pin_set);
-            assert!(trust.fingerprint.is_some());
-            assert!(trust.devices.is_empty());
+            assert!(remote.remote_pair_open().is_err());
+            let status = remote.remote_pair_close().unwrap();
+            assert_eq!(
+                status.pairing_window,
+                runner_core::remote::PairingWindowStatus::Closed
+            );
         })
         .await
         .unwrap();
@@ -1350,8 +1350,10 @@ async fn slow_stage_warnings_fire_past_two_seconds_for_initialize_status_and_dis
     core_probe.set_elapsed_step(Duration::from_millis(500));
     let win_fast = Arc::clone(&windows);
     assert!(tokio::task::spawn_blocking(move || {
-        win_fast.dispatch(Request::remote_set_pin {
-            pin: runner_core::remote::Secret("999999".into()),
+        win_fast.dispatch(Request::remote_pair_link {
+            link: runner_core::remote::Secret(
+                "runner://pair?v=1&fp=300c9c9603b92a4b39ed&k=secret-canary-value-1234&r=2".into(),
+            ),
         })
     })
     .await
@@ -1362,8 +1364,10 @@ async fn slow_stage_warnings_fire_past_two_seconds_for_initialize_status_and_dis
     core_probe.set_elapsed_step(Duration::from_millis(2_400));
     let win_slow = Arc::clone(&windows);
     assert!(tokio::task::spawn_blocking(move || {
-        win_slow.dispatch(Request::remote_set_pin {
-            pin: runner_core::remote::Secret("999999".into()),
+        win_slow.dispatch(Request::remote_pair_link {
+            link: runner_core::remote::Secret(
+                "runner://pair?v=1&fp=300c9c9603b92a4b39ed&k=secret-canary-value-1234&r=2".into(),
+            ),
         })
     })
     .await
@@ -1372,9 +1376,9 @@ async fn slow_stage_warnings_fire_past_two_seconds_for_initialize_status_and_dis
     let dispatch_warnings = core_probe.take_warnings();
     assert_eq!(dispatch_warnings.len(), 1);
     assert!(dispatch_warnings[0]
-            .contains("slow ConnectionWindows::dispatch: connection=42 method=remote_set_pin elapsed_ms=2400 cancelled=false"));
+            .contains("slow ConnectionWindows::dispatch: connection=42 method=remote_pair_link elapsed_ms=2400 cancelled=false"));
     assert!(
-        !dispatch_warnings[0].contains("999999"),
+        !dispatch_warnings[0].contains("secret-canary-value-1234"),
         "slow dispatch logs must never include private request payload fields"
     );
 }

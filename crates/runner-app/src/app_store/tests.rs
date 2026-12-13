@@ -32,55 +32,13 @@ fn remote_status_shows_signed_in_surfaces_and_wakes_every_window() {
                 ..Default::default()
             };
             let signed_in = crate::surfaces::settings::remote::account::signed_in(&status);
-            store.apply_remote_update(super::RemoteUpdate::Status(status), false);
+            store.apply_remote_update(super::RemoteUpdate::Status(Box::new(status)), false);
             assert_eq!(store.remote_signed_in(), signed_in);
             assert_eq!(
                 store.revisions.shell_settings,
                 revision + u64::from(previous != signed_in)
             );
         }
-    });
-}
-
-#[test]
-fn restored_pin_lock_is_silent_on_startup_and_reconnect_but_later_locks_notify() {
-    use runner_core::remote::RemoteTrust;
-    let mut cx = gpui::TestAppContext::single();
-    let temp = tempfile::tempdir().unwrap();
-    let store = super::test_lifecycle_store(&mut cx, temp.path());
-    store.update(&mut cx, |store, _| {
-        let unlocked = RemoteTrust {
-            fingerprint: Some("630d cd29 66c4 3366 9112".into()),
-            pin_set: true,
-            ..Default::default()
-        };
-        let locked = RemoteTrust {
-            pin_locked: true,
-            ..unlocked.clone()
-        };
-        let baseline = store.revisions.remote_notice;
-        for cycle in 0..2 {
-            // Startup/reconnect reads the fast default while restore is held,
-            // then receives the restored state through the event stream.
-            store.apply_remote_update(super::RemoteUpdate::Trust(RemoteTrust::default()), false);
-            store.apply_remote_update(super::RemoteUpdate::Trust(locked.clone()), true);
-            assert!(store.remote_trust.as_ref().unwrap().pin_locked);
-            assert_eq!(store.revisions.remote_notice, baseline + cycle);
-            store.apply_remote_update(super::RemoteUpdate::Trust(locked.clone()), true);
-            assert_eq!(store.revisions.remote_notice, baseline + cycle);
-            store.apply_remote_update(super::RemoteUpdate::Trust(unlocked.clone()), true);
-            store.apply_remote_update(super::RemoteUpdate::Trust(locked.clone()), true);
-            assert_eq!(store.revisions.remote_notice, baseline + cycle + 1);
-            assert!(matches!(
-                store.remote_warning,
-                Some(super::RemoteWarning::PinLocked)
-            ));
-        }
-        // A fully restored snapshot at reconnect is silent as well.
-        store.apply_remote_update(super::RemoteUpdate::Trust(unlocked), false);
-        assert_eq!(store.revisions.remote_notice, baseline + 2);
-        store.apply_remote_update(super::RemoteUpdate::Trust(locked), true);
-        assert_eq!(store.revisions.remote_notice, baseline + 3);
     });
 }
 

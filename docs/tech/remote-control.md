@@ -1,6 +1,6 @@
 # Remote control: how a Runner client reaches a terminal through the relay
 
-How Runner on one computer opens another computer's terminals through a hosted relay that cannot read them, for someone reading this code for the first time. The rules are in the [#836 spec](../features/archive/836-web-remote-control.md); this note explains the machinery behind them: who connects to whom, how bytes are wrapped, how a six-digit PIN turns into keys, how the pace of a slow client is kept from hurting anyone else, how a terminal's size is shared, and where the time between a keystroke and its echo goes.
+How Runner on one computer opens another computer's terminals through a hosted relay that cannot read them, for someone reading this code for the first time. The rules are in the [#836 spec](../features/archive/836-web-remote-control.md) and the Phase 2a pairing design in [#954](../features/954-tailscale-remote-access.md#3-unified-zero-pin-pairing-runnerpair--runner-remote-pair-phase-2a); this note explains the machinery behind them: who connects to whom, how bytes are wrapped, how a one-time pairing window secret turns into keys, how the pace of a slow client is kept from hurting anyone else, how a terminal's size is shared, and where the time between a keystroke and its echo goes.
 
 Written against `main` at `0d5ef17a` (2026-11-10), with both ends built: the host's channel and adapter, and Runner as a client (the client's `runnerd` holds the channel, the app draws the remote window). The relay is the private `YeelinksCo/runner-server` repository at `246952b`, under `backend/app/relay/`. Dependencies as pinned in `Cargo.lock`: `snow` 0.9.6, `curve25519-dalek` 4.1.3, `sha2` 0.10.9, `tokio-tungstenite` 0.28.0 and `zed-reqwest` 0.12.15-zed.
 
@@ -56,70 +56,69 @@ Both ends of the channel are one implementation, in Rust in `runner-core`: the h
 
 ## 3. Who holds what
 
-There are two separate gates. The service decides **whom it routes**: only an enrolled computer on a signed-in account, and only to that account's own hosts. The host decides **whom it trusts**: only a client it has paired with its PIN. Either alone is not enough, which is the point: whoever runs the service, or steals an account's password, still meets the PIN.
+There are two separate gates. The service decides **whom it routes**: only an enrolled computer on a signed-in account, and only to that account's own hosts. The host decides **whom it trusts**: only a client paired during an open pairing window with its one-time secret. Either alone is not enough, which is the point: whoever runs the service, or steals an account's password, still meets the pairing window and its secret.
 
 | Secret or record | Kept by | Where | Purpose |
 | --- | --- | --- | --- |
-| Host identity key (X25519) | Host | OS secret store, with the PIN | The host's Noise static key; its fingerprint is shown at enrollment |
-| PIN, six digits | Host | The same secret-store item | CPace's password |
-| PIN failures, lock, device list | Host | `remote-trust.json` | Five failures lock PIN entry; each paired client's public key, name, times and kind (phone, computer or unknown, mapped from the `client` in its latest authenticated `Hello`; display only) |
+| Host identity key (X25519) | Host | OS secret store (`Identity { v: 1, key, pin }`, legacy `pin` preserved untouched on upgrade) | The host's Noise static key; its fingerprint is shown at enrollment and in pairing links |
+| One-time pairing secret (16 random bytes, base64url) | Host | `runnerd` memory only (`PairingWindow`, zeroized on close/expiry/drop, never on disk, logs, or `remote/status`) | CPace's password for one pairing within a 300-second window |
+| Paired device list | Host | `remote-trust.json` (`version: 1`, legacy `failed_pins`/`pin_locked` fields kept valid for `0.21.x` compatibility) | Each paired client's public key, name, times and kind (phone, computer or unknown, mapped from the `client` in its latest authenticated `Hello`; display only) |
 | Enrollment credential | Each computer | A separate secret-store item | Authenticates `/relay/host` and, for the same computer acting as a client, `/relay/client?host=<id>`; the account binding, not the channel |
-| Client's key for one host (X25519) | Client's `runnerd` | The `client-keys` secret-store item, one entry per host fingerprint, split across several items when large (`remote/store.rs`, `ClientKeys`) | The client's Noise static key for that host |
+| Client's key for one host (X25519) | Client's `runnerd` | The `client-keys` secret-store item, one entry per host fingerprint, split across several items when large (`remote/store.rs`, `ClientKeys`), paired with `remote-computers.json` | The client's Noise static key for that host |
 | The host's public key | Client's `runnerd` | The same entry, with the host's name and pairing time | Pinned after pairing; checked on every later connect |
 | Account sign-ins, credential hashes, the host's public key | Service | Its own storage | Routing only |
 
-The service never holds the PIN, a private key or a channel's session keys. Keys live in the client's `runnerd`, never in the app or the CLI, which reach remote hosts through the client protocol as they reach local sessions.
+The service never holds the pairing secret, a private key or a channel's session keys. Keys live in the client's `runnerd`, never in the app or the CLI, which reach remote hosts through the client protocol as they reach local sessions.
 
-## 4. Pairing a client: CPace inside Noise `XXpsk3`
+## 4. Pairing a client: 5-minute single-use window and CPace inside Noise `XXpsk3`
 
-The first time a client opens a host, it has no key for it, and the host has never seen the client. They have only the PIN, typed by the person into the client's PIN dialog and set by the same person at the host.
+The first time a client opens a host, it has no key for it, and the host has never seen the client. The user opens a 5-minute, single-use **pairing window** on the host (`remote_pair_open`, from **Pair a device** in Settings or `runner remote pair` in an interactive terminal; refused inside agent sessions via `login_allowed`). `PairingWindow` (`crates/runner-daemon/src/remote/pairing_window.rs`) generates 16 random bytes (encoded as unpadded base64url), advances its monotonic generation, arms a 300-second expiry timer that refreshes `remote/status`, and returns a `runner://pair?v=1&fp=<hex>&k=<secret>[&n=…][&r=…][&o=…]` link (`crates/runner-core/src/remote/pairing_uri.rs`) plus its QR matrix (`qr_matrix`). The secret `k` is returned only in `remote_pair_open`'s reply and never written to disk, logs, `Debug` output or `remote/status` events (which carry only `PairingWindowStatus::Open { expires_at, routes }` or `Closed`).
 
-### Why the PIN cannot simply be the key
+### Why CPace still wraps the pairing secret
 
-The obvious design is to use the PIN as Noise's pre-shared key. That fails against an attacker who stands in the middle, as the relay does. It plays the host to the client: it answers the client's first message with its own keys, and the client's third message comes back encrypted under keys that mix in the PIN. The attacker knows everything in that mix except the PIN, so it can try all one million PINs against the message's authentication tag, offline, in seconds.
-
-A password-authenticated key exchange closes that hole. In CPace each side commits to its PIN before learning anything, in a way that can be tested against only one guess. An attacker gets one guess per attempt, online, where the host's five-failure lock limits it.
+Even though the one-time secret has 128 bits of entropy rather than six digits, running CPace over it keeps the wire protocol unchanged from `0.21.x` and binds both ends to a fresh per-attempt session id `sid` before either side commits its static key. An active MITM gets at most one guess per attempt against the open window, and five failures burn the window immediately.
 
 ### CPace in one paragraph
 
-Both sides hash the PIN, a context string and a random session id `sid` into a point `G` on the ristretto255 group (`cpace.rs`, `generator`). Each picks a secret scalar and sends its scalar times `G`: the client sends `Ya = a·G`, the host `Yb = b·G` (`Cpace::new`). Each multiplies the other's point by its own scalar, so both reach `K = a·b·G`, and hashes it with the transcript into the intermediate session key, the ISK (`Cpace::isk`). The same PIN gives the same `G` and therefore the same ISK; a different PIN gives a different `G` and unrelated ISKs. The two points on the wire look random: without a secret scalar, nobody can tell which PIN made them, and having committed to `Yb`, an attacker cannot later rework it for a second guess.
+Both sides hash the pairing secret `k`, a context string and a random session id `sid` into a point `G` on the ristretto255 group (`cpace.rs`, `generator`). Each picks a secret scalar and sends its scalar times `G`: the client sends `Ya = a·G`, the host `Yb = b·G` (`Cpace::new`). Each multiplies the other's point by its own scalar, so both reach `K = a·b·G`, and hashes it with the transcript into the intermediate session key, the ISK (`Cpace::isk`). The same secret gives the same `G` and therefore the same ISK; a different secret gives a different `G` and unrelated ISKs. The two points on the wire look random: without a secret scalar, nobody can tell which secret made them, and having committed to `Yb`, an attacker cannot later rework it for a second guess.
 
 ### Noise `XXpsk3` carries it
 
-CPace produces a shared secret, but not the long-term identities each side should remember. Noise's `XX` pattern does that: both static keys travel inside the handshake, encrypted, so the client learns the host's identity key without having to know it beforehand. The `psk3` modifier mixes the first 32 bytes of the ISK into the third message, so that message decrypts only if both sides used the same PIN.
+CPace produces a shared secret, but not the long-term identities each side should remember. Noise's `XX` pattern does that: both static keys travel inside the handshake, encrypted, so the client learns and verifies the host's static key against the link's `fp`. The `psk3` modifier mixes the first 32 bytes of the ISK into the third message, so that message decrypts only if both sides used the same pairing secret.
 
 ```mermaid
 sequenceDiagram
     participant C as Client
     participant R as Relay
     participant H as runnerd (host)
-    Note over C: make this host's X25519 key,<br/>pick sid and CPace scalar a
+    Note over H: user opens 5-min window → 16 B secret k in memory
+    Note over C: parse runner://pair link (fp, k, r),<br/>make this host's X25519 key, pick sid and scalar a
     C->>R: pair 0x03: sid, Ya, Noise msg 1 (→ e)
     R->>H: channel 17: the same bytes
-    Note over H: no PIN → reject noPin<br/>locked → reject pinLocked<br/>else ISK from Ya and the stored PIN
+    Note over H: window closed/expired/burned → reject noPin (before CPace)<br/>else ISK from Ya and window secret k
     H->>R: pairReply 0x04: Yb, Noise msg 2 (← e, ee, s, es)
     R->>C: the same bytes
-    Note over C: ISK from Yb and the typed PIN<br/>PSK = ISK[0..32]
+    Note over C: verify host static key == link fp;<br/>ISK from Yb and k → PSK = ISK[0..32]
     C->>R: pairFinish 0x05: Noise msg 3 (→ s, se, psk)<br/>payload: the client's device name
     R->>H: the same bytes
-    Note over H: PSK = ISK[0..32]; read msg 3<br/>fails → wrongPin, 5th → pinLocked<br/>ok → record the device's key and name
+    Note over H: check window generation & commit guard;<br/>PSK = ISK[0..32]; read msg 3<br/>fails → wrongPin (5th failure burns window)<br/>ok → persist trust, consume_success() closes window
     H->>C: first data frame 0x06
-    Note over C: it decrypts, so the host knew the PIN:<br/>keep the host's key
+    Note over C: it decrypts, so the host knew k:<br/>save ClientKey + remote-computers.json together
 ```
 
 Five details are easy to miss:
 
-- **The client trusts the host's key only after the host's first `data` frame decrypts.** Message 2 carries a static key before any PIN has entered the handshake, so on its own it proves nothing. Only a host that derived the same ISK can produce a frame the client can open.
-- **A failed authentication counts as a wrong PIN.** The host cannot tell a wrong PIN from a tampered message, so both count toward the lock. Malformed frames and invalid points do not (`channels.rs`, `authorize`).
-- **Attempts are serialized.** The host checks the lock again before reading each `pairFinish` and reads them one at a time, so five parallel attempts cannot slip past the fifth failure.
-- **Weak PINs remain a user choice.** Shared detection identifies repeated single digits, ascending/descending runs and a short list of common PINs. Settings and the CLI warn that the PIN could be guessed within five tries, then require an explicit confirmation to keep it. The host validates only the six-digit ASCII format; no confirmation flag or new wire field is introduced. CPace still allows one online guess per attempt.
-- **Pending pairings are invalidated.** Set PIN, disabling remote access, sign-out and identity reset advance a generation checked before `pairFinish` and after the trust save. Before an invalidating command saves its other changes or reports success, the ordered trust writer durably removes unconfirmed devices and prevents older snapshots from restoring them. Save failure reports an error and restarts the remote task. This protects a fresh process loading trust from disk as well as delayed completions within the process; the generation stays distinct across remote-task restarts. Already authenticated channels remain usable after a PIN change.
+- **The client trusts the host's key only after both the link fingerprint check and the host's first `data` frame decrypt.** Message 2 carries a static key before the secret has entered the handshake; verifying it against `link.fingerprint` and decrypting the first `data` frame proves the host held both the pinned identity key and the open window's secret.
+- **Wire reject reasons stay compatible with `0.21.x`.** A `pair` (`0x03`) frame arriving when no window is open (closed, expired, or burned) is rejected with `noPin` before CPace runs, so an older `0.21.x` client attempting to pair gets its existing "no PIN" message instead of a protocol error. A mismatched or replaced secret gets `wrongPin`; `pinLocked` is no longer sent. New clients render `noPin` as "Pairing isn't open on {computer}. Choose Pair a device there." and `wrongPin` as "This pairing link has expired or was replaced."
+- **Single-use and 5-failure burn are enforced atomically.** `PairingWindow::begin_commit` allows only one concurrent `pairFinish` to commit a trust write per window generation, and `consume_success` closes and zeroizes the window once `TrustWrites` has durably persisted the new device (aborting commit on a save failure so the window isn't wedged). Five failed confirmations (`wrongPin` or damaged `pairFinish`) burn the window and zeroize its secret; malformed frames do not count.
+- **Invalidation is immediate.** Calling `remote_pair_open` again (**New link** / Regenerate), calling `remote_pair_close` (**Done**), letting the 5-minute window expire (including across sleep via wall-clock checks), or hitting the 5-failure burn immediately closes the window, zeroizes the secret and advances the generation so any in-flight `pairFinish` fails before writing trust while already authenticated `IK` channels remain untouched. Pausing remote access, signing out, resetting identity or shutting down `runnerd` also closes the pairing window and tears down active connections (and resetting identity clears paired devices).
+- **No re-pairing on upgrade.** `Identity` and `remote-trust.json` keep their `version: 1` shapes (`record_paired` resets `failed_pins = 0` and `pin_locked = false` without refusing on a legacy lock), `ClientKeys` and Noise `IK` stay byte-for-byte unchanged, and `Client::pair_link` saves the new `ClientKey` and `remote-computers.json` entry together.
 
-Code: `channel/cpace.rs`; `channel/handshake.rs`, `HostPair::start` and `HostPair::finish` for the host, `BrowserPair` for the client; `runner-daemon/src/remote/channels.rs`, `authorize`, for the lock and recording the device; `remote/client/route.rs`, `pair`, for the client.
+Code: `crates/runner-core/src/remote/pairing_uri.rs`; `channel/cpace.rs`; `channel/handshake.rs`, `HostPair::start` and `HostPair::finish` for the host, `BrowserPair` for the client; `crates/runner-daemon/src/remote/pairing_window.rs` and `channels.rs`, `authorize`, for the window lifecycle and recording the device; `remote/client/mod.rs`, `pair_link`, and `remote/client/route.rs`, `pair`, for the client.
 
 ## 5. Connecting again: Noise `IK`
 
-A paired client already knows the host's static key, so it uses Noise's `IK` pattern, one round trip with no PIN:
+A paired client already knows the host's static key, so it uses Noise's `IK` pattern, one round trip with no pairing window required:
 
 ```mermaid
 sequenceDiagram
@@ -307,6 +306,7 @@ On macOS, `IORegisterForSystemPower` also drives explicit sleep disconnect and D
 
 | Constant | Value | Code |
 | --- | --- | --- |
+| Pairing window TTL, max failures | 300 s; 5 failed confirmations burn the window | `remote/pairing_window.rs`, `PAIRING_WINDOW_TTL`, `MAX_PAIRING_FAILURES` |
 | Output merge window | 5 ms after the last `output` | `companion/mod.rs`, `OUTPUT_WINDOW` |
 | Overview push | at most every 250 ms | `companion/mod.rs`, `Adapter::changed` |
 | Terminal chunk | 32 KiB | `companion/mod.rs`, `TERMINAL_CHUNK_SIZE` |
@@ -335,16 +335,16 @@ On macOS, `IORegisterForSystemPower` also drives explicit sleep disconnect and D
 
 ## 12. What the relay can and cannot do
 
-It **can** see that a channel exists, its sizes and its timing; drop, delay or close it; refuse to route; and forge or drop a `reject`, which travels in the clear. A client only shows a reject, and pairing again after a forged `unknownDevice` costs nothing beyond the PIN dialog.
+It **can** see that a channel exists, its sizes and its timing; drop, delay or close it; refuse to route; and forge or drop a `reject`, which travels in the clear. A client only shows a reject, and pairing again after a forged `unknownDevice` costs nothing beyond opening a fresh pairing link.
 
-It **cannot** read a message, learn the PIN, test PIN guesses offline, pose as a paired host to a client that has pinned its key, or pose as a client to a host without that client's key. An attacker who intercepts a pairing gets one PIN guess per attempt, and the host locks after five.
+It **cannot** read a message, learn the pairing secret, test guesses offline, pose as a paired host to a client that has pinned its key, or pose as a client to a host without that client's key. An attacker who intercepts a pairing gets at most one guess per attempt while a window is open, and five failures burn the window.
 
-It also ships no code into either end. Both are Runner, installed from Runner's signed releases, which is why the client is not a browser: a page the service sends is code the service can change, and a compromised service could have served one that reads the PIN as it is typed or types into a paired terminal. What is left is the ordinary trust in the Runner build you installed. The spec's Clients are Runner apps and Client trust sections have the full model.
+It also ships no code into either end. Both are Runner, installed from Runner's signed releases, which is why the client is not a browser: a page the service sends is code the service can change, and a compromised service could have served one that steals the pairing link or types into a paired terminal. What is left is the ordinary trust in the Runner build you installed. The spec's Clients are Runner apps and Client trust sections have the full model.
 
 ## Reading path
 
 1. `crates/runner-core/src/companion/channel/mod.rs`: frame kinds, rejects, limits, `wrap` and `unwrap`. Short, and it names everything else.
-2. `channel/cpace.rs`, then `channel/handshake.rs`: the PIN exchange and both Noise patterns, from both ends.
+2. `crates/runner-core/src/remote/pairing_uri.rs`, `channel/cpace.rs`, then `channel/handshake.rs`: the `runner://pair` URI and QR matrix, the CPace exchange and both Noise patterns, from both ends.
 3. `channel/records.rs`: records and credit.
 4. `channel/tests.rs` with `channel/vectors/channel.json`: a complete pairing, connect, wrong PIN and record sequence, byte for byte.
 5. `crates/runner-daemon/src/remote/mod.rs`, `run`, from `ChannelOpen`: where `/relay/host`'s frames reach the channels and where every outgoing frame is written.
