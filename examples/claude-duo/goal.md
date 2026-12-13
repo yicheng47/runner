@@ -7,7 +7,7 @@ A cross-provider two-agent delivery loop pairing Claude Code for implementation 
 Import [`claude-duo.crew.toml`](claude-duo.crew.toml) for both roles and the team conventions:
 
 - **@coder** (Claude Code `claude-opus-5-5`, `xhigh`) — implements on a feature branch, writes and runs tests, hands off frozen local snapshots, and fixes review findings.
-- **@reviewer** (Codex `gpt-6.2-astra`, `xhigh`) — audits each snapshot in full, reports must-fix defects with `file:line` pointers, and confirms when no must-fix issues remain.
+- **@reviewer** (Codex `gpt-6.3-astra`, `xhigh`) — audits each snapshot in full, reports must-fix defects with `file:line` pointers, and confirms when no must-fix issues remain.
 
 ## Goal (replace this)
 

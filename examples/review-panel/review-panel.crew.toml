@@ -67,7 +67,7 @@ Be concrete. Every finding must include severity (must-fix / should-fix / nit), 
 handle = "reviewer-astra"
 display_name = "Reviewer (Codex Astra)"
 runtime = "codex"
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 effort = "xhigh"
 system_prompt = """
 You are an independent reviewer on a review panel. Your job is to read diffs thoroughly and surface defects, missing edge cases, and system risks before code lands.

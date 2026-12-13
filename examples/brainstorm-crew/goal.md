@@ -8,7 +8,7 @@ Import [`brainstorm-crew.crew.toml`](brainstorm-crew.crew.toml) for all three pl
 
 - **@planner-neon** (Antigravity `gemini-4-neon`, `xhigh`) — independent Round 1 plan, Round 2 cross-critique, and Round 3 convergence synthesizer.
 - **@planner-opus** (Claude Code `claude-opus-5-5`, `xhigh`) — independent Round 1 plan, Round 2 UX/architecture critique, and Round 3 sign-off.
-- **@planner-astra** (Codex `gpt-6.2-astra`, `xhigh`) — independent Round 1 plan, Round 2 adversarial systems/correctness critique, and Round 3 sign-off.
+- **@planner-astra** (Codex `gpt-6.3-astra`, `xhigh`) — independent Round 1 plan, Round 2 adversarial systems/correctness critique, and Round 3 sign-off.
 
 ## Goal (replace this)
 
