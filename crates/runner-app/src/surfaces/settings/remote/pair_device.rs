@@ -74,7 +74,6 @@ pub(super) struct PairDeviceDialog {
     pub(super) generation: u64,
     pub(super) error: Option<String>,
     seen_open_status: bool,
-    opened_at: chrono::DateTime<chrono::Utc>,
     pub(super) closed_reason: Option<ClosedReason>,
     pub(super) copy_focus: gpui::FocusHandle,
     pub(super) regenerate_focus: gpui::FocusHandle,
@@ -244,7 +243,6 @@ impl NativeRoot {
             generation,
             error: None,
             seen_open_status: false,
-            opened_at: chrono::Utc::now(),
             closed_reason: None,
             copy_focus,
             regenerate_focus,
@@ -316,7 +314,6 @@ impl NativeRoot {
                             dialog.error = None;
                             dialog.closed_reason = None;
                             dialog.seen_open_status = already_seen;
-                            dialog.opened_at = chrono::Utc::now();
                             dialog.copied = false;
                             dialog.copy_focus.focus(window, cx);
                         }
@@ -378,7 +375,6 @@ impl NativeRoot {
         };
         let store = self.app_store.read(cx);
         let status = store.remote_status.as_ref();
-        let trust = store.remote_trust.as_ref();
 
         if status.is_some_and(|s| {
             let lan_ready = matches!(s.lan, LanListenerStatus::Listening { .. });
@@ -394,15 +390,6 @@ impl NativeRoot {
         if let Some(opened) = &dialog.opened {
             if chrono::Utc::now() >= opened.expires_at {
                 dialog.mark_closed(ClosedReason::Expired);
-                return;
-            }
-            if trust.is_some_and(|t| {
-                t.devices
-                    .iter()
-                    .any(|device| device.paired_at > dialog.opened_at)
-            }) && status.is_some_and(|s| matches!(s.pairing_window, PairingWindowStatus::Closed))
-            {
-                dialog.mark_closed(ClosedReason::Paired);
                 return;
             }
             if let Some(status) = status {
@@ -424,10 +411,11 @@ impl NativeRoot {
         }
     }
 
-    pub(crate) fn note_remote_device_paired_for_dialog(&mut self) {
+    pub(crate) fn note_remote_device_paired_for_dialog(&mut self, cx: &mut Context<Self>) {
         if let Some(dialog) = self.settings_page.remote.pair_device.as_mut() {
             if dialog.opened.is_some() {
                 dialog.mark_closed(ClosedReason::Paired);
+                cx.notify();
             }
         }
     }

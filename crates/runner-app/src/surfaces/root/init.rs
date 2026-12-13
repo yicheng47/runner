@@ -513,6 +513,14 @@ impl NativeRoot {
             _updater_subscription: cx.observe_in(&updater, window, |root, _, window, cx| {
                 root.handle_updater_change(window, cx);
             }),
+            _remote_pairing_subscription: cx.subscribe(
+                &app_store,
+                |this, _, pairing: &app_store::RemotePairing, cx| {
+                    if pairing.consumed_window {
+                        this.note_remote_device_paired_for_dialog(cx);
+                    }
+                },
+            ),
             _store_subscription: cx.observe_in(&app_store, window, |this, _, window, cx| {
                 this.leave_other_computers_when_signed_out(window, cx);
                 let prev_tab = (this.route == AppRoute::Chat && this.remote_client.is_local())

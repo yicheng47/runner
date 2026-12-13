@@ -243,6 +243,19 @@ impl runner_core::protocol::Transport for RemoteRequests {
                 calls.push("trust");
                 Response::remote_trust(Ok(self.trust.lock().unwrap().clone()))
             }
+            Request::remote_set_pin { pin } => {
+                calls.push("set pin");
+                assert_eq!(pin.0.len(), 6);
+                let mut trust = self.trust.lock().unwrap();
+                trust.pin_set = true;
+                Response::remote_set_pin(Ok(trust.clone()))
+            }
+            Request::remote_unlock_pin {} => {
+                calls.push("unlock pin");
+                let mut trust = self.trust.lock().unwrap();
+                trust.pin_locked = false;
+                Response::remote_unlock_pin(Ok(trust.clone()))
+            }
             Request::remote_enroll_start {
                 origin,
                 confirm_account,
@@ -492,6 +505,7 @@ fn this_computer_card_shows_fingerprint_copy_and_pair_a_device_state() {
                     store.remote_trust = Some(RemoteTrust {
                         fingerprint: Some("630d cd29 66c4 3366 9112".into()),
                         devices: Vec::new(),
+                        ..Default::default()
                     });
                     cx.notify();
                 });
@@ -1007,6 +1021,7 @@ fn pair_device_modal_opens_copies_regenerates_closes_and_renders_in_both_languag
                                     connected_route: None,
                                 })
                                 .collect(),
+                            ..Default::default()
                         });
                         cx.notify();
                     });
@@ -1213,18 +1228,21 @@ fn pair_device_modal_drops_secret_on_remote_close_pairing_or_escape() {
         })
         .unwrap();
 
-    // Reopen, then verify a paired toast drops the secret and marks Paired.
+    // Reopen, then verify a link-consumed RemotePairing event drops the secret and marks Paired
+    // while keeping PIN pairings from consuming the open QR window.
     window
         .update(&mut cx, |root, window, cx| {
             root.remote_open_pair_device(window, cx);
         })
         .unwrap();
     cx.run_until_parked();
-    window
-        .update(&mut cx, |root, _, cx| {
-            root.show_remote_pairing_toast("MacBook Air paired", cx);
-        })
-        .unwrap();
+    store.update(&mut cx, |_, cx| {
+        cx.emit(crate::app_store::RemotePairing {
+            name: "MacBook Air".into(),
+            fingerprint: "link-fp".into(),
+            consumed_window: true,
+        });
+    });
     cx.run_until_parked();
     window
         .read_with(&cx, |root, _| {
@@ -1250,6 +1268,214 @@ fn pair_device_modal_drops_secret_on_remote_close_pairing_or_escape() {
         })
         .unwrap();
     assert!(requests.calls.lock().unwrap()[calls_before..].contains(&"pair close"));
+}
+
+#[test]
+fn pin_pairing_leaves_open_qr_window_active_for_done_and_real_link_marks_paired() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let requests = std::sync::Arc::new(RemoteRequests::default());
+    let connected_status = RemoteStatus {
+        state: RemoteState::Connected {
+            since: chrono::Utc::now(),
+        },
+        account: Some(runner_core::remote::RemoteAccount {
+            username: "jason".into(),
+            display_name: "Jason".into(),
+        }),
+        host_id: Some("42".into()),
+        host_name: Some("Mac Studio".into()),
+        fingerprint: Some("630d cd29 66c4 3366 9112".into()),
+        ..Default::default()
+    };
+    *requests.status.lock().unwrap() = connected_status.clone();
+    let window = switch_window(&mut cx, &store, temp.path(), "pair-device-pin-vs-link");
+    cx.run_until_parked();
+    store.update(&mut cx, |store, cx| {
+        store.client = DaemonClient::new(requests.clone());
+        store.remote_status = Some(connected_status.clone());
+        store.remote_trust = Some(RemoteTrust {
+            fingerprint: connected_status.fingerprint.clone(),
+            pin_set: true,
+            ..Default::default()
+        });
+        cx.notify();
+    });
+
+    // 1. Open Pair a device; a relay PIN pairing (plus its in-app toast and trust update) must
+    //    leave the QR/link open so Done actually closes the unused daemon pairing window.
+    window
+        .update(&mut cx, |root, window, cx| {
+            root.route = crate::AppRoute::Settings;
+            root.settings_page.pane = SettingsPane::Remote;
+            root.remote_open_pair_device(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let open_window = requests.status.lock().unwrap().pairing_window.clone();
+    store.update(&mut cx, |store, cx| {
+        store.remote_status.as_mut().unwrap().pairing_window = open_window;
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let now = chrono::Utc::now();
+    store.update(&mut cx, |store, cx| {
+        store
+            .remote_trust
+            .as_mut()
+            .unwrap()
+            .devices
+            .push(runner_core::remote::PairedDevice {
+                fingerprint: "1111 2222 3333 4444 5555".into(),
+                name: "MacBook Air".into(),
+                public_key: String::new(),
+                paired_at: now + chrono::Duration::seconds(1),
+                last_seen_at: now + chrono::Duration::seconds(1),
+                connected: true,
+                kind: runner_core::remote::DeviceKind::Computer,
+                connected_route: Some(runner_core::remote::RouteKind::Relay),
+            });
+        cx.emit(crate::app_store::RemotePairing {
+            name: "MacBook Air".into(),
+            fingerprint: "1111 2222 3333 4444 5555".into(),
+            consumed_window: false,
+        });
+        cx.notify();
+    });
+    window
+        .update(&mut cx, |root, _, cx| {
+            root.show_remote_pairing_toast("MacBook Air can now reach this computer.", cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    assert!(
+        visual.debug_bounds("REMOTE_PAIR_QR_CANVAS").is_some(),
+        "PIN pairing must not consume or hide the open pairing window"
+    );
+    window
+        .read_with(&cx, |root, _| {
+            let dialog = root.settings_page.remote.pair_device.as_ref().unwrap();
+            assert!(dialog.opened.is_some());
+            assert!(dialog.closed_reason.is_none());
+        })
+        .unwrap();
+
+    let calls_before = requests.calls.lock().unwrap().len();
+    window
+        .update(&mut cx, |root, window, cx| {
+            root.remote_close_pair_device(Some(window), cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(
+        requests.calls.lock().unwrap()[calls_before..].contains(&"pair close"),
+        "Done after a PIN pairing must still close the unused pairing window"
+    );
+
+    // 2. PIN pairing followed by a later window close (e.g. 5 failed link attempts burning the
+    //    window) must show Closed, never falsely inferring Paired from the PIN-paired device.
+    window
+        .update(&mut cx, |root, window, cx| {
+            root.remote_open_pair_device(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let open_window = requests.status.lock().unwrap().pairing_window.clone();
+    store.update(&mut cx, |store, cx| {
+        store.remote_status.as_mut().unwrap().pairing_window = open_window;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    store.update(&mut cx, |store, cx| {
+        store
+            .remote_trust
+            .as_mut()
+            .unwrap()
+            .devices
+            .push(runner_core::remote::PairedDevice {
+                fingerprint: "aaaa bbbb cccc dddd eeee".into(),
+                name: "Linux Box".into(),
+                public_key: String::new(),
+                paired_at: chrono::Utc::now() + chrono::Duration::seconds(2),
+                last_seen_at: chrono::Utc::now() + chrono::Duration::seconds(2),
+                connected: true,
+                kind: runner_core::remote::DeviceKind::Computer,
+                connected_route: Some(runner_core::remote::RouteKind::Relay),
+            });
+        cx.emit(crate::app_store::RemotePairing {
+            name: "Linux Box".into(),
+            fingerprint: "aaaa bbbb cccc dddd eeee".into(),
+            consumed_window: false,
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    store.update(&mut cx, |store, cx| {
+        store.remote_status.as_mut().unwrap().pairing_window =
+            runner_core::remote::PairingWindowStatus::Closed;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    window
+        .read_with(&cx, |root, _| {
+            let dialog = root.settings_page.remote.pair_device.as_ref().unwrap();
+            assert!(dialog.opened.is_none());
+            assert!(
+                dialog.closed_reason == Some(pair_device::ClosedReason::Closed),
+                "a burned/closed window after PIN pairing must report Closed, not Paired"
+            );
+        })
+        .unwrap();
+
+    // 3. A real link/QR pairing (`consumed_window: true`) marks Paired and clears opened so Done
+    //    does not issue a redundant close RPC.
+    window
+        .update(&mut cx, |root, window, cx| {
+            root.remote_open_pair_device(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let open_window = requests.status.lock().unwrap().pairing_window.clone();
+    store.update(&mut cx, |store, cx| {
+        store.remote_status.as_mut().unwrap().pairing_window = open_window;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    store.update(&mut cx, |store, cx| {
+        cx.emit(crate::app_store::RemotePairing {
+            name: "iPhone".into(),
+            fingerprint: "9999 8888 7777 6666 5555".into(),
+            consumed_window: true,
+        });
+        store.remote_status.as_mut().unwrap().pairing_window =
+            runner_core::remote::PairingWindowStatus::Closed;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(visual.debug_bounds("REMOTE_PAIR_QR_CANVAS").is_none());
+    window
+        .read_with(&cx, |root, _| {
+            let dialog = root.settings_page.remote.pair_device.as_ref().unwrap();
+            assert!(dialog.opened.is_none());
+            assert!(dialog.closed_reason == Some(pair_device::ClosedReason::Paired));
+        })
+        .unwrap();
+    let calls_before = requests.calls.lock().unwrap().len();
+    window
+        .update(&mut cx, |root, window, cx| {
+            root.remote_close_pair_device(Some(window), cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(
+        !requests.calls.lock().unwrap()[calls_before..].contains(&"pair close"),
+        "Done after a link-consumed window should not send an extra pair close"
+    );
 }
 
 #[test]
@@ -1859,6 +2085,7 @@ fn computers_table_route_column_routes_popover_and_edit_direct_address() {
                     kind: runner_core::remote::DeviceKind::Phone,
                     connected_route: Some(RouteKind::Lan),
                 }],
+                ..Default::default()
             });
             store.remote_clients.update(cx, |clients, cx| {
                 clients.computers = vec![studio.clone()];
@@ -2048,5 +2275,148 @@ fn computers_table_route_column_routes_popover_and_edit_direct_address() {
             requests.endpoint_requests.lock().unwrap().last(),
             Some(&(studio.id.clone(), RouteKind::Lan, None, None))
         );
+    }
+}
+
+#[test]
+fn relay_pin_states_setup_weak_warning_unlock_and_sign_in_prompt_work() {
+    use gpui::EntityInputHandler as _;
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    for variant in [
+        theme::ThemeVariant::Carbon,
+        theme::ThemeVariant::RunnerLight,
+    ] {
+        theme::set_active_variant(variant);
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        let requests = std::sync::Arc::new(RemoteRequests::default());
+        let connected = RemoteStatus {
+            state: RemoteState::Connected {
+                since: chrono::Utc::now(),
+            },
+            account: Some(runner_core::remote::RemoteAccount {
+                username: "jason".into(),
+                display_name: "Jason".into(),
+            }),
+            host_id: Some("42".into()),
+            host_name: Some("Mac Studio".into()),
+            fingerprint: Some("630d cd29 66c4 3366 9112".into()),
+            ..Default::default()
+        };
+        *requests.status.lock().unwrap() = connected.clone();
+        *requests.trust.lock().unwrap() = RemoteTrust {
+            fingerprint: Some("630d cd29 66c4 3366 9112".into()),
+            pin_set: false,
+            pin_locked: false,
+            devices: Vec::new(),
+        };
+        let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+        let window = switch_window(&mut cx, &store, temp.path(), "relay-pin");
+        cx.run_until_parked();
+        store.update(&mut cx, |store, cx| {
+            store.client = DaemonClient::new(requests.clone());
+            store.remote_status = Some(connected.clone());
+            store.remote_trust = Some(requests.trust.lock().unwrap().clone());
+            cx.notify();
+        });
+        window
+            .update(&mut cx, |root, _, cx| {
+                root.route = crate::AppRoute::Settings;
+                root.settings_page.pane = SettingsPane::Remote;
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+
+        // 1. No PIN set -> Finish setup: set a PIN row with Set PIN button.
+        assert!(visual.debug_bounds("REMOTE_PIN_SETUP_ROW").is_some());
+        assert!(visual.debug_bounds("REMOTE_PIN_SET").is_some());
+        assert!(visual.debug_bounds("REMOTE_PIN_LOCKED_ROW").is_none());
+
+        // 2. Open Set PIN, enter weak PIN twice -> weak-PIN warning, then confirm weak PIN
+        //    -> saves via remote_set_pin and transitions to Change PIN.
+        let set_btn = visual.debug_bounds("REMOTE_PIN_SET").unwrap();
+        visual.simulate_click(set_btn.center(), Default::default());
+        cx.run_until_parked();
+        assert!(visual.debug_bounds("REMOTE_PIN_DIALOG").is_some());
+        assert!(visual.debug_bounds("REMOTE_PIN_STEP_0").is_some());
+        window
+            .update(&mut cx, |root, window, cx| {
+                let field = root.settings_page.remote.pin.as_ref().unwrap().fields[0].clone();
+                field.update(cx, |f, cx| {
+                    f.replace_text_in_range(None, "123456", window, cx)
+                });
+                root.remote_advance_pin(window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(visual.debug_bounds("REMOTE_PIN_STEP_1").is_some());
+        window
+            .update(&mut cx, |root, window, cx| {
+                let field = root.settings_page.remote.pin.as_ref().unwrap().fields[1].clone();
+                field.update(cx, |f, cx| {
+                    f.replace_text_in_range(None, "123456", window, cx)
+                });
+                root.remote_advance_pin(window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(visual.debug_bounds("REMOTE_PIN_WARNING").is_some());
+        let use_btn = visual.debug_bounds("REMOTE_PIN_PRIMARY").unwrap();
+        visual.simulate_click(use_btn.center(), Default::default());
+        cx.run_until_parked();
+        assert!(visual.debug_bounds("REMOTE_PIN_DIALOG").is_none());
+        assert!(requests.calls.lock().unwrap().contains(&"set pin"));
+        assert!(visual.debug_bounds("REMOTE_PIN_ROW").is_some());
+        assert!(visual.debug_bounds("REMOTE_PIN_CHANGE").is_some());
+
+        // 3. Locked state shows Unlock warning + Change PIN, and Unlock calls remote_unlock_pin.
+        requests.trust.lock().unwrap().pin_locked = true;
+        store.update(&mut cx, |store, cx| {
+            store.apply_remote_trust(requests.trust.lock().unwrap().clone(), true);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(visual.debug_bounds("REMOTE_PIN_LOCKED_ROW").is_some());
+        assert!(visual.debug_bounds("REMOTE_PIN_UNLOCK").is_some());
+        assert!(visual.debug_bounds("REMOTE_PIN_CHANGE").is_some());
+        assert!(visual.debug_bounds("GLOBAL_TOAST").is_some());
+        let unlock_btn = visual.debug_bounds("REMOTE_PIN_UNLOCK").unwrap();
+        visual.simulate_click(unlock_btn.center(), Default::default());
+        cx.run_until_parked();
+        assert!(requests.calls.lock().unwrap().contains(&"unlock pin"));
+        assert!(visual.debug_bounds("REMOTE_PIN_LOCKED_ROW").is_none());
+        assert!(visual.debug_bounds("REMOTE_PIN_CHANGE").is_some());
+
+        // 4. Sign-in without a PIN auto-opens Set PIN; Cancel leaves Finish setup in place.
+        requests.trust.lock().unwrap().pin_set = false;
+        requests.trust.lock().unwrap().pin_locked = false;
+        *requests.status.lock().unwrap() = RemoteStatus::default();
+        store.update(&mut cx, |store, cx| {
+            store.remote_status = Some(RemoteStatus::default());
+            store.remote_trust = Some(requests.trust.lock().unwrap().clone());
+            cx.notify();
+        });
+        window
+            .update(&mut cx, |root, _, cx| {
+                root.remote_connect(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        store.update(&mut cx, |store, cx| {
+            store.apply_remote_status(connected.clone(), true);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(
+            visual.debug_bounds("REMOTE_PIN_DIALOG").is_some(),
+            "variant {variant:?}: Set PIN must auto-open after sign-in without a PIN"
+        );
+        let cancel_btn = visual.debug_bounds("REMOTE_PIN_SECONDARY").unwrap();
+        visual.simulate_click(cancel_btn.center(), Default::default());
+        cx.run_until_parked();
+        assert!(visual.debug_bounds("REMOTE_PIN_DIALOG").is_none());
+        assert!(visual.debug_bounds("REMOTE_PIN_SETUP_ROW").is_some());
     }
 }

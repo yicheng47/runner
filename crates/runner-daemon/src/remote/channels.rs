@@ -101,6 +101,27 @@ pub(super) enum Event {
         reason: &'static str,
     },
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PendingScope {
+    All,
+    Pin,
+    Link,
+}
+
+enum ActivePair {
+    Pin {
+        pair: HostPair,
+        pairing_generation: u64,
+        pin_generation: u64,
+    },
+    Link {
+        pair: HostPair,
+        pairing_generation: u64,
+        link_generation: u64,
+        window_generation: u64,
+    },
+}
+
 pub(super) struct Completion {
     channel: u32,
     instance: u64,
@@ -109,6 +130,8 @@ pub(super) struct Completion {
     saved: bool,
     paired: Option<(remote::PairedDevice, Option<u64>)>,
     pairing_generation: Option<u64>,
+    pin_generation: Option<u64>,
+    link_generation: Option<u64>,
     window_generation: Option<u64>,
     _permit: Option<OwnedSemaphorePermit>,
 }
@@ -134,7 +157,7 @@ struct Entry {
     closing: Option<oneshot::Sender<companion::ClosingReason>>,
     budget: Arc<Semaphore>,
     abort: AbortHandle,
-    pair: Option<(HostPair, u64, u64)>,
+    pair: Option<ActivePair>,
     fingerprint: Option<String>,
     ready: bool,
     deadline: Instant,
@@ -167,6 +190,7 @@ struct PendingDevice {
     instance: u64,
     count: usize,
     confirmed: bool,
+    by_pin: bool,
 }
 impl Default for TrustWrites {
     fn default() -> Self {
@@ -213,13 +237,21 @@ impl TrustWrites {
         self: &Arc<Self>,
         mut trust: Trust,
         root: std::path::PathBuf,
+        scope: PendingScope,
     ) -> Result<Vec<String>, &'static str> {
         let removed: Vec<_> = self
             .unconfirmed
             .lock()
             .unwrap()
             .iter()
-            .filter(|(_, pending)| !pending.confirmed)
+            .filter(|(_, pending)| {
+                !pending.confirmed
+                    && match scope {
+                        PendingScope::All => true,
+                        PendingScope::Pin => pending.by_pin,
+                        PendingScope::Link => !pending.by_pin,
+                    }
+            })
             .map(|(fingerprint, _)| fingerprint.clone())
             .collect();
         trust
@@ -285,7 +317,13 @@ impl TrustWrites {
         };
         let mut current = completion
             .pairing_generation
-            .is_none_or(|generation| generation == machine.pairing_generation);
+            .is_none_or(|generation| generation == machine.pairing_generation)
+            && completion
+                .pin_generation
+                .is_none_or(|generation| generation == machine.pin_generation)
+            && completion
+                .link_generation
+                .is_none_or(|generation| generation == machine.link_generation);
         if let Some((device, Some(token))) = &completion.paired {
             let mut unconfirmed = self.unconfirmed.lock().unwrap();
             let pending = unconfirmed
@@ -320,12 +358,17 @@ impl TrustWrites {
             }
             completion.result = Err(Reject::BadHandshake);
         } else if let Some((device, _)) = &completion.paired {
+            let consumed_window = completion.window_generation.is_some();
             if let Some(window_generation) = completion.window_generation {
                 pairing_window.consume_success(window_generation);
             }
             events.emit(
                 "remote/paired",
-                &serde_json::json!({"name":device.name,"fingerprint":device.fingerprint}),
+                &serde_json::json!({
+                    "name": device.name,
+                    "fingerprint": device.fingerprint,
+                    "consumed_window": consumed_window,
+                }),
             );
         }
         let owner = relay_routes
@@ -814,8 +857,7 @@ impl Channels {
                     .get_mut(&channel)
                     .filter(|entry| entry.instance == instance)?;
                 let previous = machine.trust.clone();
-                let mut paired = false;
-                let mut window_generation = None;
+                let mut paired: Option<PairedMeta> = None;
                 let mut unconfirmed = self.writes.unconfirmed.lock().unwrap();
                 let result = authorize(
                     entry,
@@ -824,13 +866,12 @@ impl Channels {
                     pairing_window,
                     clock,
                     &mut paired,
-                    &mut window_generation,
                     &unconfirmed,
                 );
                 let mut pairing = None;
                 if let Ok((Some(_), _, fingerprint)) = &result {
                     entry.fingerprint = Some(fingerprint.clone());
-                    if paired {
+                    if let Some(meta) = paired {
                         let token = if !previous
                             .devices
                             .iter()
@@ -842,6 +883,7 @@ impl Channels {
                                     instance,
                                     count: 1,
                                     confirmed: false,
+                                    by_pin: meta.by_pin,
                                 },
                             );
                             Some(instance)
@@ -861,7 +903,10 @@ impl Channels {
                     }
                 }
                 drop(unconfirmed);
-                let needs_save = paired || machine.trust.devices != previous.devices;
+                let needs_save = paired.is_some()
+                    || machine.trust.devices != previous.devices
+                    || machine.trust.failed_pins != previous.failed_pins
+                    || machine.trust.pin_locked != previous.pin_locked;
                 let mut completion = Completion {
                     channel,
                     instance,
@@ -869,8 +914,14 @@ impl Channels {
                     result,
                     saved: !needs_save,
                     paired: pairing,
-                    pairing_generation: paired.then_some(machine.pairing_generation),
-                    window_generation,
+                    pairing_generation: paired.map(|_| machine.pairing_generation),
+                    pin_generation: paired
+                        .filter(|meta| meta.by_pin)
+                        .map(|_| machine.pin_generation),
+                    link_generation: paired
+                        .filter(|meta| !meta.by_pin)
+                        .map(|_| machine.link_generation),
+                    window_generation: paired.and_then(|meta| meta.window_generation),
                     _permit: None,
                 };
                 if needs_save {
@@ -899,6 +950,22 @@ impl Channels {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PairedMeta {
+    by_pin: bool,
+    window_generation: Option<u64>,
+}
+
+fn random_cpace_scalar() -> [u8; 32] {
+    let mut scalar: [u8; 32] = rand::random();
+    scalar[31] &= 15;
+    while scalar == [0; 32] {
+        scalar = rand::random();
+        scalar[31] &= 15;
+    }
+    scalar
+}
+
 type Authorized = Result<(Option<Transport>, Option<Vec<u8>>, String), Reject>;
 #[allow(clippy::too_many_arguments)]
 fn authorize(
@@ -907,21 +974,67 @@ fn authorize(
     machine: &mut Machine,
     pairing_window: &PairingWindow,
     clock: &Clock,
-    paired: &mut bool,
-    window_generation: &mut Option<u64>,
+    paired: &mut Option<PairedMeta>,
     unconfirmed: &HashMap<String, PendingDevice>,
 ) -> Authorized {
     if Instant::now() >= entry.deadline {
         return Err(Reject::BadHandshake);
     }
     match entry.pair.take() {
-        Some((pair, generation, win_gen)) => {
+        Some(ActivePair::Pin {
+            pair,
+            pairing_generation,
+            pin_generation,
+        }) => {
+            if pairing_generation != machine.pairing_generation
+                || pin_generation != machine.pin_generation
+            {
+                return Err(Reject::BadHandshake);
+            }
+            if machine.trust.pin_locked {
+                return Err(Reject::PinLocked);
+            }
+            match pair.finish(frame) {
+                Ok((transport, device)) => {
+                    machine
+                        .trust
+                        .record_paired_pin(&device.public_key, device.name, clock.now())
+                        .map_err(|_| Reject::BadHandshake)?;
+                    *paired = Some(PairedMeta {
+                        by_pin: true,
+                        window_generation: None,
+                    });
+                    Ok((
+                        Some(transport),
+                        None,
+                        remote::fingerprint(&device.public_key),
+                    ))
+                }
+                Err(Reject::WrongPin) => {
+                    machine.trust.record_failed_pin();
+                    Err(if machine.trust.pin_locked {
+                        Reject::PinLocked
+                    } else {
+                        Reject::WrongPin
+                    })
+                }
+                Err(reason) => Err(reason),
+            }
+        }
+        Some(ActivePair::Link {
+            pair,
+            pairing_generation,
+            link_generation,
+            window_generation: win_gen,
+        }) => {
             match pairing_window.check_finish(win_gen) {
                 FinishGate::Allow => {}
                 FinishGate::Replaced => return Err(Reject::WrongPin),
                 FinishGate::Closed => return Err(Reject::NoPin),
             }
-            if generation != machine.pairing_generation {
+            if pairing_generation != machine.pairing_generation
+                || link_generation != machine.link_generation
+            {
                 return Err(Reject::BadHandshake);
             }
             match pair.finish(frame) {
@@ -935,8 +1048,10 @@ fn authorize(
                         pairing_window.abort_commit(win_gen);
                         return Err(Reject::BadHandshake);
                     }
-                    *paired = true;
-                    *window_generation = Some(win_gen);
+                    *paired = Some(PairedMeta {
+                        by_pin: false,
+                        window_generation: Some(win_gen),
+                    });
                     Ok((
                         Some(transport),
                         None,
@@ -950,10 +1065,34 @@ fn authorize(
                 Err(reason) => Err(reason),
             }
         }
-        _ => {
-            // Gate 4: reject `pair` (0x03) before touching host keys, Noise, or CPace
-            // unless the pairing window currently holds an active secret.
-            if frame.first() == Some(&3) {
+        None => match frame.first() {
+            // 0.21-compatible PIN opener (0x03): relay only; direct listeners refuse
+            // before touching host identity, trust, Noise, or CPace.
+            Some(3) => {
+                if entry.route != RouteKind::Relay {
+                    return Err(Reject::BadHandshake);
+                }
+                let identity = machine.identity.as_ref().ok_or(Reject::NoPin)?;
+                let pin = identity.pin.as_ref().ok_or(Reject::NoPin)?;
+                if machine.trust.pin_locked {
+                    return Err(Reject::PinLocked);
+                }
+                let key = identity.host_key().map_err(|_| Reject::BadHandshake)?;
+                let keys = NoiseKeys {
+                    private: &key.private,
+                    fixed_ephemeral: None,
+                };
+                let (pair, reply) = HostPair::start(keys, &pin.0, frame, random_cpace_scalar())?;
+                entry.pair = Some(ActivePair::Pin {
+                    pair,
+                    pairing_generation: machine.pairing_generation,
+                    pin_generation: machine.pin_generation,
+                });
+                Ok((None, Some(reply), String::new()))
+            }
+            // One-time link/QR opener (0x08): allowed on every route while a pairing window
+            // is open, independent of PIN configuration or PIN lock state.
+            Some(8) => {
                 let (secret, win_gen) = pairing_window.secret_if_open().ok_or(Reject::NoPin)?;
                 let identity = machine.identity.as_ref().ok_or(Reject::NoPin)?;
                 let key = identity.host_key().map_err(|_| Reject::BadHandshake)?;
@@ -961,36 +1100,34 @@ fn authorize(
                     private: &key.private,
                     fixed_ephemeral: None,
                 };
-                let mut scalar: [u8; 32] = rand::random();
-                scalar[31] &= 15;
-                while scalar == [0; 32] {
-                    scalar = rand::random();
-                    scalar[31] &= 15;
-                }
-                let (pair, reply) = HostPair::start(keys, &secret.0, frame, scalar)?;
-                entry.pair = Some((pair, machine.pairing_generation, win_gen));
-                return Ok((None, Some(reply), String::new()));
+                let (pair, reply) =
+                    HostPair::start_link(keys, &secret.0, frame, random_cpace_scalar())?;
+                entry.pair = Some(ActivePair::Link {
+                    pair,
+                    pairing_generation: machine.pairing_generation,
+                    link_generation: machine.link_generation,
+                    window_generation: win_gen,
+                });
+                Ok((None, Some(reply), String::new()))
             }
-            let identity = machine.identity.as_ref().ok_or(Reject::NoPin)?;
-            let key = identity.host_key().map_err(|_| Reject::BadHandshake)?;
-            let keys = NoiseKeys {
-                private: &key.private,
-                fixed_ephemeral: None,
-            };
-            match frame.first() {
-                Some(1) => {
-                    let (transport, accept, public) = channel::connect(keys, frame, |key| {
-                        machine.trust.devices.iter().any(|d| {
-                            d.public_key == remote::encode_key(key)
-                                && unconfirmed.get(&d.fingerprint).is_none_or(|p| p.confirmed)
-                        })
-                    })?;
-                    let fingerprint = remote::fingerprint(&public);
-                    Ok((Some(transport), Some(accept), fingerprint))
-                }
-                _ => Err(Reject::BadHandshake),
+            Some(1) => {
+                let identity = machine.identity.as_ref().ok_or(Reject::NoPin)?;
+                let key = identity.host_key().map_err(|_| Reject::BadHandshake)?;
+                let keys = NoiseKeys {
+                    private: &key.private,
+                    fixed_ephemeral: None,
+                };
+                let (transport, accept, public) = channel::connect(keys, frame, |key| {
+                    machine.trust.devices.iter().any(|d| {
+                        d.public_key == remote::encode_key(key)
+                            && unconfirmed.get(&d.fingerprint).is_none_or(|p| p.confirmed)
+                    })
+                })?;
+                let fingerprint = remote::fingerprint(&public);
+                Ok((Some(transport), Some(accept), fingerprint))
             }
-        }
+            _ => Err(Reject::BadHandshake),
+        },
     }
 }
 

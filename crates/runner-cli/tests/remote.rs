@@ -4,6 +4,7 @@ use std::process::{Command, Stdio};
 fn enrollment_refused_before_daemon_without_terminals_or_inside_agents() {
     for args in [
         vec!["login"],
+        vec!["pin"],
         vec!["pair"],
         vec![
             "pair",
@@ -54,6 +55,7 @@ fn remote_has_clap_help_but_is_absent_from_the_agent_guide() {
 fn pair_and_reset_refuse_an_agent_even_with_a_terminal() {
     use std::os::fd::FromRawFd;
     for args in [
+        vec!["pin"],
         vec!["pair"],
         vec![
             "pair",

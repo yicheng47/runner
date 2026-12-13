@@ -294,6 +294,8 @@ impl EventEmitter<String> for TerminalUpdates {}
 pub(crate) struct RemotePairing {
     pub name: String,
     pub fingerprint: String,
+    #[serde(default)]
+    pub consumed_window: bool,
 }
 
 impl EventEmitter<RemotePairing> for AppStore {}
@@ -307,6 +309,7 @@ enum RemoteUpdate {
 #[derive(Clone)]
 pub(crate) enum RemoteWarning {
     Stopped(Box<runner_core::remote::RemoteStatus>),
+    PinLocked,
 }
 
 #[cfg(test)]
@@ -447,6 +450,22 @@ impl AppStore {
             .is_some_and(crate::surfaces::settings::remote::account::signed_in)
     }
 
+    pub(crate) fn apply_remote_status(
+        &mut self,
+        status: runner_core::remote::RemoteStatus,
+        live: bool,
+    ) {
+        self.apply_remote_update(RemoteUpdate::Status(Box::new(status)), live);
+    }
+
+    pub(crate) fn apply_remote_trust(
+        &mut self,
+        trust: runner_core::remote::RemoteTrust,
+        live: bool,
+    ) {
+        self.apply_remote_update(RemoteUpdate::Trust(trust), live);
+    }
+
     fn apply_remote_update(&mut self, update: RemoteUpdate, live: bool) {
         let was_signed_in = self.remote_signed_in();
         let warning = match update {
@@ -480,8 +499,14 @@ impl AppStore {
                 warning
             }
             RemoteUpdate::Trust(trust) => {
+                let warning = (live
+                    && crate::surfaces::settings::remote::warn_pin_lock(
+                        self.remote_trust.as_ref(),
+                        &trust,
+                    ))
+                .then_some(RemoteWarning::PinLocked);
                 self.remote_trust = Some(trust);
-                None
+                warning
             }
         };
         if self.remote_signed_in() != was_signed_in {

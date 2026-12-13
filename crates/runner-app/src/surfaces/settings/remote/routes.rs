@@ -9,7 +9,7 @@ use gpui::{
 };
 use runner_app::ui::{Button, ButtonSize, ButtonVariant, FieldValidation, TextField, Toggle};
 use runner_core::remote::{
-    LanListenerStatus, RemoteState, RemoteStatus, RouteKind, DEFAULT_DIRECT_PORT,
+    LanListenerStatus, RemoteState, RemoteStatus, RemoteTrust, RouteKind, DEFAULT_DIRECT_PORT,
 };
 use std::rc::Rc;
 
@@ -129,6 +129,7 @@ impl NativeRoot {
     pub(super) fn render_routes_section(
         &self,
         status: &RemoteStatus,
+        trust: &RemoteTrust,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let lan_on = !matches!(status.lan, LanListenerStatus::Off);
@@ -145,7 +146,7 @@ impl NativeRoot {
         }
         card = card
             .child(self.render_lan_route_block(status, both_on, lan_rank, cx))
-            .child(self.render_relay_route_block(status, both_on, relay_rank, cx));
+            .child(self.render_relay_route_block(status, trust, both_on, relay_rank, cx));
 
         div()
             .debug_selector(|| "REMOTE_ROUTES_SECTION".into())
@@ -736,6 +737,7 @@ impl NativeRoot {
     fn render_relay_route_block(
         &self,
         status: &RemoteStatus,
+        trust: &RemoteTrust,
         both_on: bool,
         rank: usize,
         cx: &mut Context<Self>,
@@ -859,76 +861,234 @@ impl NativeRoot {
                 .into_any_element()
         });
 
-        account::divider()
-            .child(
-                div()
-                    .debug_selector(|| "REMOTE_ROUTE_RELAY".into())
-                    .p_4()
-                    .flex()
-                    .items_start()
-                    .gap(rems(14. / 16.))
-                    .child(
-                        div()
-                            .debug_selector(|| "REMOTE_RELAY_ICON_TILE".into())
-                            .flex_none()
-                            .size(rems(36. / 16.))
-                            .rounded(rems(8. / 16.))
-                            .border_1()
-                            .border_color(theme::border())
-                            .bg(theme::raised())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                svg()
-                                    .path("cloud.svg")
-                                    .size(rems(18. / 16.))
-                                    .text_color(theme::muted()),
-                            ),
+        let pin_section: Option<AnyElement> = signed_in.then(|| {
+            let busy = self.settings_page.remote.busy;
+            let mut rows = div()
+                .ml(rems(50. / 16.))
+                .mt_3()
+                .pt_3()
+                .border_t_1()
+                .border_color(theme::border())
+                .flex()
+                .flex_col()
+                .gap_3();
+
+            if trust.pin_locked {
+                let unlock_root = cx.entity();
+                rows = rows.child(
+                    div()
+                        .debug_selector(|| "REMOTE_PIN_LOCKED_ROW".into())
+                        .rounded(rems(8. / 16.))
+                        .border_1()
+                        .border_color(theme::with_alpha(theme::warning(), 0.25))
+                        .bg(theme::with_alpha(theme::warning(), 0.08))
+                        .px_3()
+                        .py(rems(10. / 16.))
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_start()
+                                .gap_2()
+                                .child(
+                                    svg()
+                                        .path("lock.svg")
+                                        .size(rems(14. / 16.))
+                                        .flex_none()
+                                        .mt(rems(2. / 16.))
+                                        .text_color(theme::warning()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(rems(2. / 16.))
+                                        .child(
+                                            div()
+                                                .text_size(theme::text_body())
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::warning())
+                                                .child(crate::i18n::text("remote.pin_locked")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(theme::text_ui())
+                                                .text_color(theme::warning())
+                                                .child(crate::i18n::text(
+                                                    "remote.pin_locked_detail",
+                                                )),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            Button::new("remote-pin-unlock", crate::i18n::text("remote.unlock"))
+                                .debug_selector("REMOTE_PIN_UNLOCK")
+                                .size(ButtonSize::Sm)
+                                .variant(ButtonVariant::Secondary)
+                                .disabled(busy)
+                                .on_press(move |_, cx| {
+                                    unlock_root.update(cx, |r, cx| r.remote_unlock_pin(cx));
+                                }),
+                        ),
+                );
+            }
+
+            let open_root = cx.entity();
+            let pin_set = trust.pin_set;
+            let pin_locked = trust.pin_locked;
+            let (title_key, detail_key, button_key, button_variant, row_selector, btn_selector) =
+                if pin_set {
+                    (
+                        "remote.pin",
+                        if pin_locked {
+                            "remote.pin_change_locked_detail"
+                        } else {
+                            "remote.pin_set_detail"
+                        },
+                        "remote.change_pin",
+                        ButtonVariant::Secondary,
+                        "REMOTE_PIN_ROW",
+                        "REMOTE_PIN_CHANGE",
                     )
+                } else {
+                    (
+                        "remote.pin_setup",
+                        "remote.pin_setup_detail",
+                        "remote.set_pin",
+                        ButtonVariant::Primary,
+                        "REMOTE_PIN_SETUP_ROW",
+                        "REMOTE_PIN_SET",
+                    )
+                };
+
+            rows = rows.child(
+                div()
+                    .debug_selector(move || row_selector.into())
+                    .flex()
+                    .items_center()
+                    .gap_3()
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(rems(4. / 16.))
+                            .gap(rems(2. / 16.))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::text())
-                                            .child(crate::i18n::text("remote.relay")),
-                                    )
-                                    .children(both_on.then(|| rank_badge(rank)))
-                                    .children((!signed_in).then(|| {
-                                        account::badge("remote.relay_signed_out_badge", true)
-                                    }))
-                                    .children(inline_status.map(|(text, color)| {
-                                        div()
-                                            .text_size(theme::text_meta())
-                                            .text_color(color)
-                                            .child(format!("· {text}"))
-                                    })),
+                                    .text_size(theme::text_body())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text())
+                                    .child(crate::i18n::text(title_key)),
                             )
                             .child(
                                 div()
                                     .text_size(theme::text_ui())
                                     .text_color(theme::muted())
-                                    .child(crate::i18n::text(if signed_in {
-                                        "remote.relay_description"
-                                    } else {
-                                        "remote.relay_signed_out_detail"
-                                    })),
-                            )
-                            .children(signed_out_actions),
+                                    .child(crate::i18n::text(detail_key)),
+                            ),
                     )
-                    .children(right_controls),
+                    .child(
+                        Button::new("remote-pin-action", crate::i18n::text(button_key))
+                            .debug_selector(btn_selector)
+                            .size(ButtonSize::Sm)
+                            .variant(button_variant)
+                            .disabled(busy)
+                            .on_press(move |window, cx| {
+                                open_root.update(cx, |r, cx| {
+                                    r.remote_open_pin_focused(window, cx);
+                                });
+                            }),
+                    ),
+            );
+            rows.into_any_element()
+        });
+
+        account::divider()
+            .child(
+                div()
+                    .debug_selector(|| "REMOTE_ROUTE_RELAY".into())
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(rems(14. / 16.))
+                            .child(
+                                div()
+                                    .debug_selector(|| "REMOTE_RELAY_ICON_TILE".into())
+                                    .flex_none()
+                                    .size(rems(36. / 16.))
+                                    .rounded(rems(8. / 16.))
+                                    .border_1()
+                                    .border_color(theme::border())
+                                    .bg(theme::raised())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        svg()
+                                            .path("cloud.svg")
+                                            .size(rems(18. / 16.))
+                                            .text_color(theme::muted()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(rems(4. / 16.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme::text())
+                                                    .child(crate::i18n::text("remote.relay")),
+                                            )
+                                            .children(both_on.then(|| rank_badge(rank)))
+                                            .children((!signed_in).then(|| {
+                                                account::badge(
+                                                    "remote.relay_signed_out_badge",
+                                                    true,
+                                                )
+                                            }))
+                                            .children(inline_status.map(|(text, color)| {
+                                                div()
+                                                    .text_size(theme::text_meta())
+                                                    .text_color(color)
+                                                    .child(format!("· {text}"))
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme::text_ui())
+                                            .text_color(theme::muted())
+                                            .child(crate::i18n::text(if signed_in {
+                                                "remote.relay_description"
+                                            } else {
+                                                "remote.relay_signed_out_detail"
+                                            })),
+                                    )
+                                    .children(signed_out_actions),
+                            )
+                            .children(right_controls),
+                    )
+                    .children(pin_section),
             )
             .into_any_element()
     }

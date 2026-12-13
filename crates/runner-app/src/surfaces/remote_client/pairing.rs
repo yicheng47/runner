@@ -1,4 +1,5 @@
 use super::*;
+use crate::surfaces::settings::remote::pin::PinField;
 use runner_app::ui::{FieldValidation, TextField};
 use runner_core::remote::{PairingLink, RouteKind, Secret};
 use std::rc::Rc;
@@ -13,6 +14,9 @@ pub(super) enum Purpose {
 pub(super) enum PairState {
     Entry,
     Checking,
+    WrongPin,
+    Locked,
+    NoPin,
     NotOpen,
     Expired,
     TargetOffline,
@@ -28,8 +32,32 @@ pub(super) enum PairState {
 }
 
 impl PairState {
-    pub(super) fn refusal(error: &str) -> Self {
-        if error.contains("Pairing isn't open on ")
+    pub(super) fn refusal(error: &str, is_pin: bool) -> Self {
+        if is_pin {
+            if error.contains("wrongPin") {
+                Self::WrongPin
+            } else if error.contains("pinLocked") {
+                Self::Locked
+            } else if error.contains("noPin") {
+                Self::NoPin
+            } else if error.contains("offline (4409)") {
+                Self::HostOffline
+            } else if error.contains("Pairing timed out") {
+                Self::TimedOut
+            } else if [
+                "Remote service is unavailable",
+                "Remote route refused",
+                "Remote route closed",
+                "Could not list computers",
+            ]
+            .iter()
+            .any(|message| error.contains(message))
+            {
+                Self::Unreachable
+            } else {
+                Self::Failed
+            }
+        } else if error.contains("Pairing isn't open on ")
             || error.contains("noPin")
             || error.contains("pinLocked")
         {
@@ -74,6 +102,22 @@ impl PairState {
 
     fn is_warning(self) -> bool {
         matches!(self, Self::TimedOut | Self::Unreachable)
+    }
+
+    fn accepts_pin(self) -> bool {
+        matches!(
+            self,
+            Self::Entry
+                | Self::WrongPin
+                | Self::HostOffline
+                | Self::TimedOut
+                | Self::Unreachable
+                | Self::Failed
+        )
+    }
+
+    fn is_pin_blocked(self) -> bool {
+        matches!(self, Self::Locked | Self::NoPin)
     }
 }
 
@@ -196,11 +240,16 @@ fn format_wrong_origin(parsed: Option<&PairingLink>) -> String {
     crate::i18n::tf("client.pair_wrong_origin", &[("origin", origin.to_owned())])
 }
 
+pub(super) enum PairMode {
+    Link(Entity<TextField>),
+    Pin(Entity<PinField>),
+}
+
 pub(crate) struct PairDialog {
     pub(crate) computer: Option<Computer>,
     pub(super) target_missing: bool,
     purpose: Purpose,
-    pub(super) field: Entity<TextField>,
+    pub(super) mode: PairMode,
     pub(super) state: PairState,
     error_detail: Option<String>,
     pub(super) again: bool,
@@ -211,6 +260,26 @@ pub(crate) struct PairDialog {
     primary: FocusHandle,
     generation: u64,
     _subscription: Subscription,
+}
+
+impl PairDialog {
+    pub(crate) fn is_pin(&self) -> bool {
+        matches!(self.mode, PairMode::Pin(_))
+    }
+
+    pub(super) fn link_field(&self) -> Option<&Entity<TextField>> {
+        match &self.mode {
+            PairMode::Link(field) => Some(field),
+            PairMode::Pin(_) => None,
+        }
+    }
+
+    pub(super) fn pin_field(&self) -> Option<&Entity<PinField>> {
+        match &self.mode {
+            PairMode::Pin(field) => Some(field),
+            PairMode::Link(_) => None,
+        }
+    }
 }
 
 fn make_link_field(cx: &mut Context<NativeRoot>) -> Entity<TextField> {
@@ -355,13 +424,13 @@ impl RemoteClient {
             computer: None,
             target_missing: false,
             purpose,
+            mode: PairMode::Link(field),
             state: PairState::Entry,
             error_detail: None,
             again: false,
             changed: false,
             last_text: String::new(),
             _subscription: subscription,
-            field,
             focus: cx.focus_handle(),
             secondary: cx.focus_handle(),
             primary,
@@ -377,6 +446,90 @@ impl RemoteClient {
         window: &mut Window,
         cx: &mut Context<NativeRoot>,
     ) {
+        let signed_in = self.app_store.read(cx).remote_signed_in();
+        if signed_in && computer.relay_host_id.is_some() {
+            self.open_computer_pin_pair(computer, purpose, window, cx);
+        } else {
+            self.open_computer_link_pair(computer, purpose, window, cx);
+        }
+    }
+
+    pub(super) fn open_computer_pin_pair(
+        &mut self,
+        computer: Computer,
+        purpose: Purpose,
+        window: &mut Window,
+        cx: &mut Context<NativeRoot>,
+    ) {
+        let clients = state(&self.app_store, cx);
+        let Some(computer) = clients.read(cx).pairing_target(&computer).cloned() else {
+            self.refresh_computers(cx);
+            return;
+        };
+        let changed = clients.read(cx).changed_identities.contains(&computer.id);
+        let again = changed || clients.read(cx).connection(&computer.id) == Connection::Revoked;
+        let field = cx.new(PinField::new);
+        let subscription = cx.observe(&field, |_, _, cx| cx.notify());
+        let primary = cx.focus_handle();
+        let state = if computer.online {
+            PairState::Entry
+        } else {
+            PairState::TargetOffline
+        };
+        if state == PairState::TargetOffline {
+            primary.focus(window, cx);
+        } else {
+            field.read(cx).focus.clone().focus(window, cx);
+        }
+        self.ui.pair_generation += 1;
+        self.ui.picker_open = false;
+        self.ui.pair = Some(PairDialog {
+            computer: Some(computer),
+            target_missing: false,
+            purpose,
+            mode: PairMode::Pin(field),
+            state,
+            error_detail: None,
+            again,
+            changed,
+            last_text: String::new(),
+            _subscription: subscription,
+            focus: cx.focus_handle(),
+            secondary: cx.focus_handle(),
+            primary,
+            generation: self.ui.pair_generation,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn open_computer_link_pair(
+        &mut self,
+        computer: Computer,
+        purpose: Purpose,
+        window: &mut Window,
+        cx: &mut Context<NativeRoot>,
+    ) {
+        self.open_computer_link_pair_inner(computer, purpose, false, window, cx);
+    }
+
+    pub(super) fn open_computer_explicit_link_pair(
+        &mut self,
+        computer: Computer,
+        purpose: Purpose,
+        window: &mut Window,
+        cx: &mut Context<NativeRoot>,
+    ) {
+        self.open_computer_link_pair_inner(computer, purpose, true, window, cx);
+    }
+
+    fn open_computer_link_pair_inner(
+        &mut self,
+        computer: Computer,
+        purpose: Purpose,
+        allow_offline: bool,
+        window: &mut Window,
+        cx: &mut Context<NativeRoot>,
+    ) {
         let clients = state(&self.app_store, cx);
         let Some(computer) = clients.read(cx).pairing_target(&computer).cloned() else {
             self.refresh_computers(cx);
@@ -387,7 +540,10 @@ impl RemoteClient {
         let field = make_link_field(cx);
         let subscription = observe_link_field(&field, cx);
         let primary = cx.focus_handle();
-        let state = if computer.online {
+        // An explicit link choice can reach a relay-offline host directly over LAN, so it
+        // opens the targeted link input with fingerprint validation instead of gating on the
+        // relay listing's online flag.
+        let state = if allow_offline || computer.online {
             PairState::Entry
         } else {
             PairState::TargetOffline
@@ -403,13 +559,13 @@ impl RemoteClient {
             computer: Some(computer),
             target_missing: false,
             purpose,
+            mode: PairMode::Link(field),
             state,
             error_detail: None,
             again,
             changed,
             last_text: String::new(),
             _subscription: subscription,
-            field,
             focus: cx.focus_handle(),
             secondary: cx.focus_handle(),
             primary,
@@ -418,19 +574,34 @@ impl RemoteClient {
         cx.notify();
     }
 
+    pub(super) fn switch_pin_to_link_pair(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<NativeRoot>,
+    ) {
+        let Some(dialog) = self.ui.pair.as_ref() else {
+            return;
+        };
+        let purpose = dialog.purpose;
+        let target = dialog.computer.clone();
+        match target {
+            Some(computer) => self.open_computer_explicit_link_pair(computer, purpose, window, cx),
+            None => self.open_add_computer(purpose, window, cx),
+        }
+    }
+
     pub(super) fn close_computer_pair(
         &mut self,
         window: Option<&mut Window>,
         cx: &mut Context<NativeRoot>,
     ) {
         if let Some(dialog) = self.ui.pair.take() {
-            dialog
-                .field
-                .update(cx, |field, field_cx| field.reset("", field_cx));
+            if let PairMode::Link(field) = dialog.mode {
+                field.update(cx, |field, field_cx| field.reset("", field_cx));
+            }
             self.ui.pair_generation += 1;
         }
         if let Some(window) = window {
-            // Focus returns to caller when provided.
             let _ = window;
         }
         cx.notify();
@@ -445,10 +616,11 @@ impl RemoteClient {
         else {
             return false;
         };
+        let is_pin = self.ui.pair.as_ref().is_some_and(PairDialog::is_pin);
         let clients = state(&self.app_store, cx);
         let Some(computer) = clients.read(cx).pairing_target(&target).cloned() else {
             if let Some(dialog) = self.ui.pair.as_mut() {
-                if dialog.state == PairState::TargetOffline {
+                if is_pin || dialog.state == PairState::TargetOffline {
                     self.ui.pair = None;
                     self.ui.pair_generation += 1;
                     return true;
@@ -479,27 +651,76 @@ impl RemoteClient {
         }
         self.ui.pair_generation += 1;
         let generation = self.ui.pair_generation;
+        if is_pin {
+            let field = if identity_changed {
+                cx.new(PinField::new)
+            } else {
+                self.ui
+                    .pair
+                    .as_ref()
+                    .and_then(PairDialog::pin_field)
+                    .cloned()
+                    .unwrap_or_else(|| cx.new(PinField::new))
+            };
+            let subscription = cx.observe(&field, |_, _, cx| cx.notify());
+            let dialog = self.ui.pair.as_mut().unwrap();
+            dialog.target_missing = false;
+            if identity_changed {
+                dialog.computer = Some(computer);
+                dialog.again = true;
+                dialog.changed = true;
+            }
+            dialog.generation = generation;
+            dialog.state = PairState::Entry;
+            dialog.error_detail = None;
+            dialog.mode = PairMode::Pin(field);
+            dialog._subscription = subscription;
+            cx.spawn(async move |weak, cx| {
+                let _ = weak.update_in(cx, |root, window, cx| {
+                    if let Some(field) = root
+                        .remote_client
+                        .ui
+                        .pair
+                        .as_ref()
+                        .filter(|dialog| dialog.generation == generation)
+                        .and_then(PairDialog::pin_field)
+                    {
+                        field.read(cx).focus.clone().focus(window, cx);
+                    }
+                });
+            })
+            .detach();
+            cx.notify();
+            return true;
+        }
         let field = if identity_changed {
             let existing = self
                 .ui
                 .pair
                 .as_ref()
-                .unwrap()
-                .field
-                .read(cx)
-                .text()
-                .trim()
-                .to_owned();
+                .and_then(PairDialog::link_field)
+                .map(|field| field.read(cx).text().trim().to_owned())
+                .unwrap_or_default();
             let matches_new = PairingLink::parse(&existing)
                 .ok()
                 .is_some_and(|link| target_matches_link(&computer, &link));
             if matches_new {
-                self.ui.pair.as_ref().unwrap().field.clone()
+                self.ui
+                    .pair
+                    .as_ref()
+                    .and_then(PairDialog::link_field)
+                    .cloned()
+                    .unwrap_or_else(|| make_link_field(cx))
             } else {
                 make_link_field(cx)
             }
         } else {
-            self.ui.pair.as_ref().unwrap().field.clone()
+            self.ui
+                .pair
+                .as_ref()
+                .and_then(PairDialog::link_field)
+                .cloned()
+                .unwrap_or_else(|| make_link_field(cx))
         };
         let subscription = observe_link_field(&field, cx);
         let last_text = field.read(cx).text().to_owned();
@@ -514,18 +735,19 @@ impl RemoteClient {
         dialog.state = PairState::Entry;
         dialog.error_detail = None;
         dialog.last_text = last_text;
-        dialog.field = field;
+        dialog.mode = PairMode::Link(field);
         dialog._subscription = subscription;
         cx.spawn(async move |weak, cx| {
             let _ = weak.update_in(cx, |root, window, cx| {
-                if let Some(dialog) = root
+                if let Some(field) = root
                     .remote_client
                     .ui
                     .pair
                     .as_ref()
                     .filter(|dialog| dialog.generation == generation)
+                    .and_then(PairDialog::link_field)
                 {
-                    dialog.field.read(cx).focus_handle().focus(window, cx);
+                    field.read(cx).focus_handle().focus(window, cx);
                 }
             });
         })
@@ -535,16 +757,156 @@ impl RemoteClient {
     }
 
     fn retry_computer_pair(&mut self, window: &mut Window, cx: &mut Context<NativeRoot>) {
-        if self
-            .ui
-            .pair
-            .as_ref()
-            .is_some_and(|dialog| dialog.state == PairState::TargetOffline)
-        {
+        let Some(dialog) = self.ui.pair.as_ref() else {
+            return;
+        };
+        if dialog.is_pin() && dialog.state.is_pin_blocked() {
+            self.close_computer_pair(Some(window), cx);
+            self.root_focus.focus(window, cx);
+            return;
+        }
+        if dialog.state == PairState::TargetOffline {
             self.refresh_computers(cx);
+        } else if dialog.is_pin() {
+            self.submit_computer_pin(window, cx);
         } else {
             self.submit_computer_link(window, cx);
         }
+    }
+
+    pub(super) fn submit_computer_pin(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<NativeRoot>,
+    ) {
+        if self.sync_computer_pair(cx) {
+            return;
+        }
+        let Some(dialog) = self.ui.pair.as_mut() else {
+            return;
+        };
+        let Some(field) = dialog.pin_field().cloned() else {
+            return;
+        };
+        let Some(computer) = dialog.computer.clone() else {
+            return;
+        };
+        if !dialog.state.accepts_pin() || field.read(cx).value().0.len() != 6 {
+            return;
+        }
+        let pin = Secret(field.read(cx).value().0.clone());
+        let generation = dialog.generation;
+        let purpose = dialog.purpose;
+        let again = dialog.again;
+        dialog.state = PairState::Checking;
+        dialog.error_detail = None;
+        dialog.secondary.focus(window, cx);
+        field.update(cx, |field, cx| {
+            field.disabled = true;
+            field.invalid = false;
+            cx.notify();
+        });
+        let client = self.core(cx).clone();
+        let target = computer.id.clone();
+        let expected_fingerprint = computer.fingerprint.clone();
+        let task = cx.background_spawn(async move {
+            let current = client
+                .remote_computers()?
+                .into_iter()
+                .find(|row| row.id == target);
+            if !current.is_some_and(|row| row.fingerprint == expected_fingerprint) {
+                return Err(runner_core::protocol::ClientError::msg(
+                    "Remote computer identity changed before pairing.",
+                ));
+            }
+            if again {
+                client.remote_forget(target.clone())?;
+            }
+            client.remote_pair(target, pin)
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update_in(cx, |root, window, cx| {
+                if result.is_ok() {
+                    state(&root.app_store, cx).update(cx, |clients, cx| {
+                        if let Some(row) = clients.computers.iter_mut().find(|row| {
+                            row.id == computer.id && row.fingerprint == computer.fingerprint
+                        }) {
+                            row.paired = true;
+                        }
+                        if clients.computers.iter().any(|row| {
+                            row.id == computer.id && row.fingerprint == computer.fingerprint
+                        }) {
+                            clients.changed_identities.remove(&computer.id);
+                            clients.connections.remove(&computer.id);
+                            clients.invalidate_capabilities(&computer.id);
+                            let epoch = clients.pair_epochs.entry(computer.id.clone()).or_default();
+                            *epoch = epoch.wrapping_add(1);
+                            clients.send(Command::Paired(computer.id.clone()));
+                        }
+                        clients.refresh(cx);
+                    });
+                }
+                root.remote_client.sync_computer_pair(cx);
+                if !root
+                    .remote_client
+                    .ui
+                    .pair
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.generation == generation)
+                {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        root.remote_client.close_computer_pair(None, cx);
+                        if let Purpose::Open { new_window } = purpose {
+                            let mut computer = computer;
+                            computer.paired = true;
+                            if !new_window {
+                                root.clear_template_import_modal();
+                            }
+                            root.remote_client.open_computer(computer, new_window, cx);
+                        }
+                    }
+                    Err(error) => {
+                        let dialog = root.remote_client.ui.pair.as_mut().unwrap();
+                        let redacted = runner_core::remote::redact(&error.message);
+                        let identity_changed =
+                            redacted == "Remote computer identity changed before pairing.";
+                        dialog.state = PairState::refusal(&redacted, true);
+                        dialog.error_detail = Some(redacted);
+                        let field = if dialog.state == PairState::WrongPin {
+                            let field = cx.new(PinField::new);
+                            dialog.mode = PairMode::Pin(field.clone());
+                            dialog._subscription = cx.observe(&field, |_, _, cx| cx.notify());
+                            field
+                        } else {
+                            dialog
+                                .pin_field()
+                                .cloned()
+                                .unwrap_or_else(|| cx.new(PinField::new))
+                        };
+                        field.update(cx, |field, cx| {
+                            field.disabled = false;
+                            field.invalid = dialog.state == PairState::WrongPin;
+                            cx.notify();
+                        });
+                        if dialog.state == PairState::WrongPin {
+                            field.read(cx).focus.clone().focus(window, cx);
+                        } else {
+                            dialog.primary.focus(window, cx);
+                        }
+                        if identity_changed {
+                            root.remote_client.refresh_computers(cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(super) fn submit_computer_link(
@@ -559,10 +921,13 @@ impl RemoteClient {
         let Some(dialog) = self.ui.pair.as_mut() else {
             return;
         };
+        let Some(field) = dialog.link_field().cloned() else {
+            return;
+        };
         if dialog.state == PairState::Checking {
             return;
         }
-        let full_text = dialog.field.read(cx).text().to_owned();
+        let full_text = field.read(cx).text().to_owned();
         dialog.last_text = full_text.clone();
         let raw = full_text.trim().to_owned();
         let Ok(parsed) = PairingLink::parse(&raw) else {
@@ -590,7 +955,7 @@ impl RemoteClient {
         dialog.state = PairState::Checking;
         dialog.error_detail = None;
         dialog.secondary.focus(window, cx);
-        dialog.field.update(cx, |field, field_cx| {
+        field.update(cx, |field, field_cx| {
             field.set_disabled(true, field_cx);
             field.set_validation(FieldValidation::Valid, field_cx);
         });
@@ -669,31 +1034,35 @@ impl RemoteClient {
                     Err(error) => {
                         let dialog = root.remote_client.ui.pair.as_mut().unwrap();
                         let redacted = runner_core::remote::redact(&error.message);
-                        dialog.state = PairState::refusal(&redacted);
+                        dialog.state = PairState::refusal(&redacted, false);
                         dialog.error_detail = Some(redacted);
-                        dialog.field.update(cx, |field, field_cx| {
-                            field.set_disabled(false, field_cx);
-                            if matches!(dialog.state, PairState::Expired | PairState::NoRelayRoute)
-                            {
-                                field.set_validation(
-                                    FieldValidation::error(crate::i18n::message(
-                                        "client.pair_link_expired",
-                                    )),
-                                    field_cx,
-                                );
+                        if let Some(field) = dialog.link_field().cloned() {
+                            field.update(cx, |field, field_cx| {
+                                field.set_disabled(false, field_cx);
+                                if matches!(
+                                    dialog.state,
+                                    PairState::Expired | PairState::NoRelayRoute
+                                ) {
+                                    field.set_validation(
+                                        FieldValidation::error(crate::i18n::message(
+                                            "client.pair_link_expired",
+                                        )),
+                                        field_cx,
+                                    );
+                                }
+                            });
+                            if matches!(
+                                dialog.state,
+                                PairState::Expired
+                                    | PairState::NotOpen
+                                    | PairState::TargetMismatch
+                                    | PairState::WrongOrigin
+                                    | PairState::SelfPair
+                            ) {
+                                field.read(cx).focus_handle().focus(window, cx);
+                            } else {
+                                dialog.primary.focus(window, cx);
                             }
-                        });
-                        if matches!(
-                            dialog.state,
-                            PairState::Expired
-                                | PairState::NotOpen
-                                | PairState::TargetMismatch
-                                | PairState::WrongOrigin
-                                | PairState::SelfPair
-                        ) {
-                            dialog.field.read(cx).focus_handle().focus(window, cx);
-                        } else {
-                            dialog.primary.focus(window, cx);
                         }
                         if dialog.state == PairState::TargetMismatch {
                             state(&root.app_store, cx)
@@ -720,7 +1089,9 @@ impl RemoteClient {
         let checking = dialog.state == PairState::Checking;
         if checking {
             Some((
-                if display_name.is_empty() {
+                if dialog.is_pin() {
+                    label("client.checking_pin", display_name)
+                } else if display_name.is_empty() {
                     crate::i18n::text("client.pairing").to_string()
                 } else {
                     label("client.pairing_with", display_name)
@@ -751,6 +1122,12 @@ impl RemoteClient {
             Some((msg, true, false))
         } else if dialog.state == PairState::HostOffline {
             Some((label("client.pair_host_offline", display_name), false, true))
+        } else if dialog.state == PairState::WrongPin {
+            Some((
+                crate::i18n::text("client.wrong_pin").to_string(),
+                true,
+                false,
+            ))
         } else if dialog.state.is_error() {
             let msg = match dialog.state {
                 PairState::NotOpen => {
@@ -803,7 +1180,26 @@ impl RemoteClient {
     #[cfg(test)]
     pub(super) fn pair_status_message(&self, cx: &App) -> Option<String> {
         let dialog = self.ui.pair.as_ref()?;
-        let raw_text = dialog.field.read(cx).text().trim().to_owned();
+        if dialog.is_pin() {
+            let name = dialog
+                .computer
+                .as_ref()
+                .map(|c| c.name.as_str())
+                .unwrap_or("");
+            if dialog.state == PairState::Locked {
+                return Some(label("client.pin_locked_detail", name));
+            }
+            if dialog.state == PairState::NoPin {
+                return Some(label("client.no_pin_detail", name));
+            }
+            return self
+                .pair_status_line(dialog, None, false, None, name)
+                .map(|(text, _, _)| text);
+        }
+        let raw_text = dialog
+            .link_field()
+            .map(|field| field.read(cx).text().trim().to_owned())
+            .unwrap_or_default();
         let parse_result = (!raw_text.is_empty()).then(|| PairingLink::parse(&raw_text));
         let parsed = parse_result.as_ref().and_then(|res| res.as_ref().ok());
         let parse_invalid = parse_result.as_ref().is_some_and(|res| res.is_err());
@@ -836,7 +1232,334 @@ impl RemoteClient {
 
     pub(crate) fn render_computer_pair(&self, cx: &mut Context<NativeRoot>) -> Option<AnyElement> {
         let dialog = self.ui.pair.as_ref()?;
-        let raw_text = dialog.field.read(cx).text().trim().to_owned();
+        match &dialog.mode {
+            PairMode::Pin(pin_field) => Some(self.render_computer_pin_pair(dialog, pin_field, cx)),
+            PairMode::Link(link_field) => {
+                Some(self.render_computer_link_pair(dialog, link_field, cx))
+            }
+        }
+    }
+
+    fn render_computer_pin_pair(
+        &self,
+        dialog: &PairDialog,
+        pin_field: &Entity<PinField>,
+        cx: &mut Context<NativeRoot>,
+    ) -> AnyElement {
+        let computer = dialog.computer.as_ref();
+        let name = computer.map(|c| c.name.as_str()).unwrap_or("");
+        let fingerprint = computer.map(|c| c.fingerprint.as_str()).unwrap_or("");
+        let blocked = dialog.state.is_pin_blocked();
+        let offline = dialog.state == PairState::TargetOffline;
+        let checking = dialog.state == PairState::Checking;
+        let complete = pin_field.read(cx).value().0.len() == 6;
+        let can_submit = blocked || offline || (complete && !checking);
+
+        let (icon_path, icon_color) = match dialog.state {
+            PairState::Locked => ("lock.svg", theme::warning()),
+            PairState::NoPin => ("key-round.svg", theme::muted()),
+            PairState::TargetOffline => ("monitor.svg", theme::muted()),
+            _ => ("cloud.svg", theme::accent()),
+        };
+
+        let title = label(
+            match dialog.state {
+                PairState::Locked => "client.pin_locked_title",
+                PairState::NoPin => "client.no_pin_title",
+                PairState::TargetOffline => "client.pair_offline_title",
+                _ if dialog.again => "client.pair_again_title",
+                _ => "client.pair_title",
+            },
+            name,
+        );
+        let detail = label(
+            match dialog.state {
+                PairState::Locked => "client.pin_locked_detail",
+                PairState::NoPin => "client.no_pin_detail",
+                PairState::TargetOffline => "client.pair_offline_detail",
+                _ if dialog.again => "client.pair_pin_again_detail",
+                _ => "client.pair_pin_detail",
+            },
+            name,
+        );
+
+        let status_line = (!blocked)
+            .then(|| self.pair_status_line(dialog, None, false, None, name))
+            .flatten();
+
+        let cancel = cx.weak_entity();
+        let close = cx.weak_entity();
+        let submit = cx.weak_entity();
+        let use_link = cx.weak_entity();
+        let field = pin_field.clone();
+        let mut stops = if blocked || checking || offline {
+            Vec::new()
+        } else {
+            vec![field.read(cx).focus.clone()]
+        };
+        if !blocked {
+            stops.push(dialog.secondary.clone());
+        }
+        if can_submit {
+            stops.push(dialog.primary.clone());
+        }
+        let focus = dialog.focus.clone();
+
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .bg(theme::scrim())
+            .track_focus(&focus)
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                let _ = cancel.update(cx, |root, cx| {
+                    root.remote_client.close_computer_pair(Some(window), cx);
+                    root.root_focus.focus(window, cx);
+                });
+            })
+            .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "escape" => {
+                        root.remote_client.close_computer_pair(Some(window), cx);
+                        root.root_focus.focus(window, cx);
+                        cx.stop_propagation();
+                    }
+                    "enter" if !event.is_held => {
+                        root.remote_client.retry_computer_pair(window, cx);
+                        cx.stop_propagation();
+                    }
+                    "tab" if !stops.is_empty() => {
+                        let current = stops
+                            .iter()
+                            .position(|stop| stop.is_focused(window))
+                            .unwrap_or(0);
+                        let next = if event.keystroke.modifiers.shift {
+                            (current + stops.len() - 1) % stops.len()
+                        } else {
+                            (current + 1) % stops.len()
+                        };
+                        stops[next].focus(window, cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(
+                div()
+                    .debug_selector(|| "COMPUTER_PAIR_DIALOG".into())
+                    .w_full()
+                    .max_w(rems(440. / 16.))
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .p(rems(22. / 16.))
+                    .rounded(rems(12. / 16.))
+                    .border_1()
+                    .border_color(theme::border())
+                    .bg(theme::panel())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(rems(10. / 16.))
+                            .text_size(theme::text_lead())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(
+                                svg()
+                                    .path(icon_path)
+                                    .size(rems(18. / 16.))
+                                    .flex_none()
+                                    .text_color(icon_color),
+                            )
+                            .child(SharedString::from(title)),
+                    )
+                    .child(
+                        div()
+                            .when(blocked, |el| {
+                                el.debug_selector(|| "COMPUTER_PAIR_ERROR".into())
+                            })
+                            .text_size(theme::text_body())
+                            .line_height(rems(20. / 16.))
+                            .text_color(theme::muted())
+                            .child(SharedString::from(detail)),
+                    )
+                    .when(!blocked && !offline, |body| {
+                        body.child(
+                            div()
+                                .debug_selector(|| "COMPUTER_PAIR_PIN_INPUT".into())
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(theme::text_ui())
+                                        .text_color(theme::muted())
+                                        .child(crate::i18n::text("client.relay_pin")),
+                                )
+                                .child(field),
+                        )
+                    })
+                    .children(status_line.map(|(text, is_error, is_warning)| {
+                        div()
+                            .debug_selector(move || {
+                                if is_error {
+                                    "COMPUTER_PAIR_ERROR"
+                                } else {
+                                    "COMPUTER_PAIR_STATUS"
+                                }
+                                .into()
+                            })
+                            .text_size(theme::text_meta())
+                            .line_height(rems(1.))
+                            .text_color(if is_error {
+                                theme::danger()
+                            } else if is_warning {
+                                theme::warning()
+                            } else {
+                                theme::faint()
+                            })
+                            .child(SharedString::from(text))
+                    }))
+                    .when(!blocked && !offline && !fingerprint.is_empty(), |body| {
+                        body.child(
+                            div()
+                                .debug_selector(|| "COMPUTER_PAIR_FINGERPRINT".into())
+                                .rounded(rems(8. / 16.))
+                                .border_1()
+                                .border_color(theme::border())
+                                .bg(theme::bg())
+                                .px_3()
+                                .py(rems(8. / 16.))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_size(theme::text_meta())
+                                        .text_color(theme::faint())
+                                        .truncate()
+                                        .child(SharedString::from(label(
+                                            "client.computer_fingerprint",
+                                            name,
+                                        ))),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .font_family(theme::SYSTEM_MONOSPACE_FONT)
+                                        .text_size(theme::text_meta())
+                                        .text_color(theme::text())
+                                        .child(SharedString::from(fingerprint.to_owned())),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .id("computer-pair-use-link")
+                                    .debug_selector(|| "COMPUTER_PAIR_USE_LINK".into())
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(rems(6. / 16.))
+                                    .text_size(theme::text_ui())
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::accent())
+                                    .hover(|el| el.underline())
+                                    .on_click(move |_, window, cx| {
+                                        let _ = use_link.update(cx, |root, cx| {
+                                            root.remote_client.switch_pin_to_link_pair(window, cx);
+                                        });
+                                    })
+                                    .child(
+                                        svg()
+                                            .path("link-2.svg")
+                                            .size(rems(13. / 16.))
+                                            .flex_none()
+                                            .text_color(theme::accent()),
+                                    )
+                                    .child(crate::i18n::text("client.use_pairing_link")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(!blocked, |buttons| {
+                                        buttons.child(
+                                            Button::new(
+                                                "cancel-computer-pair",
+                                                crate::i18n::text("ui.cancel"),
+                                            )
+                                            .variant(ButtonVariant::Secondary)
+                                            .size(ButtonSize::Md)
+                                            .radius(8.)
+                                            .focus_handle(dialog.secondary.clone())
+                                            .on_press(
+                                                move |window, cx| {
+                                                    let _ = close.update(cx, |root, cx| {
+                                                        root.remote_client
+                                                            .close_computer_pair(Some(window), cx);
+                                                        root.root_focus.focus(window, cx);
+                                                    });
+                                                },
+                                            ),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new(
+                                            "submit-computer-pair",
+                                            crate::i18n::text(if blocked {
+                                                "ui.close"
+                                            } else if checking {
+                                                "client.pairing"
+                                            } else if offline {
+                                                "remote.try_again"
+                                            } else {
+                                                "client.pair"
+                                            }),
+                                        )
+                                        .variant(ButtonVariant::Primary)
+                                        .size(ButtonSize::Md)
+                                        .radius(8.)
+                                        .focus_handle(dialog.primary.clone())
+                                        .debug_selector("COMPUTER_PAIR_PRIMARY")
+                                        .disabled(!can_submit)
+                                        .loading(checking)
+                                        .on_press(
+                                            move |window, cx| {
+                                                let _ = submit.update(cx, |root, cx| {
+                                                    root.remote_client
+                                                        .retry_computer_pair(window, cx);
+                                                });
+                                            },
+                                        ),
+                                    ),
+                            ),
+                    ),
+            )
+            .map(crate::platform_ui::window_scrim)
+            .into_any_element()
+    }
+
+    fn render_computer_link_pair(
+        &self,
+        dialog: &PairDialog,
+        link_field: &Entity<TextField>,
+        cx: &mut Context<NativeRoot>,
+    ) -> AnyElement {
+        let raw_text = link_field.read(cx).text().trim().to_owned();
         let parse_result = (!raw_text.is_empty()).then(|| PairingLink::parse(&raw_text));
         let parsed = parse_result.as_ref().and_then(|res| res.as_ref().ok());
         let parse_invalid = parse_result.as_ref().is_some_and(|res| res.is_err());
@@ -1012,7 +1735,7 @@ impl RemoteClient {
         let cancel = cx.weak_entity();
         let close = cx.weak_entity();
         let submit = cx.weak_entity();
-        let field = dialog.field.clone();
+        let field = link_field.clone();
         let mut stops = if checking || offline {
             Vec::new()
         } else {
@@ -1024,190 +1747,181 @@ impl RemoteClient {
         }
         let focus = dialog.focus.clone();
 
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_4()
-                .bg(theme::scrim())
-                .track_focus(&focus)
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    let _ = cancel.update(cx, |root, cx| {
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .bg(theme::scrim())
+            .track_focus(&focus)
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                let _ = cancel.update(cx, |root, cx| {
+                    root.remote_client.close_computer_pair(Some(window), cx);
+                    root.root_focus.focus(window, cx);
+                });
+            })
+            .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "escape" => {
                         root.remote_client.close_computer_pair(Some(window), cx);
                         root.root_focus.focus(window, cx);
-                    });
-                })
-                .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
-                    match event.keystroke.key.as_str() {
-                        "escape" => {
-                            root.remote_client.close_computer_pair(Some(window), cx);
-                            root.root_focus.focus(window, cx);
-                            cx.stop_propagation();
-                        }
-                        "enter" if !event.is_held => {
-                            root.remote_client.retry_computer_pair(window, cx);
-                            cx.stop_propagation();
-                        }
-                        "tab" if !stops.is_empty() => {
-                            let current = stops
-                                .iter()
-                                .position(|stop| stop.is_focused(window))
-                                .unwrap_or(0);
-                            let next = if event.keystroke.modifiers.shift {
-                                (current + stops.len() - 1) % stops.len()
-                            } else {
-                                (current + 1) % stops.len()
-                            };
-                            stops[next].focus(window, cx);
-                            cx.stop_propagation();
-                        }
-                        _ => {}
+                        cx.stop_propagation();
                     }
-                }))
-                .child(
-                    div()
-                        .debug_selector(|| "COMPUTER_PAIR_DIALOG".into())
-                        .w_full()
-                        .max_w(rems(480. / 16.))
-                        .flex()
-                        .flex_col()
-                        .gap_4()
-                        .p(rems(22. / 16.))
-                        .rounded(rems(12. / 16.))
-                        .border_1()
-                        .border_color(theme::border())
-                        .bg(theme::panel())
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(rems(10. / 16.))
-                                .text_size(theme::text_lead())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(
-                                    svg()
-                                        .path(if offline { "monitor.svg" } else { "link-2.svg" })
-                                        .size(rems(18. / 16.))
-                                        .flex_none()
-                                        .text_color(if offline {
-                                            theme::muted()
-                                        } else {
-                                            theme::accent()
-                                        }),
-                                )
-                                .child(SharedString::from(title)),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme::text_body())
-                                .line_height(rems(20. / 16.))
-                                .text_color(theme::muted())
-                                .child(SharedString::from(detail)),
-                        )
-                        .when(!offline, |body| {
-                            body.child(
-                                div()
-                                    .debug_selector(|| "COMPUTER_PAIR_LINK_INPUT".into())
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_size(theme::text_ui())
-                                            .text_color(theme::muted())
-                                            .child(crate::i18n::text("client.pairing_link")),
-                                    )
-                                    .child(field),
-                            )
-                        })
-                        .children(preview_card)
-                        .children(status_line.map(|(text, is_error, is_warning)| {
-                            div()
-                                .debug_selector(move || {
-                                    if is_error {
-                                        "COMPUTER_PAIR_ERROR"
+                    "enter" if !event.is_held => {
+                        root.remote_client.retry_computer_pair(window, cx);
+                        cx.stop_propagation();
+                    }
+                    "tab" if !stops.is_empty() => {
+                        let current = stops
+                            .iter()
+                            .position(|stop| stop.is_focused(window))
+                            .unwrap_or(0);
+                        let next = if event.keystroke.modifiers.shift {
+                            (current + stops.len() - 1) % stops.len()
+                        } else {
+                            (current + 1) % stops.len()
+                        };
+                        stops[next].focus(window, cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(
+                div()
+                    .debug_selector(|| "COMPUTER_PAIR_DIALOG".into())
+                    .w_full()
+                    .max_w(rems(480. / 16.))
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .p(rems(22. / 16.))
+                    .rounded(rems(12. / 16.))
+                    .border_1()
+                    .border_color(theme::border())
+                    .bg(theme::panel())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(rems(10. / 16.))
+                            .text_size(theme::text_lead())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(
+                                svg()
+                                    .path(if offline { "monitor.svg" } else { "link-2.svg" })
+                                    .size(rems(18. / 16.))
+                                    .flex_none()
+                                    .text_color(if offline {
+                                        theme::muted()
                                     } else {
-                                        "COMPUTER_PAIR_STATUS"
-                                    }
-                                    .into()
-                                })
-                                .text_size(theme::text_meta())
-                                .line_height(rems(1.))
-                                .text_color(if is_error {
-                                    theme::danger()
-                                } else if is_warning {
-                                    theme::warning()
-                                } else {
-                                    theme::faint()
-                                })
-                                .child(SharedString::from(text))
-                        }))
-                        .children(footnote.map(|note| {
+                                        theme::accent()
+                                    }),
+                            )
+                            .child(SharedString::from(title)),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme::text_body())
+                            .line_height(rems(20. / 16.))
+                            .text_color(theme::muted())
+                            .child(SharedString::from(detail)),
+                    )
+                    .when(!offline, |body| {
+                        body.child(
                             div()
-                                .text_size(theme::text_meta())
-                                .line_height(rems(1.))
-                                .text_color(theme::faint())
-                                .child(SharedString::from(note))
-                        }))
-                        .child(
-                            div()
+                                .debug_selector(|| "COMPUTER_PAIR_LINK_INPUT".into())
                                 .flex()
-                                .justify_end()
+                                .flex_col()
                                 .gap_2()
                                 .child(
-                                    Button::new(
-                                        "cancel-computer-pair",
-                                        crate::i18n::text("ui.cancel"),
-                                    )
+                                    div()
+                                        .text_size(theme::text_ui())
+                                        .text_color(theme::muted())
+                                        .child(crate::i18n::text("client.pairing_link")),
+                                )
+                                .child(field),
+                        )
+                    })
+                    .children(preview_card)
+                    .children(status_line.map(|(text, is_error, is_warning)| {
+                        div()
+                            .debug_selector(move || {
+                                if is_error {
+                                    "COMPUTER_PAIR_ERROR"
+                                } else {
+                                    "COMPUTER_PAIR_STATUS"
+                                }
+                                .into()
+                            })
+                            .text_size(theme::text_meta())
+                            .line_height(rems(1.))
+                            .text_color(if is_error {
+                                theme::danger()
+                            } else if is_warning {
+                                theme::warning()
+                            } else {
+                                theme::faint()
+                            })
+                            .child(SharedString::from(text))
+                    }))
+                    .children(footnote.map(|note| {
+                        div()
+                            .text_size(theme::text_meta())
+                            .line_height(rems(1.))
+                            .text_color(theme::faint())
+                            .child(SharedString::from(note))
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("cancel-computer-pair", crate::i18n::text("ui.cancel"))
                                     .variant(ButtonVariant::Secondary)
                                     .size(ButtonSize::Md)
                                     .radius(8.)
                                     .focus_handle(dialog.secondary.clone())
-                                    .on_press(
-                                        move |window, cx| {
-                                            let _ = close.update(cx, |root, cx| {
-                                                root.remote_client
-                                                    .close_computer_pair(Some(window), cx);
-                                                root.root_focus.focus(window, cx);
-                                            });
-                                        },
-                                    ),
+                                    .on_press(move |window, cx| {
+                                        let _ = close.update(cx, |root, cx| {
+                                            root.remote_client
+                                                .close_computer_pair(Some(window), cx);
+                                            root.root_focus.focus(window, cx);
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new(
+                                    "submit-computer-pair",
+                                    crate::i18n::text(if checking {
+                                        "client.pairing"
+                                    } else if offline {
+                                        "remote.try_again"
+                                    } else {
+                                        "client.connect_and_pair"
+                                    }),
                                 )
-                                .child(
-                                    Button::new(
-                                        "submit-computer-pair",
-                                        crate::i18n::text(if checking {
-                                            "client.pairing"
-                                        } else if offline {
-                                            "remote.try_again"
-                                        } else {
-                                            "client.connect_and_pair"
-                                        }),
-                                    )
-                                    .variant(ButtonVariant::Primary)
-                                    .size(ButtonSize::Md)
-                                    .radius(8.)
-                                    .focus_handle(dialog.primary.clone())
-                                    .debug_selector("COMPUTER_PAIR_PRIMARY")
-                                    .disabled(!can_submit)
-                                    .loading(checking)
-                                    .on_press(
-                                        move |window, cx| {
-                                            let _ = submit.update(cx, |root, cx| {
-                                                root.remote_client.retry_computer_pair(window, cx);
-                                            });
-                                        },
-                                    ),
-                                ),
-                        ),
-                )
-                .map(crate::platform_ui::window_scrim)
-                .into_any_element(),
-        )
+                                .variant(ButtonVariant::Primary)
+                                .size(ButtonSize::Md)
+                                .radius(8.)
+                                .focus_handle(dialog.primary.clone())
+                                .debug_selector("COMPUTER_PAIR_PRIMARY")
+                                .disabled(!can_submit)
+                                .loading(checking)
+                                .on_press(move |window, cx| {
+                                    let _ = submit.update(cx, |root, cx| {
+                                        root.remote_client.retry_computer_pair(window, cx);
+                                    });
+                                }),
+                            ),
+                    ),
+            )
+            .map(crate::platform_ui::window_scrim)
+            .into_any_element()
     }
 }
