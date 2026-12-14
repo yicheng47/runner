@@ -338,7 +338,9 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.route == AppRoute::Settings {
+        if self.route == AppRoute::Settings
+            || (self.remote_client.is_active() && self.command_palette.read(cx).is_open())
+        {
             return;
         }
         self.sync_sidebar_shortcut_rows(cx);

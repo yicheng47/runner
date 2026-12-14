@@ -30,6 +30,8 @@ In macOS terminal panes, **Settings → Terminal → Option as Meta key** defaul
 
 **⌘.** / **Ctrl+.** cycles through the enabled views in the order configured in **Settings → Left sidebar**, expands a collapsed left sidebar, and returns from **Crews** or **Roles** to your last session view. Number shortcuts follow the visible tabs and missions from **PINNED** through the active view's sections—with a linked group's missions right after their chat, skipping collapsed headings and the missions of a collapsed group—and open a split tab on the pane that needs attention; while the left sidebar is on **Crews** or **Roles**, number shortcuts keep the last session view's order and show no pills. Hold the primary modifier to reveal each row's shortcut hint (⌘1–⌘9 or Ctrl+1–Ctrl+9) when the selection binding is enabled.
 
+In a remote window, press **⌘1–9** / **Ctrl+1–9** to focus a tab or mission. You can keep switching while a terminal connects and start typing as soon as it’s ready, without clicking the pane. While the command palette is open, these shortcuts leave the selection and keyboard focus unchanged.
+
 Inside the command palette, **Backspace** on an empty query (or clicking **×** on the active pill) pops back to root commands. **Esc** dismisses the palette immediately when opened directly into **Search** via **⌘K** / **Ctrl+Shift+K** or the left sidebar button, or into **Switch computer** via **⇧⌘H** / **Ctrl+Shift+H**; from a pill opened out of root commands, **Esc** reverts any live theme preview and returns to root commands, and a second **Esc** closes the palette.
 
 ## Panes and sessions

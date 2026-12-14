@@ -205,10 +205,14 @@ impl NativeRoot {
         cx: &mut Context<Self>,
     ) {
         if self.remote_client.is_active() {
-            self.select_remote_item(
-                crate::surfaces::remote_client::RemoteItem::Mission(mission_id),
-                cx,
-            );
+            let item = crate::surfaces::remote_client::RemoteItem::Mission(mission_id);
+            let switched = self.remote_client.active_item() != Some(&item);
+            self.select_remote_item(item, cx);
+            if switched && let Some(workspace) = self.remote_client.remote_mission_workspace() {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.focus_active_mission_terminal(window, cx);
+                });
+            }
             return;
         }
 
