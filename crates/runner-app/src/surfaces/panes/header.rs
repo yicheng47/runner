@@ -642,7 +642,7 @@ impl NativeRoot {
 
     /// Quiet `Following <pane> · <branch/folder>` cue when a split tab holds
     /// panes working in different folders or worktrees (#1403).
-    pub(super) fn split_following_badge(&self, followed_id: &str, cx: &App) -> Option<String> {
+    pub(crate) fn split_following_badge(&self, followed_id: &str, cx: &App) -> Option<String> {
         if self.showing_archived_chat() || !self.front_page_is_chat() {
             return None;
         }
@@ -667,15 +667,7 @@ impl NativeRoot {
         }
         let pane_label = self
             .front_page_session(followed_id, cx)
-            .map(|entry| {
-                entry.label(
-                    self.remote_client
-                        .is_local()
-                        .then(|| self.attached_title(followed_id, cx))
-                        .flatten()
-                        .as_deref(),
-                )
-            })
+            .map(|entry| entry.label(self.attached_title(followed_id, cx).as_deref()))
             .unwrap_or_else(|| followed_id.to_owned());
         let cwd = self.session_effective_cwd(followed_id, cx);
         let branch = if self.remote_client.is_active() {

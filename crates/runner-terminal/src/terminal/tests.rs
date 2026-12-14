@@ -10505,6 +10505,7 @@ fn streamed_snapshot_stages_off_actor_including_stale_and_reattach_1626() {
             100,
             false,
             false,
+            false,
             palette::RUNNER,
             CursorShape::Block,
             true,

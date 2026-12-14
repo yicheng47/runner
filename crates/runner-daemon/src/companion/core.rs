@@ -719,24 +719,44 @@ fn overview(core: &AppCore) -> crate::error::Result<Overview> {
                 .map(|definition| definition.command.as_str())
                 .or(row.agent_command.as_deref())
                 .unwrap_or_default();
+            let default_label = runner_core::protocol::session_title::default_label(
+                runtime_key,
+                command,
+                handle.as_deref(),
+                display_name,
+            );
+            let live_title = shell
+                .then(|| {
+                    core.sessions
+                        .terminal_model(&id)
+                        .ok()
+                        .map(|model| model.title())
+                })
+                .flatten();
+            let title_pinned = row
+                .title
+                .as_deref()
+                .is_some_and(|title| !title.trim().is_empty())
+                .then_some(true);
+            let persisted_live = row
+                .live_title
+                .as_deref()
+                .filter(|_| row.mission_id.is_none());
+            let live = if shell {
+                live_title.as_deref().or(persisted_live)
+            } else {
+                persisted_live
+            };
             let title = runner_core::protocol::session_title::preferred_title(
                 row.title.as_deref(),
-                row.live_title
-                    .as_deref()
-                    .filter(|_| row.mission_id.is_none()),
+                live,
                 None,
                 runtime_key,
                 row.cwd.as_deref(),
             )
-            .unwrap_or_else(|| {
-                runner_core::protocol::session_title::default_label(
-                    runtime_key,
-                    command,
-                    handle.as_deref(),
-                    display_name,
-                )
-            });
-            let status = statuses
+            .unwrap_or_else(|| default_label.clone());
+            let default_title = shell.then_some(default_label);
+            let mut status = statuses
                 .get(&id)
                 .map(SessionStatus::from)
                 .unwrap_or(SessionStatus {
@@ -747,6 +767,14 @@ fn overview(core: &AppCore) -> crate::error::Result<Overview> {
                     error_acknowledged: false,
                     interrupted_since: None,
                 });
+            if shell {
+                if !matches!(status.status.effective(), Status::Stopped | Status::Error) {
+                    status.status = Status::Idle;
+                }
+                status.reason = None;
+                status.unread = false;
+                status.interrupted_since = None;
+            }
             let known_setting = |value: Option<&str>| {
                 value
                     .map(str::trim)
@@ -800,6 +828,8 @@ fn overview(core: &AppCore) -> crate::error::Result<Overview> {
                     status,
                     checkout: None,
                     resumable,
+                    title_pinned,
+                    default_title,
                 },
             ));
         }
@@ -1731,5 +1761,93 @@ mod tests {
         );
         assert_eq!(ov.sessions["s-shell"].kind, SessionKind::Shell);
         assert_eq!(ov.sessions["s-shell"].role_handle, None);
+    }
+
+    #[test]
+    fn overview_maps_running_shells_to_idle_and_reports_live_terminal_titles() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::test_support::test_core_in(dir.path().into());
+        let events: Arc<dyn crate::session::manager::SessionEvents> =
+            Arc::new(core.session_events());
+        let conn = core.db.get().unwrap();
+
+        let mut running = repo::session::SessionRowDb::new_running("s-live".into());
+        running.agent_runtime = Some("shell".into());
+        running.agent_command = Some("/bin/zsh".into());
+        running.launch_definition =
+            Some(crate::test_support::session_definition("shell", "/bin/zsh"));
+        repo::session::insert(&conn, &running).unwrap();
+        crate::repo::session_attention::record_completion(&conn, "s-live", false, 42).unwrap();
+
+        let mut pinned = repo::session::SessionRowDb::new_running("s-pinned".into());
+        pinned.agent_runtime = Some("shell".into());
+        pinned.agent_command = Some("/bin/zsh".into());
+        pinned.title = Some("Logs".into());
+        pinned.launch_definition =
+            Some(crate::test_support::session_definition("shell", "/bin/zsh"));
+        repo::session::insert(&conn, &pinned).unwrap();
+
+        let mut crashed = repo::session::SessionRowDb::new_running("s-crashed".into());
+        crashed.status = crate::model::SessionStatus::Crashed;
+        crashed.stopped_at = Some(chrono::Utc::now());
+        crashed.agent_runtime = Some("shell".into());
+        crashed.agent_command = Some("/bin/zsh".into());
+        crashed.launch_definition =
+            Some(crate::test_support::session_definition("shell", "/bin/zsh"));
+        repo::session::insert(&conn, &crashed).unwrap();
+
+        for (id, idx) in [("s-live", 0), ("s-pinned", 1), ("s-crashed", 2)] {
+            repo::node::create_tab(
+                &conn,
+                None,
+                "",
+                idx,
+                &serde_json::json!({"preset": "single", "slots": [id], "sizes": {}}).to_string(),
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        for id in ["s-live", "s-pinned"] {
+            core.sessions
+                .prepare_unlisted_terminal(id, (80, 24), &core.db, &events)
+                .unwrap();
+        }
+        // Inject raw animating OSC 2 title + OSC 7501 working/approval + Busy activity.
+        let live_model = core.sessions.terminal_model("s-live").unwrap();
+        live_model.feed_output(1, b"\x1b]2;\xe2\xa0\x8b Fix OSC 133 | runner\x1b\\");
+        live_model.flush_events();
+        let pinned_model = core.sessions.terminal_model("s-pinned").unwrap();
+        pinned_model.feed_output(1, b"\x1b]2;newsboat\x1b\\");
+        pinned_model.flush_events();
+        core.sessions.note_forwarder_transition(
+            "s-live",
+            crate::session::runtime::SessionActivityState::Busy,
+            crate::session::state::StatusSource::Forwarder,
+        );
+
+        let ov = overview(&core).unwrap();
+        let live = &ov.sessions["s-live"];
+        assert_eq!(live.kind, SessionKind::Shell);
+        assert_eq!(live.title, "⠋ Fix OSC 133 | runner");
+        assert_eq!(live.title_pinned, None);
+        assert_eq!(live.default_title.as_deref(), Some("zsh"));
+        assert_eq!(live.status.status, Status::Idle);
+        assert_eq!(live.status.reason, None);
+        assert!(!live.status.unread);
+
+        let named = &ov.sessions["s-pinned"];
+        assert_eq!(named.title, "Logs");
+        assert_eq!(named.title_pinned, Some(true));
+        assert_eq!(named.default_title.as_deref(), Some("zsh"));
+
+        let crashed_entry = &ov.sessions["s-crashed"];
+        assert_eq!(crashed_entry.status.status, Status::Error);
+
+        // Empty OSC 2 clears back to the shell binary default.
+        live_model.feed_output(2, b"\x1b]2;\x1b\\");
+        live_model.flush_events();
+        let ov_after = overview(&core).unwrap();
+        assert_eq!(ov_after.sessions["s-live"].title, "zsh");
     }
 }

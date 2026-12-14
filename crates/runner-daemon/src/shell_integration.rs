@@ -15,8 +15,10 @@ const ZSH_ENV: &str = include_str!("../shell-integration/zsh/.zshenv");
 const BASH_SCRIPT: &str = include_str!("../shell-integration/bash/runner.bash");
 
 /// The `PROMPT_COMMAND` entry that sources the bash script at the first
-/// prompt. The script finds and replaces this exact text.
-const BASH_BOOTSTRAP: &str = ". \"$RUNNER_BASH_INTEGRATION\"";
+/// prompt and evaluates its top-level OSC 2 trap setup. The script finds and
+/// replaces this exact text.
+const BASH_BOOTSTRAP: &str =
+    ". \"$RUNNER_BASH_INTEGRATION\"; builtin eval \"${__runner_osc2_pc-}\"";
 
 /// Adds the prompt hooks to a zsh or bash terminal shell's spawn. Any other
 /// command, and every platform but Unix, is left as it is. `inherited` reads
@@ -400,6 +402,25 @@ mod real_shells {
             reports
         }
 
+        /// Every OSC 2 payload so far, with whether it ended in ST (Runner's
+        /// hook) rather than BEL.
+        fn osc2_titles(&self) -> Vec<(String, bool)> {
+            let mut titles = Vec::new();
+            let mut rest = self.output.as_slice();
+            while let Some(start) = rest.windows(4).position(|window| window == b"\x1b]2;") {
+                rest = &rest[start + 4..];
+                let Some(end) = rest.iter().position(|&byte| byte == 0x07 || byte == 0x1b) else {
+                    break;
+                };
+                titles.push((
+                    String::from_utf8_lossy(&rest[..end]).into_owned(),
+                    rest[end] == 0x1b,
+                ));
+                rest = &rest[end..];
+            }
+            titles
+        }
+
         fn text(&self) -> String {
             String::from_utf8_lossy(&self.output).into_owned()
         }
@@ -437,9 +458,17 @@ mod real_shells {
     /// The bash hooks that replace the bootstrap entry in `PROMPT_COMMAND`.
     fn bash_hooks(command: &str) -> &'static str {
         if bash_sends_marks(command) {
-            "__runner_osc133; __runner_osc7"
+            "__runner_osc133; __runner_osc7; builtin eval \"$__runner_osc2_pc\""
         } else {
-            "__runner_osc7"
+            "__runner_osc7; builtin eval \"$__runner_osc2_pc\""
+        }
+    }
+
+    fn bash_hooks_without_osc7(command: &str) -> &'static str {
+        if bash_sends_marks(command) {
+            "__runner_osc133; builtin eval \"$__runner_osc2_pc\""
+        } else {
+            "builtin eval \"$__runner_osc2_pc\""
         }
     }
 
@@ -651,7 +680,7 @@ mod real_shells {
                         shell.send(marker);
                     }
                     shell.send("\r");
-                    shell.expect("\r\nNAV:LEFTalpha bravo charlie deltaRIGHT:END\r\n");
+                    shell.expect("NAV:LEFTalpha bravo charlie deltaRIGHT:END\r\n");
                     continue;
                 }
                 shell.send(draft);
@@ -705,7 +734,9 @@ mod real_shells {
         }
         shell
             .send("echo MARK-env-${ZDOTDIR-unset}-${RUNNER_ZSH_ZDOTDIR-unset}-$precmd_functions\r");
-        shell.expect("MARK-env-unset-unset-__runner_osc7 __runner_osc133_precmd");
+        shell.expect(
+            "MARK-env-unset-unset-__runner_osc7 __runner_osc133_precmd __runner_osc2_precmd",
+        );
         let (report, st) = shell.reports().pop().unwrap();
         assert!(st);
         assert!(report.starts_with("file:///"), "{report}");
@@ -755,7 +786,7 @@ mod real_shells {
         shell.send(CD_ENCODED_DIR);
         shell.expect("/sub dir/中文\x07");
         shell.send("echo MARK-hooks-$precmd_functions-end\r");
-        shell.expect("MARK-hooks-__runner_osc133_precmd _prompt_hook-end");
+        shell.expect("MARK-hooks-__runner_osc133_precmd __runner_osc2_precmd _prompt_hook-end");
         let reports = shell.reports();
         assert!(reports.iter().all(|(_, st)| !st), "{reports:?}");
     }
@@ -775,7 +806,7 @@ mod real_shells {
         shell.send(CD_ENCODED_DIR);
         shell.expect("/sub dir/中文\x07");
         shell.send("echo MARK-hooks-${#precmd_functions}-end\r");
-        shell.expect("MARK-hooks-1-end");
+        shell.expect("MARK-hooks-2-end");
         let reports = shell.reports();
         let first_user_report = reports.iter().position(|(_, st)| !st).unwrap();
         assert!(
@@ -808,7 +839,7 @@ mod real_shells {
         shell.send(CD_ENCODED_DIR);
         shell.expect("/sub dir/中文\x07");
         shell.send("echo MARK-hooks-$precmd_functions-end\r");
-        shell.expect("MARK-hooks-__runner_osc133_precmd _emit_cwd_hook-end");
+        shell.expect("MARK-hooks-__runner_osc133_precmd __runner_osc2_precmd _emit_cwd_hook-end");
         let reports = shell.reports();
         assert!(reports.iter().all(|(_, st)| !st), "{reports:?}");
     }
@@ -865,10 +896,8 @@ mod real_shells {
         shell.expect("/sub dir/中文\x07");
         shell.send("echo MARK-pc-[$PROMPT_COMMAND]\r");
         shell.expect(&format!(
-            "MARK-pc-[_prompt_hook{}]",
-            bash_hooks("/bin/bash")
-                .strip_suffix("; __runner_osc7")
-                .map_or(String::new(), |marks| format!("; {marks}"))
+            "MARK-pc-[_prompt_hook; {}]",
+            bash_hooks_without_osc7("/bin/bash")
         ));
         let reports = shell.reports();
         assert!(reports.iter().all(|(_, st)| !st), "{reports:?}");
@@ -888,12 +917,12 @@ mod real_shells {
         shell.send(CD_ENCODED_DIR);
         shell.expect("/sub dir/中文\x07");
         shell.send("echo MARK-pc-[$PROMPT_COMMAND]\r");
-        shell.expect(&format!(
-            "MARK-pc-[{}_emit_cwd]",
-            bash_hooks("/bin/bash")
-                .strip_suffix("__runner_osc7")
-                .unwrap()
-        ));
+        let expected_pc = if bash_sends_marks("/bin/bash") {
+            "__runner_osc133; _emit_cwd; builtin eval \"$__runner_osc2_pc\""
+        } else {
+            "_emit_cwd; builtin eval \"$__runner_osc2_pc\""
+        };
+        shell.expect(&format!("MARK-pc-[{expected_pc}]"));
         let reports = shell.reports();
         let first_user_report = reports.iter().position(|(_, st)| !st).unwrap();
         assert!(
@@ -919,9 +948,7 @@ mod real_shells {
         shell.send("echo MARK-pc-[$PROMPT_COMMAND]\r");
         shell.expect(&format!(
             "MARK-pc-[{}]",
-            bash_hooks("/bin/bash")
-                .strip_suffix("; __runner_osc7")
-                .unwrap_or_default()
+            bash_hooks_without_osc7("/bin/bash")
         ));
         let reports = shell.reports();
         let first_user_report = reports.iter().position(|(_, st)| !st).unwrap();
@@ -929,5 +956,439 @@ mod real_shells {
             reports[first_user_report..].iter().all(|(_, st)| !st),
             "{reports:?}"
         );
+    }
+
+    fn osc2_tracks_running_commands_foreground_overrides_and_clears_at_prompt(
+        command: &str,
+        startup_file: &str,
+    ) {
+        let home = tempfile::tempdir().unwrap();
+        write(&home.path().join(startup_file), "PS1='TITLE> '\n");
+        let Some(mut shell) = Shell::start(command, home.path(), nothing_inherited) else {
+            return;
+        };
+        shell.expect("TITLE> ");
+
+        let model = runner_terminal::terminal::TerminalModel::new(
+            std::sync::Arc::new(ModelHost),
+            "shell-title".into(),
+            160,
+            40,
+            runner_terminal::terminal::ModelOptions {
+                runtime: Some(runner_core::Runtime::Shell),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut fed = 0usize;
+        let mut seq = 0u64;
+        let mut feed_all = |shell: &Shell| {
+            if shell.output.len() > fed {
+                seq += 1;
+                model.feed_output(seq, &shell.output[fed..]);
+                fed = shell.output.len();
+                model.flush_events();
+            }
+            model.title()
+        };
+        assert_eq!(feed_all(&shell), "");
+
+        // 1. Env-prefixed commands (including mixed quotes, escaped quotes, and escaped spaces)
+        // strip every assignment cleanly while active and clear on prompt return.
+        let run_and_check_title = |shell: &mut Shell,
+                                   feed_all: &mut dyn FnMut(&Shell) -> String,
+                                   cmd: &str,
+                                   marker: &str,
+                                   expected_title: &str,
+                                   forbidden: &[&str]| {
+            let prompts_before = shell.text().matches("TITLE> ").count();
+            shell.send(&format!("{cmd}\r"));
+            shell.expect(&format!("{marker}\r\n"));
+            let active_title = feed_all(shell);
+            assert_eq!(
+                active_title,
+                expected_title,
+                "active title mismatch for `{cmd}`; osc2={:?}",
+                shell.osc2_titles()
+            );
+            for secret in forbidden {
+                assert!(
+                    !active_title.contains(secret),
+                    "assignment value `{secret}` leaked into `{active_title}`"
+                );
+            }
+            shell.send("\r");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while shell.text().matches("TITLE> ").count() <= prompts_before
+                && Instant::now() < deadline
+            {
+                shell.receive(Duration::from_millis(20));
+            }
+            assert!(
+                shell.text().matches("TITLE> ").count() > prompts_before,
+                "prompt did not return after `{cmd}`: {}",
+                shell.text()
+            );
+            assert_eq!(
+                feed_all(shell),
+                "",
+                "precmd must clear OSC 2 back to empty after `{cmd}`: {:?}",
+                shell.osc2_titles()
+            );
+        };
+
+        run_and_check_title(
+            &mut shell,
+            &mut feed_all,
+            "FOO=1 BAR=\"a b\" sh -c 'echo MARK-env1; read -r _'",
+            "MARK-env1",
+            "sh -c 'echo MARK-env1; read -r _'",
+            &["FOO", "BAR", "a b"],
+        );
+        run_and_check_title(
+            &mut shell,
+            &mut feed_all,
+            "TOKEN='first'\"second\" sh -c 'echo MARK-env2; read -r _'",
+            "MARK-env2",
+            "sh -c 'echo MARK-env2; read -r _'",
+            &["TOKEN", "first", "second"],
+        );
+        run_and_check_title(
+            &mut shell,
+            &mut feed_all,
+            "FOO=\"ab\\\"fakevalue\" sh -c 'echo MARK-env3; read -r _'",
+            "MARK-env3",
+            "sh -c 'echo MARK-env3; read -r _'",
+            &["FOO", "fakevalue"],
+        );
+        run_and_check_title(
+            &mut shell,
+            &mut feed_all,
+            "TOKEN=fake\\ value sh -c 'echo MARK-env4; read -r _'",
+            "MARK-env4",
+            "sh -c 'echo MARK-env4; read -r _'",
+            &["TOKEN", "fake", "value"],
+        );
+
+        // Uncertain assignment syntax skips publishing a title rather than leaking the value.
+        let titles_before = shell.osc2_titles().len();
+        let prompts_before = shell.text().matches("TITLE> ").count();
+        shell.send("TOKEN=$(echo dummy_secret) sh -c 'echo MARK-uncertain; read -r _'\r");
+        shell.expect("MARK-uncertain\r\n");
+        assert_eq!(
+            feed_all(&shell),
+            "",
+            "uncertain assignment syntax must skip title: {:?}",
+            &shell.osc2_titles()[titles_before..]
+        );
+        shell.send("\r");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while shell.text().matches("TITLE> ").count() <= prompts_before && Instant::now() < deadline
+        {
+            shell.receive(Duration::from_millis(20));
+        }
+        assert!(
+            shell.osc2_titles()[titles_before..]
+                .iter()
+                .all(|(title, _)| !title.contains("dummy_secret") && !title.contains("TOKEN")),
+            "uncertain assignment syntax leaked into OSC 2: {:?}",
+            &shell.osc2_titles()[titles_before..]
+        );
+
+        // 2. A foreground program's own OSC 2 overrides the command title until it exits.
+        let prompts_before = shell.text().matches("TITLE> ").count();
+        shell.send(
+            "sh -c 'printf \"\\033]2;⠋ Fix OSC 133 | runner\\033\\\\\"; echo MARK-fg; read -r _'\r",
+        );
+        shell.expect("MARK-fg\r\n");
+        assert_eq!(feed_all(&shell), "⠋ Fix OSC 133 | runner");
+        shell.send("\r");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while shell.text().matches("TITLE> ").count() <= prompts_before && Instant::now() < deadline
+        {
+            shell.receive(Duration::from_millis(20));
+        }
+        assert_eq!(
+            feed_all(&shell),
+            "",
+            "precmd must clear foreground OSC 2 on exit: {:?}",
+            shell.osc2_titles()
+        );
+    }
+
+    #[test]
+    fn zsh_osc2_tracks_running_commands_foreground_overrides_and_clears_at_prompt() {
+        osc2_tracks_running_commands_foreground_overrides_and_clears_at_prompt(
+            "/bin/zsh", ".zshrc",
+        );
+    }
+
+    #[test]
+    fn bash_osc2_tracks_running_commands_foreground_overrides_and_clears_at_prompt() {
+        osc2_tracks_running_commands_foreground_overrides_and_clears_at_prompt(
+            "/bin/bash",
+            ".bash_profile",
+        );
+    }
+
+    #[test]
+    fn zsh_osc2_self_disables_when_user_config_manages_title_without_breaking_osc7_or_osc133() {
+        let home = tempfile::tempdir().unwrap();
+        write(
+            &home.path().join(".zshrc"),
+            "PS1='%# '\n\
+             _user_title_emit() { printf '\\e]2;user-title\\a' }\n\
+             _user_title_hook() { _user_title_emit }\n\
+             precmd_functions+=(_user_title_hook)\n",
+        );
+        let Some(mut shell) = Shell::start("/bin/zsh", home.path(), nothing_inherited) else {
+            return;
+        };
+        shell.expect("user-title\x07");
+        shell.send(CD_ENCODED_DIR);
+        shell.expect(&format!("{ENCODED_DIR}\x1b\\"));
+        shell.send("echo \"MARK-hooks-$precmd_functions|$preexec_functions-end\"\r");
+        shell.expect(
+            "MARK-hooks-__runner_osc7 __runner_osc133_precmd _user_title_hook|__runner_osc133_preexec-end",
+        );
+        // Runner's OSC 2 hooks never emitted ST-terminated OSC 2 titles.
+        let titles = shell.osc2_titles();
+        assert!(
+            titles.iter().all(|(_, st)| !st),
+            "Runner OSC 2 must self-disable when user manages title: {titles:?}"
+        );
+        assert!(
+            !shell.reports().is_empty(),
+            "OSC 7 must remain active when OSC 2 self-disables"
+        );
+    }
+
+    #[test]
+    fn bash_osc2_self_disables_when_user_config_manages_title_without_breaking_osc7() {
+        let home = tempfile::tempdir().unwrap();
+        write(
+            &home.path().join(".bash_profile"),
+            "PS1='\\[\\e]2;user-bash-title\\a\\]\\$ '\n",
+        );
+        let Some(mut shell) = Shell::start("/bin/bash", home.path(), nothing_inherited) else {
+            return;
+        };
+        shell.expect("user-bash-title\x07");
+        shell.send(CD_ENCODED_DIR);
+        shell.expect(&format!("{ENCODED_DIR}\x1b\\"));
+        shell.send("echo MARK-pc-[$PROMPT_COMMAND]-dbg-[$(trap -p DEBUG)]\r");
+        let expected_pc = if bash_sends_marks("/bin/bash") {
+            "__runner_osc133; __runner_osc7"
+        } else {
+            "__runner_osc7"
+        };
+        shell.expect(&format!("MARK-pc-[{expected_pc}]-dbg-[]"));
+        let titles = shell.osc2_titles();
+        assert!(
+            titles.iter().all(|(_, st)| !st),
+            "Runner bash OSC 2 must self-disable when PS1 manages title: {titles:?}"
+        );
+    }
+
+    #[test]
+    fn bash_osc2_chains_and_restores_existing_user_debug_trap_and_ignores_empty_enter() {
+        let home = tempfile::tempdir().unwrap();
+        write(
+            &home.path().join(".bash_profile"),
+            "PS1='CHAIN> '\n\
+             __user_dbg_hits=0\n\
+             __user_dbg() { __user_dbg_hits=$((__user_dbg_hits + 1)); }\n\
+             trap '__user_dbg' DEBUG\n",
+        );
+        let Some(mut shell) = Shell::start("/bin/bash", home.path(), nothing_inherited) else {
+            return;
+        };
+        shell.expect("CHAIN> ");
+
+        // Empty Enter must not emit a bogus PROMPT_COMMAND title.
+        let titles_before = shell.osc2_titles().len();
+        let prompts_before = shell.text().matches("CHAIN> ").count();
+        shell.send("\r");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while shell.text().matches("CHAIN> ").count() <= prompts_before && Instant::now() < deadline
+        {
+            shell.receive(Duration::from_millis(20));
+        }
+        let after_empty: Vec<_> = shell.osc2_titles()[titles_before..]
+            .iter()
+            .filter(|(title, _)| !title.is_empty())
+            .cloned()
+            .collect();
+        assert!(
+            after_empty.is_empty(),
+            "empty Enter must not emit non-empty OSC 2: {after_empty:?}"
+        );
+
+        // Chained user DEBUG trap runs, emits Runner's non-empty command title, preserves $? from
+        // `false`, preserves BASH_REMATCH, and does not skip commands under extdebug.
+        let prompts_before = shell.text().matches("CHAIN> ").count();
+        shell.send("sh -c 'echo MARK-chained-fg; read -r _'\r");
+        shell.expect("MARK-chained-fg\r\n");
+        assert!(
+            shell
+                .osc2_titles()
+                .iter()
+                .any(|(title, st)| *st && title == "sh -c 'echo MARK-chained-fg; read -r _'"),
+            "chained DEBUG trap must still emit command OSC 2: {:?}",
+            shell.osc2_titles()
+        );
+        shell.send("\r");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while shell.text().matches("CHAIN> ").count() <= prompts_before && Instant::now() < deadline
+        {
+            shell.receive(Duration::from_millis(20));
+        }
+
+        shell.send("false\r");
+        shell.send("printf 'MARK-chain-%s-%s-END\\n' \"$?\" \"$__user_dbg_hits\"\r");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let hits: usize = loop {
+            if let Some(hits) = shell.text().lines().find_map(|line| {
+                let trimmed = line.trim_end_matches('\r');
+                let rest = trimmed.split("MARK-chain-1-").nth(1)?;
+                let digits = rest.strip_suffix("-END")?;
+                digits.parse::<usize>().ok()
+            }) {
+                break hits;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "missing complete MARK-chain line in:\n{}",
+                shell.text()
+            );
+            shell.receive(Duration::from_millis(20));
+        };
+        assert!(
+            hits > 0,
+            "chained user DEBUG trap must have run: hits={hits}"
+        );
+
+        shell.send("[[ 'a13' =~ a([0-9]+) ]]\r");
+        shell.send("printf 'MARK-rematch-%s-END\\n' \"${BASH_REMATCH[1]}\"\r");
+        shell.expect("MARK-rematch-13-END\r\n");
+
+        shell.send("shopt -s extdebug\r");
+        shell.send("false\r");
+        shell.send("printf 'MARK-extdebug-%s-END\\n' \"$?\"\r");
+        shell.expect("MARK-extdebug-1-END\r\n");
+        shell.send("shopt -u extdebug\r");
+
+        // When user later adds OSC 2 to PS1, Runner restores the original DEBUG trap verbatim
+        // and drops its PROMPT_COMMAND entry.
+        shell.send("PS1='\\[\\e]2;late-title\\a\\]CHAIN> '\r");
+        shell.expect("late-title\x07");
+        shell.send(
+            "printf 'MARK-restored-[%s]-pc-[%s]-END\\n' \"$(trap -p DEBUG)\" \"$PROMPT_COMMAND\"\r",
+        );
+        let expected_pc = if bash_sends_marks("/bin/bash") {
+            "__runner_osc133; __runner_osc7"
+        } else {
+            "__runner_osc7"
+        };
+        shell.expect(&format!(
+            "MARK-restored-[trap -- '__user_dbg' DEBUG]-pc-[{expected_pc}]-END\r\n"
+        ));
+    }
+
+    #[test]
+    fn bash_osc2_handles_trailing_prompt_command_and_uninstalls_trap_on_late_ps1_title() {
+        let home = tempfile::tempdir().unwrap();
+        write(
+            &home.path().join(".bash_profile"),
+            "PS1='TAIL> '\n\
+             PROMPT_COMMAND=\"$PROMPT_COMMAND; if true; then echo MARK-pc-init; fi\"\n",
+        );
+        let Some(mut shell) = Shell::start("/bin/bash", home.path(), nothing_inherited) else {
+            return;
+        };
+        shell.expect("TAIL> ");
+
+        let model = runner_terminal::terminal::TerminalModel::new(
+            std::sync::Arc::new(ModelHost),
+            "bash-tail".into(),
+            160,
+            40,
+            runner_terminal::terminal::ModelOptions {
+                runtime: Some(runner_core::Runtime::Shell),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut fed = 0usize;
+        let mut seq = 0u64;
+        let mut feed_all = |shell: &Shell| {
+            if shell.output.len() > fed {
+                seq += 1;
+                model.feed_output(seq, &shell.output[fed..]);
+                fed = shell.output.len();
+                model.flush_events();
+            }
+            model.title()
+        };
+        assert_eq!(
+            feed_all(&shell),
+            "",
+            "trailing PROMPT_COMMAND must not leave `true` as idle title: {:?}",
+            shell.osc2_titles()
+        );
+
+        // First interactive command must still receive its OSC 2 title (not consumed by `if true`).
+        let prompts_before = shell.text().matches("TAIL> ").count();
+        shell.send("sh -c 'echo MARK-cmd1; read -r _'\r");
+        shell.expect("MARK-cmd1\r\n");
+        assert_eq!(feed_all(&shell), "sh -c 'echo MARK-cmd1; read -r _'");
+        shell.send("\r");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while shell.text().matches("TAIL> ").count() <= prompts_before && Instant::now() < deadline
+        {
+            shell.receive(Duration::from_millis(20));
+        }
+        assert_eq!(feed_all(&shell), "");
+
+        // Dynamically appending a compound command to PROMPT_COMMAND also keeps idle empty and
+        // arms the very next command.
+        let prompts_before = shell.text().matches("TAIL> ").count();
+        shell.send("PROMPT_COMMAND=\"$PROMPT_COMMAND; if true; then echo MARK-pc-late; fi\"\r");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while shell.text().matches("TAIL> ").count() <= prompts_before && Instant::now() < deadline
+        {
+            shell.receive(Duration::from_millis(20));
+        }
+        assert_eq!(
+            feed_all(&shell),
+            "",
+            "late trailing PROMPT_COMMAND must not leave `true` as idle title: {:?}",
+            shell.osc2_titles()
+        );
+
+        let prompts_before = shell.text().matches("TAIL> ").count();
+        shell.send("sh -c 'echo MARK-cmd2; read -r _'\r");
+        shell.expect("MARK-cmd2\r\n");
+        assert_eq!(feed_all(&shell), "sh -c 'echo MARK-cmd2; read -r _'");
+        shell.send("\r");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while shell.text().matches("TAIL> ").count() <= prompts_before && Instant::now() < deadline
+        {
+            shell.receive(Duration::from_millis(20));
+        }
+        assert_eq!(feed_all(&shell), "");
+
+        // No-prior-trap extdebug safety: `false` followed by `printf` must not be skipped.
+        shell.send("shopt -s extdebug\r");
+        shell.send("false\r");
+        shell.send("printf 'MARK-ext-plain-%s-END\\n' \"$?\"\r");
+        shell.expect("MARK-ext-plain-1-END\r\n");
+        shell.send("shopt -u extdebug\r");
+
+        // Changing PS1 later to emit OSC 2 must actually remove __runner_osc2_debug globally.
+        shell.send("PS1='\\[\\e]2;late-no-prior\\a\\]TAIL> '\r");
+        shell.expect("late-no-prior\x07");
+        shell.send("printf 'MARK-dbg-[%s]-END\\n' \"$(trap -p DEBUG)\"\r");
+        shell.expect("MARK-dbg-[]-END\r\n");
     }
 }

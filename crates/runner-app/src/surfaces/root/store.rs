@@ -174,8 +174,59 @@ impl NativeRoot {
             self.setup.refresh(&self.app_store, cx);
         }
 
-        if reactions.notify_shell() || (reactions.terminal_wake && self.route.terminal_visible()) {
+        let changed_title_sessions = if reactions.terminal_wake {
+            let latest = &self.app_store.read(cx).terminal_title_revisions;
+            let mut changed = HashSet::new();
+            for (id, &rev) in latest {
+                if self.terminal_title_revisions.get(id).copied() != Some(rev) {
+                    changed.insert(id.clone());
+                }
+            }
+            self.terminal_title_revisions = latest.clone();
+            changed
+        } else {
+            HashSet::new()
+        };
+
+        if reactions.notify_shell()
+            || (reactions.terminal_structure && self.route.terminal_visible())
+        {
             cx.notify();
+        } else if !changed_title_sessions.is_empty()
+            && self.route.terminal_visible()
+            && self.remote_client.is_local()
+        {
+            let mut regions_to_notify = Vec::new();
+            if let Some(layout) = self.tabs.active() {
+                for leaf in layout.root.leaves() {
+                    if leaf
+                        .session_id
+                        .as_deref()
+                        .is_some_and(|id| changed_title_sessions.contains(id))
+                    {
+                        let key = format!("pane:{}:{}", layout.id, leaf.id);
+                        if let Some(region) = self.render_regions.get(&key) {
+                            regions_to_notify.push(region.clone());
+                        }
+                    }
+                }
+            }
+            if self.chat_panel_is_open(cx)
+                && self
+                    .active_chat_detail
+                    .as_ref()
+                    .map(|detail| detail.session_id.as_str())
+                    .is_some_and(|followed| {
+                        changed_title_sessions.contains(followed)
+                            && self.split_following_badge(followed, cx).is_some()
+                    })
+                && let Some(region) = self.render_regions.get("side-panel")
+            {
+                regions_to_notify.push(region.clone());
+            }
+            for region in regions_to_notify {
+                region.update(cx, |_, cx| cx.notify());
+            }
         }
     }
 }

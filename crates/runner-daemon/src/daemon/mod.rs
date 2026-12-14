@@ -194,6 +194,12 @@ impl TerminalEvents {
     }
 }
 impl crate::session::manager::SessionEvents for TerminalEvents {
+    fn terminal_metadata_changed(&self, id: &str) {
+        self.emit(
+            "terminal/metadata-changed",
+            &serde_json::json!({ "session_id": id }),
+        );
+    }
     fn spawned(&self, event: &crate::session::manager::SessionSpawnedEvent) {
         self.emit("session/spawned", event);
     }

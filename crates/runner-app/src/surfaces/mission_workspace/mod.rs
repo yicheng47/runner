@@ -405,6 +405,7 @@ pub(crate) struct MissionWorkspace {
     shell: WeakEntity<NativeRoot>,
     app_store: Entity<AppStore>,
     store_revisions: StoreRevisions,
+    drawer_title_revisions: HashMap<String, u64>,
     attached: HashMap<String, AttachedChat>,
     mission_node_id: Option<String>,
     layout: MissionLayout,
@@ -628,6 +629,8 @@ fn mission_tab_in_direction(
 
 impl Render for MissionWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        crate::render_counts::count_render("mission-workspace", cx);
         let _turn = crate::stall_watchdog::enter_turn("mission_workspace.render");
         self.render_mission_workspace(window, cx)
     }

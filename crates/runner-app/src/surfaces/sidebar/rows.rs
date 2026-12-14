@@ -274,13 +274,14 @@ impl Sidebar {
                     SessionStatus::Stopped => status.lifecycle = Lifecycle::Stopped,
                     SessionStatus::Crashed => status.lifecycle = Lifecycle::Error,
                 }
-                if Runtime::parse(&member.identity.runtime).is_some_and(Runtime::is_shell)
-                    && status.observation.program_status.is_none()
-                    && !status_has_mandatory_attention(member, &status)
-                {
-                    return None;
+                let archiving = self.archiving_sessions.contains(&member.session_id);
+                if Runtime::parse(&member.identity.runtime).is_some_and(Runtime::is_shell) {
+                    if !archiving && !status_has_mandatory_attention(member, &status) {
+                        return None;
+                    }
+                    status = shell_rollup_status(status);
                 }
-                if self.archiving_sessions.contains(&member.session_id) {
+                if archiving {
                     mark_archiving_status(&mut status);
                 }
                 Some((member.session_id.clone(), status))
@@ -738,14 +739,34 @@ pub(super) fn status_attention(priority: u8) -> AttentionState {
     }
 }
 
+pub(super) fn shell_rollup_status(
+    mut status: runner_core::protocol::status::AgentStatus,
+) -> runner_core::protocol::status::AgentStatus {
+    use runner_core::protocol::status::{Activity, AgentObservation, ObservationSource};
+    status.unread_since = None;
+    status.failed_since = None;
+    status.interrupted_since = None;
+    status.observation = AgentObservation {
+        activity: Activity::Idle,
+        source: ObservationSource::Baseline,
+        ..Default::default()
+    };
+    status
+}
+
 pub(super) fn status_has_mandatory_attention(
     member: &SessionDisplay,
     status: &runner_core::protocol::status::AgentStatus,
 ) -> bool {
-    member.archived_at.is_none()
-        && (status.error_since.is_some()
-            || status.failed_since.is_some()
-            || (member.status == SessionStatus::Running && status.observation.needs_you()))
+    if member.archived_at.is_some() {
+        return false;
+    }
+    if Runtime::parse(&member.identity.runtime).is_some_and(Runtime::is_shell) {
+        return member.status == SessionStatus::Crashed && status.error_since.is_some();
+    }
+    status.error_since.is_some()
+        || status.failed_since.is_some()
+        || (member.status == SessionStatus::Running && status.observation.needs_you())
 }
 
 pub(super) fn mark_archiving_status(status: &mut runner_core::protocol::status::AgentStatus) {

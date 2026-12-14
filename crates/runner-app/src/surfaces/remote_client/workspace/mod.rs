@@ -31,10 +31,16 @@ pub(super) type TerminalLabel = (
     String,
     Option<std::path::PathBuf>,
     runner_terminal::terminal::TerminalControl,
+    Option<String>,
 );
 
 pub(super) fn terminal_label(terminal: &TerminalMirror) -> TerminalLabel {
-    (terminal.title(), terminal.live_cwd(), terminal.control())
+    (
+        terminal.title(),
+        terminal.live_cwd(),
+        terminal.control(),
+        terminal.live_title(),
+    )
 }
 
 pub(super) struct RemotePane {
@@ -63,6 +69,7 @@ pub(crate) struct RemoteWindow {
     chat_panel_modes: HashMap<String, crate::surfaces::side_panel::PanelSelection>,
     panel_chat_by_tab: HashMap<String, String>,
     pub(crate) overview_revision: u64,
+    pub(super) last_overview: Option<runner_core::companion::Overview>,
     pub(crate) resize_draft: Option<PaneLayout>,
     pub(crate) resizing_split: Option<String>,
     pub(crate) drawer_resizing: bool,
@@ -115,6 +122,9 @@ pub(crate) struct RemoteWindow {
     epoch: u64,
     wake: futures::channel::mpsc::UnboundedSender<String>,
     _wake_task: gpui::Task<()>,
+    pub(super) pending_title_sessions: std::collections::BTreeSet<String>,
+    pub(super) title_cooldown_active: bool,
+    pub(super) title_cooldown_task: Option<gpui::Task<()>>,
 }
 
 impl Drop for RemoteWindow {
@@ -435,7 +445,7 @@ impl RemoteClient {
                 }
                 if weak
                     .update(cx, |root, cx| {
-                        root.remote_client.handle_terminal_wakes(epoch, changed, cx);
+                        root.handle_remote_terminal_wakes(epoch, changed, cx);
                     })
                     .is_err()
                 {
@@ -491,6 +501,7 @@ impl RemoteClient {
             chat_panel_modes: HashMap::new(),
             panel_chat_by_tab: HashMap::new(),
             overview_revision: 0,
+            last_overview: None,
             resize_draft: None,
             resizing_split: None,
             drawer_resizing: false,
@@ -551,6 +562,9 @@ impl RemoteClient {
             epoch,
             wake,
             _wake_task: wake_task,
+            pending_title_sessions: std::collections::BTreeSet::new(),
+            title_cooldown_active: false,
+            title_cooldown_task: None,
         });
         self.ui.picker_open = false;
         self.root_focus.focus(window, cx);
@@ -737,38 +751,262 @@ impl RemoteClient {
         }
     }
 
-    fn handle_terminal_wakes(
+    pub(crate) fn attached_title(&self, session_id: &str) -> Option<String> {
+        self.workspace
+            .as_ref()?
+            .terminals
+            .get(session_id)?
+            .attachment
+            .terminal
+            .live_title()
+    }
+
+    pub(crate) fn attached_titles(&self) -> HashMap<String, String> {
+        self.workspace
+            .as_ref()
+            .map(|remote| {
+                remote
+                    .terminals
+                    .iter()
+                    .filter_map(|(id, pane)| {
+                        pane.attachment
+                            .terminal
+                            .live_title()
+                            .map(|title| (id.clone(), title))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn is_unpinned_shell(&self, session_id: &str, cx: &App) -> bool {
+        let Some(remote) = self.workspace.as_ref() else {
+            return false;
+        };
+        let clients = state(&self.app_store, cx).read(cx);
+        let Some(session) = clients
+            .overviews
+            .get(&remote.computer.id)
+            .and_then(|overview| overview.sessions.get(session_id))
+        else {
+            return false;
+        };
+        session.kind == runner_core::companion::SessionKind::Shell
+            && !session
+                .title_pinned
+                .unwrap_or(session.default_title.is_none())
+    }
+}
+
+impl NativeRoot {
+    pub(super) fn notify_remote_title_regions(
+        &mut self,
+        changed_shells: &HashSet<String>,
+        notify_sidebar: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if changed_shells.is_empty() {
+            return;
+        }
+        let Some((sidebar, mission_workspace, active_layout)) =
+            self.remote_client.workspace.as_ref().map(|remote| {
+                (
+                    remote.sidebar.clone(),
+                    remote.mission_workspace.clone(),
+                    match &remote.active {
+                        Some(Item::Tab(id)) => remote.layouts.get(id).cloned(),
+                        _ => None,
+                    },
+                )
+            })
+        else {
+            return;
+        };
+        if notify_sidebar {
+            sidebar.update(cx, |_, cx| cx.notify());
+        }
+        mission_workspace.update(cx, |workspace, cx| {
+            workspace.notify_drawer_strip_titles(changed_shells, cx);
+        });
+        if self.route == AppRoute::Settings {
+            return;
+        }
+        let mut regions_to_notify = Vec::new();
+        if let Some(layout) = active_layout {
+            for leaf in layout.root.leaves() {
+                if leaf
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|id| changed_shells.contains(id))
+                {
+                    let key = format!("pane:{}:{}", layout.id, leaf.id);
+                    if let Some(region) = self.render_regions.get(&key) {
+                        regions_to_notify.push(region.clone());
+                    }
+                }
+            }
+        }
+        if self.chat_panel_is_open(cx)
+            && self
+                .active_chat_detail
+                .as_ref()
+                .map(|detail| detail.session_id.as_str())
+                .is_some_and(|followed| {
+                    changed_shells.contains(followed)
+                        && self.split_following_badge(followed, cx).is_some()
+                })
+            && let Some(region) = self.render_regions.get("side-panel")
+        {
+            regions_to_notify.push(region.clone());
+        }
+        for region in regions_to_notify {
+            region.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    fn publish_or_coalesce_remote_titles(
         &mut self,
         epoch: u64,
-        changed: std::collections::BTreeSet<String>,
-        cx: &mut Context<NativeRoot>,
+        sessions: std::collections::BTreeSet<String>,
+        cx: &mut Context<Self>,
     ) {
+        const TITLE_COALESCE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(120);
         let Some(remote) = self
+            .remote_client
             .workspace
             .as_mut()
             .filter(|remote| remote.epoch == epoch)
         else {
             return;
         };
-        let mut labels_changed = false;
+        if remote.title_cooldown_active {
+            remote.pending_title_sessions.extend(sessions);
+            return;
+        }
+        remote.title_cooldown_active = true;
+        let immediate: HashSet<String> = sessions.into_iter().collect();
+        self.notify_remote_title_regions(&immediate, true, cx);
+        let task = cx.spawn(async move |weak, cx| loop {
+            cx.background_executor()
+                .timer(TITLE_COALESCE_INTERVAL)
+                .await;
+            let keep_waiting = weak
+                .update(cx, |root, cx| {
+                    let Some(remote) = root
+                        .remote_client
+                        .workspace
+                        .as_mut()
+                        .filter(|remote| remote.epoch == epoch)
+                    else {
+                        return false;
+                    };
+                    let pending = std::mem::take(&mut remote.pending_title_sessions);
+                    if pending.is_empty() {
+                        remote.title_cooldown_active = false;
+                        remote.title_cooldown_task = None;
+                        false
+                    } else {
+                        let flushed: HashSet<String> = pending.into_iter().collect();
+                        root.notify_remote_title_regions(&flushed, true, cx);
+                        true
+                    }
+                })
+                .unwrap_or(false);
+            if !keep_waiting {
+                break;
+            }
+        });
+        if let Some(remote) = self
+            .remote_client
+            .workspace
+            .as_mut()
+            .filter(|remote| remote.epoch == epoch)
+        {
+            remote.title_cooldown_task = Some(task);
+        }
+    }
+
+    fn handle_remote_terminal_wakes(
+        &mut self,
+        epoch: u64,
+        changed: std::collections::BTreeSet<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(computer_id) = self
+            .remote_client
+            .workspace
+            .as_ref()
+            .filter(|remote| remote.epoch == epoch)
+            .map(|remote| remote.computer.id.clone())
+        else {
+            return;
+        };
+        let mut structural_changed = false;
+        let mut metadata_title_changed = false;
+        let mut shell_titles_changed = std::collections::BTreeSet::new();
         let updates = self.app_store.read(cx).terminal_updates.clone();
         for address in changed {
             if let Some((computer, session)) = runner_core::remote::terminal_target(&address) {
-                if computer == remote.computer.id {
-                    if let Some(pane) = remote.terminals.get_mut(session) {
+                if computer == computer_id {
+                    let unpinned_shell = self.remote_client.is_unpinned_shell(session, cx);
+                    if let Some(pane) = self
+                        .remote_client
+                        .workspace
+                        .as_mut()
+                        .filter(|remote| remote.epoch == epoch)
+                        .and_then(|remote| remote.terminals.get_mut(session))
+                    {
                         let label = terminal_label(&pane.attachment.terminal);
-                        if pane.last_label != label {
+                        let structural = pane.last_label.0 != label.0
+                            || pane.last_label.1 != label.1
+                            || pane.last_label.2 != label.2;
+                        let vt_title_changed = pane.last_label.3 != label.3;
+                        if structural || vt_title_changed {
+                            if pane.last_label.0 != label.0 {
+                                metadata_title_changed = true;
+                            }
                             pane.last_label = label;
-                            labels_changed = true;
+                            if structural {
+                                structural_changed = true;
+                            }
+                            if vt_title_changed && unpinned_shell {
+                                shell_titles_changed.insert(session.to_owned());
+                            }
                         }
                     }
                 }
             }
             updates.update(cx, |_, cx| cx.emit(address));
         }
-        let auto_take_changed = self.reconcile_auto_take(cx);
-        if labels_changed || auto_take_changed {
+        let auto_take_changed = self.remote_client.reconcile_auto_take(cx);
+        if structural_changed || auto_take_changed {
+            let Some(remote) = self
+                .remote_client
+                .workspace
+                .as_mut()
+                .filter(|remote| remote.epoch == epoch)
+            else {
+                return;
+            };
+            let pending_titles = std::mem::take(&mut remote.pending_title_sessions);
+            let sidebar = (metadata_title_changed
+                || !shell_titles_changed.is_empty()
+                || !pending_titles.is_empty())
+            .then(|| remote.sidebar.clone());
+            let mission_workspace = remote.mission_workspace.clone();
+            let mut drawer_titles: HashSet<String> = shell_titles_changed.into_iter().collect();
+            drawer_titles.extend(pending_titles);
+            if let Some(sidebar) = sidebar {
+                sidebar.update(cx, |_, cx| cx.notify());
+            }
+            if !drawer_titles.is_empty() {
+                mission_workspace.update(cx, |workspace, cx| {
+                    workspace.notify_drawer_strip_titles(&drawer_titles, cx);
+                });
+            }
             cx.notify();
+        } else if !shell_titles_changed.is_empty() {
+            self.publish_or_coalesce_remote_titles(epoch, shell_titles_changed, cx);
         }
     }
 }

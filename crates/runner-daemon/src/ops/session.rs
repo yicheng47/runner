@@ -95,7 +95,9 @@ pub fn session_kill(state: &AppCore, session_id: &str) -> Result<()> {
 pub fn session_status_snapshot(
     state: &AppCore,
 ) -> Result<BTreeMap<String, crate::session::status::AgentStatus>> {
-    use crate::session::status::{AgentStatus, Lifecycle};
+    use crate::session::status::{
+        Activity, AgentObservation, AgentStatus, Lifecycle, ObservationSource,
+    };
     #[cfg(test)]
     let scope_buf = format!("core:{}", state.app_data_dir.display());
     #[cfg(test)]
@@ -156,12 +158,17 @@ pub fn session_status_snapshot(
     };
     drop(conn);
     for row in rows {
+        let shell = row
+            .runtime
+            .as_deref()
+            .and_then(Runtime::parse)
+            .is_some_and(Runtime::is_shell);
         let interrupted_since = interrupted.get(&row.id).copied();
         let status = statuses.entry(row.id).or_insert(AgentStatus {
             lifecycle: Lifecycle::Running,
             ..Default::default()
         });
-        status.unread_since = row.unread_since;
+        status.unread_since = (!shell).then_some(row.unread_since).flatten();
         match row.status.as_str() {
             "stopped" => {
                 status.lifecycle = Lifecycle::Stopped;
@@ -184,7 +191,20 @@ pub fn session_status_snapshot(
                 status.error_since =
                     stopped.filter(|time| acknowledged.is_none_or(|viewed| viewed < *time));
             }
-            _ => status.interrupted_since = interrupted_since,
+            _ => {
+                if !shell {
+                    status.interrupted_since = interrupted_since;
+                }
+            }
+        }
+        if shell {
+            status.failed_since = None;
+            status.interrupted_since = None;
+            status.observation = AgentObservation {
+                activity: Activity::Idle,
+                source: ObservationSource::Baseline,
+                ..Default::default()
+            };
         }
     }
     let rows_ms = rows_timer.elapsed().as_millis();

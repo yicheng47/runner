@@ -11,6 +11,8 @@ pub(crate) struct SessionDisplay {
     pub(crate) identity: ChatIdentity,
     pub(crate) status: runner_core::protocol::model::SessionStatus,
     pub(crate) title: Option<String>,
+    pub(crate) title_pinned: bool,
+    pub(crate) default_title: Option<String>,
     pub(crate) cwd: Option<String>,
     pub(crate) resumable: bool,
     pub(crate) native_fork: bool,
@@ -27,6 +29,11 @@ impl SessionDisplay {
             identity: ChatIdentity::direct(entry),
             status: entry.status,
             title: entry.title.clone(),
+            title_pinned: entry
+                .title
+                .as_deref()
+                .is_some_and(|title| !title.trim().is_empty()),
+            default_title: None,
             cwd: entry.cwd.clone(),
             resumable: entry.resumable,
             native_fork: entry.native_fork,
@@ -54,6 +61,15 @@ impl SessionDisplay {
                 _ => runner_core::protocol::model::SessionStatus::Running,
             },
             title: (!session.title.is_empty()).then(|| session.title.clone()),
+            title_pinned: session
+                .title_pinned
+                .unwrap_or(session.default_title.is_none()),
+            default_title: session
+                .default_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .map(str::to_owned),
             cwd: session.cwd.clone(),
             resumable,
             native_fork,
@@ -68,12 +84,26 @@ impl SessionDisplay {
         if let Some(local) = &self.local {
             return crate::surfaces::sidebar::session_label_live(local, live);
         }
+        if self.identity.runtime == "shell" && !self.title_pinned {
+            if let Some(live) = live {
+                let trimmed = live.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_owned();
+                }
+                if let Some(default_title) = &self.default_title {
+                    return default_title.clone();
+                }
+            }
+        }
         self.title.clone().unwrap_or_else(|| self.default_label())
     }
 
     pub(crate) fn default_label(&self) -> String {
         if let Some(local) = &self.local {
             return crate::surfaces::sidebar::default_session_label(local);
+        }
+        if let Some(default_title) = &self.default_title {
+            return default_title.clone();
         }
         if self.identity.runtime == "shell" {
             crate::i18n::text("noun.terminal").into()

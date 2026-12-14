@@ -80,6 +80,8 @@ impl MissionWorkspace {
                 .h(rems(WORKSPACE_HEADER_HEIGHT / 16.))
                 .flex_none(),
             |workspace, window, cx| {
+                #[cfg(test)]
+                crate::render_counts::count_render("mission-header", cx);
                 if workspace.mission_view().is_some() {
                     workspace.configure_mission_action_menu(cx);
                 }
@@ -952,18 +954,31 @@ impl MissionWorkspace {
             .into_any_element()
     }
 
+    pub(super) fn drawer_shell_label(&self, session_id: &str, cx: &App) -> String {
+        let live_title = self
+            .shell
+            .upgrade()
+            .and_then(|shell| shell.read(cx).attached_title(session_id, cx))
+            .or_else(|| {
+                self.attached
+                    .get(session_id)
+                    .and_then(|chat| chat.terminal.live_title())
+            });
+        self.drawer_session_entry(session_id, cx)
+            .map(|entry| entry.label(live_title.as_deref()))
+            .unwrap_or_else(|| "shell".into())
+    }
+
     fn render_mission_drawer_strip(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        #[cfg(test)]
+        crate::render_counts::count_render("mission-drawer-strip", cx);
         let active_id = self.layout.drawer.active_shell().map(str::to_owned);
         let labels = self
             .layout
             .drawer
             .shells()
             .iter()
-            .map(|session_id| {
-                self.drawer_session_entry(session_id, cx)
-                    .map(|entry| entry.default_label())
-                    .unwrap_or_else(|| "shell".into())
-            })
+            .map(|session_id| self.drawer_shell_label(session_id, cx))
             .collect::<Vec<_>>();
         let root = cx.entity();
         let activate_root = root.clone();

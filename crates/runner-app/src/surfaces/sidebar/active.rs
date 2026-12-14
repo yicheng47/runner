@@ -7,7 +7,7 @@ use super::*;
 use crate::surfaces::sidebar::logic::{AttentionState, DropKind};
 use runner_app::ui::agent_status::StatusRollup;
 use runner_core::protocol::model::Runtime;
-use runner_core::protocol::status::{Activity, AgentStatus, Lifecycle, ObservationSource};
+use runner_core::protocol::status::{AgentStatus, Lifecycle};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum ActiveGroup {
@@ -131,11 +131,7 @@ impl ActiveSidebarRow {
     }
 }
 
-fn active_session_status(
-    session: &SessionDisplay,
-    status: Option<&AgentStatus>,
-    activity: Option<&SessionActivityState>,
-) -> AgentStatus {
+fn active_session_status(session: &SessionDisplay, status: Option<&AgentStatus>) -> AgentStatus {
     let mut status = status.cloned().unwrap_or(AgentStatus {
         lifecycle: Lifecycle::Running,
         ..Default::default()
@@ -144,16 +140,6 @@ fn active_session_status(
         SessionStatus::Running => {}
         SessionStatus::Stopped => status.lifecycle = Lifecycle::Stopped,
         SessionStatus::Crashed => status.lifecycle = Lifecycle::Error,
-    }
-    if Runtime::parse(&session.identity.runtime).is_some_and(Runtime::is_shell)
-        && status.observation.program_status.is_none()
-    {
-        status.observation.activity = if activity == Some(&SessionActivityState::Busy) {
-            Activity::Working
-        } else {
-            Activity::Idle
-        };
-        status.observation.source = ObservationSource::Baseline;
     }
     status
 }
@@ -290,20 +276,19 @@ impl Sidebar {
                             let mut status = active_session_status(
                                 session,
                                 self.session_status(&session.session_id, cx).as_ref(),
-                                if self.front_page.is_remote() {
-                                    None
-                                } else {
-                                    store.session_activity.get(&session.session_id)
-                                },
                             );
-                            if !terminals_only
-                                && is_shell(session)
-                                && status.observation.program_status.is_none()
-                                && !super::rows::status_has_mandatory_attention(session, &status)
-                            {
-                                return None;
+                            let archiving = self.archiving_sessions.contains(&session.session_id);
+                            if is_shell(session) {
+                                if !archiving
+                                    && !super::rows::status_has_mandatory_attention(
+                                        session, &status,
+                                    )
+                                {
+                                    return None;
+                                }
+                                status = super::rows::shell_rollup_status(status);
                             }
-                            if self.archiving_sessions.contains(&session.session_id) {
+                            if archiving {
                                 super::rows::mark_archiving_status(&mut status);
                             }
                             Some((session.session_id.clone(), status))

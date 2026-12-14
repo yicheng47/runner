@@ -238,6 +238,12 @@ pub struct Session {
     /// Whether resuming this session can continue a saved conversation (#1527); older hosts send none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumable: Option<bool>,
+    /// Whether `title` is a user-pinned manual rename (#1596); older hosts send none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_pinned: Option<bool>,
+    /// Fallback label (such as the shell binary name) when a live title clears (#1596); older hosts send none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_title: Option<String>,
 }
 
 wire_enum!(CheckoutKind, Main, {

@@ -3582,10 +3582,10 @@ fn remote_tab_rename_placeholder_uses_the_remote_layout_even_with_colliding_loca
 }
 
 #[test]
-fn terminal_program_status_reaches_classic_and_active_sidebar_rollups() {
+fn terminal_program_status_and_busy_activity_stay_out_of_classic_and_active_rollups() {
     use runner_core::protocol::status::{
         Activity, AgentObservation, AgentStatus, HumanInteraction, Lifecycle, ObservationSource,
-        ProgramStatusEvidence, WaitReason,
+        ProgramStatusEvidence, TurnOutcome, WaitReason,
     };
     for mixed in [false, true] {
         let temp = tempfile::tempdir().unwrap();
@@ -3615,12 +3615,15 @@ fn terminal_program_status_reaches_classic_and_active_sidebar_rollups() {
                 AgentStatus {
                     lifecycle: Lifecycle::Running,
                     observation: AgentObservation {
-                        activity: Activity::Working,
+                        activity: Activity::Idle,
                         ..Default::default()
                     },
                     ..Default::default()
                 },
             );
+            store
+                .session_activity
+                .insert("terminal".into(), SessionActivityState::Busy);
         });
         let members = store.read_with(&cx, |store, _| {
             store
@@ -3633,20 +3636,24 @@ fn terminal_program_status_reaches_classic_and_active_sidebar_rollups() {
         });
         let tabs = cx.update(|cx| TabSet::from_rows(&store.read(cx).nodes));
         let sidebar = cx.new(|cx| Sidebar::new(WeakEntity::new_invalid(), store.clone(), None, cx));
-        for (activity, blocked, reported) in [
-            (Activity::Working, false, true),
-            (Activity::Idle, true, true),
-            (Activity::Idle, false, true),
-            (Activity::Idle, false, false),
+        // Even if stale or hand-run OSC 7501 working/approval/unread data sits on the shell,
+        // plain terminals never enter Projects or Active status rollups (#1596).
+        for (activity, blocked, reported, unread) in [
+            (Activity::Working, false, true, None),
+            (Activity::Idle, true, true, None),
+            (Activity::Idle, false, true, Some(10)),
+            (Activity::Working, false, false, Some(20)),
         ] {
             store.update(&mut cx, |store, _| {
                 store.session_statuses.insert(
                     "terminal".into(),
                     AgentStatus {
                         lifecycle: Lifecycle::Running,
+                        unread_since: unread,
                         observation: AgentObservation {
                             activity,
                             source: ObservationSource::Baseline,
+                            outcome: reported.then_some(TurnOutcome::Completed),
                             program_status: reported.then(ProgramStatusEvidence::default),
                             interactions: if blocked {
                                 vec![HumanInteraction {
@@ -3666,21 +3673,98 @@ fn terminal_program_status_reaches_classic_and_active_sidebar_rollups() {
             });
             sidebar.update(&mut cx, |sidebar, cx| {
                 let rollup = sidebar.tab_status_rollup(&members, cx);
-                let terminal = rollup.entries.iter().find(|(id, _)| id == "terminal");
-                assert_eq!(terminal.is_some(), reported);
-                if let Some((_, status)) = terminal {
-                    assert_eq!(status.observation.activity, activity);
-                    assert_eq!(status.observation.needs_you(), blocked);
-                }
-                if blocked {
-                    assert_eq!(rollup.priority_value(), 4);
-                    assert_eq!(rollup.target(), Some("terminal"));
-                    let active = sidebar.resolved_active_rows_for_tabs(&tabs, cx);
-                    let row = active.iter().find(|row| matches!(row.shortcut_row(&store.read(cx).nodes).target, SidebarActivationTarget::Tab { ref tab_id, .. } if tab_id == &node.id)).unwrap();
-                    assert_eq!(row.shortcut_row(&store.read(cx).nodes).target, SidebarActivationTarget::Tab { tab_id: node.id.clone(), session_id: "terminal".into() });
-                }
+                assert!(
+                    rollup.entries.iter().all(|(id, _)| id != "terminal"),
+                    "shell must never enter Projects tab rollup: {:?}",
+                    rollup.entries
+                );
+                assert_eq!(
+                    rollup.priority_value(),
+                    0,
+                    "idle agent + busy/OSC-7501 shell must stay quiet"
+                );
+                let active = sidebar.resolved_active_rows_for_tabs(&tabs, cx);
+                assert_eq!(
+                    active.len(),
+                    1,
+                    "running terminal tab must remain visible under Active's Running filter"
+                );
+                assert_eq!(
+                    active[0].group(),
+                    if mixed {
+                        super::active::ActiveGroup::Agents
+                    } else {
+                        super::active::ActiveGroup::Terminals
+                    }
+                );
+                assert_eq!(
+                    active[0].shortcut_row(&store.read(cx).nodes).target,
+                    SidebarActivationTarget::Tab {
+                        tab_id: node.id.clone(),
+                        session_id: if mixed { "chat" } else { "terminal" }.into(),
+                    }
+                );
             });
         }
+
+        // Mixed tabs roll up agent Working and agent Unread while still ignoring the shell pane.
+        if mixed {
+            store.update(&mut cx, |store, _| {
+                store
+                    .session_statuses
+                    .get_mut("chat")
+                    .unwrap()
+                    .observation
+                    .activity = Activity::Working;
+            });
+            sidebar.update(&mut cx, |sidebar, cx| {
+                let rollup = sidebar.tab_status_rollup(&members, cx);
+                assert_eq!(rollup.priority_value(), 3);
+                assert_eq!(rollup.target(), Some("chat"));
+            });
+            store.update(&mut cx, |store, _| {
+                let chat = store.session_statuses.get_mut("chat").unwrap();
+                chat.observation.activity = Activity::Idle;
+                chat.unread_since = Some(99);
+            });
+            sidebar.update(&mut cx, |sidebar, cx| {
+                let rollup = sidebar.tab_status_rollup(&members, cx);
+                assert_eq!(rollup.priority_value(), 2);
+                assert_eq!(rollup.target(), Some("chat"));
+            });
+        }
+
+        // Unacknowledged crashed shell still surfaces Lifecycle::Error in rollups.
+        store.update(&mut cx, |store, _| {
+            store
+                .sessions
+                .iter_mut()
+                .find(|session| session.session_id == "terminal")
+                .unwrap()
+                .status = SessionStatus::Crashed;
+            store.session_statuses.insert(
+                "terminal".into(),
+                AgentStatus {
+                    lifecycle: Lifecycle::Error,
+                    error_since: Some(55),
+                    ..Default::default()
+                },
+            );
+        });
+        let crashed_members = store.read_with(&cx, |store, _| {
+            store
+                .sessions
+                .iter()
+                .filter(|session| mixed || session.session_id == "terminal")
+                .cloned()
+                .map(Into::into)
+                .collect::<Vec<SessionDisplay>>()
+        });
+        sidebar.update(&mut cx, |sidebar, cx| {
+            let rollup = sidebar.tab_status_rollup(&crashed_members, cx);
+            assert_eq!(rollup.priority_value(), 5);
+            assert_eq!(rollup.target(), Some("terminal"));
+        });
     }
 }
 

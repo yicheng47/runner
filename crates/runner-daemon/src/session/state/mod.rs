@@ -340,6 +340,7 @@ struct PendingSessionOutcome {
 #[derive(Clone, Default)]
 pub(crate) struct SessionModel {
     activity: Option<SessionActivityState>,
+    shell: bool,
     status: AgentStatus,
     baseline_activity: Option<SessionActivityState>,
     baseline_busy_seq: u64,
@@ -391,6 +392,22 @@ impl SessionModel {
     #[cfg(test)]
     pub fn program_status_authority(&self) -> bool {
         self.program_status_authority
+    }
+    pub fn set_shell(&mut self, shell: bool) {
+        self.shell = shell;
+        if shell {
+            self.sanitize_shell_status();
+        }
+    }
+    fn sanitize_shell_status(&mut self) {
+        self.status.unread_since = None;
+        self.status.failed_since = None;
+        self.status.interrupted_since = None;
+        self.status.observation = AgentObservation {
+            activity: Activity::Idle,
+            source: ObservationSource::Baseline,
+            ..Default::default()
+        };
     }
     pub fn set_program_status_authority(&mut self, enabled: bool) {
         self.program_status_authority = enabled;
@@ -623,7 +640,8 @@ impl SessionModel {
                 update,
                 live,
             } => {
-                if !live
+                if self.shell
+                    || !live
                     || seq == 0
                     || (seq, subseq) <= self.program_status_seq
                     || matches!(self.status.lifecycle, Lifecycle::Stopped | Lifecycle::Error)
@@ -650,9 +668,12 @@ impl SessionModel {
                 self.native_input = None;
                 self.last_local_input_at = None;
                 self.status = AgentStatus {
-                    unread_since: self.status.unread_since,
+                    unread_since: (!self.shell).then_some(self.status.unread_since).flatten(),
                     ..Default::default()
                 };
+                if self.shell {
+                    self.sanitize_shell_status();
+                }
                 self.compaction_failed_since = None;
                 self.agent = Default::default();
                 self.codex_attention = None;
@@ -734,7 +755,7 @@ impl SessionModel {
                 }
             }
             SessionEvent::Agent { event, live } => {
-                if !live {
+                if self.shell || !live {
                     return effects;
                 }
                 if event.conversation_recovered() {
@@ -1136,6 +1157,9 @@ impl SessionModel {
                 effects.agent_feedback = feedback;
             }
             SessionEvent::BridgeFailed { live } => {
+                if self.shell {
+                    return effects;
+                }
                 self.program_turn = ProgramTurn::default();
                 self.program_turn_outcome = None;
                 self.program_seen_native_working = false;
@@ -1175,6 +1199,15 @@ impl SessionModel {
                 submitted,
                 cancel,
             } => {
+                if self.shell {
+                    if submitted {
+                        self.suppress_local_input_busy = false;
+                    } else if self.activity == Some(SessionActivityState::Idle) {
+                        self.suppress_local_input_busy = true;
+                    }
+                    effects.input_cleared = self.draft_input(class, now.monotonic);
+                    return effects;
+                }
                 let completion_before = self.completion_armed;
                 if cancel
                     && self.program_status_authority
@@ -1364,7 +1397,7 @@ impl SessionModel {
                 }
             }
             SessionEvent::Unread { viewed } => {
-                if !viewed {
+                if !self.shell && !viewed {
                     self.status.unread_since = Some(now.wall_millis);
                     if let Some(idle_turn) = self.program_idle_turn.as_mut() {
                         idle_turn.written_unread = Some(now.wall_millis);
@@ -1372,7 +1405,9 @@ impl SessionModel {
                 }
             }
             SessionEvent::RestoreUnread(unread_since) => {
-                self.status.unread_since = unread_since;
+                if !self.shell {
+                    self.status.unread_since = unread_since;
+                }
             }
             SessionEvent::Exited { code, crashed } => {
                 self.native_input = None;
@@ -2083,6 +2118,25 @@ impl SessionModel {
             if state == SessionActivityState::Busy {
                 self.baseline_busy_seq = self.baseline_busy_seq.wrapping_add(1);
             }
+        }
+        if self.shell {
+            if source == StatusSource::Forwarder
+                && state == SessionActivityState::Busy
+                && self.suppress_local_input_busy
+            {
+                return false;
+            }
+            if state == SessionActivityState::Idle {
+                self.suppress_local_input_busy = false;
+            }
+            let old_status = self.status.clone();
+            self.status.lifecycle = Lifecycle::Running;
+            self.sanitize_shell_status();
+            if self.activity != Some(state) {
+                self.activity = Some(state);
+                self.activity_revision = self.activity_revision.wrapping_add(1);
+            }
+            return self.status != old_status;
         }
         // Native attention outlives byte activity and local cancellation; only
         // a subsequent Codex status report or process lifecycle can release it.

@@ -6189,3 +6189,91 @@ async fn terminal_resume_with_real_session_manager_releases_control_at_once_and_
     assert_eq!(fallback_resized["controller"]["kind"], "desktop");
     app.sessions.detach_terminal("s1", live_sub);
 }
+
+#[tokio::test(start_paused = true)]
+async fn terminal_metadata_changed_schedules_overview_push_without_dirtying_status() {
+    let fake = Arc::new(Fake::default());
+    let attached_id = {
+        let mut overview = fake.overview.lock().unwrap();
+        let id = overview.sessions.keys().next().unwrap().clone();
+        let mut bg = overview.sessions[&id].clone();
+        bg.kind = SessionKind::Shell;
+        bg.title = "zsh".into();
+        overview.sessions.insert("s-bg".into(), bg);
+        let attached = overview.sessions.get_mut(&id).unwrap();
+        attached.kind = SessionKind::Shell;
+        attached.title = "zsh".into();
+        id
+    };
+    let mut adapter = Adapter::new(fake.clone(), 1, String::new()).unwrap();
+    adapter.initialize().await.unwrap();
+    while adapter.next(true).await.unwrap().is_some() {}
+
+    // Attach stream to `attached_id` and wait until its stream is active.
+    adapter
+        .request(request(serde_json::json!({
+            "type": "attach",
+            "id": 1,
+            "session": attached_id,
+            "cols": 80,
+            "rows": 24,
+            "control": "ifFree",
+            "history": null
+        })))
+        .await
+        .unwrap();
+    assert_eq!(
+        recv_message(&mut adapter).await,
+        serde_json::json!({"type": "result", "id": 1, "result": null})
+    );
+    assert!(
+        adapter.streams.iter().any(|s| s.session == attached_id),
+        "attached stream must be registered"
+    );
+    adapter.drain_events().unwrap();
+    adapter.overview_due = None;
+    adapter.status_dirty = false;
+
+    // Metadata updates keep the normal 250 ms overview schedule even when a stream is attached
+    // (multiple remote windows share one connection/follow while only one may stream the pane),
+    // without dirtying agent status snapshots.
+    fake.overview
+        .lock()
+        .unwrap()
+        .sessions
+        .get_mut(&attached_id)
+        .unwrap()
+        .title = "newsboat".into();
+    fake.events.emit(
+        "terminal/metadata-changed",
+        &serde_json::json!({ "session_id": attached_id }),
+    );
+    adapter.drain_events().unwrap();
+    assert!(
+        adapter.overview_due.is_some(),
+        "attached stream metadata tick must still schedule debounced overview push for sibling windows"
+    );
+    assert!(
+        !adapter.status_dirty,
+        "terminal/metadata-changed must not dirty agent status"
+    );
+
+    adapter.overview_due = None;
+    fake.overview
+        .lock()
+        .unwrap()
+        .sessions
+        .get_mut("s-bg")
+        .unwrap()
+        .title = "htop".into();
+    fake.events.emit(
+        "terminal/metadata-changed",
+        &serde_json::json!({ "session_id": "s-bg" }),
+    );
+    adapter.drain_events().unwrap();
+    assert!(
+        adapter.overview_due.is_some(),
+        "unattached shell metadata tick must schedule overview push"
+    );
+    assert!(!adapter.status_dirty);
+}

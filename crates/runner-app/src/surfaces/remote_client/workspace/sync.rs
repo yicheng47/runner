@@ -1,13 +1,71 @@
 use super::*;
 
+pub(crate) struct SyncRemoteOutcome {
+    pub(crate) disconnected: bool,
+    pub(crate) shell_titles_only: Option<HashSet<String>>,
+}
+
+/// Returns `Some(changed_shell_ids)` when two remote overviews differ solely
+/// in the transient `title` field of unpinned `SessionKind::Shell` entries.
+fn overview_differs_only_by_shell_titles(
+    prev: &runner_core::companion::Overview,
+    next: &runner_core::companion::Overview,
+) -> Option<HashSet<String>> {
+    use runner_core::companion::SessionKind;
+    if prev.projects != next.projects
+        || prev.tabs != next.tabs
+        || prev.missions != next.missions
+        || prev.sidebar != next.sidebar
+        || prev.terminal_palette != next.terminal_palette
+        || prev.sessions.len() != next.sessions.len()
+    {
+        return None;
+    }
+    let mut changed = HashSet::new();
+    for (id, next_session) in &next.sessions {
+        let prev_session = prev.sessions.get(id)?;
+        if prev_session == next_session {
+            continue;
+        }
+        if prev_session.kind != SessionKind::Shell
+            || next_session.kind != SessionKind::Shell
+            || next_session
+                .title_pinned
+                .unwrap_or(next_session.default_title.is_none())
+        {
+            return None;
+        }
+        let mut normalized = next_session.clone();
+        normalized.title = prev_session.title.clone();
+        if prev_session != &normalized {
+            return None;
+        }
+        changed.insert(id.clone());
+    }
+    Some(changed)
+}
+
 impl RemoteClient {
-    pub(crate) fn sync_remote_state(&mut self, cx: &mut Context<NativeRoot>) -> bool {
+    pub(crate) fn sync_remote_state(&mut self, cx: &mut Context<NativeRoot>) -> SyncRemoteOutcome {
         self.sync_computer_pair(cx);
         let clients = state(&self.app_store, cx);
         let Some(remote) = self.workspace.as_mut() else {
             cx.notify();
-            return false;
+            return SyncRemoteOutcome {
+                disconnected: false,
+                shell_titles_only: None,
+            };
         };
+        let prev_overview = remote.last_overview.clone();
+        let prev_connection = remote.connection;
+        let prev_active = remote.active.clone();
+        let prev_computer = remote.computer.clone();
+        let prev_pair_epoch = remote.pair_epoch;
+        let prev_terminal_epoch = remote.terminal_epoch;
+        let had_activations = remote.activate_session.is_some()
+            || remote.activate_tab.is_some()
+            || remote.activate_mission.is_some()
+            || !remote.reopen_sessions.is_empty();
         if let Some(computer) = clients
             .read(cx)
             .computers
@@ -29,6 +87,7 @@ impl RemoteClient {
             remote.opened_tabs.clear();
             remote.take_sessions.clear();
             remote.errors.clear();
+            remote.last_overview = None;
             remote.pair_epoch = pair_epoch;
             remote.attachment_generation = remote.attachment_generation.wrapping_add(1);
         }
@@ -298,6 +357,7 @@ impl RemoteClient {
             remote.crew_surfaces.invalidate_library();
             remote.catalog_target = None;
             remote.catalog_synced_project_ids = None;
+            remote.last_overview = None;
             remote.delete_project = None;
             remote.delete_project_keep_members = false;
             *remote.shell_placement.lock().unwrap() = None;
@@ -383,22 +443,10 @@ impl RemoteClient {
                     .collect()
             })
             .unwrap_or_default();
-        remote.sidebar.update(cx, |sidebar, cx| {
-            sidebar.set_front_page_target(remote.front_page.clone(), cx);
-            sidebar.set_remote_project_paths(project_paths, cx);
-            sidebar.set_remote_presentation(
-                remote.layouts.clone(),
-                sessions,
-                remote.active.clone(),
-                cx,
-            );
-        });
-        let workspace = remote.mission_workspace.clone();
-        let mission = match &remote.active {
-            Some(Item::Mission(id)) => Some(id.clone()),
-            _ => None,
-        };
         let overview = clients.read(cx).overviews.get(&remote.computer.id).cloned();
+        if connection == Connection::Connected && overview.is_some() {
+            remote.last_overview = overview.clone();
+        }
         let mut overview_project_ids: Vec<String> = overview
             .as_ref()
             .map(|overview| {
@@ -428,6 +476,83 @@ impl RemoteClient {
         } else {
             false
         };
+        let shell_titles_only = if pushed
+            && !had_activations
+            && prev_pair_epoch == remote.pair_epoch
+            && prev_terminal_epoch == remote.terminal_epoch
+            && prev_connection == Connection::Connected
+            && connection == Connection::Connected
+            && prev_computer.id == remote.computer.id
+            && prev_computer.name == remote.computer.name
+            && prev_computer.fingerprint == remote.computer.fingerprint
+            && prev_computer.online == remote.computer.online
+            && prev_computer.paired == remote.computer.paired
+            && prev_computer.active_route == remote.computer.active_route
+            && prev_computer.route_pinned == remote.computer.route_pinned
+            && prev_computer.route_override == remote.computer.route_override
+            && prev_active == remote.active
+            && disconnected_computer.is_none()
+            && !needs_catalog_refresh
+            && (!remote.front_page.supports(&["catalog"])
+                || remote.catalog_target.as_ref() == Some(&remote.front_page.target))
+        {
+            prev_overview
+                .as_ref()
+                .zip(overview.as_ref())
+                .and_then(|(prev, next)| overview_differs_only_by_shell_titles(prev, next))
+        } else {
+            None
+        };
+        if let Some(changed_shells) = shell_titles_only {
+            let effective_shells: HashSet<String> = changed_shells
+                .into_iter()
+                .filter(|id| {
+                    !remote
+                        .terminals
+                        .get(id)
+                        .is_some_and(|pane| pane.attachment.terminal.live_title().is_some())
+                })
+                .collect();
+            if !effective_shells.is_empty() {
+                remote.sidebar.update(cx, |sidebar, cx| {
+                    sidebar.set_front_page_target(remote.front_page.clone(), cx);
+                    sidebar.set_remote_project_paths(project_paths, cx);
+                    sidebar.set_remote_presentation(
+                        remote.layouts.clone(),
+                        sessions,
+                        remote.active.clone(),
+                        cx,
+                    );
+                });
+            } else {
+                remote.sidebar.update(cx, |sidebar, _| {
+                    sidebar.update_remote_sessions_quiet(sessions);
+                });
+            }
+            let workspace = remote.mission_workspace.clone();
+            workspace.update(cx, |workspace, cx| {
+                workspace.sync_remote_shell_titles(overview, &effective_shells, cx);
+            });
+            return SyncRemoteOutcome {
+                disconnected: false,
+                shell_titles_only: Some(effective_shells),
+            };
+        }
+        remote.sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_front_page_target(remote.front_page.clone(), cx);
+            sidebar.set_remote_project_paths(project_paths, cx);
+            sidebar.set_remote_presentation(
+                remote.layouts.clone(),
+                sessions,
+                remote.active.clone(),
+                cx,
+            );
+        });
+        let workspace = remote.mission_workspace.clone();
+        let mission = match &remote.active {
+            Some(Item::Mission(id)) => Some(id.clone()),
+            _ => None,
+        };
         let client = remote.front_page.clone();
         workspace.update(cx, |workspace, cx| {
             workspace.sync_remote(client, mission, overview, clients, cx)
@@ -441,7 +566,10 @@ impl RemoteClient {
             self.refresh_remote_catalog(cx);
         }
         cx.notify();
-        connection != Connection::Connected
+        SyncRemoteOutcome {
+            disconnected: connection != Connection::Connected,
+            shell_titles_only: None,
+        }
     }
 
     pub(super) fn load_remote_metadata(&mut self, cx: &mut Context<NativeRoot>) {

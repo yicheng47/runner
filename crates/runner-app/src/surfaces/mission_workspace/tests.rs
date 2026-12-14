@@ -2785,6 +2785,8 @@ fn mission_paused_and_stopped_slot_copy_honestly_reflect_resume_support_and_loca
                     },
                     checkout: None,
                     resumable,
+                    title_pinned: None,
+                    default_title: None,
                 },
             );
         }
@@ -8868,6 +8870,367 @@ fn local_mission_drawer_empty_focused_cmd_w_hides_and_non_drawer_actions_stay_in
         host.update(&mut visual, |_, window, _| window.remove_window())
             .unwrap();
     }
+}
+
+#[test]
+fn mission_drawer_strip_tracks_live_shell_titles_and_keeps_manual_renames_pinned() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let (_temp, mut cx, host, fake) = suspended_mission_test();
+    cx.background_executor.allow_parking();
+    let core = fake.base.0.clone();
+    seed_local_mission_drawer_shells(host, &mut cx, &core, &["drawer-1", "drawer-2"], true);
+    {
+        let conn = core.db.get().unwrap();
+        runner_daemon::repo::session::set_title(&conn, "drawer-2", Some("Build logs")).unwrap();
+    }
+    host.update(&mut cx, |root, window, cx| {
+        root.refresh_sessions(cx);
+        root.open_mission("test-mission".into(), window, cx);
+    })
+    .unwrap();
+    let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1600.), px(900.)));
+
+    wait_local_mission(&mut visual, "mission drawer shells ready", |v| {
+        host.read_with(v, |root, cx| {
+            let ws = root.mission_workspace.read(cx);
+            !ws.loading
+                && ws.layout.drawer.open()
+                && ws.layout.drawer.shells() == ["drawer-1", "drawer-2"]
+                && root.app_store.read(cx).bridge.session("drawer-1").is_some()
+        })
+        .unwrap()
+    });
+
+    // Attach drawer-2's mirror too and feed initial prompt output so both shells are
+    // registered in `AppStore::terminal_labels` before measuring title-only redraw isolation.
+    let (mirror1, mirror2) = host
+        .read_with(&visual, |root, cx| {
+            let bridge = &root.app_store.read(cx).bridge;
+            (
+                bridge.attach("drawer-1").unwrap(),
+                bridge.attach("drawer-2").unwrap(),
+            )
+        })
+        .unwrap();
+    let model1 = core.sessions.terminal_model("drawer-1").unwrap();
+    let model2 = core.sessions.terminal_model("drawer-2").unwrap();
+    model1.feed_output(1, b"ready");
+    model1.flush_events();
+    model2.feed_output(1, b"ready");
+    model2.flush_events();
+    mirror1.test_feed(1, b"ready");
+    mirror2.test_feed(1, b"ready");
+    wait_local_mission(
+        &mut visual,
+        "drawer shells registered in AppStore terminal_labels",
+        |v| {
+            v.executor()
+                .advance_clock(std::time::Duration::from_millis(20));
+            v.run_until_parked();
+            host.read_with(v, |root, cx| {
+                let store = root.app_store.read(cx);
+                store.terminal_title_revisions.contains_key("drawer-1")
+                    && store.terminal_title_revisions.contains_key("drawer-2")
+            })
+            .unwrap()
+        },
+    );
+
+    // Idle defaults: drawer-1 falls back to shell binary; drawer-2 uses its manual rename.
+    host.read_with(&visual, |root, cx| {
+        let ws = root.mission_workspace.read(cx);
+        assert_eq!(ws.drawer_shell_label("drawer-2", cx), "Build logs");
+        assert_ne!(ws.drawer_shell_label("drawer-1", cx), "");
+    })
+    .unwrap();
+    let default_label = host
+        .read_with(&visual, |root, cx| {
+            root.mission_workspace
+                .read(cx)
+                .drawer_shell_label("drawer-1", cx)
+        })
+        .unwrap();
+
+    // Seed RenderCounts and a MissionWorkspace observer so we can prove title-only drawer wakes
+    // invalidate only `mission-drawer-strip` without notifying `MissionWorkspace` or `mission-rail`.
+    let counts = crate::render_counts::RenderCounts::default();
+    visual.update(|_, cx| cx.set_global(counts.clone()));
+    let ws_notifies = Arc::new(AtomicUsize::new(0));
+    let ws_entity = host
+        .read_with(&visual, |root, _| root.mission_workspace.clone())
+        .unwrap();
+    let _ws_obs = visual.update(|_, cx| {
+        let notifies = ws_notifies.clone();
+        cx.observe(&ws_entity, move |_, _| {
+            notifies.fetch_add(1, Ordering::SeqCst);
+        })
+    });
+    host.update(&mut visual, |root, _, cx| {
+        root.mission_workspace.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    })
+    .unwrap();
+    for _ in 0..4 {
+        visual.run_until_parked();
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(40));
+        visual.run_until_parked();
+    }
+    {
+        let seeded = counts.0.borrow();
+        assert!(
+            seeded.get("mission-drawer-strip").copied().unwrap_or(0) > 0,
+            "mission-drawer-strip counter must be seeded: {seeded:?}"
+        );
+        assert!(
+            seeded.get("mission-header").copied().unwrap_or(0) > 0,
+            "mission-header counter must be seeded: {seeded:?}"
+        );
+        assert!(
+            seeded.get("mission-rail").copied().unwrap_or(0) > 0,
+            "mission-rail counter must be seeded: {seeded:?}"
+        );
+        assert!(
+            seeded.get("mission-workspace").copied().unwrap_or(0) > 0,
+            "mission-workspace counter must be seeded: {seeded:?}"
+        );
+    }
+
+    // Live raw OSC 2 updates drawer-1 (keeping spinner glyph verbatim) through the real async
+    // `terminal/metadata-changed` -> `TerminalBridge` -> `AppStore` pipeline, redrawing only
+    // `mission-drawer-strip` with 0 `MissionWorkspace` notifications and 0 `mission-header`/`mission-rail` renders.
+    counts.0.borrow_mut().clear();
+    ws_notifies.store(0, Ordering::SeqCst);
+    let rev1_before = host
+        .read_with(&visual, |root, cx| {
+            root.app_store
+                .read(cx)
+                .terminal_title_revisions
+                .get("drawer-1")
+                .copied()
+                .unwrap_or(0)
+        })
+        .unwrap();
+    model1.feed_output(2, b"\x1b]2;\xe2\xa0\x8b Fix OSC 133 | runner\x1b\\");
+    model1.flush_events();
+    wait_local_mission(
+        &mut visual,
+        "drawer-1 async title revision advances and mission-drawer-strip redraws",
+        |v| {
+            v.executor()
+                .advance_clock(std::time::Duration::from_millis(16));
+            v.run_until_parked();
+            let ready = host
+                .read_with(v, |root, cx| {
+                    let rev = root
+                        .app_store
+                        .read(cx)
+                        .terminal_title_revisions
+                        .get("drawer-1")
+                        .copied()
+                        .unwrap_or(0);
+                    rev > rev1_before
+                        && root
+                            .mission_workspace
+                            .read(cx)
+                            .drawer_shell_label("drawer-1", cx)
+                            == "⠋ Fix OSC 133 | runner"
+                })
+                .unwrap();
+            ready
+                && counts
+                    .0
+                    .borrow()
+                    .get("mission-drawer-strip")
+                    .copied()
+                    .unwrap_or(0)
+                    > 0
+        },
+    );
+    assert_eq!(
+        ws_notifies.load(Ordering::SeqCst),
+        0,
+        "drawer title update must not notify MissionWorkspace"
+    );
+    {
+        let rendered = counts.0.borrow();
+        assert_eq!(
+            rendered.get("mission-header").copied().unwrap_or(0),
+            0,
+            "drawer title update must not redraw mission-header: {rendered:?}"
+        );
+        assert_eq!(
+            rendered.get("mission-rail").copied().unwrap_or(0),
+            0,
+            "drawer title update must not redraw mission-rail: {rendered:?}"
+        );
+    }
+
+    // Pinned manual rename on drawer-2 stays pinned over live OSC 2 and never notifies workspace.
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    visual.run_until_parked();
+    counts.0.borrow_mut().clear();
+    ws_notifies.store(0, Ordering::SeqCst);
+    let rev2_before = host
+        .read_with(&visual, |root, cx| {
+            root.app_store
+                .read(cx)
+                .terminal_title_revisions
+                .get("drawer-2")
+                .copied()
+                .unwrap_or(0)
+        })
+        .unwrap();
+    model2.feed_output(2, b"\x1b]2;newsboat\x1b\\");
+    model2.flush_events();
+    wait_local_mission(
+        &mut visual,
+        "pinned drawer-2 async title revision advances",
+        |v| {
+            v.executor()
+                .advance_clock(std::time::Duration::from_millis(16));
+            v.run_until_parked();
+            let ready = host
+                .read_with(v, |root, cx| {
+                    let rev = root
+                        .app_store
+                        .read(cx)
+                        .terminal_title_revisions
+                        .get("drawer-2")
+                        .copied()
+                        .unwrap_or(0);
+                    rev > rev2_before
+                        && mirror2.title() == "newsboat"
+                        && root
+                            .mission_workspace
+                            .read(cx)
+                            .drawer_shell_label("drawer-2", cx)
+                            == "Build logs"
+                })
+                .unwrap();
+            ready
+                && counts
+                    .0
+                    .borrow()
+                    .get("mission-drawer-strip")
+                    .copied()
+                    .unwrap_or(0)
+                    > 0
+        },
+    );
+    assert_eq!(
+        ws_notifies.load(Ordering::SeqCst),
+        0,
+        "drawer-2 title update must not notify MissionWorkspace"
+    );
+    assert_eq!(
+        counts
+            .0
+            .borrow()
+            .get("mission-header")
+            .copied()
+            .unwrap_or(0),
+        0,
+        "drawer-2 title update must not redraw mission-header"
+    );
+    assert_eq!(
+        counts.0.borrow().get("mission-rail").copied().unwrap_or(0),
+        0,
+        "drawer-2 title update must not redraw mission-rail"
+    );
+
+    host.read_with(&visual, |root, cx| {
+        let ws = root.mission_workspace.read(cx);
+        assert_eq!(
+            ws.drawer_shell_label("drawer-1", cx),
+            "⠋ Fix OSC 133 | runner"
+        );
+        assert_eq!(ws.drawer_shell_label("drawer-2", cx), "Build logs");
+    })
+    .unwrap();
+
+    // Empty OSC 2 clears drawer-1 back to its shell default without notifying the workspace.
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    visual.run_until_parked();
+    counts.0.borrow_mut().clear();
+    ws_notifies.store(0, Ordering::SeqCst);
+    let rev1_before_clear = host
+        .read_with(&visual, |root, cx| {
+            root.app_store
+                .read(cx)
+                .terminal_title_revisions
+                .get("drawer-1")
+                .copied()
+                .unwrap_or(0)
+        })
+        .unwrap();
+    model1.feed_output(3, b"\x1b]2;\x1b\\");
+    model1.flush_events();
+    wait_local_mission(
+        &mut visual,
+        "mission-drawer-strip redraws on empty OSC 2 clear",
+        |v| {
+            v.executor()
+                .advance_clock(std::time::Duration::from_millis(16));
+            v.run_until_parked();
+            let ready = host
+                .read_with(v, |root, cx| {
+                    let rev = root
+                        .app_store
+                        .read(cx)
+                        .terminal_title_revisions
+                        .get("drawer-1")
+                        .copied()
+                        .unwrap_or(0);
+                    rev > rev1_before_clear
+                        && root
+                            .mission_workspace
+                            .read(cx)
+                            .drawer_shell_label("drawer-1", cx)
+                            == default_label
+                })
+                .unwrap();
+            ready
+                && counts
+                    .0
+                    .borrow()
+                    .get("mission-drawer-strip")
+                    .copied()
+                    .unwrap_or(0)
+                    > 0
+        },
+    );
+    assert_eq!(ws_notifies.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        counts
+            .0
+            .borrow()
+            .get("mission-header")
+            .copied()
+            .unwrap_or(0),
+        0,
+        "drawer clear must not redraw mission-header"
+    );
+    assert_eq!(
+        counts.0.borrow().get("mission-rail").copied().unwrap_or(0),
+        0,
+        "drawer clear must not redraw mission-rail"
+    );
+    host.read_with(&visual, |root, cx| {
+        let ws = root.mission_workspace.read(cx);
+        assert_eq!(ws.drawer_shell_label("drawer-1", cx), default_label);
+    })
+    .unwrap();
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
 }
 
 #[test]

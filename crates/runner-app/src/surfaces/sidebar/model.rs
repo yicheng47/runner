@@ -56,6 +56,13 @@ impl Sidebar {
         cx.notify();
     }
 
+    pub(crate) fn update_remote_sessions_quiet(
+        &mut self,
+        sessions: HashMap<String, SessionDisplay>,
+    ) {
+        self.remote_sessions = sessions;
+    }
+
     pub(crate) fn set_remote_presentation(
         &mut self,
         layouts: HashMap<String, PaneLayout>,

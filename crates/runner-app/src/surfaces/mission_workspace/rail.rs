@@ -576,6 +576,8 @@ impl MissionWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        #[cfg(test)]
+        crate::render_counts::count_render("mission-rail", cx);
         let width = if rail_layout.is_sheet() {
             rail_layout.width
         } else {

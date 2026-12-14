@@ -230,6 +230,7 @@ pub(crate) struct NativeRoot {
     pub(crate) window_active: bool,
     pub(crate) app_store: Entity<AppStore>,
     pub(crate) store_revisions: StoreRevisions,
+    pub(crate) terminal_title_revisions: HashMap<String, u64>,
     pub(crate) tabs: TabSet,
     pub(crate) attached: HashMap<String, AttachedChat>,
     pub(crate) root_focus: FocusHandle,
@@ -317,6 +318,9 @@ impl NativeRoot {
     /// The `OSC 0/2` title the session's program is reporting, for surfaces
     /// that label a session by what it says it is doing (#587).
     pub(crate) fn attached_title(&self, session_id: &str, cx: &App) -> Option<String> {
+        if self.remote_client.is_active() {
+            return self.remote_client.attached_title(session_id);
+        }
         self.app_store
             .read(cx)
             .bridge
@@ -333,6 +337,9 @@ impl NativeRoot {
     /// title change apart from ordinary terminal output: a wake fires on every
     /// burst of bytes, and only a few of those carry new words.
     pub(crate) fn attached_titles(&self, cx: &App) -> HashMap<String, String> {
+        if self.remote_client.is_active() {
+            return self.remote_client.attached_titles();
+        }
         self.attached
             .iter()
             .map(|(id, chat)| (id.clone(), chat.terminal.title()))

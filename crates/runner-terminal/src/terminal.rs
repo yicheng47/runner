@@ -928,11 +928,14 @@ struct MirrorShared {
     reported_visible: AtomicBool,
     graphics_observer: Mutex<MirrorGraphicsObserverState>,
     metadata_state: Mutex<MetadataState>,
+    remote_vt_title: Mutex<Option<String>>,
     configure: Mutex<ConfigureState>,
     control: Mutex<TerminalControl>,
     composition_rpc: Mutex<()>,
     composition_clear: Arc<(Mutex<CompositionClearState>, Condvar)>,
     shutting_down: AtomicBool,
+    #[cfg(any(test, feature = "test-support"))]
+    metadata_refreshes_stopped: AtomicBool,
     #[cfg(any(test, feature = "test-support"))]
     actor_thread: Mutex<Option<thread::ThreadId>>,
     #[cfg(test)]
@@ -1037,6 +1040,10 @@ impl MirrorShared {
     }
 
     fn request_metadata_refresh(self: &Arc<Self>, wake_always_on_change: bool) {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.metadata_refreshes_stopped.load(Ordering::Acquire) {
+            return;
+        }
         if self.shutting_down.load(Ordering::Acquire) {
             return;
         }
@@ -1439,6 +1446,7 @@ fn mirror_vt_config(
     cell_size: CellSize,
     scrollback: usize,
     enable_graphics: bool,
+    enable_title_events: bool,
     #[cfg(any(test, feature = "test-support"))] allow_shm_for_bench: bool,
 ) -> TerminalConfig {
     let cell = CellSize::normalized(cell_size.width, cell_size.height);
@@ -1465,6 +1473,7 @@ fn mirror_vt_config(
         kitty_image_medium_temp_dir: None,
         kitty_image_medium_shared_mem: medium_shm,
         enable_host_callbacks: false,
+        enable_title_events,
         enable_render_hold: true,
         ..TerminalConfig::default()
     }
@@ -1477,6 +1486,7 @@ fn new_mirror_terminal(
     cell_size: CellSize,
     scrollback: usize,
     enable_graphics: bool,
+    enable_title_events: bool,
     #[cfg(any(test, feature = "test-support"))] allow_shm_for_bench: bool,
     palette: palette::TerminalPalette,
     cursor_shape: CursorShape,
@@ -1488,6 +1498,7 @@ fn new_mirror_terminal(
         cell_size,
         scrollback,
         enable_graphics,
+        enable_title_events,
         #[cfg(any(test, feature = "test-support"))]
         allow_shm_for_bench,
     );
@@ -2366,6 +2377,7 @@ impl MirrorActor {
         let mut held_now = was_held;
         let mut saw_hold_end = false;
         let mut saw_reset = false;
+        let mut remote_title_changed = false;
         for effect in effects {
             match effect {
                 TerminalEffect::RenderHold(held) => {
@@ -2382,8 +2394,19 @@ impl MirrorActor {
                 TerminalEffect::Reset => {
                     saw_reset = true;
                 }
+                TerminalEffect::TitleChanged(raw) if self.coalesce_bursts => {
+                    let cleaned = sanitize_title(raw.trim());
+                    let mut remote_title = self.shared.remote_vt_title.lock().unwrap();
+                    if remote_title.as_deref() != Some(cleaned.as_str()) {
+                        *remote_title = Some(cleaned);
+                        remote_title_changed = true;
+                    }
+                }
                 _ => {}
             }
+        }
+        if remote_title_changed && self.shared.viewers.load(Ordering::Acquire) == 0 {
+            (self.shared.waker)();
         }
         if saw_reset {
             self.bump_screen_lineages();
@@ -2632,6 +2655,7 @@ impl MirrorActor {
             cell_size,
             self.scrollback,
             enable_graphics,
+            self.coalesce_bursts,
             #[cfg(any(test, feature = "test-support"))]
             self.allow_shm_for_bench,
         );
@@ -2686,6 +2710,7 @@ impl MirrorActor {
                     cell_size,
                     self.scrollback,
                     enable_graphics,
+                    self.coalesce_bursts,
                     #[cfg(any(test, feature = "test-support"))]
                     self.allow_shm_for_bench,
                     self.palette.theme,
@@ -2838,6 +2863,9 @@ impl MirrorActor {
         self.match_anchors.clear();
         self.visible_scanner.reset();
         self.term = restored_term;
+        if self.coalesce_bursts {
+            *self.shared.remote_vt_title.lock().unwrap() = None;
+        }
         self.bump_screen_lineages();
         self.cached_placements = Arc::from([]);
         self.cached_placements_gen = None;
@@ -4686,11 +4714,14 @@ impl TerminalMirror {
             reported_visible: AtomicBool::new(false),
             graphics_observer: Mutex::default(),
             metadata_state: Mutex::default(),
+            remote_vt_title: Mutex::new(None),
             configure: Mutex::default(),
             control: Mutex::default(),
             composition_rpc: Mutex::new(()),
             composition_clear: Arc::new((Mutex::default(), Condvar::new())),
             shutting_down: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
+            metadata_refreshes_stopped: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
             actor_thread: Mutex::new(None),
             #[cfg(test)]
@@ -4725,6 +4756,7 @@ impl TerminalMirror {
                         initial_cell_size,
                         DEFAULT_SCROLLBACK_LINES,
                         enable_graphics,
+                        coalesce_bursts,
                         #[cfg(any(test, feature = "test-support"))]
                         allow_shm_for_bench,
                         palette::RUNNER,
@@ -5015,6 +5047,18 @@ impl TerminalMirror {
             .current
             .title
             .clone()
+    }
+
+    /// Live terminal title for display precedence: on remote mirrors this is
+    /// `None` until the attached VT stream observes an explicit OSC 0/2 title
+    /// (including `Some("")` for an explicit clear), so fresh host overview
+    /// titles are never shadowed by stale attach-time transport metadata.
+    pub fn live_title(&self) -> Option<String> {
+        if self.shared.is_remote {
+            self.shared.remote_vt_title.lock().unwrap().clone()
+        } else {
+            Some(self.title())
+        }
     }
 
     pub fn set_palette(&self, palette: palette::TerminalPalette) {
@@ -6651,7 +6695,7 @@ impl TerminalBridge {
                 }
                 (self.waker)(id);
             }
-            "session/updated" => {
+            "session/updated" | "terminal/metadata-changed" => {
                 if let Some(mirror) = self.session(id) {
                     mirror.shared.request_metadata_refresh(true);
                 }
@@ -6802,6 +6846,12 @@ impl TerminalMirror {
             }
             worker.thread.join().unwrap();
         }
+    }
+
+    pub fn test_stop_metadata_refreshes(&self) {
+        self.shared
+            .metadata_refreshes_stopped
+            .store(true, Ordering::Release);
     }
 
     pub fn test_feed(&self, seq: u64, bytes: &[u8]) {
