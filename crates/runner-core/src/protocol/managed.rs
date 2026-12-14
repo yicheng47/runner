@@ -690,12 +690,14 @@ impl Transport for ManagedTransport {
     fn attach(&self, id: &str) -> Result<TerminalAttachment, ClientError> {
         self.connected()?.attach(id)
     }
-    fn attach_with_visibility(
+    fn attach_with_graphics(
         &self,
         id: &str,
-        visible: bool,
+        claim_graphics: bool,
+        replaces_subscriber: u64,
     ) -> Result<TerminalAttachment, ClientError> {
-        self.connected()?.attach_with_visibility(id, visible)
+        self.connected()?
+            .attach_with_graphics(id, claim_graphics, replaces_subscriber)
     }
     fn attach_remote(
         &self,
@@ -718,8 +720,8 @@ impl Transport for ManagedTransport {
         self.active()
             .resize(id, origin, cols, rows, cell_width, cell_height);
     }
-    fn set_visibility(&self, id: &str, subscriber: u64, visible: bool) {
-        self.active().set_visibility(id, subscriber, visible);
+    fn graphics_ack(&self, id: &str, ack: GraphicsAck) {
+        self.active().graphics_ack(id, ack);
     }
     fn observe_terminals(&self, observer: Weak<dyn TerminalLifecycle>) {
         *self.observer.lock().unwrap() = Some(observer);

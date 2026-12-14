@@ -325,6 +325,7 @@ fn reconnect_cancels_an_idle_subscription_replaced_by_resync() {
             Ok(TerminalAttachment {
                 subscriber_id: id,
                 snapshot: runner_core::protocol::terminal::TerminalSnapshot {
+                    graphics_owner: false,
                     seq: 0,
                     format: Default::default(),
                     unavailable: false,
@@ -538,10 +539,21 @@ impl runner_core::protocol::Transport for ScriptedHost {
     fn subscribe(&self) -> Box<dyn runner_core::protocol::EventSubscription> {
         unreachable!()
     }
+    fn attach_with_graphics(
+        &self,
+        id: &str,
+        claim_graphics: bool,
+        _: u64,
+    ) -> std::result::Result<TerminalAttachment, ClientError> {
+        let mut attachment = self.attach(id)?;
+        attachment.snapshot.graphics_owner = claim_graphics;
+        Ok(attachment)
+    }
     fn attach(&self, _: &str) -> std::result::Result<TerminalAttachment, ClientError> {
         Ok(TerminalAttachment {
             subscriber_id: 1,
             snapshot: TerminalSnapshot {
+                graphics_owner: false,
                 seq: 0,
                 format: Default::default(),
                 unavailable: false,
@@ -809,6 +821,7 @@ fn output_advances_the_scroll_mark_and_a_hold_keeps_the_viewport_still() {
             Ok(TerminalAttachment {
                 subscriber_id: 0,
                 snapshot: TerminalSnapshot {
+                    graphics_owner: false,
                     seq: 0,
                     format: Default::default(),
                     unavailable: false,
@@ -1667,6 +1680,7 @@ fn snapshot_mirror(seq: u64, chunks: &[&[u8]]) -> Arc<TerminalMirror> {
     }
     let unfinished = term.unfinished().to_vec();
     let snapshot = TerminalSnapshot {
+        graphics_owner: false,
         seq,
         format: SnapshotFormat::Vt,
         unavailable: false,
@@ -3994,6 +4008,7 @@ fn selection_copies_tabs_as_spaces_including_across_soft_wraps() {
             Ok(TerminalAttachment {
                 subscriber_id: 0,
                 snapshot: TerminalSnapshot {
+                    graphics_owner: false,
                     seq: 0,
                     format: Default::default(),
                     unavailable: false,
@@ -5014,7 +5029,7 @@ fn title_stack_da1_da2_da3_and_kitty_keyboard_bit0_cap_match_contract() {
     assert_eq!(
         *host.replies.lock().unwrap(),
         vec![
-            b"\x1b[?6c".to_vec(),
+            b"\x1b[?6;22c".to_vec(),
             b"\x1b[>0;2600;1c".to_vec(),
             b"\x1bP!|00000000\x1b\\".to_vec(),
         ]
@@ -5107,6 +5122,7 @@ fn mirror_push_sink_uses_one_thread_publishes_lazily_and_exits_cleanly_on_drop()
             Ok(TerminalAttachment {
                 subscriber_id: 1,
                 snapshot: TerminalSnapshot {
+                    graphics_owner: false,
                     seq: 0,
                     format: SnapshotFormat::Vt,
                     unavailable: false,
@@ -5396,6 +5412,7 @@ fn push_mailbox_bounds_backlog_to_single_resync_and_services_deadlines_under_tra
             Ok(TerminalAttachment {
                 subscriber_id: (n + 1) as u64,
                 snapshot: TerminalSnapshot {
+                    graphics_owner: false,
                     seq,
                     format: SnapshotFormat::Vt,
                     unavailable: false,
@@ -5989,6 +6006,7 @@ fn recv_based_mirror_drop_cancels_idle_reader_and_avoids_self_join_deadlock() {
             Ok(TerminalAttachment {
                 subscriber_id: 1,
                 snapshot: TerminalSnapshot {
+                    graphics_owner: false,
                     seq: 0,
                     format: SnapshotFormat::Vt,
                     unavailable: false,
@@ -8015,6 +8033,7 @@ fn sync_copy_and_input_ordering_during_dec_2026_hold_preserve_later_selections()
             Ok(TerminalAttachment {
                 subscriber_id: 1,
                 snapshot: TerminalSnapshot {
+                    graphics_owner: false,
                     seq: 0,
                     format: Default::default(),
                     unavailable: false,
@@ -8166,15 +8185,13 @@ fn sync_copy_and_input_ordering_during_dec_2026_hold_preserve_later_selections()
 }
 
 #[test]
-fn mirror_visibility_transitions_missing_handoff_resync_media_policy_animation_pause_and_unified_placements(
-) {
+fn kitty_mirror_ownership_media_policy_animation_pause_and_unified_placements() {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine as _;
     use std::collections::VecDeque;
 
-    struct VisibilityTrackingTransport {
-        attaches: Mutex<Vec<bool>>,
-        visibility_events: Mutex<Vec<(u64, bool)>>,
+    struct OwnershipTrackingTransport {
+        attaches: Mutex<Vec<(bool, u64)>>,
         snapshots: Mutex<VecDeque<TerminalSnapshot>>,
         frames_tx: Mutex<Vec<mpsc::Sender<std::result::Result<TerminalFrame, ClientError>>>>,
     }
@@ -8197,14 +8214,15 @@ fn mirror_visibility_transitions_missing_handoff_resync_media_policy_animation_p
         }
     }
 
-    impl runner_core::protocol::Transport for VisibilityTrackingTransport {
-        fn attach_with_visibility(
+    impl runner_core::protocol::Transport for OwnershipTrackingTransport {
+        fn attach_with_graphics(
             &self,
             _: &str,
-            visible: bool,
+            claim: bool,
+            replaces: u64,
         ) -> std::result::Result<TerminalAttachment, ClientError> {
             let mut attaches = self.attaches.lock().unwrap();
-            attaches.push(visible);
+            attaches.push((claim, replaces));
             let subscriber_id = attaches.len() as u64;
             drop(attaches);
             let snapshot = self
@@ -8213,6 +8231,7 @@ fn mirror_visibility_transitions_missing_handoff_resync_media_policy_animation_p
                 .unwrap()
                 .pop_front()
                 .unwrap_or_else(|| TerminalSnapshot {
+                    graphics_owner: subscriber_id == 1 || replaces != 0,
                     seq: 0,
                     format: SnapshotFormat::Vt,
                     unavailable: false,
@@ -8237,13 +8256,6 @@ fn mirror_visibility_transitions_missing_handoff_resync_media_policy_animation_p
             })
         }
 
-        fn set_visibility(&self, _: &str, subscriber: u64, visible: bool) {
-            self.visibility_events
-                .lock()
-                .unwrap()
-                .push((subscriber, visible));
-        }
-
         fn call(
             &self,
             _: runner_core::protocol::Request,
@@ -8256,7 +8268,7 @@ fn mirror_visibility_transitions_missing_handoff_resync_media_policy_animation_p
             unreachable!()
         }
         fn attach(&self, id: &str) -> std::result::Result<TerminalAttachment, ClientError> {
-            self.attach_with_visibility(id, true)
+            self.attach_with_graphics(id, true, 0)
         }
         fn input(&self, _: &str, _: &[u8]) -> std::result::Result<(), ClientError> {
             Ok(())
@@ -8264,10 +8276,8 @@ fn mirror_visibility_transitions_missing_handoff_resync_media_policy_animation_p
         fn resize(&self, _: &str, _: u64, _: u16, _: u16, _: u16, _: u16) {}
     }
 
-    // 1. Visibility frames fire ONLY on 0 <-> >0 transitions (not 1 -> 2 -> 1), plus initial attach=false.
-    let transport = Arc::new(VisibilityTrackingTransport {
+    let transport = Arc::new(OwnershipTrackingTransport {
         attaches: Mutex::new(Vec::new()),
-        visibility_events: Mutex::new(Vec::new()),
         snapshots: Mutex::new(VecDeque::new()),
         frames_tx: Mutex::new(Vec::new()),
     });
@@ -8277,52 +8287,22 @@ fn mirror_visibility_transitions_missing_handoff_resync_media_policy_animation_p
         Arc::new(|| {}),
     )
     .unwrap();
-    assert_eq!(*transport.attaches.lock().unwrap(), vec![false]);
-    assert!(transport.visibility_events.lock().unwrap().is_empty());
-
-    let v1 = mirror.view();
-    let v2 = mirror.view();
-    assert_eq!(
-        *transport.visibility_events.lock().unwrap(),
-        vec![(1, true)]
-    );
-    drop(v2);
-    assert_eq!(
-        *transport.visibility_events.lock().unwrap(),
-        vec![(1, true)]
-    );
-    drop(v1);
-    assert_eq!(
-        *transport.visibility_events.lock().unwrap(),
-        vec![(1, true), (1, false)]
-    );
-
-    // 2. Mirror refuses t=t (does NOT delete the temp file!) and refuses t=s.
     let _v = mirror.view();
-    let temp_dir = std::env::temp_dir().join(format!(
-        "runner-tty-graphics-protocol-mirror-refuse-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::create_dir_all(&temp_dir);
-    let temp_file = temp_dir.join("tty-graphics-protocol-do-not-delete.rgba");
+    drop(mirror.view());
+    assert_eq!(*transport.attaches.lock().unwrap(), vec![(true, 0)]);
+    let temp_dir = tempfile::tempdir().unwrap();
+    let temp_file = temp_dir.path().join("tty-graphics-protocol-owner.rgba");
     std::fs::write(&temp_file, [255u8, 0, 0, 255]).unwrap();
     let temp_b64 = STANDARD.encode(temp_file.to_string_lossy().as_bytes());
-    let tt_cmd = format!("\x1b_Ga=T,t=t,f=32,s=1,v=1,i=10,q=2;{temp_b64}\x1b\\");
+    let tt_cmd = format!("\x1b_Ga=t,t=t,f=32,s=1,v=1,i=10,q=2;{temp_b64}\x1b\\");
     mirror.test_feed(1, tt_cmd.as_bytes());
-    assert!(
-        temp_file.exists(),
-        "mirror must disable t=t and never unlink program temp files"
+    assert!(!temp_file.exists());
+    assert_eq!(
+        mirror.kitty_image_pixels(10).unwrap().data,
+        [255, 0, 0, 255]
     );
-    assert_eq!(mirror.test_kitty_image_count(), 0);
-    let _ = std::fs::remove_file(&temp_file);
-    let _ = std::fs::remove_dir_all(&temp_dir);
-
-    // 3. Two mirrors read the same handoff file without conflict.
-    let store = crate::kitty::RelayStore::ephemeral().unwrap();
-    let handoff = store
-        .write_handoff("sess", 11, 1, 0, &[255, 0, 0, 255])
-        .unwrap();
-    let path_b64 = STANDARD.encode(handoff.payload.as_bytes());
+    std::fs::write(&temp_file, [255u8, 0, 0, 255]).unwrap();
+    let path_b64 = &temp_b64;
     let tf_cmd = format!("\x1b_Ga=T,t=f,f=32,s=1,v=1,i=11,c=2,r=2,q=2;{path_b64}\x1b\\");
     mirror.test_feed(2, tf_cmd.as_bytes());
     assert_eq!(
@@ -8338,10 +8318,9 @@ fn mirror_visibility_transitions_missing_handoff_resync_media_policy_animation_p
     .unwrap();
     let _v2 = mirror2.view();
     mirror2.test_feed(1, tf_cmd.as_bytes());
-    assert_eq!(
-        mirror2.kitty_image_pixels(11).map(|p| p.data),
-        Some(vec![255, 0, 0, 255])
-    );
+    mirror2.test_feed(2, tt_cmd.as_bytes());
+    assert!(temp_file.exists());
+    assert_eq!(mirror2.test_kitty_image_count(), 0);
     drop(mirror2);
 
     // 4. Unified GHOSTTY_RENDER_STATE_DATA_IMAGE_ITERATOR delivers fixed + relative + virtual
@@ -8382,26 +8361,23 @@ fn mirror_visibility_transitions_missing_handoff_resync_media_policy_animation_p
     let snap2 = mirror.viewport_snapshot();
     assert_eq!(snap2.image_placements_generation(), gen_after_move);
 
-    // 5. Missing handoff file triggers automatic resync instead of diverging.
-    let attaches_before = transport.attaches.lock().unwrap().len();
-    let missing_b64 = STANDARD.encode(b"/nonexistent/runner-kitty-missing-handoff.rgba");
+    let missing_b64 = STANDARD.encode(b"/nonexistent/kitty.rgba");
     let missing_cmd = format!("\x1b_Ga=T,t=f,f=32,s=1,v=1,i=99,q=2;{missing_b64}\x1b\\");
-    transport.frames_tx.lock().unwrap()[0]
-        .send(Ok(TerminalFrame::Output {
-            seq: 6,
-            bytes: missing_cmd.into_bytes().into(),
-        }))
+    mirror.test_feed(6, missing_cmd.as_bytes());
+    assert!(mirror.kitty_image_pixels(99).is_none());
+    assert!(mirror.kitty_image_pixels(11).is_some());
+    mirror.reattach().unwrap();
+    assert_eq!(mirror.test_kitty_image_count(), 0);
+    assert_eq!(transport.attaches.lock().unwrap().last(), Some(&(true, 1)));
+    transport.frames_tx.lock().unwrap()[2]
+        .send(Ok(TerminalFrame::Resync))
         .unwrap();
-    assert!(
-        wait_until(Duration::from_secs(2), || {
-            transport.attaches.lock().unwrap().len() > attaches_before
-        }),
-        "missing handoff must trigger automatic resync"
-    );
-    assert!(
-        *transport.attaches.lock().unwrap().last().unwrap(),
-        "resync while visible must attach with visible=true"
-    );
+    assert!(wait_until(Duration::from_secs(2), || mirror
+        .shared
+        .subscriber_id
+        .load(Ordering::Acquire)
+        == 4));
+    assert_eq!(transport.attaches.lock().unwrap().last(), Some(&(true, 3)));
 
     // 6. Animations tick ONLY while viewers > 0 (pause while hidden, advance when visible).
     drop(_v);
@@ -8436,161 +8412,6 @@ fn mirror_visibility_transitions_missing_handoff_resync_media_policy_animation_p
 }
 
 #[test]
-fn model_retires_handoff_files_on_csi_2j_frame_delete_and_animation_replace_while_alive() {
-    use base64::engine::general_purpose::STANDARD;
-    use base64::Engine as _;
-
-    struct NoopHost;
-    impl TerminalHost for NoopHost {
-        fn write_input(&self, _: &str, _: &[u8]) -> Result<()> {
-            Ok(())
-        }
-        fn write_reply(&self, _: &str, _: &[u8]) -> Result<()> {
-            Ok(())
-        }
-        fn report_input_state(&self, _: &str, _: InputObservation) {}
-        fn set_live_title(&self, _: &str, _: &str) -> Result<()> {
-            Ok(())
-        }
-        fn resize(&self, _: &str, _: u16, _: u16) -> Result<()> {
-            Ok(())
-        }
-        fn is_local_host(&self, _: &str) -> bool {
-            true
-        }
-        fn clipboard_store(&self, _: &str, _: ClipboardTarget, _: &str) {}
-    }
-
-    let root = tempfile::tempdir().unwrap();
-    let dir = root.path().join("relay-store");
-    let store = Arc::new(
-        crate::kitty::RelayStore::with_grace_period(dir.clone(), Duration::from_millis(30))
-            .unwrap(),
-    );
-    let model = TerminalModel::new(
-        Arc::new(NoopHost),
-        "live-reap".into(),
-        40,
-        12,
-        ModelOptions {
-            relay_store: Some(Arc::clone(&store)),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-
-    let count_raw_files = || -> usize {
-        std::fs::read_dir(&dir)
-            .map(|rd| {
-                rd.flatten()
-                    .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-                    .count()
-            })
-            .unwrap_or(0)
-    };
-
-    let mut seq = 0u64;
-    let mut feed_burst = |bytes: &[u8]| {
-        if let Some(items) = model.scan_output_for_graphics(bytes) {
-            let first = seq + 1;
-            let (_, frames) = model.feed_graphics_items(first, items);
-            seq = first.saturating_add(frames.len().saturating_sub(1) as u64);
-        } else {
-            seq += 1;
-            model.feed_output(seq, bytes);
-        }
-    };
-
-    // 1. Repeated draw + CSI 2 J erase with fresh IDs must not grow disk use while session stays alive.
-    let red = STANDARD.encode([255u8, 0, 0, 255]);
-    for id in 1..=5u32 {
-        let draw = format!("\x1b_Ga=T,i={id},f=32,s=1,v=1,q=2;{red}\x1b\\");
-        feed_burst(draw.as_bytes());
-        assert!(count_raw_files() >= 1);
-        feed_burst(b"\x1b[2J");
-    }
-    assert!(
-        wait_until(Duration::from_secs(2), || count_raw_files() == 0),
-        "CSI 2 J must retire cleared handoffs after grace while session stays alive (remaining={})",
-        count_raw_files()
-    );
-
-    // 2. Animation frame delete (d=f) and replacing an animation with a static image retire old frame files.
-    let green = STANDARD.encode([0u8, 255, 0, 255]);
-    let blue = STANDARD.encode([0u8, 0, 255, 255]);
-    let anim = format!(
-        "\x1b_Ga=T,i=20,f=32,s=1,v=1,q=2;{red}\x1b\\\
-         \x1b_Ga=f,i=20,f=32,s=1,v=1,z=50,q=2;{green}\x1b\\\
-         \x1b_Ga=f,i=20,f=32,s=1,v=1,z=50,q=2;{blue}\x1b\\"
-    );
-    feed_burst(anim.as_bytes());
-    assert_eq!(count_raw_files(), 3, "base + frame 2 + frame 3 files");
-
-    // Delete frame 3 via d=f -> old frame files retire while base remains.
-    feed_burst(b"\x1b_Ga=d,d=f,i=20,r=3,q=2\x1b\\");
-    assert!(
-        wait_until(Duration::from_secs(2), || count_raw_files() == 1),
-        "d=f must retire deleted animation frame files while session stays alive (remaining={})",
-        count_raw_files()
-    );
-
-    // Add frame 2 again, then replace image 20 with a static image -> only the new base file survives.
-    let add_f2 = format!("\x1b_Ga=f,i=20,f=32,s=1,v=1,z=50,q=2;{green}\x1b\\");
-    feed_burst(add_f2.as_bytes());
-    assert!(count_raw_files() >= 2);
-    let replace_static = format!("\x1b_Ga=T,i=20,f=32,s=1,v=1,q=2;{blue}\x1b\\");
-    feed_burst(replace_static.as_bytes());
-    assert!(
-        wait_until(Duration::from_secs(2), || count_raw_files() == 1),
-        "replacing an animation with a static image must retire old animation frames (remaining={})",
-        count_raw_files()
-    );
-
-    // 3. write_handoff failures for both a=t and a=f flag graphics_resync_needed instead of silently dropping.
-    let broken_root = tempfile::tempdir().unwrap();
-    let broken_dir = broken_root.path().join("broken-relay");
-    let broken_store = Arc::new(
-        crate::kitty::RelayStore::with_grace_period(broken_dir.clone(), Duration::from_millis(30))
-            .unwrap(),
-    );
-    let broken_model = TerminalModel::new(
-        Arc::new(NoopHost),
-        "broken-handoff".into(),
-        40,
-        12,
-        ModelOptions {
-            relay_store: Some(Arc::clone(&broken_store)),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    // Remove directory so subsequent write_handoff calls fail.
-    std::fs::remove_dir_all(&broken_dir).unwrap();
-    let cmd_t = format!("\x1b_Ga=T,i=1,f=32,s=1,v=1,q=2;{red}\x1b\\");
-    let items_t = broken_model
-        .scan_output_for_graphics(cmd_t.as_bytes())
-        .unwrap();
-    broken_model.feed_graphics_items(1, items_t);
-    assert!(
-        broken_model.take_graphics_resync_needed(),
-        "a=T handoff write failure must flag graphics_resync_needed"
-    );
-    let cmd_f = format!("\x1b_Ga=f,i=1,f=32,s=1,v=1,z=50,q=2;{green}\x1b\\");
-    let items_f = broken_model
-        .scan_output_for_graphics(cmd_f.as_bytes())
-        .unwrap();
-    broken_model.feed_graphics_items(2, items_f);
-    assert!(
-        broken_model.take_graphics_resync_needed(),
-        "a=f handoff write failure must flag graphics_resync_needed"
-    );
-    // Host still owns the decoded image so a snapshot resync recovers both frames.
-    let snap = broken_model.snapshot(2);
-    assert!(!snap.unavailable);
-    drop((broken_model, model));
-}
-
-#[test]
 fn mirror_animation_deadline_suppressed_during_render_hold_and_rearmed_on_release() {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine as _;
@@ -8617,16 +8438,18 @@ fn mirror_animation_deadline_suppressed_during_render_hold_and_rearmed_on_releas
     }
 
     impl runner_core::protocol::Transport for HoldAnimTransport {
-        fn attach_with_visibility(
+        fn attach_with_graphics(
             &self,
             _: &str,
             _: bool,
+            _: u64,
         ) -> std::result::Result<TerminalAttachment, ClientError> {
             let (tx, rx) = mpsc::channel();
             *self.frames_tx.lock().unwrap() = Some(tx.clone());
             Ok(TerminalAttachment {
                 subscriber_id: 1,
                 snapshot: TerminalSnapshot {
+                    graphics_owner: true,
                     seq: 0,
                     format: SnapshotFormat::Vt,
                     cols: 40,
@@ -8639,7 +8462,7 @@ fn mirror_animation_deadline_suppressed_during_render_hold_and_rearmed_on_releas
             })
         }
         fn attach(&self, id: &str) -> std::result::Result<TerminalAttachment, ClientError> {
-            self.attach_with_visibility(id, true)
+            self.attach_with_graphics(id, true, 0)
         }
         fn call(
             &self,
@@ -8786,33 +8609,114 @@ fn mirror_animation_deadline_suppressed_during_render_hold_and_rearmed_on_releas
 }
 
 #[test]
-fn sync_session_title_abandons_pending_kitty_upload_on_both_screens() {
-    use base64::engine::general_purpose::STANDARD;
-    use base64::Engine as _;
-
-    struct NoopHost;
-    impl TerminalHost for NoopHost {
-        fn write_input(&self, _: &str, _: &[u8]) -> Result<()> {
-            Ok(())
-        }
-        fn write_reply(&self, _: &str, _: &[u8]) -> Result<()> {
-            Ok(())
-        }
-        fn report_input_state(&self, _: &str, _: InputObservation) {}
-        fn set_live_title(&self, _: &str, _: &str) -> Result<()> {
-            Ok(())
-        }
-        fn resize(&self, _: &str, _: u16, _: u16) -> Result<()> {
-            Ok(())
-        }
-        fn is_local_host(&self, _: &str) -> bool {
-            true
-        }
-        fn clipboard_store(&self, _: &str, _: ClipboardTarget, _: &str) {}
-    }
-
+fn kitty_original_stream_matches_single_vt_through_animation_edits_and_eviction() {
+    let host = Arc::new(RecordingHost::default());
     let model = TerminalModel::new(
-        Arc::new(NoopHost),
+        host.clone(),
+        "parity".into(),
+        40,
+        12,
+        ModelOptions::default(),
+    )
+    .unwrap();
+    let mut config = mirror_vt_config(40, 12, CellSize::normalized(10, 20), 100, true, false);
+    config.kitty_image_storage_limit = 32;
+    let mut owner = vt::Terminal::new(&config).unwrap();
+    config.enable_host_callbacks = true;
+    let mut reference = vt::Terminal::new(&config).unwrap();
+    let mut seq = 0;
+    let mut frames_checked = 0;
+    let mut saw_clipped_placement = false;
+    let streams = [
+        "\x1b_Ga=q,i=99,s=1,v=1,f=24;AQID\x1b\\",
+        "\x1b_Ga=t,I=42,f=32,s=2,v=1;ChQe/ygyPIA=\x1b\\",
+        "\x1b_Ga=p,I=42,p=3,x=1,w=1,h=1,z=-1_0,c=2,r=1\x1b\\",
+        "\x1b_Ga=f,I=42,f=32,s=2,v=1,z=120;AP8A/wAA//8=\x1b\\",
+        "\x1b_Ga=f,I=42,f=32,s=2,v=1,z=-1,m=1;CAkK/w==\x1b\\",
+        "\x1b_Ga=p,I=42,p=9,C=1\x1b\\\x1b_Ga=a,I=42,c=2\x1b\\",
+        "\x1b_Gm=0;CwwN/w==\x1b\\",
+        "\x1b_Ga=c,I=42,r=2,c=3,w=1,h=1,C=1\x1b\\",
+        "\x1b_Ga=f,I=42,r=3,f=32,s=1,v=1,X=1;AAAAfw==\x1b\\",
+        "\x1b_Ga=a,I=42,c=1,s=3,r=1,z=80\x1b\\",
+        "\x1b_Ga=a,I=42,c=2;!!!\x1b\\",
+        "\x1b[?1049h\x1b_Ga=T,i=1,U=1,c=1,r=1,f=32,s=1,v=1;/wAA/w==\x1b\\\x1b[38;2;0;0;1m\u{10eeee}\u{305}\u{305}",
+        "\x1b_Ga=d,d=I,i=1\x1b\\\x1b[?1049l",
+        "\x1b_Ga=T,i=7,f=32,s=2,v=2;AAAAAAAAAAAAAAAAAAAAAA==\x1b\\",
+        "\x1b_Ga=d,d=I,i=7\x1b\\",
+        "\x1b_Ga=p,i=999\x1b\\",
+    ];
+    for stream in streams {
+        reference.vt_write(stream.as_bytes());
+        let mut items = model
+            .scan_output_for_graphics(stream.as_bytes())
+            .unwrap()
+            .into_iter();
+        let mut forwarded = Vec::new();
+        while items.len() > 0 {
+            seq += 1;
+            let (_, batch) = model.feed_graphics_items(seq, items, Some(1));
+            assert!(!batch.text.windows(3).any(|w| w == b"\x1b_G"));
+            for frame in batch.owner {
+                owner.vt_write(&frame);
+                forwarded.extend(frame);
+            }
+            items = batch.remaining;
+        }
+        assert_eq!(forwarded, stream.as_bytes());
+        assert_eq!(reference.take_effects(), owner.take_effects());
+        assert_eq!(reference.cursor_pos(), owner.cursor_pos());
+        let inventory = |term: &vt::Terminal| {
+            let mut images = term.kitty_graphics_images();
+            images.sort_by_key(|i| i.id);
+            // Ghostty allocates generation and transmission IDs globally across VTs.
+            for image in &mut images {
+                image.generation = 0;
+                image.transmission = 0;
+            }
+            images
+        };
+        let images = inventory(&reference);
+        assert_eq!(images, inventory(&owner));
+        for image in images {
+            frames_checked = frames_checked.max(image.frame_count);
+            for frame in 1..=image.frame_count {
+                assert_eq!(
+                    reference.kitty_image_frame_pixels(image.id, frame),
+                    owner.kitty_image_frame_pixels(image.id, frame)
+                );
+                assert_eq!(
+                    reference.kitty_image_frame_gap_ms(image.id, frame),
+                    owner.kitty_image_frame_gap_ms(image.id, frame)
+                );
+            }
+        }
+        let placements = |term: &vt::Terminal| {
+            let mut state = RenderState::new().unwrap();
+            state.update(term).unwrap();
+            let mut placements = state.collect_image_placements().unwrap();
+            for placement in &mut placements {
+                placement.image_generation = 0;
+            }
+            placements.sort_by_key(|p| (p.image_id, p.placement_id));
+            placements
+        };
+        let expected = placements(&reference);
+        saw_clipped_placement |= expected
+            .iter()
+            .any(|p| p.source_x == 1 && p.source_width == 1);
+        assert_eq!(expected, placements(&owner));
+    }
+    assert!(saw_clipped_placement);
+    assert_eq!(frames_checked, 3);
+    assert!(owner.kitty_graphics_images().is_empty());
+    model.flush_events();
+    assert!(host.replies.lock().unwrap().is_empty());
+}
+
+#[test]
+fn sync_session_title_abandons_pending_kitty_upload_on_both_screens() {
+    let model = TerminalModel::new(
+        Arc::new(RecordingHost::default()),
         "rebind-kitty".into(),
         40,
         12,
@@ -8820,119 +8724,25 @@ fn sync_session_title_abandons_pending_kitty_upload_on_both_screens() {
     )
     .unwrap();
 
-    let mut seq = 0u64;
-    let feed_burst = |seq: &mut u64, bytes: &[u8]| -> Vec<Vec<u8>> {
-        if let Some(items) = model.scan_output_for_graphics(bytes) {
-            let first = *seq + 1;
-            let (_, frames) = model.feed_graphics_items(first, items);
-            *seq = first.saturating_add(frames.len().saturating_sub(1) as u64);
-            frames
-        } else {
-            *seq += 1;
-            model.feed_output(*seq, bytes);
-            vec![bytes.to_vec()]
-        }
+    let mut seq = 0;
+    let mut feed = |bytes: &[u8]| {
+        seq += 1;
+        let items = model.scan_output_for_graphics(bytes).unwrap();
+        model.feed_graphics_items(seq, items.into_iter(), Some(1)).1
     };
-
-    let red_half = STANDARD.encode([255u8, 0, 0, 255]);
-    let green = STANDARD.encode([0u8, 255, 0, 255]);
-    let blue_half = STANDARD.encode([0u8, 0, 255, 255]);
-    let yellow = STANDARD.encode([255u8, 255, 0, 255]);
-    let cyan = STANDARD.encode([0u8, 255, 255, 255]);
-
-    // 1. Active screen (primary): Gen 1 leaves an m=1 chunked upload pending, then process rebinds.
-    let gen1_primary = format!("\x1b_Ga=T,i=1,f=32,s=1,v=2,m=1,q=2;{red_half}\x1b\\");
-    assert!(feed_burst(&mut seq, gen1_primary.as_bytes()).is_empty());
+    for enter in [b"\x1b[?1049h".as_slice(), b"\x1b[?1049l"] {
+        let data = [enter, b"\x1b_Ga=T,i=1,s=1,v=2,m=1,q=2;AAAA\x1b\\"].concat();
+        assert_eq!(feed(&data).owner.concat(), data);
+    }
     model.sync_session_title("gen2".into(), || {});
-
-    // Gen 2 sends a fresh direct transmit for i=2: must NOT continue Gen 1's i=1 upload!
-    let gen2_primary = format!("\x1b_Ga=T,i=2,f=32,s=1,v=1,q=2;{green}\x1b\\");
-    let frames = feed_burst(&mut seq, gen2_primary.as_bytes());
-    let joined: Vec<u8> = frames.into_iter().flatten().collect();
-    assert!(
-        String::from_utf8_lossy(&joined).contains("i=2,"),
-        "gen 2 transmit must relay i=2, not gen 1's i=1: {}",
-        String::from_utf8_lossy(&joined)
-    );
-    let mut snap = model.snapshot(seq);
-    let mut restored = vt::Terminal::decode_snapshot_reader(
-        snap.take_reader(),
-        vt::SnapshotDecodeOptions {
-            kitty_image_storage_limit: crate::kitty::MIRROR_KITTY_PER_SCREEN_LIMIT,
-            ..Default::default()
-        },
-        &vt::TerminalConfig {
-            cols: 40,
-            rows: 12,
-            kitty_image_storage_limit: crate::kitty::MIRROR_KITTY_PER_SCREEN_LIMIT,
-            ..Default::default()
-        },
-        snap.title_stack.clone(),
-    )
-    .unwrap();
-    assert!(restored.kitty_image_pixels(1).is_none());
-    assert_eq!(
-        restored.kitty_image_pixels(2).map(|p| p.data),
-        Some(vec![0, 255, 0, 255])
-    );
-
-    // 2. Both screens: leave m=1 pending on Primary, switch to Alternate (`CSI ? 47 h`),
-    //    leave m=1 pending on Alternate too, then rebind while Alternate is active!
-    let gen2_pending_primary = format!("\x1b_Ga=T,i=10,f=32,s=1,v=2,m=1,q=2;{red_half}\x1b\\");
-    assert!(feed_burst(&mut seq, gen2_pending_primary.as_bytes()).is_empty());
-    feed_burst(&mut seq, b"\x1b[?47h");
-    let gen2_pending_alt = format!("\x1b_Ga=T,i=11,f=32,s=1,v=2,m=1,q=2;{blue_half}\x1b\\");
-    assert!(feed_burst(&mut seq, gen2_pending_alt.as_bytes()).is_empty());
-    model.sync_session_title("gen3".into(), || {});
-
-    // Gen 3 on Alternate sends i=12 (yellow): must not continue i=11!
-    let gen3_alt = format!("\x1b_Ga=T,i=12,f=32,s=1,v=1,q=2;{yellow}\x1b\\");
-    let frames_alt = feed_burst(&mut seq, gen3_alt.as_bytes());
-    let joined_alt: Vec<u8> = frames_alt.into_iter().flatten().collect();
-    assert!(String::from_utf8_lossy(&joined_alt).contains("i=12,"));
-
-    // Gen 3 switches back to Primary (`CSI ? 47 l`) and sends i=13 (cyan): must not continue i=10!
-    feed_burst(&mut seq, b"\x1b[?47l");
-    let gen3_primary = format!("\x1b_Ga=T,i=13,f=32,s=1,v=1,q=2;{cyan}\x1b\\");
-    let frames_pri = feed_burst(&mut seq, gen3_primary.as_bytes());
-    let joined_pri: Vec<u8> = frames_pri.into_iter().flatten().collect();
-    assert!(String::from_utf8_lossy(&joined_pri).contains("i=13,"));
-
-    // Verify both screens in snapshot hold ONLY Gen 3's images/pixels (12 on alt, 13 on primary).
-    let mut snap2 = model.snapshot(seq);
-    restored = vt::Terminal::decode_snapshot_reader(
-        snap2.take_reader(),
-        vt::SnapshotDecodeOptions {
-            kitty_image_storage_limit: crate::kitty::MIRROR_KITTY_PER_SCREEN_LIMIT,
-            ..Default::default()
-        },
-        &vt::TerminalConfig {
-            cols: 40,
-            rows: 12,
-            kitty_image_storage_limit: crate::kitty::MIRROR_KITTY_PER_SCREEN_LIMIT,
-            ..Default::default()
-        },
-        snap2.title_stack.clone(),
-    )
-    .unwrap();
-    assert!(restored.kitty_image_pixels(10).is_none());
-    assert_eq!(
-        restored.kitty_image_pixels(13).map(|p| p.data),
-        Some(vec![0, 255, 255, 255])
-    );
-    restored.vt_write(b"\x1b[?47h");
-    assert!(restored.kitty_image_pixels(11).is_none());
-    assert_eq!(
-        restored.kitty_image_pixels(12).map(|p| p.data),
-        Some(vec![255, 255, 0, 255])
-    );
+    for enter in [b"\x1b[?1049h".as_slice(), b"\x1b[?1049l"] {
+        let data = [enter, b"\x1b_Ga=t,i=2,s=1,v=1,q=2;AAAA\x1b\\"].concat();
+        assert_eq!(feed(&data).fence, None);
+    }
 }
 
 #[test]
 fn vt_rep_reload_preserves_title_stack_and_replay_accepts_streamed_binary_snapshot() {
-    use base64::engine::general_purpose::STANDARD;
-    use base64::Engine as _;
-
     struct NoopHost;
     impl TerminalHost for NoopHost {
         fn write_input(&self, _: &str, _: &[u8]) -> Result<()> {
@@ -9009,10 +8819,11 @@ fn vt_rep_reload_preserves_title_stack_and_replay_accepts_streamed_binary_snapsh
         }
     }
     impl runner_core::protocol::Transport for SingleSnapTransport {
-        fn attach_with_visibility(
+        fn attach_with_graphics(
             &self,
             _: &str,
             _: bool,
+            _: u64,
         ) -> std::result::Result<TerminalAttachment, ClientError> {
             let (_tx, rx) = mpsc::channel();
             Ok(TerminalAttachment {
@@ -9022,7 +8833,7 @@ fn vt_rep_reload_preserves_title_stack_and_replay_accepts_streamed_binary_snapsh
             })
         }
         fn attach(&self, id: &str) -> std::result::Result<TerminalAttachment, ClientError> {
-            self.attach_with_visibility(id, true)
+            self.attach_with_graphics(id, true, 0)
         }
         fn call(
             &self,
@@ -9087,143 +8898,23 @@ fn vt_rep_reload_preserves_title_stack_and_replay_accepts_streamed_binary_snapsh
     );
     assert!(from_small_stream.visible_lines()[0].starts_with("AB"));
 
-    // Real spilled >4 MiB snapshot containing a 5 MiB Kitty image.
-    let big_pixels = vec![0x5Au8; 1024 * 1280 * 4]; // 5 MiB RGBA
-    let big_file = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(big_file.path(), &big_pixels).unwrap();
-    let path_b64 = STANDARD.encode(big_file.path().to_string_lossy().as_bytes());
-    let big_cmd = format!("\x1b_Ga=T,i=99,t=f,f=32,s=1024,v=1280,C=1,q=2;{path_b64}\x1b\\");
-    let items = model.scan_output_for_graphics(big_cmd.as_bytes()).unwrap();
-    model.feed_graphics_items(2, items);
-    let spilled = model.snapshot(2);
-    assert!(
-        spilled.bytes.is_empty() && spilled.stream.is_some(),
-        "5 MiB snapshot must spill into SnapshotStream"
+    let data = b"\x1b_Ga=T,i=99,f=32,s=1,v=1,C=1,q=2;AQIDBA==\x1b\\";
+    let items = model.scan_output_for_graphics(data).unwrap();
+    assert_eq!(
+        model
+            .feed_graphics_items(2, items.into_iter(), Some(1))
+            .1
+            .owner
+            .concat(),
+        data
     );
-    let from_spilled = crate::replay::Terminal::from_snapshot(&spilled).unwrap();
-    assert_eq!(from_spilled.title_stack(), vec![Some("outer".to_owned())]);
-    assert!(from_spilled.visible_lines()[0].starts_with("AB"));
-}
-
-#[test]
-fn alt_screen_clear_and_exit_retires_handoffs_and_isolates_successor_models() {
-    use base64::engine::general_purpose::STANDARD;
-    use base64::Engine as _;
-
-    struct NoopHost;
-    impl TerminalHost for NoopHost {
-        fn write_input(&self, _: &str, _: &[u8]) -> Result<()> {
-            Ok(())
-        }
-        fn write_reply(&self, _: &str, _: &[u8]) -> Result<()> {
-            Ok(())
-        }
-        fn report_input_state(&self, _: &str, _: InputObservation) {}
-        fn set_live_title(&self, _: &str, _: &str) -> Result<()> {
-            Ok(())
-        }
-        fn resize(&self, _: &str, _: u16, _: u16) -> Result<()> {
-            Ok(())
-        }
-        fn is_local_host(&self, _: &str) -> bool {
-            true
-        }
-        fn clipboard_store(&self, _: &str, _: ClipboardTarget, _: &str) {}
-    }
-
-    let tmp = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        crate::kitty::RelayStore::with_grace_period(
-            tmp.path().join("kitty-relay"),
-            Duration::from_millis(20),
-        )
-        .unwrap(),
-    );
-    let list_raw_files = || -> Vec<std::path::PathBuf> {
-        std::fs::read_dir(store.dir())
+    let text_only = model.snapshot(2);
+    assert_eq!(text_only.bytes.len(), raw_bin.bytes.len());
+    assert_eq!(
+        crate::replay::Terminal::from_snapshot(&text_only)
             .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("raw"))
-            .collect()
-    };
-
-    // 1. Model 1 enters alternate screen, uploads image 1, then clears alternate screen AND exits
-    //    alternate screen in a single plain PTY write (`CSI 2 J` + `CSI ? 1049 l`).
-    //    The alternate-screen handoff file must retire while Model 1 stays live on primary.
-    let m1 = TerminalModel::new(
-        Arc::new(NoopHost),
-        "shared-session-id".into(),
-        40,
-        12,
-        ModelOptions {
-            relay_store: Some(Arc::clone(&store)),
-            ..ModelOptions::default()
-        },
-    )
-    .unwrap();
-    let px = STANDARD.encode([255u8, 0, 0, 255]);
-    let enter_and_upload = format!("\x1b[?1049h\x1b_Ga=T,i=1,f=32,s=1,v=1,q=2;{px}\x1b\\");
-    let items = m1
-        .scan_output_for_graphics(enter_and_upload.as_bytes())
-        .unwrap();
-    let (_, frames) = m1.feed_graphics_items(1, items);
-    assert!(!frames.is_empty());
-    let alt_files = list_raw_files();
-    assert_eq!(alt_files.len(), 1, "expected one alt-screen handoff file");
-    let alt_file = alt_files[0].clone();
-
-    // Clear alternate screen and leave it in one plain burst (fast path `feed_output`).
-    assert!(m1.scan_output_for_graphics(b"\x1b[2J\x1b[?1049l").is_none());
-    m1.feed_output(10, b"\x1b[2J\x1b[?1049l");
-    assert!(
-        wait_until(Duration::from_secs(2), || !alt_file.exists()),
-        "alt-screen handoff file must retire after CSI 2 J + CSI ? 1049 l while session stays live"
-    );
-
-    // 2. Install successor Model 2 with the exact same public session ID BEFORE Model 1 shuts down.
-    //    Retiring Model 1 must not delete Model 2's active handoff file.
-    let m2 = TerminalModel::new(
-        Arc::new(NoopHost),
-        "shared-session-id".into(),
-        40,
-        12,
-        ModelOptions {
-            relay_store: Some(Arc::clone(&store)),
-            ..ModelOptions::default()
-        },
-    )
-    .unwrap();
-    let px2 = STANDARD.encode([0u8, 255, 0, 255]);
-    let upload2 = format!("\x1b_Ga=T,i=2,f=32,s=1,v=1,q=2;{px2}\x1b\\");
-    let items2 = m2.scan_output_for_graphics(upload2.as_bytes()).unwrap();
-    let (_, frames2) = m2.feed_graphics_items(1, items2);
-    assert!(!frames2.is_empty());
-    let m2_files = list_raw_files();
-    assert_eq!(m2_files.len(), 1, "expected successor handoff file");
-    let m2_file = m2_files[0].clone();
-
-    // Shut down Model 1 and join its worker threads; Model 2's file must remain intact & readable.
-    let m1_workers = m1.stop_workers();
-    for worker in m1_workers {
-        let _ = worker.join();
-    }
-    drop(m1);
-    assert!(
-        m2_file.exists(),
-        "retiring old model must not remove successor model's handoff file"
-    );
-    assert_eq!(std::fs::read(&m2_file).unwrap(), vec![0u8, 255, 0, 255]);
-
-    // Shutting down Model 2 cleans up its own handoff file immediately.
-    let m2_workers = m2.stop_workers();
-    for worker in m2_workers {
-        let _ = worker.join();
-    }
-    drop(m2);
-    assert!(
-        !m2_file.exists(),
-        "successor model shutdown must clean up its own handoff file"
+            .title_stack(),
+        vec![Some("outer".to_owned())]
     );
 }
 
@@ -9282,6 +8973,7 @@ fn bridge_attach_does_not_block_palette_session_or_titles_1626() {
             Ok(TerminalAttachment {
                 subscriber_id: self.next_sub.fetch_add(1, Ordering::SeqCst),
                 snapshot: TerminalSnapshot {
+                    graphics_owner: false,
                     seq: 1,
                     format: SnapshotFormat::Vt,
                     unavailable: false,
@@ -9441,6 +9133,7 @@ fn bridge_attach_single_flight_and_epoch_races_1626() {
             Ok(TerminalAttachment {
                 subscriber_id: self.next_sub.fetch_add(1, Ordering::SeqCst),
                 snapshot: TerminalSnapshot {
+                    graphics_owner: false,
                     seq: attempt as u64,
                     format: SnapshotFormat::Vt,
                     unavailable: false,
@@ -9758,6 +9451,7 @@ fn mirror_async_resync_and_metadata_do_not_block_ui_or_shutdown_1626() {
             Ok(TerminalAttachment {
                 subscriber_id: sub,
                 snapshot: TerminalSnapshot {
+                    graphics_owner: false,
                     seq: sub * 10,
                     format: SnapshotFormat::Vt,
                     unavailable: false,
@@ -10001,6 +9695,7 @@ fn mirror_configure_and_palette_dedup_issue_zero_commands_and_rpcs_1626() {
             Ok(TerminalAttachment {
                 subscriber_id: 1,
                 snapshot: TerminalSnapshot {
+                    graphics_owner: false,
                     seq: 1,
                     format: SnapshotFormat::Vt,
                     unavailable: false,
@@ -10147,6 +9842,7 @@ fn reconnect_palette_and_configure_rpcs_do_not_block_ui_and_preserve_order_1626(
             Ok(TerminalAttachment {
                 subscriber_id: sub,
                 snapshot: TerminalSnapshot {
+                    graphics_owner: false,
                     seq: sub,
                     format: SnapshotFormat::Vt,
                     unavailable: false,
@@ -10505,7 +10201,6 @@ fn streamed_snapshot_stages_off_actor_including_stale_and_reattach_1626() {
             100,
             false,
             false,
-            false,
             palette::RUNNER,
             CursorShape::Block,
             true,
@@ -10587,6 +10282,7 @@ fn streamed_snapshot_stages_off_actor_including_stale_and_reattach_1626() {
                 AttachPayload::Vt(text) => Ok(TerminalAttachment {
                     subscriber_id: sub,
                     snapshot: TerminalSnapshot {
+                        graphics_owner: false,
                         seq: sub * 10,
                         format: SnapshotFormat::Vt,
                         unavailable: false,
@@ -10616,6 +10312,7 @@ fn streamed_snapshot_stages_off_actor_including_stale_and_reattach_1626() {
                     Ok(TerminalAttachment {
                         subscriber_id: sub,
                         snapshot: TerminalSnapshot {
+                            graphics_owner: false,
                             seq: sub * 10,
                             format: SnapshotFormat::GhosttyBinary,
                             unavailable: false,
@@ -10877,6 +10574,7 @@ fn bridge_lifecycle_drop_runs_off_sessions_lock_and_event_thread_1626() {
             Ok(TerminalAttachment {
                 subscriber_id: sub,
                 snapshot: TerminalSnapshot {
+                    graphics_owner: false,
                     seq: sub,
                     format: SnapshotFormat::Vt,
                     unavailable: false,
@@ -11115,6 +10813,7 @@ fn metadata_refresh_rejects_stale_yields_pool_and_preserves_hidden_wake_1626() {
             Ok(TerminalAttachment {
                 subscriber_id: sub,
                 snapshot: TerminalSnapshot {
+                    graphics_owner: false,
                     seq: sub,
                     format: SnapshotFormat::Vt,
                     unavailable: false,
@@ -11376,6 +11075,7 @@ fn composition_clear_retry_serializes_with_set_composing_without_blocking_actor_
             Ok(TerminalAttachment {
                 subscriber_id: 1,
                 snapshot: TerminalSnapshot {
+                    graphics_owner: false,
                     seq: 1,
                     format: SnapshotFormat::Vt,
                     unavailable: false,

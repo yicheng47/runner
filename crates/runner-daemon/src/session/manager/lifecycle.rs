@@ -3,6 +3,10 @@ use super::*;
 impl SessionManager {
     pub fn begin_shutdown(&self) {
         *self.shutdown.write().unwrap() = true;
+        let states: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
+        for state in states {
+            state.lock().unwrap().invalidate_graphics();
+        }
     }
     pub fn is_shutting_down(&self) -> bool {
         *self.shutdown.read().unwrap()
@@ -297,6 +301,7 @@ impl SessionManager {
             if !matches {
                 return Ok(());
             }
+            state.invalidate_graphics();
             match state.handle.take() {
                 Some(mut h) => {
                     delivery.generation = delivery.generation.wrapping_add(1);
@@ -534,6 +539,7 @@ impl SessionManager {
                     .take()
                     .and_then(|mut handle| handle.system_prompt_path.take());
                 workers = if retain_terminal {
+                    state.invalidate_graphics();
                     state.finish_companion_terminals();
                     state.terminal_input = None;
                     for sub in state.subscribers.drain(..) {

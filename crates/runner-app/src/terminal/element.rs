@@ -5174,8 +5174,7 @@ mod tests {
 
         // 4. Actual storage-limit eviction WITHOUT another prepaint:
         //    victim i=20 is evicted & released while unrelated placement i=21 stays visible & cached.
-        let model = core.sessions.terminal_model(terminal.session_id()).unwrap();
-        model.set_kitty_storage_limit(10_000);
+        terminal.set_kitty_storage_limit(10_000);
         let block_px = STANDARD.encode(vec![0x7Au8; 32 * 32 * 4]); // 4,096 B each
         let send_block = |id: u32| {
             let cmd = format!("\x1b_Ga=T,i={id},f=32,s=32,v=32,c=2,r=1,C=1,q=2;{block_px}\x1b\\");
@@ -5230,7 +5229,7 @@ mod tests {
                 .any(|p| p.image_id == 21),
             "unrelated placement i=21 must stay visible after i=20 eviction"
         );
-        model.set_kitty_storage_limit(runner_terminal::kitty::KITTY_PER_SCREEN_LIMIT);
+        terminal.set_kitty_storage_limit(runner_terminal::kitty::KITTY_PER_SCREEN_LIMIT);
 
         // Clear all images cleanly before next section.
         emit_output(&runtime, &terminal, b"\x1b_Ga=d,d=A,q=2\x1b\\", |t| {
@@ -6957,7 +6956,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[ignore = "manual paired two-process Kitty transport benchmark (t=f vs t=s)"]
+    #[ignore = "manual paired two-process Kitty transport benchmark"]
     fn kitty_transport_end_to_end_benchmark() {
         use std::collections::HashSet;
         use std::io::Write as _;
@@ -6969,23 +6968,29 @@ mod tests {
         use base64::Engine as _;
         use runner_core::app_paths::IpcEndpoint;
         use runner_core::protocol::socket::SocketTransport;
+        use runner_core::protocol::terminal::{graphics_bench as bench, TerminalFrame};
         use runner_core::protocol::wire;
-        use runner_terminal::kitty::transport::{
-            current_process_metrics, PixelTransportMode, RelayStore, DEFAULT_GRACE_PERIOD,
-        };
+        use runner_terminal::kitty::transport::{current_process_metrics, write_shm_object};
 
         use super::super::graphics::{
             enable_paint_trace, take_paint_trace, PaintEvent, TerminalTextureCache,
         };
 
-        const WIDTH: usize = 1648;
-        const HEIGHT: usize = 1200;
+        let hz: usize = std::env::var("RUNNER_KITTY_BENCH_HZ")
+            .unwrap_or("30".into())
+            .parse()
+            .unwrap();
+        let (width, height, warmup, frames) = if hz == 30 {
+            (1648, 1200, 0, 90)
+        } else {
+            (1600, 1080, hz, 10 * hz)
+        };
+        let total = warmup + frames;
+        let frame_bytes = width * height * 4;
+        let cadence = Duration::from_secs_f64(1.0 / hz as f64);
         const LOGICAL_WIDTH: f32 = 824.0;
         const LOGICAL_HEIGHT: f32 = 600.0;
         const SCALE_FACTOR: f32 = 2.0;
-        const FRAME_BYTES: usize = WIDTH * HEIGHT * 4;
-        const FRAMES: usize = 90;
-
         struct BenchPaneHost {
             pane: WheelPane,
         }
@@ -7023,6 +7028,106 @@ mod tests {
                 .to_owned()
         }
 
+        fn report(dir: &Path, hz: usize) {
+            let mut samples = Vec::new();
+            for path in ["daemon.json", "app.json"] {
+                samples.extend(
+                    serde_json::from_slice::<Vec<bench::Sample>>(
+                        &std::fs::read(dir.join(path)).unwrap(),
+                    )
+                    .unwrap(),
+                );
+            }
+            let stage = |key: &str| {
+                samples
+                    .iter()
+                    .filter(move |(s, _, _)| s == key)
+                    .map(|(_, v, t)| (*v, *t))
+                    .collect::<Vec<_>>()
+            };
+            let table = |key| stage(key).into_iter().collect::<HashMap<_, _>>();
+            let (producer, ingest, route, socket, mirror, prepare, prepared) = (
+                table("producer"),
+                table("ingest"),
+                table("route"),
+                table("socket"),
+                table("mirror"),
+                table("prepare"),
+                table("prepared"),
+            );
+            let mut paints = HashMap::new();
+            for (generation, ns) in stage("paint") {
+                paints.entry(generation).or_insert(ns);
+            }
+            let warmup = if hz == 30 { 0 } else { hz as u64 };
+            let mut timings = [const { Vec::new() }; 9];
+            let markers = table("marker");
+            let mut steady = 0;
+            let mut final_delay = None;
+            for ((seq, _), (generation, published)) in
+                stage("prepare").into_iter().zip(stage("publish"))
+            {
+                let Some(&frame) = markers.get(&seq) else {
+                    continue;
+                };
+                if frame < warmup {
+                    continue;
+                }
+                let Some(&paint) = paints.get(&generation) else {
+                    continue;
+                };
+                let ts = [
+                    producer[&frame],
+                    ingest[&seq],
+                    route[&seq],
+                    socket[&seq],
+                    mirror[&seq],
+                    prepare[&seq],
+                    prepared[&seq],
+                    published,
+                    paint,
+                ];
+                for (times, window) in timings.iter_mut().zip(ts.windows(2)) {
+                    times.push(window[1].checked_sub(window[0]).unwrap());
+                }
+                timings[8].push(paint - ts[0]);
+                steady += 1;
+                if frame as usize == producer.len() - 1 {
+                    final_delay = Some(paint - ts[0]);
+                }
+            }
+            assert!(final_delay.is_some(), "final generation never painted");
+            let depth = |name| stage(name).iter().map(|s| s.0).max().unwrap_or_default();
+            let files = stage("file");
+            let resyncs = stage("resync").len();
+            let decodes = stage("decode").len();
+            println!("BENCH_TRACE hz={hz} warmup={warmup} steady_paints={steady} final_ms={:.3} preparations={decodes} per_paint={:.3} daemon_q={} mailbox_q={} resyncs={resyncs} files={} file_bytes={}",final_delay.unwrap() as f64/1e6,decodes as f64/paints.len() as f64,depth("daemon_queue"),depth("mailbox"),files.len(),files.iter().map(|s|s.0).sum::<u64>());
+            assert_eq!(resyncs, 0);
+            assert!(files.is_empty());
+            for (name, mut samples) in [
+                "ingest",
+                "route",
+                "socket",
+                "mirror_queue",
+                "mirror_vt",
+                "texture",
+                "publish",
+                "paint",
+                "total",
+            ]
+            .into_iter()
+            .zip(timings)
+            {
+                samples.sort_unstable();
+                let pct = |p: usize| samples[(samples.len() * p).div_ceil(100) - 1] as f64 / 1e6;
+                println!(
+                    "BENCH_STAGE {name} p50_ms={:.3} p95_ms={:.3}",
+                    pct(50),
+                    pct(95)
+                );
+            }
+        }
+
         match std::env::var("RUNNER_KITTY_BENCH_ROLE").as_deref() {
             Ok("daemon") => {
                 let dir = PathBuf::from(std::env::var("RUNNER_KITTY_BENCH_DIR").unwrap());
@@ -7031,19 +7136,8 @@ mod tests {
                     .unwrap()
                     .parse()
                     .unwrap();
-                let mode = match mode_str.as_str() {
-                    "file" => PixelTransportMode::File,
-                    "shm" => PixelTransportMode::SharedMemory,
-                    other => panic!("unknown bench mode {other}"),
-                };
-
                 let runtime = Arc::new(RecordingRuntime::default());
                 let core = test_core(&dir, Arc::clone(&runtime));
-                let relay_store = Arc::new(
-                    RelayStore::with_mode(dir.join("kitty-relay"), DEFAULT_GRACE_PERIOD, mode)
-                        .unwrap(),
-                );
-                core.sessions.set_kitty_relay_store_for_bench(relay_store);
                 let role = probe_role(&core);
                 let spawned = core
                     .sessions
@@ -7062,12 +7156,11 @@ mod tests {
                     .unwrap();
 
                 // Pre-write and fsync two alternating RGBA source files before
-                // sampling process metrics so daemon disk accounting reflects only
-                // RelayStore transport I/O.
+                // sampling disk writes during the benchmark.
                 let mut paths = Vec::with_capacity(2);
-                for idx in 0..2u8 {
+                for idx in 0..if hz == 30 { 2u8 } else { 0 } {
                     let path = dir.join(format!("bench_src_{idx}.raw"));
-                    let mut pixels = vec![0x40u8.wrapping_add(idx * 0x55); FRAME_BYTES];
+                    let mut pixels = vec![0x40u8.wrapping_add(idx * 0x55); frame_bytes];
                     pixels[0] = idx;
                     pixels[3] = 255;
                     let mut file = std::fs::File::create(&path).unwrap();
@@ -7112,14 +7205,8 @@ mod tests {
 
                 let app_ready_path = dir.join("app_ready.json");
                 let sub_deadline = Instant::now() + Duration::from_secs(30);
-                while !(core.sessions.subscriber_visibilities(&spawned.id) == vec![true; subs]
-                    && app_ready_path.exists())
-                {
-                    assert!(
-                        Instant::now() < sub_deadline,
-                        "expected {subs} visible subscribers + app_ready.json, got {:?}",
-                        core.sessions.subscriber_visibilities(&spawned.id)
-                    );
+                while !app_ready_path.exists() {
+                    assert!(Instant::now() < sub_deadline);
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 let app_ready: serde_json::Value =
@@ -7127,27 +7214,34 @@ mod tests {
                         .unwrap();
                 let grid_cols = app_ready["cols"].as_u64().unwrap() as u16;
                 let grid_rows = app_ready["rows"].as_u64().unwrap() as u16;
-                let cmds: Vec<Vec<u8>> = paths
-                    .iter()
-                    .map(|path| {
-                        let encoded = STANDARD.encode(path.to_str().unwrap().as_bytes());
-                        format!(
-                            "\x1b[H\x1b_Ga=T,i=1,t=f,f=32,s={WIDTH},v={HEIGHT},c={grid_cols},r={grid_rows},C=1,q=2;{encoded}\x1b\\"
-                        )
-                        .into_bytes()
-                    })
-                    .collect();
-
+                let mut pixels = vec![255u8; frame_bytes];
+                let tx = runtime.outputs.lock().unwrap()[&spawned.id].clone();
+                bench::start();
                 let before = current_process_metrics();
                 let stream_start = Instant::now();
-                let tx = runtime.outputs.lock().unwrap()[&spawned.id].clone();
-                for frame in 0..FRAMES {
-                    let target = stream_start + Duration::from_secs_f64(frame as f64 / 30.0);
+                let mut shm_names = Vec::new();
+                for frame in 0..total {
+                    let target = stream_start + cadence * frame as u32;
                     if let Some(wait) = target.checked_duration_since(Instant::now()) {
                         std::thread::sleep(wait);
                     }
-                    tx.send(RuntimeOutput::Stream(cmds[frame % 2].clone()))
-                        .unwrap();
+                    let (medium, encoded) = if hz == 30 {
+                        (
+                            'f',
+                            STANDARD.encode(paths[frame % 2].as_os_str().as_encoded_bytes()),
+                        )
+                    } else {
+                        pixels[..2].copy_from_slice(&(frame as u16).to_le_bytes());
+                        let name = write_shm_object(&pixels).unwrap();
+                        let encoded = STANDARD.encode(&name);
+                        shm_names.push(name);
+                        ('s', encoded)
+                    };
+                    let cmd = format!(
+                        "\x1b[?2026h\x1b[HK{frame:05}\x1b[H\x1b_Ga=T,i=1,t={medium},f=32,s={width},v={height},c={grid_cols},r={grid_rows},C=1,q=2;{encoded}\x1b\\\x1b[?2026l"
+                    );
+                    bench::mark("producer", frame as u64);
+                    tx.send(RuntimeOutput::Stream(cmd.into_bytes())).unwrap();
                 }
                 // Position completion marker on the bottom row without scrolling image 1.
                 tx.send(RuntimeOutput::Stream(
@@ -7163,6 +7257,11 @@ mod tests {
                 }
 
                 let after = current_process_metrics();
+                bench::finish(&dir.join("daemon.json"));
+                assert!(!core.app_data_dir.join("kitty-relay").exists());
+                for name in shm_names {
+                    assert!(runner_terminal::kitty::transport::shm_consumed(&name));
+                }
                 let _ = shutdown_tx.send(());
                 let _ = rt.block_on(server_task);
 
@@ -7176,13 +7275,9 @@ mod tests {
                     (Some(b), Some(a)) => a.saturating_sub(b),
                     _ => 0,
                 };
-                let logical_payload_bytes = if mode == PixelTransportMode::File {
-                    FRAMES * FRAME_BYTES
-                } else {
-                    0
-                };
+                let logical_payload_bytes = total * frame_bytes;
                 println!(
-                    "BENCH_DAEMON mode={mode_str} subs={subs} grid={grid_cols}x{grid_rows} cpu_ms={cpu_ms:.2} rss_mib={rss_mib:.2} phys_mib={phys_mib:.2} disk_written_bytes={disk_written} logical_payload_bytes={logical_payload_bytes}"
+                    "BENCH_DAEMON hz={hz} mode={mode_str} subs={subs} grid={grid_cols}x{grid_rows} cpu_ms={cpu_ms:.2} rss_mib={rss_mib:.2} phys_mib={phys_mib:.2} disk_written_bytes={disk_written} logical_payload_bytes={logical_payload_bytes}"
                 );
             }
             Ok("app") => {
@@ -7213,11 +7308,11 @@ mod tests {
                 cx.background_executor.allow_parking();
                 cx.update(enable_paint_trace);
 
-                let mut mirrors = Vec::with_capacity(subs);
-                let mut leases = Vec::with_capacity(subs);
-                let mut windows = Vec::with_capacity(subs);
-                let mut visuals = Vec::with_capacity(subs);
-                for _ in 0..subs {
+                let mut mirrors = Vec::new();
+                let mut leases = Vec::new();
+                let mut windows = Vec::new();
+                let mut visuals = Vec::new();
+                {
                     let wake_clone = Arc::clone(&wake);
                     let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                         let (lock, cvar) = &*wake_clone;
@@ -7225,16 +7320,8 @@ mod tests {
                         *tick = tick.wrapping_add(1);
                         cvar.notify_all();
                     });
-                    let mirror = if mode_str == "shm" {
-                        TerminalMirror::attach_with_shared_mem_for_bench(
-                            client.clone(),
-                            session_id.clone(),
-                            waker,
-                        )
-                        .unwrap()
-                    } else {
-                        TerminalMirror::attach(client.clone(), session_id.clone(), waker).unwrap()
-                    };
+                    let mirror =
+                        TerminalMirror::attach(client.clone(), session_id.clone(), waker).unwrap();
                     cx.update(|cx| TerminalTextureCache::attach_mirror(&mirror, cx));
                     let pane = wheel_pane(&mut cx, &mirror);
                     let window = cx.add_window(|_, _| BenchPaneHost { pane });
@@ -7272,6 +7359,33 @@ mod tests {
                     .map(|m| m.output_activity().last_seq)
                     .collect();
 
+                let text = (subs == 2).then(|| {
+                    let mut sub = client.attach(&session_id).unwrap();
+                    assert!(!sub.snapshot.graphics_owner);
+                    sub.snapshot.collect_bytes().unwrap();
+                    std::thread::spawn(move || {
+                        let mut expected = 0;
+                        loop {
+                            match sub.frames.recv().unwrap() {
+                                TerminalFrame::Output { bytes, .. } => {
+                                    assert!(!bytes.windows(3).any(|b| b == b"\x1b_G"));
+                                    let text = std::str::from_utf8(&bytes).unwrap();
+                                    for marker in text.split("\x1b[HK").skip(1) {
+                                        assert_eq!(marker[..5].parse::<usize>().unwrap(), expected);
+                                        expected += 1;
+                                    }
+                                    if text.contains("KITTY_BENCH_DONE") {
+                                        assert_eq!(expected, total);
+                                        break;
+                                    }
+                                }
+                                TerminalFrame::Resized { .. } => {}
+                                _ => panic!("unexpected text subscriber frame"),
+                            }
+                        }
+                    })
+                });
+                bench::start();
                 let app_ready = serde_json::json!({
                     "cols": grid_cols,
                     "rows": grid_rows,
@@ -7281,7 +7395,7 @@ mod tests {
                 std::fs::rename(&app_ready_tmp, dir.join("app_ready.json")).unwrap();
 
                 let before = current_process_metrics();
-                let cadence = Duration::from_secs_f64(1.0 / 30.0);
+                let subs = mirrors.len();
                 let mut wall_start: Option<Instant> = None;
                 let mut started = vec![false; subs];
                 let mut last_sampled_seq = baseline_seq.clone();
@@ -7386,6 +7500,14 @@ mod tests {
                     .unwrap_or(0.0)
                     .max(1e-6);
                 let after = current_process_metrics();
+                bench::finish(&dir.join("app.json"));
+                if let Some(text) = text {
+                    text.join().unwrap();
+                }
+                let final_pixels = mirrors[0].kitty_image_pixels(1).unwrap();
+                if hz != 30 {
+                    assert_eq!(&final_pixels.data[..2], &((total - 1) as u16).to_le_bytes());
+                }
                 drop(leases);
                 visuals[0].run_until_parked();
                 std::fs::write(dir.join("app_done"), b"ok").unwrap();
@@ -7395,7 +7517,7 @@ mod tests {
                     .map(HashSet::len)
                     .min()
                     .unwrap_or(0);
-                let missed_frames = FRAMES.saturating_sub(min_distinct_painted);
+                let missed_frames = total.saturating_sub(min_distinct_painted);
                 let fps = min_distinct_painted as f64 / wall_s;
                 let cpu_ms = (after.cpu_ms - before.cpu_ms).max(0.0);
                 let rss_mib = after.max_rss_bytes as f64 / (1024.0 * 1024.0);
@@ -7408,7 +7530,7 @@ mod tests {
                     _ => 0,
                 };
                 println!(
-                    "BENCH_APP mode={mode_str} subs={subs} pane_px={}x{} cell_px={}x{} grid={grid_cols}x{grid_rows} wall_s={wall_s:.3} fps={fps:.2} paint_passes={paint_passes} exact_new_paints={exact_new_paints} distinct_painted_gens={min_distinct_painted} blank_frames={blank_frames} fallback_frames={fallback_frames} repeated_frames={repeated_frames} missed_frames={missed_frames} cpu_ms={cpu_ms:.2} rss_mib={rss_mib:.2} phys_mib={phys_mib:.2} disk_written_bytes={disk_written}",
+                    "BENCH_APP hz={hz} mode={mode_str} pane_px={}x{} cell_px={}x{} grid={grid_cols}x{grid_rows} wall_s={wall_s:.3} fps={fps:.2} paint_passes={paint_passes} exact_new_paints={exact_new_paints} distinct_painted_gens={min_distinct_painted} blank_frames={blank_frames} fallback_frames={fallback_frames} repeated_frames={repeated_frames} missed_frames={missed_frames} cpu_ms={cpu_ms:.2} rss_mib={rss_mib:.2} phys_mib={phys_mib:.2} disk_written_bytes={disk_written}",
                     (LOGICAL_WIDTH * SCALE_FACTOR) as u32,
                     (LOGICAL_HEIGHT * SCALE_FACTOR) as u32,
                     cell.width,
@@ -7418,8 +7540,13 @@ mod tests {
             _ => {
                 let exe = std::env::current_exe().unwrap();
                 let test_name = "terminal::element::tests::kitty_transport_end_to_end_benchmark";
-                let scenarios = [("file", 1usize), ("file", 2usize), ("shm", 1usize)];
-                for (mode, subs) in scenarios {
+                let scenarios = [
+                    ("file", 1usize, 30),
+                    ("file", 2, 30),
+                    ("shm", 1, 60),
+                    ("shm", 1, 120),
+                ];
+                for (mode, subs, hz) in scenarios {
                     let temp = tempfile::tempdir().unwrap();
                     let dir: &Path = temp.path();
                     let daemon = Command::new(&exe)
@@ -7427,6 +7554,7 @@ mod tests {
                         .env("RUNNER_KITTY_BENCH_ROLE", "daemon")
                         .env("RUNNER_KITTY_BENCH_DIR", dir)
                         .env("RUNNER_KITTY_BENCH_MODE", mode)
+                        .env("RUNNER_KITTY_BENCH_HZ", hz.to_string())
                         .env("RUNNER_KITTY_BENCH_SUBS", subs.to_string())
                         .stdout(std::process::Stdio::piped())
                         .stderr(std::process::Stdio::piped())
@@ -7448,6 +7576,7 @@ mod tests {
                         .env("RUNNER_KITTY_BENCH_ROLE", "app")
                         .env("RUNNER_KITTY_BENCH_DIR", dir)
                         .env("RUNNER_KITTY_BENCH_MODE", mode)
+                        .env("RUNNER_KITTY_BENCH_HZ", hz.to_string())
                         .env("RUNNER_KITTY_BENCH_SUBS", subs.to_string())
                         .output()
                         .unwrap();
@@ -7484,10 +7613,10 @@ mod tests {
                         fallback_frames, 0,
                         "expected 0 fallback frames for {mode}/{subs}"
                     );
-                    assert!(
-                        distinct_painted_gens >= 80,
-                        "expected >=80 distinct painted generations for {mode}/{subs}, got {distinct_painted_gens}"
-                    );
+                    if hz == 30 {
+                        assert_eq!(distinct_painted_gens, 90, "30 Hz control must paint 90/90");
+                    }
+                    report(dir, hz);
                 }
             }
         }
@@ -9799,6 +9928,7 @@ mod tests {
                 Ok(TerminalAttachment {
                     subscriber_id: (n + 1) as u64,
                     snapshot: TerminalSnapshot {
+                        graphics_owner: false,
                         seq: (n + 1) as u64,
                         format: SnapshotFormat::Vt,
                         unavailable: false,

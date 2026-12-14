@@ -288,28 +288,6 @@ impl Scanner {
         flush_text(&mut items, &mut text);
         ScanOutput::Items(items)
     }
-
-    /// Flushes any trailing uncompleted escape or graphics bytes buffered at the
-    /// end of a single-frame scan without losing raw bytes.
-    pub(crate) fn flush_pending_raw(&mut self) -> Vec<u8> {
-        let mut out = Vec::new();
-        match self.state {
-            State::Ground | State::Discard | State::DiscardEsc => {}
-            State::Esc => out.push(0x1b),
-            State::ApcStart => out.extend_from_slice(b"\x1b_"),
-            State::Graphics => {
-                out.extend_from_slice(b"\x1b_G");
-                out.append(&mut self.command);
-            }
-            State::GraphicsEsc => {
-                out.extend_from_slice(b"\x1b_G");
-                out.append(&mut self.command);
-                out.push(0x1b);
-            }
-        }
-        self.state = State::Ground;
-        out
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

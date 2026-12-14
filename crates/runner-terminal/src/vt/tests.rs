@@ -1119,7 +1119,7 @@ fn patch5_kitty_getters_are_read_only_and_streaming_snapshot_round_trips_both_sc
         cols: 40,
         rows: 12,
         cell_size_px: (10, 20),
-        kitty_image_storage_limit: crate::kitty::MIRROR_KITTY_PER_SCREEN_LIMIT,
+        kitty_image_storage_limit: crate::kitty::KITTY_PER_SCREEN_LIMIT,
         kitty_image_medium_file: true,
         ..TerminalConfig::default()
     };
@@ -1129,7 +1129,7 @@ fn patch5_kitty_getters_are_read_only_and_streaming_snapshot_round_trips_both_sc
             max_continuation_bytes: DEFAULT_CONTINUATION_MAX_BYTES,
             retain_continuation: true,
             compress_history: true,
-            kitty_image_storage_limit: crate::kitty::MIRROR_KITTY_PER_SCREEN_LIMIT,
+            kitty_image_storage_limit: crate::kitty::KITTY_PER_SCREEN_LIMIT,
         },
         &restore_cfg,
         saved_title_stack.clone(),

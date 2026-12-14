@@ -8,6 +8,52 @@ use serde::{Deserialize, Serialize};
 
 use super::ClientError;
 
+/// Process-local samples from the two-process graphics benchmark. CLOCK_MONOTONIC
+/// has the same origin in both children, unlike independently started timers.
+#[cfg(all(unix, feature = "test-support"))]
+pub mod graphics_bench {
+    use std::sync::{Mutex, OnceLock};
+
+    pub type Sample = (String, u64, u64);
+    static SAMPLES: OnceLock<Mutex<Vec<Sample>>> = OnceLock::new();
+
+    pub fn start() {
+        SAMPLES.get_or_init(Default::default);
+    }
+
+    pub fn mark(stage: &'static str, value: u64) {
+        if let Some(samples) = SAMPLES.get() {
+            let mut now = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            assert_eq!(
+                unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) },
+                0
+            );
+            let ns = now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64;
+            samples.lock().unwrap().push((stage.into(), value, ns));
+        }
+    }
+
+    pub fn marker(seq: u64, bytes: &[u8]) {
+        if let Some(samples) = SAMPLES.get() {
+            if let Some(pos) = bytes.windows(4).rposition(|s| s == b"\x1b[HK") {
+                let frame = std::str::from_utf8(&bytes[pos + 4..pos + 9])
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                samples.lock().unwrap().push(("marker".into(), seq, frame));
+            }
+        }
+    }
+
+    pub fn finish(path: &std::path::Path) {
+        let samples = SAMPLES.get().unwrap().lock().unwrap();
+        std::fs::write(path, serde_json::to_vec(&*samples).unwrap()).unwrap();
+    }
+}
+
 /// Reference-counted output payload shared across `TerminalFrame::Output` clones
 /// so `push_frame` fans large frames out to multiple local subscribers without
 /// copying their bytes.
@@ -532,7 +578,8 @@ impl Drop for StagedStreamReader {
     }
 }
 
-pub const TERMINAL_QUEUE_CAPACITY: usize = 64;
+pub const TERMINAL_QUEUE_CAPACITY: usize = 256;
+pub const REMOTE_TERMINAL_QUEUE_CAPACITY: usize = 64;
 pub const TERMINAL_QUEUE_MAX_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_CELL_PIXEL_SIZE: u16 = 1024;
 
@@ -590,8 +637,20 @@ pub struct TerminalMetadata {
     pub controller: TerminalController,
 }
 
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub struct GraphicsAck {
+    pub subscriber_id: u64,
+    pub fence_id: u64,
+    pub reply_bytes: Vec<u8>,
+    pub cursor_advance: Option<(u32, u16)>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub enum TerminalFrame {
+    GraphicsSync {
+        fence_id: u64,
+        report_cursor: bool,
+    },
     Output {
         seq: u64,
         bytes: SharedBytes,
@@ -626,6 +685,8 @@ pub enum SnapshotFormat {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct TerminalSnapshot {
+    #[serde(default)]
+    pub graphics_owner: bool,
     pub seq: u64,
     #[serde(default)]
     pub activity: Option<TerminalSnapshotActivity>,

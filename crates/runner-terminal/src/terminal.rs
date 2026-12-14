@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result};
 use runner_core::companion::MAX_MESSAGE_SIZE as REMOTE_QUEUE_MAX_BYTES;
 use runner_core::protocol::terminal::{
-    SnapshotFormat, TerminalAttachment, TerminalController, TerminalFrame, TerminalMetadata,
-    TerminalPalette, TerminalSnapshot, TerminalSnapshotActivity, TerminalSubscription,
-    TERMINAL_QUEUE_CAPACITY,
+    GraphicsAck, SnapshotFormat, TerminalAttachment, TerminalController, TerminalFrame,
+    TerminalMetadata, TerminalPalette, TerminalSnapshot, TerminalSnapshotActivity,
+    TerminalSubscription, REMOTE_TERMINAL_QUEUE_CAPACITY, TERMINAL_QUEUE_CAPACITY,
 };
 use runner_core::protocol::{ClientError, ClientEvent, DaemonClient};
 
@@ -33,10 +33,7 @@ use links::{
     percent_decode, percent_decode_bytes, strip_file_scheme, terminal_link_at, MAX_WRAP_JOIN_ROWS,
 };
 
-use crate::kitty::{
-    relay::inspect_mirror_handoff, CellSize, ScanItem, ScanOutput, Scanner,
-    MIRROR_KITTY_PER_SCREEN_LIMIT,
-};
+use crate::kitty::{CellSize, KITTY_PER_SCREEN_LIMIT};
 use crate::palette;
 use crate::screen::{ScreenData, ScreenGuard, ScreenView, ViewportSnapshot};
 use crate::types::{
@@ -424,7 +421,8 @@ struct SelectionState {
     anchor_side: Side,
 }
 
-const LOCAL_PUSH_MAILBOX_MAX_BYTES: usize = 4 * 1024 * 1024;
+const LOCAL_PUSH_MAILBOX_MAX_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PENDING_GRAPHICS_REPLY_BYTES: usize = 64 * 1024;
 const PUSH_DRAIN_SLICE: usize = 8;
 const DECODE_RETRY_MAX_ATTEMPTS: u8 = 5;
 
@@ -450,7 +448,9 @@ impl DecodeRetry {
 fn frame_byte_cost(frame: &TerminalFrame) -> usize {
     match frame {
         TerminalFrame::Output { bytes, .. } => bytes.len(),
-        TerminalFrame::Resized { .. } | TerminalFrame::Resync => 64,
+        TerminalFrame::Resized { .. }
+        | TerminalFrame::Resync
+        | TerminalFrame::GraphicsSync { .. } => 64,
     }
 }
 
@@ -521,6 +521,11 @@ impl PushMailbox {
                         state.closed = true;
                         false
                     } else {
+                        #[cfg(all(unix, feature = "test-support"))]
+                        runner_core::protocol::terminal::graphics_bench::mark(
+                            "mailbox",
+                            state.frames.len() as u64 + 1,
+                        );
                         state.bytes += size;
                         state.frames.push_back(frame);
                         true
@@ -559,7 +564,6 @@ impl PushMailbox {
 enum ResyncOutcome {
     Ready {
         attachment: Box<TerminalAttachment>,
-        attached_visible: bool,
         metadata: Option<(u64, TerminalMetadata)>,
     },
     StageFailed(String),
@@ -589,7 +593,16 @@ enum MirrorCommand {
     FeedOutput {
         seq: u64,
         bytes: Vec<u8>,
-        reply: Sender<(bool, bool)>,
+        reply: Sender<bool>,
+    },
+    GraphicsSync {
+        fence_id: u64,
+        report_cursor: bool,
+    },
+    #[cfg(any(test, feature = "test-support"))]
+    SetKittyStorageLimit {
+        limit: u64,
+        reply: Sender<()>,
     },
     #[cfg(any(test, feature = "test-support"))]
     FeedOutputAt {
@@ -924,8 +937,6 @@ struct MirrorShared {
     is_remote: bool,
     attach_epoch: AtomicU64,
     resize_epoch: AtomicU64,
-    visibility_sync: Mutex<()>,
-    reported_visible: AtomicBool,
     graphics_observer: Mutex<MirrorGraphicsObserverState>,
     metadata_state: Mutex<MetadataState>,
     remote_vt_title: Mutex<Option<String>>,
@@ -949,45 +960,15 @@ struct MirrorShared {
 }
 
 impl MirrorShared {
-    fn sync_visibility(&self) {
+    fn attach_for_sync(&self) -> std::result::Result<TerminalAttachment, ClientError> {
         if self.is_remote {
-            return;
-        }
-        let _guard = self.visibility_sync.lock().unwrap();
-        let visible = self.viewers.load(Ordering::Acquire) > 0;
-        let prev = self.reported_visible.swap(visible, Ordering::AcqRel);
-        if visible != prev {
-            let subscriber_id = self.subscriber_id.load(Ordering::Acquire);
-            if subscriber_id != 0 {
-                self.client
-                    .set_visibility(&self.session_id, subscriber_id, visible);
-            }
-        }
-    }
-
-    fn attach_for_sync(&self) -> std::result::Result<(TerminalAttachment, bool), ClientError> {
-        let visible = self.viewers.load(Ordering::Acquire) > 0;
-        let attachment = if self.is_remote {
-            self.client.attach(&self.session_id)?
+            self.client.attach(&self.session_id)
         } else {
-            self.client
-                .attach_with_visibility(&self.session_id, visible)?
-        };
-        Ok((attachment, visible))
-    }
-
-    fn finish_attach_visibility(&self, subscriber_id: u64, attached_visible: bool) {
-        if self.is_remote {
-            self.subscriber_id.store(subscriber_id, Ordering::Release);
-            return;
-        }
-        let _guard = self.visibility_sync.lock().unwrap();
-        self.subscriber_id.store(subscriber_id, Ordering::Release);
-        let now_visible = self.viewers.load(Ordering::Acquire) > 0;
-        self.reported_visible.store(now_visible, Ordering::Release);
-        if now_visible != attached_visible && subscriber_id != 0 {
-            self.client
-                .set_visibility(&self.session_id, subscriber_id, now_visible);
+            self.client.attach_with_graphics(
+                &self.session_id,
+                true,
+                self.subscriber_id.load(Ordering::Acquire),
+            )
         }
     }
 
@@ -1435,9 +1416,9 @@ struct MirrorActor {
     next_lineage: u64,
     graphics_sync_seq: u64,
     last_notified_graphics: Option<(u64, u64, Option<u64>, bool)>,
-    handoff_resync_needed: bool,
-    #[cfg(any(test, feature = "test-support"))]
-    allow_shm_for_bench: bool,
+    graphics_owner: bool,
+    graphics_reply: Vec<u8>,
+    cursor_moves: u64,
 }
 
 fn mirror_vt_config(
@@ -1447,17 +1428,8 @@ fn mirror_vt_config(
     scrollback: usize,
     enable_graphics: bool,
     enable_title_events: bool,
-    #[cfg(any(test, feature = "test-support"))] allow_shm_for_bench: bool,
 ) -> TerminalConfig {
     let cell = CellSize::normalized(cell_size.width, cell_size.height);
-    #[cfg(any(test, feature = "test-support"))]
-    let (medium_file, medium_shm) = if allow_shm_for_bench {
-        (false, enable_graphics)
-    } else {
-        (enable_graphics, false)
-    };
-    #[cfg(not(any(test, feature = "test-support")))]
-    let (medium_file, medium_shm) = (enable_graphics, false);
     TerminalConfig {
         cols: cols.max(1),
         rows: rows.max(1),
@@ -1465,13 +1437,13 @@ fn mirror_vt_config(
         scrollback_lines: scrollback,
         continuation_max_bytes: DEFAULT_CONTINUATION_MAX_BYTES,
         kitty_image_storage_limit: if enable_graphics {
-            MIRROR_KITTY_PER_SCREEN_LIMIT
+            KITTY_PER_SCREEN_LIMIT
         } else {
             0
         },
-        kitty_image_medium_file: medium_file,
-        kitty_image_medium_temp_dir: None,
-        kitty_image_medium_shared_mem: medium_shm,
+        kitty_image_medium_file: enable_graphics,
+        kitty_image_medium_temp_dir: enable_graphics.then(std::env::temp_dir),
+        kitty_image_medium_shared_mem: enable_graphics && cfg!(unix),
         enable_host_callbacks: false,
         enable_title_events,
         enable_render_hold: true,
@@ -1487,7 +1459,6 @@ fn new_mirror_terminal(
     scrollback: usize,
     enable_graphics: bool,
     enable_title_events: bool,
-    #[cfg(any(test, feature = "test-support"))] allow_shm_for_bench: bool,
     palette: palette::TerminalPalette,
     cursor_shape: CursorShape,
     cursor_blinking: bool,
@@ -1499,8 +1470,6 @@ fn new_mirror_terminal(
         scrollback,
         enable_graphics,
         enable_title_events,
-        #[cfg(any(test, feature = "test-support"))]
-        allow_shm_for_bench,
     );
     let mut term = vt::Terminal::new(&config)?;
     let _ = term.set_theme_defaults(palette);
@@ -2267,6 +2236,8 @@ impl MirrorActor {
     }
 
     fn apply_output_chunk(&mut self, seq: u64, bytes: &[u8], now: Instant) {
+        #[cfg(all(unix, feature = "test-support"))]
+        runner_core::protocol::terminal::graphics_bench::mark("mirror", seq);
         if bytes.is_empty() {
             return;
         }
@@ -2288,75 +2259,12 @@ impl MirrorActor {
 
         let before_reopens = self.term.sync_hold_reopens();
         let mut effects = Vec::new();
-        let mut handoff_failed = false;
-        let check_handoffs =
-            !self.coalesce_bursts && bytes.windows(3).any(|window| window == b"\x1b_G");
         let moved = self
             .scroll_tracker
             .write_and_track(&mut self.term, bytes, |term, slice| {
-                if !check_handoffs {
-                    term.vt_write(slice);
-                    effects.extend(term.take_effects());
-                } else {
-                    let mut scanner = Scanner::new();
-                    match scanner.scan(slice) {
-                        ScanOutput::Plain(plain) => {
-                            term.vt_write(plain);
-                            effects.extend(term.take_effects());
-                        }
-                        ScanOutput::Items(items) => {
-                            for item in items {
-                                match item {
-                                    ScanItem::Text(text) => {
-                                        term.vt_write(&text);
-                                        effects.extend(term.take_effects());
-                                    }
-                                    ScanItem::Command(cmd) => {
-                                        let mut full = Vec::with_capacity(cmd.len() + 5);
-                                        full.extend_from_slice(b"\x1b_G");
-                                        full.extend_from_slice(&cmd);
-                                        full.extend_from_slice(b"\x1b\\");
-                                        if let Some((is_frame, image_id)) =
-                                            inspect_mirror_handoff(&cmd)
-                                        {
-                                            let before_gen = term.kitty_graphics_generation();
-                                            let before_img =
-                                                term.kitty_image_by_id_or_number(image_id, 0);
-                                            term.vt_write(&full);
-                                            effects.extend(term.take_effects());
-                                            let ok = if is_frame {
-                                                term.kitty_graphics_generation() != before_gen
-                                            } else {
-                                                term.kitty_image_by_id_or_number(image_id, 0)
-                                                    .is_some_and(|img| {
-                                                        before_img.is_none_or(|prev| {
-                                                            img.generation != prev.generation
-                                                        })
-                                                    })
-                                            };
-                                            if !ok {
-                                                handoff_failed = true;
-                                            }
-                                        } else {
-                                            term.vt_write(&full);
-                                            effects.extend(term.take_effects());
-                                        }
-                                    }
-                                    ScanItem::Discarded => {}
-                                }
-                            }
-                            let trailing = scanner.flush_pending_raw();
-                            if !trailing.is_empty() {
-                                term.vt_write(&trailing);
-                                effects.extend(term.take_effects());
-                            }
-                        }
-                    }
-                }
+                term.vt_write(slice);
+                effects.extend(term.take_effects());
             });
-        if handoff_failed {
-            self.handoff_resync_needed = true;
-        }
         self.term.clamp_kitty_keyboard_flags();
 
         if let Some(lines) = moved.filter(|lines| *lines > 0) {
@@ -2380,6 +2288,13 @@ impl MirrorActor {
         let mut remote_title_changed = false;
         for effect in effects {
             match effect {
+                TerminalEffect::WritePty(bytes) => {
+                    // Intermediate chunks can error indefinitely without a fence. Keep complete replies.
+                    if self.graphics_reply.len() + bytes.len() > MAX_PENDING_GRAPHICS_REPLY_BYTES {
+                        self.graphics_reply.clear();
+                    }
+                    self.graphics_reply.extend(bytes);
+                }
                 TerminalEffect::RenderHold(held) => {
                     held_now = held;
                     if held {
@@ -2530,8 +2445,21 @@ impl MirrorActor {
             );
             let highlights = self.compute_source_find_highlights(&self.term, &data);
             let snapshot = self.build_viewport_snapshot(data, highlights);
+            #[cfg(all(unix, feature = "test-support"))]
+            let generation = snapshot
+                .image_placements()
+                .first()
+                .map(|p| p.image_generation);
+            #[cfg(all(unix, feature = "test-support"))]
+            runner_core::protocol::terminal::graphics_bench::mark("prepare", seq);
             self.prepare_graphics_for_publish(snapshot.image_placements(), false);
+            #[cfg(all(unix, feature = "test-support"))]
+            runner_core::protocol::terminal::graphics_bench::mark("prepared", seq);
             *self.shared.published.lock().unwrap() = Arc::new(snapshot);
+            #[cfg(all(unix, feature = "test-support"))]
+            if let Some(generation) = generation {
+                runner_core::protocol::terminal::graphics_bench::mark("publish", generation);
+            }
             self.shared.viewport_dirty.store(false, Ordering::Release);
             self.sync_shared_metadata();
             #[cfg(any(test, feature = "test-support"))]
@@ -2646,7 +2574,7 @@ impl MirrorActor {
         let cols = snapshot.cols.max(1);
         let rows = snapshot.rows.max(1);
         let cell_size = CellSize::normalized(snapshot.cell_width, snapshot.cell_height);
-        let enable_graphics = !self.coalesce_bursts;
+        let enable_graphics = snapshot.graphics_owner && !self.coalesce_bursts;
         let snapshot_non_empty = snapshot.stream.is_some() || !snapshot.bytes.is_empty();
 
         let config = mirror_vt_config(
@@ -2656,15 +2584,13 @@ impl MirrorActor {
             self.scrollback,
             enable_graphics,
             self.coalesce_bursts,
-            #[cfg(any(test, feature = "test-support"))]
-            self.allow_shm_for_bench,
         );
         let decode_opts = SnapshotDecodeOptions {
             max_continuation_bytes: DEFAULT_CONTINUATION_MAX_BYTES,
             retain_continuation: true,
             compress_history: true,
             kitty_image_storage_limit: if enable_graphics {
-                MIRROR_KITTY_PER_SCREEN_LIMIT
+                KITTY_PER_SCREEN_LIMIT
             } else {
                 0
             },
@@ -2711,8 +2637,6 @@ impl MirrorActor {
                     self.scrollback,
                     enable_graphics,
                     self.coalesce_bursts,
-                    #[cfg(any(test, feature = "test-support"))]
-                    self.allow_shm_for_bench,
                     self.palette.theme,
                     self.cursor_shape,
                     self.cursor_blinking,
@@ -2779,7 +2703,9 @@ impl MirrorActor {
         self.held_sync_bytes = 0;
         self.sync_wrote_visible = false;
         self.hold_state = None;
-        self.handoff_resync_needed = false;
+        self.graphics_reply.clear();
+        self.graphics_owner = enable_graphics;
+        self.cursor_moves = 0;
         self.next_anim_deadline = None;
         self.deferred_scrolls.clear();
         self.deferred_selection_ops.clear();
@@ -2929,6 +2855,8 @@ impl MirrorActor {
     }
 
     fn start_resync(&mut self) {
+        #[cfg(all(unix, feature = "test-support"))]
+        runner_core::protocol::terminal::graphics_bench::mark("resync", 1);
         if self.shared.shutting_down.load(Ordering::Acquire) {
             self.active_subscription = None;
             return;
@@ -2951,7 +2879,7 @@ impl MirrorActor {
                 return;
             }
             let outcome = match shared.attach_for_sync() {
-                Ok((attachment, attached_visible)) => match attachment.snapshot.finish_staging() {
+                Ok(attachment) => match attachment.snapshot.finish_staging() {
                     Ok(()) => {
                         let metadata = if shared.shutting_down.load(Ordering::Acquire) {
                             None
@@ -2965,7 +2893,6 @@ impl MirrorActor {
                         };
                         ResyncOutcome::Ready {
                             attachment: Box::new(attachment),
-                            attached_visible,
                             metadata,
                         }
                     }
@@ -2991,7 +2918,6 @@ impl MirrorActor {
         match outcome {
             ResyncOutcome::Ready {
                 attachment,
-                attached_visible,
                 metadata,
             } => {
                 let attachment = *attachment;
@@ -3014,7 +2940,8 @@ impl MirrorActor {
                 }
                 self.shared.apply_controller(controller);
                 self.shared
-                    .finish_attach_visibility(subscriber_id, attached_visible);
+                    .subscriber_id
+                    .store(subscriber_id, Ordering::Release);
                 let _ = self.install_subscription(attachment.frames);
                 if let Some((meta_seq, metadata)) = metadata {
                     self.shared.apply_metadata_if_current(meta_seq, metadata);
@@ -3041,6 +2968,25 @@ impl MirrorActor {
         }
     }
 
+    fn graphics_sync(&mut self, fence_id: u64, report_cursor: bool) {
+        if self.awaiting_resync || !self.graphics_owner {
+            return;
+        }
+        let current = self.term.kitty_cursor_advance();
+        let cursor_advance = (report_cursor && current != self.cursor_moves)
+            .then(|| (current as u32, self.term.cursor_pos().0));
+        self.cursor_moves = current;
+        self.shared.client.graphics_ack(
+            &self.shared.session_id,
+            GraphicsAck {
+                subscriber_id: self.shared.subscriber_id.load(Ordering::Acquire),
+                fence_id,
+                reply_bytes: std::mem::take(&mut self.graphics_reply),
+                cursor_advance,
+            },
+        );
+    }
+
     fn drain_mailbox_slice(&mut self) -> bool {
         let mut processed = 0usize;
         let mut changed = false;
@@ -3058,13 +3004,11 @@ impl MirrorActor {
                     if self.feed_output(seq, &bytes) {
                         changed = true;
                     }
-                    if self.handoff_resync_needed {
-                        self.handoff_resync_needed = false;
-                        self.start_resync();
-                        changed = false;
-                        break;
-                    }
                 }
+                TerminalFrame::GraphicsSync {
+                    fence_id,
+                    report_cursor,
+                } => self.graphics_sync(fence_id, report_cursor),
                 TerminalFrame::Resized {
                     seq,
                     cols,
@@ -3766,8 +3710,16 @@ impl MirrorActor {
             }
             MirrorCommand::FeedOutput { seq, bytes, reply } => {
                 let parsed = self.feed_output(seq, &bytes);
-                let needs_resync = std::mem::take(&mut self.handoff_resync_needed);
-                let _ = reply.send((parsed, needs_resync));
+                let _ = reply.send(parsed);
+            }
+            MirrorCommand::GraphicsSync {
+                fence_id,
+                report_cursor,
+            } => self.graphics_sync(fence_id, report_cursor),
+            #[cfg(any(test, feature = "test-support"))]
+            MirrorCommand::SetKittyStorageLimit { limit, reply } => {
+                self.term.set_kitty_image_storage_limit(limit).unwrap();
+                let _ = reply.send(());
             }
             #[cfg(any(test, feature = "test-support"))]
             MirrorCommand::FeedOutputAt {
@@ -4366,7 +4318,6 @@ impl Drop for TerminalView {
     fn drop(&mut self) {
         let prev = self.shared.viewers.fetch_sub(1, Ordering::AcqRel);
         if prev == 1 {
-            self.shared.sync_visibility();
             let _ = self
                 .cmd_tx
                 .send(MirrorCommand::VisibilityChanged { visible: false });
@@ -4446,15 +4397,15 @@ impl TerminalMirror {
                         let mut do_resync = false;
                         match frame {
                             TerminalFrame::Output { seq, bytes } => {
-                                let (parsed, needs_resync) = mirror.feed_output_with_resync(seq, &bytes);
-                                if needs_resync {
-                                    do_resync = true;
-                                } else if !parsed {
+                                if !mirror.feed_output(seq, &bytes) {
                                     continue;
                                 } else {
                                     mirror.refresh_metadata();
                                     mirror.wake_viewers();
                                 }
+                            }
+                            TerminalFrame::GraphicsSync {fence_id, report_cursor} => {
+                                let _ = mirror.cmd_tx.send(MirrorCommand::GraphicsSync {fence_id,report_cursor});
                             }
                             TerminalFrame::Resized {
                                 seq,
@@ -4490,7 +4441,7 @@ impl TerminalMirror {
                             let mut recovered = true;
                             loop {
                                 match mirror.shared.attach_for_sync() {
-                                    Ok((attachment, attached_visible)) => {
+                                    Ok(attachment) => {
                                         let stage_err = attachment
                                             .snapshot
                                             .finish_staging()
@@ -4507,7 +4458,6 @@ impl TerminalMirror {
                                                     .restore_owned(
                                                         attachment.snapshot,
                                                         attachment.subscriber_id,
-                                                        attached_visible,
                                                     )
                                                     .err(),
                                             };
@@ -4576,16 +4526,12 @@ impl TerminalMirror {
             }
             let _ = worker.thread.join();
         }
-        let (attachment, attached_visible) = self.shared.attach_for_sync()?;
+        let attachment = self.shared.attach_for_sync()?;
         attachment.snapshot.finish_staging()?;
         if self.shared.shutting_down.load(Ordering::Acquire) {
             anyhow::bail!("terminal mirror shutting down");
         }
-        self.restore_owned(
-            attachment.snapshot,
-            attachment.subscriber_id,
-            attached_visible,
-        )?;
+        self.restore_owned(attachment.snapshot, attachment.subscriber_id)?;
         self.start_frames(attachment.frames)?;
         self.shared.replay_configure_rpc();
         self.refresh_metadata();
@@ -4604,8 +4550,6 @@ impl TerminalMirror {
             waker,
             false,
             BoundedRpcPool::new("terminal-mirror-rpc", 2),
-            #[cfg(any(test, feature = "test-support"))]
-            false,
         )
     }
 
@@ -4615,34 +4559,7 @@ impl TerminalMirror {
         waker: Arc<dyn Fn() + Send + Sync>,
         rpc_pool: Arc<BoundedRpcPool>,
     ) -> Result<Arc<Self>> {
-        Self::connect(
-            client,
-            session_id,
-            waker,
-            false,
-            rpc_pool,
-            #[cfg(any(test, feature = "test-support"))]
-            false,
-        )
-    }
-
-    /// Benchmark-only mirror constructor that accepts `t=s` POSIX shared memory
-    /// handoffs instead of `t=f` files so Open Question 1 can run a paired
-    /// end-to-end transport comparison without enabling `t=s` in shipped builds.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn attach_with_shared_mem_for_bench(
-        client: DaemonClient,
-        session_id: String,
-        waker: Arc<dyn Fn() + Send + Sync>,
-    ) -> Result<Arc<Self>> {
-        Self::connect(
-            client,
-            session_id,
-            waker,
-            false,
-            BoundedRpcPool::new("terminal-mirror-rpc", 2),
-            true,
-        )
+        Self::connect(client, session_id, waker, false, rpc_pool)
     }
 
     /// A mirror of another computer's terminal, which paints output bursts once.
@@ -4657,8 +4574,6 @@ impl TerminalMirror {
             waker,
             true,
             BoundedRpcPool::new("terminal-mirror-rpc", 2),
-            #[cfg(any(test, feature = "test-support"))]
-            false,
         )
     }
 
@@ -4668,13 +4583,12 @@ impl TerminalMirror {
         waker: Arc<dyn Fn() + Send + Sync>,
         coalesce_bursts: bool,
         rpc_pool: Arc<BoundedRpcPool>,
-        #[cfg(any(test, feature = "test-support"))] allow_shm_for_bench: bool,
     ) -> Result<Arc<Self>> {
         crate::vt::init_sys();
         let attachment = if coalesce_bursts {
             client.attach(&session_id)?
         } else {
-            client.attach_with_visibility(&session_id, false)?
+            client.attach_with_graphics(&session_id, true, 0)?
         };
         attachment.snapshot.finish_staging()?;
         let cols = attachment.snapshot.cols.max(1);
@@ -4683,7 +4597,7 @@ impl TerminalMirror {
             attachment.snapshot.cell_width,
             attachment.snapshot.cell_height,
         );
-        let enable_graphics = !coalesce_bursts;
+        let enable_graphics = attachment.snapshot.graphics_owner && !coalesce_bursts;
         let mirror_id = NEXT_MIRROR_ID.fetch_add(1, Ordering::Relaxed);
         let viewers = Arc::new(AtomicUsize::new(0));
         let shared = Arc::new(MirrorShared {
@@ -4710,8 +4624,6 @@ impl TerminalMirror {
             is_remote: coalesce_bursts,
             attach_epoch: AtomicU64::new(1),
             resize_epoch: AtomicU64::new(1),
-            visibility_sync: Mutex::new(()),
-            reported_visible: AtomicBool::new(false),
             graphics_observer: Mutex::default(),
             metadata_state: Mutex::default(),
             remote_vt_title: Mutex::new(None),
@@ -4735,7 +4647,11 @@ impl TerminalMirror {
         });
 
         let mailbox = Arc::new(PushMailbox::new(
-            TERMINAL_QUEUE_CAPACITY,
+            if coalesce_bursts {
+                REMOTE_TERMINAL_QUEUE_CAPACITY
+            } else {
+                TERMINAL_QUEUE_CAPACITY
+            },
             if coalesce_bursts {
                 REMOTE_QUEUE_MAX_BYTES
             } else {
@@ -4757,8 +4673,6 @@ impl TerminalMirror {
                         DEFAULT_SCROLLBACK_LINES,
                         enable_graphics,
                         coalesce_bursts,
-                        #[cfg(any(test, feature = "test-support"))]
-                        allow_shm_for_bench,
                         palette::RUNNER,
                         CursorShape::Block,
                         true,
@@ -4818,9 +4732,9 @@ impl TerminalMirror {
                         next_lineage: 3,
                         graphics_sync_seq: 0,
                         last_notified_graphics: None,
-                        handoff_resync_needed: false,
-                        #[cfg(any(test, feature = "test-support"))]
-                        allow_shm_for_bench,
+                        graphics_owner: enable_graphics,
+                        graphics_reply: Vec::new(),
+                        cursor_moves: 0,
                     })
                 })();
                 let mut actor = match init {
@@ -4853,7 +4767,7 @@ impl TerminalMirror {
             link_cwd: std::sync::OnceLock::new(),
             typed: AtomicU64::new(0),
         });
-        mirror.restore_owned(attachment.snapshot, attachment.subscriber_id, false)?;
+        mirror.restore_owned(attachment.snapshot, attachment.subscriber_id)?;
         mirror.refresh_metadata();
         mirror.start_frames(attachment.frames)?;
         Ok(mirror)
@@ -4863,7 +4777,6 @@ impl TerminalMirror {
         self: &Arc<Self>,
         snapshot: TerminalSnapshot,
         subscriber_id: u64,
-        attached_visible: bool,
     ) -> Result<()> {
         let controller = snapshot.controller.clone();
         let (tx, rx) = mpsc::channel();
@@ -4878,7 +4791,8 @@ impl TerminalMirror {
         self.shared.advance_metadata_barrier();
         self.shared.apply_controller(controller);
         self.shared
-            .finish_attach_visibility(subscriber_id, attached_visible);
+            .subscriber_id
+            .store(subscriber_id, Ordering::Release);
         Ok(())
     }
 
@@ -4995,6 +4909,15 @@ impl TerminalMirror {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_kitty_storage_limit(&self, limit: u64) {
+        let (tx, rx) = mpsc::channel();
+        self.cmd_tx
+            .send(MirrorCommand::SetKittyStorageLimit { limit, reply: tx })
+            .unwrap();
+        rx.recv().unwrap();
+    }
+
     pub fn kitty_image_pixels(&self, image_id: u32) -> Option<KittyImagePixels> {
         let (tx, rx) = mpsc::channel();
         self.cmd_tx
@@ -5025,7 +4948,6 @@ impl TerminalMirror {
     pub fn view(&self) -> TerminalView {
         let prev = self.shared.viewers.fetch_add(1, Ordering::AcqRel);
         if prev == 0 {
-            self.shared.sync_visibility();
             let _ = self
                 .cmd_tx
                 .send(MirrorCommand::VisibilityChanged { visible: true });
@@ -5191,13 +5113,7 @@ impl TerminalMirror {
         *self.shared.activity.lock().unwrap()
     }
 
-    /// Returns whether the bytes reached the terminal; a held burst has not.
-    #[cfg(any(test, feature = "test-support"))]
     fn feed_output(&self, seq: u64, bytes: &[u8]) -> bool {
-        self.feed_output_with_resync(seq, bytes).0
-    }
-
-    fn feed_output_with_resync(&self, seq: u64, bytes: &[u8]) -> (bool, bool) {
         let (tx, rx) = mpsc::channel();
         if self
             .cmd_tx
@@ -5208,9 +5124,9 @@ impl TerminalMirror {
             })
             .is_err()
         {
-            return (false, false);
+            return false;
         }
-        rx.recv().unwrap_or((false, false))
+        rx.recv().unwrap_or(false)
     }
 
     fn wake_viewers(&self) {

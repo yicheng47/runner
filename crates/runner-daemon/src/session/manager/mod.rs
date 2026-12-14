@@ -314,6 +314,12 @@ struct SessionState {
     terminal_input: Option<terminal::TerminalInput>,
     terminal_input_worker: Option<thread::JoinHandle<()>>,
     subscribers: Vec<terminal::Subscriber>,
+    graphics_owner: Option<u64>,
+    graphics_fence: Option<(
+        u64,
+        std::sync::mpsc::Sender<runner_core::protocol::terminal::GraphicsAck>,
+    )>,
+    graphics_generation: u64,
     companion_terminals: Vec<Weak<terminal::CompanionTerminal>>,
     /// Latest grid measurement, including pushes that arrive before a PTY
     /// handle exists. Spawn and resume reconcile this under the state lock.
@@ -498,7 +504,6 @@ pub struct SessionManager {
     terminal_control: Mutex<terminal::ControlState>,
     control_group_revision: AtomicU64,
     last_desktop_cell_size: Mutex<Option<(u16, u16)>>,
-    kitty_relay_store: Mutex<Option<Arc<runner_terminal::kitty::RelayStore>>>,
     unstopped_late_handles: Mutex<Vec<Arc<RetainedLateHandleEntry>>>,
     publish_locks: KeyedLockMap,
     mission_publish_locks: KeyedLockMap,
@@ -835,7 +840,6 @@ impl SessionManager {
             terminal_control: Mutex::default(),
             control_group_revision: AtomicU64::new(0),
             last_desktop_cell_size: Mutex::new(None),
-            kitty_relay_store: Mutex::new(None),
             unstopped_late_handles: Mutex::default(),
             publish_locks: KeyedLockMap::default(),
             mission_publish_locks: KeyedLockMap::default(),
@@ -1074,7 +1078,6 @@ impl SessionManager {
         if let Err(error) = super::system_prompt::clear_leftovers(app_data_dir) {
             log::warn!("clear stale session prompt files: {error}");
         }
-        self.init_kitty_relay_store(app_data_dir.join("kitty-relay"));
         for runtime in Runtime::ALL {
             let adapter = crate::runtimes::adapter(runtime);
             if let Some(hooks) = adapter.status_hooks() {

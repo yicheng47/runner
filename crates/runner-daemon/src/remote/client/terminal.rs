@@ -2,7 +2,7 @@ use super::*;
 use runner_core::protocol::{
     terminal::{
         TerminalController, TerminalFrame, TerminalSnapshot, TerminalSubscription,
-        TERMINAL_QUEUE_CAPACITY,
+        REMOTE_TERMINAL_QUEUE_CAPACITY,
     },
     ClientError,
 };
@@ -546,6 +546,7 @@ impl Terminals {
                 if stream.assembling.is_none() {
                     stream.resume_eligible = false;
                     stream.assembling = Some(TerminalSnapshot {
+                        graphics_owner: false,
                         seq: chunk.seq,
                         activity: None,
                         format: Default::default(),
@@ -737,7 +738,7 @@ impl Stream {
         if self.replay_valid {
             self.replay_bytes += frame_size(&frame);
             if self.replay_bytes > c::MAX_MESSAGE_SIZE
-                || self.replay.len() == TERMINAL_QUEUE_CAPACITY
+                || self.replay.len() == REMOTE_TERMINAL_QUEUE_CAPACITY
             {
                 self.replay.clear();
                 self.replay_bytes = 0;

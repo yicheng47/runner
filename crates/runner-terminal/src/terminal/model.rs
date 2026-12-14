@@ -1,9 +1,6 @@
 use super::*;
 
-use crate::kitty::{
-    split_relayed_frames_default, CellSize, KittyRelay, RelayStore, ScanItem, ScanOutput, Scanner,
-    KITTY_PER_SCREEN_LIMIT,
-};
+use crate::kitty::{CellSize, GraphicsBatch, GraphicsRouting, ScanItem, ScanOutput, Scanner};
 use crate::screen::ScreenData;
 use crate::vt::{
     self, ClipboardLocation, ColorScheme, RenderState, TerminalConfig, TerminalEffect,
@@ -58,7 +55,6 @@ pub struct ModelOptions {
     pub initial_title: String,
     pub cwd: Option<String>,
     pub cell_size: CellSize,
-    pub relay_store: Option<Arc<RelayStore>>,
 }
 
 enum HostEffect {
@@ -96,8 +92,9 @@ enum ModelCommand {
     },
     FeedGraphics {
         first_seq: u64,
-        items: Vec<ScanItem>,
-        reply: Sender<(Option<InputObservation>, Vec<Vec<u8>>)>,
+        items: std::vec::IntoIter<ScanItem>,
+        owner: Option<u64>,
+        reply: Sender<(Option<InputObservation>, GraphicsBatch)>,
     },
     Resize {
         cols: u16,
@@ -181,18 +178,12 @@ enum ModelCommand {
     UnsentNotice {
         reply: Sender<bool>,
     },
-    #[cfg(any(test, feature = "test-support"))]
-    SetKittyStorageLimit {
-        limit: u64,
-        reply: Sender<()>,
-    },
     Stop,
 }
 
 struct ModelShared {
     stopped: AtomicBool,
     resync_needed: AtomicBool,
-    graphics_resync_needed: AtomicBool,
     size: Mutex<(u16, u16)>,
     cell_size: Mutex<CellSize>,
     title: Mutex<String>,
@@ -215,7 +206,6 @@ pub struct TerminalModel {
     session_id: String,
     initial_observation: InputObservation,
     scanner: Mutex<Scanner>,
-    relay_store: Arc<RelayStore>,
     #[cfg(any(test, feature = "test-support"))]
     is_shell: bool,
 }
@@ -371,17 +361,9 @@ impl TerminalModel {
         };
         let is_shell = options.runtime.is_some_and(runner_core::Runtime::is_shell);
         let initial_cell = CellSize::normalized(options.cell_size.width, options.cell_size.height);
-        let relay_store = match options.relay_store {
-            Some(store) => store,
-            None => Arc::new(
-                RelayStore::ephemeral().context("create ephemeral kitty graphics relay store")?,
-            ),
-        };
-
         let shared = Arc::new(ModelShared {
             stopped: AtomicBool::new(false),
             resync_needed: AtomicBool::new(false),
-            graphics_resync_needed: AtomicBool::new(false),
             size: Mutex::new((cols, rows)),
             cell_size: Mutex::new(initial_cell),
             title: Mutex::new(options.initial_title),
@@ -484,16 +466,10 @@ impl TerminalModel {
 
         // Single-owner VT actor thread: owns GhosttyTerminal, RenderState,
         // InputTracker, RecordStore, FixtureRecorder, and 150 ms render_hold timer.
-        static NEXT_HANDOFF_OWNER: AtomicU64 = AtomicU64::new(1);
-        let handoff_owner = format!(
-            "{session_id}-m{}",
-            NEXT_HANDOFF_OWNER.fetch_add(1, Ordering::Relaxed)
-        );
         let actor_shared = Arc::clone(&shared);
         let actor_host = Arc::clone(&host);
         let actor_effects = effects_tx.clone();
         let actor_session = session_id.clone();
-        let actor_relay_store = Arc::clone(&relay_store);
         let (init_tx, init_rx) = mpsc::channel();
         let actor_worker = thread::Builder::new()
             .name(format!("native-term-actor-{session_id}"))
@@ -503,10 +479,10 @@ impl TerminalModel {
                     rows: rows.max(1),
                     scrollback_lines: DEFAULT_SCROLLBACK_LINES,
                     continuation_max_bytes: DEFAULT_CONTINUATION_MAX_BYTES,
-                    kitty_image_storage_limit: KITTY_PER_SCREEN_LIMIT,
-                    kitty_image_medium_file: true,
-                    kitty_image_medium_temp_dir: Some(std::env::temp_dir()),
-                    kitty_image_medium_shared_mem: cfg!(unix),
+                    kitty_image_storage_limit: 0,
+                    kitty_image_medium_file: false,
+                    kitty_image_medium_temp_dir: None,
+                    kitty_image_medium_shared_mem: false,
                     clipboard_write_max_bytes: MAX_CLIPBOARD_BYTES,
                     color_scheme: if palette::RUNNER.is_light() {
                         ColorScheme::Light
@@ -532,7 +508,6 @@ impl TerminalModel {
                         term,
                         render_state,
                         session_id: actor_session,
-                        handoff_owner,
                         shared: actor_shared,
                         host: actor_host,
                         effects_tx: actor_effects,
@@ -549,10 +524,7 @@ impl TerminalModel {
                         last_visible_lines: vec![String::new(); usize::from(rows.max(1))],
                         default_cursor_hidden: false,
                         resync_pending_available: false,
-                        kitty_relay: KittyRelay::new(),
-                        relay_store: actor_relay_store,
-                        last_kitty_gen: [0, 0],
-                        has_active_handoffs: [false, false],
+                        routing: GraphicsRouting::default(),
                     })
                 })();
                 let mut actor = match init_result {
@@ -566,7 +538,6 @@ impl TerminalModel {
                     }
                 };
                 actor.run(cmd_rx);
-                actor.relay_store.cleanup_session(&actor.handoff_owner);
             })
             .context("spawn terminal actor thread")?;
 
@@ -583,7 +554,6 @@ impl TerminalModel {
             session_id,
             initial_observation,
             scanner: Mutex::new(Scanner::new()),
-            relay_store,
             #[cfg(any(test, feature = "test-support"))]
             is_shell,
         });
@@ -617,29 +587,33 @@ impl TerminalModel {
         rx.recv().ok().flatten()
     }
 
-    /// Parses a burst containing Kitty graphics commands in order and returns
-    /// the resulting input observation plus relayed `<= 1 MiB` output frames.
     pub fn feed_graphics_items(
         &self,
         first_seq: u64,
-        items: Vec<ScanItem>,
-    ) -> (Option<InputObservation>, Vec<Vec<u8>>) {
-        if self.shared.stopped.load(Ordering::Acquire) {
-            return (None, Vec::new());
-        }
+        items: std::vec::IntoIter<ScanItem>,
+        owner: Option<u64>,
+    ) -> (Option<InputObservation>, GraphicsBatch) {
         let (tx, rx) = mpsc::channel();
-        if self
-            .cmd_tx
-            .send(ModelCommand::FeedGraphics {
-                first_seq,
-                items,
-                reply: tx,
-            })
-            .is_err()
+        if self.shared.stopped.load(Ordering::Acquire)
+            || self
+                .cmd_tx
+                .send(ModelCommand::FeedGraphics {
+                    first_seq,
+                    items,
+                    owner,
+                    reply: tx,
+                })
+                .is_err()
         {
-            return (None, Vec::new());
+            return Default::default();
         }
-        rx.recv().unwrap_or_else(|_| (None, Vec::new()))
+        rx.recv().unwrap_or_default()
+    }
+
+    pub fn graphics_reply(&self, bytes: Vec<u8>) {
+        if !bytes.is_empty() {
+            let _ = self.effects_tx.send(HostEffect::WriteReply(bytes));
+        }
     }
 
     pub fn publish_initial(&self) {
@@ -659,12 +633,6 @@ impl TerminalModel {
     /// `TerminalFrame::Resync` so waiting mirrors recover automatically.
     pub fn take_resync_needed(&self) -> bool {
         self.shared.resync_needed.swap(false, Ordering::AcqRel)
-    }
-
-    pub fn take_graphics_resync_needed(&self) -> bool {
-        self.shared
-            .graphics_resync_needed
-            .swap(false, Ordering::AcqRel)
     }
 
     pub fn clear_program_status(&self) {
@@ -750,6 +718,7 @@ impl TerminalModel {
         let (cols, rows) = self.size();
         let cell = self.cell_size();
         TerminalSnapshot {
+            graphics_owner: false,
             seq,
             format,
             unavailable: true,
@@ -795,10 +764,6 @@ impl TerminalModel {
 
     pub fn cell_size(&self) -> CellSize {
         *self.shared.cell_size.lock().unwrap()
-    }
-
-    pub fn relay_store(&self) -> &Arc<RelayStore> {
-        &self.relay_store
     }
 
     pub fn configure_named(&self, scrollback: usize, shape: &str) {
@@ -996,7 +961,6 @@ struct ModelActor {
     term: vt::Terminal,
     render_state: RenderState,
     session_id: String,
-    handoff_owner: String,
     shared: Arc<ModelShared>,
     host: Arc<dyn TerminalHost>,
     effects_tx: Sender<HostEffect>,
@@ -1013,10 +977,7 @@ struct ModelActor {
     last_visible_lines: Vec<String>,
     default_cursor_hidden: bool,
     resync_pending_available: bool,
-    kitty_relay: KittyRelay,
-    relay_store: Arc<RelayStore>,
-    last_kitty_gen: [u64; 2],
-    has_active_handoffs: [bool; 2],
+    routing: GraphicsRouting,
 }
 
 impl ModelActor {
@@ -1085,45 +1046,6 @@ impl ModelActor {
             .collect()
     }
 
-    fn reconcile_screen_handoffs(&mut self) {
-        if !self.has_active_handoffs[0] && !self.has_active_handoffs[1] {
-            return;
-        }
-        for (screen_idx, screen) in [
-            (0usize, vt::ActiveScreen::Primary),
-            (1usize, vt::ActiveScreen::Alternate),
-        ] {
-            if !self.has_active_handoffs[screen_idx] {
-                continue;
-            }
-            let Some(storage_gen) = self.term.kitty_graphics_generation_for_screen(screen) else {
-                self.last_kitty_gen[screen_idx] = 0;
-                self.has_active_handoffs[screen_idx] = false;
-                self.relay_store.reconcile_screen(
-                    &self.handoff_owner,
-                    screen_idx as u8,
-                    &std::collections::HashMap::new(),
-                );
-                continue;
-            };
-            if storage_gen == self.last_kitty_gen[screen_idx] {
-                continue;
-            }
-            self.last_kitty_gen[screen_idx] = storage_gen;
-            let live: std::collections::HashMap<u32, (u64, u32)> = self
-                .term
-                .kitty_graphics_images_for_screen(screen)
-                .into_iter()
-                .map(|img| (img.id, (img.transmission, img.frame_count)))
-                .collect();
-            self.relay_store
-                .reconcile_screen(&self.handoff_owner, screen_idx as u8, &live);
-            if live.is_empty() {
-                self.has_active_handoffs[screen_idx] = false;
-            }
-        }
-    }
-
     fn drain_vt_effects(
         &mut self,
         seq: u64,
@@ -1180,13 +1102,7 @@ impl ModelActor {
                     }
                 }
                 TerminalEffect::Reset => {
-                    self.kitty_relay.reset();
-                    self.last_kitty_gen = [0, 0];
-                    self.has_active_handoffs = [false, false];
-                    self.relay_store.retire_session_except(
-                        &self.handoff_owner,
-                        &std::collections::HashSet::new(),
-                    );
+                    self.routing = GraphicsRouting::default();
                     if let Some(update) = self.program_status.apply_reset() {
                         self.shared
                             .pending_program_status
@@ -1326,7 +1242,6 @@ impl ModelActor {
                     term_indicates_tui_ready_vt(&self.term, self.render_hold_deadline.is_some());
                 let wrote_printable = self.visible_scanner.feed(&bytes);
                 self.feed_vt_and_dispatch(seq, now, &bytes);
-                self.reconcile_screen_handoffs();
                 let data = self.active_screen_data();
                 let view = data.view();
                 let after_lines = view.visible_lines();
@@ -1358,20 +1273,24 @@ impl ModelActor {
             }
             ModelCommand::FeedGraphics {
                 first_seq,
+                owner,
                 items,
                 reply,
             } => {
                 let now = Instant::now();
                 if first_seq <= self.sequence.last {
-                    let _ = reply.send((None, Vec::new()));
+                    let _ = reply.send(Default::default());
                     return true;
                 }
                 let was_tui_ready =
                     term_indicates_tui_ready_vt(&self.term, self.render_hold_deadline.is_some());
                 let mut wrote_printable = false;
                 let mut tui_ready = false;
-                let mut pieces = Vec::new();
-                for item in items {
+                let mut batch = GraphicsBatch {
+                    remaining: items,
+                    ..Default::default()
+                };
+                while let Some(item) = batch.remaining.next() {
                     match item {
                         ScanItem::Text(text) => {
                             if let Some(recorder) = &self.fixture_recorder {
@@ -1382,70 +1301,37 @@ impl ModelActor {
                             }
                             wrote_printable |= self.visible_scanner.feed(&text);
                             self.feed_vt_and_dispatch(first_seq, now, &text);
-                            self.reconcile_screen_handoffs();
-                            pieces.push(crate::kitty::relay::RelayedPiece::Text(text));
+                            if owner.is_some() {
+                                batch.append(&text);
+                            }
+                            batch.text.extend(text);
                         }
-                        ScanItem::Command(cmd) => {
-                            let prior_deadline = self.render_hold_deadline;
-                            let mut held_now = prior_deadline.is_some();
-                            let mut saw_hold_end = false;
-                            let handoff_failed = self.kitty_relay.process_command(
-                                &mut self.term,
-                                &self.handoff_owner,
-                                &cmd,
-                                &self.relay_store,
-                                &mut pieces,
-                            );
-                            let screen_idx = usize::from(
-                                self.term.active_screen() == vt::ActiveScreen::Alternate,
-                            );
-                            self.last_kitty_gen[screen_idx] = self.term.kitty_graphics_generation();
-                            self.has_active_handoffs[screen_idx] =
-                                self.term.kitty_graphics_total_bytes() > 0;
-                            if handoff_failed {
-                                self.shared
-                                    .graphics_resync_needed
-                                    .store(true, Ordering::Release);
+                        command => {
+                            let cancel = !self.term.vt_ground();
+                            if cancel {
+                                self.feed_vt_and_dispatch(first_seq, now, b"\x1b\\");
+                                batch.text.extend_from_slice(b"\x1b\\");
                             }
-                            self.drain_vt_effects(
-                                first_seq,
-                                now,
-                                prior_deadline,
-                                &mut held_now,
-                                &mut saw_hold_end,
-                            );
-                            if self.term.vt_ground() {
-                                self.program_status.note_vt_ground();
-                            }
-                            if self.resync_pending_available
-                                && (self.term.vt_ground() || self.term.continuation().is_ok())
-                            {
-                                self.resync_pending_available = false;
-                                self.shared.resync_needed.store(true, Ordering::Release);
-                            }
-                        }
-                        ScanItem::Discarded => {
-                            if !self.term.vt_ground() {
-                                let prior_deadline = self.render_hold_deadline;
-                                let mut held_now = prior_deadline.is_some();
-                                let mut saw_hold_end = false;
-                                self.term.vt_write(b"\x1b\\");
-                                self.drain_vt_effects(
-                                    first_seq,
-                                    now,
-                                    prior_deadline,
-                                    &mut held_now,
-                                    &mut saw_hold_end,
+                            if let ScanItem::Command(cmd) = command {
+                                let screen = usize::from(
+                                    self.term.active_screen() == vt::ActiveScreen::Alternate,
                                 );
-                                pieces.push(crate::kitty::relay::RelayedPiece::Text(
-                                    b"\x1b\\".to_vec(),
-                                ));
+                                batch.fence = self.routing.command(owner, screen, &cmd);
+                                if owner.is_some() {
+                                    batch.append(b"\x1b_G");
+                                    batch.append(&cmd);
+                                    batch.append(b"\x1b\\");
+                                }
+                                if batch.fence.is_some() {
+                                    break;
+                                }
+                            } else if cancel && owner.is_some() {
+                                batch.append(b"\x1b\\");
                             }
                         }
                     }
                 }
-                let frames = split_relayed_frames_default(pieces);
-                let last_seq = first_seq.saturating_add(frames.len().saturating_sub(1) as u64);
+                let last_seq = first_seq + batch.owner.len().saturating_sub(1) as u64;
                 self.sequence.last = last_seq;
                 self.sequence.last_output_seq = last_seq;
                 self.sequence.last_output_at = Some(now);
@@ -1479,7 +1365,7 @@ impl ModelActor {
                 );
                 let observation = self.input_tracker.observe_output(now, &view);
                 self.sync_tracker_cache();
-                let _ = reply.send((observation, frames));
+                let _ = reply.send((observation, batch));
             }
             ModelCommand::Resize {
                 cols,
@@ -1569,6 +1455,7 @@ impl ModelActor {
                 // Ghostty's binary snapshot already encodes `previous_codepoint`
                 // directly in its TERMINAL record; skip a redundant encode.
                 let snapshot = TerminalSnapshot {
+                    graphics_owner: false,
                     seq,
                     format: SnapshotFormat::GhosttyBinary,
                     unavailable,
@@ -1631,6 +1518,7 @@ impl ModelActor {
                 };
                 let cell = *self.shared.cell_size.lock().unwrap();
                 let snapshot = TerminalSnapshot {
+                    graphics_owner: false,
                     seq,
                     format: SnapshotFormat::Vt,
                     unavailable,
@@ -1690,34 +1578,7 @@ impl ModelActor {
                     self.term.vt_write(b"\x18");
                     let _ = self.term.take_effects();
                 }
-                let active_idx =
-                    usize::from(self.term.active_screen() == vt::ActiveScreen::Alternate);
-                if self.term.kitty_graphics_has_loading() {
-                    let before_gen = self.term.kitty_graphics_generation();
-                    self.term.vt_write(b"\x1b_Ga=d,d=i,i=0,q=2\x1b\\");
-                    let _ = self.term.take_effects();
-                    let after_gen = self.term.kitty_graphics_generation();
-                    if after_gen != before_gen {
-                        let after_live: std::collections::HashMap<u32, (u64, u32)> = self
-                            .term
-                            .kitty_graphics_images()
-                            .into_iter()
-                            .map(|img| (img.id, (img.transmission, img.frame_count)))
-                            .collect();
-                        self.relay_store.reconcile_screen(
-                            &self.handoff_owner,
-                            active_idx as u8,
-                            &after_live,
-                        );
-                        self.shared
-                            .graphics_resync_needed
-                            .store(true, Ordering::Release);
-                    }
-                    self.last_kitty_gen[active_idx] = after_gen;
-                    self.has_active_handoffs[active_idx] =
-                        self.term.kitty_graphics_total_bytes() > 0;
-                }
-                self.kitty_relay.reset_for_rebind(active_idx);
+                self.routing = GraphicsRouting::default();
                 let _ = self.effects_tx.send(HostEffect::SyncSessionTitle {
                     initial_title,
                     apply,
@@ -1842,11 +1703,6 @@ impl ModelActor {
                 let data = self.active_screen_data();
                 let _ = reply.send(self.input_tracker.unsent_notice(&data.view()));
             }
-            #[cfg(any(test, feature = "test-support"))]
-            ModelCommand::SetKittyStorageLimit { limit, reply } => {
-                let _ = self.term.set_kitty_image_storage_limit(limit);
-                let _ = reply.send(());
-            }
         }
         true
     }
@@ -1884,17 +1740,6 @@ impl TerminalModel {
 
     pub fn is_shell(&self) -> bool {
         self.is_shell
-    }
-
-    pub fn set_kitty_storage_limit(&self, limit: u64) {
-        let (tx, rx) = mpsc::channel();
-        if self
-            .cmd_tx
-            .send(ModelCommand::SetKittyStorageLimit { limit, reply: tx })
-            .is_ok()
-        {
-            let _ = rx.recv();
-        }
     }
 }
 

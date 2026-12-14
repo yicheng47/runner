@@ -87,6 +87,11 @@ modes: modespkg.ModeState = .{},
 /// arrived while synchronized output was already active.
 sync_hold_reopens: u64 = 0,
 
+/// Count only completed, cursor-moving Kitty placements, including those
+/// that move horizontally without calling index.
+kitty_cursor_moves: u32 = 0,
+kitty_cursor_rows: u32 = 0,
+
 /// Terminal-level cursor state.
 cursor: Cursor = .{},
 

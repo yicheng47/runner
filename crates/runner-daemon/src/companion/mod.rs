@@ -748,7 +748,7 @@ impl Stream {
                         controller,
                     }));
                 }
-                TerminalFrame::Resync => unreachable!(),
+                TerminalFrame::Resync | TerminalFrame::GraphicsSync { .. } => unreachable!(),
             }
         }
     }

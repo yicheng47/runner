@@ -254,6 +254,7 @@ fn client_debug_keeps_snapshot_output_and_overview_bodies_private() {
         bytes: b"terminal-canary".into(),
     };
     let snapshot = TerminalSnapshot {
+        graphics_owner: false,
         seq: 1,
         activity: None,
         format: Default::default(),

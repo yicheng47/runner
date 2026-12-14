@@ -240,6 +240,7 @@ impl Core for Fake {
         let terminal = TerminalAttachment {
             subscriber_id,
             snapshot: TerminalSnapshot {
+                graphics_owner: false,
                 seq: subscriber_id * 10,
                 activity: None,
                 format: Default::default(),

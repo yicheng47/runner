@@ -2064,6 +2064,7 @@ impl crate::companion::core::Core for GatedCore {
             .push(format!("attach:{session}:{channel}"));
         let make = move || {
             let snapshot = runner_core::protocol::terminal::TerminalSnapshot {
+                graphics_owner: false,
                 seq: 1,
                 format: Default::default(),
                 unavailable: false,

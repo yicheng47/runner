@@ -543,6 +543,7 @@ impl Transport for Fake {
         Ok(TerminalAttachment {
             subscriber_id: 17,
             snapshot: TerminalSnapshot {
+                graphics_owner: false,
                 seq: 1,
                 activity: None,
                 format: Default::default(),

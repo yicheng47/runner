@@ -815,6 +815,9 @@ fn resized_frames_until_output(
                 sizes.push((cols, rows))
             }
             runner_core::protocol::terminal::TerminalFrame::Output { .. } => return sizes,
+            runner_core::protocol::terminal::TerminalFrame::GraphicsSync { .. } => {
+                panic!("unexpected graphics fence")
+            }
             runner_core::protocol::terminal::TerminalFrame::Resync => {
                 panic!("resize frames overflowed the subscriber")
             }

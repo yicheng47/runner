@@ -2010,6 +2010,7 @@ pub const TerminalData = enum(c_int) {
     scroll_up_rows = 43,
     screen_generation = 44,
     sync_hold_reopens = 45,
+    kitty_cursor_advance = 46,
 
     _,
 
@@ -2052,6 +2053,7 @@ pub const TerminalData = enum(c_int) {
             .scroll_up_rows,
             .screen_generation,
             .sync_hold_reopens,
+            .kitty_cursor_advance,
             => u64,
             .kitty_image_medium_file,
             .kitty_image_medium_shared_mem,
@@ -2204,6 +2206,7 @@ fn getTyped(
         .screen_generation => out.* = (@as(u64, @intCast(t.screens.generation(t.screens.active_key))) << 32) |
             (t.screens.active.scroll_epoch & 0xFFFF_FFFF),
         .sync_hold_reopens => out.* = t.sync_hold_reopens,
+        .kitty_cursor_advance => out.* = (@as(u64, t.kitty_cursor_moves) << 32) | t.kitty_cursor_rows,
         _ => comptime unreachable,
     }
 

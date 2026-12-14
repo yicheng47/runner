@@ -1244,6 +1244,8 @@ impl MirrorGraphicsObserver for TextureStore {
                 if let Some(hook) = &decode_hook {
                     hook(key);
                 }
+                #[cfg(all(test, unix))]
+                runner_core::protocol::terminal::graphics_bench::mark("decode", k.generation);
                 let decoded = fetch_pixels(k.image_id).and_then(|pixels| {
                     let (w, h) = (pixels.width, pixels.height);
                     decode_kitty_pixels(pixels).map(|img| (w, h, img))
@@ -1818,6 +1820,8 @@ pub(crate) fn paint_band(
                 });
                 #[cfg(test)]
                 if ok {
+                    #[cfg(unix)]
+                    runner_core::protocol::terminal::graphics_bench::mark("paint", drawn_gen);
                     trace_events.push(PaintEvent::Image {
                         window: win_handle,
                         band: band_index,

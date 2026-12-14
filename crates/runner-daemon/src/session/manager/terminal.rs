@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{mpsc, OnceLock};
 
 use runner_core::protocol::terminal::{
-    SharedBytes, TerminalAttachment, TerminalFrame, TerminalMetadata, TerminalPalette,
+    GraphicsAck, TerminalAttachment, TerminalFrame, TerminalMetadata, TerminalPalette,
     TerminalSubscription, TERMINAL_QUEUE_MAX_BYTES,
 };
 use runner_core::protocol::ClientError;
@@ -13,7 +13,8 @@ use runner_terminal::terminal::{
 
 use super::*;
 
-const FRAME_CAPACITY: usize = 64;
+const FRAME_CAPACITY: usize = runner_core::protocol::terminal::TERMINAL_QUEUE_CAPACITY;
+static NEXT_FENCE_ID: AtomicU64 = AtomicU64::new(1);
 // A closed stream can detach after its session state was pruned and recreated.
 static NEXT_SUBSCRIBER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -109,7 +110,9 @@ impl ResizeControl {
 fn frame_byte_cost(frame: &TerminalFrame) -> usize {
     match frame {
         TerminalFrame::Output { bytes, .. } => bytes.len(),
-        TerminalFrame::Resized { .. } | TerminalFrame::Resync => 64,
+        TerminalFrame::Resized { .. }
+        | TerminalFrame::Resync
+        | TerminalFrame::GraphicsSync { .. } => 64,
     }
 }
 
@@ -122,6 +125,8 @@ struct QueueState {
 }
 #[derive(Default)]
 pub(super) struct FrameQueue {
+    companion: bool,
+    graphics_owner: bool,
     state: Mutex<QueueState>,
     ready: Condvar,
 }
@@ -129,9 +134,6 @@ pub(super) struct FrameQueue {
 pub(super) struct Subscriber {
     pub(super) id: u64,
     pub(super) queue: Arc<FrameQueue>,
-    pub(super) companion: bool,
-    pub(super) visible: bool,
-    pub(super) graphics_skipped: bool,
 }
 
 impl FrameQueue {
@@ -146,7 +148,12 @@ impl FrameQueue {
             } else {
                 let cost = frame_byte_cost(&frame);
                 let overflow = matches!(frame, TerminalFrame::Resync)
-                    || state.frames.len() >= FRAME_CAPACITY
+                    || state.frames.len()
+                        >= if self.companion {
+                            runner_core::protocol::terminal::REMOTE_TERMINAL_QUEUE_CAPACITY
+                        } else {
+                            FRAME_CAPACITY
+                        }
                     || state.bytes.saturating_add(cost) > TERMINAL_QUEUE_MAX_BYTES;
                 if overflow {
                     state.frames.clear();
@@ -154,6 +161,11 @@ impl FrameQueue {
                     state.frames.push_back(TerminalFrame::Resync);
                     state.closed = true;
                 } else {
+                    #[cfg(all(unix, feature = "test-support"))]
+                    runner_core::protocol::terminal::graphics_bench::mark(
+                        "daemon_queue",
+                        state.frames.len() as u64 + 1,
+                    );
                     state.bytes += cost;
                     state.frames.push_back(frame);
                 }
@@ -191,10 +203,18 @@ impl FrameQueue {
         }
     }
 }
-struct Frames(Arc<FrameQueue>);
+struct Frames(
+    Arc<FrameQueue>,
+    Option<(std::sync::Weak<Mutex<SessionState>>, u64)>,
+);
 impl Drop for Frames {
     fn drop(&mut self) {
         self.0.close();
+        if let Some((session, id)) = self.1.take() {
+            if let Some(session) = session.upgrade() {
+                session.lock().unwrap().release_graphics_owner(id);
+            }
+        }
     }
 }
 impl TerminalSubscription for Frames {
@@ -311,8 +331,8 @@ impl CompanionTerminal {
                         SessionManager::enqueue_attach_locked(
                             &mut guard,
                             Some(self.history),
-                            true,
-                            true,
+                            false,
+                            0,
                         )?;
                     AttachPlan::Live {
                         rx,
@@ -335,7 +355,7 @@ impl CompanionTerminal {
                 Ok(TerminalAttachment {
                     subscriber_id: 0,
                     snapshot,
-                    frames: Box::new(Frames(queue)),
+                    frames: Box::new(Frames(queue, None)),
                 })
             }
             AttachPlan::Live {
@@ -343,12 +363,115 @@ impl CompanionTerminal {
                 controller,
                 subscriber_id,
                 queue,
-            } => SessionManager::finish_attach_off_lock(rx, controller, subscriber_id, queue),
+            } => SessionManager::finish_attach_off_lock(rx, controller, subscriber_id, queue, None),
         }
     }
 }
 impl SessionState {
+    fn release_graphics_owner(&mut self, subscriber: u64) {
+        if self.graphics_owner == Some(subscriber) {
+            self.graphics_owner = None;
+            self.graphics_fence = None;
+        }
+    }
+
+    pub(super) fn invalidate_graphics(&mut self) {
+        self.graphics_owner = None;
+        self.graphics_fence = None;
+        self.graphics_generation = self.graphics_generation.wrapping_add(1);
+    }
+
+    pub(super) fn route_frame(&mut self, frame: TerminalFrame, owner: Option<bool>) {
+        let current = self.graphics_owner;
+        self.subscribers.retain(|sub| {
+            let is_owner = current == Some(sub.id);
+            if owner.is_some_and(|wanted| wanted != is_owner) {
+                return true;
+            }
+            if sub.queue.push(frame.clone()) {
+                return true;
+            }
+            if is_owner {
+                self.graphics_owner = None;
+                self.graphics_fence = None;
+            }
+            false
+        });
+    }
+
+    pub(super) fn route_graphics_output(
+        &mut self,
+        first_seq: u64,
+        owner: Vec<Vec<u8>>,
+        text: Vec<u8>,
+    ) {
+        self.output_seq = first_seq + owner.len().saturating_sub(1) as u64;
+        #[cfg(all(unix, feature = "test-support"))]
+        runner_core::protocol::terminal::graphics_bench::mark("route", first_seq);
+        for (idx, bytes) in owner.into_iter().enumerate() {
+            self.route_frame(
+                TerminalFrame::Output {
+                    seq: first_seq + idx as u64,
+                    bytes: bytes.into(),
+                },
+                Some(true),
+            );
+        }
+        if !text.is_empty() {
+            self.route_frame(
+                TerminalFrame::Output {
+                    seq: self.output_seq,
+                    bytes: text.into(),
+                },
+                Some(false),
+            );
+        }
+    }
+
+    pub(super) fn apply_graphics_ack(
+        &mut self,
+        model: &TerminalModel,
+        ack: GraphicsAck,
+        report_cursor: bool,
+    ) -> Option<InputObservation> {
+        model.graphics_reply(ack.reply_bytes);
+        let (rows, col) = ack.cursor_advance.filter(|_| report_cursor)?;
+        // Ghostty caps the index loop at the visible rows plus one screen of scroll.
+        let mut advance = b"\x1bD".repeat(rows.min(2 * u32::from(u16::MAX)) as usize);
+        advance.extend_from_slice(format!("\x1b[{}G", u32::from(col) + 1).as_bytes());
+        self.output_seq += 1;
+        let seq = self.output_seq;
+        let observation = model.feed_output(seq, &advance);
+        self.route_frame(
+            TerminalFrame::Output {
+                seq,
+                bytes: advance.into(),
+            },
+            Some(false),
+        );
+        observation
+    }
+
+    pub(super) fn arm_graphics_fence(
+        &mut self,
+        report_cursor: bool,
+    ) -> Option<mpsc::Receiver<GraphicsAck>> {
+        self.graphics_owner?;
+        let fence_id = NEXT_FENCE_ID.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        self.graphics_fence = Some((fence_id, tx));
+        self.route_frame(
+            TerminalFrame::GraphicsSync {
+                fence_id,
+                report_cursor,
+            },
+            Some(true),
+        );
+        Some(rx)
+    }
+
     pub(super) fn release_terminal(&mut self) -> Vec<thread::JoinHandle<()>> {
+        self.invalidate_graphics();
         self.finish_companion_terminals();
         self.terminal_input.take();
         self.terminal_started_at.take();
@@ -789,6 +912,7 @@ impl SessionManager {
         let controller = self.inherited_controller_for_group(id, control_group, &mut control);
         let state = self.session_state_or_insert(id);
         let mut state = state.lock().unwrap();
+        state.invalidate_graphics();
         state.finish_companion_terminals();
         for sub in state.subscribers.drain(..) {
             sub.queue.close();
@@ -902,7 +1026,6 @@ impl SessionManager {
                 initial_title: binding.initial_title,
                 cwd: binding.cwd,
                 cell_size,
-                relay_store: Some(self.kitty_relay_store()),
             },
         )
         .map_err(|error| Error::msg(error.to_string()))?;
@@ -925,20 +1048,6 @@ impl SessionManager {
         self.rebind_terminal_session_from_binding(id, terminal, started_at, binding);
         Ok(())
     }
-    pub(super) fn push_graphics_resync(state: &mut SessionState) {
-        state.subscribers.retain_mut(|sub| {
-            if sub.companion {
-                true
-            } else if !sub.visible {
-                sub.graphics_skipped = true;
-                true
-            } else {
-                sub.queue
-                    .push(runner_core::protocol::terminal::TerminalFrame::Resync)
-            }
-        });
-    }
-
     pub(super) fn rebind_terminal_session_from_binding(
         &self,
         id: &str,
@@ -958,21 +1067,20 @@ impl SessionManager {
         }
         let started_at = Arc::clone(started_at);
         let next_started_at = binding.started_at;
+        if let Some(state) = self.session_state(id) {
+            let mut state = state.lock().unwrap();
+            if state
+                .terminal
+                .as_ref()
+                .is_some_and(|current| std::ptr::eq(Arc::as_ptr(current), terminal))
+            {
+                state.route_frame(TerminalFrame::Resync, Some(true));
+                state.invalidate_graphics();
+            }
+        }
         terminal.sync_session_title(binding.initial_title, move || {
             *started_at.lock().unwrap() = next_started_at;
         });
-        if terminal.take_graphics_resync_needed() {
-            if let Some(state) = self.session_state(id) {
-                let mut state = state.lock().unwrap();
-                if state
-                    .terminal
-                    .as_ref()
-                    .is_some_and(|current| std::ptr::eq(Arc::as_ptr(current), terminal))
-                {
-                    Self::push_graphics_resync(&mut state);
-                }
-            }
-        }
     }
     pub(crate) fn osc_title_tracker_for_generation(
         &self,
@@ -1173,17 +1281,18 @@ impl SessionManager {
         Ok(model)
     }
     pub fn attach_terminal(&self, id: &str) -> Result<TerminalAttachment> {
-        self.attach_terminal_with_visibility(id, true)
+        self.attach_terminal_with_graphics(id, true, 0)
     }
-    pub fn attach_terminal_with_visibility(
+    pub fn attach_terminal_with_graphics(
         &self,
         id: &str,
-        visible: bool,
+        claim_graphics: bool,
+        replaces_subscriber: u64,
     ) -> Result<TerminalAttachment> {
         let state = self
             .session_state(id)
             .ok_or_else(|| Error::msg(format!("session not found: {id}")))?;
-        Self::attach_terminal_state(&state, None, false, visible)
+        Self::attach_terminal_state(&state, None, claim_graphics, replaces_subscriber)
     }
     pub fn attach_terminal_with_history(
         &self,
@@ -1193,7 +1302,7 @@ impl SessionManager {
         let state = self
             .session_state(id)
             .ok_or_else(|| Error::msg(format!("session not found: {id}")))?;
-        Self::attach_terminal_state(&state, Some(history), true, true)
+        Self::attach_terminal_state(&state, Some(history), false, 0)
     }
     pub fn attach_companion_terminal(
         &self,
@@ -1210,34 +1319,41 @@ impl SessionManager {
         });
         let (rx, controller, subscriber_id, queue) = {
             let mut guard = state.lock().unwrap();
-            let attached =
-                Self::enqueue_attach_locked(&mut guard, Some(source.history), true, true)?;
+            let attached = Self::enqueue_attach_locked(&mut guard, Some(source.history), false, 0)?;
             guard
                 .companion_terminals
                 .retain(|source| source.strong_count() != 0);
             guard.companion_terminals.push(Arc::downgrade(&source));
             attached
         };
-        let attachment = Self::finish_attach_off_lock(rx, controller, subscriber_id, queue)?;
+        let attachment = Self::finish_attach_off_lock(rx, controller, subscriber_id, queue, None)?;
         Ok((attachment, source))
     }
     fn attach_terminal_state(
         state: &Arc<Mutex<SessionState>>,
         vt_history: Option<usize>,
-        companion: bool,
-        visible: bool,
+        claim_graphics: bool,
+        replaces_subscriber: u64,
     ) -> Result<TerminalAttachment> {
         let (rx, controller, subscriber_id, queue) = {
             let mut guard = state.lock().unwrap();
-            Self::enqueue_attach_locked(&mut guard, vt_history, companion, visible)?
+            Self::enqueue_attach_locked(
+                &mut guard,
+                vt_history,
+                claim_graphics,
+                replaces_subscriber,
+            )?
         };
-        Self::finish_attach_off_lock(rx, controller, subscriber_id, queue)
+        let owner = queue
+            .graphics_owner
+            .then(|| (Arc::downgrade(state), subscriber_id));
+        Self::finish_attach_off_lock(rx, controller, subscriber_id, queue, owner)
     }
     fn enqueue_attach_locked(
         state: &mut SessionState,
         vt_history: Option<usize>,
-        companion: bool,
-        visible: bool,
+        claim_graphics: bool,
+        replaces_subscriber: u64,
     ) -> Result<(
         mpsc::Receiver<runner_core::protocol::terminal::TerminalSnapshot>,
         runner_core::protocol::terminal::TerminalController,
@@ -1254,13 +1370,23 @@ impl SessionManager {
         };
         let controller = state.controller.wire();
         let subscriber_id = NEXT_SUBSCRIBER_ID.fetch_add(1, Ordering::Relaxed);
-        let queue = Arc::new(FrameQueue::default());
+        let graphics_owner = claim_graphics
+            && vt_history.is_none()
+            && state
+                .graphics_owner
+                .is_none_or(|current| current == replaces_subscriber);
+        if graphics_owner {
+            state.graphics_owner = Some(subscriber_id);
+            state.graphics_fence = None;
+        }
+        let queue = Arc::new(FrameQueue {
+            companion: vt_history.is_some(),
+            graphics_owner,
+            ..Default::default()
+        });
         state.subscribers.push(Subscriber {
             id: subscriber_id,
             queue: Arc::clone(&queue),
-            companion,
-            visible,
-            graphics_skipped: false,
         });
         Ok((rx, controller, subscriber_id, queue))
     }
@@ -1269,20 +1395,25 @@ impl SessionManager {
         controller: runner_core::protocol::terminal::TerminalController,
         subscriber_id: u64,
         queue: Arc<FrameQueue>,
+        owner: Option<(std::sync::Weak<Mutex<SessionState>>, u64)>,
     ) -> Result<TerminalAttachment> {
+        let frames = Frames(queue, owner);
         let mut snapshot = rx
             .recv()
             .map_err(|_| Error::msg("terminal actor stopped during snapshot"))?;
         snapshot.controller = controller;
+        snapshot.graphics_owner = frames.0.graphics_owner;
         Ok(TerminalAttachment {
             subscriber_id,
             snapshot,
-            frames: Box::new(Frames(queue)),
+            frames: Box::new(frames),
         })
     }
     pub fn detach_terminal(&self, id: &str, subscriber: u64) {
         if let Some(state) = self.session_state(id) {
-            state.lock().unwrap().subscribers.retain(|sub| {
+            let mut state = state.lock().unwrap();
+            state.release_graphics_owner(subscriber);
+            state.subscribers.retain(|sub| {
                 if sub.id == subscriber {
                     sub.queue.close();
                     false
@@ -1292,27 +1423,25 @@ impl SessionManager {
             });
         }
     }
-    pub fn set_terminal_visibility(&self, id: &str, subscriber: u64, visible: bool) {
+    pub fn graphics_ack(&self, id: &str, ack: GraphicsAck) {
         let Some(state) = self.session_state(id) else {
             return;
         };
         let mut state = state.lock().unwrap();
-        let mut remove_idx = None;
-        for (idx, sub) in state.subscribers.iter_mut().enumerate() {
-            if sub.id != subscriber || sub.companion {
-                continue;
-            }
-            sub.visible = visible;
-            if visible && sub.graphics_skipped {
-                sub.graphics_skipped = false;
-                if !sub.queue.push(TerminalFrame::Resync) {
-                    remove_idx = Some(idx);
-                }
-            }
-            break;
+        if state.graphics_owner != Some(ack.subscriber_id)
+            || state
+                .handle
+                .as_ref()
+                .is_some_and(|h| h.stop.load(Ordering::Acquire))
+            || state
+                .graphics_fence
+                .as_ref()
+                .is_none_or(|(fence, _)| *fence != ack.fence_id)
+        {
+            return;
         }
-        if let Some(idx) = remove_idx {
-            state.subscribers.remove(idx);
+        if let Some((_, tx)) = state.graphics_fence.take() {
+            let _ = tx.send(ack);
         }
     }
     #[cfg(test)]
@@ -1463,43 +1592,7 @@ impl SessionManager {
         (input, worker)
     }
     pub(super) fn push_plain_frame(state: &mut SessionState, frame: TerminalFrame) {
-        state
-            .subscribers
-            .retain(|sub| sub.queue.push(frame.clone()));
-    }
-    pub(super) fn push_graphics_frame(state: &mut SessionState, seq: u64, bytes: SharedBytes) {
-        let needs_strip = state
-            .subscribers
-            .iter()
-            .any(|sub| sub.companion || !sub.visible);
-        if !needs_strip {
-            Self::push_plain_frame(state, TerminalFrame::Output { seq, bytes });
-            return;
-        }
-        let stripped = runner_terminal::kitty::strip_graphics_commands(&bytes);
-        let Some(stripped_vec) = stripped else {
-            Self::push_plain_frame(state, TerminalFrame::Output { seq, bytes });
-            return;
-        };
-        let stripped_bytes = (!stripped_vec.is_empty()).then(|| SharedBytes::from(stripped_vec));
-        state.subscribers.retain_mut(|sub| {
-            if !sub.companion && sub.visible {
-                return sub.queue.push(TerminalFrame::Output {
-                    seq,
-                    bytes: bytes.clone(),
-                });
-            }
-            if !sub.companion && !sub.visible {
-                sub.graphics_skipped = true;
-            }
-            match &stripped_bytes {
-                Some(filtered) => sub.queue.push(TerminalFrame::Output {
-                    seq,
-                    bytes: filtered.clone(),
-                }),
-                None => true,
-            }
-        });
+        state.route_frame(frame, None);
     }
     #[allow(clippy::too_many_arguments)]
     pub fn resize_terminal(

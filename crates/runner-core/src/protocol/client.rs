@@ -58,10 +58,11 @@ pub trait Transport: Send + Sync {
     ) -> Result<super::terminal::TerminalAttachment, ClientError> {
         Err(ClientError::msg("terminal attachment is unavailable"))
     }
-    fn attach_with_visibility(
+    fn attach_with_graphics(
         &self,
         session_id: &str,
-        _visible: bool,
+        _claim_graphics: bool,
+        _replaces_subscriber: u64,
     ) -> Result<super::terminal::TerminalAttachment, ClientError> {
         self.attach(session_id)
     }
@@ -91,7 +92,7 @@ pub trait Transport: Send + Sync {
         _cell_height: u16,
     ) {
     }
-    fn set_visibility(&self, _session_id: &str, _subscriber_id: u64, _visible: bool) {}
+    fn graphics_ack(&self, _session_id: &str, _ack: super::terminal::GraphicsAck) {}
 }
 #[derive(Clone)]
 pub struct DaemonClient {
@@ -113,12 +114,14 @@ impl DaemonClient {
     ) -> Result<super::terminal::TerminalAttachment, ClientError> {
         self.transport.attach(session_id)
     }
-    pub fn attach_with_visibility(
+    pub fn attach_with_graphics(
         &self,
         session_id: &str,
-        visible: bool,
+        claim_graphics: bool,
+        replaces_subscriber: u64,
     ) -> Result<super::terminal::TerminalAttachment, ClientError> {
-        self.transport.attach_with_visibility(session_id, visible)
+        self.transport
+            .attach_with_graphics(session_id, claim_graphics, replaces_subscriber)
     }
     pub fn attach_remote(
         &self,
@@ -153,9 +156,8 @@ impl DaemonClient {
             cell_height,
         );
     }
-    pub fn set_visibility(&self, session_id: &str, subscriber_id: u64, visible: bool) {
-        self.transport
-            .set_visibility(session_id, subscriber_id, visible);
+    pub fn graphics_ack(&self, session_id: &str, ack: super::terminal::GraphicsAck) {
+        self.transport.graphics_ack(session_id, ack);
     }
 }
 
