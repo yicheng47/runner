@@ -2673,10 +2673,19 @@ async fn companion_backlog_sends_final_snapshot_after_exit_for_both_queue_limits
             }))
             .await
             .unwrap();
-        assert!(matches!(
-            companion_next(&mut adapter).await,
-            HostMessage::Result(_)
-        ));
+        // `ControlMode::Take` marks the session viewed before attach finishes, emitting
+        // `chat/tab-attention-changed`, which `Adapter::changed()` can turn into a broadcast
+        // overview ahead of the attach `Result`.
+        let attach_reply = loop {
+            match companion_next(&mut adapter).await {
+                HostMessage::Overview(_) => continue,
+                message => break message,
+            }
+        };
+        assert!(
+            matches!(attach_reply, HostMessage::Result(ref result) if result.id == 1),
+            "expected attach result for request 1, got {attach_reply:?}"
+        );
         let HostMessage::Snapshot(initial) = companion_next(&mut adapter).await else {
             panic!()
         };
