@@ -9111,25 +9111,34 @@ fn remote_terminals_follow_the_viewer_cursor_and_selection_settings() {
     let terminal = |cx: &TestAppContext| {
         window
             .read_with(cx, |root, _| {
-                let terminal = &root.remote_client.workspace().unwrap().terminals["s"]
+                let terminal = &root
+                    .remote_client
+                    .workspace()?
+                    .terminals
+                    .get("s")?
                     .attachment
                     .terminal;
-                (
+                Some((
                     terminal.cursor_style().shape,
                     terminal.test_semantic_escape_chars(),
-                )
+                ))
             })
             .unwrap()
     };
+    wait_app(&mut cx, "initial remote cursor style Beam", |cx| {
+        terminal(cx).is_some_and(|(shape, _)| shape == CursorShape::Beam)
+    });
     assert_eq!(
         terminal(&cx),
-        (
+        Some((
             CursorShape::Beam,
             runner_terminal::terminal::XTERM_WORD_SEPARATORS.to_owned()
-        )
+        ))
     );
     set_cursor(&mut cx, TerminalCursorStyle::Underline);
-    assert_eq!(terminal(&cx).0, CursorShape::Underline);
+    wait_app(&mut cx, "updated remote cursor style Underline", |cx| {
+        terminal(cx).is_some_and(|(shape, _)| shape == CursorShape::Underline)
+    });
 }
 
 #[test]
