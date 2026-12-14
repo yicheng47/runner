@@ -1,5 +1,7 @@
 # Phase 2a implementation plan — direct core and Local network (LAN)
 
+**Landed on `main` on 2026-12-14** in umbrella [#1682](https://github.com/yicheng47/runner/pull/1682) (PRs A–E and the umbrella review fixes); Phase 2b (Tailscale) followed the same day in [#1702](https://github.com/yicheng47/runner/pull/1702), directly on `main`.
+
 Parent spec: [docs/features/954-tailscale-remote-access.md](../../features/954-tailscale-remote-access.md). Program overview: [README.md](README.md) and [plan.md](plan.md). Tracking issues: [#1640](https://github.com/yicheng47/runner/issues/1640) (Local network / same Wi-Fi), [#1041](https://github.com/yicheng47/runner/issues/1041) (paused, offline and reconnecting host states), and the shared foundation for [#954](https://github.com/yicheng47/runner/issues/954) (Tailscale, Phase 2b).
 
 Signed-off designs (`YeelinksCo/yeelinks_design` `main` @ `d452bc3`):

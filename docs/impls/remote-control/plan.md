@@ -4,7 +4,7 @@ The detail behind the [program record](README.md), gathered from the issues and 
 
 ## Step 1: smooth reconnects
 
-[#1263](https://github.com/yicheng47/runner/issues/1263), designed in its [spec](../../features/1263-remote-route-hardening.md) — **desktop shipped on `main`** (2026-12-10). The host keeps the last 256 KiB sent on each attached terminal and keeps a dropped channel's terminals for 60 seconds; a reconnecting client resumes from the last sequence number it applied, with no repaint and no lost scroll position. Two points from the multi-route plan:
+[#1263](https://github.com/yicheng47/runner/issues/1263), designed in its [spec](../../features/1263-remote-route-hardening.md) — **shipped on `main`**: desktop in [#1645](https://github.com/yicheng47/runner/pull/1645) (2026-12-10), iPhone with [runner-ios#66](https://github.com/yicheng47/runner-ios/issues/66) (2026-12-14). The host keeps the last 256 KiB sent on each attached terminal and keeps a dropped channel's terminals for 60 seconds; a reconnecting client resumes from the last sequence number it applied, with no repaint and no lost scroll position. Two points from the multi-route plan:
 
 - A lingering terminal is matched by the device's key and the session, not by the route, so resume works across switches between LAN, Tailscale, and the relay. A switch therefore opens the new route, drops the old channel, and only then attaches with resume; attaching while the old channel is still open gets a fresh snapshot.
 - The iPhone app adopts resume in [runner-ios#66](https://github.com/yicheng47/runner-ios/issues/66); it reconnects more often than the desktop.
@@ -12,6 +12,8 @@ The detail behind the [program record](README.md), gathered from the issues and 
 ## Step 2: direct over Local network (LAN) and Tailscale
 
 Superseded in full detail by the signed-off feature spec [docs/features/954-tailscale-remote-access.md](../../features/954-tailscale-remote-access.md) and designs (`YeelinksCo/yeelinks_design` `runner/desktop/specs/954-tailscale-remote-access.pen` and `runner/ios/specs/111-tailscale-remote-access.pen`). Covers [#1640](https://github.com/yicheng47/runner/issues/1640) (LAN), [#954](https://github.com/yicheng47/runner/issues/954) (Tailscale), [#1041](https://github.com/yicheng47/runner/issues/1041) (paused/offline/reconnecting states), and iPhone [runner-ios#111](https://github.com/yicheng47/runner-ios/issues/111). ([#1593](https://github.com/yicheng47/runner/issues/1593) closed via `#1594` in `0.21.2`.)
+
+**Landed on `main` on 2026-12-14**, for `0.22.0`: Step 2a in umbrella [#1682](https://github.com/yicheng47/runner/pull/1682) and Step 2b in [#1702](https://github.com/yicheng47/runner/pull/1702), followed by route clarity in [#1709](https://github.com/yicheng47/runner/pull/1709); iPhone in runner-ios #127–#133.
 
 Implementation splits into two sequential pull requests on one shared architecture so both ship cleanly in `0.22.0`:
 
