@@ -2,6 +2,13 @@ use super::*;
 use gpui::Hsla;
 use runner_app::ui::menu::{popup_layer_positioned, PopupWidth};
 
+/// Picker order: this computer first, then online computers,
+/// then offline ones; directory order is kept within each
+/// group (stable sort).
+fn sort_computers(computers: &mut [Computer]) {
+    computers.sort_by_key(|computer| (!computer.is_self, !computer.online));
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct SwitchComputerEntry {
     pub(crate) computer: Computer,
@@ -243,7 +250,7 @@ impl RemoteClient {
                 computers.push(remote.computer.clone());
             }
         }
-        computers.sort_by_key(|computer| !computer.is_self);
+        sort_computers(&mut computers);
         (signed_in, computers)
     }
 
@@ -812,4 +819,37 @@ fn attention_dot(selector: &'static str) -> AnyElement {
         .rounded_full()
         .bg(theme::accent())
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn computer(id: &str, online: bool, is_self: bool) -> Computer {
+        Computer {
+            id: id.into(),
+            name: id.into(),
+            online,
+            is_self,
+            paired: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sort_puts_self_then_online_then_offline_stably() {
+        let mut computers = vec![
+            computer("offline-a", false, false),
+            computer("online-a", true, false),
+            computer("self", true, true),
+            computer("offline-b", false, false),
+            computer("online-b", true, false),
+        ];
+        sort_computers(&mut computers);
+        let ids: Vec<&str> = computers.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["self", "online-a", "online-b", "offline-a", "offline-b"]
+        );
+    }
 }
