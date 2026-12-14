@@ -1,4 +1,4 @@
-use super::{account, tr};
+use super::{account, host_display_name, tr};
 use crate::surfaces::settings::about::{DISCORD_URL, WECHAT_README_URL};
 use crate::surfaces::settings::page::{settings_section_heading, SettingsPane};
 use crate::{theme, NativeRoot};
@@ -61,20 +61,29 @@ pub(super) struct DirectPortDialog {
     _subscription: Subscription,
 }
 
-pub(super) fn enabled_routes_in_priority(
-    priority: &[RouteKind],
-    lan_on: bool,
-    tailscale_on: bool,
-    relay_on: bool,
-) -> Vec<RouteKind> {
-    RouteKind::normalize_priority(priority)
-        .into_iter()
-        .filter(|route| match route {
-            RouteKind::Lan => lan_on,
-            RouteKind::Tailscale => tailscale_on,
-            RouteKind::Relay => relay_on,
-        })
-        .collect()
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostFirewallHintPlatform {
+    Linux,
+    Windows,
+    MacOs,
+}
+
+impl HostFirewallHintPlatform {
+    pub(crate) fn current() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self::Linux
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            Self::MacOs
+        }
+    }
 }
 
 pub(super) fn reorder_priority_move(
@@ -132,38 +141,9 @@ fn format_direct_chip_address(address: &str, port: u16) -> String {
     }
 }
 
-fn rank_badge(rank: usize, total_enabled: usize) -> AnyElement {
-    let primary = rank == 1;
-    let key = if primary {
-        "remote.rank_primary"
-    } else if total_enabled >= 3 && rank == 2 {
-        "remote.rank_standby"
-    } else {
-        "remote.rank_fallback"
-    };
+fn listening_badge(selector: &'static str, key: &'static str) -> AnyElement {
     div()
-        .flex_none()
-        .rounded_full()
-        .px_2()
-        .py(rems(1. / 16.))
-        .bg(if primary {
-            theme::with_alpha(theme::accent(), 0.14)
-        } else {
-            theme::raised()
-        })
-        .text_color(if primary {
-            theme::accent()
-        } else {
-            theme::muted()
-        })
-        .text_size(theme::text_micro())
-        .font_weight(FontWeight::MEDIUM)
-        .child(tr(key, &[("rank", &rank.to_string())]))
-        .into_any_element()
-}
-
-fn direct_only_badge() -> AnyElement {
-    div()
+        .debug_selector(move || selector.into())
         .flex_none()
         .rounded_full()
         .px_2()
@@ -172,7 +152,16 @@ fn direct_only_badge() -> AnyElement {
         .text_color(theme::accent())
         .text_size(theme::text_micro())
         .font_weight(FontWeight::MEDIUM)
-        .child(crate::i18n::text("remote.rank_direct_only"))
+        .flex()
+        .items_center()
+        .gap(rems(5. / 16.))
+        .child(
+            div()
+                .size(rems(6. / 16.))
+                .rounded_full()
+                .bg(theme::accent()),
+        )
+        .child(crate::i18n::text(key))
         .into_any_element()
 }
 
@@ -188,50 +177,12 @@ impl NativeRoot {
         trust: &RemoteTrust,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let lan_on = !matches!(status.lan, LanListenerStatus::Off);
-        let tailscale_on = !matches!(status.tailscale, TailscaleListenerStatus::Off);
-        let signed_in = account::signed_in(status);
-        let relay_on = signed_in && !matches!(status.state, RemoteState::Paused);
-        let enabled_routes =
-            enabled_routes_in_priority(&status.route_priority, lan_on, tailscale_on, relay_on);
-        let multi_on = enabled_routes.len() >= 2;
-        let rank_of = |route: RouteKind| -> usize {
-            enabled_routes
-                .iter()
-                .position(|r| *r == route)
-                .map(|idx| idx + 1)
-                .unwrap_or(enabled_routes.len() + 1)
-        };
-        let total_enabled = enabled_routes.len();
-        let lan_rank = rank_of(RouteKind::Lan);
-        let tailscale_rank = rank_of(RouteKind::Tailscale);
-        let relay_rank = rank_of(RouteKind::Relay);
-
-        let mut card = account::card().debug_selector(|| "REMOTE_ROUTES_CARD".into());
-        if multi_on {
-            card = card.child(self.render_priority_chain_bar(
-                &enabled_routes,
-                &status.route_priority,
-                cx,
-            ));
-        }
-        card = card
-            .child(self.render_lan_route_block(status, multi_on, lan_rank, total_enabled, cx))
-            .child(self.render_tailscale_route_block(
-                status,
-                multi_on,
-                tailscale_rank,
-                total_enabled,
-                cx,
-            ))
-            .child(self.render_relay_route_block(
-                status,
-                trust,
-                multi_on,
-                relay_rank,
-                total_enabled,
-                cx,
-            ));
+        let host_name = host_display_name(status);
+        let card = account::card()
+            .debug_selector(|| "REMOTE_ROUTES_CARD".into())
+            .child(self.render_lan_route_block(status, &host_name, cx))
+            .child(self.render_tailscale_route_block(status, cx))
+            .child(self.render_relay_route_block(status, trust, cx));
 
         div()
             .debug_selector(|| "REMOTE_ROUTES_SECTION".into())
@@ -249,29 +200,25 @@ impl NativeRoot {
                     )))
                     .child(
                         div()
+                            .debug_selector(|| "REMOTE_INCOMING_HINT".into())
                             .text_size(theme::text_meta())
                             .text_color(theme::faint())
-                            .child(crate::i18n::text(if multi_on {
-                                "remote.routes_hint_multi"
-                            } else {
-                                "remote.routes_hint_single"
-                            })),
+                            .child(tr("remote.incoming_hint", &[("computer", &host_name)])),
                     ),
             )
             .child(card)
             .into_any_element()
     }
 
-    fn render_priority_chain_bar(
+    pub(super) fn render_outbound_default_order_bar(
         &self,
-        enabled_routes: &[RouteKind],
-        full_priority: &[RouteKind],
+        status: &RemoteStatus,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let dragged = self.settings_page.remote.route_drag;
         let drop_target = self.settings_page.remote.route_drop_target;
         let busy = self.settings_page.remote.busy;
-        let current_priority = RouteKind::normalize_priority(full_priority);
+        let current_priority = RouteKind::normalize_priority(&status.route_priority);
 
         let chip = |index: usize, route: RouteKind, cx: &mut Context<Self>| -> AnyElement {
             let primary = index == 0;
@@ -400,8 +347,10 @@ impl NativeRoot {
 
         let mut bar = div()
             .debug_selector(|| "REMOTE_PRIORITY_BAR".into())
-            .px_5()
+            .px_4()
             .py_3()
+            .border_b_1()
+            .border_color(theme::border())
             .bg(theme::with_alpha(theme::raised(), 0.45))
             .flex()
             .items_center()
@@ -411,12 +360,12 @@ impl NativeRoot {
                 div()
                     .text_size(theme::text_meta())
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::faint())
+                    .text_color(theme::muted())
                     .mr_1()
-                    .child(crate::i18n::text("remote.priority")),
+                    .child(crate::i18n::text("remote.default_order")),
             );
 
-        for (index, &route) in enabled_routes.iter().enumerate() {
+        for (index, &route) in current_priority.iter().enumerate() {
             if index > 0 {
                 bar = bar.child(
                     svg()
@@ -447,12 +396,112 @@ impl NativeRoot {
         self.remote_request(false, move |c| c.remote_set_route_priority(order), cx);
     }
 
+    fn firewall_hint_platform(&self) -> HostFirewallHintPlatform {
+        #[cfg(test)]
+        if let Some(platform) = self.settings_page.remote.firewall_hint_platform {
+            return platform;
+        }
+        HostFirewallHintPlatform::current()
+    }
+
+    fn render_lan_firewall_hint(&self, port: u16, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let port_str = port.to_string();
+        match self.firewall_hint_platform() {
+            HostFirewallHintPlatform::Linux => {
+                let ufw_cmd = format!("sudo ufw allow {port}/tcp");
+                self.settings_page
+                    .remote
+                    .lan_firewall_copy
+                    .update(cx, |button, copy_cx| {
+                        button.set_value(Some(ufw_cmd.clone()), copy_cx)
+                    });
+                Some(
+                    div()
+                        .debug_selector(|| "REMOTE_LAN_FIREWALL_HINT".into())
+                        .mt_2()
+                        .rounded(rems(8. / 16.))
+                        .border_1()
+                        .border_color(theme::border())
+                        .bg(theme::bg())
+                        .px_3()
+                        .py(rems(7. / 16.))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            svg()
+                                .path("shield.svg")
+                                .size(rems(13. / 16.))
+                                .flex_none()
+                                .text_color(theme::faint()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(rems(6. / 16.))
+                                .child(
+                                    div()
+                                        .text_size(theme::text_meta())
+                                        .text_color(theme::muted())
+                                        .child(tr(
+                                            "remote.lan_firewall_linux_prefix",
+                                            &[("port", &port_str)],
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(theme::SYSTEM_MONOSPACE_FONT)
+                                        .text_size(theme::text_meta())
+                                        .text_color(theme::text())
+                                        .child(ufw_cmd),
+                                ),
+                        )
+                        .child(self.settings_page.remote.lan_firewall_copy.clone())
+                        .into_any_element(),
+                )
+            }
+            HostFirewallHintPlatform::Windows => Some(
+                div()
+                    .debug_selector(|| "REMOTE_LAN_FIREWALL_HINT".into())
+                    .mt_2()
+                    .rounded(rems(8. / 16.))
+                    .border_1()
+                    .border_color(theme::border())
+                    .bg(theme::bg())
+                    .px_3()
+                    .py(rems(7. / 16.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        svg()
+                            .path("shield.svg")
+                            .size(rems(13. / 16.))
+                            .flex_none()
+                            .text_color(theme::faint()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(theme::text_meta())
+                            .text_color(theme::muted())
+                            .child(tr("remote.lan_firewall_windows", &[("port", &port_str)])),
+                    )
+                    .into_any_element(),
+            ),
+            HostFirewallHintPlatform::MacOs => None,
+        }
+    }
+
     fn render_lan_route_block(
         &self,
         status: &RemoteStatus,
-        multi_on: bool,
-        rank: usize,
-        total_enabled: usize,
+        host_name: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let lan_on = !matches!(status.lan, LanListenerStatus::Off);
@@ -476,11 +525,10 @@ impl NativeRoot {
         };
 
         let badge: Option<AnyElement> = match &status.lan {
-            LanListenerStatus::Listening { .. } => Some(if multi_on {
-                rank_badge(rank, total_enabled)
-            } else {
-                direct_only_badge()
-            }),
+            LanListenerStatus::Listening { .. } => Some(listening_badge(
+                "REMOTE_LAN_LISTENING",
+                "remote.lan_listening",
+            )),
             LanListenerStatus::Off => Some(
                 div()
                     .flex_none()
@@ -564,8 +612,11 @@ impl NativeRoot {
         };
 
         let description: SharedString = match &status.lan {
-            LanListenerStatus::Off | LanListenerStatus::Listening { .. } => {
-                crate::i18n::text("remote.lan_description").into()
+            LanListenerStatus::Off => {
+                tr("remote.lan_description", &[("computer", host_name)]).into()
+            }
+            LanListenerStatus::Listening { .. } => {
+                crate::i18n::text("remote.lan_listening_detail").into()
             }
             LanListenerStatus::NoNetwork => {
                 crate::i18n::text("remote.lan_no_network_detail").into()
@@ -591,68 +642,75 @@ impl NativeRoot {
                     tr("remote.custom_port", &[("port", &port_val.to_string())])
                 };
                 let open_root = cx.entity();
+                let firewall_hint = self.render_lan_firewall_hint(port_val, cx);
                 Some(
                     div()
                         .mt_1()
                         .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap_2()
+                        .flex_col()
                         .child(
                             div()
-                                .debug_selector(|| "REMOTE_LAN_ADDRESS".into())
                                 .flex()
                                 .items_center()
-                                .gap(rems(6. / 16.))
-                                .rounded(rems(6. / 16.))
-                                .border_1()
-                                .border_color(theme::border())
-                                .bg(theme::bg())
-                                .px_2()
-                                .py(rems(2. / 16.))
-                                .font_family(theme::SYSTEM_MONOSPACE_FONT)
-                                .text_size(theme::text_meta())
-                                .text_color(theme::text())
+                                .flex_wrap()
+                                .gap_2()
                                 .child(
                                     div()
-                                        .size(rems(6. / 16.))
-                                        .rounded_full()
-                                        .bg(theme::accent()),
+                                        .debug_selector(|| "REMOTE_LAN_ADDRESS".into())
+                                        .flex()
+                                        .items_center()
+                                        .gap(rems(6. / 16.))
+                                        .rounded(rems(6. / 16.))
+                                        .border_1()
+                                        .border_color(theme::border())
+                                        .bg(theme::bg())
+                                        .px_2()
+                                        .py(rems(2. / 16.))
+                                        .font_family(theme::SYSTEM_MONOSPACE_FONT)
+                                        .text_size(theme::text_meta())
+                                        .text_color(theme::text())
+                                        .child(
+                                            div()
+                                                .size(rems(6. / 16.))
+                                                .rounded_full()
+                                                .bg(theme::accent()),
+                                        )
+                                        .child(format!("{ipv4} · {interface}")),
                                 )
-                                .child(format!("{ipv4} · {interface}")),
+                                .child(
+                                    div()
+                                        .text_size(theme::text_meta())
+                                        .text_color(theme::faint())
+                                        .child(port_text),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme::text_meta())
+                                        .text_color(theme::faint())
+                                        .child("·"),
+                                )
+                                .child(
+                                    div()
+                                        .id("remote-lan-change-port")
+                                        .debug_selector(|| "REMOTE_LAN_CHANGE_PORT".into())
+                                        .cursor_pointer()
+                                        .text_size(theme::text_meta())
+                                        .text_color(theme::accent())
+                                        .hover(|el| el.underline())
+                                        .on_click(move |_, window, cx| {
+                                            open_root.update(cx, |root, cx| {
+                                                root.open_direct_port_dialog(
+                                                    port_val,
+                                                    RouteKind::Lan,
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                        .child(crate::i18n::text("remote.change_port")),
+                                ),
                         )
-                        .child(
-                            div()
-                                .text_size(theme::text_meta())
-                                .text_color(theme::faint())
-                                .child(port_text),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme::text_meta())
-                                .text_color(theme::faint())
-                                .child("·"),
-                        )
-                        .child(
-                            div()
-                                .id("remote-lan-change-port")
-                                .debug_selector(|| "REMOTE_LAN_CHANGE_PORT".into())
-                                .cursor_pointer()
-                                .text_size(theme::text_meta())
-                                .text_color(theme::accent())
-                                .hover(|el| el.underline())
-                                .on_click(move |_, window, cx| {
-                                    open_root.update(cx, |root, cx| {
-                                        root.open_direct_port_dialog(
-                                            port_val,
-                                            RouteKind::Lan,
-                                            window,
-                                            cx,
-                                        );
-                                    });
-                                })
-                                .child(crate::i18n::text("remote.change_port")),
-                        )
+                        .children(firewall_hint)
                         .into_any_element(),
                 )
             }
@@ -835,19 +893,12 @@ impl NativeRoot {
                     .child(toggle),
             );
 
-        if multi_on {
-            account::divider().child(block).into_any_element()
-        } else {
-            block.into_any_element()
-        }
+        block.into_any_element()
     }
 
     fn render_tailscale_route_block(
         &self,
         status: &RemoteStatus,
-        multi_on: bool,
-        rank: usize,
-        total_enabled: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let ts_on = !matches!(status.tailscale, TailscaleListenerStatus::Off);
@@ -872,11 +923,10 @@ impl NativeRoot {
         };
 
         let badge: Option<AnyElement> = match &status.tailscale {
-            TailscaleListenerStatus::Listening { .. } => Some(if multi_on {
-                rank_badge(rank, total_enabled)
-            } else {
-                direct_only_badge()
-            }),
+            TailscaleListenerStatus::Listening { .. } => Some(listening_badge(
+                "REMOTE_TAILSCALE_LISTENING",
+                "remote.tailscale_listening",
+            )),
             TailscaleListenerStatus::Off => Some(
                 div()
                     .debug_selector(|| "REMOTE_TAILSCALE_OFF".into())
@@ -973,25 +1023,6 @@ impl NativeRoot {
                     .into_any_element(),
             ),
         };
-
-        let listening_pill: Option<AnyElement> =
-            matches!(status.tailscale, TailscaleListenerStatus::Listening { .. }).then(|| {
-                div()
-                    .debug_selector(|| "REMOTE_TAILSCALE_LISTENING".into())
-                    .flex()
-                    .items_center()
-                    .gap(rems(5. / 16.))
-                    .text_size(theme::text_meta())
-                    .text_color(theme::accent())
-                    .child(
-                        div()
-                            .size(rems(6. / 16.))
-                            .rounded_full()
-                            .bg(theme::accent()),
-                    )
-                    .child(crate::i18n::text("remote.tailscale_listening"))
-                    .into_any_element()
-            });
 
         let description: SharedString = match &status.tailscale {
             TailscaleListenerStatus::Off => crate::i18n::text("remote.tailscale_off_detail").into(),
@@ -1536,8 +1567,7 @@ impl NativeRoot {
                                             .text_color(theme::text())
                                             .child(crate::i18n::text("remote.route_tailscale")),
                                     )
-                                    .children(badge)
-                                    .children(listening_pill),
+                                    .children(badge),
                             )
                             .child(
                                 div()
@@ -1562,9 +1592,6 @@ impl NativeRoot {
         &self,
         status: &RemoteStatus,
         trust: &RemoteTrust,
-        multi_on: bool,
-        rank: usize,
-        total_enabled: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let signed_in = account::signed_in(status);
@@ -1884,10 +1911,6 @@ impl NativeRoot {
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme::text())
                                                     .child(crate::i18n::text("remote.relay")),
-                                            )
-                                            .children(
-                                                (multi_on && relay_enabled)
-                                                    .then(|| rank_badge(rank, total_enabled)),
                                             )
                                             .children((!signed_in).then(|| {
                                                 account::badge(

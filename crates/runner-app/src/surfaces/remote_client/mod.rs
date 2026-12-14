@@ -6,7 +6,7 @@ pub(crate) mod model;
 mod pairing;
 mod picker;
 mod project;
-mod route_controls;
+pub(crate) mod route_controls;
 mod start_chat;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -297,7 +297,6 @@ pub(crate) struct ClientUi {
     pub(crate) footer_left: Option<Pixels>,
     pub(crate) pair: Option<PairDialog>,
     pub(crate) routes_popover: Option<route_controls::ComputerRoutesPopover>,
-    pub(crate) edit_address: Option<route_controls::EditDirectAddressDialog>,
     pub(crate) route_controls_generation: u64,
     menus: std::cell::RefCell<HashMap<String, Entity<PopoverMenu>>>,
     pub(crate) pair_generation: u64,
@@ -315,7 +314,6 @@ impl ClientUi {
             footer_left: None,
             pair: None,
             routes_popover: None,
-            edit_address: None,
             route_controls_generation: 0,
             menus: Default::default(),
             pair_generation: 0,
@@ -370,31 +368,88 @@ fn seen_time(value: &str) -> String {
     )
 }
 
-fn route_pill(route: RouteKind) -> AnyElement {
-    let (key, accent) = match route {
-        RouteKind::Lan => ("remote.lan_short", true),
-        RouteKind::Tailscale => ("remote.route_tailscale", true),
-        RouteKind::Relay => ("remote.relay_short", false),
+fn short_route_text(route: RouteKind) -> &'static str {
+    match route {
+        RouteKind::Lan => crate::i18n::text("remote.lan_short"),
+        RouteKind::Tailscale => crate::i18n::text("remote.route_tailscale"),
+        RouteKind::Relay => crate::i18n::text("remote.relay_short"),
+    }
+}
+
+fn route_icon_path(route: RouteKind) -> &'static str {
+    match route {
+        RouteKind::Lan => "wifi.svg",
+        RouteKind::Tailscale => "network.svg",
+        RouteKind::Relay => "cloud.svg",
+    }
+}
+
+fn row_warning_diagnostic<'a>(
+    computer: &'a Computer,
+    active_route: Option<RouteKind>,
+    global_priority: &[RouteKind],
+) -> Option<(RouteKind, &'a runner_core::remote::DirectRouteDiagnostic)> {
+    let policy = computer.route_override.as_ref();
+    let order = match policy {
+        Some(p) if !p.use_default && !p.order.is_empty() => RouteKind::normalize_priority(&p.order),
+        _ => RouteKind::normalize_priority(global_priority),
     };
-    div()
-        .flex_none()
-        .rounded_full()
-        .px_2()
-        .py(rems(1. / 16.))
-        .bg(if accent {
-            theme::with_alpha(theme::accent(), 0.14)
-        } else {
-            theme::raised()
-        })
-        .text_color(if accent {
-            theme::accent()
-        } else {
-            theme::muted()
-        })
-        .text_size(theme::text_micro())
-        .font_weight(FontWeight::MEDIUM)
-        .child(crate::i18n::text(key))
-        .into_any_element()
+    let disabled = policy.map(|p| p.disabled.as_slice()).unwrap_or(&[]);
+    for route in order {
+        if route == RouteKind::Relay || disabled.contains(&route) || active_route == Some(route) {
+            continue;
+        }
+        let (endpoint, diagnostic) = match route {
+            RouteKind::Lan => (&computer.lan_endpoint, computer.lan_diagnostic.as_ref()),
+            RouteKind::Tailscale => (
+                &computer.tailscale_endpoint,
+                computer.tailscale_diagnostic.as_ref(),
+            ),
+            RouteKind::Relay => continue,
+        };
+        if endpoint.is_some() {
+            if let Some(diag) = diagnostic.filter(|d| d.manual_or_explicit) {
+                return Some((route, diag));
+            }
+        }
+    }
+    None
+}
+
+fn primary_display_route(computer: &Computer, global_priority: &[RouteKind]) -> RouteKind {
+    let policy = computer.route_override.as_ref();
+    let order = match policy {
+        Some(p) if !p.use_default && !p.order.is_empty() => RouteKind::normalize_priority(&p.order),
+        _ => RouteKind::normalize_priority(global_priority),
+    };
+    let disabled = policy.map(|p| p.disabled.as_slice()).unwrap_or(&[]);
+    for route in order {
+        if disabled.contains(&route) {
+            continue;
+        }
+        let configured = match route {
+            RouteKind::Lan => computer.lan_endpoint.is_some(),
+            RouteKind::Tailscale => computer.tailscale_endpoint.is_some(),
+            RouteKind::Relay => computer.relay_host_id.is_some(),
+        };
+        if configured {
+            return route;
+        }
+    }
+    RouteKind::Relay
+}
+
+fn warning_badge_label(
+    route: RouteKind,
+    kind: runner_core::remote::DirectProbeFailureKind,
+) -> String {
+    let key = match kind {
+        runner_core::remote::DirectProbeFailureKind::TimedOut => "remote.badge_timed_out",
+        runner_core::remote::DirectProbeFailureKind::ConnectionRefused => "remote.badge_refused",
+        runner_core::remote::DirectProbeFailureKind::HostMismatch => "remote.badge_mismatch",
+        runner_core::remote::DirectProbeFailureKind::Unreachable => "remote.badge_unreachable",
+    };
+    crate::i18n::tf(key, &[("route", short_route_text(route).to_owned())])
 }
 
 #[derive(Clone, Copy)]
@@ -402,7 +457,6 @@ enum ComputerMenuAction {
     PairPin,
     UsePairingLink,
     Routes,
-    EditAddress,
     Revoke,
     Forget,
 }
@@ -509,11 +563,6 @@ impl RemoteClient {
                     .separator_before(fingerprint.is_some() || had_section),
             );
             actions.push(Some(ComputerMenuAction::Routes));
-            items.push(
-                UiMenuItem::new(crate::i18n::message("remote.edit_direct_address"))
-                    .icon("pencil.svg"),
-            );
-            actions.push(Some(ComputerMenuAction::EditAddress));
             had_section = true;
         }
         if !incoming.is_empty() {
@@ -626,32 +675,6 @@ impl RemoteClient {
                                             );
                                         }
                                     }
-                                    ComputerMenuAction::EditAddress => {
-                                        if let Some(target) = &outgoing {
-                                            let latest = state(&root.app_store, cx)
-                                                .read(cx)
-                                                .computers
-                                                .iter()
-                                                .find(|row| row.id == target.id)
-                                                .cloned()
-                                                .unwrap_or_else(|| target.clone());
-                                            let default_port = root
-                                                .app_store
-                                                .read(cx)
-                                                .remote_status
-                                                .as_ref()
-                                                .map(|s| s.direct_port)
-                                                .unwrap_or(
-                                                    runner_core::remote::DEFAULT_DIRECT_PORT,
-                                                );
-                                            root.remote_client.open_edit_direct_address(
-                                                &latest,
-                                                default_port,
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    }
                                     ComputerMenuAction::Revoke => {
                                         let client = root.core(cx).clone();
                                         let fingerprints = incoming.clone();
@@ -707,6 +730,7 @@ impl RemoteClient {
         &self,
         trust: &RemoteTrust,
         status: &RemoteStatus,
+        default_order_bar: AnyElement,
         cx: &mut Context<NativeRoot>,
     ) -> AnyElement {
         let clients = state(&self.app_store, cx);
@@ -732,6 +756,7 @@ impl RemoteClient {
             .border_color(theme::border())
             .bg(theme::panel())
             .overflow_hidden()
+            .child(default_order_bar)
             .child(
                 div()
                     .flex()
@@ -749,21 +774,21 @@ impl RemoteClient {
                     )
                     .child(
                         div()
-                            .w(rems(128. / 16.))
+                            .w(rems(108. / 16.))
                             .child(crate::i18n::text("client.status")),
                     )
                     .child(
                         div()
                             .debug_selector(|| "REMOTE_ROUTE_COLUMN_HEADER".into())
-                            .w(rems(168. / 16.))
+                            .w(rems(232. / 16.))
                             .child(crate::i18n::text("remote.route")),
                     )
                     .child(
                         div()
-                            .w(rems(136. / 16.))
+                            .w(rems(132. / 16.))
                             .child(crate::i18n::text("client.access")),
                     )
-                    .child(div().w(rems(48. / 16.))),
+                    .child(div().w(rems(36. / 16.))),
             );
         for row in rows {
             let device = row.computer.is_none().then(|| row.devices[0]);
@@ -808,7 +833,7 @@ impl RemoteClient {
                 .computer
                 .filter(|c| !c.is_self && !c.paired && signed_in && c.relay_host_id.is_some());
             let menu = self.computer_menu(row.computer, &row.devices, true, cx);
-            let mut action = div().w(rems(48. / 16.)).flex_none().flex().justify_end();
+            let mut action = div().w(rems(36. / 16.)).flex_none().flex().justify_end();
             if let Some(computer) = row.computer.filter(|c| {
                 !c.is_self
                     && !c.paired
@@ -856,64 +881,291 @@ impl RemoteClient {
                 .unwrap_or_else(|| device_status(row.devices[0], connected_incoming));
             let route_cell: AnyElement = if row.access == Access::This {
                 div()
-                    .w(rems(168. / 16.))
+                    .w(rems(232. / 16.))
                     .text_color(theme::faint())
                     .child(crate::i18n::text("client.access_self"))
                     .into_any_element()
-            } else if let Some(route) = active_outgoing_route {
-                let pinned = row.computer.is_some_and(|c| c.route_pinned);
-                let mut meta_parts = Vec::new();
-                if let Some(ms) = active_rtt {
-                    meta_parts.push(format!("{ms} ms"));
-                }
-                if pinned {
-                    meta_parts.push(crate::i18n::text("remote.route_pinned").to_owned());
-                }
-                let meta = meta_parts.join(" · ");
-                div()
-                    .debug_selector(|| "REMOTE_COMPUTER_ROUTE".into())
-                    .w(rems(168. / 16.))
-                    .flex()
-                    .items_center()
-                    .gap(rems(6. / 16.))
-                    .min_w_0()
-                    .child(route_pill(route))
-                    .when(!meta.is_empty(), |cell| {
-                        cell.child(
-                            div()
-                                .text_size(theme::text_meta())
-                                .text_color(theme::muted())
-                                .truncate()
-                                .child(meta),
-                        )
+            } else if let Some(computer) = row.computer.filter(|c| c.paired) {
+                let pill_route = active_outgoing_route
+                    .unwrap_or_else(|| primary_display_route(computer, &status.route_priority));
+                let is_active_direct = matches!(
+                    active_outgoing_route,
+                    Some(RouteKind::Lan | RouteKind::Tailscale)
+                );
+                let is_connected_row = active_outgoing_route.is_some();
+                let warning =
+                    row_warning_diagnostic(computer, active_outgoing_route, &status.route_priority);
+                let relay_only =
+                    computer.lan_endpoint.is_none() && computer.tailscale_endpoint.is_none();
+
+                let pill_bounds = Rc::new(std::cell::Cell::new(None));
+                let pill_bounds_paint = pill_bounds.clone();
+                let pill_owner = cx.weak_entity();
+                let pill_computer = computer.clone();
+                let pill_id = SharedString::from(format!("route-pill-{}", computer.id));
+                let pill_button = div()
+                    .id(pill_id)
+                    .debug_selector(|| "REMOTE_COMPUTER_ROUTE_PILL".into())
+                    .relative()
+                    .flex_none()
+                    .cursor_pointer()
+                    .rounded(rems(6. / 16.))
+                    .px(rems(7. / 16.))
+                    .py(rems(3. / 16.))
+                    .border_1()
+                    .border_color(if is_active_direct {
+                        theme::with_alpha(theme::accent(), 0.4)
+                    } else {
+                        theme::border()
                     })
-                    .into_any_element()
-            } else if let Some(route) = incoming_route {
-                div()
-                    .debug_selector(|| "REMOTE_COMPUTER_ROUTE".into())
-                    .w(rems(168. / 16.))
+                    .bg(if is_active_direct {
+                        theme::with_alpha(theme::accent(), 0.14)
+                    } else {
+                        theme::raised()
+                    })
+                    .text_color(if is_active_direct {
+                        theme::accent()
+                    } else if is_connected_row {
+                        theme::text()
+                    } else {
+                        theme::muted()
+                    })
+                    .hover(move |el| {
+                        if is_active_direct {
+                            el.bg(theme::with_alpha(theme::accent(), 0.22))
+                                .border_color(theme::with_alpha(theme::accent(), 0.6))
+                        } else {
+                            el.border_color(theme::border_strong())
+                                .text_color(theme::text())
+                        }
+                    })
                     .flex()
                     .items_center()
+                    .gap(rems(4. / 16.))
+                    .text_size(theme::text_micro())
+                    .font_weight(FontWeight::MEDIUM)
+                    .on_click(move |_, window, cx| {
+                        let anchor = pill_bounds.get();
+                        let target = pill_computer.clone();
+                        let _ = pill_owner.update(cx, |root, cx| {
+                            let latest = state(&root.app_store, cx)
+                                .read(cx)
+                                .computers
+                                .iter()
+                                .find(|row| row.id == target.id)
+                                .cloned()
+                                .unwrap_or(target);
+                            let status = root
+                                .app_store
+                                .read(cx)
+                                .remote_status
+                                .clone()
+                                .unwrap_or_default();
+                            root.remote_client
+                                .open_computer_routes_popover(&latest, &status, anchor, window, cx);
+                        });
+                    })
+                    .child(
+                        svg()
+                            .path(route_icon_path(pill_route))
+                            .size(rems(11. / 16.))
+                            .flex_none()
+                            .text_color(if is_active_direct {
+                                theme::accent()
+                            } else {
+                                theme::muted()
+                            }),
+                    )
+                    .child(short_route_text(pill_route))
+                    .child(
+                        svg()
+                            .path("chevron-down.svg")
+                            .size(rems(10. / 16.))
+                            .flex_none()
+                            .text_color(if is_active_direct {
+                                theme::accent()
+                            } else {
+                                theme::faint()
+                            }),
+                    )
+                    .child(
+                        gpui::canvas(
+                            |_, _, _| {},
+                            move |bounds, _, _, _| {
+                                pill_bounds_paint.set(Some(bounds));
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    );
+
+                let warning_pill = warning.map(|(failed_route, diag)| {
+                    let warn_bounds = Rc::new(std::cell::Cell::new(None));
+                    let warn_bounds_paint = warn_bounds.clone();
+                    let warn_owner = cx.weak_entity();
+                    let warn_computer = computer.clone();
+                    let warn_id = SharedString::from(format!("route-warn-{}", computer.id));
+                    div()
+                        .id(warn_id)
+                        .debug_selector(|| "REMOTE_COMPUTER_ROUTE_WARNING".into())
+                        .relative()
+                        .flex_none()
+                        .cursor_pointer()
+                        .rounded(rems(6. / 16.))
+                        .px(rems(7. / 16.))
+                        .py(rems(3. / 16.))
+                        .border_1()
+                        .border_color(theme::surface_border(theme::warning()))
+                        .bg(theme::surface_bg(theme::warning()))
+                        .text_color(theme::warning())
+                        .hover(|el| el.border_color(theme::warning()))
+                        .flex()
+                        .items_center()
+                        .gap(rems(4. / 16.))
+                        .text_size(theme::text_micro())
+                        .font_weight(FontWeight::MEDIUM)
+                        .on_click(move |_, window, cx| {
+                            let anchor = warn_bounds.get();
+                            let target = warn_computer.clone();
+                            let _ = warn_owner.update(cx, |root, cx| {
+                                let latest = state(&root.app_store, cx)
+                                    .read(cx)
+                                    .computers
+                                    .iter()
+                                    .find(|row| row.id == target.id)
+                                    .cloned()
+                                    .unwrap_or(target);
+                                let status = root
+                                    .app_store
+                                    .read(cx)
+                                    .remote_status
+                                    .clone()
+                                    .unwrap_or_default();
+                                root.remote_client.open_computer_routes_popover(
+                                    &latest, &status, anchor, window, cx,
+                                );
+                            });
+                        })
+                        .child(
+                            svg()
+                                .path("triangle-alert.svg")
+                                .size(rems(11. / 16.))
+                                .flex_none()
+                                .text_color(theme::warning()),
+                        )
+                        .child(warning_badge_label(failed_route, diag.kind))
+                        .child(
+                            gpui::canvas(
+                                |_, _, _| {},
+                                move |bounds, _, _, _| {
+                                    warn_bounds_paint.set(Some(bounds));
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .into_any_element()
+                });
+
+                let add_direct_pill = (warning_pill.is_none() && relay_only).then(|| {
+                    let add_bounds = Rc::new(std::cell::Cell::new(None));
+                    let add_bounds_paint = add_bounds.clone();
+                    let add_owner = cx.weak_entity();
+                    let add_computer = computer.clone();
+                    let add_id = SharedString::from(format!("route-add-direct-{}", computer.id));
+                    div()
+                        .id(add_id)
+                        .debug_selector(|| "REMOTE_COMPUTER_ADD_DIRECT".into())
+                        .relative()
+                        .flex_none()
+                        .cursor_pointer()
+                        .rounded(rems(6. / 16.))
+                        .px(rems(7. / 16.))
+                        .py(rems(3. / 16.))
+                        .border_1()
+                        .border_color(theme::border())
+                        .bg(gpui::transparent_black())
+                        .text_color(theme::muted())
+                        .hover(|el| {
+                            el.bg(theme::raised())
+                                .border_color(theme::border_strong())
+                                .text_color(theme::text())
+                        })
+                        .text_size(theme::text_micro())
+                        .font_weight(FontWeight::MEDIUM)
+                        .on_click(move |_, window, cx| {
+                            let anchor = add_bounds.get();
+                            let target = add_computer.clone();
+                            let _ = add_owner.update(cx, |root, cx| {
+                                let latest = state(&root.app_store, cx)
+                                    .read(cx)
+                                    .computers
+                                    .iter()
+                                    .find(|row| row.id == target.id)
+                                    .cloned()
+                                    .unwrap_or(target);
+                                let status = root
+                                    .app_store
+                                    .read(cx)
+                                    .remote_status
+                                    .clone()
+                                    .unwrap_or_default();
+                                root.remote_client.open_computer_routes_popover(
+                                    &latest, &status, anchor, window, cx,
+                                );
+                            });
+                        })
+                        .child(crate::i18n::text("remote.add_lan_ts"))
+                        .child(
+                            gpui::canvas(
+                                |_, _, _| {},
+                                move |bounds, _, _, _| {
+                                    add_bounds_paint.set(Some(bounds));
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .into_any_element()
+                });
+
+                div()
+                    .debug_selector(|| "REMOTE_COMPUTER_ROUTE".into())
+                    .w(rems(232. / 16.))
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
                     .gap(rems(6. / 16.))
                     .min_w_0()
-                    .child(route_pill(route))
-                    .child(
+                    .child(pill_button)
+                    .children(active_rtt.filter(|_| is_connected_row).map(|ms| {
                         div()
+                            .flex_none()
                             .text_size(theme::text_meta())
                             .text_color(theme::muted())
-                            .truncate()
-                            .child(crate::i18n::text("remote.route_incoming")),
-                    )
+                            .child(format!("{ms} ms"))
+                    }))
+                    .children(warning_pill)
+                    .children(add_direct_pill)
+                    .into_any_element()
+            } else if row.computer.is_none() || incoming_route.is_some() {
+                let route_label = short_route_text(incoming_route.unwrap_or(RouteKind::Relay));
+                div()
+                    .debug_selector(|| "REMOTE_COMPUTER_ROUTE".into())
+                    .w(rems(232. / 16.))
+                    .text_size(theme::text_meta())
+                    .text_color(theme::faint())
+                    .truncate()
+                    .child(crate::i18n::tf(
+                        "remote.route_incoming_text",
+                        &[("route", route_label.to_owned())],
+                    ))
                     .into_any_element()
             } else if let Some(computer) = row.computer {
                 let available: Vec<&str> = computer
                     .available_routes
                     .iter()
-                    .map(|r| match r {
-                        RouteKind::Lan => crate::i18n::text("remote.lan_short"),
-                        RouteKind::Tailscale => crate::i18n::text("remote.route_tailscale"),
-                        RouteKind::Relay => crate::i18n::text("remote.relay_short"),
-                    })
+                    .map(|r| short_route_text(*r))
                     .filter(|s| !s.is_empty())
                     .collect();
                 let label = if available.is_empty() {
@@ -923,7 +1175,7 @@ impl RemoteClient {
                 };
                 div()
                     .debug_selector(|| "REMOTE_COMPUTER_ROUTE".into())
-                    .w(rems(168. / 16.))
+                    .w(rems(232. / 16.))
                     .text_size(theme::text_meta())
                     .text_color(theme::faint())
                     .truncate()
@@ -931,7 +1183,7 @@ impl RemoteClient {
                     .into_any_element()
             } else {
                 div()
-                    .w(rems(168. / 16.))
+                    .w(rems(232. / 16.))
                     .text_color(theme::faint())
                     .child(crate::i18n::text("client.access_self"))
                     .into_any_element()
@@ -981,7 +1233,7 @@ impl RemoteClient {
                     )
                     .child(
                         div()
-                            .w(rems(128. / 16.))
+                            .w(rems(108. / 16.))
                             .flex()
                             .items_center()
                             .gap_2()
@@ -1006,7 +1258,7 @@ impl RemoteClient {
                             .child(div().truncate().child(status_text)),
                     )
                     .child(route_cell)
-                    .child(div().w(rems(136. / 16.)).text_size(theme::text_ui()).child(
+                    .child(div().w(rems(132. / 16.)).text_size(theme::text_ui()).child(
                         if let Some(computer) =
                             relay_pin_target.filter(|_| row.access == Access::Unpaired)
                         {

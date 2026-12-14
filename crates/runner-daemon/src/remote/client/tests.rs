@@ -5299,6 +5299,7 @@ mod lan_route_tests {
     enum DirectBehavior {
         Live,
         Down,
+        Refused,
         DelayedLive(Duration),
         DelayedDown(Duration),
         Silent,
@@ -5490,6 +5491,7 @@ mod lan_route_tests {
                 };
                 match behavior {
                     DirectBehavior::Down => Err(transport::Failure::network()),
+                    DirectBehavior::Refused => Err(transport::Failure::direct_refused()),
                     DirectBehavior::DelayedDown(delay) => {
                         tokio::time::sleep(delay).await;
                         Err(transport::Failure::network())
@@ -9555,5 +9557,1048 @@ mod lan_route_tests {
         })
         .await
         .expect("seamless Tailscale -> Relay switch");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_computer_endpoint_classifies_all_four_failures_preserves_keys_and_promotes_save_anyway(
+    ) {
+        use runner_core::remote::{DirectEndpointTestResult, DirectProbeFailureKind};
+
+        let fixture = DualFixture::new(true).await;
+        let (tx, rx) = oneshot::channel();
+        fixture.service.tx.send(DualCmd::DisableLan(tx)).unwrap();
+        rx.await.unwrap();
+        let relay_only = fixture.open_link_tri(false, false, true);
+        let paired = fixture.client.pair_link(relay_only).await.unwrap();
+        assert_eq!(paired.lan_endpoint, None);
+        assert_eq!(paired.lan_diagnostic, None);
+        let (tx, rx) = oneshot::channel();
+        fixture.service.tx.send(DualCmd::EnableLan(tx)).unwrap();
+        rx.await.unwrap();
+        let keys_before = ClientKeys::load(fixture.store.as_ref()).unwrap();
+        assert_eq!(keys_before.0.len(), 1);
+        let lan_ip = fixture.service.lan_addr.ip().to_string();
+        let lan_port = fixture.service.lan_addr.port();
+
+        // 1. Reachable probe succeeds cleanly without mutating saved endpoints or keys.
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+        let reachable = fixture
+            .client
+            .test_computer_endpoint(
+                fixture.host_fp.clone(),
+                RouteKind::Lan,
+                lan_ip.clone(),
+                lan_port,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            reachable,
+            DirectEndpointTestResult::Reachable { .. }
+        ));
+        let listed = fixture.client.computers().await.unwrap();
+        assert_eq!(listed[0].lan_endpoint, None);
+        assert_eq!(listed[0].lan_diagnostic, None);
+
+        // 2. All 4 failure classifications preserve ClientKeys and do NOT pollute Computer when not saved.
+        for (behavior, expected_kind) in [
+            (DirectBehavior::Silent, DirectProbeFailureKind::TimedOut),
+            (
+                DirectBehavior::Refused,
+                DirectProbeFailureKind::ConnectionRefused,
+            ),
+            (
+                DirectBehavior::WrongHostKey,
+                DirectProbeFailureKind::HostMismatch,
+            ),
+            (
+                DirectBehavior::Reject(channel::Reject::UnknownDevice),
+                DirectProbeFailureKind::HostMismatch,
+            ),
+            (DirectBehavior::Down, DirectProbeFailureKind::Unreachable),
+        ] {
+            *fixture.service.direct_behavior.lock().unwrap() = behavior;
+            let result = fixture
+                .client
+                .test_computer_endpoint(
+                    fixture.host_fp.clone(),
+                    RouteKind::Lan,
+                    lan_ip.clone(),
+                    lan_port,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(result, DirectEndpointTestResult::Failed { kind, .. } if kind == expected_kind),
+                "expected {expected_kind:?}, got {result:?}"
+            );
+            let keys_after = ClientKeys::load(fixture.store.as_ref()).unwrap();
+            assert_eq!(keys_after.0.len(), keys_before.0.len());
+            assert_eq!(
+                keys_after.0.get(&fixture.host_fp).map(|k| &k.public),
+                keys_before.0.get(&fixture.host_fp).map(|k| &k.public),
+                "direct probe failure must never modify ClientKeys"
+            );
+            let listed = fixture.client.computers().await.unwrap();
+            assert_eq!(
+                listed[0].lan_diagnostic, None,
+                "cancelling/unsaved test_computer_endpoint must not attach diagnostic to Computer"
+            );
+        }
+
+        // 3. Save anyway after TimedOut promotes the failed probe into lan_diagnostic (manual_or_explicit=true)
+        //    and emits remote/route-diagnostic; clearing back to auto-learn clears the diagnostic.
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Silent;
+        let timed_out = fixture
+            .client
+            .test_computer_endpoint(
+                fixture.host_fp.clone(),
+                RouteKind::Lan,
+                lan_ip.clone(),
+                lan_port,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            timed_out,
+            DirectEndpointTestResult::Failed {
+                kind: DirectProbeFailureKind::TimedOut,
+                ..
+            }
+        ));
+
+        let mut events = fixture.client.0.events.subscribe();
+        let saved = fixture
+            .client
+            .set_computer_endpoint(
+                fixture.host_fp.clone(),
+                RouteKind::Lan,
+                Some(lan_ip.clone()),
+                Some(lan_port),
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved.lan_auto_learned, Some(false));
+        let diag = saved
+            .lan_diagnostic
+            .as_ref()
+            .expect("Save anyway must attach failed probe diagnostic immediately");
+        assert_eq!(diag.kind, DirectProbeFailureKind::TimedOut);
+        assert!(diag.manual_or_explicit);
+        assert_eq!(
+            diag.endpoint,
+            DirectEndpoint {
+                address: lan_ip.clone(),
+                port: lan_port,
+            }
+        );
+        let ev = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/route-diagnostic" {
+                    break ev;
+                }
+            }
+        })
+        .await
+        .expect("remote/route-diagnostic event after Save anyway");
+        assert_eq!(ev.payload["route"].as_str(), Some("lan"));
+        assert_eq!(ev.payload["diagnostic"]["kind"].as_str(), Some("timed_out"));
+
+        // 4. Endpoint-scoped success cleanup: a successful handshake/probe for address A must NOT
+        //    erase address B's pending Save anyway failure or promoted active diagnostic.
+        let endpoint_a = DirectEndpoint {
+            address: lan_ip.clone(),
+            port: lan_port,
+        };
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Refused;
+        let failed_b = fixture
+            .client
+            .test_computer_endpoint(
+                fixture.host_fp.clone(),
+                RouteKind::Lan,
+                "192.168.1.99".into(),
+                41921,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            failed_b,
+            DirectEndpointTestResult::Failed {
+                kind: DirectProbeFailureKind::ConnectionRefused,
+                ..
+            }
+        ));
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+        let ok_a = fixture
+            .client
+            .test_computer_endpoint(
+                fixture.host_fp.clone(),
+                RouteKind::Lan,
+                lan_ip.clone(),
+                lan_port,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(ok_a, DirectEndpointTestResult::Reachable { .. }));
+        fixture.client.clear_direct_diagnostic_for_endpoint(
+            &fixture.host_fp,
+            RouteKind::Lan,
+            &endpoint_a,
+        );
+        // Keep B refusing connections when saving B so the live Relay route does not immediately connect to B.
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Refused;
+        let saved_b = fixture
+            .client
+            .set_computer_endpoint(
+                fixture.host_fp.clone(),
+                RouteKind::Lan,
+                Some("192.168.1.99".into()),
+                Some(41921),
+            )
+            .await
+            .unwrap();
+        let diag_b = saved_b.lan_diagnostic.as_ref().unwrap_or_else(|| {
+            let (active, last_test) = {
+                let d = fixture.client.0.diagnostics.lock().unwrap();
+                (d.active.clone(), d.last_endpoint_test.clone())
+            };
+            panic!(
+                "success on A must preserve pending failure for B on Save anyway; saved_b={saved_b:?}, active={active:?}, last_test={last_test:?}"
+            )
+        });
+        assert_eq!(diag_b.kind, DirectProbeFailureKind::ConnectionRefused);
+        assert_eq!(diag_b.endpoint.address, "192.168.1.99");
+        assert_eq!(diag_b.endpoint.port, 41921);
+
+        // Late background success for A after B is promoted must NOT clear B's active diagnostic.
+        fixture.client.clear_direct_diagnostic_for_endpoint(
+            &fixture.host_fp,
+            RouteKind::Lan,
+            &endpoint_a,
+        );
+        let still_b = fixture.client.computers().await.unwrap()[0]
+            .lan_diagnostic
+            .clone()
+            .expect("late success for A must not clear active diagnostic for B");
+        assert_eq!(still_b.endpoint.address, "192.168.1.99");
+        assert_eq!(still_b.kind, DirectProbeFailureKind::ConnectionRefused);
+
+        // Clearing endpoint back to auto-learn clears lan_diagnostic and emits cleared event.
+        let cleared = fixture
+            .client
+            .set_computer_endpoint(fixture.host_fp.clone(), RouteKind::Lan, None, None)
+            .await
+            .unwrap();
+        assert_eq!(cleared.lan_endpoint, None);
+        assert_eq!(cleared.lan_auto_learned, None);
+        assert_eq!(cleared.lan_diagnostic, None);
+        let clear_ev = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/route-diagnostic" && ev.payload["diagnostic"].is_null() {
+                    break ev;
+                }
+            }
+        })
+        .await
+        .expect("remote/route-diagnostic cleared event");
+        assert_eq!(clear_ev.payload["route"].as_str(), Some("lan"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn background_direct_diagnostics_deduplicate_logs_clear_on_disable_and_upgrade_on_retry_now(
+    ) {
+        use runner_core::remote::{
+            ComputerRoutePolicy, DirectEndpointTestResult, DirectProbeFailureKind,
+        };
+
+        let fixture = DualFixture::new(true).await;
+        let logged: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let logged_cb = logged.clone();
+        *fixture
+            .client
+            .0
+            .hooks
+            .direct_probe_log_observer
+            .lock()
+            .unwrap() = Some(Arc::new(move |entry| {
+            logged_cb.lock().unwrap().push(entry);
+        }));
+
+        let link = fixture.open_link(true, true);
+        fixture.client.pair_link(link).await.unwrap();
+        fixture.drop_client_routes();
+
+        // 1. Background auto-learned LAN dial fails with ConnectionRefused -> falls back to Relay,
+        //    records diagnostic with manual_or_explicit=false, and emits 1 deduplicated WARN log.
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Refused;
+        fixture
+            .client
+            .overview(fixture.host_fp.clone())
+            .await
+            .unwrap();
+        let listed = fixture.client.computers().await.unwrap();
+        assert_eq!(listed[0].active_route, Some(RouteKind::Relay));
+        assert_eq!(listed[0].lan_auto_learned, Some(true));
+        let diag = listed[0]
+            .lan_diagnostic
+            .as_ref()
+            .expect("background direct refusal must record lan_diagnostic");
+        assert_eq!(diag.kind, DirectProbeFailureKind::ConnectionRefused);
+        assert!(
+            !diag.manual_or_explicit,
+            "auto-learned background failure must keep manual_or_explicit=false"
+        );
+        let entries = logged.lock().unwrap().clone();
+        assert_eq!(
+            entries.len(),
+            1,
+            "first direct failure must log once: {entries:?}"
+        );
+        assert!(entries[0].contains("reason=connection_refused"));
+
+        // 2. Repeated identical failure is deduplicated in logs; changing failure class logs again.
+        let retry_same = fixture
+            .client
+            .retry_computer_route(fixture.host_fp.clone(), RouteKind::Lan)
+            .await
+            .unwrap();
+        assert!(matches!(
+            retry_same,
+            DirectEndpointTestResult::Failed {
+                kind: DirectProbeFailureKind::ConnectionRefused,
+                ..
+            }
+        ));
+        let entries = logged.lock().unwrap().clone();
+        assert_eq!(
+            entries.len(),
+            1,
+            "identical consecutive failure must be deduplicated: {entries:?}"
+        );
+
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Down;
+        let retry_changed = fixture
+            .client
+            .retry_computer_route(fixture.host_fp.clone(), RouteKind::Lan)
+            .await
+            .unwrap();
+        assert!(matches!(
+            retry_changed,
+            DirectEndpointTestResult::Failed {
+                kind: DirectProbeFailureKind::Unreachable,
+                ..
+            }
+        ));
+        let entries = logged.lock().unwrap().clone();
+        assert_eq!(
+            entries.len(),
+            2,
+            "failure class transition must emit a fresh WARN log: {entries:?}"
+        );
+        assert!(entries[1].contains("reason=unreachable"));
+
+        // 3. Disabling LAN clears its diagnostic immediately.
+        let disabled = fixture
+            .client
+            .set_computer_routes(
+                fixture.host_fp.clone(),
+                ComputerRoutePolicy {
+                    use_default: true,
+                    order: Vec::new(),
+                    disabled: vec![RouteKind::Lan],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(disabled.lan_diagnostic, None);
+
+        // 4. Re-enable LAN, record a failure, then bring LAN back and call retry_computer_route:
+        //    diagnostic clears and active Relay route upgrades immediately without waiting 30 s.
+        fixture
+            .client
+            .set_computer_routes(fixture.host_fp.clone(), ComputerRoutePolicy::default())
+            .await
+            .unwrap();
+        let failed_again = fixture
+            .client
+            .retry_computer_route(fixture.host_fp.clone(), RouteKind::Lan)
+            .await
+            .unwrap();
+        assert!(matches!(
+            failed_again,
+            DirectEndpointTestResult::Failed {
+                kind: DirectProbeFailureKind::Unreachable,
+                ..
+            }
+        ));
+        assert!(fixture.client.computers().await.unwrap()[0]
+            .lan_diagnostic
+            .is_some());
+
+        let mut events = fixture.client.0.events.subscribe();
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+        let recovered = fixture
+            .client
+            .retry_computer_route(fixture.host_fp.clone(), RouteKind::Lan)
+            .await
+            .unwrap();
+        assert!(matches!(
+            recovered,
+            DirectEndpointTestResult::Reachable { .. }
+        ));
+        assert_eq!(
+            fixture.client.computers().await.unwrap()[0].lan_diagnostic,
+            None
+        );
+
+        // Active Relay route must switch to LAN right away (well below the 30 s backoff window).
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("lan")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("retry_computer_route Reachable must wake active Relay route to switch to LAN");
+
+        // 5. Forget clears diagnostic state cleanly.
+        fixture
+            .client
+            .forget(fixture.host_fp.clone())
+            .await
+            .unwrap();
+        assert!(fixture
+            .client
+            .0
+            .diagnostics
+            .lock()
+            .unwrap()
+            .active
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_test_computer_endpoint_supersedes_previous_probe_cleanly() {
+        use runner_core::remote::DirectEndpointTestResult;
+
+        let fixture = DualFixture::new(true).await;
+        let link = fixture.open_link_tri(false, false, true);
+        fixture.client.pair_link(link).await.unwrap();
+        let lan_ip = fixture.service.lan_addr.ip().to_string();
+        let lan_port = fixture.service.lan_addr.port();
+
+        let gate = TestGate::new();
+        *fixture
+            .client
+            .0
+            .hooks
+            .test_endpoint_before_open_gate
+            .lock()
+            .unwrap() = Some(gate.clone());
+
+        let client1 = fixture.client.clone();
+        let fp1 = fixture.host_fp.clone();
+        let ip1 = lan_ip.clone();
+        let first = tokio::spawn(async move {
+            client1
+                .test_computer_endpoint(fp1, RouteKind::Lan, ip1, lan_port, Some(1))
+                .await
+        });
+
+        gate.entered().await;
+        assert_eq!(
+            fixture
+                .client
+                .0
+                .active_endpoint_tests
+                .lock()
+                .unwrap()
+                .active
+                .len(),
+            1
+        );
+
+        // Start a second probe for the same (computer, route): cancels first probe cleanly.
+        let second = fixture
+            .client
+            .test_computer_endpoint(
+                fixture.host_fp.clone(),
+                RouteKind::Lan,
+                lan_ip,
+                lan_port,
+                Some(2),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(second, DirectEndpointTestResult::Reachable { .. }));
+
+        gate.release();
+        let first_res = first.await.unwrap();
+        assert!(
+            first_res.is_err(),
+            "superseded probe must exit with cancellation error, got {first_res:?}"
+        );
+        assert!(
+            fixture
+                .client
+                .0
+                .active_endpoint_tests
+                .lock()
+                .unwrap()
+                .active
+                .is_empty(),
+            "active_endpoint_tests map must not leak entries after probes finish"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_computer_endpoint_test_cancels_matching_attempt_and_ignores_stale_attempts() {
+        use runner_core::remote::DirectEndpointTestResult;
+
+        let fixture = DualFixture::new(true).await;
+        let link = fixture.open_link(true, true);
+        fixture.client.pair_link(link).await.unwrap();
+        fixture.drop_client_routes();
+        let lan_ip = fixture.service.lan_addr.ip().to_string();
+        let lan_port = fixture.service.lan_addr.port();
+
+        // Seed an active diagnostic so we can verify cancelling an explicit probe preserves it.
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Refused;
+        let _ = fixture
+            .client
+            .retry_computer_route(fixture.host_fp.clone(), RouteKind::Lan)
+            .await
+            .unwrap();
+        assert!(fixture.client.computers().await.unwrap()[0]
+            .lan_diagnostic
+            .is_some());
+
+        let logged: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let logged_cb = logged.clone();
+        *fixture
+            .client
+            .0
+            .hooks
+            .direct_probe_log_observer
+            .lock()
+            .unwrap() = Some(Arc::new(move |entry| {
+            logged_cb.lock().unwrap().push(entry);
+        }));
+        fixture.service.lan_opens.store(0, Ordering::Relaxed);
+
+        // 1. Cancelling an in-flight probe stops it without opening a socket, logging, or clearing diagnostics.
+        let gate1 = TestGate::new();
+        *fixture
+            .client
+            .0
+            .hooks
+            .test_endpoint_before_open_gate
+            .lock()
+            .unwrap() = Some(gate1.clone());
+        let client1 = fixture.client.clone();
+        let fp1 = fixture.host_fp.clone();
+        let ip1 = lan_ip.clone();
+        let attempt_101 = tokio::spawn(async move {
+            client1
+                .test_computer_endpoint(fp1, RouteKind::Lan, ip1, lan_port, Some(101))
+                .await
+        });
+        gate1.entered().await;
+        fixture
+            .client
+            .cancel_computer_endpoint_test(fixture.host_fp.clone(), RouteKind::Lan, 101)
+            .await;
+        let res_101 = attempt_101.await.unwrap();
+        assert!(
+            res_101.is_err(),
+            "cancelled attempt 101 must return Err, got {res_101:?}"
+        );
+        assert_eq!(fixture.service.lan_opens.load(Ordering::Relaxed), 0);
+        assert!(logged.lock().unwrap().is_empty());
+        assert!(fixture.client.computers().await.unwrap()[0]
+            .lan_diagnostic
+            .is_some());
+        assert!(fixture
+            .client
+            .0
+            .active_endpoint_tests
+            .lock()
+            .unwrap()
+            .active
+            .is_empty());
+
+        // 2. A stale cancel for attempt 101 must NOT cancel newer attempt 102.
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+        let gate2 = TestGate::new();
+        *fixture
+            .client
+            .0
+            .hooks
+            .test_endpoint_before_open_gate
+            .lock()
+            .unwrap() = Some(gate2.clone());
+        let client2 = fixture.client.clone();
+        let fp2 = fixture.host_fp.clone();
+        let ip2 = lan_ip.clone();
+        let attempt_102 = tokio::spawn(async move {
+            client2
+                .test_computer_endpoint(fp2, RouteKind::Lan, ip2, lan_port, Some(102))
+                .await
+        });
+        gate2.entered().await;
+        fixture
+            .client
+            .cancel_computer_endpoint_test(fixture.host_fp.clone(), RouteKind::Lan, 101)
+            .await;
+        assert_eq!(
+            fixture
+                .client
+                .0
+                .active_endpoint_tests
+                .lock()
+                .unwrap()
+                .active
+                .len(),
+            1
+        );
+        gate2.release();
+        let res_102 = attempt_102.await.unwrap().unwrap();
+        assert!(matches!(
+            res_102,
+            DirectEndpointTestResult::Reachable { .. }
+        ));
+        assert_eq!(fixture.service.lan_opens.load(Ordering::Relaxed), 1);
+
+        // 3. Cancel arriving before probe registration cancels that exact attempt immediately.
+        fixture.service.lan_opens.store(0, Ordering::Relaxed);
+        fixture
+            .client
+            .cancel_computer_endpoint_test(fixture.host_fp.clone(), RouteKind::Lan, 103)
+            .await;
+        let res_103 = fixture
+            .client
+            .test_computer_endpoint(
+                fixture.host_fp.clone(),
+                RouteKind::Lan,
+                lan_ip,
+                lan_port,
+                Some(103),
+            )
+            .await;
+        assert!(
+            res_103.is_err(),
+            "pre-cancelled attempt 103 must exit immediately, got {res_103:?}"
+        );
+        assert_eq!(fixture.service.lan_opens.load(Ordering::Relaxed), 0);
+        assert!(fixture
+            .client
+            .0
+            .active_endpoint_tests
+            .lock()
+            .unwrap()
+            .active
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn direct_probe_rpcs_do_not_wait_on_relay_list_account_hosts() {
+        use runner_core::remote::DirectEndpointTestResult;
+
+        let fixture = DualFixture::new(true).await;
+        let link = fixture.open_link(true, true);
+        let paired = fixture.client.pair_link(link).await.unwrap();
+        fixture.drop_client_routes();
+        let lan_ip = fixture.service.lan_addr.ip().to_string();
+        let lan_port = fixture.service.lan_addr.port();
+
+        // Force directory cache miss and block a concurrent computers() call inside before_list_gate
+        // (holding self.0.directory.lock() across ListAccountHosts).
+        fixture.client.clear_directory().await;
+        let gate = TestGate::new();
+        *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+        let listing_client = fixture.client.clone();
+        let blocked_list = tokio::spawn(async move { listing_client.computers().await });
+        gate.entered().await;
+
+        let test_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture.client.test_computer_endpoint(
+                fixture.host_fp.clone(),
+                RouteKind::Lan,
+                lan_ip.clone(),
+                lan_port,
+                Some(1),
+            ),
+        )
+        .await
+        .expect("test_computer_endpoint must not wait on relay ListAccountHosts")
+        .unwrap();
+        assert!(matches!(
+            test_res,
+            DirectEndpointTestResult::Reachable { .. }
+        ));
+
+        let retry_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture
+                .client
+                .retry_computer_route(fixture.host_fp.clone(), RouteKind::Lan),
+        )
+        .await
+        .expect("retry_computer_route must not wait on relay ListAccountHosts")
+        .unwrap();
+        assert!(matches!(
+            retry_res,
+            DirectEndpointTestResult::Reachable { .. }
+        ));
+
+        if let Some(relay_host_id) = paired.relay_host_id {
+            let by_relay_id = tokio::time::timeout(
+                Duration::from_secs(2),
+                fixture.client.test_computer_endpoint(
+                    relay_host_id,
+                    RouteKind::Lan,
+                    lan_ip,
+                    lan_port,
+                    Some(2),
+                ),
+            )
+            .await
+            .expect("local resolution by relay_host_id must not wait on ListAccountHosts")
+            .unwrap();
+            assert!(matches!(
+                by_relay_id,
+                DirectEndpointTestResult::Reachable { .. }
+            ));
+        }
+
+        gate.release();
+        blocked_list.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_retry_cannot_restore_cleared_diagnostic_across_disable_or_endpoint_change() {
+        use runner_core::remote::{
+            ComputerRoutePolicy, DirectProbeFailureKind, DirectRouteDiagnostic,
+        };
+
+        let fixture = DualFixture::new(true).await;
+        let link = fixture.open_link(true, true);
+        fixture.client.pair_link(link).await.unwrap();
+        fixture.drop_client_routes();
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Refused;
+        let old_endpoint = DirectEndpoint {
+            address: fixture.service.lan_addr.ip().to_string(),
+            port: fixture.service.lan_addr.port(),
+        };
+
+        // 1. Disabling LAN while retry_computer_route is in flight cancels it and prevents stale resurrection.
+        let gate1 = TestGate::new();
+        *fixture
+            .client
+            .0
+            .hooks
+            .test_endpoint_before_open_gate
+            .lock()
+            .unwrap() = Some(gate1.clone());
+        let client1 = fixture.client.clone();
+        let fp1 = fixture.host_fp.clone();
+        let retry_disabled =
+            tokio::spawn(async move { client1.retry_computer_route(fp1, RouteKind::Lan).await });
+        gate1.entered().await;
+
+        let disabled = fixture
+            .client
+            .set_computer_routes(
+                fixture.host_fp.clone(),
+                ComputerRoutePolicy {
+                    use_default: true,
+                    order: Vec::new(),
+                    disabled: vec![RouteKind::Lan],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(disabled.lan_diagnostic, None);
+        gate1.release();
+        let disabled_res = retry_disabled.await.unwrap();
+        assert!(
+            disabled_res.is_err(),
+            "in-flight retry must cancel when LAN is disabled, got {disabled_res:?}"
+        );
+        let reenabled = fixture
+            .client
+            .set_computer_routes(fixture.host_fp.clone(), ComputerRoutePolicy::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            reenabled.lan_diagnostic, None,
+            "re-enabling LAN must not resurrect a cancelled retry's failure"
+        );
+
+        // 2. Replacing the LAN endpoint cancels an in-flight retry and filters out any mismatched endpoint diagnostic.
+        let gate2 = TestGate::new();
+        *fixture
+            .client
+            .0
+            .hooks
+            .test_endpoint_before_open_gate
+            .lock()
+            .unwrap() = Some(gate2.clone());
+        let client2 = fixture.client.clone();
+        let fp2 = fixture.host_fp.clone();
+        let retry_replaced =
+            tokio::spawn(async move { client2.retry_computer_route(fp2, RouteKind::Lan).await });
+        gate2.entered().await;
+
+        let replaced = fixture
+            .client
+            .set_computer_endpoint(
+                fixture.host_fp.clone(),
+                RouteKind::Lan,
+                Some("192.168.1.99".into()),
+                Some(41920),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replaced.lan_diagnostic, None);
+        gate2.release();
+        let replaced_res = retry_replaced.await.unwrap();
+        assert!(
+            replaced_res.is_err(),
+            "in-flight retry must cancel when LAN endpoint changes, got {replaced_res:?}"
+        );
+        assert_eq!(
+            fixture.client.computers().await.unwrap()[0].lan_diagnostic,
+            None
+        );
+
+        // Late background record_direct_failure for the OLD endpoint is ignored, and even if a mismatched
+        // diagnostic existed in memory, attach_diagnostics omits it for the new endpoint.
+        fixture
+            .client
+            .record_direct_failure(
+                &fixture.host_fp,
+                "Host",
+                RouteKind::Lan,
+                old_endpoint.clone(),
+                DirectProbeFailureKind::ConnectionRefused,
+                false,
+                Some(30),
+            )
+            .await;
+        assert!(fixture
+            .client
+            .0
+            .diagnostics
+            .lock()
+            .unwrap()
+            .active
+            .is_empty());
+
+        fixture.client.0.diagnostics.lock().unwrap().active.insert(
+            (fixture.host_fp.clone(), RouteKind::Lan),
+            DirectRouteDiagnostic {
+                kind: DirectProbeFailureKind::TimedOut,
+                endpoint: old_endpoint,
+                failed_at: "2026-12-14T10:00:00Z".into(),
+                manual_or_explicit: true,
+            },
+        );
+        assert_eq!(
+            fixture.client.computers().await.unwrap()[0].lan_diagnostic,
+            None,
+            "attach_diagnostics must not attach a diagnostic whose endpoint differs from current"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn explicit_probe_failure_then_save_anyway_logs_scheduled_next_retry_and_unsaved_reachable_resets_dedup(
+    ) {
+        use runner_core::remote::{DirectEndpointTestResult, DirectProbeFailureKind};
+
+        let fixture = DualFixture::new(true).await;
+        let (tx, rx) = oneshot::channel();
+        fixture.service.tx.send(DualCmd::DisableLan(tx)).unwrap();
+        rx.await.unwrap();
+        let relay_only = fixture.open_link_tri(false, false, true);
+        fixture.client.pair_link(relay_only).await.unwrap();
+        fixture.drop_client_routes();
+        let (tx, rx) = oneshot::channel();
+        fixture.service.tx.send(DualCmd::EnableLan(tx)).unwrap();
+        rx.await.unwrap();
+
+        let logged: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let logged_cb = logged.clone();
+        *fixture
+            .client
+            .0
+            .hooks
+            .direct_probe_log_observer
+            .lock()
+            .unwrap() = Some(Arc::new(move |entry| {
+            logged_cb.lock().unwrap().push(entry);
+        }));
+
+        let lan_ip = fixture.service.lan_addr.ip().to_string();
+        let lan_port = fixture.service.lan_addr.port();
+
+        // 1. Explicit test failure logs without next_retry_s.
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Silent;
+        let explicit_fail = fixture
+            .client
+            .test_computer_endpoint(
+                fixture.host_fp.clone(),
+                RouteKind::Lan,
+                lan_ip.clone(),
+                lan_port,
+                Some(1),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            explicit_fail,
+            DirectEndpointTestResult::Failed {
+                kind: DirectProbeFailureKind::TimedOut,
+                ..
+            }
+        ));
+        let entries = logged.lock().unwrap().clone();
+        assert_eq!(entries.len(), 1, "expected 1 explicit log: {entries:?}");
+        assert!(entries[0].contains("reason=timed_out"));
+        assert!(!entries[0].contains("next_retry_s="));
+
+        // 2. Save anyway + scheduled failure MUST emit a scheduled WARN with next_retry_s=30
+        //    (not suppressed by the explicit failure bucket), and subsequent identical scheduled failures dedup.
+        fixture
+            .client
+            .set_computer_endpoint(
+                fixture.host_fp.clone(),
+                RouteKind::Lan,
+                Some(lan_ip.clone()),
+                Some(lan_port),
+            )
+            .await
+            .unwrap();
+        let scheduled_fail = fixture
+            .client
+            .retry_computer_route(fixture.host_fp.clone(), RouteKind::Lan)
+            .await
+            .unwrap();
+        assert!(matches!(
+            scheduled_fail,
+            DirectEndpointTestResult::Failed {
+                kind: DirectProbeFailureKind::TimedOut,
+                ..
+            }
+        ));
+        let entries = logged.lock().unwrap().clone();
+        assert_eq!(
+            entries.len(),
+            2,
+            "first scheduled failure after Save anyway must log with next_retry_s: {entries:?}"
+        );
+        assert!(entries[1].contains("reason=timed_out"));
+        assert!(entries[1].contains("next_retry_s=30"));
+
+        let _ = fixture
+            .client
+            .retry_computer_route(fixture.host_fp.clone(), RouteKind::Lan)
+            .await
+            .unwrap();
+        let entries = logged.lock().unwrap().clone();
+        assert_eq!(
+            entries.len(),
+            2,
+            "repeated identical scheduled failure must still deduplicate: {entries:?}"
+        );
+
+        // 3. Unsaved explicit Reachable clears explicit dedup so a later identical failure logs again.
+        fixture
+            .client
+            .set_computer_endpoint(fixture.host_fp.clone(), RouteKind::Lan, None, None)
+            .await
+            .unwrap();
+        logged.lock().unwrap().clear();
+
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Refused;
+        let _ = fixture
+            .client
+            .test_computer_endpoint(
+                fixture.host_fp.clone(),
+                RouteKind::Lan,
+                lan_ip.clone(),
+                lan_port,
+                Some(2),
+            )
+            .await
+            .unwrap();
+        let _ = fixture
+            .client
+            .test_computer_endpoint(
+                fixture.host_fp.clone(),
+                RouteKind::Lan,
+                lan_ip.clone(),
+                lan_port,
+                Some(3),
+            )
+            .await
+            .unwrap();
+        let entries = logged.lock().unwrap().clone();
+        assert_eq!(
+            entries.len(),
+            1,
+            "identical consecutive explicit failures must deduplicate: {entries:?}"
+        );
+
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+        let ok = fixture
+            .client
+            .test_computer_endpoint(
+                fixture.host_fp.clone(),
+                RouteKind::Lan,
+                lan_ip.clone(),
+                lan_port,
+                Some(4),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(ok, DirectEndpointTestResult::Reachable { .. }));
+        assert_eq!(
+            fixture.client.computers().await.unwrap()[0].lan_endpoint,
+            None
+        );
+
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Refused;
+        let _ = fixture
+            .client
+            .test_computer_endpoint(
+                fixture.host_fp.clone(),
+                RouteKind::Lan,
+                lan_ip,
+                lan_port,
+                Some(5),
+            )
+            .await
+            .unwrap();
+        let entries = logged.lock().unwrap().clone();
+        assert_eq!(
+            entries.len(),
+            2,
+            "unsaved Reachable must clear explicit log dedup so later failure logs again: {entries:?}"
+        );
+        assert!(entries[1].contains("reason=connection_refused"));
     }
 }

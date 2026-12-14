@@ -52,6 +52,27 @@ impl Failure {
             retry: remote::Retry::Backoff,
         }
     }
+    pub fn direct_timed_out() -> Self {
+        Self {
+            code: "timed_out".into(),
+            message: "Direct connection timed out".into(),
+            retry: remote::Retry::Backoff,
+        }
+    }
+    pub fn direct_refused() -> Self {
+        Self {
+            code: "connection_refused".into(),
+            message: "Direct connection refused".into(),
+            retry: remote::Retry::Backoff,
+        }
+    }
+    pub fn direct_unreachable() -> Self {
+        Self {
+            code: "unreachable".into(),
+            message: "Direct route unreachable".into(),
+            retry: remote::Retry::Backoff,
+        }
+    }
 }
 
 pub type ClientBuilder = Arc<dyn Fn() -> Result<reqwest::Client, &'static str> + Send + Sync>;
@@ -652,11 +673,11 @@ pub async fn connect_direct(
             Ok(Ok(tcp)) => tcp,
             Ok(Err(err)) => {
                 log::debug!("remote direct connect to {address}:{port} failed: {err}");
-                return Err(Failure::network());
+                return Err(classify_direct_io_failure(&err));
             }
             Err(_) => {
                 log::debug!("remote direct connect to {address}:{port} timed out");
-                return Err(Failure::network());
+                return Err(Failure::direct_timed_out());
             }
         };
     let _ = tcp.set_nodelay(true);
@@ -690,12 +711,28 @@ pub async fn connect_direct(
         Ok(Ok((ws, _))) => Ok(ws),
         Ok(Err(err)) => {
             log::debug!("remote direct upgrade to {address}:{port} failed: {err}");
-            Err(Failure::network())
+            Err(classify_direct_ws_failure(&err))
         }
         Err(_) => {
             log::debug!("remote direct upgrade to {address}:{port} timed out");
-            Err(Failure::network())
+            Err(Failure::direct_timed_out())
         }
+    }
+}
+
+fn classify_direct_io_failure(err: &std::io::Error) -> Failure {
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset => Failure::direct_refused(),
+        ErrorKind::TimedOut => Failure::direct_timed_out(),
+        _ => Failure::direct_unreachable(),
+    }
+}
+
+fn classify_direct_ws_failure(err: &tungstenite::Error) -> Failure {
+    match err {
+        tungstenite::Error::Io(io_err) => classify_direct_io_failure(io_err),
+        _ => Failure::direct_unreachable(),
     }
 }
 
@@ -1197,5 +1234,57 @@ mod client_tests {
         assert_eq!(summary.category, "upgrade");
         assert_redacted(summary);
         let _ = upg_server.await;
+    }
+
+    #[tokio::test]
+    async fn connect_direct_classifies_connection_refused_and_timeout() {
+        use std::io::{Error, ErrorKind};
+
+        assert_eq!(
+            classify_direct_io_failure(&Error::from(ErrorKind::ConnectionRefused)).code,
+            "connection_refused"
+        );
+        assert_eq!(
+            classify_direct_io_failure(&Error::from(ErrorKind::ConnectionReset)).code,
+            "connection_refused"
+        );
+        assert_eq!(
+            classify_direct_io_failure(&Error::from(ErrorKind::TimedOut)).code,
+            "timed_out"
+        );
+        assert_eq!(
+            classify_direct_io_failure(&Error::from(ErrorKind::AddrNotAvailable)).code,
+            "unreachable"
+        );
+        assert_eq!(
+            classify_direct_ws_failure(&tungstenite::Error::Io(Error::from(
+                ErrorKind::ConnectionRefused,
+            )))
+            .code,
+            "connection_refused"
+        );
+        assert_eq!(
+            classify_direct_ws_failure(&tungstenite::Error::ConnectionClosed).code,
+            "unreachable"
+        );
+
+        let silent_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_port = silent_listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let hold = tokio::spawn(async move {
+            if let Ok((_stream, _)) = silent_listener.accept().await {
+                let _ = done_rx.await;
+            }
+        });
+        let timed_out = connect_direct(
+            "127.0.0.1",
+            silent_port,
+            std::time::Duration::from_millis(120),
+        )
+        .await
+        .expect_err("silent TCP listener must time out");
+        assert_eq!(timed_out.code, "timed_out");
+        let _ = done_tx.send(());
+        let _ = hold.await;
     }
 }
