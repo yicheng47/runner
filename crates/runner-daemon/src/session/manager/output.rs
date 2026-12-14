@@ -1644,6 +1644,11 @@ impl SessionManager {
                 .apply(SessionEvent::Output, crate::session::clock::state_now());
             let model = state.terminal.clone();
             let observation = if let Some(model) = model.as_ref() {
+                #[cfg(all(unix, feature = "test-support"))]
+                runner_core::protocol::terminal::graphics_bench::mark(
+                    "ingest",
+                    state.output_seq + 1,
+                );
                 match model.scan_output_for_graphics(bytes) {
                     None => {
                         state.output_seq += 1;

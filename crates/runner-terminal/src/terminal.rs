@@ -521,6 +521,11 @@ impl PushMailbox {
                         state.closed = true;
                         false
                     } else {
+                        #[cfg(all(unix, feature = "test-support"))]
+                        runner_core::protocol::terminal::graphics_bench::mark(
+                            "mailbox",
+                            state.frames.len() as u64 + 1,
+                        );
                         state.bytes += size;
                         state.frames.push_back(frame);
                         true
@@ -2267,6 +2272,8 @@ impl MirrorActor {
     }
 
     fn apply_output_chunk(&mut self, seq: u64, bytes: &[u8], now: Instant) {
+        #[cfg(all(unix, feature = "test-support"))]
+        runner_core::protocol::terminal::graphics_bench::mark("mirror", seq);
         if bytes.is_empty() {
             return;
         }
@@ -2530,8 +2537,21 @@ impl MirrorActor {
             );
             let highlights = self.compute_source_find_highlights(&self.term, &data);
             let snapshot = self.build_viewport_snapshot(data, highlights);
+            #[cfg(all(unix, feature = "test-support"))]
+            let generation = snapshot
+                .image_placements()
+                .first()
+                .map(|p| p.image_generation);
+            #[cfg(all(unix, feature = "test-support"))]
+            runner_core::protocol::terminal::graphics_bench::mark("prepare", seq);
             self.prepare_graphics_for_publish(snapshot.image_placements(), false);
+            #[cfg(all(unix, feature = "test-support"))]
+            runner_core::protocol::terminal::graphics_bench::mark("prepared", seq);
             *self.shared.published.lock().unwrap() = Arc::new(snapshot);
+            #[cfg(all(unix, feature = "test-support"))]
+            if let Some(generation) = generation {
+                runner_core::protocol::terminal::graphics_bench::mark("publish", generation);
+            }
             self.shared.viewport_dirty.store(false, Ordering::Release);
             self.sync_shared_metadata();
             #[cfg(any(test, feature = "test-support"))]
@@ -2929,6 +2949,8 @@ impl MirrorActor {
     }
 
     fn start_resync(&mut self) {
+        #[cfg(all(unix, feature = "test-support"))]
+        runner_core::protocol::terminal::graphics_bench::mark("resync", 1);
         if self.shared.shutting_down.load(Ordering::Acquire) {
             self.active_subscription = None;
             return;

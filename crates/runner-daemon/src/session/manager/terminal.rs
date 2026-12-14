@@ -154,6 +154,11 @@ impl FrameQueue {
                     state.frames.push_back(TerminalFrame::Resync);
                     state.closed = true;
                 } else {
+                    #[cfg(all(unix, feature = "test-support"))]
+                    runner_core::protocol::terminal::graphics_bench::mark(
+                        "daemon_queue",
+                        state.frames.len() as u64 + 1,
+                    );
                     state.bytes += cost;
                     state.frames.push_back(frame);
                 }
@@ -1468,6 +1473,8 @@ impl SessionManager {
             .retain(|sub| sub.queue.push(frame.clone()));
     }
     pub(super) fn push_graphics_frame(state: &mut SessionState, seq: u64, bytes: SharedBytes) {
+        #[cfg(all(unix, feature = "test-support"))]
+        runner_core::protocol::terminal::graphics_bench::mark("route", seq);
         let needs_strip = state
             .subscribers
             .iter()

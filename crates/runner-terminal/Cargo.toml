@@ -42,4 +42,4 @@ unicode-width = "0.2"
 libc = "0.2"
 
 [features]
-test-support = []
+test-support = ["runner-core/test-support"]

@@ -783,6 +783,11 @@ impl SocketTransport {
                                 state.output.extend_from_slice(binary.0);
                                 if last {
                                     let bytes = std::mem::take(&mut state.output);
+                                    #[cfg(all(unix, feature = "test-support"))]
+                                    if bytes.windows(3).any(|s| s == b"\x1b_G") {
+                                        graphics_bench::mark("socket", seq);
+                                        graphics_bench::marker(seq, &bytes);
+                                    }
                                     drop(state);
                                     queue.push(TerminalFrame::Output {
                                         seq,

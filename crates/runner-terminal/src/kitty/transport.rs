@@ -195,6 +195,8 @@ impl RelayStore {
         match self.mode {
             PixelTransportMode::File => {
                 let path = self.write_file(session_id, image_id, generation, frame, pixels)?;
+                #[cfg(all(unix, feature = "test-support"))]
+                runner_core::protocol::terminal::graphics_bench::mark("file", pixels.len() as u64);
                 let payload = path.to_string_lossy().into_owned();
                 let mut guard = self.inner.0.lock().unwrap();
                 let key = (session_id.to_owned(), screen_idx, image_id, frame);
@@ -638,6 +640,20 @@ pub fn current_process_metrics() -> ProcessMetrics {
         phys_footprint_bytes,
         disk_bytes_written,
     }
+}
+
+#[cfg(all(unix, any(test, feature = "test-support")))]
+pub fn shm_consumed(name: &str) -> bool {
+    let name = std::ffi::CString::new(name).unwrap();
+    let fd = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDONLY, 0) };
+    if fd < 0 {
+        return io::Error::last_os_error().kind() == io::ErrorKind::NotFound;
+    }
+    unsafe {
+        libc::close(fd);
+        libc::shm_unlink(name.as_ptr());
+    }
+    false
 }
 
 #[cfg(unix)]

@@ -13,7 +13,7 @@ workspace = true
 name = "runner_daemon"
 
 [features]
-test-support = []
+test-support = ["runner-core/test-support"]
 
 [dependencies]
 anyhow = "1"
