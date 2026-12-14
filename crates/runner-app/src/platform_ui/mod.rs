@@ -73,32 +73,27 @@ pub(crate) fn set_test_system_reduce_motion(value: Option<bool>) -> TestSystemRe
     TestSystemReduceMotionGuard(previous)
 }
 
-/// Syncs GPUI's `App::reduce_motion` flag from the OS accessibility preference.
-/// GPUI 0.3.14 initializes `reduce_motion` to `false` without querying the OS.
+/// Starts or reconnects the OS reduced-motion watcher where reading the native
+/// preference requires an async subscription (Linux xdg-desktop-portal / GTK).
+///
+/// Runner intentionally keeps the OS preference out of GPUI's global
+/// `App::reduce_motion`: in GPUI 0.3, `Svg::paint` suppresses timed scene
+/// animations whenever `cx.reduce_motion()` is true with no per-SVG opt-out,
+/// which would freeze all loading and Working spinners.
 pub(crate) fn sync_system_reduce_motion(cx: &mut gpui::App) {
-    #[cfg(all(target_os = "macos", not(test)))]
-    {
-        cx.set_reduce_motion(macos::system_reduce_motion());
-    }
-    #[cfg(all(windows, not(test)))]
-    {
-        cx.set_reduce_motion(windows::system_reduce_motion());
-    }
     #[cfg(all(target_os = "linux", not(test)))]
     {
         linux::sync_reduce_motion(cx);
     }
-    #[cfg(test)]
+    #[cfg(not(all(target_os = "linux", not(test))))]
     {
-        if let Some(value) = TEST_SYSTEM_REDUCE_MOTION.get() {
-            cx.set_reduce_motion(value);
-        }
+        let _ = cx;
     }
 }
 
-/// Effective reduced-motion preference combining GPUI's flag (used by tests and
-/// synced on startup/activation) with live OS queries where reading the native
-/// preference is cheap in-process.
+/// Effective reduced-motion preference combining explicit GPUI overrides with
+/// the OS accessibility preference (live queries on macOS/Windows, cached
+/// portal/GTK state on Linux).
 pub(crate) fn reduce_motion(cx: &gpui::App) -> bool {
     #[cfg(all(target_os = "macos", not(test)))]
     {
@@ -110,11 +105,13 @@ pub(crate) fn reduce_motion(cx: &gpui::App) -> bool {
     }
     #[cfg(all(target_os = "linux", not(test)))]
     {
-        cx.reduce_motion()
+        cx.reduce_motion() || linux::cached_reduce_motion(cx)
     }
     #[cfg(test)]
     {
-        cx.reduce_motion() || TEST_SYSTEM_REDUCE_MOTION.get().unwrap_or(false)
+        cx.reduce_motion()
+            || linux::cached_reduce_motion(cx)
+            || TEST_SYSTEM_REDUCE_MOTION.get().unwrap_or(false)
     }
 }
 
@@ -181,20 +178,72 @@ mod reduce_motion_tests {
         ));
     }
 
+    struct ReduceMotionProbe {
+        renders: std::rc::Rc<std::cell::Cell<usize>>,
+        observed: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    impl gpui::Render for ReduceMotionProbe {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            self.observed.set(reduce_motion(cx));
+            gpui::div()
+        }
+    }
+
+    fn open_reduce_motion_probe(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        std::rc::Rc<std::cell::Cell<usize>>,
+        std::rc::Rc<std::cell::Cell<bool>>,
+    ) {
+        let renders = std::rc::Rc::new(std::cell::Cell::new(0));
+        let observed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let _window = cx.add_window({
+            let renders = renders.clone();
+            let observed = observed.clone();
+            move |_, _| ReduceMotionProbe { renders, observed }
+        });
+        cx.run_until_parked();
+        (renders, observed)
+    }
+
     #[test]
     fn platform_reduce_motion_syncs_and_reads_native_gate() {
         let cx = gpui::TestAppContext::single();
         assert!(!cx.read(reduce_motion));
+        assert!(!cx.read(|cx| cx.reduce_motion()));
 
         {
             let _guard = set_test_system_reduce_motion(Some(true));
             assert!(cx.read(reduce_motion));
+            assert!(!cx.read(|cx| cx.reduce_motion()));
             cx.update(sync_system_reduce_motion);
-            assert!(cx.read(|cx| cx.reduce_motion()));
+            assert!(cx.read(reduce_motion));
+            assert!(
+                !cx.read(|cx| cx.reduce_motion()),
+                "OS reduced motion must not mirror into GPUI's global App::reduce_motion"
+            );
         }
 
-        // Dropping the native override keeps GPUI's synced flag until updated.
+        // Dropping the native override immediately resets platform_ui::reduce_motion.
+        assert!(!cx.read(reduce_motion));
+        assert!(!cx.read(|cx| cx.reduce_motion()));
+
+        // Explicit GPUI overrides must survive sync_system_reduce_motion.
+        cx.update(|cx| cx.set_reduce_motion(true));
         assert!(cx.read(reduce_motion));
+        assert!(cx.read(|cx| cx.reduce_motion()));
+        {
+            let _guard = set_test_system_reduce_motion(Some(false));
+            cx.update(sync_system_reduce_motion);
+            assert!(cx.read(|cx| cx.reduce_motion()));
+            assert!(cx.read(reduce_motion));
+        }
         cx.update(|cx| cx.set_reduce_motion(false));
         assert!(!cx.read(reduce_motion));
 
@@ -218,11 +267,15 @@ mod reduce_motion_tests {
     fn linux_reduce_motion_prefers_portal_when_ini_absent_and_falls_back_when_unavailable() {
         use linux::PortalReduceMotionEvent;
 
-        // 1. Portal reports reduced-motion=1 with no GTK settings.ini present, updates live,
-        // and recovers on a later sync after the live stream ends.
+        // 1. Portal reports reduced-motion=1 with no GTK settings.ini present, updates live
+        // while keeping GPUI's global reduce_motion false, refreshes open windows only on
+        // value changes, and recovers on a later sync after the live stream ends.
         let empty_dir = tempfile::tempdir().unwrap();
         let empty_path = empty_dir.path().to_path_buf();
-        let cx = gpui::TestAppContext::single();
+        let mut cx = gpui::TestAppContext::single();
+        let (renders, observed) = open_reduce_motion_probe(&mut cx);
+        let initial_renders = renders.get();
+        assert!(!observed.get());
         let portal_tx = std::rc::Rc::new(std::cell::RefCell::new(None));
         let capture = portal_tx.clone();
         cx.update(|cx| {
@@ -243,6 +296,27 @@ mod reduce_motion_tests {
             cx.read(reduce_motion),
             "portal reduced-motion=1 must enable reduce_motion even when GTK settings.ini is absent"
         );
+        assert!(
+            !cx.read(|cx| cx.reduce_motion()),
+            "Linux portal reduced-motion must not set GPUI's global App::reduce_motion"
+        );
+        assert!(observed.get());
+        let renders_after_enable = renders.get();
+        assert!(
+            renders_after_enable > initial_renders,
+            "changing Linux cached reduce_motion must refresh open windows"
+        );
+
+        // Duplicate value does not trigger a spurious window refresh.
+        portal_tx
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .unbounded_send(PortalReduceMotionEvent::Changed(true))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(renders.get(), renders_after_enable);
+
         // Re-syncing while the live listener is running is a no-op and keeps portal state.
         let respawned_while_live = std::rc::Rc::new(std::cell::Cell::new(false));
         let flag = respawned_while_live.clone();
@@ -259,7 +333,9 @@ mod reduce_motion_tests {
         });
         assert!(!respawned_while_live.get());
         assert!(cx.read(reduce_motion));
-        // Live portal updates flip the cached GPUI flag.
+        assert_eq!(renders.get(), renders_after_enable);
+
+        // Live portal updates flip the cached Linux state and refresh windows.
         portal_tx
             .borrow()
             .as_ref()
@@ -268,6 +344,11 @@ mod reduce_motion_tests {
             .unwrap();
         cx.run_until_parked();
         assert!(!cx.read(reduce_motion));
+        assert!(!cx.read(|cx| cx.reduce_motion()));
+        assert!(!observed.get());
+        let renders_after_disable = renders.get();
+        assert!(renders_after_disable > renders_after_enable);
+
         // Closing the first live stream allows a later activation sync to reconnect and pick up
         // a newly enabled portal preference.
         portal_tx.borrow_mut().take();
@@ -292,9 +373,13 @@ mod reduce_motion_tests {
             cx.read(reduce_motion),
             "subsequent activation sync must reconnect after a finished portal stream"
         );
+        assert!(!cx.read(|cx| cx.reduce_motion()));
+        assert!(observed.get());
+        assert!(renders.get() > renders_after_disable);
 
         // 2. Portal initially unavailable with absent GTK INI stays false, then a later
-        // activation sync picks up the recovered portal with reduced-motion=1.
+        // activation sync picks up the recovered portal with reduced-motion=1, retains that
+        // cached state across reconnect while waiting for a fresh snapshot, and resamples cleanly.
         let cx_recover = gpui::TestAppContext::single();
         cx_recover.update(|cx| {
             let dir = empty_path.clone();
@@ -328,27 +413,42 @@ mod reduce_motion_tests {
             cx_recover.read(reduce_motion),
             "subsequent sync must retry portal after an initial failure"
         );
-        // Because the previous attempt had `live: false`, a later sync must resample rather than
-        // staying permanently stale.
+        assert!(!cx_recover.read(|cx| cx.reduce_motion()));
+        // Because the previous attempt ended, a later sync must retain the last cached value
+        // while connecting and then resample rather than staying permanently stale.
+        let pending_reconnect_tx = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let capture_pending = pending_reconnect_tx.clone();
         cx_recover.update(|cx| {
             let dir = empty_path.clone();
             linux::start_reduce_motion_watcher(
                 cx,
                 move || linux::gtk_ini_reduce_motion_in(Some(dir.as_path())),
-                |cx, tx| {
-                    tx.unbounded_send(PortalReduceMotionEvent::Snapshot(Some(false)))
-                        .unwrap();
+                move |cx, tx| {
+                    *capture_pending.borrow_mut() = Some(tx);
                     cx.background_spawn(async {})
                 },
             );
         });
         cx_recover.run_until_parked();
         assert!(
+            cx_recover.read(reduce_motion),
+            "reconnect must retain last cached portal value instead of resetting to GTK fallback"
+        );
+        pending_reconnect_tx
+            .borrow_mut()
+            .take()
+            .unwrap()
+            .unbounded_send(PortalReduceMotionEvent::Snapshot(Some(false)))
+            .unwrap();
+        cx_recover.run_until_parked();
+        assert!(
             !cx_recover.read(reduce_motion),
             "subsequent sync must resample when prior portal subscription failed"
         );
 
-        // 3. Portal unavailable with GTK INI disabling animations falls back to true.
+        // 3. GTK INI disabling animations seeds true on initial start (and refreshes windows),
+        // portal Snapshot(Some(false)) overrides GTK fallback, reconnect retains false until
+        // Snapshot(None) falls back to GTK INI, and Unavailable falls back to GTK INI.
         let ini_dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(ini_dir.path().join("gtk-4.0")).unwrap();
         std::fs::write(
@@ -357,6 +457,86 @@ mod reduce_motion_tests {
         )
         .unwrap();
         let ini_path = ini_dir.path().to_path_buf();
+        let mut cx_ini_override = gpui::TestAppContext::single();
+        let (ini_renders, ini_observed) = open_reduce_motion_probe(&mut cx_ini_override);
+        let ini_initial_renders = ini_renders.get();
+        let ini_tx = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let capture_ini = ini_tx.clone();
+        cx_ini_override.update(|cx| {
+            let dir = ini_path.clone();
+            linux::start_reduce_motion_watcher(
+                cx,
+                move || linux::gtk_ini_reduce_motion_in(Some(dir.as_path())),
+                move |cx, tx| {
+                    *capture_ini.borrow_mut() = Some(tx);
+                    cx.background_spawn(async {})
+                },
+            );
+        });
+        cx_ini_override.run_until_parked();
+        assert!(
+            cx_ini_override.read(reduce_motion),
+            "initial start must seed GTK fallback before portal responds"
+        );
+        assert!(!cx_ini_override.read(|cx| cx.reduce_motion()));
+        assert!(ini_observed.get());
+        let renders_after_seed = ini_renders.get();
+        assert!(
+            renders_after_seed > ini_initial_renders,
+            "initial GTK fallback true must refresh open windows"
+        );
+
+        ini_tx
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .unbounded_send(PortalReduceMotionEvent::Snapshot(Some(false)))
+            .unwrap();
+        cx_ini_override.run_until_parked();
+        assert!(
+            !cx_ini_override.read(reduce_motion),
+            "portal Some(false) must override GTK settings.ini fallback"
+        );
+        assert!(!ini_observed.get());
+        let renders_after_portal_false = ini_renders.get();
+        assert!(renders_after_portal_false > renders_after_seed);
+
+        ini_tx.borrow_mut().take();
+        cx_ini_override.run_until_parked();
+        let reconnect_ini_tx = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let capture_reconnect_ini = reconnect_ini_tx.clone();
+        cx_ini_override.update(|cx| {
+            let dir = ini_path.clone();
+            linux::start_reduce_motion_watcher(
+                cx,
+                move || linux::gtk_ini_reduce_motion_in(Some(dir.as_path())),
+                move |cx, tx| {
+                    *capture_reconnect_ini.borrow_mut() = Some(tx);
+                    cx.background_spawn(async {})
+                },
+            );
+        });
+        cx_ini_override.run_until_parked();
+        assert!(
+            !cx_ini_override.read(reduce_motion),
+            "reconnect must retain portal Some(false) instead of re-seeding GTK fallback"
+        );
+        assert_eq!(ini_renders.get(), renders_after_portal_false);
+
+        reconnect_ini_tx
+            .borrow_mut()
+            .take()
+            .unwrap()
+            .unbounded_send(PortalReduceMotionEvent::Snapshot(None))
+            .unwrap();
+        cx_ini_override.run_until_parked();
+        assert!(
+            cx_ini_override.read(reduce_motion),
+            "portal Snapshot(None) must fall back to GTK settings.ini"
+        );
+        assert!(ini_observed.get());
+        assert!(ini_renders.get() > renders_after_portal_false);
+
         let cx_ini = gpui::TestAppContext::single();
         cx_ini.update(|cx| {
             let dir = ini_path.clone();
@@ -375,5 +555,33 @@ mod reduce_motion_tests {
             cx_ini.read(reduce_motion),
             "unavailable portal must fall back to GTK settings.ini"
         );
+        assert!(!cx_ini.read(|cx| cx.reduce_motion()));
+
+        // 4. Per-App isolation and explicit GPUI override survival across Linux portal syncs.
+        let cx_isolated = gpui::TestAppContext::single();
+        assert!(
+            !cx_isolated.read(reduce_motion),
+            "Linux cached reduce_motion state must stay scoped per App"
+        );
+        cx_isolated.update(|cx| cx.set_reduce_motion(true));
+        cx_isolated.update(|cx| {
+            let dir = empty_path.clone();
+            linux::start_reduce_motion_watcher(
+                cx,
+                move || linux::gtk_ini_reduce_motion_in(Some(dir.as_path())),
+                |cx, tx| {
+                    tx.unbounded_send(PortalReduceMotionEvent::Snapshot(Some(false)))
+                        .unwrap();
+                    tx.unbounded_send(PortalReduceMotionEvent::Changed(false))
+                        .unwrap();
+                    tx.unbounded_send(PortalReduceMotionEvent::Unavailable)
+                        .unwrap();
+                    cx.background_spawn(async {})
+                },
+            );
+        });
+        cx_isolated.run_until_parked();
+        assert!(cx_isolated.read(|cx| cx.reduce_motion()));
+        assert!(cx_isolated.read(reduce_motion));
     }
 }

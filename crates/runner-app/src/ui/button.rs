@@ -544,6 +544,136 @@ mod tests {
         );
         assert_eq!(renders.get(), initial_renders);
     }
+
+    struct RecordingHeadlessRenderer {
+        atlas: std::sync::Arc<dyn gpui::PlatformAtlas>,
+        presented_sprites: std::sync::Arc<std::sync::Mutex<Vec<(usize, usize)>>>,
+    }
+
+    impl gpui::PlatformHeadlessRenderer for RecordingHeadlessRenderer {
+        fn render_scene_to_image(
+            &mut self,
+            scene: &gpui::Scene,
+            _size: gpui::Size<gpui::DevicePixels>,
+        ) -> gpui::Result<image::RgbaImage> {
+            let total = scene.monochrome_sprites.len();
+            let animated = scene
+                .monochrome_sprites
+                .iter()
+                .filter(|sprite| sprite.animation != gpui::SpriteAnimationId::NONE)
+                .count();
+            self.presented_sprites
+                .lock()
+                .unwrap()
+                .push((total, animated));
+            Ok(image::RgbaImage::new(1, 1))
+        }
+
+        fn render_scene(
+            &mut self,
+            _scene: &gpui::Scene,
+            _size: gpui::Size<gpui::DevicePixels>,
+        ) -> gpui::Result<()> {
+            Ok(())
+        }
+
+        fn sprite_atlas(&self) -> std::sync::Arc<dyn gpui::PlatformAtlas> {
+            self.atlas.clone()
+        }
+    }
+
+    #[test]
+    fn spinner_keeps_scene_animation_under_os_reduce_motion() {
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        let _native_reduce = crate::platform_ui::set_test_system_reduce_motion(Some(true));
+        let loaded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let presented_sprites = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut cx = gpui::HeadlessAppContext::with_platform(
+            std::sync::Arc::new(gpui::NoopTextSystem),
+            std::sync::Arc::new(RecordingAssets {
+                loaded: loaded.clone(),
+            }),
+            {
+                let presented_sprites = presented_sprites.clone();
+                move || {
+                    Ok(Some(Box::new(RecordingHeadlessRenderer {
+                        atlas: std::sync::Arc::new(gpui::HeadlessAtlas::default()),
+                        presented_sprites: presented_sprites.clone(),
+                    })))
+                }
+            },
+        );
+        cx.update(|cx| {
+            crate::platform_ui::sync_system_reduce_motion(cx);
+            assert!(crate::platform_ui::reduce_motion(cx));
+            assert!(!cx.reduce_motion());
+        });
+
+        let renders = Rc::new(std::cell::Cell::new(0));
+        let window = cx
+            .open_window(gpui::size(px(120.), px(120.)), {
+                let renders = renders.clone();
+                move |_, cx| cx.new(|_| SpinnerHost { renders })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.capture_screenshot(window.into()).unwrap();
+
+        assert!(
+            loaded
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|path| path == "loader.svg"),
+            "spinner must resolve loader.svg under OS reduce-motion: {:?}",
+            loaded.lock().unwrap()
+        );
+        let initial_renders = renders.get();
+        assert!(initial_renders > 0);
+        assert!(
+            presented_sprites
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|&(total, animated)| total > 0 && animated > 0),
+            "spinner must keep its GPUI scene animation under OS reduce-motion: {:?}",
+            presented_sprites.lock().unwrap()
+        );
+
+        for step in [
+            Duration::from_millis(50),
+            Duration::from_millis(450),
+            Duration::from_millis(900),
+            Duration::from_millis(1800),
+        ] {
+            cx.advance_clock(step);
+            cx.run_until_parked();
+            assert_eq!(
+                cx.update_window(window.into(), |_, window, cx| window
+                    .simulate_next_frame(cx))
+                    .unwrap(),
+                0
+            );
+            assert_eq!(renders.get(), initial_renders);
+        }
+
+        // Contrast with an explicit GPUI override: `cx.set_reduce_motion(true)` suppresses
+        // the SVG scene animation so the test proves it discriminates animated vs static.
+        presented_sprites.lock().unwrap().clear();
+        cx.update_window(window.into(), |_, _, cx| cx.set_reduce_motion(true))
+            .unwrap();
+        cx.run_until_parked();
+        cx.capture_screenshot(window.into()).unwrap();
+        assert!(
+            presented_sprites
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|&(total, animated)| total > 0 && animated == 0),
+            "explicit cx.set_reduce_motion(true) must suppress the SVG scene animation: {:?}",
+            presented_sprites.lock().unwrap()
+        );
+    }
 }
 
 const SPINNER_PERIOD: Duration = Duration::from_millis(900);

@@ -2354,6 +2354,7 @@ impl Render for ImageCanvas {
 
         let mut layers: Vec<AnyElement> = Vec::new();
         if let Some(g) = geom {
+            let reduce_motion = crate::platform_ui::reduce_motion(cx);
             let vp = self.viewport.get();
             if let CanvasContent::Diff { sides, .. } = &self.content {
                 for (slot, cap) in g.captions.into_iter().enumerate() {
@@ -2393,8 +2394,20 @@ impl Render for ImageCanvas {
                                 .set(Some((lsz.width.0 as u32, lsz.height.0 as u32)));
                         }
                     }
-                    let img_id =
-                        SharedString::from(format!("image-canvas-render-{slot}-{}", level.id.0));
+                    let level_id = level.id.0;
+                    let image_el = img(ImageSource::Render(level))
+                        .size_full()
+                        .object_fit(gpui::ObjectFit::Fill);
+                    let image_el = if reduce_motion {
+                        // Omitting the element ID keeps GPUI's `Img` on frame 0
+                        // with zero `request_animation_frame` callbacks while
+                        // `cx.reduce_motion()` stays false for spinners.
+                        image_el.into_any_element()
+                    } else {
+                        let img_id =
+                            SharedString::from(format!("image-canvas-render-{slot}-{level_id}"));
+                        image_el.id(img_id).into_any_element()
+                    };
                     div()
                         .when(cfg!(test), move |el| {
                             el.debug_selector(move || {
@@ -2413,12 +2426,7 @@ impl Render for ImageCanvas {
                         .overflow_hidden()
                         .when(self.deleted, |el| el.opacity(0.5))
                         .child(render_checkerboard(pane_clip, is_light))
-                        .child(
-                            img(ImageSource::Render(level))
-                                .id(img_id)
-                                .size_full()
-                                .object_fit(gpui::ObjectFit::Fill),
-                        )
+                        .child(image_el)
                         .into_any_element()
                 } else {
                     #[cfg(test)]
@@ -3352,5 +3360,159 @@ mod tests {
         assert!(one_geom.divider_x.is_none());
         assert!(one_geom.panes[0].is_some());
         assert!(one_geom.panes[1].is_none());
+    }
+
+    fn make_two_frame_gif() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut enc = GifEncoder::new(&mut bytes);
+        enc.set_repeat(Repeat::Infinite).unwrap();
+        let f1 = image::Frame::from_parts(
+            RgbaImage::from_pixel(16, 16, Rgba([255, 0, 0, 255])),
+            0,
+            0,
+            Delay::from_numer_denom_ms(100, 1),
+        );
+        let f2 = image::Frame::from_parts(
+            RgbaImage::from_pixel(16, 16, Rgba([0, 255, 0, 255])),
+            0,
+            0,
+            Delay::from_numer_denom_ms(100, 1),
+        );
+        enc.encode_frames([f1, f2]).unwrap();
+        drop(enc);
+        bytes
+    }
+
+    #[test]
+    fn animated_image_preview_freezes_on_frame_zero_under_os_reduce_motion_and_animates_otherwise()
+    {
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        let gif_bytes = make_two_frame_gif();
+
+        // 1. OS reduced motion enabled while GPUI's global `cx.reduce_motion()` stays false:
+        // animated preview renders frame 0 and requests zero animation frames.
+        {
+            let _native_reduce = crate::platform_ui::set_test_system_reduce_motion(Some(true));
+            let DecodeOutcome::Ready(decoded) =
+                decode_raster_image(gpui::ImageFormat::Gif, &gif_bytes, gif_bytes.len() as u64)
+            else {
+                panic!("expected animated gif");
+            };
+            assert!(decoded.is_animated());
+            let image_id = decoded.levels()[0].id;
+
+            let mut cx = gpui::TestAppContext::single();
+            cx.update(crate::platform_ui::sync_system_reduce_motion);
+            assert!(cx.read(crate::platform_ui::reduce_motion));
+            assert!(!cx.read(|cx| cx.reduce_motion()));
+
+            let window = cx.add_window(|_, cx| ImageCanvas::new_single(decoded, cx));
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), &cx);
+            visual.simulate_resize(size(px(400.), px(300.)));
+            visual.update(|window, _| window.activate_window());
+            visual.run_until_parked();
+
+            assert!(visual.debug_bounds("IMAGE_VIEW_IMG").is_some());
+            assert_eq!(
+                visual.update(|window, cx| window.simulate_next_frame(cx)),
+                0,
+                "animated image preview must request zero animation frames under OS reduce_motion"
+            );
+            visual.update(|window, _| {
+                assert!(
+                    window.has_image_frame_atlas_entry(image_id, 0),
+                    "frame 0 must be painted under OS reduce_motion"
+                );
+                assert!(
+                    !window.has_image_frame_atlas_entry(image_id, 1),
+                    "later frames must not be painted under OS reduce_motion"
+                );
+            });
+            window
+                .update(&mut visual, |_, window, _| window.remove_window())
+                .unwrap();
+        }
+
+        // 2. Motion enabled: animated preview animates normally and requests animation frames,
+        // including in split diff mode.
+        {
+            let DecodeOutcome::Ready(single) =
+                decode_raster_image(gpui::ImageFormat::Gif, &gif_bytes, gif_bytes.len() as u64)
+            else {
+                panic!("expected animated gif");
+            };
+            let mut cx = gpui::TestAppContext::single();
+            assert!(!cx.read(crate::platform_ui::reduce_motion));
+            assert!(!cx.read(|cx| cx.reduce_motion()));
+
+            let window = cx.add_window(|_, cx| ImageCanvas::new_single(single, cx));
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), &cx);
+            visual.simulate_resize(size(px(400.), px(300.)));
+            visual.update(|window, _| window.activate_window());
+            visual.run_until_parked();
+
+            assert!(visual.debug_bounds("IMAGE_VIEW_IMG").is_some());
+            assert!(
+                visual.update(|window, cx| window.simulate_next_frame(cx)) > 0,
+                "animated image preview must request animation frames when motion is enabled"
+            );
+            window
+                .update(&mut visual, |_, window, _| window.remove_window())
+                .unwrap();
+        }
+
+        // 3. Diff preview with animated GIFs also respects OS reduce_motion.
+        {
+            let _native_reduce = crate::platform_ui::set_test_system_reduce_motion(Some(true));
+            let DecodeOutcome::Ready(before) =
+                decode_raster_image(gpui::ImageFormat::Gif, &gif_bytes, gif_bytes.len() as u64)
+            else {
+                panic!("expected animated before gif");
+            };
+            let DecodeOutcome::Ready(after) =
+                decode_raster_image(gpui::ImageFormat::Gif, &gif_bytes, gif_bytes.len() as u64)
+            else {
+                panic!("expected animated after gif");
+            };
+            let sides = DiffSides::Two {
+                before: Box::new(DiffSide {
+                    caption: DiffCaptionKind::Before,
+                    file_name: "anim.gif".into(),
+                    state: DiffSideState::Ready(before),
+                }),
+                after: Box::new(DiffSide {
+                    caption: DiffCaptionKind::After,
+                    file_name: "anim.gif".into(),
+                    state: DiffSideState::Ready(after),
+                }),
+            };
+            let mut cx = gpui::TestAppContext::single();
+            let window =
+                cx.add_window(|_, cx| ImageCanvas::new_diff(DiffViewMode::Split, sides, cx));
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), &cx);
+            visual.simulate_resize(size(px(800.), px(400.)));
+            visual.update(|window, _| window.activate_window());
+            visual.run_until_parked();
+
+            assert!(visual.debug_bounds("IMAGE_VIEW_IMG").is_some());
+            assert!(visual.debug_bounds("IMAGE_VIEW_IMG_AFTER").is_some());
+            assert_eq!(
+                visual.update(|window, cx| window.simulate_next_frame(cx)),
+                0,
+                "animated diff preview must request zero animation frames under OS reduce_motion"
+            );
+
+            // Disabling OS reduced motion and refreshing resumes animation on the live canvas.
+            drop(_native_reduce);
+            cx.update(|cx| cx.refresh_windows());
+            visual.run_until_parked();
+            assert!(
+                visual.update(|window, cx| window.simulate_next_frame(cx)) > 0,
+                "animated diff preview must resume requesting animation frames once OS reduce_motion turns off"
+            );
+            window
+                .update(&mut visual, |_, window, _| window.remove_window())
+                .unwrap();
+        }
     }
 }

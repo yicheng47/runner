@@ -88,9 +88,26 @@ struct LinuxReduceMotionState {
     _watcher: gpui::Task<()>,
     _portal: gpui::Task<()>,
     running: bool,
+    reduced: bool,
 }
 
 impl gpui::Global for LinuxReduceMotionState {}
+
+pub(super) fn cached_reduce_motion(cx: &gpui::App) -> bool {
+    cx.try_global::<LinuxReduceMotionState>()
+        .is_some_and(|state| state.reduced)
+}
+
+fn set_cached_reduce_motion(cx: &mut gpui::App, reduced: bool) {
+    if !cx.has_global::<LinuxReduceMotionState>() {
+        return;
+    }
+    let state = cx.global_mut::<LinuxReduceMotionState>();
+    if state.reduced != reduced {
+        state.reduced = reduced;
+        cx.refresh_windows();
+    }
+}
 
 pub(super) fn start_reduce_motion_watcher<F>(
     cx: &mut gpui::App,
@@ -104,30 +121,27 @@ pub(super) fn start_reduce_motion_watcher<F>(
 {
     use futures::StreamExt as _;
 
-    let first_start = match cx.try_global::<LinuxReduceMotionState>() {
+    let (first_start, initial_reduced) = match cx.try_global::<LinuxReduceMotionState>() {
         Some(state) if state.running => return,
-        Some(_) => false,
-        None => true,
+        Some(state) => (false, state.reduced),
+        None => (true, fallback()),
     };
 
-    if first_start {
-        cx.set_reduce_motion(fallback());
-    }
     let (tx, mut rx) = futures::channel::mpsc::unbounded();
     let portal = spawn_portal(cx, tx);
     let watcher = cx.spawn(async move |cx| {
         while let Some(event) = rx.next().await {
             match event {
                 PortalReduceMotionEvent::Unavailable => {
-                    cx.update(|cx| cx.set_reduce_motion(fallback()));
+                    cx.update(|cx| set_cached_reduce_motion(cx, fallback()));
                 }
                 PortalReduceMotionEvent::Snapshot(value) => {
                     cx.update(|cx| {
-                        cx.set_reduce_motion(resolve_linux_reduce_motion(value, &fallback));
+                        set_cached_reduce_motion(cx, resolve_linux_reduce_motion(value, &fallback));
                     });
                 }
                 PortalReduceMotionEvent::Changed(reduced) => {
-                    cx.update(|cx| cx.set_reduce_motion(reduced));
+                    cx.update(|cx| set_cached_reduce_motion(cx, reduced));
                 }
             }
         }
@@ -141,7 +155,11 @@ pub(super) fn start_reduce_motion_watcher<F>(
         _watcher: watcher,
         _portal: portal,
         running: true,
+        reduced: initial_reduced,
     });
+    if first_start && initial_reduced {
+        cx.refresh_windows();
+    }
 }
 
 #[cfg(target_os = "linux")]
