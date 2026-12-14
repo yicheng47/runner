@@ -1903,6 +1903,29 @@ fn appearance_theme_galleries_update_app_and_terminal_together_and_fit_six_cards
                 .unwrap();
                 window.run_until_parked();
 
+                window.update(|window, _| {
+                    let quads = window.painted_quads();
+                    for (variant, border) in [
+                        (ThemeVariant::RunnerLight, 1.),
+                        (ThemeVariant::TokyoNight, 2.),
+                    ] {
+                        let sidebar = gpui::rgb(theme::colors_for(variant).sidebar).into();
+                        let radius = px(8. * zoom - border).scale(window.scale_factor());
+                        let corners = gpui::Corners {
+                            top_left: radius,
+                            bottom_left: radius,
+                            ..Default::default()
+                        };
+                        assert!(
+                            quads.iter().any(|quad| {
+                                quad.background.as_solid() == Some(sidebar)
+                                    && quad.corner_radii == corners
+                            }),
+                            "{variant:?} sidebar should follow the preview border at {zoom}×"
+                        );
+                    }
+                });
+
                 let light_gallery = window.debug_bounds("SETTINGS_LIGHT_THEME_GALLERY").unwrap();
                 let light_title = window.debug_bounds("SETTINGS_LIGHT_THEME_TITLE").unwrap();
                 let light_pill = window

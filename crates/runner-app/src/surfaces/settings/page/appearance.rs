@@ -615,7 +615,6 @@ fn theme_gallery_section(
     cards: Vec<ThemeGalleryCard>,
 ) -> AnyElement {
     let card_count = cards.len();
-    let card_elements: Vec<_> = cards.into_iter().map(theme_gallery_card).collect();
     let rendered_max = scroll.max_offset().x;
     let overflowing = rendered_max > px(0.5);
     let rendered_offset = scroll.offset().x.clamp(-rendered_max, px(0.));
@@ -809,7 +808,7 @@ fn theme_gallery_section(
                         .flex()
                         .items_start()
                         .gap(rems(THEME_CARD_GAP / 16.))
-                        .children(card_elements),
+                        .children(cards.into_iter().map(|card| theme_gallery_card(card, zoom))),
                 )
                 .child(sync_canvas)
                 .when(can_prev, |el| el.child(fade(true, selectors.fade_left)))
@@ -840,8 +839,14 @@ pub(super) fn theme_card_focus_style(style: gpui::StyleRefinement) -> gpui::Styl
         ))
 }
 
-fn theme_gallery_card(card: ThemeGalleryCard) -> AnyElement {
+fn theme_gallery_card(card: ThemeGalleryCard, zoom: f32) -> AnyElement {
     let preview_colors = theme::colors_for(card.variant);
+    let preview_radius = px(8. * zoom);
+    let (border_width, border_color) = if card.selected {
+        (px(2.), theme::accent())
+    } else {
+        (px(1.), theme::border())
+    };
     let palette = card.variant.terminal_palette();
     let tokens = preview_tokens(card.variant, palette);
     let key = card.key;
@@ -880,21 +885,18 @@ fn theme_gallery_card(card: ThemeGalleryCard) -> AnyElement {
             div()
                 .w_full()
                 .h(rems(86. / 16.))
-                .rounded(rems(8. / 16.))
+                .rounded(preview_radius)
                 .overflow_hidden()
                 .bg(gpui::rgb(preview_colors.bg))
-                .when(card.selected, |preview| {
-                    preview.border_2().border_color(theme::accent())
-                })
-                .when(!card.selected, |preview| {
-                    preview.border_1().border_color(theme::border())
-                })
+                .border(border_width)
+                .border_color(border_color)
                 .flex()
                 .child(
                     div()
                         .w(rems(28. / 16.))
                         .h_full()
                         .flex_shrink_0()
+                        .rounded_l(preview_radius - border_width)
                         .bg(gpui::rgb(preview_colors.sidebar))
                         .py(rems(10. / 16.))
                         .px(rems(5. / 16.))
